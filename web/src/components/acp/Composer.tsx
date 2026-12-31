@@ -5,7 +5,7 @@ import { ComposerPrimitive } from "@assistant-ui/react";
 import { BUTTON_INLINE, MENU, MENU_OPTION_ROW } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { AtSign, AudioLines, Paperclip, Pencil, Plus, Slash } from "lucide-react";
+import { AtSign, Paperclip, Pencil, Plus, Slash } from "lucide-react";
 
 import { useDictation } from "../../hooks/useDictation";
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
@@ -29,7 +29,6 @@ import { isImeComposing } from "../../lib/ime";
 import { isIOS, isStandalone } from "../../lib/platform";
 import { sessionEntries } from "../../lib/pluginUi";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
-import { speechRecognitionSupported } from "../../lib/voiceSupport";
 import {
   consumePendingSwitchAgent,
   getPendingSwitchAgent,
@@ -146,9 +145,7 @@ interface Props {
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
   queuedPrompts: QueuedPrompt[];
   editQueuedPrompt: (id: string, text: string) => Promise<boolean>;
-  /** Opens the hands-free voice loop over this session. */
-  onOpenVoice?: () => void;
-  /** Voice mode has the microphone, or the composer is folded away. */
+  /** The composer is folded away. */
   dictationOff?: boolean;
   scheduled?: ReturnType<typeof useScheduledPrompts>;
 }
@@ -327,7 +324,6 @@ export function Composer(props: Props) {
     if (!dictation.busy) settleSaved();
   }, [dictation.busy]);
   const [addSheetOpen, setAddSheetOpen] = useState(false);
-  const openVoice = speechRecognitionSupported() ? props.onOpenVoice : undefined;
   const phoneOptionsSheet =
     phoneLayout &&
     buildMobileOptionRows({
@@ -751,9 +747,6 @@ export function Composer(props: Props) {
                     e.target.value = "";
                   }}
                 />
-                {!phoneLayout && openVoice && (
-                  <ToolbarButton icon={<AudioLines className="h-3.5 w-3.5" />} label="Voice mode" onClick={openVoice} />
-                )}
                 {!phoneLayout && <span className="mx-1 h-4 w-px bg-surface-700" aria-hidden />}
                 {phoneLayout ? (
                   <>
@@ -911,13 +904,6 @@ export function Composer(props: Props) {
             setAddSheetOpen(false);
             insertAtCaret(taRef, "/");
           }}
-          onVoice={
-            openVoice &&
-            (() => {
-              setAddSheetOpen(false);
-              openVoice();
-            })
-          }
           sessionId={sessionId}
           getSnapshot={() => pluginSnapshot(client, taRef)}
           onClose={() => setAddSheetOpen(false)}
@@ -943,7 +929,6 @@ function AddToMessageSheet({
   onAttach,
   onMention,
   onCommand,
-  onVoice,
   sessionId,
   getSnapshot,
   onClose,
@@ -953,7 +938,6 @@ function AddToMessageSheet({
   onAttach: () => void;
   onMention: () => void;
   onCommand: () => void;
-  onVoice?: () => void;
   sessionId: string;
   getSnapshot: () => { text: string; selectionStart: number; selectionEnd: number };
   onClose: () => void;
@@ -983,18 +967,6 @@ function AddToMessageSheet({
       disabled: false,
       onClick: onCommand,
     },
-    ...(onVoice
-      ? [
-          {
-            id: "voice",
-            icon: <AudioLines className="mt-0.5 size-3.5 shrink-0" aria-hidden />,
-            label: "Voice mode",
-            detail: "Talk with the agent, hands-free",
-            disabled: false,
-            onClick: onVoice,
-          },
-        ]
-      : []),
   ];
   return (
     <ComposerSheet title="Add to your message" label="Add to your message" testId="add-sheet" onClose={onClose}>

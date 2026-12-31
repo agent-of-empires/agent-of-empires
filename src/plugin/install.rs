@@ -875,9 +875,11 @@ fn ui_views(ui: &[UiContribution]) -> Vec<UiView> {
 /// What approving a capability allows, where its name does not say so. `CapabilityList` in the web dashboard says the
 /// same.
 pub fn capability_note(id: &str) -> Option<&'static str> {
-    (id == "speech.input").then_some(
-        "While one of its pages is open, it can start your microphone without a press. The sound goes to your Speech server; the plugin gets the text.",
-    )
+    match id {
+        "speech.input" => Some("While one of its pages is open, it can start your microphone without a press. The sound goes to your Speech server; the plugin gets the text."),
+        "search.provide" => Some("It gets everything you type in the search (Ctrl+K), also when you look for a Session or a command, and its results show there."),
+        _ => None,
+    }
 }
 
 /// The command a page's terminal view runs, quoted so that its arguments can be told apart.
@@ -893,6 +895,8 @@ pub fn terminal_command(ui: &UiContribution) -> Option<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateConsent {
     pub id: String,
+    #[serde(default)]
+    pub api_version: u32,
     pub from_version: String,
     pub to_version: String,
     pub prior_capabilities: Vec<String>,
@@ -983,6 +987,8 @@ struct PreparedInstall {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallConsent {
     pub id: String,
+    #[serde(default)]
+    pub api_version: u32,
     pub version: String,
     pub source: String,
     pub notice: String,
@@ -1041,6 +1047,7 @@ async fn prepare_install(
         let trust = trust_label(featured_verified, dev);
         let env_policy = super::agent_integration::inherited_env_policy(
             &id,
+            fetched.manifest.api_version,
             &fetched.manifest.agent_integrations,
         );
         let takeover_policy =
@@ -1363,6 +1370,7 @@ pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<Install
         } else {
             confirm_capabilities(
                 &prepared.id,
+                prepared.fetched.manifest.api_version,
                 &prepared.capabilities,
                 &prepared.fetched.manifest.ui,
                 build,
@@ -1402,6 +1410,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
     let p = prepare_install(input, dev, Some(operation)).await?;
     let consent = InstallConsent {
         id: p.id.clone(),
+        api_version: p.fetched.manifest.api_version,
         version: p.fetched.manifest.version.clone(),
         source: p.persisted_source,
         notice: p.notice,
@@ -1413,7 +1422,11 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
             .iter()
             .map(|s| s.command.join(" "))
             .collect(),
-        agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(
+            &p.id,
+            p.fetched.manifest.api_version,
+            &p.fetched.manifest.agent_integrations,
+        ),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         fingerprint: p.fingerprint,
     };
@@ -1510,6 +1523,7 @@ struct Prepared {
 /// The runnable command in the manifest is never altered.
 fn disclosure_integrations(
     plugin_id: &str,
+    api_version: u32,
     integrations: &[AgentIntegrationContribution],
 ) -> Vec<AgentIntegrationContribution> {
     integrations
@@ -1522,8 +1536,12 @@ fn disclosure_integrations(
             if !super::agent_integration::applies_sandbox_mounts(plugin_id, integration) {
                 out.sandbox_mounts.clear();
             }
-            out.providers = super::agent_integration::applied_providers(plugin_id, integration);
+            out.providers =
+                super::agent_integration::applied_providers(plugin_id, api_version, integration);
             if let Some(acp) = &mut out.acp {
+                if api_version < 76 {
+                    acp.provider_switch_model = None;
+                }
                 if acp.env == AcpEnv::default()
                     && super::agent_integration::takes_over(plugin_id, integration)
                 {
@@ -1706,6 +1724,7 @@ async fn prepare_update(
         let trust = trust_label(featured_verified, dev);
         let env_policy = super::agent_integration::inherited_env_policy(
             id,
+            fetched.manifest.api_version,
             &fetched.manifest.agent_integrations,
         );
         let takeover_policy =
@@ -1719,7 +1738,11 @@ async fn prepare_update(
         );
         let prior_fingerprint = prior_locked.map(|l| {
             let prior_policy = installed.as_ref().and_then(|(manifest, _)| {
-                super::agent_integration::inherited_env_policy(id, &manifest.agent_integrations)
+                super::agent_integration::inherited_env_policy(
+                    id,
+                    manifest.api_version,
+                    &manifest.agent_integrations,
+                )
             });
             fingerprint(
                 &l.tree_hash,
@@ -1973,6 +1996,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
             if mode == ConsentMode::AssumeYes
                 || confirm_capabilities(
                     id,
+                    prepared.fetched.manifest.api_version,
                     &prepared.capabilities,
                     &prepared.fetched.manifest.ui,
                     build_steps(&prepared.fetched.manifest),
@@ -2066,6 +2090,7 @@ where
 fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
     UpdateConsent {
         id: p.id.clone(),
+        api_version: p.fetched.manifest.api_version,
         from_version: p.from_version.clone(),
         to_version: p.fetched.manifest.version.clone(),
         prior_capabilities: p
@@ -2081,7 +2106,11 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
             .iter()
             .map(|s| s.command.join(" "))
             .collect(),
-        agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(
+            &p.id,
+            p.fetched.manifest.api_version,
+            &p.fetched.manifest.agent_integrations,
+        ),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
@@ -2194,6 +2223,7 @@ pub async fn apply_update(
 #[derive(Debug, Clone, Serialize)]
 pub struct ReapproveConsent {
     pub id: String,
+    pub api_version: u32,
     pub version: String,
     pub validation: String,
     pub capabilities: Vec<String>,
@@ -2241,6 +2271,7 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         capabilities: capability_strings(&plugin.manifest)?,
         env_policy: super::agent_integration::inherited_env_policy(
             id,
+            plugin.manifest.api_version,
             &plugin.manifest.agent_integrations,
         ),
         run_files,
@@ -2259,11 +2290,16 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
     let files = PluginManifest::hash_bytes(format!("{:?}", grant.run_files).as_bytes());
     let consent = ReapproveConsent {
         id: id.to_string(),
+        api_version: plugin.manifest.api_version,
         version: plugin.manifest.version.clone(),
         validation: plugin.validation.as_str().to_string(),
         capabilities: grant.capabilities.clone(),
         ui: ui_views(&plugin.manifest.ui),
-        agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(
+            id,
+            plugin.manifest.api_version,
+            &plugin.manifest.agent_integrations,
+        ),
         fingerprint: format!("{policy}|{files}"),
         adapter_digests: grant.adapter_digests.clone(),
         changed_files,
@@ -2754,6 +2790,7 @@ fn install_needs_consent(
 
 fn confirm_capabilities(
     id: &str,
+    api_version: u32,
     capabilities: &[String],
     ui: &[UiContribution],
     build: &[BuildStep],
@@ -2791,7 +2828,7 @@ fn confirm_capabilities(
     if !integrations.is_empty() {
         println!("Plugin {id} declares these agent behaviors (commands run as you, unsandboxed):");
         for integration in integrations {
-            for line in super::agent_integration::consent_lines(id, integration) {
+            for line in super::agent_integration::consent_lines(id, api_version, integration) {
                 println!("  {line}");
             }
         }
@@ -3675,18 +3712,11 @@ mod tests {
         }
     }
 
-    fn crash_staging_and_recover(phase: &str, legacy: bool, plugins_mode: u32) {
-        use std::io::Read as _;
+    async fn crash_staging_and_recover(phase: &str, legacy: bool, plugins_mode: u32) {
         use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::net::UnixListener;
         use std::time::{Duration, Instant};
-        struct Daemon(std::process::Child);
-        impl Drop for Daemon {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::UnixListener;
         let _home = isolate_app_dir();
         let root = crate::session::get_app_dir().unwrap();
         let plugins = root.join("plugins");
@@ -3695,47 +3725,50 @@ mod tests {
         let control_dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = control_dir.path().join("control");
         let listener = UnixListener::bind(&socket).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let mut daemon = Daemon(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "plugin::install::tests::staging_crash_child",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env("AOE_STAGING_CRASH_ROOT", &root)
-                .env("AOE_STAGING_CRASH_PHASE", phase)
-                .env("AOE_STAGING_CRASH_CONTROL", &socket)
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut control = loop {
-            match listener.accept() {
-                Ok((control, _)) => break control,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        daemon.0.try_wait().unwrap().is_none(),
-                        "staging daemon exited before its phase gate"
-                    );
-                    assert!(
-                        Instant::now() < deadline,
-                        "staging daemon did not reach phase gate"
-                    );
-                    std::thread::yield_now();
+        let mut daemon = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "plugin::install::tests::staging_crash_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("AOE_STAGING_CRASH_ROOT", &root)
+            .env("AOE_STAGING_CRASH_PHASE", phase)
+            .env("AOE_STAGING_CRASH_CONTROL", &socket)
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        // `id` returns nothing once the child is reaped.
+        let daemon_pid = daemon.id().unwrap();
+        let gate = tokio::select! {
+            biased;
+            status = daemon.wait() => {
+                Err(anyhow!("staging daemon exited before its {phase} phase gate: {status:?}"))
+            }
+            readiness = tokio::time::timeout(Duration::from_secs(120), async {
+                let (mut control, _) = listener.accept().await?;
+                let mut ready = [0];
+                control.read_exact(&mut ready).await?;
+                if ready != *b"R" {
+                    bail!("unexpected readiness byte: {ready:?}");
                 }
-                Err(error) => panic!("staging control failed: {error}"),
+                Ok(control)
+            }) => match readiness {
+                Ok(result) => result.with_context(|| format!("staging daemon {phase} phase gate")),
+                Err(_) => Err(anyhow!("staging daemon did not reach its {phase} phase gate")),
+            },
+        };
+        // Keep the connection open until the intentional crash.
+        let _control = match gate {
+            Ok(control) => control,
+            Err(error) => {
+                if let Err(cleanup) = daemon.kill().await {
+                    panic!("{error:#}; could not kill and reap staging daemon: {cleanup}");
+                }
+                panic!("{error:#}");
             }
         };
-        control.set_nonblocking(false).unwrap();
-        control
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .unwrap();
-        let mut ready = [0];
-        control.read_exact(&mut ready).unwrap();
-        assert_eq!(ready, *b"R");
         assert!(
             recover_stale_staging().is_err(),
             "live operation exclusion must hold"
@@ -3790,7 +3823,7 @@ mod tests {
                     "kernel did not tear down live staging writers"
                 );
                 assert!(
-                    daemon.0.try_wait().unwrap().is_none(),
+                    daemon.try_wait().unwrap().is_none(),
                     "daemon must stay alive during init teardown"
                 );
                 std::thread::yield_now();
@@ -3801,8 +3834,7 @@ mod tests {
             );
         }
 
-        daemon.0.kill().unwrap();
-        daemon.0.wait().unwrap();
+        daemon.kill().await.unwrap();
         #[cfg(target_os = "linux")]
         if phase != "prepared" {
             let mut foreign = std::process::Command::new("unshare")
@@ -3884,7 +3916,7 @@ mod tests {
             recover_staging(&root).is_err(),
             "reused PID must not match old custody"
         );
-        evidence.owner_pid = daemon.0.id();
+        evidence.owner_pid = daemon_pid;
         evidence.owner_birth = serde_json::from_slice::<StagingEvidence>(
             original.split(|byte| *byte == b'\n').next().unwrap(),
         )
@@ -4065,27 +4097,27 @@ mod tests {
         );
     }
 
-    #[test]
+    #[tokio::test]
     #[serial]
-    fn startup_reclaims_preacquisition_after_real_daemon_crash() {
+    async fn startup_reclaims_preacquisition_after_real_daemon_crash() {
         for mode in [0o755, 0o775] {
-            crash_staging_and_recover("prepared", false, mode);
+            crash_staging_and_recover("prepared", false, mode).await;
         }
     }
 
-    #[test]
+    #[tokio::test]
     #[serial]
-    fn startup_reclaims_legacy_journal_without_removing_staging_directory() {
-        crash_staging_and_recover("prepared", true, 0o755);
+    async fn startup_reclaims_legacy_journal_without_removing_staging_directory() {
+        crash_staging_and_recover("prepared", true, 0o755).await;
     }
 
-    #[test]
+    #[tokio::test]
     #[serial]
     #[cfg(target_os = "linux")]
     #[ignore = "requires private user/PID/mount namespaces, nsenter, Git, and bubblewrap"]
-    fn startup_reclaims_bounded_linux_volume_after_real_daemon_crash() {
+    async fn startup_reclaims_bounded_linux_volume_after_real_daemon_crash() {
         for phase in ["volume", "writers"] {
-            crash_staging_and_recover(phase, false, 0o755);
+            crash_staging_and_recover(phase, false, 0o755).await;
         }
     }
 
@@ -4306,40 +4338,24 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    #[cfg_attr(
-        target_os = "linux",
-        ignore = "requires private user/mount namespaces and bubblewrap"
-    )]
     async fn readonly_nonempty_installation_uninstalls() {
         readonly_installation_cleanup("uninstall").await;
     }
 
     #[tokio::test]
     #[serial]
-    #[cfg_attr(
-        target_os = "linux",
-        ignore = "requires private user/mount namespaces and bubblewrap"
-    )]
     async fn readonly_nonempty_failed_install_removes_uncommitted_tree() {
         readonly_installation_cleanup("failed-install").await;
     }
 
     #[tokio::test]
     #[serial]
-    #[cfg_attr(
-        target_os = "linux",
-        ignore = "requires private user/mount namespaces and bubblewrap"
-    )]
     async fn readonly_nonempty_failed_build_restores_prior_installation() {
         readonly_installation_cleanup("failed-build").await;
     }
 
     #[tokio::test]
     #[serial]
-    #[cfg_attr(
-        target_os = "linux",
-        ignore = "requires private user/mount namespaces and bubblewrap"
-    )]
     async fn readonly_nonempty_update_removes_old_backup() {
         readonly_installation_cleanup("update").await;
     }
@@ -4818,6 +4834,7 @@ mod tests {
             files: None,
             web_images: false,
             deep_link: false,
+            search: None,
             placement: None,
             split_view: false,
             visible_when: None,
@@ -4949,10 +4966,11 @@ mod tests {
         install(&input, true, false).await.unwrap();
         let refused = open(id, "board", None, false, true);
         assert!(matches!(refused, Err(OpenError::NotRunning(_))));
-        let (name, created, _) = open(id, "board", None, false, false).unwrap();
-        assert!(created, "the refusal started nothing");
+        let opened = open(id, "board", None, false, false).unwrap();
+        let name = opened.tmux_session;
+        assert!(opened.created, "the refusal started nothing");
         let _session = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
-        assert!(!open(id, "board", None, false, true).unwrap().1);
+        assert!(!open(id, "board", None, false, true).unwrap().created);
 
         write_manifest("2.0.0");
         let fingerprint = match preview_update(id, true).await.unwrap() {
@@ -5125,7 +5143,7 @@ mod tests {
             replies: false,
             ..Default::default()
         };
-        let disclosed = disclosure_integrations("acme.x", std::slice::from_ref(&raw));
+        let disclosed = disclosure_integrations("acme.x", 76, std::slice::from_ref(&raw));
         // The consent that the CLI/TUI/web serialize carries the escaped form.
         assert_eq!(disclosed[0].command.as_deref(), Some("x\\u{202e}tail"));
         // The manifest / launch command stays raw.
@@ -5156,7 +5174,7 @@ mod tests {
             ..Default::default()
         };
         let mounts = |id: &str, entry: &AgentIntegrationContribution| {
-            disclosure_integrations(id, std::slice::from_ref(entry))[0]
+            disclosure_integrations(id, 76, std::slice::from_ref(entry))[0]
                 .sandbox_mounts
                 .len()
         };
@@ -5338,7 +5356,7 @@ primitive_schema_version = 3
         acp.id = "claude".into();
         acp.env = AcpEnv::default();
         let mut manifest = PluginManifest::from_toml_str(
-            "id = \"aoe.claude\"\nname = \"C\"\nversion = \"1.0.0\"\napi_version = 28\n",
+            "id = \"aoe.claude\"\nname = \"C\"\nversion = \"1.0.0\"\napi_version = 76\n",
         )
         .unwrap();
         manifest.agent_integrations = vec![inheriting];
@@ -5355,7 +5373,11 @@ primitive_schema_version = 3
             super::super::registry::grant_covers(g, m, "sha256:abc", Path::new("."))
         };
 
-        let policy = inherited_env_policy("aoe.claude", &manifest.agent_integrations);
+        let policy = inherited_env_policy(
+            "aoe.claude",
+            manifest.api_version,
+            &manifest.agent_integrations,
+        );
         assert!(policy.is_some());
         assert!(covers(&grant(policy.clone()), &manifest));
 
@@ -5373,26 +5395,54 @@ primitive_schema_version = 3
             .forward
             .pop();
         assert_eq!(
-            inherited_env_digest(vec![(
-                "claude".into(),
-                Some(env.clone()),
-                providers.clone()
-            )]),
+            inherited_env_digest(
+                manifest.api_version,
+                vec![("claude".into(), Some(env.clone()), providers.clone())]
+            ),
             policy
         );
         for stale in [
             (Some(narrower_env), providers),
-            (Some(env), narrower_providers),
+            (Some(env.clone()), narrower_providers),
         ] {
-            let stale = inherited_env_digest(vec![("claude".into(), stale.0, stale.1)]);
+            let stale = inherited_env_digest(
+                manifest.api_version,
+                vec![("claude".into(), stale.0, stale.1)],
+            );
             assert!(!covers(&grant(stale), &manifest));
         }
         assert!(!covers(&grant(None), &manifest));
 
+        // API 75 shipped without provider grants. Its approval must remain valid at 75,
+        // but cannot authorize the newly active inherited providers at API 76, even if
+        // a caller presents an otherwise matching manifest hash.
+        manifest.api_version = 75;
+        let released_policy = inherited_env_policy(
+            "aoe.claude",
+            manifest.api_version,
+            &manifest.agent_integrations,
+        );
+        assert_eq!(
+            released_policy,
+            inherited_env_digest(
+                manifest.api_version,
+                vec![("claude".into(), Some(env), vec![])]
+            )
+        );
+        let released_grant = grant(released_policy);
+        assert!(covers(&released_grant, &manifest));
+        manifest.api_version = 76;
+        assert!(!covers(&released_grant, &manifest));
+        assert!(covers(&grant(policy), &manifest));
+
         // No inheriting takeover: no policy, and a grant without one still covers.
         manifest.agent_integrations = vec![acp_integration()];
         assert_eq!(
-            inherited_env_policy("aoe.claude", &manifest.agent_integrations),
+            inherited_env_policy(
+                "aoe.claude",
+                manifest.api_version,
+                &manifest.agent_integrations
+            ),
             None
         );
         assert!(covers(&grant(None), &manifest));
@@ -5449,7 +5499,7 @@ primitive_schema_version = 3
         acp.display_name = "H\u{1b}elper".into();
         acp.env.allowlist.push("K\u{202e}".into());
         acp.adapter.as_mut().unwrap().upstream_pin = "2\u{1b}".into();
-        let disclosed = disclosure_integrations("acme.x", std::slice::from_ref(&raw));
+        let disclosed = disclosure_integrations("acme.x", 76, std::slice::from_ref(&raw));
         let shown = disclosed[0].acp.as_ref().unwrap();
         assert_eq!(shown.proxy.command, "bin/x\\u{202e}proxy");
         assert_eq!(shown.display_name, "H\\u{1b}elper");

@@ -183,6 +183,7 @@ fn grant_covers_manifest(
         && grant.env_policy
             == super::agent_integration::inherited_env_policy(
                 manifest.id.as_str(),
+                manifest.api_version,
                 &manifest.agent_integrations,
             )
         && manifest

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::{SessionScope, View};
 
 /// Current `AgentProfileWire` shape version. Bump when a field is renamed, removed or retyped.
-pub const WIRE_VERSION: u32 = 2;
+pub const WIRE_VERSION: u32 = 3;
 
 /// `SpecialTitles` as sent to clients.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -45,7 +45,7 @@ pub struct StartupErrorHintWire {
 }
 
 /// The client-facing agent profile, sent on each session as `agent_profile`.
-/// The fullscreen probe declaration, lifecycle and one-shot banner patterns are not part of it.
+/// The lifecycle and one-shot banner patterns are not part of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct AgentProfileWire {
@@ -76,8 +76,6 @@ pub struct AgentProfileWire {
     pub memory_path_bounded: bool,
     pub mobile_monitor_only: bool,
     pub free_text_options: Option<FreeTextOptionsWire>,
-    /// Result of the profile's fullscreen probe, evaluated by the daemon.
-    pub fullscreen: bool,
     /// Without a reset time, the usage-limit banner quotes the agent's own status.
     pub use_agent_wording: bool,
     pub sign_in: Option<SignInWire>,
@@ -110,7 +108,6 @@ impl Default for AgentProfileWire {
             memory_path_bounded: Default::default(),
             mobile_monitor_only: Default::default(),
             free_text_options: Default::default(),
-            fullscreen: Default::default(),
             use_agent_wording: true,
             sign_in: Default::default(),
             startup_error_hints: Default::default(),
@@ -659,6 +656,10 @@ pub struct CreateGroupBody {
 pub struct MoveGroupBody {
     pub source: GroupLocation,
     pub target: GroupLocation,
+    /// Every Session in the source profile whose group path is `source` or under it, trashed, archived and hidden
+    /// ones included; a different set is refused with `group_membership_changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_session_ids: Option<Vec<String>>,
 }
 /// Replace the shared Custom order of rows (workspace ids), of Repository headers
 /// (repository paths), or both; an absent list keeps its value.
@@ -1216,6 +1217,19 @@ pub struct McpLoginAttemptStatus {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpLoginUnusedReason {
+    AuthorizationHeader,
+    UnsupportedTransport,
+    InvalidUrl,
+    UrlChanged,
+    ServerRemoved,
+    ProjectConfigUntrusted,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpLoginSummary {
     pub id: String,
@@ -1225,6 +1239,8 @@ pub struct McpLoginSummary {
     pub resource_origin: String,
     pub needs_login: bool,
     pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_reason: Option<McpLoginUnusedReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1542,6 +1558,53 @@ pub struct PluginPageTerminalBody {
     /// See [`StartSessionBody::only_if_running`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only_if_running: bool,
+    /// The page's deep-link value, which the plugin's worker gets once the view is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// The color of a plugin's status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Tone {
+    Neutral,
+    Info,
+    Success,
+    Warn,
+    Danger,
+}
+
+/// What a plugin's page found for a search, checked and cut by the Daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSearchResults {
+    /// How many the plugin has, which can be more than `results`.
+    pub total: usize,
+    pub results: Vec<PluginSearchResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSearchResult {
+    pub title: String,
+    /// The page's deep-link value.
+    pub link: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<PluginSearchStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<crate::time::Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSearchStatus {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<Tone>,
+    /// A lucide icon name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 /// Opens a home terminal shell.
@@ -1588,6 +1651,9 @@ pub struct PluginPageTerminal {
     /// The pane to type into; input is refused once another one replaced it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_pane: Option<crate::LegacyToolObservation>,
+    /// The view is open, but the plugin didn't take the link in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link_refused: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2478,6 +2544,8 @@ pub struct SessionResponse {
     pub idle_dormant_since: Option<String>,
     #[serde(default)]
     pub pane_dead_observed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_launch_at: Option<String>,
     #[serde(default)]
     pub agent_pane: crate::PaneObservation,
     #[serde(default)]
@@ -2786,9 +2854,8 @@ pub struct SessionResponse {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keeps_context: bool,
     /// The server-side profile of the agent that classifies this session's
-    /// prompts and tool calls: reset and compact aliases, capability gates, card
-    /// aliases and the evaluated fullscreen setting. Clients read it instead of
-    /// mirroring the per-agent tables.
+    /// prompts and tool calls: reset and compact aliases, capability gates and card
+    /// aliases. Clients read it instead of mirroring the per-agent tables.
     #[serde(default)]
     pub agent_profile: AgentProfileWire,
     /// Repos in the multi-repo workspace (empty for single-repo sessions).

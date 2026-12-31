@@ -4176,6 +4176,7 @@ mod tests {
             &crate::acp::Event::Stopped {
                 reason: "projection sentinel".into(),
                 initiator: None,
+                prompt_response: None,
             },
         )?;
         let response = terminal_handoff_request(
@@ -4551,6 +4552,7 @@ mod tests {
                     &crate::acp::Event::Stopped {
                         reason: "projection sentinel".into(),
                         initiator: None,
+                        prompt_response: None,
                     },
                 )?;
                 db.execute("INSERT INTO acp_attachments (session_id, seq, attachment_id, kind, mime_type, name, data, created_at) VALUES (?1,1,'kept','image','image/png',NULL,X'01',0)", [id])?;
@@ -6064,6 +6066,7 @@ mod tests {
             let stopped = crate::acp::Event::Stopped {
                 reason: "topic".into(),
                 initiator: None,
+                prompt_response: None,
             };
             state.acp_event_store.record(&row.id, 1, &stopped)?;
             state.acp_supervisor.observe_stored_seq(&row.id, 1);

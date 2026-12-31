@@ -585,6 +585,7 @@ mod tests {
 
         let lines = crate::plugin::agent_integration::consent_lines(
             "acme.example",
+            28,
             &aoe_plugin_api::PluginManifest::from_toml_str(manifest)
                 .unwrap()
                 .agent_integrations[0],

@@ -9,6 +9,10 @@ use crate::acp::approvals::Nonce;
 use crate::acp::event_store::{
     AttachmentBlob, CheckpointWrite, EventStore, ResetProvenance, UnresolvedBackgroundAgentLaunch,
 };
+use crate::acp::provider_switch::{
+    PromptCandidate, ProviderSwitchCommand, ProviderSwitchFence, ProviderSwitchOutcome,
+    ProviderSwitchRecordV1,
+};
 use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord};
 
 /// Destination for published events; test sinks override only what they observe.
@@ -134,6 +138,80 @@ pub trait BroadcastSink: Send + Sync + 'static {
         true
     }
     fn delete_attachments_for_seq(&self, _session_id: &str, _seq: u64) {}
+    fn provider_switch_lookup(
+        &self,
+        _session_id: &str,
+        _switch_id: &str,
+        _provider: &str,
+    ) -> anyhow::Result<Option<ProviderSwitchRecordV1>> {
+        Ok(None)
+    }
+    fn provider_switch_record(
+        &self,
+        _session_id: &str,
+        _switch_id: &str,
+    ) -> anyhow::Result<Option<ProviderSwitchRecordV1>> {
+        Ok(None)
+    }
+    fn provider_switch_outcome(
+        &self,
+        session_id: &str,
+        switch_id: &str,
+    ) -> anyhow::Result<Option<ProviderSwitchOutcome>> {
+        Ok(self
+            .provider_switch_record(session_id, switch_id)?
+            .map(|record| record.outcome()))
+    }
+    fn latest_provider_switch_outcome(
+        &self,
+        _session_id: &str,
+    ) -> anyhow::Result<Option<ProviderSwitchOutcome>> {
+        Ok(None)
+    }
+    fn provider_switch_records(&self) -> anyhow::Result<Vec<ProviderSwitchRecordV1>> {
+        Ok(Vec::new())
+    }
+    fn provider_switch_command(
+        &self,
+        _session_id: &str,
+        _life: u64,
+        _command: ProviderSwitchCommand,
+    ) -> ProviderSwitchReceipt {
+        ProviderSwitchReceipt(ProviderReceipt::Ready(Err(anyhow::anyhow!(
+            "provider outcomes unavailable"
+        ))))
+    }
+    fn subscribe_provider_switches(&self) -> Option<broadcast::Receiver<ProviderSwitchOutcome>> {
+        None
+    }
+    fn subscribe_provider_switch_invalidations(&self) -> Option<broadcast::Receiver<String>> {
+        None
+    }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one publication's independent fields and fences"
+    )]
+    fn enqueue_drain_event(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        generation: Option<u64>,
+        receipt: bool,
+        _life: Option<u64>,
+        _fence: Option<&ProviderSwitchFence>,
+    ) -> Option<Persisted> {
+        match (generation, receipt) {
+            (Some(generation), false) => {
+                self.publish_from_worker(session_id, seq, event, generation);
+                None
+            }
+            (Some(generation), true) => {
+                Some(self.queue_from_worker(session_id, seq, event, generation))
+            }
+            (None, _) => Some(self.queue_persisted(session_id, seq, event)),
+        }
+    }
 }
 
 /// Whether a queued publication reached the durable store.
@@ -160,6 +238,25 @@ impl Persisted {
     }
 }
 
+/// A durable provider-ledger result. Failure is never converted to an outcome.
+#[must_use = "wait for durable provider outcome acknowledgement"]
+pub struct ProviderSwitchReceipt(ProviderReceipt);
+
+enum ProviderReceipt {
+    Ready(anyhow::Result<Option<ProviderSwitchOutcome>>),
+    Pending(std::sync::mpsc::Receiver<anyhow::Result<Option<ProviderSwitchOutcome>>>),
+}
+
+impl ProviderSwitchReceipt {
+    pub fn wait(self) -> anyhow::Result<Option<ProviderSwitchOutcome>> {
+        match self.0 {
+            ProviderReceipt::Ready(result) => result,
+            ProviderReceipt::Pending(wait) => blocking_io(|| wait.recv())
+                .map_err(|_| anyhow::anyhow!("provider outcome writer stopped"))?,
+        }
+    }
+}
+
 /// Publications queued for the writer thread. A worker's drain blocks only
 /// when this many are waiting, so a slow save does not stall its socket.
 const WRITE_QUEUE_CAPACITY: usize = 4096;
@@ -177,6 +274,8 @@ pub struct ChannelSink {
 struct Persister {
     writer_progress: Notify,
     tx: broadcast::Sender<crate::acp::protocol::AcpBroadcastFrame>,
+    provider_tx: broadcast::Sender<ProviderSwitchOutcome>,
+    provider_invalidations: broadcast::Sender<String>,
     event_store: Arc<EventStore>,
     /// Live control-state projection read by prompt dispatch.
     control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
@@ -199,11 +298,22 @@ struct Publication {
     persisted: Option<std::sync::mpsc::SyncSender<bool>>,
     /// The counter life the seq came from, when a purge must be able to refuse it.
     life: Option<u64>,
+    provider_fence: Option<ProviderSwitchFence>,
 }
 
 enum Job {
     Publish(Box<Publication>),
+    ProviderSwitch {
+        session_id: String,
+        life: u64,
+        command: Box<ProviderSwitchCommand>,
+        done: std::sync::mpsc::SyncSender<anyhow::Result<Option<ProviderSwitchOutcome>>>,
+    },
     Flush(std::sync::mpsc::SyncSender<()>),
+    ClearTopic {
+        session_id: String,
+        done: std::sync::mpsc::SyncSender<()>,
+    },
     DeleteTopic {
         session_id: String,
         retired_life: Option<u64>,
@@ -256,6 +366,10 @@ impl<'a> DrainWriteQueue<'a> {
 pub(super) struct DrainWrites<'a>(Option<mpsc::PermitIterator<'a, Job>>);
 
 impl DrainWrites<'_> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one publication's independent fields and fences"
+    )]
     pub(super) fn enqueue(
         &mut self,
         sink: &impl BroadcastSink,
@@ -264,18 +378,19 @@ impl DrainWrites<'_> {
         event: &Event,
         worker_generation: Option<u64>,
         receipt: bool,
+        life: Option<u64>,
+        provider_fence: Option<&ProviderSwitchFence>,
     ) -> Option<Persisted> {
         let Some(permits) = &mut self.0 else {
-            return match (worker_generation, receipt) {
-                (Some(generation), true) => {
-                    Some(sink.queue_from_worker(session_id, seq, event, generation))
-                }
-                (Some(generation), false) => {
-                    sink.publish_from_worker(session_id, seq, event, generation);
-                    None
-                }
-                (None, _) => Some(sink.queue_persisted(session_id, seq, event)),
-            };
+            return sink.enqueue_drain_event(
+                session_id,
+                seq,
+                event,
+                worker_generation,
+                receipt,
+                life,
+                provider_fence,
+            );
         };
         let (done, wait) = if receipt {
             let (done, wait) = std::sync::mpsc::sync_channel(1);
@@ -293,9 +408,48 @@ impl DrainWrites<'_> {
                 attachments: Vec::new(),
                 worker_generation,
                 persisted: done,
-                life: None,
+                life,
+                provider_fence: provider_fence.cloned(),
             })));
         wait.map(|wait| Persisted(Receipt::Pending(wait)))
+    }
+
+    pub(super) fn enqueue_candidate(
+        &mut self,
+        sink: &impl BroadcastSink,
+        session_id: &str,
+        life: u64,
+        fence: &ProviderSwitchFence,
+        candidate: &PromptCandidate,
+    ) -> ProviderSwitchReceipt {
+        let command = ProviderSwitchCommand::Candidate {
+            fence: fence.clone(),
+            candidate: candidate.clone(),
+        };
+        self.enqueue_provider_command(sink, session_id, life, command)
+    }
+
+    pub(super) fn enqueue_provider_command(
+        &mut self,
+        sink: &impl BroadcastSink,
+        session_id: &str,
+        life: u64,
+        command: ProviderSwitchCommand,
+    ) -> ProviderSwitchReceipt {
+        let Some(permits) = &mut self.0 else {
+            return sink.provider_switch_command(session_id, life, command);
+        };
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        permits
+            .next()
+            .expect("drain reserved a slot per provider command")
+            .send(Job::ProviderSwitch {
+                session_id: session_id.to_owned(),
+                life,
+                command: Box::new(command),
+                done,
+            });
+        ProviderSwitchReceipt(ProviderReceipt::Pending(wait))
     }
 }
 
@@ -308,6 +462,8 @@ impl ChannelSink {
         let persister = Arc::new(Persister {
             writer_progress: Notify::new(),
             tx,
+            provider_tx: broadcast::channel(256).0,
+            provider_invalidations: broadcast::channel(256).0,
             event_store,
             control_cache,
             retired_lives: Default::default(),
@@ -347,11 +503,16 @@ impl ChannelSink {
         }
     }
 
-    /// Queue `job` behind earlier publications; run it inline if the writer is gone.
+    /// Queue behind earlier publications. Ledger writes require the serialized writer.
     fn submit(&self, job: Job) {
         use tokio::sync::mpsc::error::{SendError, TrySendError};
+        let requires_writer = matches!(&job, Job::ProviderSwitch { .. })
+            || matches!(&job, Job::Publish(publication) if publication.provider_fence.is_some());
         let Some(jobs) = &self.jobs else {
-            return self.persister.run(job);
+            if !requires_writer {
+                self.persister.run(job);
+            }
+            return;
         };
         let job = match jobs.try_send(job) {
             Ok(()) => return,
@@ -372,7 +533,9 @@ impl ChannelSink {
                 }
             }
         };
-        self.persister.run(job);
+        if !requires_writer {
+            self.persister.run(job);
+        }
     }
 
     /// Wait until every earlier publication is stored and broadcast.
@@ -453,6 +616,94 @@ fn lock_retired(
 static FENCE_CONTENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl BroadcastSink for ChannelSink {
+    fn provider_switch_lookup(
+        &self,
+        session_id: &str,
+        switch_id: &str,
+        provider: &str,
+    ) -> anyhow::Result<Option<ProviderSwitchRecordV1>> {
+        self.flushed_store()
+            .provider_switch_lookup(session_id, switch_id, provider)
+    }
+
+    fn provider_switch_record(
+        &self,
+        session_id: &str,
+        switch_id: &str,
+    ) -> anyhow::Result<Option<ProviderSwitchRecordV1>> {
+        self.flushed_store()
+            .provider_switch_record(session_id, switch_id)
+    }
+
+    fn provider_switch_outcome(
+        &self,
+        session_id: &str,
+        switch_id: &str,
+    ) -> anyhow::Result<Option<ProviderSwitchOutcome>> {
+        self.flushed_store()
+            .provider_switch_outcome(session_id, switch_id)
+    }
+
+    fn latest_provider_switch_outcome(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<ProviderSwitchOutcome>> {
+        self.flushed_store()
+            .latest_provider_switch_outcome(session_id)
+    }
+
+    fn provider_switch_records(&self) -> anyhow::Result<Vec<ProviderSwitchRecordV1>> {
+        self.flushed_store().provider_switch_records()
+    }
+
+    fn provider_switch_command(
+        &self,
+        session_id: &str,
+        life: u64,
+        command: ProviderSwitchCommand,
+    ) -> ProviderSwitchReceipt {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::ProviderSwitch {
+            session_id: session_id.to_owned(),
+            life,
+            command: Box::new(command),
+            done,
+        });
+        ProviderSwitchReceipt(ProviderReceipt::Pending(wait))
+    }
+
+    fn subscribe_provider_switches(&self) -> Option<broadcast::Receiver<ProviderSwitchOutcome>> {
+        Some(self.persister.provider_tx.subscribe())
+    }
+
+    fn subscribe_provider_switch_invalidations(&self) -> Option<broadcast::Receiver<String>> {
+        Some(self.persister.provider_invalidations.subscribe())
+    }
+
+    fn enqueue_drain_event(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        generation: Option<u64>,
+        receipt: bool,
+        life: Option<u64>,
+        fence: Option<&ProviderSwitchFence>,
+    ) -> Option<Persisted> {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::Publish(Box::new(Publication {
+            session_id: session_id.to_owned(),
+            seq,
+            event: event.clone(),
+            attachments: Vec::new(),
+            worker_generation: generation,
+            persisted: receipt.then_some(done),
+            life,
+            provider_fence: fence.cloned(),
+        })));
+        receipt.then_some(Persisted(Receipt::Pending(wait)))
+    }
+
     fn drain_write_queue(&self) -> DrainWriteQueue<'_> {
         DrainWriteQueue(
             self.jobs
@@ -476,6 +727,7 @@ impl BroadcastSink for ChannelSink {
             worker_generation: Some(generation),
             persisted: None,
             life: None,
+            provider_fence: None,
         })));
     }
 
@@ -495,13 +747,19 @@ impl BroadcastSink for ChannelSink {
             worker_generation: Some(generation),
             persisted: Some(done),
             life: None,
+            provider_fence: None,
         })));
         Persisted(Receipt::Pending(wait))
     }
 
     fn clear_session_events(&self, session_id: &str) {
-        self.flushed_store().delete_session(session_id);
-        self.persister.control_cache.forget(session_id);
+        // Import resets share the writer order with candidate and evidence writes.
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::ClearTopic {
+            session_id: session_id.to_owned(),
+            done,
+        });
+        let _ = blocking_io(|| wait.recv());
     }
 
     /// Flushes first, so a queued error from the previous launch cannot land after this.
@@ -552,6 +810,7 @@ impl BroadcastSink for ChannelSink {
             worker_generation: None,
             persisted: Some(done),
             life: Some(life),
+            provider_fence: None,
         })));
         Persisted(Receipt::Pending(wait))
     }
@@ -580,6 +839,7 @@ impl BroadcastSink for ChannelSink {
             worker_generation: None,
             persisted: Some(done),
             life: None,
+            provider_fence: None,
         })));
         Persisted(Receipt::Pending(wait))
     }
@@ -705,6 +965,7 @@ impl Persister {
                     worker_generation,
                     persisted,
                     life,
+                    provider_fence,
                 } = *publication;
                 let fence = life.map(|life| (life, lock_retired(&self.retired_lives)));
                 if fence.as_ref().is_some_and(|(life, retired)| {
@@ -725,7 +986,13 @@ impl Persister {
                 let stored = attachments
                     .iter()
                     .all(|blob| self.event_store.record_attachment(&session_id, seq, blob))
-                    && self.publish_tagged(&session_id, seq, &event, worker_generation);
+                    && self.publish_tagged(
+                        &session_id,
+                        seq,
+                        &event,
+                        worker_generation,
+                        provider_fence.as_ref(),
+                    );
                 drop(fence);
                 if let Some(persisted) = persisted {
                     let _ = persisted.send(stored);
@@ -753,7 +1020,62 @@ impl Persister {
                     self.submit_transcript_rung(&session_id, seq);
                 }
             }
+            Job::ProviderSwitch {
+                session_id,
+                life,
+                command,
+                done,
+            } => {
+                let supersedes = matches!(*command, ProviderSwitchCommand::Bind { .. });
+                let retired = lock_retired(&self.retired_lives);
+                let result = if retired.get(&session_id).is_some_and(|&last| life <= last) {
+                    Err(anyhow::anyhow!(
+                        "provider switch belongs to a purged session"
+                    ))
+                } else {
+                    self.event_store.provider_switch_command(*command)
+                };
+                if let Ok(Some(outcome)) = &result {
+                    // A bind can also supersede an earlier operation. Wake every selected-id
+                    // follower for this session, including the superseded operation.
+                    let _ = self.provider_tx.send(outcome.clone());
+                    if supersedes {
+                        match self
+                            .event_store
+                            .provider_switch_session_records(&session_id)
+                        {
+                            Ok(records) => {
+                                for record in records {
+                                    if record.switch_id != outcome.switch_id {
+                                        let _ = self.provider_tx.send(record.outcome());
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(target: "acp.event_store", session = %session_id, %error, "read provider outcomes after commit")
+                            }
+                        }
+                    }
+                }
+                drop(retired);
+                let _ = done.send(result);
+            }
             Job::Flush(done) => {
+                let _ = done.send(());
+            }
+            Job::ClearTopic { session_id, done } => {
+                let retired = lock_retired(&self.retired_lives);
+                let deleted = self.event_store.delete_session_checked(&session_id);
+                self.control_cache.forget(&session_id);
+                match deleted {
+                    Ok(()) => {
+                        let _ = self.provider_invalidations.send(session_id);
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "acp.event_store", session = %session_id, %error, "clear session events")
+                    }
+                }
+                drop(retired);
                 let _ = done.send(());
             }
             Job::DeleteTopic {
@@ -763,21 +1085,25 @@ impl Persister {
                 done,
             } => {
                 let mut retired = lock_retired(&self.retired_lives);
-                let deleted = if checked {
-                    self.event_store.delete_session_checked(&session_id)
-                } else {
-                    self.event_store.delete_session(&session_id);
-                    Ok(())
-                };
+                let deleted = self.event_store.delete_session_checked(&session_id);
                 self.control_cache.forget(&session_id);
                 super::lock_recover(&self.launch_accounts).remove(&session_id);
                 // Retired even when the delete failed: the counter is already forgotten.
                 if let Some(life) = retired_life {
-                    let entry = retired.entry(session_id).or_default();
+                    let entry = retired.entry(session_id.clone()).or_default();
                     *entry = (*entry).max(life);
                 }
+                match &deleted {
+                    Ok(()) => {
+                        let _ = self.provider_invalidations.send(session_id);
+                    }
+                    Err(error) if !checked => {
+                        tracing::warn!(target: "acp.event_store", session = %session_id, %error, "delete session events")
+                    }
+                    Err(_) => {}
+                }
                 drop(retired);
-                let _ = done.send(deleted);
+                let _ = done.send(if checked { deleted } else { Ok(()) });
             }
             #[cfg(any(test, debug_assertions))]
             Job::Test(run) => run(),
@@ -810,6 +1136,7 @@ impl Persister {
         seq: u64,
         event: &Event,
         worker_generation: Option<u64>,
+        provider_fence: Option<&ProviderSwitchFence>,
     ) -> bool {
         let mut provenance = None;
         let inherited = match event {
@@ -859,7 +1186,27 @@ impl Persister {
                 }
                 _ => None,
             };
-            if inherited.is_some() || account.is_some() {
+            if let Some(fence) = provider_fence {
+                let recorded = if inherited.is_some() || account.is_some() {
+                    self.event_store.record_rate_limit_with_provider_context(
+                        session_id,
+                        seq,
+                        event,
+                        inherited,
+                        account.as_deref(),
+                        fence,
+                    )
+                } else {
+                    self.event_store
+                        .record_with_provider_context(session_id, seq, event, fence)
+                };
+                recorded.map(|(at, outcome)| {
+                    if let Some(outcome) = outcome {
+                        let _ = self.provider_tx.send(outcome);
+                    }
+                    at
+                })
+            } else if inherited.is_some() || account.is_some() {
                 self.event_store.record_rate_limit(
                     session_id,
                     seq,
@@ -873,8 +1220,11 @@ impl Persister {
         }) {
             Ok(at) => (event, true, Some(at)),
             // Its publisher writes it again later, so no Client needs the error.
-            Err(e) if matches!(event, Event::PromptHandoffFailed { .. }) => {
-                tracing::warn!(target: "acp.event_store", session = %session_id, seq, "failed handoff not stored: {e}");
+            Err(e)
+                if provider_fence.is_some()
+                    || matches!(event, Event::PromptHandoffFailed { .. }) =>
+            {
+                tracing::warn!(target: "acp.event_store", session = %session_id, seq, "fenced event or failed handoff not stored: {e}");
                 return false;
             }
             Err(e) => {
@@ -921,6 +1271,193 @@ mod tests {
     use super::super::test_support::channel_sink;
     use super::*;
 
+    fn admission(session_id: &str, switch_id: &str) -> ProviderSwitchCommand {
+        ProviderSwitchCommand::Admit(crate::acp::provider_switch::ProviderSwitchAdmission {
+            switch_id: switch_id.into(),
+            session_id: session_id.into(),
+            source_profile: "default".into(),
+            target_agent: "agent".into(),
+            target_provider: "provider".into(),
+            previous_native_session_id: None,
+            authorized_session_lifecycle_generation: 1,
+        })
+    }
+
+    #[test]
+    fn provider_outcome_broadcast_follows_durable_commit_and_writer_order() {
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let mut outcomes = sink.subscribe_provider_switches().unwrap();
+        let release = stall_writer(&sink);
+        let event = sink.queue_persisted_in_life("ordered", 1, &Event::ThinkingStarted, 7);
+        let outcome = sink.provider_switch_command(
+            "ordered",
+            7,
+            admission("ordered", "00000000-0000-4000-8000-000000000071"),
+        );
+        assert!(
+            outcomes.try_recv().is_err(),
+            "queued admission is not committed"
+        );
+        release.send(()).unwrap();
+        let snapshot = outcome.wait().unwrap().unwrap();
+        assert!(event.wait());
+        assert_eq!(store.highest_seq("ordered"), 1);
+        assert_eq!(outcomes.try_recv().unwrap(), snapshot);
+        assert_eq!(
+            store
+                .provider_switch_outcome("ordered", "00000000-0000-4000-8000-000000000071")
+                .unwrap(),
+            Some(snapshot)
+        );
+    }
+
+    #[test]
+    fn failed_provider_command_never_broadcasts_success() {
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let mut outcomes = sink.subscribe_provider_switches().unwrap();
+        store.hold_writer().execute_batch(
+            "CREATE TRIGGER reject_provider_admission BEFORE INSERT ON acp_provider_switch_outcomes
+             BEGIN SELECT RAISE(ABORT, 'provider admission unavailable'); END;",
+        ).unwrap();
+        let error = sink
+            .provider_switch_command(
+                "failed",
+                7,
+                admission("failed", "00000000-0000-4000-8000-000000000072"),
+            )
+            .wait()
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("provider admission unavailable"));
+        assert!(outcomes.try_recv().is_err());
+    }
+
+    #[test]
+    fn failed_fenced_event_does_not_broadcast_uncommitted_evidence() {
+        use crate::acp::{
+            provider_switch::ProviderSwitchAttachment, runner_lifecycle::RunnerIdentity,
+        };
+        let (sink, store, mut events, _tmp) = channel_sink();
+        let mut outcomes = sink.subscribe_provider_switches().unwrap();
+        let fence = ProviderSwitchFence {
+            switch_id: "switch-failed-event".into(),
+            session_id: "failed-event".into(),
+            runner: RunnerIdentity::unattested(123, 7),
+            attachment: ProviderSwitchAttachment {
+                daemon_run_id: "daemon".into(),
+                lease_epoch: 7,
+            },
+            lifecycle_generation: 1,
+        };
+        store.test_set_writes_failing(true);
+        assert!(!sink
+            .enqueue_drain_event(
+                "failed-event",
+                1,
+                &Event::AcpSessionAssigned {
+                    acp_session_id: "must-not-be-published".into()
+                },
+                Some(7),
+                true,
+                Some(7),
+                Some(&fence),
+            )
+            .unwrap()
+            .wait());
+        assert!(events.try_recv().is_err());
+        assert!(outcomes.try_recv().is_err());
+        assert_eq!(store.highest_seq("failed-event"), 0);
+    }
+
+    #[test]
+    fn purged_provider_command_cannot_resurrect_a_retired_store_life() {
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let mut outcomes = sink.subscribe_provider_switches().unwrap();
+        let release = stall_writer(&sink);
+        let admitted = sink.provider_switch_command(
+            "purged-provider",
+            7,
+            admission("purged-provider", "00000000-0000-4000-8000-000000000073"),
+        );
+        let (done, deleted) = std::sync::mpsc::sync_channel(1);
+        sink.submit(Job::DeleteTopic {
+            session_id: "purged-provider".into(),
+            retired_life: Some(7),
+            checked: true,
+            done,
+        });
+        let stale = sink.provider_switch_command(
+            "purged-provider",
+            7,
+            admission("purged-provider", "00000000-0000-4000-8000-000000000074"),
+        );
+        release.send(()).unwrap();
+        assert!(admitted.wait().unwrap().is_some());
+        deleted.recv().unwrap().unwrap();
+        assert!(stale.wait().is_err());
+        assert!(store.provider_switch_records().unwrap().is_empty());
+        assert_eq!(
+            outcomes.try_recv().unwrap().switch_id,
+            "00000000-0000-4000-8000-000000000073"
+        );
+        assert!(outcomes.try_recv().is_err());
+        // Reusing the session id with a newly allocated counter life is legitimate.
+        assert!(sink
+            .provider_switch_command(
+                "purged-provider",
+                8,
+                admission("purged-provider", "00000000-0000-4000-8000-000000000075")
+            )
+            .wait()
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn provider_invalidation_wakes_followers_only_after_topic_removal_commits() {
+        const SWITCH: &str = "00000000-0000-4000-8000-000000000076";
+        let session = "deleted-outcome";
+        for (clear, checked) in [(true, false), (false, true), (false, false)] {
+            let (sink, store, _rx, _tmp) = channel_sink();
+            sink.provider_switch_command(session, 7, admission(session, SWITCH))
+                .wait()
+                .unwrap()
+                .unwrap();
+            let mut invalidations = sink.subscribe_provider_switch_invalidations().unwrap();
+            let remove = || {
+                if clear {
+                    sink.clear_session_events(session);
+                    Ok(())
+                } else {
+                    sink.delete_session_events(session, Some(7), checked)
+                }
+            };
+            store.hold_writer().execute_batch(
+                "CREATE TRIGGER reject_provider_delete BEFORE DELETE ON acp_provider_switch_outcomes
+                 BEGIN SELECT RAISE(ABORT, 'outcome deletion unavailable'); END;",
+            ).unwrap();
+            assert_eq!(remove().is_err(), checked);
+            assert_eq!(
+                invalidations.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            );
+            assert!(store
+                .provider_switch_outcome(session, SWITCH)
+                .unwrap()
+                .is_some());
+
+            store
+                .hold_writer()
+                .execute_batch("DROP TRIGGER reject_provider_delete;")
+                .unwrap();
+            remove().unwrap();
+            assert_eq!(invalidations.try_recv().unwrap(), session);
+            assert!(store
+                .provider_switch_outcome(session, SWITCH)
+                .unwrap()
+                .is_none());
+        }
+    }
+
     /// A live frame carries the time the log stored, so a live fold and a replay agree.
     #[test]
     fn a_live_frame_carries_the_time_the_log_stored() {
@@ -955,7 +1492,7 @@ mod tests {
         let event = Event::AcpSessionAssigned {
             acp_session_id: "native-id".into(),
         };
-        let persisted = writes.enqueue(sink.as_ref(), "s-1", 1, &event, Some(7), true);
+        let persisted = writes.enqueue(sink.as_ref(), "s-1", 1, &event, Some(7), true, None, None);
         assert!(persisted.unwrap().wait());
         assert!(matches!(
             store.replay_from("s-1", 0).as_slice(),

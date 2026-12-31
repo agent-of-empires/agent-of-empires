@@ -434,6 +434,50 @@ describe("AssistantMessage group parts", () => {
   const task = start("task-1", { name: "Task", kind: "think", args_preview: '{"description":"go"}' });
   const child = (id: string) => start(id, { parent_tool_call_id: "task-1" });
 
+  const note = "The agent did not share this reply.";
+  const done = (id: string, fields: Partial<ActivityRow> = {}): ActivityRow => ({
+    id: `done-${id}`,
+    kind: "tool_complete",
+    text: "ok",
+    at,
+    toolCallId: id,
+    ...fields,
+  });
+  const show = (rows: ActivityRow[]) =>
+    render(
+      <Harness
+        messages={activityToThreadMessages([...rows, { id: "m1", kind: "message", text: "Done.", at }], false)}
+      />,
+    );
+
+  it("counts withheld replies on a folded todo group and marks the one snapshot when expanded", () => {
+    const { container } = show([
+      ...["td1", "td2", "td3"].map((id) =>
+        start(id, { kind: "other", args_preview: '{"todos":[]}', tool_presentation: { role: "todo_list" } }),
+      ),
+      done("td1"),
+      done("td2", { text: note, outputRedacted: true }),
+      done("td3"),
+    ]);
+    expect(container.textContent).toContain("1 reply withheld");
+    expect(screen.queryByText(note)).toBeNull();
+    fireEvent.click(screen.getByText("updated 3 times"));
+    expect(container.textContent).not.toContain("1 reply withheld");
+    const cards = [...container.querySelectorAll('[data-tool-id="td1"], [data-tool-id="td2"], [data-tool-id="td3"]')];
+    const [first, second, third] = cards as [Element, Element, Element];
+    expect(cards).toHaveLength(3);
+    const shown = screen.getByText(note);
+    expect(first.contains(shown)).toBe(false);
+    expect(second.compareDocumentPosition(shown) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(third.compareDocumentPosition(shown) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+  });
+
+  it.each([true, false])("an async launch shows a withheld reply (%s) and still runs", (outputRedacted) => {
+    const { container } = show([task, done("task-1", { text: note, asyncSubagent: true, outputRedacted })]);
+    expect(screen.queryAllByText(note)).toHaveLength(outputRedacted ? 1 : 0);
+    expect(container.textContent).toMatch(/running/i);
+  });
+
   it.each<[string, string, ActivityRow[]]>([
     ["tool group", TOOL_GROUP_NAME, [start("t1"), start("t2"), start("t3")]],
     ["todo group", TODO_GROUP_NAME, [todo("td1"), todo("td2"), todo("td3")]],

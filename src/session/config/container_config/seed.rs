@@ -178,6 +178,8 @@ impl NativeStateBoundary {
             let Some(root) = config.agent_config_dir_for(tool, home) else {
                 continue;
             };
+            // This inventory denies reads; it does not grant mounts or providers.
+            // A status/config identity alone does not establish a foreign root's layout.
             let mut classified = false;
             if let Some(agent) = super::resolve_executed_agent(tool, None, config) {
                 for mount in agent_config_mounts()
@@ -191,8 +193,8 @@ impl NativeStateBoundary {
             if classified {
                 continue;
             }
-            // A status-only alias declaring the active source keeps every mount of the active
-            // agent fenced there, not only the one seeding now.
+            // Keep legacy config-only aliases usable at the actual seed source.
+            // Fence every mounted layout of that agent there, not just this row.
             if super::resolve_active_agent(tool, None, config)
                 .is_some_and(|agent| agent.name == active_mount.tool_name)
                 && canonical_expected_path(&root)?
@@ -205,6 +207,7 @@ impl NativeStateBoundary {
                     self.add_root(&root, mount)?;
                 }
             } else {
+                // No proven native layout to narrow the fence to.
                 self.add_path(root);
             }
         }

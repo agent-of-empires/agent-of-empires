@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
 
-import { switchAcpProvider } from "../../lib/api";
+import { fetchProviderSwitchOutcome, SwitchResultUnknownError, switchAcpProvider } from "../../lib/api";
+import { newRandomId } from "../../lib/randomId";
 import { reportError } from "../../lib/toastBus";
 import type { AgentProviderInfo } from "../../lib/types";
 
@@ -61,11 +62,27 @@ export function useProviderSwitch(sessionId: string, providers: AgentProviderInf
       entry.canonicalMoved = false;
       publish(sessionId, entry, { ...entry.snapshot, pending: next });
       let accepted: ProviderEcho | undefined;
+      // A lost POST can be inspected without repeating a mutation under another id.
+      const switchId = newRandomId();
       try {
-        const result = await switchAcpProvider(sessionId, next);
+        const result = await switchAcpProvider(sessionId, next, switchId);
         if (!entry.canonicalMoved) accepted = { value: result.provider, from: serverProvider };
       } catch (e) {
-        reportError(e instanceof Error ? e.message : String(e));
+        if (e instanceof SwitchResultUnknownError) {
+          // This read does not own the spinner or change the selected provider. The
+          // session's latest-status stream may already be observing a newer switch.
+          const reportUnknown = () => reportError(`${e.message} Switch status id: ${switchId}.`);
+          void fetchProviderSwitchOutcome(sessionId, switchId).then((outcome) => {
+            if (
+              !outcome?.committed ||
+              (outcome.state !== "pending" && outcome.state !== "validated" && outcome.state !== "reset")
+            ) {
+              reportUnknown();
+            }
+          }, reportUnknown);
+        } else {
+          reportError(e instanceof Error ? e.message : String(e));
+        }
       } finally {
         publish(sessionId, entry, { pending: null, echo: accepted ?? entry.snapshot.echo });
       }

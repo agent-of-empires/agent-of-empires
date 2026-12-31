@@ -513,6 +513,13 @@ impl NativeAgent {
         }
     }
 
+    pub(super) fn with_definition<R>(&self, use_agent: impl FnOnce(&AgentDef) -> R) -> Option<R> {
+        match self {
+            Self::Builtin(agent) => Some(use_agent(agent)),
+            Self::Declared(agent) => agent.with_definition(use_agent),
+        }
+    }
+
     pub(super) fn capture_spec(&self) -> Option<crate::agents::SessionCaptureSpec> {
         match self {
             Self::Builtin(agent) => agent.session_support.and_then(|support| support.capture),
@@ -2374,8 +2381,10 @@ impl Instance {
         let sidecar_backend =
             capture_backend == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar);
         // The per-agent namespace dispatch below has no entry for a plugin-provided
-        // tool, so a sidecar without a store skips it.
-        let storeless_sidecar = sidecar_backend && agent.native_store.is_none();
+        // tool, so a sidecar without a store skips it. OpenCode keeps its native
+        // database and configuration routing.
+        let storeless_sidecar =
+            sidecar_backend && agent.native_store.is_none() && agent.name != "opencode";
         let mut roots = if omp_backend || storeless_sidecar {
             Vec::new()
         } else if let Some(store) = agent.native_store {
@@ -2728,7 +2737,10 @@ impl Instance {
             } else {
                 self.selected_agent_args()
             };
-            let options = super::OmpCliCaptureOptions::parse(&args, &self.declared_options())?;
+            let options = super::OmpCliCaptureOptions::parse(
+                &args,
+                &self.startup_turns().unwrap_or_default(),
+            )?;
             if let Some(declared) = &declared {
                 let directory = inputs.canonical_path(declared)?;
                 inputs.environment.insert(
@@ -3075,7 +3087,7 @@ impl Instance {
 
     /// Host paths compare by local filesystem identity. Paths in every other
     /// filesystem domain compare as pure lexical paths.
-    pub(super) fn paths_match(
+    pub(crate) fn paths_match(
         left: &std::path::Path,
         right: &std::path::Path,
         filesystem: &str,
@@ -3218,13 +3230,6 @@ impl Instance {
     }
 }
 
-/// Whether a managed agent reads a bare word as a turn: its argv grammar is OMP's.
-/// Session launch filtering and managed validation share this so a launch is validated under
-/// one grammar and rewritten under the same one.
-pub(super) fn follows_omp_argv_contract(agent: &AgentDef<'_>) -> bool {
-    agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::Omp)
-}
-
 /// The resume contract a recorded binding answers to: whether its identity
 /// declares resume, and the capture backend that identity names. `plugin_launch`
 /// says a declaration, not the built-in identity, produced the binding.
@@ -3275,6 +3280,14 @@ pub(super) fn validate_managed_arguments(
     use crate::agents::SessionCaptureBackend as Backend;
     let backend = agent.argv_grammar();
     let argv = agent.managed_argv_table();
+    let resume_subcommand =
+        agent
+            .session_support
+            .as_ref()
+            .and_then(|support| match support.resume {
+                crate::agents::ResumeStrategy::Subcommand(command) => Some(command),
+                _ => None,
+            });
     let mut index = 0;
     let mut session_dir = None;
     while index < words.len() {
@@ -3366,10 +3379,13 @@ pub(super) fn validate_managed_arguments(
             || (index == 0 && agent.launch_subcommand == Some(word.as_str()))
         {
         } else if !word.starts_with('-')
-            && index + 1 == words.len()
-            && matches!(backend, Some(Backend::Claude | Backend::Codex))
+            && (agent.startup_turns.is_some()
+                || (index + 1 == words.len()
+                    && matches!(backend, Some(Backend::Claude | Backend::Codex))))
         {
-            if argv.forbidden_subcommands.contains(&word.as_str()) {
+            if argv.forbidden_subcommands.contains(&word.as_str())
+                || resume_subcommand == Some(word.as_str())
+            {
                 return Err(name_refused_selector(
                     agent,
                     anyhow::anyhow!(
@@ -5713,6 +5729,80 @@ sandbox = "unsupported"
                 "{arguments}"
             );
         }
+    }
+
+    #[test]
+    fn a_declared_startup_turn_admits_bare_words_but_still_refuses_forbidden_subcommands() {
+        let agent = declared_fixture(
+            "example-helper",
+            r#"
+id = "acme.turns"
+name = "Turns"
+version = "1.0.0"
+api_version = 75
+[[agent_integrations]]
+tool = "example-helper"
+command = "example-helper"
+[agent_integrations.launch.startup_turns]
+switches = ["--yolo"]
+[agent_integrations.launch.managed_argv]
+value_options = ["--model"]
+forbidden_subcommands = ["resume"]
+"#,
+        );
+        agent
+            .with_definition(|agent| {
+                for (arguments, allowed) in [
+                    ("'hello' --model sonnet", true),
+                    ("--model sonnet 'hello'", true),
+                    ("resume", false),
+                ] {
+                    let words = shell_words::split(arguments).unwrap();
+                    assert_eq!(
+                        validate_managed_arguments(agent, &words).is_ok(),
+                        allowed,
+                        "{arguments}"
+                    );
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_declared_startup_turn_refuses_the_declared_resume_subcommand() {
+        let agent = declared_fixture(
+            "example-helper",
+            r#"
+id = "acme.resume"
+name = "Resume"
+version = "1.0.0"
+api_version = 75
+[[agent_integrations]]
+tool = "example-helper"
+command = "example-helper"
+[agent_integrations.launch.startup_turns]
+switches = ["--yolo"]
+[agent_integrations.launch.resume]
+kind = "subcommand"
+command = "resume"
+"#,
+        );
+        agent
+            .with_definition(|agent| {
+                for (arguments, allowed) in [
+                    ("'hello'", true),
+                    ("resume other-id", false),
+                    ("resume", false),
+                ] {
+                    let words = shell_words::split(arguments).unwrap();
+                    assert_eq!(
+                        validate_managed_arguments(agent, &words).is_ok(),
+                        allowed,
+                        "{arguments}"
+                    );
+                }
+            })
+            .unwrap();
     }
 
     #[test]

@@ -1464,6 +1464,7 @@ mod tests {
             Event::Stopped {
                 reason: "prompt_complete".into(),
                 initiator: None,
+                prompt_response: None,
             },
             Event::AgentMessageChunk {
                 text: "woken".into(),
@@ -1531,6 +1532,7 @@ mod tests {
                 &Event::Stopped {
                     reason: "agent_idle".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             )
             .unwrap();

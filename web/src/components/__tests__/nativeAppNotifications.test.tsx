@@ -37,7 +37,11 @@ it.each([
       <NotificationSettings />
     </MemoryRouter>,
   );
-  await screen.findByText(app ? "The app can't send notifications yet." : /^Push notifications .* installed app/);
+  await screen.findByText(
+    app
+      ? "This version of the app has no notifications. Update the app to get them."
+      : /^Push notifications .* installed app/,
+  );
   if (!app) await screen.findByRole("region", { name: "Get notifications on this device" });
   expect(screen.queryByRole("region") === null, "no banner").toBe(app);
   expect(screen.queryByText(/^How to install/) === null, "no steps").toBe(app);

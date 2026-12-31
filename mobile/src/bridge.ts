@@ -1,16 +1,23 @@
 import type { KeyboardState } from "./keyboard.ts";
+import { PUSH_CALLS, type PushCall } from "./pushCalls.ts";
 import { countWaiting } from "./sessions.ts";
+import { readSpeechRequest, type SpeechRequest } from "./speech.ts";
+import type { SizeStep } from "./size.ts";
+import { speechScript } from "./speechPage.ts";
+import type { PageTheme } from "./sharedTheme.ts";
 import { PAGE_COLORS, readLook, type Look } from "./theme.ts";
+import { themeScript } from "./themePage.ts";
 
 /**
- * Runs in the dashboard before its own code and listens to what it reads and says anyway. It sends no request itself,
- * so it needs no credential and cannot count toward the Daemon's sign-in lockout. It also gives the page `window.aoeApp`
- * (web/src/lib/phoneApp.ts), through which the dashboard's own switcher opens the app's list.
+ * Runs in the dashboard before its own code and listens to what it reads and says anyway. Speech for another server
+ * (speech.ts) and the list of themes are all it asks for itself, and only on a page that is signed in, so it does not
+ * count toward the Daemon's sign-in lockout. It also gives the page `window.aoeApp` (web/src/lib/phoneApp.ts), through which the
+ * dashboard's own switcher opens the app's list.
  *
  * `key` stays inside this closure. Every frame of the page can reach the message handler, plugin pages too, so a
  * message without it is dropped.
  */
-export function bridgeScript(key: string, serverName: string): string {
+export function bridgeScript(key: string, serverName: string, theme: PageTheme | null, push = false): string {
   return `(function () {
   var original = window.fetch;
   var last = "";
@@ -69,30 +76,42 @@ export function bridgeScript(key: string, serverName: string): string {
   window.aoeApp = {
     serverName: ${JSON.stringify(serverName)},
     openServers: function () { post({ kind: "open-servers" }); },
-    hasSwitcher: function () { switcher = true; post({ kind: "switcher", shown: true }); },
-    pageIs: pageIs
+    hasSwitcher: function () { switcher = true; post({ kind: "switcher" }); },
+    pageIs: pageIs,
+    setCount: function (badge, badgeAt) { post({ kind: "count", badge: badge, badgeAt: badgeAt }); }
   };
   // For unsavedScript.
-  window.aoeAppUnsaved = function (unsaved) { post({ kind: "unsaved", unsaved: unsaved }); };
+  window.aoeAppUnsaved = function (id, unsaved) { post({ kind: "unsaved", id: id, unsaved: unsaved }); };
+  // For goScript.
+  window.aoeAppWent = function (id) { post({ kind: "went", id: id }); };
+  ${speechScript}
+  ${themeScript(theme)}
+  ${push ? pushScript : ""}
+  // The pages behind stay loaded, and for WebKit visible and in focus. aoe holds back notifications of what is looked at
+  // (web/src/hooks/useDashboardPresence.ts).
+  var front = false;
+  document.hasFocus = function () { return front; };
+  window.aoeAppFront = function (now) {
+    if (now === front) return;
+    front = now;
+    window.dispatchEvent(new Event(now ? "focus" : "blur"));
+  };
   // A page that loads again is neither signed in nor signed out, and has no switcher, until it says so.
+  post({ kind: "connecting" });
   var switcher = false;
   var other = false;
-  function begin() {
-    post({ kind: "connecting" });
-    post({ kind: "switcher", shown: switcher });
-    if (other) post({ kind: "other" });
-  }
-  begin();
-  // Only the dashboard has this script.
-  document.addEventListener("DOMContentLoaded", function () {
-    other = !document.querySelector('script[src="/theme-bootstrap.js"]');
-    if (other) post({ kind: "other" });
-  });
   // Back from another document the page can go on where it was, without running this again.
   window.addEventListener("pageshow", function (event) {
     if (!event.persisted) return;
-    begin();
+    post({ kind: "connecting" });
+    if (switcher) post({ kind: "switcher" });
+    if (other) post({ kind: "other" });
     if (last) post(JSON.parse(last));
+  });
+  // A proxy's sign-in never says anything, and must not wait for it. Only the dashboard has this script.
+  document.addEventListener("DOMContentLoaded", function () {
+    other = !document.querySelector('script[src="/theme-bootstrap.js"]');
+    if (other) post({ kind: "other" });
   });
   // The document, since its root element may not be there yet.
   new MutationObserver(function () {
@@ -103,7 +122,7 @@ export function bridgeScript(key: string, serverName: string): string {
     for (var color in names) {
       colors[color] = names[color].map(function (name) { return style.getPropertyValue(name).trim(); }).filter(Boolean)[0];
     }
-    post({ kind: "look", light: root.dataset.themeAppearance === "light", colors: colors });
+    post({ kind: "look", own: !appTheme, light: root.dataset.themeAppearance === "light", colors: colors });
   }).observe(document, { subtree: true, attributes: true, attributeFilter: ["data-theme-appearance"] });
   // The dashboard opens a file in a new tab that is empty at first (web/src/lib/openInNewTab.ts). What it asks for next
   // is the file, and only that request has its name. It goes along with the blob to its address, for saveScript.
@@ -138,11 +157,14 @@ export function bridgeScript(key: string, serverName: string): string {
   window.fetch = function (input, init) {
     var path = "";
     var method = "GET";
+    var search = "";
     try {
       var url = new URL(typeof input === "string" ? input : input.url || String(input), location.href);
-      if (url.origin === location.origin) path = url.pathname;
+      if (url.origin === location.origin) { path = url.pathname; search = url.search; }
       method = String((init && init.method) || input.method || "GET").toUpperCase();
     } catch (e) {}
+    var spoken = path.indexOf("/api/speech") === 0 ? speech(path, method, init) : null;
+    if (spoken) return spoken;
     var answer = original.apply(window, arguments);
     if (url && (opens || cut[url.href])) {
       delete cut[url.href];
@@ -169,11 +191,110 @@ export function bridgeScript(key: string, serverName: string): string {
         if (list && !(init && init.signal && init.signal.aborted)) guess(read, { kind: "unreachable" });
       });
     }
-    return answer;
+    if (appTheme && path === "/api/theme/current" && method === "GET") return coverAnswer(answer);
+    if (path !== "/api/speech" || search === "?own") return answer;
+    if (method === "GET") return withApp(answer, init && init.signal);
+    // It has its own setup now, and shows it.
+    return answer.then(function (res) { if (res.ok) lent = false; return res; });
   };
 })();
 true;`;
 }
+
+const CARD = "aoe-install-banner-dismissed";
+/** That it was the app that hid the card, and not the person. */
+const CARD_HIDDEN = "aoe-app-hid-card";
+
+/** Counts the dashboard's "Get notifications on this device" card as dismissed: its steps are for a page in Safari. */
+export const hideInstallCardScript = `try {
+  if (localStorage.getItem("${CARD}") !== "1") {
+    localStorage.setItem("${CARD}", "1");
+    localStorage.setItem("${CARD_HIDDEN}", "1");
+  }
+} catch (e) {}
+`;
+
+/** `window.aoeAppPush` (web/src/lib/pushDevice.ts). Its answers come back through `answerScript`, in this frame only. */
+const pushScript = `var asked = {};
+  var page = Math.random().toString(36).slice(2);
+  var count = 0;
+  var calls = {};
+  ${JSON.stringify(PUSH_CALLS)}.forEach(function (call) {
+    calls[call] = function () {
+      return new Promise(function (resolve, reject) {
+        // Named after this load of the page, or an answer for the one before could be taken for its own.
+        var id = page + ++count;
+        asked[id] = { resolve: resolve, reject: reject };
+        post({ kind: "push", call: call, id: id });
+      });
+    };
+  });
+  // Only a dashboard that can turn them on looks for this. Its card says how, so hideInstallCardScript steps back.
+  Object.defineProperty(window, "aoeAppPush", { get: function () {
+    try {
+      if (localStorage.getItem("${CARD_HIDDEN}")) {
+        localStorage.removeItem("${CARD_HIDDEN}");
+        localStorage.removeItem("${CARD}");
+      }
+    } catch (e) {}
+    return calls;
+  } });
+  // For signOffScript.
+  window.aoeAppSignedOff = function (gone) { post({ kind: "signed-off", gone: gone }); };
+  window.aoeAppPushAnswer = function (id, answer) {
+    var ask = asked[id];
+    if (!ask) return;
+    delete asked[id];
+    if ("error" in answer) ask.reject(new Error(answer.error));
+    else ask.resolve(answer.value);
+  };`;
+
+export const answerScript = (id: string, answer: { value: unknown } | { error: string }) =>
+  `window.aoeAppPushAnswer?.(${JSON.stringify(id)}, ${JSON.stringify(answer)}); true;`;
+
+/** Tells the page whether somebody can be looking at it. */
+export const frontScript = (front: boolean) => `if (window.aoeAppFront) window.aoeAppFront(${front}); true;`;
+
+/** Has the page tell its server to send this phone nothing more, as its own "Turn off" does. */
+export const signOffScript = (endpoint: string) => `(function () {
+  var endpoint = ${JSON.stringify(endpoint)};
+  function status(query, headers) {
+    return window.fetch("/api/push/status" + query, { headers: headers }).then(function (res) { return res.json(); });
+  }
+  window.fetch("/api/push/unsubscribe", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ endpoint: endpoint }),
+  }).then(function () {
+    // It refuses in the same way when the phone was not there any more.
+    return status("", { "X-Aoe-Push-Endpoint": endpoint });
+  }).then(function (answer) {
+    // An older aoe does not know the header.
+    return answer.subscription ? answer : status("?endpoint=" + encodeURIComponent(endpoint));
+  }).then(function (status) {
+    return !!status.subscription && status.subscription.registered === false;
+  }).catch(function () { return false; }).then(function (gone) {
+    if (window.aoeAppSignedOff) window.aoeAppSignedOff(gone);
+  });
+})();
+true;`;
+
+/** Has the dashboard go to one of its addresses by itself (web/src/lib/phoneApp.ts). When it does not, as an older one or
+ *  a sign-in page, it is asked what `unsavedScript` asks. */
+export const goScript = (link: string, id: number) => `(function () {
+  var open = new CustomEvent("aoe-app-open", { cancelable: true, detail: ${JSON.stringify(new URL(link).href)} });
+  if (window.dispatchEvent(open)) { ${unsavedScript(id)} }
+  else window.aoeAppWent(${id});
+})();
+true;`;
+
+/** Loads an address of the dashboard in a page that has loaded, as a notification of the web version does. */
+export const openScript = (link: string) => {
+  // The full address: a path that starts with two slashes names another site.
+  const to = JSON.stringify(new URL(link).href);
+  // A page of a plugin may have moved on inside while its address stayed.
+  return `if (location.href !== ${to} || location.pathname.indexOf("/plugins/") === 0) location.assign(${to}); true;`;
+};
 
 export const renameScript = (serverName: string) =>
   `if (window.aoeApp) {
@@ -199,10 +320,6 @@ export const saveScript = (url: string) => `(function () {
   link.click();
 })();
 true;`;
-
-/** Counts the dashboard's "Get notifications on this device" card as dismissed: its steps are for a page in Safari. */
-export const hideInstallCardScript =
-  'try { localStorage.setItem("aoe-install-banner-dismissed", "1"); } catch (e) {}\n';
 
 const VIEW = '[data-testid="structured-view-root"]';
 /** Holds the message box, but not the field that edits a queued message. */
@@ -323,12 +440,15 @@ true;`;
 }
 
 /** As when the page closes: the dashboard stores drafts, and objects while a change is not saved. */
-export const unsavedScript = `(function () {
+export const unsavedScript = (id: number) => `(function () {
   var leaving = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(leaving);
-  window.aoeAppUnsaved(leaving.defaultPrevented);
+  window.aoeAppUnsaved(${id}, leaving.defaultPrevented);
 })();
 true;`;
+
+/** Has the page look again at what can change outside it, as after a look at another window. */
+export const lookAgainScript = 'window.dispatchEvent(new Event("focus")); true;';
 
 export const closeKeyboardScript = "document.activeElement?.blur(); true;";
 
@@ -339,23 +459,30 @@ export type BridgeMessage =
   | { kind: "unreachable" }
   | { kind: "sessions"; waiting: number }
   | { kind: "open-servers" }
-  /** The document is no dashboard. */
+  /** Cmd + or Cmd - on a Mac (size.ts). */
+  | { kind: "size"; by: SizeStep }
+  /** The page has its own button for the list of servers. */
+  | { kind: "switcher" }
+  /** The page is no dashboard. */
   | { kind: "other" }
-  /** Whether the page has its own button for the list of servers. */
-  | { kind: "switcher"; shown: boolean }
   | { kind: "look"; look: Look }
+  | { kind: "speech"; request: SpeechRequest }
+  /** The answer to `listThemesScript`. sharedTheme.ts reads it. */
+  | { kind: "themes"; id: unknown; themes: unknown }
+  /** What came of `lendScript`. Whether it is one, speech.ts decides. */
+  | { kind: "speech-answer"; id: unknown; answer: unknown }
   /** The answer to `unsavedScript`. */
-  | { kind: "unsaved"; unsaved: boolean };
+  | { kind: "unsaved"; id: unknown; unsaved: boolean }
+  /** The dashboard goes to the address of `goScript` itself. */
+  | { kind: "went"; id: unknown }
+  | { kind: "push"; call: PushCall; id: string }
+  /** How much waits on this server, and since when by its own clock. */
+  | { kind: "count"; badge: number; badgeAt: number }
+  /** The answer to `signOffScript`: whether the server sends this phone nothing any more. */
+  | { kind: "signed-off"; gone: boolean };
 
 export function readMessage(data: string, key: string): BridgeMessage | null {
-  let message: {
-    key?: unknown;
-    kind?: unknown;
-    body?: unknown;
-    shown?: unknown;
-    unsaved?: unknown;
-    path?: unknown;
-  } | null;
+  let message: Record<string, unknown> | null;
   try {
     message = JSON.parse(data);
   } catch {
@@ -367,16 +494,39 @@ export function readMessage(data: string, key: string): BridgeMessage | null {
     case "sign-in":
     case "unreachable":
     case "open-servers":
+    case "switcher":
     case "other":
       return { kind: message.kind };
+    case "went":
+      return { kind: "went", id: message.id };
     case "unsaved":
-      return { kind: "unsaved", unsaved: message.unsaved === true };
-    case "switcher":
-      return { kind: "switcher", shown: message.shown === true };
+      return { kind: "unsaved", id: message.id, unsaved: message.unsaved === true };
+    case "size":
+      return message.by === 1 || message.by === 0 || message.by === -1 ? { kind: "size", by: message.by } : null;
     case "look": {
       const look = readLook(message);
-      return look && { kind: "look", look };
+      // Not the server's own, but the one the app has put over it.
+      return look && message.own === true ? { kind: "look", look } : null;
     }
+    case "speech": {
+      const request = readSpeechRequest(message);
+      return request && { kind: "speech", request };
+    }
+    case "themes":
+      return { kind: "themes", id: message.id, themes: message.themes };
+    case "speech-answer":
+      return { kind: "speech-answer", id: message.id, answer: message.answer };
+    case "push": {
+      const call = PUSH_CALLS.find((name) => name === message.call);
+      return call && typeof message.id === "string" ? { kind: "push", call, id: message.id } : null;
+    }
+    case "count": {
+      const { badge, badgeAt } = message;
+      const isCount = typeof badge === "number" && Number.isInteger(badge) && badge >= 0 && badge <= 9_999;
+      return isCount && typeof badgeAt === "number" && badgeAt > 0 ? { kind: "count", badge, badgeAt } : null;
+    }
+    case "signed-off":
+      return { kind: "signed-off", gone: message.gone === true };
     case "sessions": {
       const waiting = countWaiting(message.body);
       return waiting === null ? null : { kind: "sessions", waiting };

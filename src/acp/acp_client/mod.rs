@@ -64,7 +64,10 @@ pub use resolve_command::{
 pub(crate) use runner::wrap_in_scope;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
-pub(crate) use spawn::{host_environment_denyreason, provider_env_denyreason};
+pub(crate) use spawn::{
+    allowlisted_env_pairs_for, host_environment_denyreason, prepend_path_dirs,
+    provider_env_denyreason,
+};
 pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
 pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};
 
@@ -79,7 +82,7 @@ use crate::acp::terminal_handler::TerminalManager;
 use crate::daemon::PromptAttachmentKind;
 use agent_client_protocol::v1::schema::{
     AudioContent, BlobResourceContents, ContentBlock, EmbeddedResource, EmbeddedResourceResource,
-    ImageContent, McpServer, TextContent,
+    ImageContent, McpServer, TextContent, TextResourceContents,
 };
 use agent_client_protocol::ByteStreams;
 use std::collections::HashMap;
@@ -183,6 +186,8 @@ fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::A
 
 /// Resources and turn ownership survive replacement of the control connection.
 struct SessionState {
+    prompt_candidate: Arc<std::sync::Mutex<Option<crate::acp::provider_switch::PromptCandidate>>>,
+    prompt_candidate_invalidated: Arc<AtomicBool>,
     /// Roots pinned once per session. `AcpClient::spawn` and `resume` pin them
     /// before the agent runs; `verify_fs_root` rechecks the recorded root identity
     /// on every launch and reattach.
@@ -256,6 +261,8 @@ impl SessionState {
 impl Default for SessionState {
     fn default() -> Self {
         Self {
+            prompt_candidate: Arc::default(),
+            prompt_candidate_invalidated: Arc::default(),
             fs_roots: std::sync::OnceLock::new(),
             terminals: TerminalManager::new(),
             terminal_claim: Arc::new(TerminalClaim::new()),
@@ -957,7 +964,10 @@ impl AcpClient {
     /// split context or double-load a busy session. `in_flight_turn` lets the
     /// runner's cached completion finish the adopted turn, with a resume-idle
     /// fallback so the UI cannot stay "thinking".
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Adoption takes an existing session identity alongside transport and launch context"
+    )]
     pub async fn attach(
         socket_path: PathBuf,
         cwd: PathBuf,
@@ -975,8 +985,13 @@ impl AcpClient {
         degraded: bool,
         adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
         execution: Option<&agent_profiles::Execution>,
+        prompt_candidate: Option<crate::acp::provider_switch::PromptCandidate>,
     ) -> Result<Self, AcpError> {
         let state = Arc::<SessionState>::default();
+        *state
+            .prompt_candidate
+            .lock()
+            .expect("prompt candidate mutex poisoned") = prompt_candidate;
         state.pin_presentations(execution);
         let spec = ReattachSpec {
             socket_path,
@@ -1133,6 +1148,17 @@ impl AcpClient {
         original: &str,
         attachments: &[AttachmentBlob],
     ) -> Result<(), AcpError> {
+        self.send_prompt_observing(text, original, attachments, None)
+            .await
+    }
+
+    pub async fn send_prompt_observing(
+        &self,
+        text: &str,
+        original: &str,
+        attachments: &[AttachmentBlob],
+        validation_origin: Option<crate::acp::provider_switch::PromptValidationOrigin>,
+    ) -> Result<(), AcpError> {
         use base64::Engine as _;
         if self.cmd_tx.is_none() {
             return Err(AcpError::NotRunning);
@@ -1150,10 +1176,21 @@ impl AcpClient {
                 PromptAttachmentKind::Resource => {
                     // The bytes never leave the daemon; the uri only names them.
                     let uri = format!("attachment:///{}", att.id);
-                    let blob = BlobResourceContents::new(data, uri).mime_type(mime);
-                    ContentBlock::Resource(EmbeddedResource::new(
-                        EmbeddedResourceResource::BlobResourceContents(blob),
-                    ))
+                    let is_text = mime.starts_with("text/") || mime == "application/json";
+                    let text = if is_text {
+                        String::from_utf8(att.data.clone()).ok()
+                    } else {
+                        None
+                    };
+                    let contents = match text {
+                        Some(text) => EmbeddedResourceResource::TextResourceContents(
+                            TextResourceContents::new(text, uri).mime_type(mime),
+                        ),
+                        None => EmbeddedResourceResource::BlobResourceContents(
+                            BlobResourceContents::new(data, uri).mime_type(mime),
+                        ),
+                    };
+                    ContentBlock::Resource(EmbeddedResource::new(contents))
                 }
             });
         }
@@ -1165,6 +1202,7 @@ impl AcpClient {
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
             original: (original != text).then(|| original.to_string()),
             token: 0,
+            validation_origin,
         }) {
             Ok(()) => return Ok(()),
             Err(prompt) => prompt,

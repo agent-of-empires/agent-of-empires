@@ -953,8 +953,6 @@ pub async fn update_settings(
     if !body.is_object() {
         return bad_request("A settings patch must be a JSON object");
     }
-    // Session rows carry what these settings decide, such as an agent's providers.
-    let session_changed = body.get("session").is_some() || body.get("acp").is_some();
     // An explicit machine-wide save writes the whole body machine-wide, so a
     // profile-overridable field sets the inherited value on purpose. A save
     // addressed at a profile splits, and each leaf lands where a plain read of
@@ -978,10 +976,6 @@ pub async fn update_settings(
         WriteStamp::from_headers(&headers),
     )
     .await;
-    // Also after a failed later step, which can follow a layer already committed.
-    if session_changed {
-        state.runtime.request_publish();
-    }
     if unused_sessions {
         // So the list a Client reads next has the marks this setting gives. A tmux that hangs
         // doesn't hold up the answer.
@@ -1107,11 +1101,15 @@ async fn save_settings_patch(
         let patch = profile_patch.clone();
         let label = name.clone();
         let stamp = stamp.clone();
+        let publication = state.clone();
         match write
             .run(move |applied| {
                 let result = apply_profile_patch(&name, &patch);
                 if result.is_ok() {
                     record_applied(applied, stamp.as_ref(), &name, &patch);
+                    if patch.get("session").is_some() || patch.get("acp").is_some() {
+                        publication.runtime.request_publish();
+                    }
                 }
                 result
             })
@@ -1195,6 +1193,7 @@ async fn save_settings_patch(
         let recorded = machine.clone();
         let stamp = stamp.clone();
         let host = state.plugin_host.clone();
+        let publication = state.clone();
         // Its own task, so a write that lands after its handler is cancelled still applies the
         // logging filter and notifies plugins: a retry of its stamp is refused as stale.
         let landed = tokio::spawn(async move {
@@ -1203,6 +1202,9 @@ async fn save_settings_patch(
                     let result = apply_machine_patch(written);
                     if result.is_ok() {
                         record_applied(applied, stamp.as_ref(), "", &recorded);
+                        if recorded.get("session").is_some() || recorded.get("acp").is_some() {
+                            publication.runtime.request_publish();
+                        }
                         #[cfg(test)]
                         settings_write_pause(
                             &MACHINE_SETTINGS_WRITTEN,
@@ -3501,11 +3503,17 @@ pub async fn update_profile_settings(
     }
     let scope = name.clone();
     let written = body.clone();
+    let publication = state.clone();
     let result = write
         .run(move |applied| {
             let result = apply_profile_patch(&name, &written);
             if result.is_ok() {
                 record_applied(applied, stamp.as_ref(), &name, &written);
+                // The blocking write survives a disconnected HTTP request. Its
+                // committed config must wake every row subscriber regardless.
+                if written.get("session").is_some() || written.get("acp").is_some() {
+                    publication.runtime.request_publish();
+                }
             }
             result
         })
@@ -3804,6 +3812,120 @@ pub async fn set_agent_default_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cancelled_named_profile_write_republishes_its_provider_rows() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.acp.default_agent = Some("claude".into());
+        })?;
+        let mut alpha = crate::session::Instance::new("alpha", "");
+        alpha.source_profile = "alpha".into();
+        alpha.tool = "unregistered-wrapper".into();
+        alpha.view = crate::session::View::Structured;
+        let mut beta = alpha.clone();
+        beta.id = uuid::Uuid::new_v4().to_string();
+        beta.source_profile = "beta".into();
+        let state = crate::server::test_support::build_test_app_state(vec![alpha, beta]);
+        crate::session::Storage::new_unwatched("alpha")?;
+        crate::session::Storage::new_unwatched("beta")?;
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let original = state.runtime.publish(&state).await?;
+        let providers = original
+            .value
+            .contents
+            .sessions
+            .iter()
+            .find(|row| row.profile == "alpha")
+            .unwrap()
+            .acp_providers
+            .clone();
+        assert!(!providers.is_empty());
+        let mut snapshots = state.runtime.subscribe_snapshots();
+        let (entered, checked) = tokio::sync::oneshot::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        *PROFILE_PATCH_CHECKED.lock().unwrap() = Some(ProfileCommitPause {
+            profile: "alpha".into(),
+            entered,
+            resume: release,
+        });
+        let saving = state.clone();
+        let request = tokio::spawn(async move {
+            update_profile_settings(
+                State(saving),
+                axum::extract::Path("alpha".into()),
+                HeaderMap::new(),
+                None,
+                None,
+                Ok(Json(serde_json::json!({"acp": {"default_agent": "codex"}}))),
+            )
+            .await
+            .into_response()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), checked).await??;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        let publisher = tokio::spawn(crate::server::runtime::publish_loop(state.clone()));
+        resume.send(())?;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let complete = snapshots
+                    .borrow_and_update()
+                    .as_ref()
+                    .is_some_and(|snapshot| {
+                        snapshot.value.contents.sessions.iter().all(|row| {
+                            if row.profile == "alpha" {
+                                row.acp_providers != providers
+                            } else {
+                                row.acp_providers == providers
+                            }
+                        })
+                    });
+                if complete {
+                    break;
+                }
+                snapshots.changed().await.unwrap();
+            }
+        })
+        .await?;
+        let response = update_profile_settings(
+            State(state.clone()),
+            axum::extract::Path("alpha".into()),
+            HeaderMap::new(),
+            None,
+            None,
+            Ok(Json(
+                serde_json::json!({"acp": {"default_agent": "claude"}}),
+            )),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let complete = snapshots
+                    .borrow_and_update()
+                    .as_ref()
+                    .is_some_and(|snapshot| {
+                        snapshot
+                            .value
+                            .contents
+                            .sessions
+                            .iter()
+                            .all(|row| row.acp_providers == providers)
+                    });
+                if complete {
+                    break;
+                }
+                snapshots.changed().await.unwrap();
+            }
+        })
+        .await?;
+        state.shutdown.cancel();
+        publisher.await?;
+        Ok(())
+    }
 
     #[test]
     fn remote_bundles_lose_local_only_settings() {

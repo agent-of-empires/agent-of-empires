@@ -81,6 +81,92 @@ impl TurnOutcome {
     }
 }
 
+#[tokio::test]
+#[serial]
+async fn synthetic_end_turn_cannot_validate_a_real_prompt_candidate() {
+    use agent_of_empires::acp::provider_switch::{PromptValidationKind, PromptValidationOrigin};
+
+    shim_ready().expect("model-free ACP shim must be installed for this regression");
+    let _env = EnvGuard::from_pairs(&[
+        ("AOE_SILENT_ORPHAN_GRACE_MS", "300"),
+        ("AOE_SILENT_ORPHAN_FAST_GRACE_MS", "100"),
+        ("AOE_SILENT_ORPHAN_CHECK_INTERVAL_MS", "50"),
+    ]);
+    let native = "orphan-proof";
+    let (socket, _runner) =
+        spawn_runner_with_shim(native, &[("SHIM_PRESEED_SESSION_ID", native.into())]).await;
+    let mut client = AcpClient::attach(
+        socket,
+        std::env::temp_dir(),
+        vec![],
+        native.into(),
+        false,
+        AcpSessionId(native.into()),
+        None,
+        "claude".into(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("attach orphan test runner");
+    let text = "COST_THEN_SILENCE";
+    let origin = PromptValidationOrigin {
+        seq: 42,
+        kind: PromptValidationKind::User,
+    };
+    client
+        .send_prompt_observing(text, text, &[], Some(origin))
+        .await
+        .expect("dispatch real user prompt");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut started = false;
+        let mut cost_seen = false;
+        loop {
+            match client
+                .next_event()
+                .await
+                .expect("watchdog observation stream")
+            {
+                Event::ProviderPromptStarted { candidate } => {
+                    assert_eq!(candidate.origin, origin);
+                    started = true;
+                }
+                Event::UsageUpdated { usage } => cost_seen |= usage.cost.is_some(),
+                Event::ProviderPromptCompleted { .. } => {
+                    panic!("the shim never sends a raw response")
+                }
+                Event::Stopped {
+                    reason,
+                    prompt_response,
+                    ..
+                } => {
+                    assert!(
+                        started && cost_seen,
+                        "the watchdog must end a real, accounted turn"
+                    );
+                    assert_eq!(reason, "prompt_complete");
+                    assert!(
+                        prompt_response.is_none(),
+                        "synthetic EndTurn is not provider acceptance"
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("silent-orphan watchdog terminal");
+    client.shutdown().await.expect("detach orphan test client");
+}
+
 /// The genuine wedge: the adapter streams a chunk and a cost-less
 /// mid-turn `usage_update`, then goes silent without ever wrapping up.
 /// Nothing arms the fast grace, so the base grace expires and the
@@ -121,6 +207,7 @@ async fn silent_orphan_fires_when_the_turn_never_wraps_up() {
         None,
         None,
         false,
+        None,
         None,
         None,
     )
@@ -195,6 +282,7 @@ async fn silent_orphan_suppressed_during_async_agent_wait() {
         None,
         None,
         false,
+        None,
         None,
         None,
     )

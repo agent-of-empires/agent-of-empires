@@ -448,6 +448,7 @@ fn spawn_resume_idle_watchdog(
                         let event = Event::Stopped {
                             reason: "reattach_idle".into(),
                             initiator: None,
+                            prompt_response: None,
                         };
                         clear_captured_rejections(&shared.rate_limit_rejections);
                         shared.turns.end(Some(owner));
@@ -568,7 +569,10 @@ impl Session {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Fork and replay decisions use separate caller-supplied capabilities and history"
+    )]
     async fn fresh(
         &mut self,
         stored: Option<String>,
