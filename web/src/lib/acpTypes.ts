@@ -76,28 +76,34 @@ export interface DiffPreview {
   created_at: string;
 }
 
+/** Media left out of a row, and the address the dashboard reads it from. */
+type StoredMedia = {
+  stored?: { seq: number; index: number; hash: string };
+  url?: string;
+};
+
 export type ToolOutputBlock =
   | { kind: "text"; text: string }
-  | {
+  | ({
       kind: "image";
       mime_type: string;
       data?: string | null;
       uri?: string | null;
-    }
-  | { kind: "audio"; mime_type: string; data?: string | null }
+    } & StoredMedia)
+  | ({ kind: "audio"; mime_type: string; data?: string | null } & StoredMedia)
   | {
       kind: "resource_link";
       uri: string;
       name: string;
       mime_type?: string | null;
     }
-  | {
+  | ({
       kind: "resource";
       uri: string;
       mime_type?: string | null;
       text?: string | null;
       data?: string | null;
-    };
+    } & StoredMedia);
 
 export interface RateLimitInfo {
   status: string;
@@ -1309,6 +1315,12 @@ export function labelFailedHandoff(rows: ActivityRow[], { row_id, failure }: Fai
   return at === -1 ? rows : rows.with(at, { ...rows[at]!, ...handoffLabel(failure) });
 }
 
+function withMediaUrl(block: ToolOutputBlock, sessionId: string): ToolOutputBlock {
+  if (!("stored" in block) || !block.stored) return block;
+  const { seq, index, hash } = block.stored;
+  return { ...block, url: `/api/sessions/${encodeURIComponent(sessionId)}/acp/media/${seq}/${index}/${hash}` };
+}
+
 export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): ActivityRow {
   const tool: ToolCall | undefined = row.tool
     ? { ...row.tool, raw_name: row.tool.raw_name ?? row.tool.name }
@@ -1326,7 +1338,7 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
     at: row.at,
     ...(row.tool_call_id ? { toolCallId: row.tool_call_id } : {}),
     ...(tool ? { tool } : {}),
-    ...(row.output && row.output.length > 0 ? { output: row.output } : {}),
+    ...(row.output && row.output.length > 0 ? { output: row.output.map((b) => withMediaUrl(b, sessionId)) } : {}),
     ...(attachments ? { attachments } : {}),
     ...(row.origin_plugin ? { originPlugin: row.origin_plugin } : {}),
     ...(row.origin_session ? { originSession: row.origin_session } : {}),

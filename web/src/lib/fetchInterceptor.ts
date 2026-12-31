@@ -65,6 +65,9 @@ const SELF_REPORTED = new Set([
 /** The palette says itself that a plugin's page gave no answer. The address also holds what was typed. */
 const PAGE_SEARCH = /^\/api\/plugins\/[^/]+\/pages\/[^/]+\/search$/;
 
+/** A tool's image, audio or file says itself on its card that it didn't load. */
+const TOOL_MEDIA = /^\/api\/sessions\/[^/]+\/acp\/media\//;
+
 /** Actions whose every caller says itself what failed, so the general message would be a second one. A restart
  *  that stops the Daemon fails its own request, and the banner shows a refusal. */
 const SELF_REPORTED_ACTIONS =
@@ -90,7 +93,8 @@ export function installFetchErrorToasts(): void {
     const login = signIns;
     const isPageSearch = method === "GET" && PAGE_SEARCH.test(path);
     const isSelfReported =
-      isPageSearch || (method === "GET" ? SELF_REPORTED.has(path) : SELF_REPORTED_ACTIONS.test(path));
+      isPageSearch ||
+      (method === "GET" ? SELF_REPORTED.has(path) || TOOL_MEDIA.test(path) : SELF_REPORTED_ACTIONS.test(path));
     const toastFailures = isApi && !isSelfReported;
 
     // `init.headers` replaces a Request's own headers, as in fetch.

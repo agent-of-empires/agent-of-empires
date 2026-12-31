@@ -90,11 +90,13 @@ function mediaBlock(block: ToolOutputBlock): string {
       return `[${linkLabel(block.name)}](${linkDestination(block.uri)})`;
     case "resource":
       if (block.text != null) return `${codeSpan(block.uri)}\n\n${fenced(tidy(block.text))}`;
-      return block.data
+      return block.data || block.stored
         ? `[resource: ${linkLabel(block.uri)}]`
         : `[${linkLabel(block.uri)}](${linkDestination(block.uri)})`;
     case "image":
-      return !block.data && block.uri ? `![](${linkDestination(block.uri)})` : `[image: ${block.mime_type}]`;
+      return !block.data && !block.stored && block.uri
+        ? `![](${linkDestination(block.uri)})`
+        : `[image: ${block.mime_type}]`;
     case "audio":
       return `[audio: ${block.mime_type}]`;
     case "text":

@@ -30,7 +30,7 @@ type Dispatch = (action: Action) => void;
 class CursorLost extends Error {}
 
 const getReplay = (sid: string, params: string, signal?: AbortSignal): Promise<Response> =>
-  fetch(`/api/sessions/${encodeURIComponent(sid)}/acp/replay?${params}&handoffs=1`, {
+  fetch(`/api/sessions/${encodeURIComponent(sid)}/acp/replay?${params}&handoffs=1&media=0`, {
     credentials: "same-origin",
     signal,
   });

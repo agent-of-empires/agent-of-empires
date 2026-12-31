@@ -573,7 +573,7 @@ export async function fetchHomeTerminals(): Promise<number[] | null> {
   return Array.isArray(body?.running) ? body.running.filter((i): i is number => typeof i === "number") : null;
 }
 
-function fileToBase64(blob: Blob): Promise<string> {
+export function fileToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(reader.error ?? new Error("read failed"));
