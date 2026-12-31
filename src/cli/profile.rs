@@ -138,46 +138,45 @@ async fn show_profile_value(profile: &str, status_map: Option<&str>, json: bool)
     };
     let effective_profile = session::resolve_existing_profile(profile)?;
     let config = session::config::profile_config::resolve_config(&effective_profile)?;
+    let map = crate::agents::effective_status_map(&config, agent)?;
 
     if json {
-        println!("{}", status_map_json(&config, agent)?);
+        println!("{}", status_map_json(&map)?);
     } else {
-        for (event, status) in crate::agents::effective_status_map(&config, agent)? {
+        for (event, status) in map {
             println!("{} = {}", event, status.as_str());
         }
     }
     Ok(())
 }
 
-fn status_map_json(config: &session::Config, agent: &str) -> Result<String> {
-    let map = crate::agents::effective_status_map(config, agent)?;
-    Ok(serde_json::to_string_pretty(&map)?)
+fn status_map_json(
+    map: &std::collections::BTreeMap<String, crate::agents::HookStatus>,
+) -> Result<String> {
+    Ok(serde_json::to_string_pretty(map)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::status_map_json;
     use crate::agents::HookStatus;
-    use crate::session::Config;
     use std::collections::BTreeMap;
 
     #[test]
-    #[serial_test::serial]
     fn status_map_json_contract() {
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let _registry = crate::plugin::install_test_registry(Vec::new());
-        let mut config = Config::default();
-        config.agents.entry("qwen".into()).or_default().status_map = BTreeMap::from([
-            ("Stop".into(), HookStatus::Error),
-            ("SessionPaused".into(), HookStatus::Waiting),
+        let map = BTreeMap::from([
+            ("TaskStarted".into(), HookStatus::Running),
+            ("TaskFailed".into(), HookStatus::Error),
+            ("InputNeeded".into(), HookStatus::Waiting),
         ]);
         let value: serde_json::Value =
-            serde_json::from_str(&status_map_json(&config, "qwen").unwrap()).unwrap();
+            serde_json::from_str(&status_map_json(&map).unwrap()).unwrap();
         assert_eq!(
             value,
             serde_json::json!({
-                "Notification": "waiting", "PostToolUse": "running", "PreToolUse": "running",
-                "SessionPaused": "waiting", "Stop": "error", "UserPromptSubmit": "running",
+                "TaskStarted": "running",
+                "TaskFailed": "error",
+                "InputNeeded": "waiting",
             })
         );
     }

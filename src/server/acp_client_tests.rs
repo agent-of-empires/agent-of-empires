@@ -205,6 +205,12 @@ async fn every_http_client_method_reaches_the_real_router() {
         routed!(client.session_view_info(&id), SESSIONS).paths.id,
         id
     );
+    assert_eq!(
+        routed!(client.session_surfaces(&id), "/api/sessions/{id}/surfaces")
+            .structured
+            .prompt,
+        "worker"
+    );
     // With bearer-only auth the constructors are local; each returned client lists sessions.
     let daemon = client.daemon_client().await.unwrap();
     RouterReply::assert_no_reply(&mut replies, "daemon_client");
