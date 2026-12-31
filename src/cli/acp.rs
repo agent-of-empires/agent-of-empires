@@ -1470,22 +1470,10 @@ fn logs(session: Option<String>, follow: bool) -> Result<()> {
         return Ok(());
     }
     if follow {
-        use std::io::{BufRead, BufReader, Seek, SeekFrom};
-        let mut file = std::fs::File::open(&log_path)?;
-        file.seek(SeekFrom::End(0))?;
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => std::thread::sleep(std::time::Duration::from_millis(200)),
-                Ok(_) => print!("{line}"),
-                Err(e) => {
-                    eprintln!("read error: {e}");
-                    break;
-                }
-            }
-        }
+        std::process::Command::new("tail")
+            .args(["-n", "0", "-F"])
+            .arg(&log_path)
+            .status()?;
     } else {
         let content = std::fs::read_to_string(&log_path)?;
         print!("{content}");

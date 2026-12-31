@@ -9,8 +9,7 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
-use crate::logging::{RotationPolicy, SizeRotatingWriter};
-use crate::session::config::RotationKind;
+use crate::logging::SizeRotatingWriter;
 
 /// Span name carrying the session id for scope-based capture.
 pub const SESSION_SPAN: &str = "acp_session";
@@ -21,8 +20,6 @@ const TEE_TARGET: &str = "acp.tee";
 
 /// Cap on simultaneously-open per-session log files.
 const MAX_OPEN_SESSION_LOGS: usize = 64;
-const PER_SESSION_MAX_BYTES: u64 = 10 * 1024 * 1024;
-const PER_SESSION_KEEP: u8 = 2;
 
 /// Cached session id stored in a span's extensions on creation, so the
 /// per-event scope walk is a pointer chase rather than a field re-visit.
@@ -69,7 +66,7 @@ impl SessionTeeLayer {
             entry.last_used = now;
             return Some(entry.writer.clone());
         }
-        let path = crate::process::worker_registry::log_path_for(session).ok()?;
+        let writer = crate::process::worker_registry::open_log(session).ok()?;
         // At capacity: evict the oldest entry whose writer is idle
         // (`strong_count == 1`, only the cache holds it).
         if cache.map.len() >= MAX_OPEN_SESSION_LOGS {
@@ -81,12 +78,7 @@ impl SessionTeeLayer {
                 .map(|(k, _)| k.clone())?;
             cache.map.remove(&evict);
         }
-        let policy = RotationPolicy {
-            kind: RotationKind::Size,
-            max_size_bytes: PER_SESSION_MAX_BYTES,
-            keep_count: PER_SESSION_KEEP,
-        };
-        let writer = Arc::new(Mutex::new(SizeRotatingWriter::new(path, policy).ok()?));
+        let writer = Arc::new(Mutex::new(writer));
         cache.map.insert(
             session.to_string(),
             Entry {

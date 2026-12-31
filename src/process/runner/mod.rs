@@ -18,12 +18,13 @@ use crate::process::worker_registry::{self, WorkerRecord};
 use crate::util::now_secs;
 use anyhow::{anyhow, Context, Result};
 use clap::Args;
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -65,6 +66,7 @@ const FAST_EXIT_THRESHOLD: Duration = Duration::from_secs(10);
 pub(crate) const ACP_AGENT_ENV: &str = "AOE_ACP_AGENT_ENV";
 
 const STDOUT_READ_BUF: usize = 64 * 1024;
+const STDERR_PIECE_BYTES: u64 = 64 * 1024;
 
 #[derive(Args, Debug, Clone)]
 pub struct AcpRunnerArgs {
@@ -300,14 +302,9 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // Drain stderr so the child cannot block on a full pipe.
     if let Some(stderr) = agent_stderr {
         let label = args.session_id.clone();
-        let per_session_log = worker_registry::log_path_for(&args.session_id).ok();
+        let log = worker_registry::open_log(&args.session_id).ok();
         tokio::spawn(async move {
-            drain_stderr(
-                BufReader::new(stderr),
-                &label,
-                per_session_log.map(AppendLog),
-            )
-            .await;
+            drain_stderr(BufReader::new(stderr), &label, log).await;
         });
     }
 
@@ -764,12 +761,10 @@ async fn wait_for_shutdown() {
 }
 
 fn init_runner_logging(session_id: &str) -> Result<()> {
-    let per_session = worker_registry::log_path_for(session_id)?;
-    open_log_file(&per_session)?;
-    append_log_line(
-        &per_session,
-        &format!("runner.startup: structured view runner up session={session_id}"),
-    );
+    let startup = worker_log_line(&format!(
+        "runner.startup: structured view runner up session={session_id}"
+    ));
+    let _ = worker_registry::open_log(session_id)?.write_all(startup.as_bytes());
 
     let filter = crate::logging::LogConfig::from_env()
         .filter_string()
@@ -802,67 +797,40 @@ fn init_runner_logging(session_id: &str) -> Result<()> {
     Ok(())
 }
 
+fn worker_log_line(line: &str) -> String {
+    let ts =
+        crate::time::Timestamp::now().to_rfc3339_opts(crate::time::SecondsFormat::Millis, true);
+    format!("[{ts}] {line}\n")
+}
+
 async fn drain_stderr(
-    reader: impl tokio::io::AsyncBufRead + Unpin,
+    mut reader: impl AsyncBufRead + Unpin,
     session: &str,
     mut log: Option<impl std::io::Write>,
 ) {
-    let mut lines = reader.lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut buf = Vec::new();
+    let mut split = false;
+    loop {
+        buf.clear();
+        let mut piece = (&mut reader).take(STDERR_PIECE_BYTES);
+        if matches!(piece.read_until(b'\n', &mut buf).await, Ok(0) | Err(_)) {
+            break;
+        }
+        let ends_split_line = std::mem::replace(&mut split, !buf.ends_with(b"\n"));
+        if ends_split_line && matches!(buf.as_slice(), b"\n" | b"\r\n") {
+            continue;
+        }
+        let line = match buf.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            None => &buf,
+        };
+        let line = String::from_utf8_lossy(line);
         debug!(target: "acp.runner.agent.stderr", session = %session, "{line}");
         if let Some(log) = log.as_mut() {
-            let ts = crate::time::Timestamp::now()
-                .to_rfc3339_opts(crate::time::SecondsFormat::Millis, true);
-            let _ = writeln!(log, "[{ts}] agent.stderr: {line}");
+            let entry = worker_log_line(&format!("agent.stderr: {line}"));
+            let _ = log.write_all(entry.as_bytes());
         }
     }
-}
-
-struct AppendLog(PathBuf);
-
-impl std::io::Write for AppendLog {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.0)?
-            .write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn append_log_line(path: &Path, line: &str) {
-    use std::io::Write;
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    else {
-        return;
-    };
-    let ts =
-        crate::time::Timestamp::now().to_rfc3339_opts(crate::time::SecondsFormat::Millis, true);
-    let _ = writeln!(f, "[{ts}] {line}");
-}
-
-fn open_log_file(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("opening runner log {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

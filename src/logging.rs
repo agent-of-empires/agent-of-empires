@@ -704,11 +704,9 @@ pub struct SizeRotatingWriter {
     file: std::fs::File,
     policy: RotationPolicy,
     fd_inode: u64,
-    bytes_since_stat: u64,
     line_buf: Vec<u8>,
 }
 
-const STAT_TICK_BYTES: u64 = 16 * 1024;
 const MAX_BUFFERED_LINE: usize = 8 * 1024;
 
 impl SizeRotatingWriter {
@@ -722,7 +720,6 @@ impl SizeRotatingWriter {
             file,
             policy,
             fd_inode,
-            bytes_since_stat: 0,
             line_buf: Vec::with_capacity(1024),
         };
         let _ = writer.check_rotation();
@@ -747,13 +744,7 @@ impl SizeRotatingWriter {
         if line.is_empty() {
             return Ok(());
         }
-        self.bytes_since_stat = self.bytes_since_stat.saturating_add(line.len() as u64);
-        // Also stat near a small threshold so it is not overshot before the tick.
-        let tick = STAT_TICK_BYTES.min(self.policy.max_size_bytes / 4).max(1);
-        if self.bytes_since_stat >= tick || line.len() as u64 >= tick {
-            let _ = self.check_rotation();
-            self.bytes_since_stat = 0;
-        }
+        let _ = self.check_rotation();
         self.file.write_all(line)
     }
 

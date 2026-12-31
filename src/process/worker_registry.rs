@@ -10,6 +10,8 @@ use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use crate::logging::{RotationPolicy, SizeRotatingWriter};
+use crate::session::config::RotationKind;
 use crate::util::now_secs;
 
 pub use crate::process::worker::{is_pid_alive, validate_id as validate_session_id};
@@ -774,6 +776,20 @@ pub fn socket_path_for(session_id: &str) -> Result<PathBuf> {
 
 pub fn log_path_for(session_id: &str) -> Result<PathBuf> {
     crate::process::worker::log_path(&workers_dir()?, session_id)
+}
+
+const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const LOG_KEEP: u8 = 2;
+
+pub fn open_log(session_id: &str) -> Result<SizeRotatingWriter> {
+    let path = log_path_for(session_id)?;
+    let policy = RotationPolicy {
+        kind: RotationKind::Size,
+        max_size_bytes: LOG_MAX_BYTES,
+        keep_count: LOG_KEEP,
+    };
+    SizeRotatingWriter::new(path.clone(), policy)
+        .with_context(|| format!("opening worker log {}", path.display()))
 }
 
 /// Names the launch config file a proxy reads; set on the runner only.
