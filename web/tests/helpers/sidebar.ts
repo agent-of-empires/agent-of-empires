@@ -106,3 +106,8 @@ export function seedSessionsInRepo(opts: {
     }
   };
 }
+
+/** dnd-kit's own announcement of a drag, such as "Picked up draggable item" or "Dragging was cancelled". */
+export function dragStatus(page: Page, text: string) {
+  return page.locator("[id^='DndLiveRegion']").filter({ hasText: text });
+}

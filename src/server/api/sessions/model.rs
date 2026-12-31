@@ -17,7 +17,6 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
     let mut response = session_response_from_instance_with_plan(
         &agents,
         inst,
-        &crate::json_probe::Memo::default(),
         None,
         crate::daemon::AcpWorkerState::Absent,
         (None, None),
@@ -27,13 +26,13 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
     // Only a plugin profile can be shadowed by a custom agent, so only then read the config.
     let key = agent_key(inst);
     if crate::acp::agent_profiles::resolve_undeclared(key).is_none() {
-        response.agent_profile = crate::acp::agent_profiles::wire_for(
-            crate::plugin::registry(),
-            &agents,
-            key,
-            load().session(),
-            &crate::json_probe::Memo::default(),
-        );
+        response.agent_profile =
+            crate::acp::agent_profiles::to_wire(&crate::acp::agent_profiles::client_profile(
+                crate::plugin::registry(),
+                &agents,
+                key,
+                load().session(),
+            ));
     }
     response
 }
@@ -67,7 +66,6 @@ fn agent_key(inst: &Instance) -> &str {
 pub(super) fn session_response_from_instance_with_plan(
     registry: &crate::acp::AgentRegistry,
     inst: &Instance,
-    probes: &crate::json_probe::Memo,
     plan_summary: Option<PlanSummary>,
     acp_worker_state: crate::daemon::AcpWorkerState,
     (next_wakeup_at, next_wakeup_reason): (Option<String>, Option<String>),
@@ -82,13 +80,13 @@ pub(super) fn session_response_from_instance_with_plan(
     let row = SessionProjection::new(inst, &inst.source_profile);
     // Same agent resolution as `acp_agent`; callers that hold the session config apply it
     // afterwards.
-    let agent_profile_wire = crate::acp::agent_profiles::wire_for(
-        crate::plugin::registry(),
-        registry,
-        agent_key(inst),
-        &crate::session::config::SessionConfig::default(),
-        probes,
-    );
+    let agent_profile_wire =
+        crate::acp::agent_profiles::to_wire(&crate::acp::agent_profiles::client_profile(
+            crate::plugin::registry(),
+            registry,
+            agent_key(inst),
+            &crate::session::config::SessionConfig::default(),
+        ));
     let timestamp = |value: Option<Timestamp>| value.map(|t| t.to_rfc3339());
     let status = if inst
         .lifecycle_reservation
@@ -104,6 +102,7 @@ pub(super) fn session_response_from_instance_with_plan(
             != Some(crate::server::session_service::DEFERRED_RATE_LIMIT_REPLAY)
     });
     SessionResponse {
+        agent_launch_at: timestamp(inst.capture_started_at.map(Timestamp::from)),
         agent_pane: inst.agent_pane.clone(),
         auxiliary: inst.auxiliary.clone(),
         id: row.id.to_string(),
@@ -214,6 +213,7 @@ pub(super) fn session_response_from_instance_with_plan(
         acp_worker_start: None,
         pending_approvals: Vec::new(),
         rate_limit: None,
+        rate_limit_known: None,
         rate_limit_auto_resume: None,
         rate_limit_failover_to: None,
         rate_limit_pool_exhausted: None,

@@ -2,7 +2,12 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Clock, Info, Paperclip, RotateCcw, SendHorizontal, X } from "lucide-react";
 
 import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
-import type { QueuedPrompt, RejectedPrompt, SessionNotice } from "../../lib/acpTypes";
+import {
+  QUEUED_ATTACHMENTS_EXPIRED,
+  type QueuedPrompt,
+  type RejectedPrompt,
+  type SessionNotice,
+} from "../../lib/acpTypes";
 import { useAcpPrefs } from "../../lib/acpPrefs";
 import { isClearAlias } from "../../lib/agentProfile";
 import { isQueuedPromptLong, queuedStripLayout } from "./queuedPromptsLayout";
@@ -12,10 +17,14 @@ import { useIsMobileInput } from "./useComposerHooks";
 import { Tooltip } from "../Tooltip";
 import { isImeComposing } from "../../lib/ime";
 
-const AMBER_STRIP = "border-amber-900/40 bg-amber-950/20";
-const AMBER_ROW = "flex items-start gap-2 rounded-lg border border-amber-700/30 bg-amber-950/15 px-2.5 py-1.5";
-const AMBER_DISMISS =
-  "inline-flex shrink-0 items-center justify-center rounded-md border border-amber-700/40 bg-amber-900/20 p-1 text-amber-200 hover:bg-amber-900/60";
+// The amber tones only read on dark themes; light ones take the theme's warning colors.
+const AMBER_STRIP =
+  "border-amber-900/40 bg-amber-950/20 light-theme:border-status-warning/30 light-theme:bg-status-warning/10 light-theme:**:text-status-warning-text";
+const AMBER_ROW =
+  "flex items-start gap-2 rounded-lg border border-amber-700/30 bg-amber-950/15 px-2.5 py-1.5 light-theme:border-status-warning/30 light-theme:bg-transparent";
+const AMBER_BUTTON_LIGHT =
+  "light-theme:border-status-warning/40 light-theme:bg-surface-900 light-theme:hover:bg-surface-850";
+const AMBER_DISMISS = `inline-flex shrink-0 items-center justify-center rounded-md border border-amber-700/40 bg-amber-900/20 p-1 text-amber-200 hover:bg-amber-900/60 ${AMBER_BUTTON_LIGHT}`;
 
 /** Full-width strip above the composer, content aligned with the transcript column. */
 function Strip({
@@ -79,7 +88,7 @@ export function RejectedPromptsStrip({
       <ul className="flex flex-col gap-1.5">
         {rejected.map((r) => (
           <li key={r.id} className={`group ${AMBER_ROW}`}>
-            <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-500/20 text-[10px] md:text-meta font-semibold text-amber-300">
+            <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-500/20 light-theme:bg-status-warning/10 text-[10px] md:text-meta font-semibold text-amber-300">
               !
             </span>
             <div className="min-w-0 flex-1">
@@ -97,19 +106,23 @@ export function RejectedPromptsStrip({
                   ? "The agent rejected the prompt."
                   : r.reason === "mode_not_applied"
                     ? "The agent did not accept the session's mode; prompt was not sent."
-                    : "Agent was busy; prompt was not sent."}
+                    : r.reason === QUEUED_ATTACHMENTS_EXPIRED
+                      ? "Attachments expired. Attach the files again to resend this prompt."
+                      : "Agent was busy; prompt was not sent."}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => void retry(r)}
-              disabled={disabled || retrying.has(r.id)}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-700/60 bg-amber-900/30 px-2 py-1 text-[10px] md:text-meta font-mono uppercase tracking-wide text-amber-100 hover:bg-amber-900/60 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-amber-900/30"
-              aria-label="Retry rejected prompt"
-            >
-              <RotateCcw className="h-3 w-3" />
-              Retry
-            </button>
+            {r.reason !== QUEUED_ATTACHMENTS_EXPIRED ? (
+              <button
+                type="button"
+                onClick={() => void retry(r)}
+                disabled={disabled || retrying.has(r.id)}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-700/60 bg-amber-900/30 px-2 py-1 text-[10px] md:text-meta font-mono uppercase tracking-wide text-amber-100 hover:bg-amber-900/60 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-amber-900/30 ${AMBER_BUTTON_LIGHT} light-theme:disabled:hover:bg-surface-900`}
+                aria-label="Retry rejected prompt"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Retry
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => onDismiss(r.id)}
