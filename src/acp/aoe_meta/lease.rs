@@ -166,20 +166,19 @@ impl LeaseTable {
 
     /// Keeps the mark current for a frame whose lease is not taken.
     pub(crate) fn classify_untaken(&self, lease: &LeaseOp, wakeup: bool) {
+        let key = (LeaseNamespace::Explicit, lease.id.clone());
+        let held = self.held.lock().expect("lease table mutex poisoned");
+        // A lease held here keeps what it covers.
+        if held.contains_key(&key) {
+            return;
+        }
+        drop(held);
         match lease.op {
             LeaseVerb::Release => {
                 let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
                 wakeup_only.remove(&lease.id);
             }
-            LeaseVerb::Acquire if wakeup => {
-                let key = (LeaseNamespace::Explicit, lease.id.clone());
-                let open = self
-                    .held
-                    .lock()
-                    .expect("lease table mutex poisoned")
-                    .contains_key(&key);
-                self.classify(lease, wakeup, open);
-            }
+            LeaseVerb::Acquire if wakeup => self.mark_wakeup_only(&lease.id),
             _ => {}
         }
     }
@@ -258,6 +257,14 @@ mod tests {
         assert!(!t.working(200), "no deadline is restored");
         apply(&t, &renew, 200).unwrap();
         assert!(!t.holds_reset(200), "a late renewal is still wakeup-only");
+        t.classify_untaken(
+            &op("wake", LeaseKind::Task, LeaseVerb::Release, None),
+            false,
+        );
+        assert!(
+            !t.holds_reset(200),
+            "a release not taken keeps the held mark"
+        );
         let release = op("wake", LeaseKind::Task, LeaseVerb::Release, None);
         apply(&t, &release, 300).unwrap();
         apply(&t, &renew, 300).unwrap();
