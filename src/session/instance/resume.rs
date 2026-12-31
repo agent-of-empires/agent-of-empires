@@ -1548,11 +1548,7 @@ impl Instance {
                         && binding.is_known()
                 }))
         {
-            let agent = binding
-                .and_then(|binding| binding.execution.as_ref())
-                .map(|execution| execution.agent.as_str())
-                .or_else(|| self.status_agent().map(|agent| agent.name));
-            let cause = if self.is_sandboxed() && matches!(agent, Some("pi" | "omp")) {
+            let cause = if self.is_sandboxed() && self.resume_requires_transcript(binding) {
                 ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
             } else {
                 ManagedResumeCause::PreviousProbeFailed

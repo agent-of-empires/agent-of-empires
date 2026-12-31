@@ -3234,6 +3234,23 @@ impl Instance {
     }
 }
 
+fn requires_resume_transcript(backend: Option<crate::agents::SessionCaptureBackend>) -> bool {
+    use crate::agents::SessionCaptureBackend::{Omp, Pi};
+    matches!(backend, Some(Pi | Omp))
+}
+
+fn resume_contract_for_agent(
+    agent: &AgentDef<'_>,
+) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
+    (
+        agent.session_support.is_some(),
+        agent
+            .session_support
+            .and_then(|support| support.capture)
+            .map(|capture| capture.backend),
+    )
+}
+
 /// The resume contract a recorded binding answers to: whether its identity
 /// declares resume, and the capture backend that identity names. `plugin_launch`
 /// says a declaration, not the built-in identity, produced the binding.
@@ -3243,21 +3260,16 @@ fn resume_contract(
     own_tool: &str,
     declared: Option<crate::plugin::agent_integration::DeclaredAgent>,
 ) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
-    let contract = |agent: &AgentDef<'_>| {
-        (
-            agent.session_support.is_some(),
-            agent
-                .session_support
-                .and_then(|support| support.capture)
-                .map(|capture| capture.backend),
-        )
-    };
     let builtin = crate::agents::native_definition(&execution.agent);
     // A binding without a store is always a declaration's. One with a store stays with
     // the built-in reader unless a declaration that resumes its own launches made it.
     if execution.agent == own_tool {
         if let Some(answer) = declared
-            .map(|declared| declared.with_definition(contract).unwrap_or((false, None)))
+            .map(|declared| {
+                declared
+                    .with_definition(resume_contract_for_agent)
+                    .unwrap_or((false, None))
+            })
             .filter(|(resumes, _)| {
                 builtin.is_none() || execution.stores.is_empty() || (plugin_launch && *resumes)
             })
@@ -3265,7 +3277,7 @@ fn resume_contract(
             return answer;
         }
     }
-    builtin.map_or((false, None), contract)
+    builtin.map_or((false, None), resume_contract_for_agent)
 }
 
 fn name_refused_selector(agent: &AgentDef<'_>, error: anyhow::Error, word: &str) -> anyhow::Error {
@@ -3796,6 +3808,23 @@ impl Instance {
         resume_contract(execution, plugin_launch, &self.tool, self.declared_agent())
     }
 
+    pub(super) fn resume_requires_transcript(&self, binding: Option<&ConversationBinding>) -> bool {
+        // Guidance must work even when sandbox execution cannot be resolved.
+        let backend =
+            if let Some(execution) = binding.and_then(|binding| binding.execution.as_ref()) {
+                self.binding_resume_contract(execution, self.launch_declaration.is_some())
+                    .1
+            } else if let Some(declared) = self.declared_agent() {
+                declared
+                    .with_definition(resume_contract_for_agent)
+                    .and_then(|(_, backend)| backend)
+            } else {
+                self.status_agent()
+                    .and_then(|agent| resume_contract_for_agent(agent).1)
+            };
+        requires_resume_transcript(backend)
+    }
+
     pub fn asserted_resume_binding(
         &self,
         sid: &str,
@@ -3845,13 +3874,7 @@ impl Instance {
             "The plugin that launches this agent doesn't support resuming in Terminal view, so nothing was linked. To start fresh, run `aoe session set-session-id <session> \"\"`."
         );
         let mut transcript_path = None;
-        if matches!(
-            capture_backend,
-            Some(
-                crate::agents::SessionCaptureBackend::Pi
-                    | crate::agents::SessionCaptureBackend::Omp
-            )
-        ) {
+        if requires_resume_transcript(capture_backend) {
             let file = store.context("recovery requires --store with the exact transcript file")?;
             anyhow::ensure!(
                 file.is_absolute(),
@@ -5240,6 +5263,26 @@ sandbox = "unsupported"
         assert!(instance
             .asserted_resume_binding(sid, Some(&transcript))
             .is_err());
+
+        instance.agent_session_id = Some(sid.into());
+        instance.resume_probe_failed_sid = Some(sid.into());
+        for recorded_binding in [None, Some(binding)] {
+            instance.agent_session_binding = recorded_binding;
+            let refusal = instance
+                .check_resume_attempt(crate::session::ResumeAttemptPolicy::Allow)
+                .unwrap_err();
+            let cause = refusal
+                .downcast_ref::<crate::session::ManagedResumeRefused>()
+                .unwrap()
+                .0;
+            assert_eq!(
+                cause,
+                ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
+            );
+            assert!(!cause
+                .message()
+                .contains("set-session-id <session> <native-id>"));
+        }
     }
 
     #[cfg(unix)]
