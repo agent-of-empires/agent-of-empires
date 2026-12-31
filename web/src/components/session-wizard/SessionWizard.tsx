@@ -1337,8 +1337,7 @@ export function SessionWizard({
     const predictedView = structured && edited.useStructuredView ? "structured" : "terminal";
     // Without the profile settings, preserve the runtime the form showed so its displayed
     // permissions stay the ones the launch gets. Import and a manual view already send one.
-    const preserveUnconfirmedView =
-      !viewConfirmed && !edited.importAcpSessionId && !edited.structuredViewDirty;
+    const preserveUnconfirmedView = !viewConfirmed && !edited.importAcpSessionId && !edited.structuredViewDirty;
     // A plain form's First message goes only to a Structured session: a terminal agent's popup can swallow typed text.
     const d = showPrompt || (structured && edited.useStructuredView) ? edited : { ...edited, initialPrompt: "" };
     // A seeded default can leave the sandbox on while it is unavailable; the server would reject it.
