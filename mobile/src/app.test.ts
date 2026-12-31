@@ -180,7 +180,7 @@ test("a sent list holds no sign-in, adds nothing twice, and says what it can't a
     const sent = listLink(servers);
     return sent.ok ? sent.link : assert.fail(sent.error);
   };
-  assert.deepEqual(readList(` ${link([HOME, work, local, work])}\n`, [HOME]), {
+  assert.deepEqual(readList(` ${link([HOME, work, local, work, HOME])}\n`, [HOME]), {
     ok: true,
     add: [work],
     known: [HOME],
@@ -564,15 +564,25 @@ test("in an older dashboard an answer that is no list means unreachable, unless 
   }
 });
 
-test("the dashboard's own switcher opens the app's list, every time it is tapped", () => {
+test("the dashboard's own switcher and Settings open the app's, every time they are tapped", () => {
   const { sent, first, renamed, app, context } = page(async () => new Response());
   assert.deepEqual(first, [{ kind: "connecting" }, { kind: "look", look: LIGHT }]);
   app.hasSwitcher();
   app.openServers();
   app.openServers();
+  app.hasSettings(true);
+  app.openSettings();
+  app.hasSettings(false);
   assert.deepEqual(
     sent.map((text) => readMessage(text, "k")),
-    [{ kind: "switcher" }, { kind: "open-servers" }, { kind: "open-servers" }],
+    [
+      { kind: "switcher" },
+      { kind: "open-servers" },
+      { kind: "open-servers" },
+      { kind: "settings", has: true },
+      { kind: "open-settings" },
+      { kind: "settings", has: false },
+    ],
   );
   const name = '"; alert(1); "';
   vm.runInContext(renameScript(name), context);
@@ -675,6 +685,7 @@ test("a page made anew, for a scanned code, starts without Back, also when it do
 test("a page that goes on after Back says again what it is", async () => {
   const { sent, app, heard, read } = page(async () => Response.json({ sessions: [{ status: "Waiting" }] }));
   app.hasSwitcher();
+  app.hasSettings(true);
   app.pageIs("connected");
   await read("/api/sessions");
   sent.length = 0;
@@ -683,7 +694,7 @@ test("a page that goes on after Back says again what it is", async () => {
   heard.pageshow!({ persisted: true });
   assert.deepEqual(
     sent.map((text) => readMessage(text, "k")),
-    [{ kind: "connecting" }, { kind: "switcher" }, { kind: "sessions", waiting: 1 }],
+    [{ kind: "connecting" }, { kind: "switcher" }, { kind: "settings", has: true }, { kind: "sessions", waiting: 1 }],
   );
 });
 

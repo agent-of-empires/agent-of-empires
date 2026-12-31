@@ -7,7 +7,7 @@ A session manager for AI coding agents. It runs many agents in parallel, each in
 ### Sessions
 
 **Session**:
-One managed agent run together with its saved state: title, project, status, view, flags. The unit the user creates, attaches to, trashes and restores.
+One managed agent run together with its saved state: title, project, status, runtime, flags. The unit the user creates, attaches to, trashes and restores.
 _Avoid_: Instance, agent session
 
 **tmux session**:

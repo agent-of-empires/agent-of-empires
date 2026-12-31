@@ -26,6 +26,10 @@ import {
 } from "./mobileComposerOptions";
 
 interface Props {
+  nativeAvailable: boolean;
+  /** No agent runs, but a message starts one, with the model and effort picked until then. */
+  asleep?: boolean;
+  focusAfterModeWithdrawal: () => void;
   sessionId: string;
   availableModes: AcpState["availableModes"];
   currentModeId: AcpState["currentModeId"];
@@ -182,6 +186,8 @@ function ChangedLine() {
 }
 
 function RunOptionsSheet({
+  nativeAvailable,
+  asleep,
   rows,
   baseline,
   pendingConfigOption,
@@ -194,6 +200,8 @@ function RunOptionsSheet({
   sessionUsage,
   onClose,
 }: {
+  nativeAvailable: boolean;
+  asleep?: boolean;
   rows: readonly MobileOptionRow[];
   baseline: MobileOptionsBaseline;
   pendingConfigOption: Props["pendingConfigOption"];
@@ -224,7 +232,7 @@ function RunOptionsSheet({
                 role="switch"
                 aria-checked={isOn}
                 aria-label={row.name}
-                disabled={pending !== null}
+                disabled={!nativeAvailable || pending !== null}
                 data-testid={`mobile-option-toggle-${row.id}`}
                 onClick={() => void setConfigOption(row.id, isOn ? "off" : "on")}
                 className={`${MENU_OPTION_ROW} rounded-lg ${pending !== null ? "opacity-50" : ""}`}
@@ -242,6 +250,7 @@ function RunOptionsSheet({
               </button>
             );
           }
+          const locked = !!row.lockedReason || (!nativeAvailable && !asleep && row.configId !== null);
           const isExpanded = expanded === row.id;
           const listId = `mobile-option-list-${row.id}`;
           return (
@@ -251,7 +260,7 @@ function RunOptionsSheet({
                 data-testid={`mobile-option-row-${row.id}`}
                 aria-expanded={isExpanded}
                 aria-controls={listId}
-                disabled={!!row.lockedReason}
+                disabled={locked}
                 onClick={() => setExpanded(isExpanded ? null : row.id)}
                 className={`${MENU_OPTION_ROW} rounded-lg ${row.lockedReason ? "opacity-60" : ""}`}
               >
@@ -281,10 +290,10 @@ function RunOptionsSheet({
                           key={opt.value}
                           type="button"
                           aria-pressed={isCurrent}
-                          disabled={isPending || !!row.lockedReason}
+                          disabled={isPending || locked}
                           data-testid={`mobile-option-${row.id}-value-${opt.value}`}
                           onClick={() => {
-                            if (isCurrent || isPending || !!row.lockedReason) return;
+                            if (isCurrent || isPending || locked) return;
                             if (row.configId === null) void onSetProvider?.(opt.value);
                             else void setConfigOption(row.configId, opt.value);
                           }}
@@ -386,6 +395,9 @@ function RunOptionsSheet({
 }
 
 export function MobileComposerControls({
+  nativeAvailable,
+  asleep,
+  focusAfterModeWithdrawal,
   sessionId,
   availableModes,
   currentModeId,
@@ -427,6 +439,19 @@ export function MobileComposerControls({
   const [sheet, setSheet] = useState<"mode" | "options" | null>(null);
   const open = (kind: "mode" | "options") => setSheet(kind);
   const close = () => setSheet(null);
+  const optionsChip = useRef<HTMLButtonElement>(null);
+  const modeAvailable = !!channel && nativeAvailable;
+  if (sheet === "mode" && !modeAvailable) setSheet(null);
+  const modeOpen = sheet === "mode" && modeAvailable;
+  const wasModeOpen = useRef(false);
+  const restoreAfterWithdrawal = useEffectEvent(focusAfterModeWithdrawal);
+  useLayoutEffect(() => {
+    const withdrawn = wasModeOpen.current && !modeAvailable;
+    wasModeOpen.current = modeOpen;
+    if (!withdrawn || document.activeElement !== document.body) return;
+    if (optionsChip.current) optionsChip.current.focus({ preventScroll: true });
+    else restoreAfterWithdrawal();
+  }, [modeAvailable, modeOpen]);
 
   if (!channel && !showOptions) return null;
   const currentMode = channel ? (channel.modes.find((m) => m.id === channel.activeId) ?? channel.modes[0]!) : null;
@@ -437,8 +462,9 @@ export function MobileComposerControls({
         <button
           type="button"
           data-testid="composer-mode-chip"
+          disabled={!nativeAvailable}
           aria-haspopup="dialog"
-          aria-expanded={sheet === "mode"}
+          aria-expanded={modeOpen}
           title={currentMode.description || `Mode: ${currentMode.name}`}
           aria-label={`Mode: ${currentMode.name}`}
           onClick={() => open("mode")}
@@ -456,6 +482,7 @@ export function MobileComposerControls({
         <button
           type="button"
           data-testid="composer-options-chip"
+          ref={optionsChip}
           aria-haspopup="dialog"
           aria-expanded={sheet === "options"}
           aria-label={changed ? "Options, changed since you opened this" : "Options"}
@@ -472,11 +499,13 @@ export function MobileComposerControls({
           )}
         </button>
       )}
-      {sheet === "mode" && channel && (
+      {modeOpen && channel && (
         <ModeSheet sessionId={sessionId} channel={channel} onSelectConfig={setConfigOption} onClose={close} />
       )}
       {sheet === "options" && showOptions && (
         <RunOptionsSheet
+          nativeAvailable={nativeAvailable}
+          asleep={asleep}
           rows={rows}
           baseline={baseline}
           pendingConfigOption={pendingConfigOption}

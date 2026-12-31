@@ -23,6 +23,12 @@ export function findByCategory(
   return options.find((o) => o.category === category);
 }
 
+/** Whether an agent that isn't running keeps a pick of this option for its next start. */
+export function keptForNextStart(options: ConfigOptionDescriptor[], configId: string): boolean {
+  const kept = [findByCategory(options, "model"), findByCategory(options, "thought_level")];
+  return kept.some((option) => option?.id === configId);
+}
+
 /** Fast mode and Ultracode arrive as `model_config` selects with exactly on/off choices. */
 export function isModelConfigToggle(option: ConfigOptionDescriptor): boolean {
   const values = option.options.map((o) => o.value).sort();

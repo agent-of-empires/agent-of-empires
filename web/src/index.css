@@ -84,6 +84,8 @@
 
 @import "tailwindcss";
 
+@custom-variant light-theme (:root[data-theme-appearance="light"] &);
+
 /* A phone on its side, where the keyboard leaves about 170px. By width, not orientation: on Android the keyboard
    shortens the page, which can make an upright phone count as landscape. */
 @custom-variant phone-landscape (@media (pointer: coarse) and (width >= 35rem) and (height < 31.25rem));
