@@ -6734,13 +6734,18 @@ time.sleep(60)
                         .unwrap();
                 } else {
                     let path = storage.sessions_path();
-                    std::fs::remove_file(&path).unwrap();
-                    std::fs::create_dir(&path).unwrap();
+                    std::fs::remove_file(path).unwrap();
+                    std::fs::create_dir(path).unwrap();
                 }
             }
             gate.open.notify_one();
 
             let result = spawner.await.unwrap();
+            assert_eq!(sup.worker_state("s-archived").await, AcpWorkerState::Absent);
+            assert!(
+                control.signals().iter().any(|(pid, _)| *pid == 4545),
+                "the refused runner must be torn down"
+            );
             let frames = sink.frames.lock().unwrap();
             let errors: Vec<_> = frames
                 .iter()
@@ -6762,12 +6767,6 @@ time.sleep(60)
                 assert_eq!(errors.len(), 1);
                 assert!(errors[0].ends_with(&message), "{errors:?}");
             }
-            drop(frames);
-            assert_eq!(sup.worker_state("s-archived").await, AcpWorkerState::Absent);
-            assert!(
-                control.signals().iter().any(|(pid, _)| *pid == 4545),
-                "the refused runner must be torn down"
-            );
         }
     }
 
