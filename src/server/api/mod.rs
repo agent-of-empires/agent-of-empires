@@ -35,6 +35,7 @@ mod suggestions;
 pub(crate) mod suggestions_tests;
 pub(crate) mod system;
 mod telemetry;
+mod voice;
 
 pub(crate) use acp::PaneApprovals;
 pub use acp::{
@@ -160,6 +161,10 @@ pub use telemetry::{
     get_telemetry_status, post_telemetry_feature_use, post_telemetry_seen,
     post_telemetry_structured_interaction, reset_telemetry_id, set_telemetry_consent,
     TelemetryMutation,
+};
+pub use voice::{
+    delete_voice, get_voice, get_voice_session, post_voice_end, post_voice_sdp, post_voice_session,
+    put_voice, voice_call_ws,
 };
 
 /// A clone of the live instance with this id.
@@ -916,6 +921,17 @@ mod tests {
                 "put_speech",
                 "put_speech_word",
                 "transcribe_speech",
+            ],
+        ),
+        (
+            "voice.rs",
+            include_str!("voice.rs"),
+            &[
+                "delete_voice",
+                "post_voice_end",
+                "post_voice_sdp",
+                "post_voice_session",
+                "put_voice",
             ],
         ),
         (

@@ -400,6 +400,9 @@
         "auto_update_plugins": "boolean",
         "update_check_mode": "string"
       },
+      "voice": {
+        "enabled": "boolean"
+      },
       "web": {
         "auto_open_diff_pane": "boolean",
         "auto_open_plugin_panes": "boolean",
