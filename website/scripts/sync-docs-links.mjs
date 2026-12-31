@@ -1,9 +1,28 @@
-import { statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fromMarkdown } from "mdast-util-from-markdown";
 
 const GITHUB_BASE =
   "https://github.com/agent-of-empires/agent-of-empires/blob/main/";
+
+// Validate every repository doc, retaining only pages selected for publication.
+// Dirent checks deliberately skip symlinks, including symlinked directories.
+export function readDocumentation(root, urlMap) {
+  const pages = new Map();
+  function visit(directory) {
+    for (const entry of readdirSync(join(root, directory), { withFileTypes: true })) {
+      const source = `${directory}/${entry.name}`;
+      if (entry.isDirectory()) {
+        visit(source);
+      } else if (entry.isFile() && entry.name.endsWith(".md")) {
+        const content = rewriteLinks(readFileSync(join(root, source), "utf8"), source, root, urlMap);
+        if (Object.hasOwn(urlMap, source)) pages.set(source, content);
+      }
+    }
+  }
+  visit("docs");
+  return pages;
+}
 
 export function rewriteLinks(content, source, root, urlMap) {
   function resolveTarget(link) {
@@ -45,17 +64,33 @@ export function rewriteLinks(content, source, root, urlMap) {
     if (node.type === "link" || node.type === "image" || node.type === "definition") {
       const destination = destinations.get(node);
       let replacement;
+      let pathOnly = false;
       if (/^(?:\.\.\/)*assets\//.test(node.url)) {
         // Assets at any docs depth are copied to the website's /assets/ directory.
         replacement = node.url.replace(/^(?:\.\.\/)*assets\//, "/assets/");
       } else if (/\.md(?:#.*)?$/.test(node.url)) {
         const target = resolveTarget(node.url);
         if (target) {
-          replacement = `${target.websiteUrl ?? GITHUB_BASE + target.resolved}${target.anchor}`;
+          replacement = target.websiteUrl ?? GITHUB_BASE + target.resolved;
+          pathOnly = true;
         }
       }
       if (replacement !== undefined && destination) {
-        edits.push({ start: destination.start.offset, end: destination.end.offset, replacement });
+        const start = destination.start.offset;
+        let end = destination.end.offset;
+        if (pathOnly) {
+          // mdast decodes escapes and entities. Replace only the path, leaving
+          // the fragment's original source (and its Markdown escaping) intact.
+          const raw = content.slice(start, end);
+          for (const match of raw.matchAll(/\\#|&(?:#x[\da-f]+|#\d+|[a-z][a-z\d]*);|#/gi)) {
+            // Consume whole entities so a path's &#...; is not a literal #.
+            if (/^(?:\\?#|&(?:#(?:0*35|x0*23)|num);)$/i.test(match[0])) {
+              end = start + match.index;
+              break;
+            }
+          }
+        }
+        edits.push({ start, end, replacement });
       }
     } else if (node.type === "html") {
       const start = node.position.start.offset;

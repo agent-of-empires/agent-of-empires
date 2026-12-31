@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { rewriteLinks } from "./sync-docs-links.mjs";
+import { readDocumentation, rewriteLinks } from "./sync-docs-links.mjs";
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "aoe-doc-links-"));
@@ -36,6 +36,8 @@ test("rewrites existing docs while preserving anchors and non-repository URLs", 
     ['<a href="../unpublished.md#section">', '<a href="../unpublished.md#section">'],
     ['<a href="installation.html">', '<a href="installation.html">'],
     ["![Asset](../assets/image.png)", "![Asset](/assets/image.png)"],
+    ["[Published](../pub&#108;ished.md#part&amp;more)", "[Published](/docs/published/#part&amp;more)"],
+    ["[Asset](../assets/example.md#section)", "[Asset](/assets/example.md#section)"],
   ];
   for (const [input, expected] of cases) assert.equal(rewrite(input), expected);
   for (const link of [
@@ -79,6 +81,54 @@ test("rewrites only reference destinations, preserving identifiers, titles and l
     "[picture]: /assets/image.png 'Image title'",
   ].join("\n");
   assert.equal(rewrite(input), expected);
+});
+
+test("preserves raw fragments in regular, angle and reference destinations", (t) => {
+  const rewrite = fixture(t);
+  for (const fragment of [String.raw`#part\)`, String.raw`\#part\)`, "#part&amp;more", "&#35;part&amp;more", "&num;part&#41;"]) {
+    for (const [path, rewritten] of [
+      ["../published.md", "/docs/published/"],
+      ["../unpublished.md", "https://github.com/agent-of-empires/agent-of-empires/blob/main/docs/unpublished.md"],
+    ]) {
+      for (const destination of [`${path}${fragment}`, `<${path}${fragment}>`]) {
+        for (const title of ["", ' "A title"']) {
+          const expected = destination.replace(path, rewritten);
+          assert.equal(rewrite(`[Link](${destination}${title})`), `[Link](${expected}${title})`);
+          assert.equal(
+            rewrite(`[Link][id]\n\n[id]: ${destination}${title}`),
+            `[Link][id]\n\n[id]: ${expected}${title}`,
+          );
+        }
+      }
+    }
+  }
+});
+
+test("sync input rejects a missing Markdown link in an unpublished nested ADR", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "aoe-doc-tree-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "docs", "adr", "nested"), { recursive: true });
+  writeFileSync(join(root, "docs", "published.md"), "# Published\n");
+  writeFileSync(join(root, "docs", "adr", "nested", "decision.md"), "[Missing](missing.md)\n");
+  assert.throws(
+    () => readDocumentation(root, { "docs/published.md": "/docs/published/" }),
+    /Broken documentation link "missing.md" in docs\/adr\/nested\/decision\.md: docs\/adr\/nested\/missing\.md is not a file/,
+  );
+});
+
+test("sync input validates unpublished docs without publishing them or following symlinks", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "aoe-doc-tree-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "docs", "adr", "nested"), { recursive: true });
+  writeFileSync(join(root, "docs", "published.md"), "[Decision](adr/nested/decision.md)\n");
+  writeFileSync(join(root, "docs", "adr", "nested", "decision.md"), "[Published](../../published.md)\n");
+  writeFileSync(join(root, "broken.md"), "[Missing](missing.md)\n");
+  symlinkSync(join(root, "broken.md"), join(root, "docs", "linked.md"));
+  symlinkSync(join(root, "docs"), join(root, "docs", "loop"), "dir");
+  assert.deepEqual(
+    [...readDocumentation(root, { "docs/published.md": "/docs/published/" })],
+    [["docs/published.md", "[Decision](https://github.com/agent-of-empires/agent-of-empires/blob/main/docs/adr/nested/decision.md)\n"]],
+  );
 });
 
 test("ignores Markdown and HTML examples inside inline, fenced and indented code", (t) => {

@@ -11,7 +11,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
-import { rewriteLinks } from "./sync-docs-links.mjs";
+import { readDocumentation } from "./sync-docs-links.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..", "..");
@@ -347,15 +347,14 @@ function escapeYaml(str) {
 
 console.log("Syncing docs to website...");
 
+// Validate unpublished docs too, before emitting any generated pages.
+const documentation = readDocumentation(ROOT, URL_MAP);
 const fullDocs = [];
 for (const page of PAGES) {
-  const sourcePath = join(ROOT, page.source);
-  let content = readFileSync(sourcePath, "utf8");
+  let content = documentation.get(page.source);
 
   // Strip the leading # Title line (first non-empty line starting with #)
   content = content.replace(/^# .+\n\n?/, "");
-
-  content = rewriteLinks(content, page.source, ROOT, URL_MAP);
 
   // Prepend Astro frontmatter
   const layout = computeLayoutPath(page.dest);
