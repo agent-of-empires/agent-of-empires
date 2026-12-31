@@ -6072,6 +6072,8 @@ command = "resume"
     #[test]
     #[ignore = "requires npm and network; run cargo test agent_contract_sandbox_opencode_version_is_attested -- --ignored"]
     fn agent_contract_sandbox_opencode_version_is_attested() {
+        // Other tests replace PATH under this lock.
+        let _environment = crate::session::test_support::EnvGuard::read_lock();
         let binary = PathBuf::from(
             std::env::var_os("AOE_TEST_OPENCODE_BIN")
                 .expect("AOE_TEST_OPENCODE_BIN must name the sandbox's installed OpenCode binary"),

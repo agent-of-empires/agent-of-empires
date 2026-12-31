@@ -21,6 +21,8 @@ struct ContractEnvironment {
 
 impl ContractEnvironment {
     fn new(binaries: &[&'static str]) -> Self {
+        // Held from before discovery: other tests replace PATH under this lock.
+        let environment = EnvGuard::read_lock();
         let root = tempfile::tempdir().unwrap();
         let mut node =
             node::resolve("", root.path()).expect("resolve host Node before isolating HOME");
@@ -50,37 +52,38 @@ impl ContractEnvironment {
                 )
                 .collect::<Vec<_>>(),
         );
-        let mut environment = EnvGuard::unset(&[
-            "AOE_ACP_ADAPTERS_DIR",
-            "CLAUDE_CONFIG_DIR",
-            "CODEX_HOME",
-            "CODEX_SQLITE_HOME",
-            "PI_CODING_AGENT_DIR",
-            "OPENCODE_CONFIG",
-            "OPENCODE_CONFIG_DIR",
-            "OPENCODE_CONFIG_CONTENT",
-            "SSH_AUTH_SOCK",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "XAUTHORITY",
-            "NODE_OPTIONS",
-            "NODE_PATH",
-            "BASH_ENV",
-            "ENV",
-            "npm_config_userconfig",
-            "npm_config_globalconfig",
-            "npm_config_cache",
-            "npm_config_script_shell",
-            "npm_config_node_options",
-            "NPM_CONFIG_NODE_OPTIONS",
-        ])
-        .and_set("AOE_ACP_NODE", &node.path)
-        .and_set("PATH", path)
-        .and_set("NPM_CONFIG_USERCONFIG", root.path().join("user.npmrc"))
-        .and_set("NPM_CONFIG_GLOBALCONFIG", root.path().join("global.npmrc"))
-        .and_set("NPM_CONFIG_CACHE", root.path().join("npm-cache"))
-        .and_set("NPM_CONFIG_SCRIPT_SHELL", "/bin/sh");
+        let mut environment = environment
+            .and_unset(&[
+                "AOE_ACP_ADAPTERS_DIR",
+                "CLAUDE_CONFIG_DIR",
+                "CODEX_HOME",
+                "CODEX_SQLITE_HOME",
+                "PI_CODING_AGENT_DIR",
+                "OPENCODE_CONFIG",
+                "OPENCODE_CONFIG_DIR",
+                "OPENCODE_CONFIG_CONTENT",
+                "SSH_AUTH_SOCK",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XAUTHORITY",
+                "NODE_OPTIONS",
+                "NODE_PATH",
+                "BASH_ENV",
+                "ENV",
+                "npm_config_userconfig",
+                "npm_config_globalconfig",
+                "npm_config_cache",
+                "npm_config_script_shell",
+                "npm_config_node_options",
+                "NPM_CONFIG_NODE_OPTIONS",
+            ])
+            .and_set("AOE_ACP_NODE", &node.path)
+            .and_set("PATH", path)
+            .and_set("NPM_CONFIG_USERCONFIG", root.path().join("user.npmrc"))
+            .and_set("NPM_CONFIG_GLOBALCONFIG", root.path().join("global.npmrc"))
+            .and_set("NPM_CONFIG_CACHE", root.path().join("npm-cache"))
+            .and_set("NPM_CONFIG_SCRIPT_SHELL", "/bin/sh");
         for key in [
             "HOME",
             "XDG_CONFIG_HOME",

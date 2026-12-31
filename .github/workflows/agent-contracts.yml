@@ -72,6 +72,8 @@ jobs:
   latest:
     name: Latest upstream drift (advisory)
     if: inputs.latest
+    # Runs unpinned upstream code, so it must not save a cache that release jobs restore.
+    cache-mode: read
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
