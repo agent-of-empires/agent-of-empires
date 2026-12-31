@@ -148,25 +148,34 @@ describe("FilesPane", () => {
     expect(onOpenFile).toHaveBeenCalledTimes(opens ? 1 : 0);
   });
 
-  it("lets a save sent while a move is in flight settle before asking about the edits", async () => {
+  it.each([
+    ["saved, the open file follows unasked", { ok: true, status: 204, error: undefined }],
+    ["refused, it is asked about and declining keeps it", { ok: false, status: 409, error: "gone" }],
+  ])("lets a save sent while a move is in flight settle first: %s", async (_, result) => {
     editingOn();
     const moved = Promise.withResolvers<{ ok: boolean }>();
     const move = vi.spyOn(api, "moveSessionEntry").mockReturnValueOnce(moved.promise);
     const onEntryMoved = vi.fn();
     render(<FilesPane sessionId="s14" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.spyOn(window, "confirm").mockReturnValueOnce(true).mockReturnValue(false);
     const key = draft("s14", ".env");
     fireEvent.keyDown(await screen.findByRole("button", { name: ".env" }), { key: "F2" });
     fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "moved" } });
     fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
     await waitFor(() => expect(move).toHaveBeenCalled());
-    const saved = Promise.withResolvers<{ ok: boolean; status: number; error: undefined }>();
+    // Pressed on the very text agreed to be discarded.
+    const saved = Promise.withResolvers<typeof result>();
     startFileSave(key, getFileDraft(key)!, saved.promise);
     moved.resolve({ ok: true });
-    // Saved, nothing is left to lose, so the open file follows without a question about the save.
-    saved.resolve({ ok: true, status: 204, error: undefined });
-    await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", "moved"));
-    expect(window.confirm).toHaveBeenCalledTimes(1);
+    saved.resolve(result);
+    if (result.ok) await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", "moved"));
+    else
+      await waitFor(() =>
+        expect(window.confirm).toHaveBeenLastCalledWith(expect.stringContaining("did not go through")),
+      );
+    expect(window.confirm).toHaveBeenCalledTimes(result.ok ? 1 : 2);
+    expect(onEntryMoved).toHaveBeenCalledTimes(result.ok ? 1 : 0);
+    if (!result.ok) expect(getFileDraft(key)?.text).toBe("unsaved");
     setFileDraft(key, null);
   });
 

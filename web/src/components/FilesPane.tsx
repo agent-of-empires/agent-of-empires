@@ -222,14 +222,15 @@ function ProjectTree({
    * request ran, which nobody confirmed. Declining keeps them, and the editor stays on them to copy from.
    */
   const settleEdits = async (path: string, consent: FileEditsConsent) => {
-    // A save sent meanwhile settles first: its result decides whether anything is left unsaved.
-    await Promise.all(savesWithin(sessionId, path));
-    if (
-      fileEditsWithin(sessionId, path, consent) !== false &&
-      !window.confirm(`Discard unsaved file changes made in ${path} meanwhile?`)
-    ) {
-      return false;
-    }
+    // A save sent meanwhile settles first: its result decides whether anything is left unsaved. Saving after
+    // agreeing to discard is a change of mind, so a refused save is asked about even with its text unchanged.
+    const saves = await Promise.all(savesWithin(sessionId, path));
+    const question = saves.some((save) => !save.ok)
+      ? `A save in ${path} did not go through. Discard its unsaved changes?`
+      : fileEditsWithin(sessionId, path, consent) !== false
+        ? `Discard unsaved file changes made in ${path} meanwhile?`
+        : null;
+    if (question && !window.confirm(question)) return false;
     discardFileEditsWithin(sessionId, path);
     return true;
   };

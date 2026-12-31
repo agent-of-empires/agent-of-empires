@@ -142,7 +142,7 @@ export function fileEditsWithin(
 }
 
 /** The saves still running at or below `entry`. */
-export function savesWithin(sessionId: string, entry: string): Promise<unknown>[] {
+export function savesWithin(sessionId: string, entry: string): FileSave["promise"][] {
   return draftsWithin(sessionId, entry).flatMap(([key, draft]) =>
     isFileSaving(key) && draft.pendingSave ? [draft.pendingSave.promise] : [],
   );
