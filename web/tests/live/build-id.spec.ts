@@ -1,3 +1,4 @@
+import { currentWebBuildId } from "../../src/lib/webBuildId";
 import { test, expect, bootDashboard } from "../helpers/liveTest";
 
 type WatchCommit = { buildId: string; dashboardVersion: string | null };
@@ -63,6 +64,8 @@ test("served dashboard matches the daemon's web build without a stale-dashboard 
     }),
   );
   expect(entries, "hashed dashboard module entries").toHaveLength(1);
+  const parsedBuildId = await page.evaluate(currentWebBuildId, undefined);
+  expect(parsedBuildId, "dashboard parser must recognize the served entry").toBe(entries[0]);
 
   await expect(page.getByRole("button", { name: "Go to dashboard" })).toBeVisible();
   const commit = await page.waitForFunction(

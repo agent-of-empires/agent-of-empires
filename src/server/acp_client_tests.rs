@@ -544,19 +544,26 @@ async fn every_http_client_method_reaches_the_real_router() {
         let row = instances.iter().find(|row| row.id == id).unwrap();
         state.acp_supervisor.test_bind_native_scope(&lease, row);
     }
-    for (decision, expected) in [
+    use crate::acp::approvals::ApprovalDecision;
+    for (decision, option_id, expected) in [
+        (
+            ApprovalDecisionWire::Allow,
+            Some("reject-once".to_string()),
+            Some((ApprovalDecision::Allow, Some("reject-once".to_string()))),
+        ),
         (
             ApprovalDecisionWire::Deny,
-            Some((crate::acp::approvals::ApprovalDecision::Deny, None)),
+            None,
+            Some((ApprovalDecision::Deny, None)),
         ),
-        (ApprovalDecisionWire::Cancelled, None),
+        (ApprovalDecisionWire::Cancelled, None, None),
     ] {
         let answered = state
             .acp_supervisor
             .test_park_approval(&id, "nonce:with space")
             .await;
         routed!(
-            client.resolve_approval(&id, "nonce:with space", decision, None),
+            client.resolve_approval(&id, "nonce:with space", decision, option_id),
             "/api/sessions/{id}/acp/approvals/{nonce}"
         );
         assert_eq!(
