@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
+import { ElicitationBusyError, type ElicitationResolution, type UrlElicitation } from "../../lib/acpTypes";
 import { setServerDown } from "../../lib/connectionState";
 import { UrlElicitationCard } from "./UrlElicitationCard";
 
@@ -175,6 +175,10 @@ describe("UrlElicitationCard", () => {
 
   it.each([
     ["localhost", SIGN_IN],
+    ["remote.localhost", SIGN_IN],
+    ["nested.remote.localhost.", SIGN_IN],
+    ["localhost.", SIGN_IN],
+    ["127.0.0.2", SIGN_IN],
     ["remote.example.com", URL_],
   ])("keeps same-machine and ordinary link behavior on %s", async (hostname, url) => {
     locationSpy.mockReturnValue({ ...location, hostname });
@@ -182,6 +186,25 @@ describe("UrlElicitationCard", () => {
     fireEvent.click(button("Open link"));
     await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
     expect(screen.queryByLabelText("Address the browser ended up on")).toBeNull();
+  });
+
+  it("does not treat a hostname containing localhost as the reserved loopback domain", () => {
+    locationSpy.mockReturnValue({ ...location, hostname: "localhost.example.com" });
+    renderCard(SIGN_IN);
+    expect(screen.getByLabelText("Address the browser ended up on")).toBeTruthy();
+  });
+
+  it.each(["Open link", "Decline", "Cancel"])("keeps callback contention feedback for %s", async (name) => {
+    const onResolve = renderCard();
+    onResolve.mockRejectedValueOnce(
+      new ElicitationBusyError("The sign-in address is being sent. Wait, then try again."),
+    );
+    fireEvent.click(button(name));
+    await screen.findByText(/The sign-in address is being sent/);
+    expect(screen.queryByText("Could not reach the server. Try again.")).toBeNull();
+    fireEvent.click(button(name));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledTimes(2));
+    expect(openSpy).toHaveBeenCalledTimes(name === "Open link" ? 1 : 0);
   });
 
   it("keeps the existing remote warning for other loopback dashboard addresses", () => {

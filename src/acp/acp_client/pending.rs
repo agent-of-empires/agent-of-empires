@@ -45,8 +45,22 @@ pub(super) enum PendingResolver {
     Elicitation {
         elicitation: Box<Elicitation>,
         resolver: oneshot::Sender<ElicitationResolutionMessage>,
-        callback_in_flight: Arc<std::sync::atomic::AtomicBool>,
+        callback_in_flight: PendingCallback,
     },
+}
+
+/// The responder owns cancellation; an admitted delivery retains only its signal.
+/// Removing or replacing the responder must stop delivery even while HTTP waits.
+#[derive(Default)]
+pub(super) struct PendingCallback {
+    pub(super) in_flight: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) removed: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for PendingCallback {
+    fn drop(&mut self) {
+        self.removed.cancel();
+    }
 }
 
 /// Message sent over the resolver oneshot to unblock the parked
@@ -101,23 +115,18 @@ impl PendingRequestPublication {
         }
     }
 
-    pub(super) fn callback_guard(
-        &self,
-    ) -> Result<
-        (
-            crate::session::StorageFlock,
-            crate::process::worker_registry::RegistryGuard<'_>,
-        ),
-        super::AcpError,
-    > {
+    pub(super) fn check_callback_target(&self) -> Result<(), super::AcpError> {
         if !self.published_at(u64::MAX) {
             return Err(super::AcpError::UnknownNonce);
         }
-        let guard = self.try_publication_guard().map_err(decision_refusal)?;
         if self.callback.is_sandboxed() {
             return Err(super::ElicitationCallbackError::Sandbox.into());
         }
-        Ok(guard)
+        Ok(())
+    }
+
+    pub(super) async fn callback_invalid(&self) {
+        self.callback.invalidated().await;
     }
 
     pub fn event(&self) -> &Arc<crate::acp::state::Event> {
@@ -278,7 +287,7 @@ impl PendingRequestPublication {
     }
 }
 
-fn decision_refusal(error: anyhow::Error) -> super::AcpError {
+pub(super) fn decision_refusal(error: anyhow::Error) -> super::AcpError {
     if error.is::<crate::process::worker_registry::RegistryBusy>() {
         super::AcpError::RegistryBusy
     } else {
@@ -385,7 +394,7 @@ pub(super) async fn resolve_elicitation_with_callback(
     else {
         return Err(super::AcpError::UnknownNonce);
     };
-    check_callback(callback_in_flight, forwarding)?;
+    check_callback(&callback_in_flight.in_flight, forwarding)?;
     let outcome = resolution.outcome();
     let answers = match &resolution {
         ElicitationResolution::Accept { answers } => summarize_answers(elicitation, answers),
@@ -438,7 +447,7 @@ pub(super) async fn resolve_elicitation_with_callback(
     else {
         unreachable!("checked above");
     };
-    check_callback(callback_in_flight, forwarding)?;
+    check_callback(&callback_in_flight.in_flight, forwarding)?;
     let PendingResolver::Elicitation { resolver, .. } = map.remove(nonce).unwrap().resolver else {
         unreachable!("checked above");
     };

@@ -19,6 +19,7 @@ import {
   canSubmitPromptIntent,
   PROMPT_ORIGIN_HEADERS,
   SANDBOX_LOGIN_REQUIRED_CODE,
+  ElicitationBusyError,
   type AcpAttachment,
   type AcpState,
   type ApprovalDecision,
@@ -1057,29 +1058,40 @@ export function useAcpSession(
     async (nonce: string, resolution: ElicitationResolution) => {
       if (!sessionId) return;
       if (!requireNativeInput({ kind: "elicitation", nonce }, "decision")) throw new Error(NATIVE_INPUT_UNCONFIRMED);
+      const callback = resolution.action === "open_callback";
       let res: Response;
       try {
-        res = await fetch(acpUrl(sessionId, `elicitations/${encodeURIComponent(nonce)}`), jsonPost(resolution));
+        const request = jsonPost(resolution);
+        res = await fetch(
+          acpUrl(sessionId, `elicitations/${encodeURIComponent(nonce)}`),
+          callback ? { ...request, redirect: "error" } : request,
+        );
       } catch (e) {
-        dispatch({
-          kind: "error",
-          message: `Network error resolving question: ${describeError(e)}`,
-          target: { kind: "elicitation", nonce },
-        });
-        throw e;
+        const message = callback
+          ? "The address was not confirmed. The question is still open. Check your dashboard sign-in and connection, then try again."
+          : `Network error resolving question: ${describeError(e)}`;
+        dispatch({ kind: "error", message, target: { kind: "elicitation", nonce } });
+        throw callback ? new Error(message) : e;
       }
       const detail = res.ok ? "" : await safeText(res);
-      const outcome = classifyResolveResponse("elicitation", res.ok, res.status, detail, nonce);
-      if (outcome.kind === "error" && resolution.action === "open_callback") {
+      const confirmed = callback ? res.status === 204 && !res.redirected : res.ok;
+      const code = res.headers.get("AoE-Error-Code") ?? "";
+      const callbackGone = res.status === 404 && code === "pending_target_gone" && !res.redirected;
+      const outcome =
+        callback && !confirmed && !callbackGone
+          ? { kind: "error" as const, message: "The server did not confirm delivery." }
+          : classifyResolveResponse("elicitation", confirmed || (callback && callbackGone), res.status, detail, nonce);
+      const callbackBusy = res.status === 409 && code === "elicitation_callback_busy";
+      if (outcome.kind === "error" && (callback || callbackBusy)) {
         const statuses: Record<string, number> = {
           elicitation_callback_invalid: 422,
           elicitation_callback_refused: 403,
           elicitation_callback_failed: 502,
           elicitation_callback_busy: 409,
         };
-        const code = res.headers.get("AoE-Error-Code") ?? "";
-        outcome.message =
-          "The address was not confirmed. The question is still open. Check the connection and try again.";
+        outcome.message = callbackBusy
+          ? "The sign-in address is being sent. The question is still open. Wait for it to finish, then try again."
+          : "The server did not confirm delivery. The question is still open. Check your dashboard sign-in and connection, then try again.";
         if (res.status === 400 || (res.status === 422 && !code)) {
           outcome.message =
             "The server refused this sign-in address. The question is still open. Check that the dashboard and Daemon are up to date, then try again.";
@@ -1102,7 +1114,7 @@ export function useAcpSession(
         return;
       }
       dispatch({ kind: "error", message: outcome.message, target: { kind: "elicitation", nonce } });
-      throw new Error(outcome.message);
+      throw callbackBusy ? new ElicitationBusyError(outcome.message) : new Error(outcome.message);
     },
     [sessionId, requireNativeInput],
   );

@@ -55,7 +55,15 @@ test("Open link opens the URL in a new tab and accepts", async ({ page, context 
 });
 
 test.describe("remote sign-in address", () => {
-  test.use({ baseURL: `http://remote.localhost:${process.env.PLAYWRIGHT_PORT ?? "4173"}` });
+  const origin = `http://viewer.remote.invalid:${process.env.PLAYWRIGHT_PORT ?? "4173"}`;
+  test.use({ baseURL: origin });
+  test.beforeEach(async ({ context }) => {
+    await context.route(`${origin}/**`, async (route) => {
+      const upstream = new URL(route.request().url());
+      upstream.hostname = "localhost";
+      await route.fulfill({ response: await route.fetch({ url: upstream.href }) });
+    });
+  });
 
   test("keeps the card pending after opening and retries a refused address", async ({ page, context }) => {
     const redirect = "http://127.0.0.1:49152/callback";
@@ -87,10 +95,19 @@ test.describe("remote sign-in address", () => {
           headers: { "AoE-Error-Code": "elicitation_callback_invalid" },
           json: { message: "That address does not match this sign-in request. The question is still waiting." },
         });
+      } else if (submissions.length === 2) {
+        await r.fulfill({ status: 302, headers: { Location: "/synthetic-login" } });
+      } else if (submissions.length === 3) {
+        await r.fulfill({ status: 200, contentType: "text/html", body: "<title>Synthetic sign-in</title>" });
       } else {
         await r.fulfill({ status: 204 });
         mock.pushEvents([{ ElicitationResolved: { nonce: "remote-link", outcome: "Accepted" } }]);
       }
+    });
+    const loginVisits: string[] = [];
+    await page.route("**/synthetic-login", (r) => {
+      loginVisits.push(r.request().url());
+      return r.fulfill({ contentType: "text/html", body: "<title>Synthetic sign-in</title>" });
     });
     await openStructuredSession(page, mock);
     const card = page.getByRole("alertdialog", { name: "Link requested by the agent" });
@@ -107,9 +124,17 @@ test.describe("remote sign-in address", () => {
     const valid = `${redirect}?code=synthetic-code&state=synthetic-state`;
     await input.fill(valid);
     await card.getByRole("button", { name: "Send address" }).click();
+    await expect(card.getByRole("status")).toContainText("was not confirmed");
+    expect(loginVisits).toEqual([]);
+    await card.getByRole("button", { name: "Send address" }).click();
+    await expect(card.getByRole("status")).toContainText("did not confirm delivery");
+    await expect(input).toHaveValue(valid);
+    await card.getByRole("button", { name: "Send address" }).click();
     await expect(card).toHaveCount(0);
     expect(submissions).toEqual([
       { action: "open_callback", callback_url: wrong },
+      { action: "open_callback", callback_url: valid },
+      { action: "open_callback", callback_url: valid },
       { action: "open_callback", callback_url: valid },
     ]);
   });

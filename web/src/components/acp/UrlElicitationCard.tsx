@@ -3,7 +3,7 @@
 import { useCallback, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import { flushSync } from "react-dom";
 import { ExternalLink } from "lucide-react";
-import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
+import { ElicitationBusyError, type ElicitationResolution, type UrlElicitation } from "../../lib/acpTypes";
 import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
 import { openWebTab } from "../../lib/openInNewTab";
 import { INPUT } from "../../lib/surfaces";
@@ -64,8 +64,10 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const [invalid, setInvalid] = useState(false);
   const nativeSameOrigin = !!url && isNativeApp() && url.origin === window.location.origin;
   const manualConfirmation = nativeSameOrigin || blocked;
-  const remote = !["localhost", "127.0.0.1", "[::1]", "::1"].includes(window.location.hostname);
-  const pasteBack = !isLoopback(window.location.hostname) && hasLoopbackCallback(url);
+  const hostname = window.location.hostname;
+  const localName = /(^|\.)localhost\.*$/i.test(hostname);
+  const remote = !localName && !["127.0.0.1", "[::1]", "::1"].includes(hostname);
+  const pasteBack = remote && !isLoopback(hostname) && hasLoopbackCallback(url);
 
   const run = useCallback(
     async (resolution: ElicitationResolution, trigger: HTMLElement) => {
@@ -77,7 +79,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
         flushSync(() => {
           setPhase("rolled-back");
           setError(
-            resolution.action === "open_callback" && e instanceof Error
+            e instanceof Error && (resolution.action === "open_callback" || e instanceof ElicitationBusyError)
               ? e.message
               : "Could not reach the server. Try again.",
           );

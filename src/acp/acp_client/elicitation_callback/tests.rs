@@ -49,7 +49,7 @@ async fn parked(
                     },
                 }),
                 resolver: tx,
-                callback_in_flight: Arc::default(),
+                callback_in_flight: Default::default(),
             },
             publication: None,
         },
@@ -252,6 +252,7 @@ async fn callback_timeout_keeps_pending_and_blocks_competing_resolutions() {
         &callback_url,
         &[],
         Duration::from_secs(1),
+        None,
     ));
     tokio::select! { result = &mut send => panic!("completed before listener: {result:?}"), _ = seen_rx.recv() => {} }
     assert!(matches!(
@@ -287,6 +288,46 @@ async fn callback_timeout_keeps_pending_and_blocks_competing_resolutions() {
         .unwrap();
     answer.await.unwrap();
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn callback_removed_after_admission_never_connects() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect = format!("http://{}/callback", listener.local_addr().unwrap());
+    let (client, nonce, answer) = parked(&redirect).await;
+    let (entered_tx, entered) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let callback_url = callback(&redirect);
+    let delivery = forward_callback_with_timeout(
+        &client.pending_responders,
+        nonce.clone(),
+        &callback_url,
+        &[],
+        CALLBACK_TIMEOUT,
+        Some((entered_tx, released)),
+    );
+    tokio::pin!(delivery);
+    tokio::select! {
+        result = &mut delivery => panic!("delivery bypassed its pre-transmission gate: {result:?}"),
+        result = entered => result.unwrap(),
+    }
+    let removed = client
+        .pending_responders
+        .lock()
+        .await
+        .remove(&nonce)
+        .unwrap();
+    drop(removed);
+    release.send(()).unwrap();
+    assert!(matches!(delivery.await, Err(AcpError::UnknownNonce)));
+    assert!(
+        answer.await.is_err(),
+        "removal cannot manufacture an Open decision"
+    );
+    assert!(
+        futures_util::poll!(Box::pin(listener.accept())).is_pending(),
+        "removal before transmission must prevent even a TCP connection"
+    );
 }
 
 #[tokio::test]

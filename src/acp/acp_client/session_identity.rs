@@ -901,6 +901,27 @@ impl CapturedCallback {
             .map(|attempt| attempt.session_id.as_str())
     }
 
+    pub(super) async fn invalidated(&self) {
+        let Some(ingress) = self.ingress_source.upgrade() else {
+            return;
+        };
+        let Some(connection) = self.connection.upgrade() else {
+            return;
+        };
+        loop {
+            let changed = ingress.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.is_live() {
+                return;
+            }
+            tokio::select! {
+                _ = changed => {},
+                _ = connection.wait_callback_end() => return,
+            }
+        }
+    }
+
     pub(super) fn is_live(&self) -> bool {
         let Some(ingress) = self.ingress_source.upgrade() else {
             return false;

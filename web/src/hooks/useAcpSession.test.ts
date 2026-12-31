@@ -7,7 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { useCancelEscalation } from "../components/acp/useCancelEscalation";
 import { BackgroundAgentsPanel } from "../components/acp/BackgroundAgentsPanel";
 import { StopSession } from "../components/acp/subagents/StopSession";
-import { emptyAcpState, nativeInputAvailable, type SubagentRecord, type PromptAttachmentInput } from "../lib/acpTypes";
+import {
+  emptyAcpState,
+  nativeInputAvailable,
+  ElicitationBusyError,
+  type SubagentRecord,
+  type PromptAttachmentInput,
+} from "../lib/acpTypes";
 import {
   PENDING_DONE_KEY_PREFIX,
   PENDING_KEY_PREFIX,
@@ -150,7 +156,7 @@ describe("remote sign-in address", () => {
             : code === "cityhall_mode" || code === "read_only"
               ? "This dashboard cannot forward"
               : status === 500
-                ? "The address was not confirmed"
+                ? "The server did not confirm delivery"
                 : "The address was refused",
       );
     });
@@ -160,6 +166,123 @@ describe("remote sign-in address", () => {
     await act(() => result.current.resolveElicitation("link-1", resolution));
     expect(result.current.state.pendingElicitations).toEqual([]);
   });
+});
+
+describe("callback delivery confirmation", () => {
+  it.each([
+    [200, false],
+    [204, true],
+    [404, false],
+  ] as const)("keeps an unconfirmed response pending (%s, redirected=%s)", async (status, redirected) => {
+    const sid = "callback-confirmation";
+    cacheSet(sid, {
+      ...emptyAcpState(),
+      pendingElicitations: [
+        {
+          mode: "url",
+          nonce: "link",
+          message: "Sign in",
+          url: "https://identity.example/",
+          elicitation_id: "synthetic",
+          requested_at: "now",
+        },
+      ],
+    });
+    let confirmed = false;
+    calls = installAcpFakes(({ url }) => {
+      if (!url.endsWith("/elicitations/link")) return;
+      const response = confirmed
+        ? new Response(null, { status: 204 })
+        : new Response(status === 204 ? null : "<title>Sign in</title>", { status });
+      if (!confirmed) Object.defineProperty(response, "redirected", { value: redirected });
+      return response;
+    });
+    const { result } = await openSession(sid);
+    const resolution = {
+      action: "open_callback" as const,
+      callback_url: "http://127.0.0.1:49152/callback?state=synthetic&code=synthetic",
+    };
+    await act(async () => {
+      await expect(result.current.resolveElicitation("link", resolution)).rejects.toThrow("did not confirm delivery");
+    });
+    expect(result.current.state.pendingElicitations.map((e) => e.nonce)).toContain("link");
+    const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/elicitations/link"));
+    expect(request?.[1]?.redirect).toBe("error");
+    confirmed = true;
+    await act(() => result.current.resolveElicitation("link", resolution));
+    expect(result.current.state.pendingElicitations).toEqual([]);
+  });
+
+  it("removes a callback request when the Daemon confirms the pending target is gone", async () => {
+    const sid = "callback-gone";
+    cacheSet(sid, {
+      ...emptyAcpState(),
+      pendingElicitations: [
+        {
+          mode: "url",
+          nonce: "link",
+          message: "Sign in",
+          url: "https://identity.example/",
+          elicitation_id: "synthetic",
+          requested_at: "now",
+        },
+      ],
+    });
+    calls = installAcpFakes(({ url }) =>
+      url.endsWith("/elicitations/link")
+        ? new Response(null, { status: 404, headers: { "AoE-Error-Code": "pending_target_gone" } })
+        : undefined,
+    );
+    const { result } = await openSession(sid);
+    await act(() =>
+      result.current.resolveElicitation("link", {
+        action: "open_callback",
+        callback_url: "http://127.0.0.1:49152/callback?state=synthetic&code=synthetic",
+      }),
+    );
+    expect(result.current.state.pendingElicitations).toEqual([]);
+  });
+
+  it.each(["open", "decline", "cancel"] as const)(
+    "preserves the pending request when %s competes with a callback",
+    async (action) => {
+      const sid = `callback-busy-${action}`;
+      cacheSet(sid, {
+        ...emptyAcpState(),
+        pendingElicitations: [
+          {
+            mode: "url",
+            nonce: "link",
+            message: "Sign in",
+            url: "https://identity.example/",
+            elicitation_id: "synthetic",
+            requested_at: "now",
+          },
+        ],
+      });
+      let busy = true;
+      calls = installAcpFakes(({ url }) =>
+        url.endsWith("/elicitations/link")
+          ? busy
+            ? new Response(JSON.stringify({ message: "The sign-in address is being sent. Wait, then try again." }), {
+                status: 409,
+                headers: { "AoE-Error-Code": "elicitation_callback_busy" },
+              })
+            : new Response(null, { status: 204 })
+          : undefined,
+      );
+      const { result } = await openSession(sid);
+      await act(async () => {
+        await expect(result.current.resolveElicitation("link", { action })).rejects.toBeInstanceOf(
+          ElicitationBusyError,
+        );
+      });
+      expect(result.current.state.pendingElicitations.map((e) => e.nonce)).toContain("link");
+      busy = false;
+      await act(() => result.current.resolveElicitation("link", { action }));
+      expect(result.current.state.pendingElicitations).toEqual([]);
+    },
+  );
 });
 
 describe("Original decision authority", () => {

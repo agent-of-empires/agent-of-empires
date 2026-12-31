@@ -185,6 +185,23 @@ impl super::AcpClient {
         TestCommandSender(self.clone())
     }
 
+    pub async fn test_forward_elicitation_callback(
+        &self,
+        nonce: crate::acp::approvals::Nonce,
+        callback_url: &str,
+        before_send: SdkTestGate,
+    ) -> Result<(), super::AcpError> {
+        super::elicitation_callback::forward_callback_with_timeout(
+            &self.pending_responders,
+            nonce,
+            callback_url,
+            &[],
+            std::time::Duration::from_secs(5),
+            Some(before_send),
+        )
+        .await
+    }
+
     pub fn test_pending_responders(&self) -> super::pending::PendingResponders {
         self.pending_responders.clone()
     }

@@ -1951,7 +1951,10 @@ Daemon's listening ports, and follows neither redirects nor environment proxies.
 See [URL question cards](structured-view/controls.md#questions-askuserquestion) for the
 browser workflow.
 
-Success is `204`. Callback failures leave the question pending and carry
+Success is `204`. Callback clients must require a non-redirected `204`; a proxy's
+sign-in page is not delivery confirmation. A competing Open, Decline or Cancel
+also returns the busy refusal while an address is being sent. Callback failures
+leave the question pending and carry
 `AoE-Error-Code` and a JSON `{error, message}` body: `422`
 `elicitation_callback_invalid` for a mismatched or unsupported return address,
 `403` `elicitation_callback_refused` for an unavailable destination, `502`

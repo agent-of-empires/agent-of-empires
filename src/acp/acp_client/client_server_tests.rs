@@ -3597,6 +3597,172 @@ mod test_helpers {
         .expect("answering an Original nonce must not await worker readiness or its Native result")
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn original_url_callback_revalidates_lock_waits_and_presend_retirement() {
+        use crate::acp::acp_client::AcpError;
+        use crate::acp::approvals::Nonce;
+        use crate::acp::state::Event;
+        use std::time::Duration;
+
+        crate::server::managed::with_managed(|scope| {
+            Box::pin(async move {
+                for case in [
+                    "lifecycle-release", "registry-release", "publication-replaced",
+                    "lock-revoked", "presend-remove", "presend-revoke",
+                ] {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let redirect = format!("http://{}/callback", listener.local_addr().unwrap());
+                    let mut authorization = reqwest::Url::parse("https://identity.example/authorize").unwrap();
+                    authorization.query_pairs_mut()
+                        .append_pair("redirect_uri", &redirect)
+                        .append_pair("state", "synthetic");
+                    let callback_url = format!("{redirect}?state=synthetic&code=synthetic");
+                    let directory = scope.tempdir();
+                    let (entered, mut lifecycle_requests) = tokio::sync::mpsc::unbounded_channel();
+                    let (config, mut peer) = scope.native_peer(
+                        directory.path().into(), "gemini", "gemini", move |request| {
+                            let id = request.get("id")?;
+                            match request["method"].as_str()? {
+                                "initialize" => Some(serde_json::json!({
+                                    "jsonrpc":"2.0","id":id,"result":{"protocolVersion":1}
+                                })),
+                                "session/new" => { entered.send(request.clone()).unwrap(); None },
+                                "session/cancel" => None,
+                                method => panic!("unexpected callback Native request: {method}"),
+                            }
+                        },
+                    );
+                    let mut client = Box::pin(scope.spawn(config, "original-url-callback")).await.unwrap();
+                    let actual = client.actual();
+                    let lifecycle_request = tokio::time::timeout(Duration::from_secs(10), lifecycle_requests.recv())
+                        .await.unwrap().unwrap();
+                    let native_sid = uuid::Uuid::new_v4().to_string();
+                    let send_url_request = |id: &'static str| {
+                        use agent_client_protocol::v1::schema::{CreateElicitationRequest, ElicitationSessionScope, ElicitationUrlMode};
+                        serde_json::json!({
+                            "jsonrpc":"2.0","id":id,"method":"elicitation/create",
+                            "params": CreateElicitationRequest::new(
+                                ElicitationUrlMode::new(ElicitationSessionScope::new(native_sid.clone()), id, authorization.as_str()),
+                                "Sign in",
+                            ),
+                        })
+                    };
+                    peer.send(send_url_request("original-url")).await;
+                    let nonce: Nonce = tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            match client.next_event().await.unwrap() {
+                                Event::ElicitationRequested { elicitation } => break elicitation.nonce,
+                                Event::AgentStartupError { message, .. } => panic!("{message}"),
+                                _ => {},
+                            }
+                        }
+                    }).await.unwrap();
+                    let responders = actual.test_pending_responders();
+                    let publication = responders.lock().await.get(&nonce).unwrap().publication.clone().unwrap();
+                    assert!(publication.is_original());
+                    assert!(publication.published_at(u64::MAX));
+                    assert_eq!(publication.metadata().scope, crate::acp::event_sender::EventScope::HistoryOnly);
+                    let replacement = if case == "publication-replaced" {
+                        peer.send(send_url_request("replacement-url")).await;
+                        let replacement_nonce = tokio::time::timeout(Duration::from_secs(10), async {
+                            loop {
+                                if let Event::ElicitationRequested { elicitation } = client.next_event().await.unwrap() {
+                                    break elicitation.nonce;
+                                }
+                            }
+                        }).await.unwrap();
+                        Some(responders.lock().await.get(&replacement_nonce).unwrap().publication.clone().unwrap())
+                    } else { None };
+                    let attempt = actual.establishment_projection().unwrap().attempt().unwrap();
+                    let storage = crate::session::Storage::open_reference(&attempt.profile).unwrap();
+                    let lifecycle_lock = if matches!(case, "lifecycle-release" | "publication-replaced" | "lock-revoked") {
+                        Some(storage.acquire_instance_lifecycle_lock(&client.id).unwrap())
+                    } else { None };
+                    let registry_lock = if case == "registry-release" {
+                        Some(crate::process::worker_registry::acquire_registry_lock(&client.id).unwrap())
+                    } else { None };
+                    let (gate_entered_tx, gate_entered) = tokio::sync::oneshot::channel();
+                    let (release, released) = tokio::sync::oneshot::channel();
+                    let delivery = actual.test_forward_elicitation_callback(
+                        nonce.clone(), &callback_url, (gate_entered_tx, released),
+                    );
+                    tokio::pin!(delivery);
+                    if lifecycle_lock.is_some() || registry_lock.is_some() {
+                        assert!(futures_util::poll!(delivery.as_mut()).is_pending(),
+                            "Original callback admission must wait for {case}");
+                        let mut pending = responders.try_lock().expect("lock waits release the global responder map");
+                        assert!(std::sync::Arc::ptr_eq(&publication, pending.get(&nonce).unwrap().publication.as_ref().unwrap()));
+                        if let Some(replacement) = replacement {
+                            pending.get_mut(&nonce).unwrap().publication = Some(replacement);
+                        }
+                        drop(pending);
+                        if case == "lock-revoked" {
+                            actual.test_control().ingress.revoke_requests();
+                        }
+                    }
+                    drop(lifecycle_lock);
+                    drop(registry_lock);
+                    if matches!(case, "publication-replaced" | "lock-revoked") {
+                        let result = tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap();
+                        assert!(matches!(result, Err(AcpError::UnknownNonce)), "{case}: {result:?}");
+                        assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending(), "{case} transmitted a stale callback");
+                        drop(release);
+                    } else {
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            tokio::select! {
+                                result = &mut delivery => panic!("{case} bypassed admission: {result:?}"),
+                                result = gate_entered => result.unwrap(),
+                            }
+                        }).await.unwrap();
+                        assert!(actual.establishment_projection().unwrap().applied().is_none(),
+                            "Original callback admission must not grant Current");
+                        assert!(client.send_prompt("Original is not Current", &[]).await.is_err());
+                        if case == "presend-remove" {
+                            drop(responders.lock().await.remove(&nonce).unwrap());
+                        } else if case == "presend-revoke" {
+                            actual.test_control().ingress.revoke_requests();
+                        }
+                        release.send(()).unwrap();
+                        if case.starts_with("presend-") {
+                            let result = tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap();
+                            assert!(matches!(result, Err(AcpError::UnknownNonce)), "{case}: {result:?}");
+                            assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending(),
+                                "{case} must prevent even a TCP connection after admission");
+                        } else {
+                            let serve = async {
+                                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                let (mut socket, _) = listener.accept().await.unwrap();
+                                let mut request = Vec::new();
+                                while !request.ends_with(b"\r\n\r\n") {
+                                    request.push(socket.read_u8().await.unwrap());
+                                    assert!(request.len() < 8192);
+                                }
+                                assert!(request.starts_with(b"GET /callback?state=synthetic&code=synthetic HTTP/1.1\r\n"));
+                                socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+                            };
+                            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                                tokio::join!(delivery, serve)
+                            }).await.unwrap();
+                            result.unwrap();
+                            let reply = tokio::time::timeout(Duration::from_secs(10), peer.reply()).await.unwrap();
+                            assert_eq!(reply["id"], "original-url");
+                            assert_eq!(reply["result"]["action"], "accept");
+                            assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending(),
+                                "resuming Original admission must deliver exactly once");
+                            assert!(actual.establishment_projection().unwrap().applied().is_none());
+                        }
+                    }
+                    peer.send(serde_json::json!({
+                        "jsonrpc":"2.0","id":lifecycle_request["id"],"result":{"sessionId":native_sid}
+                    })).await;
+                    Box::pin(client.stop_and_forget()).await;
+                    Box::pin(scope.finish_conversation_case()).await;
+                }
+            })
+        }).await;
+    }
+
     /// Original decisions belong to their captured constructor, not to a future
     /// Current session stamp. Exercise the real Native peer and HTTP responder.
     #[cfg(unix)]

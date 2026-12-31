@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use reqwest::Url;
 
-use super::pending::{self, PendingResolver, PendingResponders};
+use super::pending::{self, PendingRequestPublication, PendingResolver, PendingResponders};
 use super::{AcpClient, AcpError};
 use crate::acp::approvals::Nonce;
 use crate::acp::elicitations::{ElicitationKind, ElicitationResolution};
@@ -36,6 +36,66 @@ struct Forwarding(Arc<AtomicBool>);
 impl Drop for Forwarding {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Freeze the exact responder as well as its native decision custody before any
+/// lock wait. A same-nonce replacement must never inherit an admitted delivery.
+struct CallbackRequest {
+    publication: Option<Arc<PendingRequestPublication>>,
+    in_flight: Arc<AtomicBool>,
+    removed: tokio_util::sync::CancellationToken,
+}
+
+impl CallbackRequest {
+    async fn with_responder<T>(
+        &self,
+        pending: &PendingResponders,
+        nonce: &Nonce,
+        use_responder: impl FnOnce(&PendingResolver) -> Result<T, AcpError>,
+    ) -> Result<T, AcpError> {
+        let (map, _guard) = match &self.publication {
+            Some(publication) => {
+                publication.check_callback_target()?;
+                let (map, native, registry) = publication
+                    .lock_responders_for_publication(pending)
+                    .await
+                    .map_err(pending::decision_refusal)?;
+                (map, Some((native, registry)))
+            }
+            None => (pending.lock().await, None),
+        };
+        let responder = map.get(nonce).ok_or(AcpError::UnknownNonce)?;
+        let same_publication = match (&self.publication, &responder.publication) {
+            (Some(expected), Some(current)) => Arc::ptr_eq(expected, current),
+            (None, None) => true,
+            _ => false,
+        };
+        let PendingResolver::Elicitation {
+            callback_in_flight, ..
+        } = &responder.resolver
+        else {
+            return Err(AcpError::UnknownNonce);
+        };
+        if !same_publication
+            || !responder.is_live()
+            || !Arc::ptr_eq(&self.in_flight, &callback_in_flight.in_flight)
+        {
+            return Err(AcpError::UnknownNonce);
+        }
+        use_responder(&responder.resolver)
+    }
+
+    async fn cancelled(&self) {
+        tokio::select! {
+            _ = self.removed.cancelled() => {},
+            _ = async {
+                match &self.publication {
+                    Some(publication) => publication.callback_invalid().await,
+                    None => std::future::pending().await,
+                }
+            } => {},
+        }
     }
 }
 
@@ -209,47 +269,69 @@ pub async fn forward_elicitation_callback(
         callback_url,
         blocked_ports,
         CALLBACK_TIMEOUT,
+        #[cfg(any(test, debug_assertions))]
+        None,
     )
     .await
 }
 
-async fn forward_callback_with_timeout(
+pub(super) async fn forward_callback_with_timeout(
     pending: &PendingResponders,
     nonce: Nonce,
     callback_url: &str,
     blocked_ports: &[u16],
     timeout: Duration,
+    #[cfg(any(test, debug_assertions))] before_send: Option<super::SdkTestGate>,
 ) -> Result<(), AcpError> {
-    let (url, address, forwarding) = {
+    let request = {
         let map = pending.lock().await;
-        let Some(PendingResolver::Elicitation {
-            elicitation,
-            resolver,
-            callback_in_flight,
-        }) = map.get(&nonce).map(|pending| &pending.resolver)
+        let responder = map.get(&nonce).ok_or(AcpError::UnknownNonce)?;
+        let PendingResolver::Elicitation {
+            callback_in_flight, ..
+        } = &responder.resolver
         else {
             return Err(AcpError::UnknownNonce);
         };
-        if resolver.is_closed() {
-            return Err(AcpError::UnknownNonce);
+        CallbackRequest {
+            publication: responder.publication.clone(),
+            in_flight: Arc::clone(&callback_in_flight.in_flight),
+            removed: callback_in_flight.removed.clone(),
         }
-        let _guard = map
-            .get(&nonce)
-            .unwrap()
-            .publication
-            .as_ref()
-            .map(|publication| publication.callback_guard())
-            .transpose()?;
-        let ElicitationKind::Url { url, .. } = &elicitation.kind else {
-            return Err(ElicitationCallbackError::Unsupported.into());
-        };
-        let (url, address) = validate_callback(url, callback_url, blocked_ports)?;
-        callback_in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| ElicitationCallbackError::Busy)?;
-        (url, address, Forwarding(callback_in_flight.clone()))
     };
-    deliver_callback(url, address, timeout).await?;
+    let (url, address) = tokio::select! {
+        biased;
+        _ = request.cancelled() => return Err(AcpError::UnknownNonce),
+        result = request.with_responder(pending, &nonce, |resolver| {
+            let PendingResolver::Elicitation { elicitation, .. } = resolver else {
+                unreachable!("checked by with_responder");
+            };
+            let ElicitationKind::Url { url, .. } = &elicitation.kind else {
+                return Err(ElicitationCallbackError::Unsupported.into());
+            };
+            let target = validate_callback(url, callback_url, blocked_ports)?;
+            request.in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| ElicitationCallbackError::Busy)?;
+            Ok(target)
+        }) => result?,
+    };
+    let forwarding = Forwarding(Arc::clone(&request.in_flight));
+    tokio::select! {
+        biased;
+        _ = request.cancelled() => return Err(AcpError::UnknownNonce),
+        result = async {
+            #[cfg(any(test, debug_assertions))]
+            if let Some((entered, release)) = before_send {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            // Revalidate after every pre-send wait. Native and registry guards
+            // never cross the HTTP await. Cancellation also drops an in-flight
+            // send; bytes already transmitted to Native cannot be unsent.
+            request.with_responder(pending, &nonce, |_| Ok(())).await?;
+            deliver_callback(url, address, timeout).await.map_err(AcpError::from)
+        } => result?,
+    }
     pending::resolve_elicitation_with_callback(
         pending,
         &nonce,
