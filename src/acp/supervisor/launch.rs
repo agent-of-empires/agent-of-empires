@@ -4246,12 +4246,7 @@ pub(crate) fn host_claude_config_dir(
         }
     }
     base.extend(rest);
-    // A later `..` can leave the checkout again, so every step of the path counts.
-    if !cwd.exists()
-        && base
-            .ancestors()
-            .any(|step| canonicalize_or_raw(step).starts_with(&checkout))
-    {
+    if !cwd.exists() && crate::session::path_identity::passes_through(&base, &checkout) {
         return Err(UnsettledFolder::Checkout);
     }
     Ok(canonicalize_or_raw(&base))

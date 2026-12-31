@@ -13,6 +13,14 @@ pub fn canonicalize_or_raw(path: impl AsRef<Path>) -> PathBuf {
         .unwrap_or_else(|_| crate::git::template::lexical_normalize(path))
 }
 
+/// Whether following `path` enters `folder`, which may not exist yet, even if it leaves it again.
+pub(crate) fn passes_through(path: &Path, folder: &Path) -> bool {
+    let mut left = Vec::new();
+    let end = canonicalize_path(path, false, Some(&mut left));
+    end.is_ok_and(|end| end.starts_with(folder))
+        || left.iter().any(|step| step.lexical.starts_with(folder))
+}
+
 fn canonicalize_path(
     path: &Path,
     strict: bool,
