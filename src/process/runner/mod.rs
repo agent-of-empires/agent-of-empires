@@ -859,14 +859,16 @@ mod tests {
                 module_path!().split_once("::").unwrap().1
             );
             let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name])
+                .args(["--exact", &name, "--nocapture"])
                 .env(CHILD, "1")
                 .output()
                 .unwrap();
             let report = String::from_utf8_lossy(&out.stdout);
             assert!(
                 out.status.success() && report.contains("1 passed"),
-                "{report}"
+                "child status: {}\nstdout:\n{report}\nstderr:\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
             );
             return;
         }
@@ -875,18 +877,21 @@ mod tests {
         std::env::set_current_dir(daemon.path()).unwrap();
         std::fs::write("engine.sock", "").unwrap();
         let run = |script: &str| {
-            let args = <TestRunner as clap::Parser>::parse_from([
+            let args = <TestRunner as clap::Parser>::try_parse_from([
                 "runner",
                 "--socket=/unused",
                 "--session-id=s",
                 "--agent-name=docker",
+                "--establishment-attempt=00000000-0000-0000-0000-000000000000",
+                "--establishment-producer=00000000-0000-0000-0000-000000000000",
                 "--sandboxed",
                 &format!("--cwd={}", project.path().display()),
                 "--",
                 "sh",
                 "-c",
                 script,
-            ]);
+            ])
+            .unwrap_or_else(|error| panic!("runner fixture arguments: {error}"));
             spawn_agent(&args.runner).unwrap().0
         };
         // A relative socket or config path resolves where `create` resolved it.

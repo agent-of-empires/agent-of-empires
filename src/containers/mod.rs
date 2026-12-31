@@ -200,8 +200,8 @@ impl DockerContainer {
         current: Option<&crate::session::SandboxPin>,
         create_config: Option<&ContainerConfig>,
     ) -> Option<crate::session::SandboxPin> {
-        // A created ID came from a command run with the config's inherited overrides (see
-        // `RuntimeBase::run_create`); a reused one was inspected on the ambient transport.
+        // Use the same filtered overrides as `RuntimeBase::run_create`: container target
+        // values never select the Daemon's transport, including when its key is absent.
         let inherited = create_config
             .map(|config| container_interface::docker_env_args(&config.environment).inherit)
             .unwrap_or_default();
@@ -492,8 +492,8 @@ fn reconcile_pin(
 mod tests {
     use super::*;
 
-    /// Create ran with an inherited `DOCKER_HOST`, so the pin must name that endpoint and the
-    /// later stop must reach it, not the daemon's ambient one.
+    /// Creation and the later stop use Daemon routing, not container-target inherited
+    /// routing, including when the Daemon resolves its endpoint through a context.
     #[test]
     #[serial_test::serial]
     fn pin_uses_the_routing_create_ran_with() {
@@ -507,7 +507,8 @@ mod tests {
         std::fs::write(
             &docker,
             format!(
-                "#!/bin/sh\nprintf '%s %s\\n' \"$DOCKER_HOST\" \"$*\" >> '{}'\n",
+                "#!/bin/sh\nprintf '%s %s\\n' \"$DOCKER_HOST\" \"$*\" >> '{}'\n\
+                 if [ \"$1\" = context ]; then printf '%s\\n' '{{\"Name\":\"default\",\"Endpoints\":{{\"docker\":{{\"Host\":\"unix:///FAKE_CONTEXT_ENGINE.sock\"}}}}}}'; fi\n",
                 calls.display()
             ),
         )
@@ -518,28 +519,37 @@ mod tests {
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let _env = EnvGuard::set(&[
-            ("PATH", path.as_str()),
-            ("DOCKER_HOST", "tcp://ambient:2375"),
-        ]);
+        let _env = EnvGuard::set(&[("PATH", path.as_str())]);
         let _clear = EnvGuard::unset(&["DOCKER_CONTEXT"]);
         let config = ContainerConfig {
             environment: vec![crate::containers::container_interface::EnvEntry::Inherit {
                 key: "DOCKER_HOST".into(),
-                value: "tcp://created:2375".into(),
+                value: "unix:///FAKE_TARGET_ENGINE.sock".into(),
             }],
             ..Default::default()
         };
         let container = DockerContainer::new("pin-routing", "img", ContainerRuntime::docker());
-        let reused = container.pin("c1", None, None).unwrap();
-        assert_eq!(reused.runtime.endpoint, "tcp://ambient:2375");
-        let pin = container.pin("c1", None, Some(&config)).unwrap();
-        assert_eq!(pin.runtime.endpoint, "tcp://created:2375");
-        pin.runtime.stop_container(&pin.container_id).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&calls).unwrap().trim(),
-            "tcp://created:2375 inspect --format {{json .Config.Entrypoint}}|{{json .HostConfig.Init}}|{{json .Config.StopTimeout}}|{{json .State.Pid}} c1\ntcp://created:2375 stop c1"
-        );
+        for ambient in [Some("unix:///FAKE_DAEMON_ENGINE.sock"), None] {
+            let _routing = match ambient {
+                Some(value) => EnvGuard::set(&[("DOCKER_HOST", value)]),
+                None => EnvGuard::unset(&["DOCKER_HOST"]),
+            };
+            std::fs::write(&calls, "").unwrap();
+            let endpoint = ambient.unwrap_or("unix:///FAKE_CONTEXT_ENGINE.sock");
+            let reused = container.pin("c1", None, None).unwrap();
+            assert_eq!(reused.runtime.endpoint, endpoint);
+            let pin = container.pin("c1", None, Some(&config)).unwrap();
+            assert_eq!(pin.runtime.endpoint, endpoint);
+            pin.runtime.stop_container(&pin.container_id).unwrap();
+            let calls = std::fs::read_to_string(&calls).unwrap();
+            assert!(!calls.contains("FAKE_TARGET_ENGINE"));
+            assert!(calls.ends_with(&format!(
+                "{endpoint} inspect --format {{{{json .Config.Entrypoint}}}}|{{{{json .HostConfig.Init}}}}|{{{{json .Config.StopTimeout}}}}|{{{{json .State.Pid}}}} c1\n{endpoint} stop c1\n"
+            )));
+            if ambient.is_none() {
+                assert_eq!(calls.matches("context inspect").count(), 2);
+            }
+        }
     }
 
     #[test]

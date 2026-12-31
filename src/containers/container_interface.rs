@@ -111,9 +111,9 @@ pub struct RuntimeEnvArgs {
     pub target_env: Vec<(String, String)>,
 }
 
-/// Argv carries only names. Configured literals target the container, so they never
-/// touch the client's environment, where `HOME`, `LD_PRELOAD` or `SSL_CERT_FILE`
-/// would change the runtime CLI itself. Dedupes by key, first wins.
+/// Argv carries only names. Literals and runtime-client-owned inherited keys target
+/// the container through the env-file, never the client's environment, even when
+/// the Daemon has no value for that key. Dedupes by key, first wins.
 pub fn docker_env_args(entries: &[EnvEntry]) -> RuntimeEnvArgs {
     let mut argv = Vec::with_capacity(entries.len() * 2);
     let mut inherit = Vec::new();
@@ -124,7 +124,7 @@ pub fn docker_env_args(entries: &[EnvEntry]) -> RuntimeEnvArgs {
         if !seen.insert(key) {
             continue;
         }
-        if matches!(entry, EnvEntry::Inherit { .. }) && !is_runtime_proxy_key(key) {
+        if matches!(entry, EnvEntry::Inherit { .. }) && !super::is_runtime_client_key(key) {
             argv.push("-e".to_string());
             argv.push(key.to_string());
             inherit.push((key.to_string(), entry.value().to_string()));
@@ -340,7 +340,7 @@ mod tests {
             &'static [(&'static str, &'static str)],
             &'static [&'static str],
         );
-        let cases: [EnvCase; 6] = [
+        let cases: [EnvCase; 8] = [
             (
                 vec![inherit("GH_TOKEN", "ghp_secret")],
                 &["-e", "GH_TOKEN"],
@@ -385,6 +385,30 @@ mod tests {
                 &[],
                 &["literal_should_be_skipped"],
             ),
+            (
+                vec![
+                    inherit("DOCKER_HOST", ""),
+                    literal("DOCKER_HOST", "FAKE_LOSING_ENDPOINT"),
+                    inherit("AOE_MULTILINE", "FAKE_FIRST\nFAKE_SECOND"),
+                    literal("AOE_MULTILINE", "FAKE_LOSING_LITERAL"),
+                ],
+                &["-e", "AOE_MULTILINE", "--env-file", "/dev/fd/9"],
+                &[("AOE_MULTILINE", "FAKE_FIRST\nFAKE_SECOND")],
+                &[("DOCKER_HOST", "")],
+                &["FAKE_LOSING_ENDPOINT", "FAKE_FIRST", "FAKE_LOSING_LITERAL"],
+            ),
+            (
+                vec![
+                    literal("AOE_MULTILINE", "FAKE_LITERAL"),
+                    inherit("AOE_MULTILINE", "FAKE_LOSING\nFAKE_MULTILINE"),
+                    inherit("AOE_EMPTY", ""),
+                    literal("AOE_EMPTY", "FAKE_LOSING_EMPTY"),
+                ],
+                &["-e", "AOE_EMPTY", "--env-file", "/dev/fd/9"],
+                &[("AOE_EMPTY", "")],
+                &[("AOE_MULTILINE", "FAKE_LITERAL")],
+                &["FAKE_LITERAL", "FAKE_LOSING", "FAKE_LOSING_EMPTY"],
+            ),
         ];
         let owned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
             pairs
@@ -412,43 +436,52 @@ mod tests {
 
     #[test]
     fn docker_env_args_moves_target_proxies_off_the_client() {
-        let target = "http://user:pass@proxy.container.internal:3128";
-        let entries = [
-            EnvEntry::Literal {
-                key: "HTTP_PROXY".to_string(),
-                value: target.to_string(),
-            },
-            EnvEntry::Inherit {
-                key: "https_proxy".to_string(),
-                value: target.to_string(),
-            },
-            EnvEntry::Literal {
-                key: "NO_PROXY".to_string(),
-                value: "container.internal".to_string(),
-            },
-            EnvEntry::Inherit {
-                key: "GH_TOKEN".to_string(),
-                value: "ghp_secret".to_string(),
-            },
+        let owned_keys = [
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "DOCKER_CUSTOM_HEADERS",
+            "DOCKER_API_VERSION",
+            "CONTAINER_HOST",
+            "CONTAINER_CONNECTION",
+            "PODMAN_CONNECTIONS_CONF",
+            "SSL_CERT_FILE",
+            "HOME",
+            "PATH",
+            "HTTP_PROXY",
+            "hTtPs_PrOxY",
+            "nO_pRoXy",
+            "aLl_PrOxY",
+            "cOnTaInEr_PrOxY",
         ];
+        let mut entries: Vec<_> = owned_keys
+            .iter()
+            .map(|key| EnvEntry::Inherit {
+                key: key.to_string(),
+                value: "FAKE_TARGET_VALUE".to_string(),
+            })
+            .collect();
+        entries.push(EnvEntry::Inherit {
+            key: "AOE_MULTILINE".to_string(),
+            value: "FAKE_FIRST\nFAKE_SECOND".to_string(),
+        });
 
         let env = docker_env_args(&entries);
 
         assert_eq!(
             env.argv,
-            ["-e", "GH_TOKEN", "--env-file", "/dev/fd/9"].map(str::to_string)
+            ["-e", "AOE_MULTILINE", "--env-file", "/dev/fd/9"].map(str::to_string)
         );
         assert_eq!(
             env.inherit,
-            [("GH_TOKEN".to_string(), "ghp_secret".to_string())]
+            [(
+                "AOE_MULTILINE".to_string(),
+                "FAKE_FIRST\nFAKE_SECOND".to_string()
+            )]
         );
         assert_eq!(
             env.target_env,
-            [
-                ("HTTP_PROXY".to_string(), target.to_string()),
-                ("https_proxy".to_string(), target.to_string()),
-                ("NO_PROXY".to_string(), "container.internal".to_string()),
-            ]
+            owned_keys.map(|key| (key.to_string(), "FAKE_TARGET_VALUE".to_string()))
         );
     }
 

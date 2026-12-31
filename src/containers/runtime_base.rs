@@ -871,7 +871,8 @@ impl RuntimeBase {
     }
 
     pub fn run_create(&self, name: &str, image: &str, config: &ContainerConfig) -> Result<String> {
-        // Inherited values reach docker via the child env, keeping them out of argv.
+        // Only non-runtime-owned inherited values reach the child env. Use that same
+        // filtered slice for creation and its probes; target routing stays in the env-file.
         let environment = docker_env_args(&config.environment);
         let inherit = environment.inherit;
         let explicit_mode = explicit_cgroups_mode(&config.run_policy.extra_run_args).is_some();
@@ -2014,6 +2015,8 @@ mod tests {
         scopes: bool,
         /// Stderr refusing a `run` with `--init`.
         init_refusal: Option<&'static str>,
+        /// Capture only synthetic environment values installed by the custody test.
+        capture_environment: bool,
     }
 
     #[cfg(unix)]
@@ -2035,6 +2038,7 @@ mod tests {
             mode: "enabled",
             scopes: true,
             init_refusal: None,
+            capture_environment: false,
         }
     }
 
@@ -2063,10 +2067,23 @@ mod tests {
                 format!("case \" $* \" in *' --init '*) echo '{stderr}' >&2; exit 125 ;; esac; ")
             });
             let name = if self.docker { "docker" } else { "podman" };
+            let capture = if self.capture_environment {
+                format!(
+                    "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$1 $2\" \
+                     \"$DOCKER_HOST\" \"$DOCKER_CUSTOM_HEADERS\" \"$CONTAINER_HOST\" \
+                     \"$hTtPs_PrOxY\" \"$HOME\" \"$SSL_CERT_FILE\" \"$DOCKER_DEFAULT_PLATFORM\" \
+                     \"$LD_PRELOAD\" \"$AOE_X\" >> '{}'; \
+                     if [ \"$1\" = run ] && [ \"$2\" != --help ]; then cat /dev/fd/9 >> '{}'; fi\n",
+                    dir.path().join("client-environment").display(),
+                    dir.path().join("target-environment").display(),
+                )
+            } else {
+                String::new()
+            };
             let binary = write(
                 name,
                 format!(
-                    "case \"$1\" in\n\
+                    "{capture}case \"$1\" in\n\
                      info) {} ;;\n\
                      inspect) {} ;;\n\
                      run) if [ \"$2\" = --help ]; then echo '  --cgroups string  (default \"{}\")'; else {refuse_init}echo fake-id; fi ;;\n\
@@ -2113,77 +2130,120 @@ mod tests {
         }
     }
 
-    /// Literals and target proxies reach the container through the env-file. The
-    /// client process keeps the host's own values, or none.
+    /// Literals and runtime-owned inherited targets use the env-file. Creation,
+    /// info and Podman run-help keep Daemon routing even when its keys are absent.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
     fn run_create_keeps_container_values_off_the_client() {
-        use crate::containers::EnvEntry;
-        use std::os::unix::fs::PermissionsExt;
+        use crate::session::test_support::EnvGuard;
 
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("log");
-        let shim = dir.path().join("docker");
-        std::fs::write(
-            &shim,
-            format!(
-                "#!/bin/sh\n{{ echo \"client=$HTTP_PROXY|$HOME|$SSL_CERT_FILE|$DOCKER_DEFAULT_PLATFORM|$LD_PRELOAD\"; \
-                 cat /dev/fd/9; echo \"argv=$*\"; }} > '{}'\necho fake-id\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let runtime = RuntimeBase {
-            binary: Box::leak(shim.to_string_lossy().into_owned().into_boxed_str()),
-            ..RuntimeBase::DOCKER
-        };
-        let _env = crate::session::test_support::EnvGuard::set(&[
-            ("HTTP_PROXY", "http://host-proxy.example:3128"),
-            ("HOME", "/host-home"),
-            ("SSL_CERT_FILE", "/host/ca.pem"),
-            ("DOCKER_DEFAULT_PLATFORM", "linux/host"),
+        let _clear = EnvGuard::unset(&["LD_PRELOAD"]);
+        let _env = EnvGuard::set(&[
+            ("HOME", "/FAKE_DAEMON_HOME"),
+            ("SSL_CERT_FILE", "/FAKE_DAEMON_CA.pem"),
+            ("DOCKER_DEFAULT_PLATFORM", "FAKE_DAEMON_PLATFORM"),
         ]);
+        let owned_targets = [
+            ("DOCKER_HOST", "unix:///FAKE_TARGET_DOCKER.sock"),
+            ("DOCKER_CUSTOM_HEADERS", "FAKE_TARGET_HEADER"),
+            ("CONTAINER_HOST", "unix:///FAKE_TARGET_PODMAN.sock"),
+            ("hTtPs_PrOxY", "FAKE_TARGET_PROXY"),
+        ];
         let literals = [
-            ("HTTP_PROXY", "http://proxy.container.internal:3128"),
-            ("HOME", "/container-home"),
-            ("SSL_CERT_FILE", "/container/ca.pem"),
-            ("LD_PRELOAD", "/container/hook.so"),
-            ("DOCKER_DEFAULT_PLATFORM", "linux/arm64"),
+            ("HOME", "/FAKE_TARGET_HOME"),
+            ("SSL_CERT_FILE", "/FAKE_TARGET_CA.pem"),
+            ("DOCKER_DEFAULT_PLATFORM", "FAKE_TARGET_PLATFORM"),
+            ("LD_PRELOAD", "/FAKE_TARGET_HOOK.so"),
+        ];
+        let daemon_routing = [
+            ("DOCKER_HOST", "unix:///FAKE_DAEMON_DOCKER.sock"),
+            ("DOCKER_CUSTOM_HEADERS", "FAKE_DAEMON_HEADER"),
+            ("CONTAINER_HOST", "unix:///FAKE_DAEMON_PODMAN.sock"),
+            ("hTtPs_PrOxY", "FAKE_DAEMON_PROXY"),
         ];
         let config = ContainerConfig {
-            environment: literals
+            environment: owned_targets
                 .iter()
-                .map(|(key, value)| EnvEntry::Literal {
+                .map(|(key, value)| EnvEntry::Inherit {
                     key: key.to_string(),
                     value: value.to_string(),
                 })
+                .chain(literals.iter().map(|(key, value)| EnvEntry::Literal {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                }))
+                .chain(std::iter::once(EnvEntry::Inherit {
+                    key: "AOE_X".to_string(),
+                    value: "FAKE_INHERITED".to_string(),
+                }))
                 .collect(),
+            cgroup_parent: Some(SLICE.to_string()),
             ..Default::default()
         };
-
-        assert_eq!(
-            runtime.run_create("sandbox", "image", &config).unwrap(),
-            "fake-id"
-        );
-
-        let log = std::fs::read_to_string(log).unwrap();
-        let mut lines = log.lines();
-        let client = lines.next().unwrap();
-        assert!(
-            client.starts_with(
-                "client=http://host-proxy.example:3128|/host-home|/host/ca.pem|linux/host|"
-            ) && !client.contains("/container/hook.so"),
-            "{client}"
-        );
-        for (key, value) in literals {
-            assert_eq!(lines.next(), Some(format!("{key}={value}").as_str()));
-        }
-        let argv = lines.next().unwrap();
-        assert!(argv.contains("--env-file /dev/fd/9"), "{argv}");
-        for (key, value) in literals {
-            assert!(!argv.contains(key) && !argv.contains(value), "{argv}");
+        for ambient_present in [true, false] {
+            let _routing = if ambient_present {
+                EnvGuard::set(&daemon_routing)
+            } else {
+                EnvGuard::unset(&owned_targets.map(|(key, _)| key))
+            };
+            for docker in [true, false] {
+                let fake = Spec {
+                    docker,
+                    info: Some(if docker {
+                        "systemd [name=rootless]"
+                    } else {
+                        "systemd true"
+                    }),
+                    scopes: false,
+                    capture_environment: true,
+                    ..spec()
+                }
+                .build();
+                assert_eq!(
+                    fake.runtime
+                        .run_create("sandbox", "FAKE_IMAGE", &config)
+                        .unwrap(),
+                    "fake-id"
+                );
+                let routing = if ambient_present {
+                    "unix:///FAKE_DAEMON_DOCKER.sock|FAKE_DAEMON_HEADER|unix:///FAKE_DAEMON_PODMAN.sock|FAKE_DAEMON_PROXY"
+                } else {
+                    "|||"
+                };
+                let expected_env = format!(
+                    "{routing}|/FAKE_DAEMON_HOME|/FAKE_DAEMON_CA.pem|FAKE_DAEMON_PLATFORM||FAKE_INHERITED"
+                );
+                let client =
+                    std::fs::read_to_string(fake.dir.path().join("client-environment")).unwrap();
+                let expected_calls: &[&str] = if docker {
+                    &["info --format", "run -d"]
+                } else {
+                    &["info --format", "run --help", "run -d"]
+                };
+                assert_eq!(
+                    client.lines().collect::<Vec<_>>(),
+                    expected_calls
+                        .iter()
+                        .map(|call| format!("{call}|{expected_env}"))
+                        .collect::<Vec<_>>()
+                );
+                let target =
+                    std::fs::read_to_string(fake.dir.path().join("target-environment")).unwrap();
+                assert_eq!(
+                    target,
+                    owned_targets
+                        .iter()
+                        .chain(literals.iter())
+                        .map(|(key, value)| format!("{key}={value}\n"))
+                        .collect::<String>()
+                );
+                let calls = fake.log().join("\n");
+                assert!(calls.contains("--env-file /dev/fd/9"));
+                assert!(calls.contains("--cgroup-parent"));
+                assert!(calls.contains("-e AOE_X"));
+                assert!(!calls.contains("FAKE_TARGET"));
+            }
         }
     }
 
