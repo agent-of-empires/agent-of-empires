@@ -1443,7 +1443,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut original = Instance::new("original title", "/tmp");
         original.source_profile = "default".into();
-        original.view = crate::session::View::Structured;
+        original.runtime = crate::session::View::Structured;
         original.fork_pending = Some("original-parent".into());
         original.import_pending = Some(true);
         let id = original.id.clone();
@@ -1523,7 +1523,7 @@ mod tests {
                 for moving in [false, true] {
                     let mut row = Instance::new("queue race", "/tmp");
                     row.source_profile = "default".into();
-                    row.view = crate::session::View::Structured;
+                    row.runtime = crate::session::View::Structured;
                     let id = row.id.clone();
                     let storage = Storage::new_unwatched("default").unwrap();
                     storage
@@ -1802,7 +1802,7 @@ mod tests {
                     rows.iter_mut()
                         .find(|row| row.id == moving.id)
                         .unwrap()
-                        .view = crate::session::View::Structured;
+                        .runtime = crate::session::View::Structured;
                 }
                 if mixed {
                     let mut hidden = Instance::new("hidden terminal", "/tmp/hidden-terminal");
@@ -1879,7 +1879,7 @@ mod tests {
                     rows.iter_mut()
                         .find(|row| row.id == moving.id)
                         .unwrap()
-                        .view = crate::session::View::Structured;
+                        .runtime = crate::session::View::Structured;
                     Ok(())
                 })?;
             }
@@ -2115,7 +2115,7 @@ mod tests {
             source.update(|rows, _| {
                 for row in rows.iter_mut() {
                     if structured && row.id == moving.id {
-                        row.view = crate::session::View::Structured;
+                        row.runtime = crate::session::View::Structured;
                     }
                     if trashed && row.id == peer {
                         row.trashed_at = Some(crate::time::Timestamp::now());
@@ -2223,7 +2223,7 @@ mod tests {
                 base_branch: None,
             });
             if policy == "cityhall_structured" {
-                moving.view = crate::session::View::Structured;
+                moving.runtime = crate::session::View::Structured;
             }
             {
                 let mut rows = state.instances.write().await;
@@ -2231,14 +2231,14 @@ mod tests {
                 *cached = moving.clone();
                 cached.status = crate::session::Status::Running;
                 if policy == "cityhall_terminal" {
-                    cached.view = crate::session::View::Structured;
+                    cached.runtime = crate::session::View::Structured;
                 }
             }
             source.update(|rows, groups| {
                 *rows.iter_mut().find(|row| row.id == moving.id).unwrap() = moving.clone();
                 let peer = rows.iter_mut().find(|row| row.id != moving.id).unwrap();
                 peer.title = "external peer title".into();
-                peer.view = crate::session::View::Structured;
+                peer.runtime = crate::session::View::Structured;
                 groups.push(crate::session::Group::new(
                     "external empty",
                     "external empty",
@@ -2804,7 +2804,7 @@ mod tests {
                 row.source_profile = profile.to_owned();
                 row.tool = "gemini".to_owned();
                 row.status = crate::session::Status::Stopped;
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 row.sandbox_store_generation = 0;
                 row.sandbox_info = Some(crate::session::SandboxInfo {
                     provider: None,

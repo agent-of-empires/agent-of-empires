@@ -19,6 +19,7 @@ use super::connection::ConnectionState;
 use super::errors::{acp_internal_error, AcpError};
 use super::tool_context::ToolContextCache;
 use super::update_events::{AgentMessageDedup, CompactionTracker};
+use super::WindowTimes;
 use crate::acp::control_protocol::{
     AdoptedPromptCompletion, NativeChannelLostMarker, PromptCompletedMarker, SessionReplayed,
     MAX_COMPLETION_MARKER_BYTES, MAX_CONTROL_QUEUE_BYTES, MAX_CONTROL_QUEUE_FRAMES,
@@ -614,24 +615,26 @@ struct OriginalWindowQuota {
 
 #[derive(Clone, Copy)]
 struct WindowReport {
-    received_ms: i64,
+    times: WindowTimes,
     // Outer None marks recovery, inner None marks a rejection with no reset.
     rejection: Option<Option<i64>>,
 }
 
 impl WindowReport {
+    fn new(received_ms: i64, rejection: Option<Option<i64>>) -> Self {
+        let mut times = WindowTimes::default();
+        times.record(received_ms, rejection == Some(None));
+        Self { times, rejection }
+    }
+
     fn apply(&mut self, received_ms: i64, rejection: Option<Option<i64>>) {
-        if received_ms < self.received_ms {
-            if self.rejection == Some(None)
-                && rejection
-                    .flatten()
-                    .is_some_and(|at| at > self.received_ms / 1000)
-            {
-                self.rejection = rejection;
+        if received_ms < self.times.latest_ms {
+            if let Some(kept) = &mut self.rejection {
+                self.times.revise_reset(kept, received_ms, rejection);
             }
             return;
         }
-        self.received_ms = received_ms;
+        self.times.record(received_ms, rejection == Some(None));
         if rejection != Some(None)
             || !self
                 .rejection
@@ -723,13 +726,9 @@ impl OriginalQuotaCaptures {
         if rejection.is_some() {
             window.proxy_reset = proxy;
         }
-        window.windows.insert(
-            name.to_owned(),
-            WindowReport {
-                received_ms,
-                rejection,
-            },
-        );
+        window
+            .windows
+            .insert(name.to_owned(), WindowReport::new(received_ms, rejection));
         Ok(())
     }
 
@@ -2597,6 +2596,14 @@ where
 mod tests {
     use super::*;
     use crate::acp::acp_client::test_helpers::text_chunk;
+
+    #[test]
+    fn an_original_window_uses_the_last_reset_received_before_an_undated_rejection() {
+        let mut report = WindowReport::new(100_000, Some(Some(500)));
+        report.apply(200_000, Some(None));
+        report.apply(150_000, Some(Some(400)));
+        assert_eq!(report.rejection, Some(Some(400)));
+    }
 
     fn notif(id: &str) -> IngressUpdate {
         SessionIngressNotification::decode_update(

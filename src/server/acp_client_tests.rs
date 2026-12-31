@@ -34,6 +34,7 @@ async fn serve(state: std::sync::Arc<AppState>) -> (HttpClient, tokio::task::Joi
 
 #[derive(Debug)]
 struct RouterReply {
+    method: reqwest::Method,
     route: Option<axum::extract::MatchedPath>,
     status: StatusCode,
     body: axum::body::Bytes,
@@ -46,7 +47,7 @@ impl RouterReply {
         call: &str,
         expected_route: &str,
         refusal: Option<(StatusCode, &str)>,
-    ) {
+    ) -> reqwest::Method {
         // The middleware records the reply before returning it to the client.
         let reply = replies.try_recv().unwrap_or_else(|error| {
             panic!("{call}: no router reply for {expected_route}: {error}")
@@ -72,6 +73,7 @@ impl RouterReply {
             );
         }
         Self::assert_no_reply(replies, call);
+        reply.method
     }
 
     #[track_caller]
@@ -96,6 +98,7 @@ async fn serve_observed_client_router(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let tx = tx.clone();
             async move {
+                let method = request.method().clone();
                 let route = request
                     .extensions()
                     .get::<axum::extract::MatchedPath>()
@@ -103,6 +106,7 @@ async fn serve_observed_client_router(
                 let (parts, body) = next.run(request).await.into_parts();
                 let body = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
                 tx.send(RouterReply {
+                    method,
                     route,
                     status: parts.status,
                     body: body.clone(),
@@ -159,7 +163,7 @@ async fn every_http_client_method_reaches_the_real_router() {
     let mut structured =
         crate::session::Instance::new("structured", project.path().to_str().unwrap());
     structured.source_profile = "default".into();
-    structured.view = crate::session::View::Structured;
+    structured.runtime = crate::session::View::Structured;
     structured.status = crate::session::Status::Stopped;
     structured.acp_session_id = Some("contract-conversation".into());
     let id = structured.id.clone();
@@ -223,7 +227,12 @@ async fn every_http_client_method_reaches_the_real_router() {
     routed!(client.replay_page(&id, 0, 10), REPLAY);
     routed!(client.replay_retained_page(&id, 0, 10, None), REPLAY);
     routed!(client.replay_paged(&id, 0, 10), REPLAY);
-    routed!(client.replay_rows_before(&id, u64::MAX, 10), REPLAY);
+    assert!(
+        routed!(client.replay_rows_before(&id, u64::MAX, 10), REPLAY)
+            .rows
+            .expect("rows replay must select the row response shape")
+            .is_empty()
+    );
     routed!(client.replay_retained_paged(&id, 10), REPLAY);
     routed!(client.replay_retained_snapshot_since(&id, 0, 10), REPLAY);
     assert!(routed!(client.files(&id), "/api/sessions/{id}/acp/files")
@@ -321,18 +330,6 @@ async fn every_http_client_method_reaches_the_real_router() {
         "/api/sessions/{id}/acp/switch-provider",
         CONFLICT,
         "not_structured"
-    );
-    routed!(
-        client.resolve_approval(&id, "nonce:with space", ApprovalDecisionWire::Deny, None),
-        "/api/sessions/{id}/acp/approvals/{nonce}",
-        NOT_FOUND,
-        NO_WORKER
-    );
-    routed!(
-        client.resolve_elicitation(&id, "nonce:with space", &ElicitationResolution::Decline),
-        "/api/sessions/{id}/acp/elicitations/{nonce}",
-        NOT_FOUND,
-        NO_WORKER
     );
     // Already in the requested view: no worker, shell or adapter is started.
     routed!(client.acp_enable(&id), "/api/sessions/{id}/acp/enable");
@@ -533,6 +530,76 @@ async fn every_http_client_method_reaches_the_real_router() {
         BAD_REQUEST,
         "unknown level"
     );
+    // Install only after the workerless contracts above have been exercised.
+    state.acp_supervisor.test_insert_worker(&id).await;
+    let lease = state.acp_supervisor.running_lease(&id).unwrap();
+    {
+        let instances = state.instances.read().await;
+        let row = instances.iter().find(|row| row.id == id).unwrap();
+        state.acp_supervisor.test_bind_native_scope(&lease, row);
+    }
+    for (decision, expected) in [
+        (
+            ApprovalDecisionWire::Deny,
+            Some((crate::acp::approvals::ApprovalDecision::Deny, None)),
+        ),
+        (ApprovalDecisionWire::Cancelled, None),
+    ] {
+        let answered = state
+            .acp_supervisor
+            .test_park_approval(&id, "nonce:with space")
+            .await;
+        routed!(
+            client.resolve_approval(&id, "nonce:with space", decision, None),
+            "/api/sessions/{id}/acp/approvals/{nonce}"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), answered)
+                .await
+                .expect("HTTP approval must release the parked responder")
+                .expect("the worker must receive the explicit decision"),
+            expected
+        );
+    }
+    use crate::acp::elicitations::{parse_elicitation, AnswerValue, ElicitationRequest};
+    let elicitation = parse_elicitation(
+        crate::acp::approvals::Nonce("nonce:with space".into()),
+        &ElicitationRequest {
+            request: serde_json::from_value(json!({
+                "mode": "form", "sessionId": id, "message": "Your name?",
+                "requestedSchema": {
+                    "type": "object", "required": ["name"],
+                    "properties": {"name": {"type": "string"}}
+                }
+            }))
+            .unwrap(),
+            field_order: vec!["name".into()],
+        },
+        crate::time::Timestamp::now(),
+    )
+    .unwrap();
+    let answered = state
+        .acp_supervisor
+        .test_park_elicitation(&id, elicitation)
+        .await;
+    routed!(
+        client.resolve_elicitation(
+            &id,
+            "nonce:with space",
+            &ElicitationResolution::Accept {
+                answers: [("name".into(), AnswerValue::Text("Ada".into()))].into(),
+            }
+        ),
+        "/api/sessions/{id}/acp/elicitations/{nonce}"
+    );
+    let answer = tokio::time::timeout(Duration::from_secs(5), answered)
+        .await
+        .expect("HTTP elicitation must release the parked responder")
+        .expect("the worker must receive the answer payload");
+    assert_eq!(
+        serde_json::to_value(answer).unwrap(),
+        json!({"action": "accept", "content": {"name": "Ada"}})
+    );
     state.shutdown.cancel();
     server.await.unwrap();
 
@@ -547,12 +614,13 @@ async fn every_http_client_method_reaches_the_real_router() {
     );
     let (client, mut replies, server) = serve_observed_client_router(state.clone(), TOKEN).await;
     let home = client.home_terminal_page().await;
-    RouterReply::assert_next(
+    let method = RouterReply::assert_next(
         &mut replies,
         "client.home_terminal_page()",
         "/api/home-terminal",
         Some((StatusCode::FORBIDDEN, "read_only")),
     );
+    assert_eq!(method, Method::GET);
     assert!(home.unwrap().is_none());
     state.shutdown.cancel();
     server.await.unwrap();

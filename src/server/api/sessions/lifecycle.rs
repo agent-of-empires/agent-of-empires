@@ -1685,6 +1685,8 @@ pub(super) enum LifecycleTargetError {
     Busy,
     #[error("session is not in structured view")]
     NotStructured,
+    #[error("the runtime serves no terminal surface")]
+    SurfaceUnavailable,
     #[error("the selected Terminal session changed")]
     TerminalTargetStale,
     /// A requested account swap that would not keep the conversation.
@@ -1732,6 +1734,12 @@ pub(crate) fn lifecycle_rejection(
                 StatusCode::CONFLICT,
                 "not_structured",
                 "Switch the session to structured view before stopping an ACP worker",
+            ))
+        }
+        Some(LifecycleTargetError::SurfaceUnavailable) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                ApiErrorCode::SurfaceUnavailable,
+                "This Session runs in Structured view only and has no terminal. Open it in the Web dashboard, or run `aoe acp attach -- <id>`. Nothing changed.",
             ))
         }
         Some(LifecycleTargetError::TerminalTargetStale) => {
@@ -5719,12 +5727,21 @@ fn check_preparation_observation(row: &Instance, snapshot: &Instance) -> anyhow:
     Ok(())
 }
 
+/// A guarded terminal launch names the Terminal surface, so a worker runtime has none to
+/// launch. The refusal is the surface document's, not a stale row, and a profile mismatch on a
+/// pane runtime stays stale.
 fn check_terminal_launch_target(
     row: &Instance,
     profile: &str,
     expected_profile: Option<&str>,
 ) -> Result<(), LifecycleTargetError> {
-    if expected_profile.is_some_and(|expected| row.is_structured() || profile != expected) {
+    let Some(expected) = expected_profile else {
+        return Ok(());
+    };
+    if row.is_structured() {
+        return Err(LifecycleTargetError::SurfaceUnavailable);
+    }
+    if profile != expected {
         return Err(LifecycleTargetError::TerminalTargetStale);
     }
     Ok(())
@@ -5973,7 +5990,10 @@ async fn prepare_agent_session_inner(
         instance.clone()
     };
     if preparation == AgentPreparation::Ensure && instance.is_structured() {
-        return StatusCode::BAD_REQUEST.into_response();
+        return crate::server::api::api_error_with_code_header(
+            ApiErrorCode::SurfaceUnavailable,
+            "This Session runs in Structured view only and has no terminal.",
+        );
     }
     if let RestartOrigin::Failover {
         park_seq: expected_seq,
@@ -7562,7 +7582,7 @@ mod restart_reason_tests {
         let _app = crate::session::test_support::isolate_app_dir();
         let storage = Storage::new_unwatched("default").unwrap();
         let mut row = Instance::new("tool restart", "/tmp/tool-restart");
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = Status::Idle;
         row.tool = "claude".into();
         row.acp_session_id = Some("claude-saved".into());
@@ -7743,7 +7763,7 @@ mod durable_stop_tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("restart under contention", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = Status::Running;
         row.tool = "claude".into();
         row.acp_session_id = Some("original-conversation".into());
@@ -8051,7 +8071,7 @@ mod durable_stop_tests {
             let cause = &fixture.cause;
             let mut row = fixture.row.clone();
             if target == "restart" {
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 row.status = Status::Running;
                 crate::server::test_support::select_retained_for_test(&mut row);
             }
@@ -8416,7 +8436,7 @@ mod durable_stop_tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("restart with new owner", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = Status::Running;
         row.tool = "claude".into();
         row.acp_session_id = Some("original-conversation".into());
@@ -8471,7 +8491,7 @@ mod durable_stop_tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("stale restart", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = Status::Running;
         row.tool = "claude".into();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
@@ -8536,7 +8556,7 @@ mod durable_stop_tests {
                 crate::session::test_support::fake_sandbox_pin(runtime.path(), "c1", 0, "");
             let mut row = Instance::new("sandboxed stop", project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.status = Status::Running;
             row.tool = "claude".into();
             row.sandbox_info = Some(crate::session::SandboxInfo {
@@ -8617,7 +8637,7 @@ mod durable_stop_tests {
             crate::session::test_support::fake_sandbox_pin(runtime.path(), "c1", 0, "");
         let mut row = Instance::new("unproven retirement", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = Status::Running;
         row.tool = "claude".into();
         row.sandbox_info = Some(crate::session::SandboxInfo {
@@ -8666,7 +8686,7 @@ mod durable_stop_tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("stale stop", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = Status::Running;
         row.tool = "claude".into();
         row.pending_initial_turn = pending_initial_turn;
@@ -9071,7 +9091,7 @@ mod durable_stop_tests {
             let project = tempfile::tempdir().unwrap();
             let mut row = Instance::new("stop commit boundary", project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.status = Status::Running;
             if !adoption_failure {
                 row.lifecycle_generation = u64::MAX;
@@ -9174,7 +9194,7 @@ mod durable_stop_tests {
             let project = tempfile::tempdir().unwrap();
             let mut row = Instance::new(reason, project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.status = Status::Running;
             row.acp_session_id = Some(format!("retained-internal-{reason}"));
             row.resume_intent =

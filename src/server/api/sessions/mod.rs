@@ -76,6 +76,7 @@ pub use import::{apply_session_import, launch_session_import, plan_session_impor
 pub(crate) use lifecycle::recovery_restart;
 pub use lifecycle::*;
 pub use list::*;
+pub(super) use maintenance::local_caller;
 pub(crate) use model::overlay_hidden;
 #[cfg(test)]
 pub(crate) use model::session_response_from_instance;
