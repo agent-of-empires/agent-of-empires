@@ -24,11 +24,12 @@ use crate::tui::dialogs::{
     HooksInstallDialog, InfoDialog, NewSessionData, NewSessionDialog, NoAgentsAction,
     PaletteAction, PaletteCommand, PaletteGroup, Pick, PluginLinkOption, ProfilePickerAction,
     ProjectsDialog, RenameDialog, RenameMode, RepoTrustAction, RestartDialog, SearchPage, Surface,
-    TipsDialog, TipsOutcome, UnifiedDeleteDialog, WorktreeNameDialog,
+    TipsDialog, TipsOutcome, UnifiedDeleteDialog, WorktreeNameDialog, JUMP_TO_SESSION,
 };
 use crate::tui::dialogs::{DashboardLaunch, ServeAction, ServeView};
 use crate::tui::diff::{DiffAction, DiffView};
 use crate::tui::responsive;
+use crate::tui::session_state::SessionState;
 use crate::tui::settings::{SettingsAction, SettingsView};
 use crate::tui::suggestions::SuggestionsAction;
 
@@ -4361,6 +4362,9 @@ impl HomeView {
         let parent_acp_session_id = parent.acp_session_id.clone();
         let parent_profile = parent.effective_profile();
         let parent_sandboxed = parent.is_sandboxed();
+        let keeps_sandbox = parent_sandboxed
+            && (parent_is_structured
+                || crate::session::fork::named_conversation_execution(parent).is_some());
         let sandbox_refusal = (parent_is_structured && parent_sandboxed)
             .then(|| {
                 crate::session::fork::sandbox_fork_refusal_in(
@@ -4471,7 +4475,7 @@ impl HomeView {
         // than the configured default; otherwise a Codex parent would land on claude.
         dialog.set_tool(&tool);
         dialog.set_fork_from(seed);
-        if parent_is_structured && parent_sandboxed {
+        if keeps_sandbox {
             dialog.keep_fork_sandboxed();
         }
         dialog.focus_title();
@@ -4936,6 +4940,7 @@ impl HomeView {
             group: PaletteGroup::Settings,
             keywords: vec!["exit", "close"],
             hotkey: bindings::label(ActionId::Quit, self.strict_hotkeys),
+            state: None,
             payload: PaletteAction::Invoke(ActionId::Quit),
         });
 
@@ -4951,6 +4956,7 @@ impl HomeView {
                 group: PaletteGroup::Actions,
                 keywords: vec!["shell", "home", "host"],
                 hotkey: String::new(),
+                state: None,
                 payload: PaletteAction::OpenHomeTerminal,
             };
             // Equal matches keep this order, so "terminal" finds it before the paired one.
@@ -4960,38 +4966,26 @@ impl HomeView {
         }
 
         // Dynamic session/group entries, one per flat_items row, so the user can
-        // fuzzy-search and jump to it. In-flight sessions are tagged in the title so it is
-        // clear that Stop/Delete will be a no-op for them.
+        // fuzzy-search and jump to it. The state's word finds a session too.
         for item in &self.flat_items {
             match item {
                 Item::Session { id, .. } => {
                     let Some(inst) = self.get_instance(id) else {
                         continue;
                     };
-                    let status_tag = if inst.is_shown_dormant() {
-                        " [dormant]"
-                    } else {
-                        match inst.status {
-                            Status::Creating => " [creating]",
-                            Status::Deleting => " [deleting]",
-                            Status::Stopped => " [stopped]",
-                            _ => "",
-                        }
-                    };
+                    let state = SessionState::of(inst, self.idle_decay_window);
                     let title = if inst.group_path.is_empty() {
-                        format!("Jump to session: {}{}", inst.title, status_tag)
+                        format!("{JUMP_TO_SESSION}{}", inst.title)
                     } else {
-                        format!(
-                            "Jump to session: {} ({}){}",
-                            inst.title, inst.group_path, status_tag
-                        )
+                        format!("{JUMP_TO_SESSION}{} ({})", inst.title, inst.group_path)
                     };
                     entries.push(PaletteCommand {
                         id: "jump-session",
                         title,
                         group: PaletteGroup::Sessions,
-                        keywords: vec!["session", "jump", "select"],
+                        keywords: vec!["session", "jump", "select", state.text],
                         hotkey: String::new(),
+                        state: Some(state),
                         payload: PaletteAction::JumpToSession(id.clone()),
                     });
                 }
@@ -5026,6 +5020,7 @@ impl HomeView {
                         group: PaletteGroup::Groups,
                         keywords: vec!["group", "jump"],
                         hotkey: String::new(),
+                        state: None,
                         payload: PaletteAction::JumpToGroup {
                             path: path.clone(),
                             profile: profile.clone(),
@@ -5059,6 +5054,7 @@ impl HomeView {
                 group: PaletteGroup::Actions,
                 keywords: vec!["tool", "session"],
                 hotkey: String::new(),
+                state: None,
                 payload: PaletteAction::ToolSession(name.clone()),
             });
         }
@@ -5094,6 +5090,7 @@ impl HomeView {
                 group: PaletteGroup::Actions,
                 keywords: vec!["plugin"],
                 hotkey: self.plugin_shortcut_label(index),
+                state: None,
                 payload: PaletteAction::PluginCommand {
                     fqid: command.fqid.clone(),
                 },
@@ -5107,6 +5104,7 @@ impl HomeView {
                 group: PaletteGroup::Actions,
                 keywords: vec!["web", "dashboard", "browser", "serve"],
                 hotkey: String::new(),
+                state: None,
                 payload: PaletteAction::OpenWebDashboard,
             });
         }
