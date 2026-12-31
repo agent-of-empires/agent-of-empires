@@ -767,6 +767,24 @@ describe("Rename group", () => {
         ),
       "The default profile already has a group named crew.",
     ],
+    [
+      "the renamed profile stored an empty 'crew ' of its own, with a trailing space",
+      () =>
+        Response.json(
+          { sessions: listed, workspace_ordering: [], group_order: { default: ["crew", "crew "] } },
+          { headers: LISTED },
+        ),
+      "The default profile already has a group named crew.",
+    ],
+    [
+      "the renamed profile stored an empty 'crew/' of its own",
+      () =>
+        Response.json(
+          { sessions: listed, workspace_ordering: [], group_order: { default: ["crew", "crew/"] } },
+          { headers: LISTED },
+        ),
+      "The default profile already has a group named crew.",
+    ],
   ])("keeps what a partial rename did when its Retry can't run: %s", async (_n, list, reason) => {
     partial();
     renderSidebar([ws("a", { group_path: "team" }), ws("b", { group_path: "team", profile: "work" })]);

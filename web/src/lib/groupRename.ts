@@ -208,8 +208,10 @@ export async function renameGroupInProfiles(
   const profiles = [...new Set([...all.sessions.map((s) => s.profile), ...stored.keys()])].sort();
   const strays = (profile: string, path: string) =>
     (stored.get(profile) ?? []).some((raw) => {
-      const p = raw.trim();
-      return movedPath(normalizeGroupPath(p), to, to) !== null && p !== path && !p.startsWith(`${path}/`);
+      // Compared as stored: "crew " and "crew/" are keys of their own, which the sidebar shows as crew.
+      const at = normalizeGroupPath(raw);
+      const ours = raw === path || (raw.startsWith(`${path}/`) && at !== normalizeGroupPath(path));
+      return movedPath(at, to, to) !== null && !ours;
     });
   const holder = profiles.find((profile) => {
     const path = exempt.get(profile);
