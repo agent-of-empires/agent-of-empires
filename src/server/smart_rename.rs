@@ -141,6 +141,7 @@ pub async fn try_smart_rename(
         sandboxed,
         container_workdir,
         title,
+        default_title,
         structured,
         scratch,
     )) = ({
@@ -156,6 +157,7 @@ pub async fn try_smart_rename(
                 i.is_sandboxed(),
                 i.container_workdir(),
                 i.title.clone(),
+                i.has_default_title(),
                 i.is_structured(),
                 i.scratch,
             )
@@ -165,6 +167,9 @@ pub async fn try_smart_rename(
         return Err(skipped("Session not found"));
     };
 
+    if !force && !default_title {
+        return Err(skipped(SkipReason::NameNotDefault.user_message()));
+    }
     let resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
         &profile,
         &config_path,
@@ -179,7 +184,7 @@ pub async fn try_smart_rename(
     let agent = match check_eligible_with_declarations(
         structured,
         cfg.setting_on || force,
-        force,
+        force || default_title,
         &title,
         &tool,
         cfg.rename_agent,

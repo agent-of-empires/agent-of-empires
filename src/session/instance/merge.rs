@@ -562,7 +562,7 @@ impl Instance {
     /// Profile reassignment remains exclusively owned by the storage transaction.
     pub(crate) fn merge_profile_move_user_action_diff(&mut self, pre: &Self, post: &Self) {
         if pre.title != post.title {
-            self.title = post.title.clone();
+            self.set_manual_title(&post.title);
         }
         if pre.group_path != post.group_path {
             self.group_path = post.group_path.clone();

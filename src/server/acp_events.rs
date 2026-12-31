@@ -706,10 +706,7 @@ async fn listen_to_acp_events(
                 .await
                 .iter()
                 .find(|i| i.id == frame.session_id)
-                .is_some_and(|i| {
-                    i.is_structured()
-                        && crate::session::civilizations::is_default_civ_name(&i.title)
-                });
+                .is_some_and(|i| i.is_structured() && i.has_default_title());
         if should_rename {
             if let Some((first_user_prompt, agent_prose)) =
                 state.acp_event_store.first_turn_context(

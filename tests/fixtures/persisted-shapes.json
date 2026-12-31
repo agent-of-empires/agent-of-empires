@@ -549,6 +549,7 @@
       "created_from": "string",
       "created_without_setup": "boolean",
       "default_instructions_sent": "boolean",
+      "default_title": "boolean",
       "detect_as": "string",
       "diff_base_generation": "number",
       "extra_args": "string",

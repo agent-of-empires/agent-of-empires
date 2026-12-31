@@ -245,7 +245,7 @@ Destroyed tmux scrollback cannot be recovered by this reader.
 
 `aoe add` names a session from `--title`, then its worktree branch, then a generated name. `-i` or `--interactive` prompts as the TUI and wizard do. Set per-agent web defaults under `[acp.acp_defaults.<agent>]`, as shown below.
 
-A structured session with a generated name can be titled after its first completed turn. Automatic rename changes only the title, never the directory or a manually chosen title. See [smart-rename settings](guides/configuration.md#session) for agent, sandbox and model rules.
+After the first completed turn, Smart Rename can replace a generated name, including a title AoE derived from the initial prompt. Automatic rename changes only the title, never the directory or a manually chosen title. See [smart-rename settings](guides/configuration.md#session) for agent, sandbox and model rules.
 
 Naming uses the whole first-turn transcript and waits until that turn ends, avoiding a concurrent one-shot against the live agent.
 

@@ -757,7 +757,7 @@ async fn edit_session(
             SessionEdit::Rename(body) => {
                 let title_requested = body.title.is_some();
                 if let Some(title) = body.title {
-                    after.title = title.trim().to_owned();
+                    after.set_manual_title(title.trim());
                 }
                 if let Some(group) = body.group {
                     after.group_path = group;
@@ -1167,7 +1167,7 @@ async fn edit_session(
                     .iter_mut()
                     .find(|row| row.id == before.id)
                     .expect("row validated above");
-                row.title.clone_from(&after.title);
+                row.set_manual_title(&after.title);
                 row.group_path.clone_from(&after.group_path);
                 row.project_path.clone_from(&after.project_path);
                 if (rename_branch && name.is_some()) || explicit_branch.is_some() {

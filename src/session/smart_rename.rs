@@ -891,7 +891,7 @@ pub async fn resolve_oneshot_target(
 /// or the last title written by an automatic renamer.
 pub fn title_is_auto_overwritable(inst: &crate::session::instance::Instance, force: bool) -> bool {
     force
-        || is_default_civ_name(&inst.title)
+        || inst.has_default_title()
         || inst.last_auto_title.as_deref() == Some(inst.title.as_str())
 }
 
@@ -1051,6 +1051,9 @@ pub fn apply_title_outcome(
     let instance = &mut instances[index];
     let old = std::mem::replace(&mut instance.title, title.clone());
     let rekey = terminal.then(|| (old, title.clone()));
+    if !terminal {
+        instance.default_title = Some(false);
+    }
     instance.last_auto_title = Some(title);
     rekey
 }

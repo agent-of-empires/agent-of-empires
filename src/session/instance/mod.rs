@@ -690,6 +690,8 @@ pub struct LaunchDeclaration {
 pub struct Instance {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_title: Option<bool>,
     /// Exact terminal launch units retained until physical retirement; None is unresolved legacy authority.
     #[serde(default)]
     pub terminal_scopes: Option<Vec<crate::process::worker_registry::ScopeOwnership>>,

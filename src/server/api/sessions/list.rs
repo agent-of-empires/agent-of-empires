@@ -431,14 +431,14 @@ pub(crate) async fn project_sessions(
             .map(|g| g.clone())
             .unwrap_or_default();
         for (resp, inst) in sessions.iter_mut().zip(scoped_instances.iter().copied()) {
-            resp.default_name = crate::session::civilizations::is_default_civ_name(&inst.title);
+            resp.default_name = inst.has_default_title();
             if inflight.contains(&inst.id) {
                 resp.smart_rename = SmartRenameState::Running;
                 continue;
             }
             // A session whose one-shot already ran, and failed since the name
             // is still default, will not retry, so it is not pending either.
-            if attempted.contains(&inst.id) {
+            if !resp.default_name || attempted.contains(&inst.id) {
                 continue;
             }
             let session_cfg = session_cfg_cache.resolve(
@@ -455,7 +455,7 @@ pub(crate) async fn project_sessions(
             let eligible = check_eligible_with_declarations(
                 inst.is_structured(),
                 cfg.setting_on,
-                false,
+                resp.default_name,
                 &inst.title,
                 &inst.tool,
                 cfg.rename_agent,
