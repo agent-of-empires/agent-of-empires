@@ -203,26 +203,17 @@ async fn park_limited_agent_turn(
     }
     use crate::acp::supervisor::SupervisorError;
     // The stop publishes the `rate_limited` terminal itself.
-    let stop = match &observed {
-        Some((admissions, lease)) => {
-            supervisor
-                .shutdown_rate_limited(id, (lease, *admissions), latest_seq + 1)
-                .await
-        }
-        None => Err(SupervisorError::UnknownSession(id.to_string())),
-    };
-    match stop {
-        Ok(()) => {}
-        Err(SupervisorError::UnknownSession(_)) => {
-            supervisor
-                .publish_repaired_stop_if_seq(id, "rate_limited", latest_seq + 1, None)
-                .await;
-        }
-        // A prompt admitted since owns the turn's terminal.
-        Err(SupervisorError::Superseded(_)) => return,
-        Err(e) => {
-            tracing::warn!(target: "acp.supervisor", session = %id, "terminal-repair: usage-limit stop failed: {e}");
-            return;
+    if let Some((admissions, lease)) = &observed {
+        match supervisor
+            .shutdown_rate_limited(id, (lease, *admissions), latest_seq + 1)
+            .await
+        {
+            Ok(()) => {}
+            Err(SupervisorError::Superseded(_)) => return,
+            Err(e) => {
+                tracing::warn!(target: "acp.supervisor", session = %id, "terminal-repair: usage-limit stop failed: {e}");
+                return;
+            }
         }
     }
     tracing::info!(

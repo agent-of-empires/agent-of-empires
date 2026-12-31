@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tracing::info;
 
 use super::drain::PublicationWait;
-use super::sink::write_worker;
+use super::sink::{write_ordered_worker, write_worker};
 use super::{
     publish_next_persisted, with_publication_seq, BroadcastSink, Persisted, PromptDisposition,
     PublishedPrompt, SeqMap, Supervisor, WorkerKind,
@@ -475,7 +475,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             reason: reason.into(),
             initiator: None,
         });
-        self.publish_repair_if_seq(session_id, data, expected_seq, observed)
+        self.publish_repair_if_seq(session_id, data, expected_seq, observed, false)
             .await
     }
 
@@ -494,7 +494,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             data.metadata.legacy_idle_quota =
                 Some(crate::acp::event_sender::LegacyIdleQuota::HostPark);
         }
-        self.publish_repair_if_seq(session_id, data, expected_seq, observed)
+        self.publish_repair_if_seq(session_id, data, expected_seq, observed, observed.is_none())
             .await
     }
 
@@ -504,51 +504,71 @@ impl<S: BroadcastSink> Supervisor<S> {
         data: AcpEventData,
         expected_seq: u64,
         observed: Option<(&Lease, u64)>,
+        close_workerless_turn: bool,
     ) -> bool {
         let lifecycle = Arc::clone(&self.lifecycle);
         let seqs = Arc::clone(&self.next_seqs);
         let sink = Arc::clone(&self.sink);
         let session_id = session_id.to_owned();
         let observed = observed.map(|(lease, admissions)| (lease.clone(), admissions));
-        write_worker(
-            self.sink.as_ref(),
-            move || {
-                let Some(lifecycle) = super::try_lock_recover(&lifecycle) else {
-                    return false;
-                };
-                let owns_repair = match &observed {
-                    Some((lease, _)) => lifecycle
-                        .running(&session_id)
-                        .is_some_and(|(current, _)| current == *lease),
-                    None => lifecycle.current_lease(&session_id).is_none(),
-                };
-                if !owns_repair {
-                    return false;
-                }
-                let slot = super::sequence_slot(&seqs, &session_id);
-                let Some(mut current) = super::try_lock_recover(&slot.next) else {
-                    return false;
-                };
-                if slot.retired.load(std::sync::atomic::Ordering::Acquire)
-                    || *current != expected_seq
-                    || observed.as_ref().is_some_and(|(lease, admissions)| {
-                        lease.has_unsettled_admission()
-                            || lease.admissions() != *admissions
-                            || lease.retirement().publication_pending()
-                    })
-                {
-                    return false;
-                }
-                let seq = slot.allocate(&mut current);
-                drop(current);
-                drop(lifecycle);
-                sink.publish_persisted(&session_id, seq, &data)
-            },
-            #[cfg(any(test, debug_assertions))]
-            None,
-        )
-        .await
-        .unwrap_or(false)
+        let attempt = move || {
+            let Some(lifecycle) = super::try_lock_recover(&lifecycle) else {
+                return false;
+            };
+            let owns_repair = match &observed {
+                Some((lease, _)) => lifecycle
+                    .running(&session_id)
+                    .is_some_and(|(current, _)| current == *lease),
+                None => lifecycle.current_lease(&session_id).is_none(),
+            };
+            if !owns_repair {
+                return false;
+            }
+            let slot = super::sequence_slot(&seqs, &session_id);
+            let Some(mut current) = super::try_lock_recover(&slot.next) else {
+                return false;
+            };
+            if slot.retired.load(std::sync::atomic::Ordering::Acquire)
+                || *current != expected_seq
+                || observed.as_ref().is_some_and(|(lease, admissions)| {
+                    lease.has_unsettled_admission()
+                        || lease.admissions() != *admissions
+                        || lease.retirement().publication_pending()
+                })
+            {
+                return false;
+            }
+            let seq = slot.allocate(&mut current);
+            // With no worker to close the park, reserve its terminal under the same fence.
+            let terminal = close_workerless_turn.then(|| slot.allocate(&mut current));
+            drop(current);
+            drop(lifecycle);
+            sink.publish_persisted(&session_id, seq, &data)
+                && terminal.is_none_or(|seq| {
+                    sink.publish_persisted(
+                        &session_id,
+                        seq,
+                        &AcpEventData::from_host(Event::Stopped {
+                            reason: "rate_limited".into(),
+                            initiator: None,
+                        }),
+                    )
+                })
+        };
+        if close_workerless_turn {
+            write_ordered_worker(self.sink.as_ref(), attempt)
+                .await
+                .unwrap_or(false)
+        } else {
+            write_worker(
+                self.sink.as_ref(),
+                attempt,
+                #[cfg(any(test, debug_assertions))]
+                None,
+            )
+            .await
+            .unwrap_or(false)
+        }
     }
 
     pub fn publish_agent_switched(
@@ -1294,6 +1314,24 @@ mod tests {
     use super::*;
     use crate::acp::approvals::Nonce;
     use crate::process::worker_registry;
+
+    #[tokio::test]
+    async fn workerless_quota_repair_leaves_the_turn_untouched_without_an_ordered_writer() {
+        let sink = VecSink::new();
+        let supervisor = Supervisor::new(sink.clone());
+        assert!(
+            !supervisor
+                .publish_repaired_rate_limit_if_seq(
+                    "workerless",
+                    crate::acp::state::RateLimitInfo::undated(),
+                    None,
+                    0,
+                    None,
+                )
+                .await
+        );
+        assert!(sink.frames.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn tracking_cleanup_refuses_unreadable_durable_allocations() {

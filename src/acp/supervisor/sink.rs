@@ -253,6 +253,25 @@ where
     completion.await
 }
 
+/// A multi-event write cannot fall back inline: another publisher could overtake it.
+pub(super) async fn write_ordered_worker<S, T>(
+    sink: &S,
+    attempt: impl FnOnce() -> T + Send + 'static,
+) -> Option<T>
+where
+    S: BroadcastSink,
+    T: Send + 'static,
+{
+    let (done, completion) = tokio::sync::oneshot::channel();
+    let publication = WorkerPublication::new(move || {
+        let _ = done.send(attempt());
+    });
+    if sink.publish_from_worker(publication).await.is_some() {
+        return None;
+    }
+    completion.await.ok()
+}
+
 #[cfg(any(test, debug_assertions))]
 #[derive(PartialEq, Eq)]
 pub(super) struct TestSdkSubmission {

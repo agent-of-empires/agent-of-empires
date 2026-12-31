@@ -368,6 +368,8 @@ pub(super) async fn try_query_flushed<T: Send + 'static>(
     f: impl FnOnce(&EventStore, &str) -> T + Send + 'static,
 ) -> Option<T> {
     let supervisor = &state.acp_supervisor;
+    #[cfg(test)]
+    crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!("{id}#{what}")).await;
     if supervisor.session_publication_pending(id) {
         return None;
     }
@@ -980,7 +982,12 @@ pub async fn reconcile_acp_workers(
                 tracing::warn!(target: "acp.supervisor", session = %id, %error, "open turn query refused");
                 continue;
             }
-            None => continue,
+            None => {
+                if restart_requested.contains(&id) {
+                    supervisor.note_explicit_retry(&id);
+                }
+                continue;
+            }
         }
         match try_query_flushed(state, &id, "live work", |store, id| {
             store.holds_live_work(id)
@@ -993,7 +1000,12 @@ pub async fn reconcile_acp_workers(
                 tracing::warn!(target: "acp.supervisor", session = %id, %error, "live work query refused");
                 continue;
             }
-            None => continue,
+            None => {
+                if restart_requested.contains(&id) {
+                    supervisor.note_explicit_retry(&id);
+                }
+                continue;
+            }
         }
         let charge_budget = target.historical_control_known;
         if charge_budget && record_and_check_respawn_budget(respawn_history, &id, Instant::now()) {
@@ -2031,7 +2043,9 @@ mod tests {
             drop(namespace);
 
             let free = "constructor-independent";
-            let other = test_fixtures::structured_instance(free, project.path().to_str().unwrap());
+            let mut other =
+                test_fixtures::structured_instance(free, project.path().to_str().unwrap());
+            crate::server::test_support::seed_applied_acp_selection_for_test(&mut other);
             let storage = crate::session::Storage::open_reference("default").unwrap();
             storage
                 .update(|rows, _| {
@@ -3650,6 +3664,68 @@ mod tests {
                 .find(|row| row.id == busy)
                 .unwrap();
             assert!(stored.queued_prompts.is_empty() && stored.scheduled_prompts.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_contended_resume_probe_keeps_the_explicit_restart() {
+        use crate::acp::startup_claim::retry_test_gate::RevertGate;
+
+        let id = "restart-without-container";
+        let timeout = Duration::from_secs(5);
+        for probe in ["open turn", "live work"] {
+            let (home, state, _project) = test_state(id);
+            crate::server::test_support::seed_applied_acp_selection_for_test(
+                &mut state.instances.write().await[0],
+            );
+            let _runtime =
+                crate::server::test_support::sandbox_without_its_container(&state, home.path(), id)
+                    .await;
+            test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
+            let before = startup_errors(&state, id);
+            state.acp_supervisor.request_respawn(id);
+            let mut tick = Tick::default();
+            let (gate, reached) = RevertGate::arm(&format!("{id}#{probe}"));
+            let mut pass = Box::pin(tick.run_with_rate_limit_pass_due(&state));
+            tokio::select! {
+                result = tokio::time::timeout(timeout, reached) => result.unwrap().unwrap(),
+                () = &mut pass => panic!("the explicit restart never reached {probe}"),
+            }
+            tokio::time::timeout(timeout, state.runtime.work.drain())
+                .await
+                .unwrap();
+            let (locked, held) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let supervisor = Arc::clone(&state.acp_supervisor);
+            let holder = tokio::task::spawn_blocking(move || {
+                supervisor.test_with_lifecycle_lock(|| {
+                    locked.send(()).unwrap();
+                    assert!(matches!(
+                        released.recv_timeout(timeout * 2),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                    ));
+                });
+            });
+            tokio::time::timeout(timeout, held).await.unwrap().unwrap();
+            gate.release();
+            let finished = tokio::time::timeout(timeout, pass).await;
+            drop(release);
+            holder.await.unwrap();
+            finished.expect("a contended resume probe must not pin the tick");
+            assert_eq!(startup_errors(&state, id), before);
+            assert!(!tick.respawn_history.contains_key(id));
+            tick.run_with_rate_limit_pass_due(&state).await;
+            let unknown = crate::acp::supervisor::SupervisorError::UnknownAgent(
+                "aoe-no-such-agent-1027".into(),
+            )
+            .to_string();
+            assert_eq!(
+                test_fixtures::startup_errors_matching(&state, id, &unknown),
+                1,
+                "{probe}"
+            );
         }
     }
 
