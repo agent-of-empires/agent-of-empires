@@ -1124,18 +1124,28 @@ describe("sendPrompt outcomes", () => {
   });
 
   it.each([
-    ["worker_not_ready", []],
-    ["boom", [["s-1", false]]],
-  ])("a 503 %s says the send failed only if it is not queued again", async (reason, said) => {
+    { label: "legacy plain prefix", status: 503, body: "worker_not_ready: start failed", queued: true },
+    { label: "typed plain response", status: 503, code: "worker_not_ready", body: "worker_not_ready", queued: true },
+    { label: "unrelated 503", status: 503, body: "boom", queued: false },
+    { label: "different typed 503", status: 503, code: "rate_limited", body: "worker_not_ready", queued: false },
+    { label: "worker-not-ready code without 503", status: 409, code: "worker_not_ready", body: "boom", queued: false },
+  ])("uses the queue fallback only for worker-not-ready 503s: $label", async ({ status, code, body, queued }) => {
     calls = installAcpFakes(({ url }) =>
-      url.includes("/acp/prompt") ? new Response(reason, { status: 503 }) : undefined,
+      url.includes("/acp/prompt")
+        ? new Response(body, { status, headers: code ? { "AoE-Error-Code": code } : undefined })
+        : undefined,
     );
     const onFailure = vi.fn();
     const stop = onSendFailure(onFailure);
     const { result, unmount } = await openSession("s-1");
     await act(() => result.current.sendPrompt("hello"));
-    expect(onFailure.mock.calls).toEqual(said);
     stop();
+    expect(onFailure.mock.calls).toEqual(queued ? [] : [["s-1", status === 409]]);
+    const [submission] = posts("/acp/prompt");
+    const { prompt_id } = JSON.parse(submission!.body!);
+    expect(posts("/queue").map((post) => JSON.parse(post.body!))).toMatchObject(
+      queued ? [{ id: prompt_id, text: "hello" }] : [],
+    );
     unmount();
   });
 

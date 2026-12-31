@@ -640,6 +640,11 @@ impl ContainerRuntime {
         Ok(InspectedContainer {
             id,
             running,
+            working_dir: container
+                .pointer("/Config/WorkingDir")
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned),
             bind_mounts,
             ordinary_mounts: Vec::new(),
             opaque_mounts,
@@ -786,6 +791,12 @@ impl ContainerRuntime {
         Ok(InspectedContainer {
             id,
             running,
+            working_dir: configuration
+                .get("initProcess")
+                .and_then(|process| process.get("workingDirectory"))
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned),
             bind_mounts,
             ordinary_mounts: Vec::new(),
             opaque_mounts,

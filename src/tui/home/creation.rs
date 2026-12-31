@@ -507,8 +507,7 @@ impl HomeView {
     }
 
     pub(super) fn reconnect_left_container_acknowledgements(&mut self) {
-        // A dropped READ is harmless; a dropped WRITE receiver would erase an unseen
-        // presentation after its worker commits. Keep pending and completed write obligations.
+        // A reconnect replaces the seed client, not the receipt for an already painted notice.
         self.left_containers_seeded = false;
         self.left_container_client = None;
         self.pending_left_container_seed = None;
@@ -583,8 +582,8 @@ impl HomeView {
         true
     }
 
-    /// Drain independently of input ownership or profile visibility. A successful write is
-    /// not a displayed notice: the presentation obligation survives overlays and reconnects.
+    /// Drain independently of input ownership or profile visibility. The write was issued
+    /// only after presentation, so no UI work is owed when its receipt arrives.
     pub(super) fn apply_left_container_ack(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
         let Some(pending) = &self.pending_left_container_ack else {
@@ -597,86 +596,45 @@ impl HomeView {
         };
         let pending = self.pending_left_container_ack.take().unwrap();
         match result {
-            Ok(None) => {
-                self.left_container_queue
-                    .retain(|(id, _, _)| *id != pending.id);
-                self.left_container_ready
-                    .retain(|(id, _, _)| *id != pending.id);
-                return true;
-            }
+            Ok(None) => self
+                .left_container_queue
+                .retain(|(id, _, _)| *id != pending.id),
             Ok(Some(saved)) => {
-                let count = self.left_containers.entry(pending.id.clone()).or_default();
+                let count = self.left_containers.entry(pending.id).or_default();
                 *count = (*count).max(saved.count);
-                if saved.count > pending.count {
-                    return true;
-                }
             }
-            Err(error) => {
-                self.flash_status(format!(
-                    "Sandbox notice acknowledgement was not saved: {error}"
-                ));
-            }
+            Err(error) => self.flash_status(format!(
+                "Sandbox notice acknowledgement was not saved: {error}"
+            )),
         }
-        self.left_container_ready
-            .push((pending.id, pending.count, pending.warning));
         true
     }
 
-    /// Coalesce by occurrence, not text. Same-count canonical corrections update recovery
-    /// instructions even while their write or presentation waits; N+1 remains independent.
-    pub(super) fn announce_left_container(&mut self, row: &crate::daemon::SessionResponse) {
-        let Some(warning) = &row.left_container else {
-            self.left_container_queue.retain(|(id, _, _)| *id != row.id);
-            self.left_container_ready.retain(|(id, _, _)| *id != row.id);
-            if self
-                .pending_left_container_ack
-                .as_ref()
-                .is_some_and(|pending| pending.id == row.id)
-            {
-                self.pending_left_container_ack = None;
-            }
-            return;
-        };
-        let count = row.left_container_count;
-        if let Some(pending) = self
-            .pending_left_container_ack
-            .as_mut()
-            .filter(|pending| pending.id == row.id && pending.count == count)
-        {
-            pending.warning.clone_from(warning);
-            return;
-        }
-        if let Some((_, _, message)) = self
-            .left_container_ready
-            .iter_mut()
-            .find(|(id, ready_count, _)| *id == row.id && *ready_count == count)
-        {
-            message.clone_from(warning);
-            return;
-        }
-        let seen = self
-            .left_containers
-            .get(&row.id)
+    fn left_container_seen(&self, id: &str) -> u64 {
+        self.left_containers
+            .get(id)
             .copied()
             .unwrap_or_default()
             .max(
                 self.left_containers_presented
-                    .get(&row.id)
+                    .get(id)
                     .copied()
                     .unwrap_or_default(),
-            );
-        if count <= seen {
+            )
+    }
+
+    /// Coalesce by occurrence, not text. The most recent canonical recovery instructions
+    /// are used even if a different overlay or profile delayed presentation.
+    pub(super) fn announce_left_container(&mut self, row: &crate::daemon::SessionResponse) {
+        let Some(warning) = &row.left_container else {
             self.left_container_queue.retain(|(id, _, _)| *id != row.id);
             return;
-        }
-        if self
-            .pending_left_container_ack
-            .as_ref()
-            .is_some_and(|pending| pending.id == row.id && pending.count > count)
-        {
-            return;
-        }
-        if let Some((_, queued_count, message)) = self
+        };
+        let count = row.left_container_count;
+        if count <= self.left_container_seen(&row.id) {
+            self.left_container_queue
+                .retain(|(id, queued_count, _)| *id != row.id || *queued_count > count);
+        } else if let Some((_, queued_count, message)) = self
             .left_container_queue
             .iter_mut()
             .find(|(id, _, _)| *id == row.id)
@@ -691,78 +649,59 @@ impl HomeView {
         }
     }
 
-    /// Only the tick path may promote: a key waking the pre-input pass has not seen the modal.
-    pub(super) fn promote_left_container(&mut self) -> bool {
-        if !self.left_containers_seeded
+    fn left_container_to_present(&self, area: ratatui::layout::Rect) -> Option<usize> {
+        if !InfoDialog::left_container_fits(area)
+            || self.sidebar_source != crate::tui::session_feed::SidebarSource::Daemon
+            || !self.left_containers_seeded
+            || self.left_container_client.is_none()
+            || self.pending_left_container_ack.is_some()
             || self.live_send.is_some()
-            || self.info_dialog.is_some()
-            || self.confirm_dialog.is_some()
             || self.has_non_live_send_overlay()
             || self
                 .structured_preview
                 .as_ref()
                 .is_some_and(|view| view.is_active())
-            || self.structured_preview_pending
+            || self.pane_press.is_some()
             || self.pending_native_attachment.is_some()
             || self.pending_legacy_tool_preparation.is_some()
             || self.pending_plugin_page.is_some()
         {
-            return false;
+            return None;
         }
-        self.left_container_ready.retain(|(id, count, _)| {
-            *count >= self.left_containers.get(id).copied().unwrap_or_default()
-                && *count
-                    > self
-                        .left_containers_presented
-                        .get(id)
-                        .copied()
-                        .unwrap_or_default()
-        });
-        if let Some(at) = self
-            .left_container_ready
-            .iter()
-            .position(|(id, _, _)| self.get_instance(id).is_some())
-        {
-            let (id, count, warning) = self.left_container_ready.remove(at);
-            let title = self.get_instance(&id).unwrap().title.clone();
-            self.left_containers_presented
-                .entry(id)
-                .and_modify(|shown| *shown = (*shown).max(count))
-                .or_insert(count);
-            self.info_dialog = Some(InfoDialog::sized_to_fit(
-                "Sandbox Container Left Behind",
-                &format!("{title}: {warning}"),
-            ));
-            return true;
-        }
-        self.left_container_queue.retain(|(id, count, _)| {
-            *count
-                > self
-                    .left_containers
-                    .get(id)
-                    .copied()
-                    .unwrap_or_default()
-                    .max(
-                        self.left_containers_presented
-                            .get(id)
-                            .copied()
-                            .unwrap_or_default(),
-                    )
-        });
-        if self.pending_left_container_ack.is_some() {
-            return false;
-        }
-        let Some(at) = self
-            .left_container_queue
-            .iter()
-            .position(|(id, _, _)| self.get_instance(id).is_some())
-        else {
-            return false;
-        };
-        let Some(client) = self.left_container_client.clone() else {
-            return false;
-        };
+        self.left_container_queue.iter().position(|(id, count, _)| {
+            *count > self.left_container_seen(id) && self.get_instance(id).is_some()
+        })
+    }
+
+    pub(in crate::tui) fn has_left_container_to_present(
+        &self,
+        area: ratatui::layout::Rect,
+    ) -> bool {
+        self.left_container_to_present(area).is_some()
+    }
+
+    /// Only install the overlay inside the final Home draw, after the waking input and
+    /// native continuations have settled. The caller must wait for the frame to flush.
+    pub(in crate::tui) fn promote_left_container(
+        &mut self,
+        area: ratatui::layout::Rect,
+    ) -> Option<(String, u64)> {
+        let at = self.left_container_to_present(area)?;
         let (id, count, warning) = self.left_container_queue.remove(at);
+        let title = &self.get_instance(&id).unwrap().title;
+        self.info_dialog = Some(InfoDialog::left_container(title, &warning));
+        Some((id, count))
+    }
+
+    pub(in crate::tui) fn acknowledge_presented_left_container(&mut self, id: String, count: u64) {
+        let shown = self
+            .left_containers_presented
+            .entry(id.clone())
+            .or_default();
+        *shown = (*shown).max(count);
+        let Some(client) = self.left_container_client.clone() else {
+            return;
+        };
         let session_id = id.clone();
         let result = crate::tui::worker::spawn_once("aoe-left-container-ack", move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -770,6 +709,8 @@ impl HomeView {
                 .build()
                 .map_err(|error| error.to_string())?;
             runtime.block_on(async move {
+                // The Daemon still owns admission: a stale Client cannot recreate a purged
+                // Session's acknowledgement, even if its warning was just painted.
                 match client
                     .acknowledge_left_container(
                         &session_id,
@@ -788,13 +729,7 @@ impl HomeView {
                 }
             })
         });
-        self.pending_left_container_ack = Some(PendingLeftContainerAck {
-            id,
-            count,
-            warning,
-            result,
-        });
-        false
+        self.pending_left_container_ack = Some(PendingLeftContainerAck { id, result });
     }
 
     /// Opens the oldest queued prompt failure when no other dialog is open,

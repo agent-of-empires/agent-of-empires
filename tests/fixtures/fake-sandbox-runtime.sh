@@ -57,7 +57,9 @@ case "$0:$1" in
         fi
         printf '"com.agent-of-empires.agent-tool":"%s"},' "$(cat "$resource/agent")"
         if [ ! -e "$resource/env" ]; then echo OTHER=1 > "$resource/env"; fi
-        printf '"initProcess":{"environment":%s},"mounts":[]}}]\n' "$(list_env < "$resource/env")"
+        mounts=$(cat "$resource/mounts" 2>/dev/null || echo '[]')
+        printf '"initProcess":{"environment":%s,"workingDirectory":"%s"},"mounts":%s}}]\n' \
+            "$(list_env < "$resource/env")" "$(cat "$resource/workdir")" "$mounts"
         exit ;;
     */container:image)
         printf '[{"variants":[{"platform":{"os":"linux","architecture":"arm64"},"config":{"config":{}}}]}]\n'
@@ -99,8 +101,16 @@ case "$1" in
         fi
         exit 1 ;;
     --version) echo 'Docker version 29.0.0' ;;
-    info|version) exit 0 ;;
+    info)
+        case "$0:$*" in
+            */podman:*ServiceIsRemote*) echo false ;;
+            */podman:*GraphRoot*)
+                [ ! -e "$root/podman-store-unavailable" ] || exit 1
+                printf '%s\n' "$root/resources" "$root/runroot" overlay '{}' ;;
+        esac ;;
+    version) exit 0 ;;
     run)
+        if [ "${2-}" = --help ]; then exit 0; fi
         shift
         name= workdir= generation= agent= fingerprint= providers= shared= switch=
         : > "$root/run-env"

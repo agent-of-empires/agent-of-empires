@@ -207,15 +207,17 @@ impl RemoteHomeState {
         }
     }
 
-    async fn promote_left_container(&mut self) {
-        if self.info_dialog.is_some() || !self.left_containers_seeded {
-            return;
+    fn promote_left_container(&mut self, area: ratatui::layout::Rect) -> Option<(String, u64)> {
+        if self.info_dialog.is_some()
+            || !self.left_containers_seeded
+            || !InfoDialog::left_container_fits(area)
+        {
+            return None;
         }
         while let Some((id, count, warning)) = self.left_container_queue.pop_front() {
             let Some(session) = self.sessions.iter().find(|session| session.id == id) else {
                 continue;
             };
-            let title = session.title.clone();
             let seen = self
                 .left_containers
                 .get(&id)
@@ -230,48 +232,49 @@ impl RemoteHomeState {
             if count <= seen {
                 continue;
             }
-            // Admission precedes display: a stale picker cannot resurrect a purged Session's
-            // acknowledgement, or display its queued notice after a 404.
-            let result = async {
-                let client = self.client.daemon_client().await?;
-                client
-                    .acknowledge_left_container(&id, LeftContainerSurface::Tui, count)
-                    .await
-                    .map_err(crate::acp::client::HttpError::Daemon)
-            }
-            .await;
-            match result {
-                Ok(saved) => {
-                    let acknowledged = self.left_containers.entry(id.clone()).or_default();
-                    *acknowledged = (*acknowledged).max(saved.count);
-                    if saved.count > count {
-                        continue;
-                    }
-                }
-                Err(crate::acp::client::HttpError::Daemon(DaemonClientError::Status {
-                    status,
-                    ..
-                })) if status == reqwest::StatusCode::NOT_FOUND => continue,
-                Err(error) => {
-                    self.status_text = Some(format!(
-                        "{} session(s) · Sandbox notice acknowledgement was not saved: {error}",
-                        self.sessions.len()
-                    ));
-                }
-            }
-            // Failed persistence suppresses repeats only in this process, never after restart.
-            self.left_containers_presented
-                .entry(id.clone())
-                .and_modify(|shown| *shown = (*shown).max(count))
-                .or_insert(count);
             self.info_dialog = Some((
-                id,
-                Box::new(InfoDialog::sized_to_fit(
-                    "Sandbox Container Left Behind",
-                    &format!("{title}: {warning}"),
-                )),
+                id.clone(),
+                Box::new(InfoDialog::left_container(&session.title, &warning)),
             ));
-            break;
+            return Some((id, count));
+        }
+        None
+    }
+
+    /// Called only after Terminal::draw flushes the frame. Once visible, the dialog
+    /// owns input until dismissed, even if the Daemon refuses a stale observation.
+    /// Returns true if the status footer needs repainting.
+    async fn acknowledge_presented_left_container(&mut self, id: String, count: u64) -> bool {
+        let shown = self
+            .left_containers_presented
+            .entry(id.clone())
+            .or_default();
+        *shown = (*shown).max(count);
+        let result = async {
+            let client = self.client.daemon_client().await?;
+            client
+                .acknowledge_left_container(&id, LeftContainerSurface::Tui, count)
+                .await
+                .map_err(crate::acp::client::HttpError::Daemon)
+        }
+        .await;
+        match result {
+            Ok(saved) => {
+                let acknowledged = self.left_containers.entry(id).or_default();
+                *acknowledged = (*acknowledged).max(saved.count);
+                false
+            }
+            Err(crate::acp::client::HttpError::Daemon(DaemonClientError::Status {
+                status,
+                ..
+            })) if status == reqwest::StatusCode::NOT_FOUND => false,
+            Err(error) => {
+                self.status_text = Some(format!(
+                    "{} session(s) · Sandbox notice acknowledgement was not saved: {error}",
+                    self.sessions.len()
+                ));
+                true
+            }
         }
     }
 
@@ -352,18 +355,23 @@ async fn run(
 ) -> Result<()> {
     let mut state = RemoteHomeState::new(endpoint)?;
     refresh(&mut state).await;
-    terminal.draw(|f| render::render(f, f.area(), theme, &mut state))?;
+    draw(terminal, theme, &mut state).await?;
     #[cfg(debug_assertions)]
     crate::tui::app::e2e_render_ack(true)?;
 
     while let Some(evt) = event_stream.next().await {
         let Ok(evt) = evt else { return Ok(()) };
-        let CrosstermEvent::Key(key) = evt else {
-            continue;
+        let key = match evt {
+            CrosstermEvent::Key(key) => key,
+            CrosstermEvent::Resize(_, _) => {
+                draw(terminal, theme, &mut state).await?;
+                continue;
+            }
+            _ => continue,
         };
         #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
-            terminal.draw(|f| render::render(f, f.area(), theme, &mut state))?;
+            draw(terminal, theme, &mut state).await?;
             crate::tui::app::e2e_render_ack(false)?;
             continue;
         }
@@ -394,8 +402,26 @@ async fn run(
             }
             KeyAction::None => {}
         }
-        state.promote_left_container().await;
-        terminal.draw(|f| render::render(f, f.area(), theme, &mut state))?;
+        draw(terminal, theme, &mut state).await?;
+    }
+    Ok(())
+}
+
+async fn draw<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    theme: &Theme,
+    state: &mut RemoteHomeState,
+) -> std::result::Result<(), B::Error> {
+    let mut presented = None;
+    terminal.draw(|frame| {
+        let area = frame.area();
+        presented = state.promote_left_container(area);
+        render::render(frame, area, theme, state);
+    })?;
+    if let Some((id, count)) = presented {
+        if state.acknowledge_presented_left_container(id, count).await {
+            terminal.draw(|frame| render::render(frame, frame.area(), theme, state))?;
+        }
     }
     Ok(())
 }
@@ -478,7 +504,6 @@ async fn refresh(state: &mut RemoteHomeState) {
     }
     state.resort(selected);
     state.loading = false;
-    state.promote_left_container().await;
 }
 #[cfg(test)]
 mod tests {
@@ -553,10 +578,9 @@ mod tests {
         rows.push(session("beta"));
         apply_session_result(&mut state, Ok(rows));
         state.apply_acknowledgements(HashMap::new());
-        state.promote_left_container().await;
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
-        terminal
-            .draw(|frame| render::render(frame, frame.area(), &Theme::default(), &mut state))
+        draw(&mut terminal, &Theme::default(), &mut state)
+            .await
             .unwrap();
         let text: String = terminal
             .backend()
@@ -596,7 +620,9 @@ mod tests {
         let mut rows = sessions_from_snapshot(vec![next]);
         rows.push(session("beta"));
         apply_session_result(&mut state, Ok(rows));
-        state.promote_left_container().await;
+        draw(&mut terminal, &Theme::default(), &mut state)
+            .await
+            .unwrap();
         assert!(
             state.info_dialog.is_some(),
             "identical text at a new count must reappear"
@@ -614,7 +640,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn left_container_missing_session_drops_notice_but_failed_write_is_not_durable() {
+    async fn left_container_receipts_preserve_seen_count_and_visible_input_ownership() {
         use axum::{http::StatusCode, routing::post, Json, Router};
         for status in [
             StatusCode::NOT_FOUND,
@@ -647,20 +673,22 @@ mod tests {
             warning.left_container_count = 2;
             apply_session_result(&mut state, Ok(vec![warning]));
             state.apply_acknowledgements([("stale".into(), 1)].into());
-            state.promote_left_container().await;
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+            draw(&mut terminal, &Theme::default(), &mut state)
+                .await
+                .unwrap();
             assert!(state.left_container_queue.is_empty());
             assert_eq!(
                 state.left_containers["stale"],
                 if status == StatusCode::OK { 3 } else { 1 }
             );
-            if status == StatusCode::NOT_FOUND || status == StatusCode::OK {
-                assert!(state.info_dialog.is_none());
-                assert!(!state.left_containers_presented.contains_key("stale"));
-            } else {
-                assert!(state.info_dialog.is_some());
-                assert_eq!(state.left_containers_presented["stale"], 2);
+            assert_eq!(state.left_containers_presented["stale"], 2);
+            if status == StatusCode::INTERNAL_SERVER_ERROR {
                 assert!(state.status_text.as_deref().unwrap().contains("not saved"));
             }
+            let enter = KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+            assert_eq!(state.handle_key(enter), KeyAction::None);
+            assert_eq!(state.handle_key(enter), KeyAction::Open("stale".into()));
             server.abort();
         }
     }

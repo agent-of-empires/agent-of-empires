@@ -14912,6 +14912,313 @@ async fn apple_recreate_preserves_returned_guest_until_explicit_named_recovery(
     Ok(())
 }
 
+/// A matching local Podman ID is not enough to decide that Recreate may remove it.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+#[serial_test::serial(hook_base)]
+async fn recreate_refuses_unverified_returned_podman_store_before_effects() -> anyhow::Result<()> {
+    use crate::server::acp_sandbox::test_support::{
+        construction_runtime, seed_running_resource, ConstructionHookCleanup,
+    };
+    use crate::session::ContainerRuntimeName::Podman;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (structured, running, saved_store, live_store, distinct_after_retry) in [
+        (false, true, true, false, false),
+        (false, false, false, true, false),
+        (true, false, false, true, false),
+        (true, true, true, false, false),
+        (true, false, true, false, true),
+    ] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        returned_guest_configuration(Podman)?;
+        let (root, path) = construction_runtime();
+        let _path = path.and_unset(&[
+            "CONTAINER_HOST",
+            "CONTAINER_CONNECTION",
+            "CONTAINERS_CONF",
+            "CONTAINERS_STORAGE_CONF",
+        ]);
+        let bin = root.path().join("bin");
+        std::fs::copy(bin.join("docker"), bin.join("podman"))?;
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        let (mut row, mut left) = returned_guest_instance(root.path(), structured, running, false)?;
+        let _hooks = ConstructionHookCleanup(row.id.clone());
+        crate::session::test_support::admit_sandbox_store(&row);
+        let other_store = root.path().join("other-store");
+        let store_root = if distinct_after_retry {
+            std::fs::create_dir_all(other_store.join("resources"))?;
+            seed_running_resource(
+                &other_store,
+                &left.container_id,
+                &row.sandbox_info.as_ref().unwrap().container_name,
+            );
+            std::fs::write(
+                other_store.join("resources/returned/outside-mount.txt"),
+                "other store's files",
+            )?;
+            &other_store
+        } else {
+            root.path()
+        };
+        if saved_store {
+            left.store = Some(serde_json::from_value(serde_json::json!({
+                "graph_root": store_root.join("resources"),
+                "run_root": root.path().join("runroot"),
+                "driver": "overlay",
+            }))?);
+        }
+        row.left_sandbox_pins = vec![left.clone()];
+        let guest = root.path().join("resources/returned");
+        std::fs::write(guest.join("env"), "RETURNED_PROVIDER=new\n")?;
+        let unavailable = root.path().join("podman-store-unavailable");
+        if !live_store {
+            std::fs::write(&unavailable, "")?;
+        }
+
+        let launches = Arc::new(AtomicUsize::new(0));
+        let count = launches.clone();
+        let working = crate::server::test_support::succeeding_launcher();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+            count.fetch_add(1, Ordering::SeqCst);
+            working(config, id)
+        });
+        let mut current = row.clone();
+        for _ in 0..2 {
+            let state = returned_guest_state_with_launcher(&current, launcher.clone()).await;
+            let response = Box::pin(recreate_container(State(state), Path(row.id.clone()))).await;
+            assert!(!response.status().is_success());
+            let body = axum::body::to_bytes(response.into_body(), 16_384).await?;
+            let text = String::from_utf8_lossy(&body);
+            for reason in ["could not verify the local Podman store", "ID returned"] {
+                assert!(text.contains(reason), "structured={structured}: {text}");
+            }
+            current = Storage::open_unwatched("default")?.load()?.remove(0);
+            assert_eq!(current.lifecycle_generation, row.lifecycle_generation);
+            assert_eq!(current.sandbox_pin, row.sandbox_pin);
+            assert_eq!(current.left_sandbox_pins, std::slice::from_ref(&left));
+            assert_eq!(
+                std::fs::read_to_string(guest.join("running"))?,
+                running.to_string()
+            );
+            assert_eq!(
+                std::fs::read_to_string(guest.join("outside-mount.txt"))?,
+                "files to recover"
+            );
+            let calls = std::fs::read_to_string(root.path().join("calls"))?;
+            assert_no_guest_mutations(&calls);
+            assert_eq!(launches.load(Ordering::SeqCst), 0);
+        }
+
+        if structured && !live_store {
+            // Restoring Podman's store answer proves either that this is the protected guest
+            // (which must be reused) or that the identical ID belongs to another store.
+            std::fs::remove_file(unavailable)?;
+            let state = returned_guest_state_with_launcher(&current, launcher).await;
+            let response = Box::pin(recreate_container(
+                State(state.clone()),
+                Path(row.id.clone()),
+            ))
+            .await;
+            assert_response_status(
+                response,
+                StatusCode::OK,
+                "Recreate with verifiable Podman store",
+            )
+            .await;
+            let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+            let active = stored.sandbox_pin.unwrap().container_id;
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+            if distinct_after_retry {
+                assert_eq!(active, "built-original");
+                assert!(stored.left_sandbox_pins.contains(&left));
+                assert!(!guest.exists());
+                assert_eq!(
+                    std::fs::read_to_string(
+                        other_store.join("resources/returned/outside-mount.txt")
+                    )?,
+                    "other store's files"
+                );
+            } else {
+                assert_eq!(active, left.container_id);
+                assert!(!stored.left_sandbox_pins.contains(&left));
+                assert_eq!(
+                    std::fs::read_to_string(guest.join("outside-mount.txt"))?,
+                    "files to recover"
+                );
+                assert_no_guest_mutations(&std::fs::read_to_string(root.path().join("calls"))?);
+            }
+            let response = Box::pin(stop_session(
+                State(state),
+                Path(row.id),
+                axum::body::Bytes::new(),
+            ))
+            .await
+            .into_response();
+            assert_response_status(response, StatusCode::OK, "cleanup Podman retry").await;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_no_guest_mutations(calls: &str) {
+    for line in calls.lines() {
+        assert!(
+            !["stop ", "rm ", "delete ", "start ", "rename "]
+                .iter()
+                .any(|command| line.starts_with(*command))
+                && (!line.starts_with("run ") || line == "run --help"),
+            "unexpected mutation: {line}\n{calls}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+#[serial_test::serial(hook_base)]
+async fn recreate_renamed_structured_returned_guest_requires_exact_manual_recovery(
+) -> anyhow::Result<()> {
+    use crate::server::acp_sandbox::test_support::{construction_runtime, ConstructionHookCleanup};
+    use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+    for (runtime, running) in [(Docker, false), (Docker, true), (AppleContainer, false)] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        returned_guest_configuration(runtime)?;
+        let (root, _path) = construction_runtime();
+        let _route = crate::session::test_support::EnvGuard::set(&[
+            ("DOCKER_HOST", "fake://original-engine"),
+            ("DOCKER_CONTEXT", ""),
+        ]);
+        let bin = root.path().join("bin");
+        std::os::unix::fs::symlink(bin.join("docker"), bin.join("container"))?;
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        let (mut row, left) = returned_guest_instance(root.path(), true, running, false)?;
+        let _hooks = ConstructionHookCleanup(row.id.clone());
+        let original = root.path().join("project");
+        let renamed = root.path().join("renamed-project");
+        std::fs::write(original.join("project-file"), "host file")?;
+        std::fs::rename(&original, &renamed)?;
+        // The row is what rename on the other address persisted. The guest on the first
+        // address still has its original effective bind and otherwise matches this launch.
+        row.project_path = renamed.to_string_lossy().into_owned();
+        row.sandbox_info.as_mut().unwrap().container_workdir =
+            Some("/workspace/renamed-project".into());
+        crate::session::test_support::admit_sandbox_store(&row);
+        let guest = root.path().join("resources").join(&left.container_id);
+        std::fs::write(guest.join("env"), "RETURNED_PROVIDER=new\n")?;
+        let mount = if runtime == AppleContainer {
+            serde_json::json!({"type": {"virtiofs": {}}, "source": original,
+                "destination": "/workspace/project", "options": []})
+        } else {
+            serde_json::json!({"Type": "bind", "Source": original,
+                "Destination": "/workspace/project", "RW": true})
+        };
+        std::fs::write(guest.join("mounts"), serde_json::to_vec(&[mount])?)?;
+
+        let mut current = row.clone();
+        for _ in 0..2 {
+            let state = returned_guest_state(&current).await;
+            let response = Box::pin(recreate_container(State(state), Path(row.id.clone()))).await;
+            assert!(!response.status().is_success());
+            let body = axum::body::to_bytes(response.into_body(), 16_384).await?;
+            let text = String::from_utf8_lossy(&body);
+            for reason in [
+                "kept the returned sandbox container",
+                "Back up files saved outside its mounted folders",
+                "stop and remove that exact container",
+                left.container_id.as_str(),
+                original.to_str().unwrap(),
+                renamed.to_str().unwrap(),
+            ] {
+                assert!(text.contains(reason), "{runtime:?}: {text}");
+            }
+            if runtime == Docker {
+                assert!(text.contains("fake://original-engine"), "{text}");
+            }
+            assert!(!text.contains("Recreate container"), "{text}");
+            current = Storage::open_unwatched("default")?.load()?.remove(0);
+            assert_eq!(current.lifecycle_generation, row.lifecycle_generation);
+            assert_eq!(current.sandbox_pin, row.sandbox_pin);
+            assert_eq!(current.left_sandbox_pins, std::slice::from_ref(&left));
+            assert_eq!(
+                std::fs::read_to_string(guest.join("running"))?,
+                running.to_string()
+            );
+            assert_eq!(
+                std::fs::read_to_string(guest.join("outside-mount.txt"))?,
+                "files to recover"
+            );
+            assert_no_guest_mutations(&std::fs::read_to_string(root.path().join("calls"))?);
+        }
+
+        let backup = root.path().join("backup.txt");
+        std::fs::copy(guest.join("outside-mount.txt"), &backup)?;
+        let (cli, remove, successor) = if runtime == AppleContainer {
+            ("container", "delete", left.container_id.as_str())
+        } else {
+            ("docker", "rm", "built-original")
+        };
+        for operation in ["stop", remove] {
+            assert!(std::process::Command::new(bin.join(cli))
+                .args([operation, &left.container_id])
+                .status()?
+                .success());
+        }
+        assert!(!guest.exists());
+        let state = returned_guest_state(&current).await;
+        let response = Box::pin(recreate_container(
+            State(state.clone()),
+            Path(row.id.clone()),
+        ))
+        .await;
+        assert_response_status(
+            response,
+            StatusCode::OK,
+            "renamed workspace after manual recovery",
+        )
+        .await;
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert_eq!(stored.sandbox_pin.unwrap().container_id, successor);
+        assert!(!stored.left_sandbox_pins.contains(&left));
+        assert_eq!(std::fs::read_to_string(&backup)?, "files to recover");
+        assert!(!root
+            .path()
+            .join("resources")
+            .join(successor)
+            .join("outside-mount.txt")
+            .exists());
+        assert!(!original.exists());
+        assert_eq!(
+            std::fs::read_to_string(renamed.join("project-file"))?,
+            "host file"
+        );
+        let calls = std::fs::read_to_string(root.path().join("calls"))?;
+        let binds = [renamed.clone(), renamed.canonicalize()?]
+            .map(|path| format!("{}:/workspace/renamed-project", path.display()));
+        assert!(
+            calls.lines().any(|line| line.starts_with("run ")
+                && binds.iter().any(|bind| line.contains(bind.as_str()))),
+            "{calls}"
+        );
+        let response = Box::pin(stop_session(
+            State(state),
+            Path(row.id),
+            axum::body::Bytes::new(),
+        ))
+        .await
+        .into_response();
+        assert_response_status(
+            response,
+            StatusCode::OK,
+            "cleanup renamed workspace recovery",
+        )
+        .await;
+    }
+    Ok(())
+}
+
 /// With a left container set aside next to the session's, Recreate container refuses before it
 /// reserves the launch, so nothing of a running session is stopped or removed.
 #[cfg(unix)]
@@ -14923,8 +15230,10 @@ async fn recreate_next_to_a_set_aside_container_stops_nothing() -> anyhow::Resul
         config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
     })?;
     let root = tempfile::tempdir()?;
-    let (_path, containers) =
+    let (path, containers) =
         crate::session::test_support::container_files_runtime(root.path(), ":");
+    // Listing and ID inspection work, but the fake cannot resolve a Docker context.
+    let _path = path.and_unset(&["DOCKER_HOST", "DOCKER_CONTEXT"]);
     for structured in [false, true] {
         let mut row = Instance::new("two", root.path().to_str().unwrap());
         row.source_profile = "default".into();
@@ -14956,7 +15265,8 @@ async fn recreate_next_to_a_set_aside_container_stops_nothing() -> anyhow::Resul
         );
         let stored = Storage::open_unwatched("default")?.load()?.remove(0);
         assert_eq!(stored.lifecycle_generation, row.lifecycle_generation);
-        assert!(containers.join(&name).exists() && containers.join(&aside).exists());
+        assert_eq!(std::fs::read_to_string(containers.join(&name))?, "true");
+        assert_eq!(std::fs::read_to_string(containers.join(&aside))?, "false");
     }
     Ok(())
 }

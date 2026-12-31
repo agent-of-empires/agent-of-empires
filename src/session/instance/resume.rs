@@ -1584,6 +1584,9 @@ impl Instance {
             DockerContainer::from_session_id(&self.id)
                 .yields_to_agent(&self.container_agent_identity()?)?;
         }
+        if old_container == OldContainer::Discard {
+            self.ensure_recreate_container_custody()?;
+        }
         let publication = self.prime_root_publication(true);
         self.kill_for_revival_locked(revival)?;
         let set_aside = self.clear_old_sandbox_container(storage, old_container)?;

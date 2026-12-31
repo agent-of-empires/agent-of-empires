@@ -945,14 +945,7 @@ impl HomeView {
     /// Apply a pending session-list result from the daemon. Returns true if
     /// the caller should redraw.
     pub fn apply_session_feed(&mut self) -> bool {
-        self.apply_session_feed_with_dialogs(true, false)
-    }
-
-    pub(in crate::tui) fn apply_session_feed_with_activation(
-        &mut self,
-        activation_pending: bool,
-    ) -> bool {
-        self.apply_session_feed_with_dialogs(true, activation_pending)
+        self.apply_session_feed_with_dialogs(true)
     }
 
     /// Apply a pending session-list result without promoting a runtime dialog.
@@ -960,14 +953,10 @@ impl HomeView {
     /// a dialog promoted here would eat a key the user never saw. The tick path
     /// promotes instead, always ahead of a draw.
     pub fn apply_session_feed_before_input(&mut self) -> bool {
-        self.apply_session_feed_with_dialogs(false, false)
+        self.apply_session_feed_with_dialogs(false)
     }
 
-    fn apply_session_feed_with_dialogs(
-        &mut self,
-        promote_dialogs: bool,
-        activation_pending: bool,
-    ) -> bool {
+    fn apply_session_feed_with_dialogs(&mut self, promote_dialogs: bool) -> bool {
         use crate::tui::session_feed::{SessionFeedResult, SidebarSource};
         use std::sync::mpsc::TryRecvError;
 
@@ -1028,20 +1017,6 @@ impl HomeView {
                                             row.id == *id && row.left_container.is_some()
                                         })
                                     });
-                                    self.left_container_ready.retain(|(id, _, _)| {
-                                        snapshot.contents.sessions.iter().any(|row| {
-                                            row.id == *id && row.left_container.is_some()
-                                        })
-                                    });
-                                    if self.pending_left_container_ack.as_ref().is_some_and(
-                                        |pending| {
-                                            !snapshot.contents.sessions.iter().any(|row| {
-                                                row.id == pending.id && row.left_container.is_some()
-                                            })
-                                        },
-                                    ) {
-                                        self.pending_left_container_ack = None;
-                                    }
                                     for row in &snapshot.contents.sessions {
                                         self.apply_daemon_status_update(row);
                                         self.announce_prompt_failure(row);
@@ -1160,9 +1135,7 @@ impl HomeView {
         self.ensure_left_container_seed();
         let outcomes_changed = self.apply_runtime_outcomes(promote_dialogs)
             | (promote_dialogs
-                && (self.promote_prompt_failure()
-                    || self.promote_container_removal()
-                    || (!activation_pending && self.promote_left_container())));
+                && (self.promote_prompt_failure() || self.promote_container_removal()));
         let pending_after =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
         updated

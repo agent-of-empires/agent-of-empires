@@ -421,7 +421,6 @@ impl HomeView {
             pending_left_container_seed: None,
             pending_left_container_ack: None,
             left_container_seed_retry_at: None,
-            left_container_ready: Vec::new(),
             left_container_queue: Vec::new(),
             container_removal_queue: Vec::new(),
             pending_container_removal: None,

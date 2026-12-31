@@ -1091,8 +1091,11 @@ export function useAcpSession(
           }
           // A retry's 4xx (a revoked device's 401, say) can't say whether the first attempt ran.
           const rejected = res.status >= 400 && res.status < 500 && !retried;
-          // The worker is not up yet (idle-stopped or parked): the caller re-queues it, so no banner.
-          const workerNotReady = res.status === 503 && detail.startsWith("worker_not_ready");
+          // A warning can wrap the refusal in JSON. Only older Daemons need the plain-text fallback.
+          const errorCode = res.headers.get("AoE-Error-Code");
+          const workerNotReady =
+            res.status === 503 &&
+            (errorCode === null ? detail.startsWith("worker_not_ready") : errorCode === "worker_not_ready");
           const settle = rejected
             ? "prompt_send_rejected"
             : workerNotReady

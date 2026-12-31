@@ -4111,7 +4111,7 @@ fn reserve_structured_restart(
             gated.ensure_agent_can_change()?;
         }
         if body.discard_sandbox_container {
-            gated.ensure_recreate_keeps_no_two_containers()?;
+            gated.ensure_recreate_container_custody()?;
         }
     }
     if let Some(target) = body
@@ -5591,7 +5591,7 @@ async fn prepare_agent_session_inner(
                     probe.ensure_agent_can_change()?;
                 }
                 if body.discard_sandbox_container {
-                    probe.ensure_recreate_keeps_no_two_containers()?;
+                    probe.ensure_recreate_container_custody()?;
                 }
             }
             if let Some(target_native) = &target_native {

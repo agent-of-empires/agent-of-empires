@@ -54,6 +54,12 @@ pub struct PodmanStore {
 }
 
 impl PodmanStore {
+    pub(crate) fn has_identity(&self) -> bool {
+        [&self.graph_root, &self.run_root, &self.driver]
+            .into_iter()
+            .all(|field| !field.trim().is_empty())
+    }
+
     /// Options say how a store is mounted, not which one it is.
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         (&self.graph_root, &self.run_root, &self.driver)

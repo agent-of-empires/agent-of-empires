@@ -110,6 +110,24 @@ async fn remote_home_notice_uses_selected_daemon_and_survives_restart_without_re
         "[app_state.left_containers_shown]\n\"{id}\" = 99\n"
     ));
     picker.set_env("AOE_DAEMON_URL", endpoint.as_str());
+    // A real frame was flushed, but the terminal is too narrow to show the warning.
+    // Quit before enlarging it: the selected Daemon must not treat it as seen.
+    picker.spawn_tui_sized(28, 12);
+    picker.wait_for("Remote sessions");
+    picker.assert_screen_not_contains("Sandbox Container Left Behind");
+    assert!(client
+        .left_container_acknowledgements(LeftContainerSurface::Tui)
+        .await
+        .unwrap()
+        .is_empty());
+    picker.send_keys("q");
+    picker.wait_for_exit(Duration::from_secs(5));
+    assert!(client
+        .left_container_acknowledgements(LeftContainerSurface::Tui)
+        .await
+        .unwrap()
+        .is_empty());
+
     picker.spawn_tui();
     picker.wait_for("Sandbox Container Left Behind");
     picker.wait_for("retained-guest");

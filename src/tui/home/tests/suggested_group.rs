@@ -911,6 +911,32 @@ fn ready_receiver<T: Send>(receiver: &mut mpsc::Receiver<T>) {
     *receiver = rx;
 }
 
+fn draw_left_container(view: &mut HomeView) -> String {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+    let mut presented = None;
+    terminal
+        .draw(|frame| {
+            presented = view.promote_left_container(frame.area());
+            view.render(
+                frame,
+                frame.area(),
+                &crate::tui::styles::Theme::default(),
+                None,
+            );
+        })
+        .unwrap();
+    if let Some((id, count)) = presented {
+        view.acknowledge_presented_left_container(id, count);
+    }
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn left_container_daemon_seed_and_held_responses_preserve_occurrences_and_corrected_text() {
@@ -933,39 +959,37 @@ async fn left_container_daemon_seed_and_held_responses_preserve_occurrences_and_
     );
     daemon.no_more_writes(&env.view);
     daemon.connect(&mut env.view);
-    env.view.apply_session_feed();
+    assert!(!draw_left_container(&mut env.view).contains("Sandbox Container Left Behind"));
     daemon.no_more_writes(&env.view);
-    assert!(env.view.info_dialog.is_none());
 
     row.left_container_count = 2;
     env.view.announce_left_container(&row);
     env.view.apply_session_feed();
-    let held = daemon.next_ack().await;
-    assert_eq!((&held.id, held.count), (&row.id, 2));
     row.left_container = Some("verified parked name A".into());
     env.view.announce_left_container(&row);
+    let text = draw_left_container(&mut env.view);
+    assert!(text.contains("verified parked name A"), "{text}");
+    let held = daemon.next_ack().await;
+    assert_eq!((&held.id, held.count), (&row.id, 2));
     row.left_container_count = 3;
     row.left_container = Some("a different occurrence at B".into());
     env.view.announce_left_container(&row);
+    assert!(!draw_left_container(&mut env.view).contains("at B"));
     held.saved(2);
     LeftContainerDaemon::wait_ack(&mut env.view);
     env.view.apply_session_feed();
-    assert_eq!(env.view.left_containers_presented[&row.id], 2);
-    let text = env.view.info_dialog.as_ref().unwrap().message();
-    assert!(text.contains("verified parked name A"), "{text}");
-    assert!(
-        !text.contains("at B"),
-        "N+1 text cannot be paired with N's ack"
-    );
     env.view.info_dialog = None;
-    env.view.apply_session_feed();
+    assert!(draw_left_container(&mut env.view).contains("at B"));
     let held = daemon.next_ack().await;
     assert_eq!(held.count, 3);
-    // Another TUI already acknowledged N+1: an effective higher count skips stale N.
+    // Another TUI already acknowledged the next occurrence: the response raises our floor.
+    row.left_container_count = 4;
+    env.view.announce_left_container(&row);
     held.saved(4);
     LeftContainerDaemon::wait_ack(&mut env.view);
     env.view.apply_session_feed();
-    assert!(env.view.info_dialog.is_none());
+    env.view.info_dialog = None;
+    assert!(!draw_left_container(&mut env.view).contains("Sandbox Container Left Behind"));
     assert_eq!(env.view.left_containers[&row.id], 4);
     daemon.no_more_writes(&env.view);
     assert_eq!(
@@ -1007,6 +1031,7 @@ async fn left_container_failed_seed_retries_only_read_and_failed_write_is_proces
     env.view.apply_session_feed_before_input();
     LeftContainerDaemon::wait_seed(&mut env.view);
     env.view.apply_session_feed();
+    assert!(draw_left_container(&mut env.view).contains("recover files at A"));
     let held = daemon.next_ack().await;
     assert_eq!(held.count, 2);
     held.refused(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1024,83 +1049,77 @@ async fn left_container_failed_seed_retries_only_read_and_failed_write_is_proces
     env.view.info_dialog = None;
     env.view.announce_left_container(&row);
     env.view.apply_session_feed();
+    assert!(!draw_left_container(&mut env.view).contains("Sandbox Container Left Behind"));
     daemon.no_more_writes(&env.view);
     row.left_container_count = 3;
     env.view.announce_left_container(&row);
-    env.view.apply_session_feed();
+    assert!(draw_left_container(&mut env.view).contains("recover files at A"));
     daemon.next_ack().await.refused(StatusCode::NOT_FOUND);
     LeftContainerDaemon::wait_ack(&mut env.view);
     env.view.apply_session_feed();
-    assert!(env.view.info_dialog.is_none());
-    assert!(env.view.left_container_ready.is_empty());
-    assert!(env.view.left_container_queue.is_empty());
+    assert!(!env.view.left_containers.contains_key(&row.id));
+    env.view.info_dialog = None;
+    env.view.announce_left_container(&row);
+    assert!(!draw_left_container(&mut env.view).contains("Sandbox Container Left Behind"));
     daemon.no_more_writes(&env.view);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn left_container_hidden_ack_drains_and_same_daemon_reseed_preserves_unseen_presentation() {
-    let mut env = create_test_env_with_sessions(2);
-    let instances: Vec<_> = env.view.instances().cloned().collect();
-    let mut hidden = crate::server::api::sessions::session_response_from_instance(&instances[0]);
-    hidden.left_container = Some("hidden profile guest".into());
-    hidden.left_container_count = 1;
-    let mut visible = crate::server::api::sessions::session_response_from_instance(&instances[1]);
-    visible.left_container = Some("visible profile guest".into());
-    visible.left_container_count = 1;
+async fn left_container_hidden_profile_waits_and_visible_profile_can_present_first() {
+    let mut env = create_test_env_with_sessions(1);
+    let visible = env.view.instances().next().unwrap().clone();
+    let mut hidden = Instance::new("Other profile", "/tmp/other");
+    hidden.source_profile = "other".into();
+    seed_profile("other", std::slice::from_ref(&hidden));
+    let warning_row = |instance: &Instance, warning: &str| {
+        let mut row = crate::server::api::sessions::session_response_from_instance(instance);
+        row.left_container_count = 1;
+        row.left_container = Some(warning.into());
+        row
+    };
+    let snapshot = fixture_snapshot(
+        vec![
+            warning_row(&hidden, "hidden profile guest"),
+            warning_row(&visible, "visible profile guest"),
+        ],
+        "test",
+        "test",
+        1,
+    );
     let mut daemon = LeftContainerDaemon::start().await;
     daemon.connect(&mut env.view);
-    env.view.announce_left_container(&hidden);
-    env.view.apply_session_feed();
-    let held = daemon.next_ack().await;
-    env.view.instances.retain(|id, _| id != &hidden.id);
-    env.view.announce_left_container(&visible);
-    held.saved(1);
-    LeftContainerDaemon::wait_ack(&mut env.view);
-    // Reconnect resets only the read, not the unread write or its presentation obligation.
-    env.view.reconnect_left_container_acknowledgements();
-    env.view.apply_session_feed_before_input();
-    LeftContainerDaemon::wait_seed(&mut env.view);
-    env.view.apply_session_feed();
-    let held = daemon.next_ack().await;
-    assert_eq!(
-        held.id, visible.id,
-        "a completed hidden ack cannot block a visible warning"
-    );
-    assert_eq!(env.view.left_container_ready.len(), 1);
-    held.saved(1);
-    LeftContainerDaemon::wait_ack(&mut env.view);
-    env.view.apply_session_feed();
-    assert!(env
-        .view
-        .info_dialog
-        .as_ref()
-        .unwrap()
-        .message()
-        .contains("visible profile guest"));
-    // The completed, still-hidden presentation also survives another reconnect and equal seed.
-    env.view.reconnect_left_container_acknowledgements();
-    env.view.apply_session_feed_before_input();
-    LeftContainerDaemon::wait_seed(&mut env.view);
-    env.view.apply_session_feed_before_input();
-    env.view.info_dialog = None;
     env.view
-        .instances
-        .insert(hidden.id.clone(), instances[0].clone());
+        .session_feed
+        .publish_for_test(crate::tui::session_feed::SessionFeedResult::Snapshot(
+            Arc::new(snapshot),
+        ));
     env.view.apply_session_feed();
-    assert!(env
-        .view
-        .info_dialog
-        .as_ref()
-        .unwrap()
-        .message()
-        .contains("hidden profile guest"));
+    let text = draw_left_container(&mut env.view);
+    assert!(text.contains("visible profile guest"), "{text}");
+    assert!(!text.contains("hidden profile guest"), "{text}");
+    let held = daemon.next_ack().await;
+    assert_eq!(held.id, visible.id);
+    held.saved(1);
+    LeftContainerDaemon::wait_ack(&mut env.view);
+    env.view.reconnect_left_container_acknowledgements();
+    daemon.connect(&mut env.view);
+    env.view.info_dialog = None;
+    assert!(!draw_left_container(&mut env.view).contains("Sandbox Container Left Behind"));
+    daemon.no_more_writes(&env.view);
+    env.view.switch_profile(Some("other".into())).unwrap();
+    assert!(draw_left_container(&mut env.view).contains("hidden profile guest"));
+    let held = daemon.next_ack().await;
+    assert_eq!(held.id, hidden.id);
+    held.saved(1);
+    LeftContainerDaemon::wait_ack(&mut env.view);
+    env.view.apply_session_feed();
     daemon.no_more_writes(&env.view);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn left_container_snapshot_discards_purged_queued_and_pending_notices() {
+async fn left_container_snapshot_discards_purged_queued_notice() {
     let mut env = create_test_env_with_sessions(1);
     let instance = env.view.instances().next().unwrap().clone();
     let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
@@ -1110,9 +1129,6 @@ async fn left_container_snapshot_discards_purged_queued_and_pending_notices() {
     daemon.connect(&mut env.view);
     env.view.announce_left_container(&row);
     env.view.apply_session_feed();
-    let held = daemon.next_ack().await;
-    row.left_container_count = 2;
-    env.view.announce_left_container(&row);
     Storage::new_unwatched("test")
         .unwrap()
         .update(|rows, groups| {
@@ -1123,11 +1139,8 @@ async fn left_container_snapshot_discards_purged_queued_and_pending_notices() {
         .unwrap();
     let state = native_state(&["test"]).await;
     apply_published(&mut env.view, &state).await;
-    held.refused(StatusCode::NOT_FOUND);
-    assert!(env.view.pending_left_container_ack.is_none());
+    assert!(!draw_left_container(&mut env.view).contains("Sandbox Container Left Behind"));
     assert!(env.view.left_container_queue.is_empty());
-    assert!(env.view.left_container_ready.is_empty());
-    assert!(env.view.info_dialog.is_none());
     assert!(env.view.left_containers.is_empty());
     daemon.no_more_writes(&env.view);
 }
