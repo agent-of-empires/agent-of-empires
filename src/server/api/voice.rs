@@ -10,7 +10,7 @@ use axum::Json;
 use serde_json::json;
 
 use super::mutation_guard::ElevatedMutationGuard;
-use super::{api_error, api_error_with_code_header, cityhall_block, AppState};
+use super::{api_error, api_error_with_code_header, cityhall_block, read_only_block, AppState};
 use crate::daemon::ApiErrorCode;
 use crate::server::voice::providers::{self, Connection, SignIn, VoiceError};
 use crate::server::voice::session::VoiceRegistry;
@@ -42,6 +42,9 @@ fn describe(connection: &Connection) -> serde_json::Value {
 }
 
 pub async fn get_voice(State(state): State<Arc<AppState>>) -> Response {
+    if let Some(response) = read_only_block(&state) {
+        return response;
+    }
     if let Some(response) = cityhall_block(&state) {
         return response;
     }
@@ -191,8 +194,11 @@ pub async fn post_voice_end(
 
 pub async fn voice_call_ws(
     ws: axum::extract::WebSocketUpgrade,
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
 ) -> Response {
+    if let Some(response) = read_only_block(&state) {
+        return response;
+    }
     ws.on_upgrade(|ws| async move {
         // In PR 1 this just echoes and denies tool calls.
         // The actual sideband task will be implemented in PR 2.
