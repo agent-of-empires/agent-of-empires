@@ -148,15 +148,17 @@ pub fn project_servers_to_acp(
     };
     servers
         .into_iter()
-        .filter_map(|resolved| project_server(resolved, session_env, vars))
+        .filter_map(|resolved| project_server(resolved, session_env, vars, true))
         .collect()
 }
 
 /// The ACP form of one resolved server, or `None` when it is not forwarded.
+/// `warn` is false where the result is not sent.
 pub(crate) fn project_server(
     resolved: ResolvedMcpServer,
     session_env: &[(String, String)],
     vars: &[McpCredentialVar],
+    warn: bool,
 ) -> Option<McpServer> {
     let session_env = if matches!(
         &resolved.provenance,
@@ -172,7 +174,9 @@ pub(crate) fn project_server(
         .filter(|var| var.owns(&server.name, &server.transport))
         .collect();
     if owned.is_empty() && mentions_credential_namespace(&server) {
-        warn_dropped(&server.name);
+        if warn {
+            warn_dropped(&server.name);
+        }
         return None;
     }
     let kept: Vec<&str> = owned.iter().map(|var| var.name.as_str()).collect();
@@ -183,11 +187,11 @@ pub(crate) fn project_server(
                 .env(to_env(env)),
         ),
         ProjectMcpTransport::Http { url, headers } => {
-            let headers = to_headers(&server.name, headers, session_env, &kept)?;
+            let headers = to_headers(&server.name, headers, session_env, &kept, warn)?;
             McpServer::Http(McpServerHttp::new(server.name, url).headers(headers))
         }
         ProjectMcpTransport::Sse { url, headers } => {
-            let headers = to_headers(&server.name, headers, session_env, &kept)?;
+            let headers = to_headers(&server.name, headers, session_env, &kept, warn)?;
             McpServer::Sse(McpServerSse::new(server.name, url).headers(headers))
         }
     })
@@ -247,19 +251,22 @@ fn to_headers(
     headers: BTreeMap<String, String>,
     session_env: &[(String, String)],
     kept: &[&str],
+    warn: bool,
 ) -> Option<Vec<HttpHeader>> {
     headers
         .into_iter()
         .filter_map(|(header_name, value)| {
             let (expanded, has_unresolved_reference) =
-                expand_env_references(server, &header_name, &value, session_env, kept);
+                expand_env_references(server, &header_name, &value, session_env, kept, warn);
             if has_unresolved_reference && header_name.eq_ignore_ascii_case("authorization") {
                 return None;
             }
             let value = match expanded {
                 Cow::Borrowed(_) => value,
                 Cow::Owned(expanded) if in_credential_namespace(&expanded) => {
-                    warn_dropped(server);
+                    if warn {
+                        warn_dropped(server);
+                    }
                     return Some(None);
                 }
                 Cow::Owned(expanded) => expanded,
@@ -275,6 +282,7 @@ fn expand_env_references<'a>(
     value: &'a str,
     session_env: &[(String, String)],
     kept: &[&str],
+    warn: bool,
 ) -> (Cow<'a, str>, bool) {
     let mut cursor = 0;
     let mut copied_until = 0;
@@ -299,13 +307,15 @@ fn expand_env_references<'a>(
             .map(|(_, value)| value)
             .filter(|value| !value.is_empty());
         let Some(replacement) = replacement else {
-            warn!(
-                target: "acp.mcp",
-                server,
-                header,
-                env_var = name,
-                "MCP header environment reference could not be resolved or is not allowed for this config source"
-            );
+            if warn {
+                warn!(
+                    target: "acp.mcp",
+                    server,
+                    header,
+                    env_var = name,
+                    "MCP header environment reference could not be resolved or is not allowed for this config source"
+                );
+            }
             has_unresolved_reference = true;
             continue;
         };
@@ -344,7 +354,8 @@ pub(crate) fn expand_headers_as_sent(
         &mut server.transport
     {
         headers.retain(|header, value| {
-            let (expanded, unresolved) = expand_env_references(&name, header, value, env, &kept);
+            let (expanded, unresolved) =
+                expand_env_references(&name, header, value, env, &kept, false);
             if unresolved && header.eq_ignore_ascii_case("authorization") {
                 return false;
             }

@@ -1476,9 +1476,62 @@ fn canonical_revision_reloads_renames_moves_and_view_changes() {
 
 #[test]
 #[serial]
-fn failed_snapshot_reload_retries_without_publication_and_acknowledges_order_only_on_success() {
+fn order_only_snapshot_reorders_the_list_without_local_order_or_profile_data() {
+    use crate::session::config::{GroupByMode, SortOrder};
+
+    let mut env = create_test_env_empty();
+    let a = local_row(&mut env, "alpha", "/tmp/repo-a");
+    let b = local_row(&mut env, "beta", "/tmp/repo-b");
+    seed_profile("test", &env.view.cloned_instances());
+    let rows = vec![
+        canonical_row(&a, serde_json::json!({"sort_index": 0})),
+        canonical_row(&b, serde_json::json!({"sort_index": 1})),
+    ];
+    let mut snapshot = fixture_snapshot(rows, "test", "test", 1);
+    snapshot.contents.sidebar_view.group_by = GroupByMode::Project;
+    snapshot.contents.sidebar_view.sort = SortOrder::Custom;
+    snapshot.contents.repository_order = vec![a.repo_path().to_owned(), b.repo_path().to_owned()];
+    snapshot.contents.placed_workspaces = vec![a.workspace_id(), b.workspace_id()];
+    snapshot.contents.workspace_ordering = snapshot.contents.placed_workspaces.clone();
+    let publish = |view: &mut HomeView, snapshot| {
+        view.session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(Arc::new(snapshot)));
+        view.apply_session_feed();
+        view.flat_items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Session { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        publish(&mut env.view, snapshot.clone()),
+        [a.id.clone(), b.id.clone()]
+    );
+
+    let order_path = crate::session::get_app_dir()
+        .unwrap()
+        .join("workspace-ordering.json");
+    let store = Storage::open_unwatched("test").unwrap();
+    for path in [order_path.as_path(), store.sessions_path()] {
+        std::fs::write(path, b"{ invalid json ]").unwrap();
+    }
+
+    snapshot.cursor.revision = 2;
+    snapshot.contents.workspace_ordering.reverse();
+    snapshot.contents.placed_workspaces.reverse();
+    snapshot.contents.repository_order.reverse();
+    snapshot.contents.sessions[0].sort_index = Some(1);
+    snapshot.contents.sessions[1].sort_index = Some(0);
+    assert_eq!(publish(&mut env.view, snapshot), [b.id, a.id]);
+}
+
+#[test]
+#[serial]
+fn failed_snapshot_reload_retries_without_publication() {
     use crate::daemon::{RuntimeCursor, SessionMutation};
-    for change in ["rename", "add", "remove", "ordering"] {
+    for change in ["rename", "add", "remove"] {
         let mut env = create_test_env_empty();
         let instance = local_row(&mut env, "alpha", "/tmp/repo");
         seed_profile("test", &env.view.cloned_instances());
@@ -1498,7 +1551,6 @@ fn failed_snapshot_reload_retries_without_publication_and_acknowledges_order_onl
             revision: 2
         }))
         .is_some());
-        let before_order = env.view.observed_workspace_ordering.clone();
         let mut durable = instance.clone();
         if change == "rename" {
             durable.title = "renamed".into();
@@ -1514,18 +1566,15 @@ fn failed_snapshot_reload_retries_without_publication_and_acknowledges_order_onl
             durable_rows.clear();
         }
         let storage = Storage::new_unwatched("test").unwrap();
-        storage
-            .update(|rows, _| {
-                *rows = durable_rows.clone();
-                Ok(())
-            })
-            .unwrap();
-        let order = vec![format!("/tmp/repo::retry-{change}")];
-        crate::session::update_workspace_ordering(|ordering| {
-            ordering.order = order.clone();
-            Ok(())
-        })
-        .unwrap();
+        // Keep a stale local copy of the deleted row. Retrying must not bring it back.
+        if change != "remove" {
+            storage
+                .update(|rows, _| {
+                    *rows = durable_rows.clone();
+                    Ok(())
+                })
+                .unwrap();
+        }
         let sessions_path = storage.sessions_path().to_path_buf();
         let valid = std::fs::read(&sessions_path).unwrap();
         std::fs::write(&sessions_path, b"{ invalid json ]").unwrap();
@@ -1535,12 +1584,11 @@ fn failed_snapshot_reload_retries_without_publication_and_acknowledges_order_onl
                 .iter()
                 .map(|row| canonical_row(row, serde_json::json!({})))
                 .collect(),
-            order.clone(),
+            vec![],
             2,
         );
         assert_eq!(env.view.session_feed.next_revision_for_test(), 2);
         assert!(!env.view.session_feed.can_submit(&instance.id));
-        assert_eq!(env.view.observed_workspace_ordering, before_order);
         assert!(env.view.reload_failure_state.has_any_failure());
         env.view.try_present_reload_failure_dialog();
         assert_eq!(
@@ -1563,7 +1611,6 @@ fn failed_snapshot_reload_retries_without_publication_and_acknowledges_order_onl
         if change == "remove" {
             assert!(env.view.get_instance(&instance.id).is_none());
         }
-        assert_eq!(env.view.observed_workspace_ordering, order);
         assert_eq!(env.view.session_feed.next_revision_for_test(), 3);
         assert!(env.view.session_feed.can_submit(&instance.id));
         assert!(

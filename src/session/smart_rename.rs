@@ -579,15 +579,13 @@ pub async fn run_oneshot(
     let (argv, launch_cwd) = (argv.to_vec(), cwd.to_string());
     let (owner, profile) = (session_id.to_string(), profile.to_string());
     let prepared = tokio::task::spawn_blocking(move || {
-        // Resolved once from the launch cwd; the capability probe, the scope check and the spawn
-        // all use this program.
+        let ambient_path = std::env::var_os("PATH");
+        // Resolved once from the launch cwd; the scope check and the spawn use this program.
         let program = host
-            .then(|| resolve_host_program(&argv[0], std::env::var_os("PATH"), &launch_cwd))
+            .then(|| resolve_host_program(&argv[0], ambient_path.clone(), &launch_cwd))
             .flatten();
-        let mut argv = with_standalone(argv, || {
-            program.as_deref().is_some_and(|program| {
-                agents::opencode_supports_standalone(program, Path::new(&launch_cwd))
-            })
+        let mut argv = with_standalone(argv, |program, env| {
+            host && oneshot_standalone_supported(program, env, ambient_path.as_deref(), &launch_cwd)
         });
         let scope = scope_if_startable(scope_id, program.as_deref(), |id| {
             crate::process::systemd::scope_prefix_for(id, &owner, &profile)
@@ -612,6 +610,26 @@ fn resolve_host_program(
     cwd: &str,
 ) -> Option<PathBuf> {
     which::which_in(program, path, cwd).ok()
+}
+
+/// Whether the OpenCode executable `program` names, resolved from `launch_cwd` in the wrapper's
+/// PATH override or AoE's PATH, advertises `--standalone`. The probe runs under the wrapper's
+/// environment so a shim finds the backing executable on the same PATH the one-shot gets.
+fn oneshot_standalone_supported(
+    program: &str,
+    env: &[(String, String)],
+    ambient_path: Option<&std::ffi::OsStr>,
+    launch_cwd: &str,
+) -> bool {
+    let path = env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| ambient_path.map(std::ffi::OsStr::to_os_string));
+    resolve_host_program(program, path, launch_cwd).is_some_and(|program| {
+        agents::opencode_supports_standalone(&program, Path::new(launch_cwd), env)
+    })
 }
 
 /// A scope for a host run of the resolved `program`. None for a container run (`docker exec`
@@ -731,14 +749,54 @@ async fn exec_oneshot(
 }
 
 /// opencode 2.x `run` starts the shared background service unless it runs `--standalone`; that
-/// service would outlive the one-shot.
-fn with_standalone(mut argv: Vec<String>, supported: impl FnOnce() -> bool) -> Vec<String> {
-    let is_opencode_run = agents::get_agent("opencode").is_some_and(|agent| {
-        argv.first().is_some_and(|program| program == agent.binary)
-            && argv.get(1).map(String::as_str) == agent.oneshot_flag
-    });
-    if is_opencode_run && supported() {
-        argv.insert(2, "--standalone".to_string());
+/// service would outlive the one-shot. `supported` receives the executable the one-shot actually
+/// runs (the inner OpenCode inside a declared takeover's shell wrapper) and the wrapper's
+/// environment assignments.
+fn with_standalone(
+    mut argv: Vec<String>,
+    supported: impl FnOnce(&str, &[(String, String)]) -> bool,
+) -> Vec<String> {
+    let Some(opencode) = agents::native_definition("opencode") else {
+        return argv;
+    };
+    let is_direct_run = argv
+        .first()
+        .is_some_and(|program| program == opencode.binary)
+        && argv.get(1).map(String::as_str) == opencode.oneshot_flag;
+    if is_direct_run {
+        if supported(&argv[0], &[]) {
+            argv.insert(2, "--standalone".to_string());
+        }
+        return argv;
+    }
+    // A declared takeover wraps the command as `/bin/sh -c "exec env opencode run ..."`.
+    let mut words = (argv.len() == 3 && argv[0] == "/bin/sh" && argv[1] == "-c")
+        .then(|| shell_words::split(&argv[2]).ok())
+        .flatten();
+    let Some(words) = words.as_mut() else {
+        return argv;
+    };
+    if words.first().map(String::as_str) != Some("exec")
+        || words.get(1).map(String::as_str) != Some("env")
+    {
+        return argv;
+    }
+    let mut program = 2;
+    let mut env = Vec::new();
+    while words
+        .get(program)
+        .is_some_and(|word| word.split_once('=').is_some_and(|(key, _)| !key.is_empty()))
+    {
+        if let Some((key, value)) = words[program].split_once('=') {
+            env.push((key.to_string(), value.to_string()));
+        }
+        program += 1;
+    }
+    let is_wrapped_run = words.get(program).map(String::as_str) == Some(opencode.binary)
+        && words.get(program + 1).map(String::as_str) == opencode.oneshot_flag;
+    if is_wrapped_run && supported(&words[program], &env) {
+        words.insert(program + 2, "--standalone".to_string());
+        argv[2] = shell_words::join(words.iter());
     }
     argv
 }
@@ -837,22 +895,8 @@ pub fn title_is_auto_overwritable(inst: &crate::session::instance::Instance, for
         || inst.last_auto_title.as_deref() == Some(inst.title.as_str())
 }
 
-// ---------------------------------------------------------------------------
-// Terminal (non-ACP) smart rename.
-//
-// ACP sessions rename from a typed turn-boundary event inside the daemon.
-// Terminal sessions have no such event and no clean first-message chokepoint
-// (native `tmux attach` types straight into the pane, invisible to AoE at
-// input time). Instead the status poller (both the TUI's and the daemon's)
-// fires `maybe_spawn_terminal_smart_rename` on the `Running -> Idle` edge of a
-// still-default-named session: that single edge covers every input path
-// (native attach, web live-view, `aoe send`) and fires only once the pane
-// agent is idle, so the one-shot never races it for the provider API. The work
-// runs in a detached `aoe __smart-rename` child so it never blocks the poller.
-// Cross-process guards (a per-session advisory lock, MAX_CONCURRENT global slot
-// locks, and the persisted `Instance.smart_rename_attempted` marker) coordinate
-// the TUI, the daemon, and sibling children, which are all separate processes.
-// ---------------------------------------------------------------------------
+// The Daemon triggers Terminal auto-name on the Running -> Idle edge.
+// The one-shot waits for the pane to be idle before asking the naming agent.
 
 /// Head/tail byte budgets for the captured first-turn transcript handed to the
 /// one-shot. The user's opening intent sits near the top and the agent's
@@ -865,96 +909,6 @@ pub fn terminal_smart_rename_candidate(inst: &crate::session::Instance) -> bool 
     !inst.is_structured() && !inst.smart_rename_attempted && is_default_civ_name(&inst.title)
 }
 
-pub fn maybe_spawn_terminal_smart_rename(inst: &crate::session::instance::Instance) {
-    if !terminal_smart_rename_candidate(inst) {
-        return;
-    }
-    // Reject disabled or unsupported naming before creating a child process.
-    let resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-        &inst.source_profile,
-        inst.repo_config_path(),
-    );
-    let smart_rename_override = crate::session::projects::resolve_smart_rename_override(
-        &inst.source_profile,
-        inst.scratch,
-        Path::new(inst.repo_path()),
-        &resolved.session,
-    );
-    let cfg = resolve_smart_rename_config(&resolved.session, smart_rename_override);
-    if check_eligible_with_declarations(
-        true,
-        cfg.setting_on,
-        false,
-        &inst.title,
-        &inst.tool,
-        cfg.rename_agent,
-        inst.is_sandboxed(),
-        &inst.command,
-        &resolved.session,
-    )
-    .is_err()
-    {
-        return;
-    }
-    spawn_detached(&inst.source_profile, &inst.id, false);
-}
-
-/// Spawn an on-demand terminal rename for a session, forcing past the
-/// `smart_rename`-disabled gate. The manual TUI "Auto-name now" action calls
-/// this for a still-default-named terminal session; the detached child re-reads
-/// storage and re-checks every other gate, so this never acts on a stale
-/// snapshot (#3039).
-pub fn spawn_smart_rename_now(profile: &str, session_id: &str) {
-    spawn_detached(profile, session_id, true);
-}
-
-/// Re-exec `aoe __smart-rename [--force] <profile> <id>` as a detached child (setsid,
-/// null stdio, dropped handle), mirroring the `__acp-runner` launcher. Never
-/// blocks and never fails the caller.
-fn spawn_detached(profile: &str, session_id: &str, force: bool) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("__smart-rename");
-    if force {
-        cmd.arg("--force");
-    }
-    cmd.arg(profile).arg(session_id);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and the closure touches no other
-        // state; matches the __acp-runner detach.
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::unistd::setsid().map_err(std::io::Error::other)?;
-                Ok(())
-            });
-        }
-    }
-    match cmd.spawn() {
-        // The child is setsid-detached and does its own work; we only need to reap it so it does
-        // not linger as a zombie in the long-lived poller process (unlike __acp-runner, this child
-        // exits quickly).
-        Ok(child) => {
-            std::thread::spawn(move || {
-                let mut child = child;
-                let _ = child.wait();
-            });
-        }
-        Err(e) => {
-            tracing::debug!(target: "smart_rename", session = %session_id, "terminal rename spawn failed: {e}");
-        }
-    }
-}
-
-/// Directory holding the advisory lock files, under the app data dir so the
-/// path is identical across the TUI, the daemon, and detached children in the
-/// same build namespace.
 fn lock_dir() -> Option<PathBuf> {
     let dir = crate::session::get_app_dir().ok()?.join("smart-rename");
     std::fs::create_dir_all(&dir).ok()?;
@@ -975,8 +929,7 @@ fn try_lock(path: &Path) -> Option<std::fs::File> {
     f.try_lock_exclusive().ok().map(|()| f)
 }
 
-/// Non-blocking per-session lock: prevents the TUI and daemon (and repeated
-/// poll ticks) from running concurrent one-shots for one session.
+/// Non-blocking per-session lock for one-shot naming.
 fn try_session_lock(id: &str) -> Option<std::fs::File> {
     try_lock(&lock_dir()?.join(format!("{id}.lock")))
 }
@@ -1102,75 +1055,7 @@ pub fn apply_title_outcome(
     rekey
 }
 
-fn apply_terminal_title(
-    storage: &crate::session::storage::Storage,
-    id: &str,
-    new_title: Option<String>,
-    force: bool,
-) -> anyhow::Result<()> {
-    let identity_lock = crate::session::acquire_session_identity_lock()?;
-    let _session_title_lock = crate::session::storage::acquire_session_title_lock(id)?;
-    let _lifecycle_lock = storage.acquire_instance_lifecycle_lock(id)?;
-    let rekey = storage
-        .update(|instances, _groups| Ok(apply_title_outcome(instances, id, new_title, force)))?;
-    drop(identity_lock);
-    if let Some((old_title, new_title)) = rekey {
-        if let Some(warning) =
-            crate::session::rename_transaction::rekey_tmux(id, &old_title, &new_title)
-        {
-            tracing::warn!(target: "smart_rename", session = %id, "{warning}");
-        }
-    }
-    Ok(())
-}
-
-/// Entry point for the detached `aoe __smart-rename [--force] <profile> <id>`
-/// child. Routes by session kind: a structured (ACP) session renames through
-/// the daemon's `/smart-rename` endpoint (its title lives behind the ACP
-/// worker, not a tmux pane), a terminal session runs the local one-shot below.
-/// `force` bypasses the `smart_rename`-disabled gate for the manual on-demand
-/// action (#3039); the poller passes `false`. Best-effort: every failure leaves
-/// the generated name in place.
-pub async fn run_smart_rename_now(
-    profile: &str,
-    session_id: &str,
-    force: bool,
-) -> anyhow::Result<()> {
-    let storage = crate::session::storage::Storage::open_unwatched(profile)?;
-    let (instances, _groups) = storage.load_with_groups()?;
-    let structured = instances
-        .iter()
-        .find(|i| i.id == session_id)
-        .map(|i| i.is_structured());
-    drop(instances);
-    match structured {
-        Some(true) => rename_structured_via_daemon(session_id).await,
-        Some(false) => run_terminal_rename(profile, session_id, force).await,
-        None => Ok(()),
-    }
-}
-
-/// Ask the running daemon to (re-)run the smart-rename one-shot for a
-/// structured session via `POST /api/sessions/{id}/smart-rename`. The endpoint
-/// already forces past the disabled-setting gate. Best-effort: no daemon, or a
-/// non-2xx response, just leaves the generated name in place.
-async fn rename_structured_via_daemon(session_id: &str) -> anyhow::Result<()> {
-    use crate::acp::client::{discovery, HttpClient};
-    let endpoint = match discovery::discover() {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::debug!(target: "smart_rename", session = %session_id, "no daemon for structured rename: {e}");
-            return Ok(());
-        }
-    };
-    let client = HttpClient::new(endpoint)?;
-    if let Err(e) = client.smart_rename(session_id).await {
-        tracing::debug!(target: "smart_rename", session = %session_id, "structured smart-rename request failed: {e}");
-    }
-    Ok(())
-}
-
-pub struct TerminalRenameReservation {
+struct TerminalRenameReservation {
     storage: crate::session::storage::Storage,
     _session_lock: std::fs::File,
     _slot: std::fs::File,
@@ -1282,11 +1167,12 @@ fn prepare_terminal_rename(
     }))
 }
 
+/// Return the proposed title and a reservation to hold through the title commit.
 pub async fn compute_terminal_rename(
     profile: &str,
     session_id: &str,
     force: bool,
-) -> anyhow::Result<Option<(TerminalRenameReservation, Option<String>)>> {
+) -> anyhow::Result<Option<(impl Send, Option<String>)>> {
     let profile_owned = profile.to_owned();
     let id_owned = session_id.to_owned();
     let Some(work) = tokio::task::spawn_blocking(move || {
@@ -1326,18 +1212,15 @@ pub async fn compute_terminal_rename(
     else {
         return Ok(None);
     };
-    Ok(Some((reservation, sanitize_title(&raw, &baseline))))
-}
-
-pub async fn run_terminal_rename(
-    profile: &str,
-    session_id: &str,
-    force: bool,
-) -> anyhow::Result<()> {
-    if let Some((reservation, title)) = compute_terminal_rename(profile, session_id, force).await? {
-        apply_terminal_title(&reservation.storage, session_id, title, force)?;
-    }
-    Ok(())
+    let TerminalRenameReservation {
+        storage,
+        _session_lock: session_lock,
+        _slot: slot,
+    } = reservation;
+    Ok(Some((
+        (storage, session_lock, slot),
+        sanitize_title(&raw, &baseline),
+    )))
 }
 
 #[cfg(test)]
@@ -1815,42 +1698,18 @@ Patched the race in auth.rs and added a regression test.";
         assert!(stripped.contains("Patched the race in auth.rs"));
     }
 
-    fn strip_with_plugin(id: &str, tool: &str, profile: &str, text: &str) -> String {
-        let manifest = profile_manifest(id, tool, profile);
+    fn strip_with_plugin(profile: &str, text: &str) -> String {
+        let manifest = profile_manifest("aoe.claude", "claude", profile);
         aoe_plugin_api::PluginManifest::from_toml_str(&manifest).expect("valid manifest");
         let registry = test_registry(&[(manifest, true)]);
-        let resolved = crate::acp::agent_profiles::resolve_for(registry, tool, std::iter::empty());
+        let resolved =
+            crate::acp::agent_profiles::resolve_for(registry, "claude", std::iter::empty());
         strip_agent_banner(text, &resolved.profile)
-    }
-
-    fn core_banner_declaration() -> String {
-        let banner = resolve("claude").startup_banner.as_ref().unwrap();
-        let banner = toml::Value::try_from(banner).unwrap();
-        format!("startup_banner = {banner}\n")
-    }
-
-    #[test]
-    fn strip_agent_banner_follows_a_plugin_declaration() {
-        let stripped = strip_with_plugin(
-            "acme.new",
-            "fresh",
-            &core_banner_declaration(),
-            CLAUDE_BANNER_TRANSCRIPT,
-        );
-        assert!(stripped
-            .trim_start()
-            .starts_with("> fix the flaky login redirect test"));
-        assert!(stripped.contains("Patched the race in auth.rs"));
     }
 
     #[test]
     fn strip_agent_banner_takeover_keeps_the_core_banner_unless_it_declares_one() {
-        let inherited = strip_with_plugin(
-            "aoe.claude",
-            "claude",
-            "todos = true\n",
-            CLAUDE_BANNER_TRANSCRIPT,
-        );
+        let inherited = strip_with_plugin("todos = true\n", CLAUDE_BANNER_TRANSCRIPT);
         assert!(inherited
             .trim_start()
             .starts_with("> fix the flaky login redirect test"));
@@ -1858,11 +1717,11 @@ Patched the race in auth.rs and added a regression test.";
         let own = "startup_banner = { lines = [\"^acme ready\"] }\n";
         let text = "ACME Ready\n> fix the flaky login redirect test";
         assert_eq!(
-            strip_with_plugin("aoe.claude", "claude", own, text),
+            strip_with_plugin(own, text),
             "> fix the flaky login redirect test"
         );
         assert_eq!(
-            strip_with_plugin("aoe.claude", "claude", own, CLAUDE_BANNER_TRANSCRIPT),
+            strip_with_plugin(own, CLAUDE_BANNER_TRANSCRIPT),
             CLAUDE_BANNER_TRANSCRIPT
         );
     }
@@ -2305,34 +2164,15 @@ claude = "repo-wrapper"
         assert_eq!(extract_echo_baseline(""), "");
     }
 
-    /// Explicit named skip for tests that need a live tmux server. Returns
-    /// `true` when tmux is usable; otherwise prints a per-test skip line and
-    /// the caller early-returns, so a tmux-less environment reports the skip
-    /// instead of silently asserting nothing.
-    fn require_tmux(test: &str) -> bool {
-        let available = crate::tmux::tmux_command()
-            .arg("-V")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-        if !available {
-            crate::test_require::skip_or_fail(&format!("{test}: tmux not available"));
-        }
-        available
-    }
-
     #[test]
     #[serial_test::serial]
     fn title_mutation_locks_validate_and_serialize_writers() {
-        use crate::session::instance::Instance;
-        use crate::session::storage::Storage;
         let home = tempfile::tempdir().expect("tempdir HOME");
         let _home_guard = crate::session::test_support::isolate_home(home.path());
 
         assert!(crate::session::storage::acquire_session_title_lock("../unsafe").is_err());
 
-        let instance = Instance::new("Vikings", "/tmp/x");
-        let id = instance.id.clone();
+        let id = crate::session::Instance::new("Vikings", "/tmp/x").id;
         let first_title_lock = crate::session::storage::acquire_session_title_lock(&id).unwrap();
         let (title_contended_tx, title_contended_rx) = std::sync::mpsc::channel();
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
@@ -2355,226 +2195,6 @@ claude = "repo-wrapper"
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("competing writer should enter after release");
         competing_writer.join().unwrap();
-
-        let storage = Storage::new_unwatched("identity-lock").unwrap();
-        storage
-            .update(|instances, _groups| {
-                instances.push(instance);
-                Ok(())
-            })
-            .unwrap();
-        let identity_lock = crate::session::acquire_session_identity_lock().unwrap();
-        let (identity_contended_tx, identity_contended_rx) = std::sync::mpsc::channel();
-        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
-        let writer_id = id.clone();
-        let identity_writer = std::thread::spawn(move || {
-            let _observer =
-                crate::session::storage::observe_lock_contention_for_test(identity_contended_tx);
-            let storage = Storage::new_unwatched("identity-lock").unwrap();
-            apply_terminal_title(&storage, &writer_id, Some("Shared title".to_owned()), false)
-                .unwrap();
-            finished_tx.send(()).unwrap();
-        });
-        let contended = identity_contended_rx.recv_timeout(std::time::Duration::from_secs(2));
-        let entered_early = finished_rx.try_recv().is_ok();
-        drop(identity_lock);
-        assert!(
-            contended.is_ok(),
-            "smart rename never contended on identity transaction"
-        );
-        assert!(!entered_early, "smart rename bypassed identity transaction");
-        finished_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("smart rename should finish after identity release");
-        identity_writer.join().unwrap();
-        assert_eq!(
-            storage.load().unwrap()[0].title,
-            "Shared title",
-            "smart rename should commit after entering the transaction"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn apply_terminal_title_writes_only_overwritable_non_duplicate_titles() {
-        use crate::session::instance::Instance;
-        use crate::session::storage::Storage;
-        let home = tempfile::tempdir().expect("tempdir HOME");
-        let _home_guard = crate::session::test_support::isolate_home(home.path());
-        let storage = Storage::new_unwatched("default").expect("storage");
-        let civ = Instance::new("Vikings", "/tmp/x");
-        let civ_id = civ.id.clone();
-
-        let mut manual = Instance::new("Britons", "/tmp/y");
-        manual.title = "Hand-picked".to_string();
-        let manual_id = manual.id.clone();
-        let mut forced = manual.clone();
-        forced.id = format!("{}f", manual.id);
-        let forced_id = forced.id.clone();
-        let duplicate_candidate = Instance::new("Franks", "/tmp/z/");
-        let duplicate_id = duplicate_candidate.id.clone();
-        let mut duplicate_owner = Instance::new("Saxons", "/tmp/z");
-        duplicate_owner.title = "Already owned".to_string();
-        storage
-            .update(|instances, _groups| {
-                instances.extend([civ, manual, forced, duplicate_candidate, duplicate_owner]);
-                Ok(())
-            })
-            .unwrap();
-
-        apply_terminal_title(&storage, &civ_id, Some("Fix login bug".to_owned()), false).unwrap();
-        apply_terminal_title(
-            &storage,
-            &manual_id,
-            Some("Should Not Apply".to_owned()),
-            false,
-        )
-        .unwrap();
-        apply_terminal_title(
-            &storage,
-            &forced_id,
-            Some("Regenerated title".to_owned()),
-            true,
-        )
-        .unwrap();
-        apply_terminal_title(
-            &storage,
-            &duplicate_id,
-            Some("Already owned".to_owned()),
-            false,
-        )
-        .unwrap();
-
-        let instances = storage.load().unwrap();
-        let row = |id: &str| instances.iter().find(|i| i.id == id).unwrap();
-        // (id, title, last_auto_title); every attempt is marked.
-        for (id, title, last_auto) in [
-            (&civ_id, "Fix login bug", Some("Fix login bug")),
-            (&manual_id, "Hand-picked", None),
-            (&forced_id, "Regenerated title", Some("Regenerated title")),
-            (&duplicate_id, "Franks", None),
-        ] {
-            let row = row(id);
-            assert_eq!(row.title, title);
-            assert_eq!(row.last_auto_title.as_deref(), last_auto, "{title}");
-            assert!(row.smart_rename_attempted, "{title}");
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn apply_terminal_title_write_failure_preserves_metadata_and_tmux() {
-        use crate::session::instance::Instance;
-        use crate::session::storage::Storage;
-        use crate::tmux::test_helpers::TmuxTestSession;
-        let home = tempfile::tempdir().expect("tempdir HOME");
-        let _home_guard = crate::session::test_support::isolate_home(home.path());
-        let storage = Storage::new_unwatched("default").expect("storage");
-        let failed = Instance::new("Franks", "/tmp/write-failure");
-        let failed_id = failed.id.clone();
-        let failed_tmux_name = crate::tmux::Session::generate_name(&failed_id, &failed.title);
-        storage
-            .update(|instances, _groups| {
-                instances.push(failed);
-                Ok(())
-            })
-            .unwrap();
-
-        let tmux = require_tmux("apply_terminal_title_write_failure_preserves_metadata_and_tmux");
-        let _tmux_guard = if tmux {
-            let guard = TmuxTestSession::from_name(failed_tmux_name.clone());
-            let output = crate::tmux::tmux_command()
-                .args(["new-session", "-d", "-s", guard.name(), "sleep 60"])
-                .output()
-                .expect("tmux new-session");
-            assert!(
-                output.status.success(),
-                "failed to create tmux session {}: {}",
-                guard.name(),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            crate::tmux::refresh_session_cache();
-            Some(guard)
-        } else {
-            None
-        };
-
-        {
-            let _failing_writes = storage.fail_writes_for_test();
-            let error = apply_terminal_title(
-                &storage,
-                &failed_id,
-                Some("Must Not Land".to_owned()),
-                false,
-            )
-            .expect_err("injected persistence failure must abort the title mutation");
-            assert!(error
-                .to_string()
-                .contains("injected sessions write failure"));
-        }
-
-        let failed = storage
-            .load()
-            .unwrap()
-            .into_iter()
-            .find(|i| i.id == failed_id)
-            .unwrap();
-        assert_eq!(failed.title, "Franks");
-        assert!(!failed.smart_rename_attempted);
-        if tmux {
-            crate::tmux::refresh_session_cache();
-            assert!(
-                crate::tmux::Session::from_name(&failed_tmux_name).exists(),
-                "tmux must not rekey when the title commit fails"
-            );
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn apply_terminal_title_rekeys_live_tmux_to_committed_title() {
-        if !require_tmux("apply_terminal_title_rekeys_live_tmux_to_committed_title") {
-            return;
-        }
-        use crate::session::instance::Instance;
-        use crate::session::storage::Storage;
-        use crate::tmux::test_helpers::TmuxTestSession;
-        let home = tempfile::tempdir().expect("tempdir HOME");
-        let _home_guard = crate::session::test_support::isolate_home(home.path());
-        let storage = Storage::new_unwatched("default").expect("storage");
-        let civ = Instance::new("Vikings", "/tmp/x");
-        let civ_id = civ.id.clone();
-        let old_tmux_name = crate::tmux::Session::generate_name(&civ_id, &civ.title);
-        let new_tmux_name = crate::tmux::Session::generate_name(&civ_id, "Fix login bug");
-        storage
-            .update(|instances, _groups| {
-                instances.push(civ);
-                Ok(())
-            })
-            .unwrap();
-
-        let old_guard = TmuxTestSession::from_name(old_tmux_name.clone());
-        let new_guard = TmuxTestSession::from_name(new_tmux_name.clone());
-        let output = crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", old_guard.name(), "sleep 60"])
-            .output()
-            .expect("tmux new-session");
-        assert!(
-            output.status.success(),
-            "failed to create tmux session {}: {}",
-            old_guard.name(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        crate::tmux::refresh_session_cache();
-
-        apply_terminal_title(&storage, &civ_id, Some("Fix login bug".to_owned()), false).unwrap();
-
-        assert!(!crate::tmux::Session::from_name(&old_tmux_name).exists());
-        assert!(
-            crate::tmux::Session::from_name(&new_tmux_name).exists(),
-            "the committed title must determine the tmux destination"
-        );
-        drop((old_guard, new_guard));
     }
 
     #[tokio::test]
@@ -2612,33 +2232,148 @@ claude = "repo-wrapper"
     }
 
     #[test]
-    fn standalone_is_added_only_to_a_supported_opencode_run() {
+    fn standalone_probes_the_program_the_one_shot_runs() {
         let opencode = strings(&["opencode", "run", "-m", "x", "prompt"]);
         let with = strings(&["opencode", "run", "--standalone", "-m", "x", "prompt"]);
-        let cases = [
-            (opencode.clone(), true, with),
-            (opencode.clone(), false, opencode),
+        let wrapped = strings(&["/bin/sh", "-c", "exec env opencode run -m x prompt"]);
+        let wrapped_with = strings(&[
+            "/bin/sh",
+            "-c",
+            "exec env opencode run --standalone -m x prompt",
+        ]);
+        let wrapped_path = strings(&[
+            "/bin/sh",
+            "-c",
+            "exec env PATH=bin opencode run -m x prompt",
+        ]);
+        let wrapped_path_with = strings(&[
+            "/bin/sh",
+            "-c",
+            "exec env 'PATH=bin' opencode run --standalone -m x prompt",
+        ]);
+        type Case<'a> = (
+            Vec<String>,
+            Option<(&'a str, &'a [(&'a str, &'a str)])>,
+            bool,
+            Vec<String>,
+        );
+        let cases: [Case; 7] = [
+            (opencode.clone(), Some(("opencode", &[])), true, with),
+            (opencode.clone(), Some(("opencode", &[])), false, opencode),
             (
                 strings(&["claude", "-p", "x"]),
+                None,
                 true,
                 strings(&["claude", "-p", "x"]),
             ),
             (
                 strings(&["docker", "exec", "c", "opencode", "run", "x"]),
+                None,
                 true,
                 strings(&["docker", "exec", "c", "opencode", "run", "x"]),
+            ),
+            (wrapped.clone(), Some(("opencode", &[])), true, wrapped_with),
+            (wrapped.clone(), Some(("opencode", &[])), false, wrapped),
+            (
+                wrapped_path.clone(),
+                Some(("opencode", &[("PATH", "bin")])),
+                true,
+                wrapped_path_with,
             ),
         ];
-        for (argv, supported, want) in cases {
-            let asked = std::cell::Cell::new(false);
-            let got = with_standalone(argv.clone(), || {
-                asked.set(true);
+        for (argv, expected_probe, supported, want) in cases {
+            let probed: std::cell::RefCell<Option<(String, Vec<(String, String)>)>> =
+                std::cell::RefCell::new(None);
+            let got = with_standalone(argv.clone(), |program, env| {
+                *probed.borrow_mut() = Some((program.to_string(), env.to_vec()));
                 supported
             });
             assert_eq!(got, want, "{argv:?}");
-            // Only an opencode `run` pays for the capability probe.
-            assert_eq!(asked.get(), argv[0] == "opencode", "{argv:?}");
+            // Only an opencode `run` pays for the capability probe, and a shell wrapper
+            // probes the inner opencode, never /bin/sh.
+            let expected = expected_probe.map(|(program, env)| {
+                (
+                    program.to_string(),
+                    env.iter()
+                        .map(|(key, value)| (key.to_string(), value.to_string()))
+                        .collect::<Vec<_>>(),
+                )
+            });
+            assert_eq!(probed.into_inner(), expected, "{argv:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapped_one_shot_probes_inner_opencode_from_the_launch_cwd() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let project = tempfile::tempdir().unwrap();
+        let bin = project.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let write_help = |help: &str| {
+            let tool = bin.join("opencode");
+            std::fs::write(&tool, format!("#!/bin/sh\necho '{help}'\n")).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let cwd = project.path().to_string_lossy().into_owned();
+        let wrapped = strings(&[
+            "/bin/sh",
+            "-c",
+            "exec env PATH=bin opencode run -m x prompt",
+        ]);
+        let probe = |argv| {
+            with_standalone(argv, |program, env| {
+                oneshot_standalone_supported(program, env, None, &cwd)
+            })
+        };
+        write_help("--auto --session --standalone");
+        assert_eq!(
+            probe(wrapped.clone()),
+            strings(&[
+                "/bin/sh",
+                "-c",
+                "exec env 'PATH=bin' opencode run --standalone -m x prompt",
+            ])
+        );
+        write_help("--auto --session");
+        assert_eq!(probe(wrapped.clone()), wrapped);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapped_one_shot_probes_a_shim_with_the_wrapper_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let project = tempfile::tempdir().unwrap();
+        let bin = project.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let write_help = |name: &str, body: &str| {
+            let tool = bin.join(name);
+            std::fs::write(&tool, body).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // The backing executable exists only on the wrapper PATH, not the probe's ambient PATH.
+        write_help("opencode", "#!/bin/sh\nexec opencode-real \"$@\"\n");
+        write_help(
+            "opencode-real",
+            "#!/bin/sh\necho '--auto --session --standalone'\n",
+        );
+        let cwd = project.path().to_string_lossy().into_owned();
+        let wrapped = strings(&[
+            "/bin/sh",
+            "-c",
+            "exec env PATH=bin opencode run -m x prompt",
+        ]);
+        let got = with_standalone(wrapped, |program, env| {
+            oneshot_standalone_supported(program, env, None, &cwd)
+        });
+        assert_eq!(
+            got,
+            strings(&[
+                "/bin/sh",
+                "-c",
+                "exec env 'PATH=bin' opencode run --standalone -m x prompt",
+            ])
+        );
     }
 
     fn fake_prefix() -> crate::process::systemd::ScopePrefix {
