@@ -1512,6 +1512,7 @@ pub fn agent_pane_metadata_in<'a>(
 /// title-derived name. Keep this stricter view separate from display resolution.
 fn with_unique_agent_session_name<T>(
     id: &str,
+    derived: Option<&str>,
     read: impl FnOnce(Option<&str>) -> T,
 ) -> anyhow::Result<T> {
     use crate::session::LaunchIndeterminateCause;
@@ -1539,18 +1540,34 @@ fn with_unique_agent_session_name<T>(
         candidates.next().is_none(),
         LaunchIndeterminateCause::OwnershipUnproven
     );
-    Ok(read(selected.map(|(name, _)| name.as_str())))
+    let selected = selected.map(|(name, _)| name.as_str()).or_else(|| {
+        derived.filter(|derived| {
+            sessions
+                .get(*derived)
+                .is_some_and(|session| session.kind.is_none_or(|kind| kind == SessionKind::Agent))
+        })
+    });
+    Ok(read(selected))
 }
 
 /// Select a fresh, unique Agent candidate, including corpses; unknown or
 /// ambiguous inventory is an error, not absence or a readiness observation.
 pub fn unique_agent_session_name(id: &str) -> anyhow::Result<Option<String>> {
-    with_unique_agent_session_name(id, |name| name.map(str::to_owned))
+    with_unique_agent_session_name(id, None, |name| name.map(str::to_owned))
+}
+
+/// [`unique_agent_session_name`], or else a live `derived` name that no marker gives to another
+/// kind: unmarked, an agent titled `term Foo` has the shape of a paired terminal.
+pub(crate) fn unique_or_derived_agent_session_name(
+    id: &str,
+    derived: &str,
+) -> anyhow::Result<Option<String>> {
+    with_unique_agent_session_name(id, Some(derived), |name| name.map(str::to_owned))
 }
 
 /// Check the same launch-only uniqueness contract without copying a name.
 pub(crate) fn unique_agent_session_presence(id: &str) -> anyhow::Result<SessionExistence> {
-    with_unique_agent_session_name(id, |name| {
+    with_unique_agent_session_name(id, None, |name| {
         if name.is_some() {
             SessionExistence::Present
         } else {

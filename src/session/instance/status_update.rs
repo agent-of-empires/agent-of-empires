@@ -1047,7 +1047,8 @@ impl Instance {
 
         // This lookup refreshes the inventory even when the shared cache is still fresh, and
         // refuses ambiguous identities rather than mistaking a title-derived miss for absence.
-        let session = match tmux::unique_agent_session_name(&self.id) {
+        let derived = tmux::Session::generate_name(&self.id, &self.title);
+        let session = match tmux::unique_or_derived_agent_session_name(&self.id, &derived) {
             Ok(Some(name)) => tmux::Session::from_name(&name),
             Ok(None) => return true,
             Err(_) => return false,
@@ -1858,6 +1859,32 @@ mod tests {
         assert!(
             !inst.terminal_worktree_edit_is_safe(),
             "ambiguous agent identity"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_worktree_safety_reads_a_legacy_agent_named_like_a_paired_terminal() {
+        tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _cache = tmux::SessionCacheGuard::capture_restore_only();
+        let mut inst = Instance::new("term legacy", "/tmp");
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        // No `@aoe_kind` marker, as for a session created before it existed.
+        let _pane = spawn_pane(&name, "echo safety-ready; sleep 300");
+        assert!(wait_for_pane(&name, "safety-ready"));
+        write_hook_status(&inst.id, "running");
+        assert!(!inst.terminal_worktree_edit_is_safe(), "busy legacy agent");
+        assert!(tmux::tmux_command()
+            .args(["set-option", "-t", &name, "@aoe_kind", "term"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(
+            inst.terminal_worktree_edit_is_safe(),
+            "marked as a terminal"
         );
     }
 

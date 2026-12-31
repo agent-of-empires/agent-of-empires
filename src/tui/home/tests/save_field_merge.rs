@@ -204,6 +204,10 @@ async fn canonical_profile_move_regroups_then_moves_authoritative_peer_state() {
 #[tokio::test]
 #[serial]
 async fn canonical_profile_collision_rejects_before_any_effect_or_partial_commit() {
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
     for tied in [false, true] {
         let (_temp, _guard) = test_home();
         let repo = TempDir::new().unwrap();

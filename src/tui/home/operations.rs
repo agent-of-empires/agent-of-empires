@@ -1149,6 +1149,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     async fn check_worktree_edit(status: Status, sandboxed: bool, running: bool) {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
         let home = crate::session::test_support::isolate_app_dir();
         let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
         crate::session::config::update_config(|config| {

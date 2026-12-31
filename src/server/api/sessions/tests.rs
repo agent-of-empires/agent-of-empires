@@ -7219,6 +7219,11 @@ async fn terminal_folder_edits_refuse_kept_idle_without_touching_the_agent() -> 
     let before = std::fs::read(storage.sessions_path())?;
     for operation in ["workdir", "rename", "cli-rename", "attach"] {
         let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(operation != "workdir");
+        // An idle worker left from the structured view, which attach would retire.
+        let worker = match operation {
+            "attach" => Some(state.acp_supervisor.test_insert_worker(&row.id).await),
+            _ => None,
+        };
         let response = match operation {
             "workdir" => set_worktree_name(
                 State(state.clone()),
@@ -7284,6 +7289,15 @@ async fn terminal_folder_edits_refuse_kept_idle_without_touching_the_agent() -> 
         assert_eq!(pane_field(&pane, "#{pane_pid}"), pid, "{operation}");
         assert_eq!(pane_field(&pane, "#{pane_dead}"), "0", "{operation}");
         assert_eq!(state.instances.read().await[0].status, Status::Idle);
+        if let Some(worker) = worker {
+            let supervisor = &state.acp_supervisor;
+            assert!(
+                supervisor
+                    .is_current_worker_generation(&row.id, worker)
+                    .await,
+                "attach retired the worker before refusing"
+            );
+        }
     }
     Ok(())
 }
@@ -9861,6 +9875,10 @@ async fn set_worktree_name_refuses_recovered_checkout_claimed_in_another_profile
 #[cfg(unix)]
 async fn set_worktree_name_revalidates_claims_observed_without_global_exclusion(
 ) -> anyhow::Result<()> {
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
     let _home = crate::session::test_support::isolate_app_dir();
     let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
     for mode in ["new row", "late alias", "stalled registry"] {
@@ -10364,6 +10382,10 @@ async fn explicit_rename_rolls_back_git_when_registry_write_fails() -> anyhow::R
 #[serial_test::serial]
 async fn tied_rename_persist_failure_reports_actual_git_effects_without_rollback(
 ) -> anyhow::Result<()> {
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
     let _home = crate::session::test_support::isolate_app_dir();
     let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(true);
     let root = tempfile::tempdir()?;
@@ -10427,6 +10449,10 @@ async fn tied_rename_persist_failure_reports_actual_git_effects_without_rollback
 #[serial_test::serial]
 async fn composed_tied_rename_validates_target_before_git_and_publishes_actual_path(
 ) -> anyhow::Result<()> {
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
     let _home = crate::session::test_support::isolate_app_dir();
     let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(true);
     let root = tempfile::tempdir()?;
@@ -10526,6 +10552,10 @@ async fn composed_tied_rename_validates_target_before_git_and_publishes_actual_p
 #[serial_test::serial]
 async fn attach_receipt_preserves_added_repo_metadata_and_complete_peer_publication(
 ) -> anyhow::Result<()> {
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
     let _home = crate::session::test_support::isolate_app_dir();
     let root = tempfile::tempdir()?;
     let main = root.path().join("main");
