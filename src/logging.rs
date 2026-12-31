@@ -782,14 +782,8 @@ impl SizeRotatingWriter {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        match lock_file.try_lock_exclusive() {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // Another process is rotating; the next check sees the inode change and reopens.
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        }
+        // Wait for a writer that is rotating: writing on would grow the file it archives.
+        lock_file.lock_exclusive()?;
 
         // Re-stat under the lock: another process may have rotated since the caller's check.
         let still_full = std::fs::metadata(&self.path).is_ok_and(|meta| {
@@ -1219,6 +1213,39 @@ mod tests {
         late.file.write_all(b"after\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
         assert!(!path_with_suffix(&path, ".2").exists(), "rotated twice");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_adds_nothing_to_a_full_file_while_another_writer_rotates_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("worker.log");
+        let policy = RotationPolicy {
+            kind: RotationKind::Size,
+            max_size_bytes: 64,
+            keep_count: 2,
+        };
+        let mut writer = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+        writer.file.write_all(&[b'x'; 64]).unwrap();
+        let lock = std::fs::File::create(path_with_suffix(&path, ".lock")).unwrap();
+        lock.lock_exclusive().unwrap();
+
+        let (events, seen) = std::sync::mpsc::channel();
+        let writing = std::thread::spawn(move || {
+            events.send("started").unwrap();
+            writer.write_all(b"one\ntwo\n").unwrap();
+            events.send("written").unwrap();
+        });
+        assert_eq!(seen.recv().unwrap(), "started");
+        let during = seen.recv_timeout(std::time::Duration::from_millis(200));
+        let archive = path_with_suffix(&path, ".1");
+        std::fs::rename(&path, &archive).unwrap();
+        drop(lock);
+        writing.join().unwrap();
+
+        assert!(during.is_err(), "wrote while the file was being rotated");
+        assert_eq!(std::fs::metadata(archive).unwrap().len(), 64);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
     }
 
     #[cfg(unix)]
