@@ -420,7 +420,7 @@ impl HomeView {
                 || instance.group_path != row.group_path
                 || instance.source_profile != row.profile
                 || instance.tool != row.tool
-                || instance.view != row.view
+                || instance.runtime != row.view
                 || instance.base_branch_override != row.base_branch_override
                 || actual_worktree != expected_worktree
         })
@@ -661,7 +661,7 @@ impl HomeView {
             instance.tool.clone_from(&row.tool);
             instance.command.clone_from(&row.command);
             instance.extra_args.clone_from(&row.extra_args);
-            instance.view = row.view;
+            instance.runtime = row.view;
             instance
                 .base_branch_override
                 .clone_from(&row.base_branch_override);

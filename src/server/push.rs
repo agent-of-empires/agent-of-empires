@@ -276,12 +276,15 @@ pub fn load_or_generate_action_key(path: &Path) -> anyhow::Result<[u8; 32]> {
     lock_file.lock_exclusive()?;
 
     if path.exists() {
-        return load_action_key(path);
+        let result = load_action_key(path);
+        _ = FileExt::unlock(&lock_file);
+        return result;
     }
 
     let mut key = [0u8; 32];
     getrandom::fill(&mut key).map_err(|e| anyhow::anyhow!("getrandom failed: {}", e))?;
     persist_action_key(path, &key)?;
+    _ = FileExt::unlock(&lock_file);
     Ok(key)
 }
 
@@ -3668,7 +3671,7 @@ mod tests {
             post_action(state.clone(), &token).await,
             StatusCode::BAD_GATEWAY
         );
-        state.token_manager.rotate().await;
+        state.token_manager.rotate().await.unwrap();
         assert_eq!(
             post_action(state.clone(), &token).await,
             StatusCode::BAD_GATEWAY,

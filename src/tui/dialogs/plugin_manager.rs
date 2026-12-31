@@ -2514,6 +2514,41 @@ mod mouse_tests {
 
     #[test]
     #[serial_test::serial]
+    fn install_refuses_when_previous_log_cannot_be_removed() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let log = tui_job_log("install", "acme.widget").unwrap();
+        std::fs::create_dir_all(&log).unwrap();
+
+        let mut dialog = PluginManagerDialog::new();
+        dialog.open_popup(Popup::Install(Box::new(InstallConsent {
+            id: "acme.widget".into(),
+            version: "1.0.0".into(),
+            source: "gh:acme/widget".into(),
+            notice: String::new(),
+            unverified: false,
+            validation: "verified".into(),
+            capabilities: Vec::new(),
+            ui: Vec::new(),
+            build_steps: Vec::new(),
+            agent_integrations: Vec::new(),
+            sandbox_report_dir: String::new(),
+            fingerprint: "reviewed".into(),
+        })));
+        dialog.handle_key(KeyEvent::new(
+            KeyCode::Char('y'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+
+        let buffer = draw(120, 25, |frame, theme| {
+            dialog.render(frame, frame.area(), theme)
+        });
+        find(&buffer, "Could not clear previous install log");
+        assert!(dialog.pending.is_none(), "installation must not start");
+        assert!(log.is_dir());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn install_consent_discloses_plugin_agent_launch_command() {
         let mut dialog = PluginManagerDialog::new();
         dialog.open_popup(Popup::Install(Box::new(

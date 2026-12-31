@@ -826,8 +826,8 @@ const CAPTURE_EXISTS_API_VERSION: u32 = 75;
 /// resumed as known. Absence, for an id no report has confirmed that the launch the row last
 /// ran minted, once that launch has ended, makes the next launch start that id fresh instead
 /// of resuming it. Both need the row to hold that id under a binding of an execution and the
-/// `launch_id` it last ran, and neither applies while a start is in progress; a report that
-/// does not fit is refused with `applied = false` and a reason.
+/// `launch_id` it last ran. A report that could interfere with a start or unresolved
+/// Structured establishment is refused with `applied = false` and a reason.
 fn session_capture_exists(
     state: &HostApiState,
     ctx: &PluginRpcContext,
@@ -890,7 +890,10 @@ fn session_capture_exists(
             let Some(row) = instances.iter_mut().find(|row| row.id == session_id) else {
                 return Ok(Some("stale"));
             };
-            if !expected.matches(row) || row.agent_session_id.as_deref() != Some(sid.as_str()) {
+            if row.has_unresolved_acp_establishment()
+                || !expected.matches(row)
+                || row.agent_session_id.as_deref() != Some(sid.as_str())
+            {
                 return Ok(Some("stale"));
             }
             let provenance = row
@@ -3271,6 +3274,30 @@ sandbox = "pane_scoped"
             "absence after presence"
         );
         assert!(row(&stopped).unwritten_pin.is_none());
+
+        let retained = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                let row = rows.iter_mut().find(|row| row.id == retained).unwrap();
+                row.arm_acp_establishment_for_view_switch(&storage)
+            })
+            .unwrap();
+        let checkpoint = row(&retained);
+        for exists in [true, false] {
+            assert_eq!(
+                report(&state, &retained, "launch-1", exists).unwrap(),
+                json!({ "applied": false, "reason": "stale" })
+            );
+        }
+        let retained = row(&retained);
+        assert!(checkpoint.conversation_state().matches(&retained));
+        assert_eq!(retained.minted_launch, checkpoint.minted_launch);
+        assert_eq!(retained.unwritten_pin, checkpoint.unwritten_pin);
     }
 
     #[test]

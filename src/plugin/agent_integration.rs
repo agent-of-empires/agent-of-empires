@@ -4176,7 +4176,7 @@ provider_versions = ["^18"]
 
         // A worker records its own transcript, so no declaration advertises one for it.
         let mut worker = instance.clone();
-        worker.view = crate::session::View::Structured;
+        worker.runtime = crate::session::View::Structured;
         assert!(!transcript_provided(&worker));
     }
 
@@ -5327,7 +5327,7 @@ api_version = 36
             let mut inst = Instance::new("hooks-shown-status", "/tmp");
             inst.tool = tool.into();
             inst.command = tool.into();
-            inst.view = view;
+            inst.runtime = view;
             inst.status = status;
             inst.shown_status()
         };

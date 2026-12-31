@@ -638,7 +638,7 @@ mod tests {
         let mut inst = crate::session::Instance::new("Vikings", "/tmp/deadline-queue");
         inst.tool = "claude".to_string();
         inst.source_profile = "default".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let id = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         // Both slots busy with other renames for longer than the deadline.
