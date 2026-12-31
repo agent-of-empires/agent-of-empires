@@ -59,10 +59,7 @@ pub(super) fn document<'a>(
         }
         let row = rows.read(index)?;
         if let Some(zone) = message_zone {
-            let agent_reply = matches!(
-                row.kind,
-                Kind::Message | Kind::Thinking | Kind::ToolStart | Kind::EmptyOutput
-            );
+            let agent_reply = matches!(row.kind, Kind::Message | Kind::Thinking | Kind::ToolStart);
             if times.show(row.kind, row.unprompted_turn, agent_reply) && !row.imported {
                 let label = crate::tui::message_time::label(zone, row.at, now);
                 let style = Style::default().fg(theme.dimmed);
@@ -211,8 +208,7 @@ pub(super) fn document<'a>(
                     document.blank_lines(1)?;
                 }
             }
-            Kind::EmptyOutput
-            | Kind::ContextReset
+            Kind::ContextReset
             | Kind::SessionCleared
             | Kind::Compacted
             | Kind::Summary

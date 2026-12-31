@@ -47,6 +47,7 @@ impl Replay {
         sequence: u64,
         event: View<'_, Disk>,
         recorded_at: Option<crate::time::Timestamp>,
+        metadata: &crate::acp::event_sender::EventMetadata,
     ) -> io::Result<()> {
         let reopening = match &event {
             View::ToolCallStarted { tool_call }
@@ -58,7 +59,7 @@ impl Replay {
         };
         for delta in self
             .model
-            .apply_recorded(sequence, event, recorded_at)?
+            .apply_recorded(sequence, event, recorded_at, metadata)?
             .into_iter()
         {
             self.invocations.apply(delta?, reopening)?;

@@ -669,10 +669,21 @@ impl EmbeddedView {
         Ok(view)
     }
 
+    pub(crate) fn can_submit_prompt_intent(&self) -> bool {
+        self.state.can_submit_prompt_intent()
+    }
+
     /// Mounted fixture with controlled HTTP and caller-fed WebSocket messages.
     /// No automatic connection, worker startup or side-channel tasks.
     #[cfg(test)]
     pub(crate) fn for_test(session_id: &str, endpoint: Option<DaemonEndpoint>) -> Self {
+        let mut view = Self::offline_for_test(session_id, endpoint);
+        view.state.mark_native_ready_for_test();
+        view
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offline_for_test(session_id: &str, endpoint: Option<DaemonEndpoint>) -> Self {
         let endpoint = endpoint.unwrap_or_else(|| {
             crate::daemon::DaemonEndpoint::new(
                 "http://127.0.0.1:1".into(),
@@ -868,7 +879,7 @@ impl EmbeddedView {
             EmbeddedEvent::Socket(SocketEvent::Message(None)) => {
                 // Channel closed without an error frame: treat as a disconnect so
                 // `next_event` stops polling the dead handle.
-                self.state.drop_socket();
+                self.state.disconnect_management();
                 set_toast(
                     &mut self.state,
                     &mut self.toast_deadline,

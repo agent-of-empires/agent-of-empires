@@ -264,7 +264,7 @@ fn a_click_on_the_live_row_leaves_unless_it_ends_a_double_click() {
         let id = env.view.selected_session.clone().unwrap();
         if structured {
             env.view
-                .mutate_instance(&id, |inst| inst.view = crate::session::View::Structured);
+                .mutate_instance(&id, |inst| inst.runtime = crate::session::View::Structured);
         }
         let live = Some(live_send_state(&id, "row-2", "aoe_test_live_row"));
         let t0 = Instant::now();
@@ -416,8 +416,9 @@ fn structured_click_leaves_a_relay_on_another_session() {
         Item::Session { id, .. } => id.clone(),
         _ => panic!("flat_items[2] should be a session"),
     };
-    env.view
-        .mutate_instance(&target, |inst| inst.view = crate::session::View::Structured);
+    env.view.mutate_instance(&target, |inst| {
+        inst.runtime = crate::session::View::Structured
+    });
     env.view.view_mode = ViewMode::Structured;
     env.view.live_send = Some(LiveSendState {
         session_id: Some(left_behind),
@@ -592,7 +593,7 @@ fn click_on_session_that_cannot_go_live_only_selects() {
             inst.status = crate::session::Status::Deleting
         }),
         ("structured", |inst| {
-            inst.view = crate::session::View::Structured
+            inst.runtime = crate::session::View::Structured
         }),
     ];
     for (label, mutate) in cases {
@@ -724,8 +725,9 @@ fn sidebar_click_survives_structured_preview_focus_handoff() {
     for right_click in [false, true] {
         let mut env = create_test_env_with_sessions(3);
         let selected = env.view.selected_session.clone().unwrap();
-        env.view
-            .mutate_instance(&selected, |row| row.view = crate::session::View::Structured);
+        env.view.mutate_instance(&selected, |row| {
+            row.runtime = crate::session::View::Structured
+        });
         env.view.set_view_mode(ViewMode::Structured);
         let mut preview = EmbeddedView::for_test(&selected, None);
         preview.activate();

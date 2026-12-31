@@ -35,6 +35,7 @@ async fn retained_admitted_copy_reports_completion_after_presentation_invalidati
                 text: CONTENT.into(),
                 message_id: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let router = axum::Router::new()
@@ -292,6 +293,7 @@ async fn retained_admitted_copy_reports_completion_after_presentation_invalidati
                 text: UPDATED.into(),
                 message_id: Some("post-copy-source-update".into()),
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     tokio::time::timeout(Duration::from_secs(12), async {

@@ -374,6 +374,9 @@ impl Context {
                 message: object()?.text("message")?,
             });
         }
+        if is("AcpConnectionUnavailable")? {
+            return Ok(View::AcpConnectionUnavailable);
+        }
         if is("IncompatibleAgent")? {
             let payload = payload.ok_or_else(|| invalid("event payload missing"))?;
             let detail = if self.arena.node(&self.store, payload)?.kind == Kind::Array {

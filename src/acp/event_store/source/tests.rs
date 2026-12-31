@@ -4,12 +4,19 @@ use crate::acp::state::{Event, WorkflowLaunch};
 #[test]
 fn retained_source_reads_the_written_private_database() {
     for name in [":memory:", ""] {
-        let store = EventStore::open(std::path::Path::new(name), 0).unwrap();
+        let store = EventStore::open(std::path::Path::new(name), 0, Default::default()).unwrap();
         let event = Event::AgentMessageChunk {
             text: "private source".into(),
             message_id: None,
         };
-        store.record("private", 1, &event).unwrap();
+        store
+            .record(
+                "private",
+                1,
+                &event,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
         let RetainedSourceRead::Block { meta, bytes } = store
             .retained_source("private", &RetainedSourceQuery::default())
             .unwrap()
@@ -27,13 +34,21 @@ fn retained_source_reads_the_written_private_database() {
 #[test]
 fn retained_source_preserves_byte_offsets_identity_and_private_metadata() {
     let directory = tempfile::tempdir().unwrap();
-    let store = EventStore::open(&directory.path().join("events.db"), 100).unwrap();
+    let store =
+        EventStore::open(&directory.path().join("events.db"), 100, Default::default()).unwrap();
     let event = Event::AgentMessageChunk {
         text: "é🦀".repeat(40_000),
         message_id: Some("m".into()),
     };
     let expected = serde_json::to_vec(&event).unwrap();
-    store.record("s", 1, &event).unwrap();
+    store
+        .record(
+            "s",
+            1,
+            &event,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
+        .unwrap();
     store
         .record(
             "s",
@@ -48,6 +63,7 @@ fn retained_source_preserves_byte_offsets_identity_and_private_metadata() {
                 started_at: crate::time::Timestamp::from_unix_secs(1_700_000_000).unwrap(),
                 workflow: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     store
@@ -66,6 +82,7 @@ fn retained_source_preserves_byte_offsets_identity_and_private_metadata() {
                     transcript_dir: "/private/workflow/transcripts".into(),
                 }),
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let mut query = RetainedSourceQuery::default();
@@ -188,7 +205,12 @@ fn complete_retained_reads_have_subquadratic_sqlite_work() {
 
     fn steps(count: u64, replay: bool) -> usize {
         let directory = tempfile::tempdir().unwrap();
-        let store = EventStore::open(&directory.path().join("events.db"), 1024).unwrap();
+        let store = EventStore::open(
+            &directory.path().join("events.db"),
+            1024,
+            Default::default(),
+        )
+        .unwrap();
         for sequence in 1..=count {
             store
                 .record(
@@ -198,6 +220,7 @@ fn complete_retained_reads_have_subquadratic_sqlite_work() {
                         text: format!("part-{sequence}"),
                         message_id: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
         }
@@ -222,7 +245,10 @@ fn complete_retained_reads_have_subquadratic_sqlite_work() {
                     .unwrap()
                     .unwrap();
                 identity = Some(current);
-                snapshot.page.events.pop()
+                snapshot
+                    .events
+                    .pop()
+                    .map(|stored| (stored.seq, (*stored.event).clone()))
             } else {
                 let query = RetainedSourceQuery {
                     after,

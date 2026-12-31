@@ -52,6 +52,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
                     text: text.clone(),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
     }
@@ -64,6 +65,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
                 reason: "prompt_complete".into(),
                 initiator: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let content = format!("{}tool-tail-🦀", "y".repeat(17 * 1024 * 1024));
@@ -85,6 +87,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
                 async_subagent: false,
                 output_redacted: false,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
 
@@ -211,6 +214,7 @@ async fn row_replay_keeps_later_pages_after_retention_gap() {
                     text: format!("retained-{seq}"),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
     }

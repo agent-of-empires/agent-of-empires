@@ -37,11 +37,55 @@ pub async fn get_recent_projects() -> Json<RecentProjectsResponse> {
     Json(RecentProjectsResponse { projects })
 }
 
-/// `worker_states` is the caller's snapshot, so the projection reads exactly what the caller recorded.
+pub(crate) async fn queue_control_states(
+    state: &Arc<AppState>,
+) -> HashMap<String, crate::acp::state::AcpState> {
+    let ids: Vec<String> = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter(|row| {
+            row.is_structured()
+                && !row.is_archived()
+                && !row.is_trashed()
+                && !row.queued_prompts.is_empty()
+        })
+        .map(|row| row.id.clone())
+        .collect();
+    // Publication shares one lane across sessions. A backlog of contended rows
+    // must not consume a fresh lock-wait budget for each row.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+    let mut controls = HashMap::with_capacity(ids.len());
+    for id in ids {
+        let control = match state
+            .session_service
+            .fold_queue_control_state(&id, deadline)
+            .await
+        {
+            Ok(control) => control,
+            Err(error) => {
+                tracing::warn!(target: "http.api.sessions", session = %id, %error,
+                    "could not read session queue control state");
+                None
+            }
+        };
+        // Unknown queue state must not look idle. This fallback is only for display.
+        let control = control.unwrap_or_else(|| crate::acp::state::AcpState {
+            turn_active: true,
+            ..Default::default()
+        });
+        controls.insert(id, control);
+    }
+    controls
+}
+
+/// Project from the caller's worker snapshot and queue state sampled before publication exclusion.
 pub(crate) async fn project_sessions(
     state: &Arc<AppState>,
-    worker_states: &std::collections::HashMap<String, crate::acp::supervisor::WorkerSnapshot>,
-) -> Vec<SessionResponse> {
+    worker_states: &HashMap<String, crate::acp::supervisor::WorkerSnapshot>,
+    queue_controls: &HashMap<String, crate::acp::state::AcpState>,
+) -> anyhow::Result<Vec<SessionResponse>> {
     let instances = state.instances.read().await;
     // Every positional overlay shares this filtered view.
     let scoped_instances: Vec<&Instance> = instances
@@ -149,9 +193,6 @@ pub(crate) async fn project_sessions(
                     })
                     .collect();
             } else if !inst.is_archived() && !inst.is_trashed() {
-                // A pane runtime answers through its plugin, so its pending prompt is
-                // published here for whichever Client is attached, not only the one
-                // that read the snapshot file.
                 session.pending_approvals =
                     crate::server::api::acp::pane_published_approval(inst, &state.pane_approvals)
                         .into_iter()
@@ -354,9 +395,7 @@ pub(crate) async fn project_sessions(
         }
     }
 
-    // Inputs for the rate-limit park overlay, snapshotted so the blocking
-    // batch can run once the registry read lock is released. A live worker is
-    // never parked, so only workerless sessions pay for the probe.
+    // Snapshot canonical quota probes before releasing the registry read lock.
     let park_probes: Vec<(usize, String, String, Option<crate::session::Instance>)> = sessions
         .iter()
         .zip(scoped_instances.iter().copied())
@@ -475,59 +514,67 @@ pub(crate) async fn project_sessions(
             park_probes
                 .into_iter()
                 .map(|(i, id, profile, workerless)| {
-                    let (auto_resume, failover) = config_cache
-                        .entry(profile.clone())
-                        .or_insert_with(|| {
-                            let config =
-                                crate::session::config::profile_config::resolve_config_or_warn(
-                                    &profile,
-                                );
+                    use crate::acp::event_store::ControlKnowledge::{Indeterminate, Known};
+                    let (auto_resume, failover) =
+                        config_cache.entry(profile.clone()).or_insert_with(|| {
+                            let cfg = crate::session::resolve_config_or_warn(&profile);
                             (
-                                config.acp.rate_limit_auto_resume,
-                                crate::server::acp_reconciler::FailoverSettings::of(&config),
+                                cfg.acp.rate_limit_auto_resume,
+                                crate::server::acp_reconciler::FailoverSettings::of(&cfg),
                             )
-                        })
-                        .clone();
-                    let park = workerless.as_ref().and_then(|_| store.rate_limit_park(&id));
-                    let failover_to =
-                        workerless
-                            .as_ref()
-                            .zip(park.as_ref())
-                            .and_then(|(row, park)| {
-                                crate::server::acp_reconciler::failover_target(
-                                    row,
-                                    &failover,
-                                    park,
-                                    store.rate_limit_redelivery_streak(&id),
-                                    &store,
-                                )
-                            });
-                    let exhausted = workerless
-                        .as_ref()
-                        .filter(|_| park.is_some() && failover_to.is_none())
-                        .and_then(|row| {
-                            crate::server::acp_reconciler::pool_exhausted(row, &failover, &store)
                         });
-                    let park = park.map(|park| {
-                        park.info
-                            .unwrap_or_else(crate::acp::state::RateLimitInfo::undated)
+                    let probe = || -> anyhow::Result<_> {
+                        let park = match store.rate_limit_park(&id)? {
+                            Known(park) => park,
+                            Indeterminate => return Ok((false, None, None, None)),
+                        };
+                        let (failover_to, exhausted) = match (workerless.as_ref(), park.as_ref()) {
+                            (Some(row), Some(park)) => {
+                                match store.rate_limit_redelivery_streak(&id)? {
+                                    Known(streak) => {
+                                        let target = crate::server::acp_reconciler::failover_target(
+                                            row, failover, park, streak, &store,
+                                        );
+                                        let exhausted = if target.is_none() {
+                                            crate::server::acp_reconciler::pool_exhausted(
+                                                row, failover, &store,
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        (target, exhausted)
+                                    }
+                                    Indeterminate => (None, None),
+                                }
+                            }
+                            _ => (None, None),
+                        };
+                        let park = park.map(|park| {
+                            park.info
+                                .unwrap_or_else(crate::acp::state::RateLimitInfo::undated)
+                        });
+                        Ok((true, park, failover_to, exhausted))
+                    };
+                    let (known, park, failover_to, exhausted) = probe().unwrap_or_else(|error| {
+                        tracing::warn!(target: "http.api.sessions", session = %id, %error,
+                            "could not read session quota state");
+                        (false, None, None, None)
                     });
-                    (i, auto_resume, park, failover_to, exhausted)
+                    (i, *auto_resume, known, park, failover_to, exhausted)
                 })
                 .collect::<Vec<_>>()
         })
-        .await
-        .unwrap_or_default();
-        for (i, auto_resume, park, failover_to, exhausted) in overlays {
+        .await?;
+        for (i, auto_resume, known, park, failover_to, exhausted) in overlays {
             sessions[i].rate_limit_auto_resume = Some(auto_resume);
+            sessions[i].rate_limit_known = Some(known);
             sessions[i].rate_limit = park;
             sessions[i].rate_limit_failover_to = failover_to;
             sessions[i].rate_limit_pool_exhausted = exhausted;
         }
     }
 
-    // After the park overlay, which is one of its inputs, and unlocked, because the fold
-    // takes the registry lock itself.
+    // The park overlay completes the pre-publication queue-state snapshot.
     for (i, id, first, idle_dormant) in queue_probes {
         use crate::daemon::AcpWorkerState::{Resuming, Running};
         let worker = crate::acp::dispatch::WorkerLiveness {
@@ -535,10 +582,12 @@ pub(crate) async fn project_sessions(
             idle_dormant,
             rate_limit_parked: sessions[i].rate_limit.is_some(),
         };
-        let control = state.session_service.fold_control_state(&id).await;
+        let Some(control) = queue_controls.get(&id) else {
+            continue;
+        };
         // The structured row's profile carries the aliases its prompts execute with.
         let solo = crate::acp::agent_profiles::wire_is_solo(&sessions[i].agent_profile, &first);
-        sessions[i].queue_reason = crate::acp::dispatch::queue_hold(&control, worker, solo);
+        sessions[i].queue_reason = crate::acp::dispatch::queue_hold(control, worker, solo);
     }
 
     // Resolve remote owners with a permanent cache on AppState
@@ -594,7 +643,7 @@ pub(crate) async fn project_sessions(
         }
     }
 
-    sessions
+    Ok(sessions)
 }
 
 #[derive(Default)]
@@ -1271,6 +1320,118 @@ async fn commit_sidebar_view(
 }
 
 #[cfg(test)]
+mod queue_projection_tests {
+    use super::*;
+    use crate::acp::dispatch::QueueReason;
+    use crate::server::runtime::PublishedSnapshot;
+    use crate::server::test_support;
+
+    async fn two_dormant_queues(project: &std::path::Path) -> Arc<AppState> {
+        let rows = ["affected", "healthy"]
+            .map(|id| {
+                let mut row = Instance::new(id, project.to_str().unwrap());
+                row.id = id.into();
+                row.runtime = crate::session::View::Structured;
+                row.status = crate::session::Status::Idle;
+                row.mark_idle_dormant();
+                test_support::seed_applied_acp_selection_for_test(&mut row);
+                row.queued_prompts.push(crate::daemon::QueuedPromptEntry {
+                    id: format!("{id}-queued"),
+                    seq: 1,
+                    text: "waiting to run".into(),
+                    attachments: Vec::new(),
+                    created_at: crate::time::Timestamp::now().to_rfc3339(),
+                    origin_device: None,
+                    origin_plugin: None,
+                    origin_session: None,
+                    origin: crate::daemon::PromptOrigin::Unknown,
+                });
+                row
+            })
+            .into();
+        test_support::build_native_test_app_state(rows).await
+    }
+
+    fn queue_reason(snapshot: &PublishedSnapshot, id: &str) -> Option<QueueReason> {
+        let row = snapshot
+            .value
+            .contents
+            .sessions
+            .iter()
+            .find(|row| row.id == id)
+            .expect("queued session is included in the published snapshot");
+        assert_eq!(row.queued_count, 1);
+        row.queue_reason
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn publication_projects_healthy_queue_while_another_native_lock_is_held() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let state = two_dormant_queues(project.path()).await;
+        let storage = crate::session::Storage::open_reference("default").unwrap();
+        let held = storage.acquire_instance_lifecycle_lock("affected").unwrap();
+        // The lock cannot settle before publish returns. The timeout is only a
+        // failure bound, not a way to sequence acquisition and publication.
+        let published = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            state.runtime.publish(&state),
+        )
+        .await;
+        drop(held);
+        let published = published
+            .expect("session lifecycle lock must not block publication")
+            .unwrap();
+        assert_eq!(
+            queue_reason(&published, "affected"),
+            Some(QueueReason::TurnActive)
+        );
+        assert_eq!(queue_reason(&published, "healthy"), None);
+
+        let released = state.runtime.publish(&state).await.unwrap();
+        assert_eq!(queue_reason(&released, "affected"), None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn first_publication_holds_only_the_queue_with_an_unreadable_log() {
+        use crate::acp::event_sender::EventMetadata;
+        use crate::acp::state::test_support::prompt;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let state = two_dormant_queues(project.path()).await;
+        let event = prompt("historical work with unreadable qualification");
+        state
+            .acp_event_store
+            .record("affected", 1, &event, &EventMetadata::host(&event))
+            .unwrap();
+        state
+            .acp_event_store
+            .test_conn()
+            .execute(
+                "UPDATE acp_events SET qualification_json = '{' WHERE session_id = ?1",
+                ["affected"],
+            )
+            .unwrap();
+        assert!(state
+            .session_service
+            .fold_control_state("affected")
+            .await
+            .is_err());
+
+        // The first publish is also the startup path; it has no prior snapshot to reuse.
+        let published = state.runtime.publish(&state).await.unwrap();
+        assert_eq!(
+            queue_reason(&published, "affected"),
+            Some(QueueReason::TurnActive)
+        );
+        assert_eq!(queue_reason(&published, "healthy"), None);
+    }
+}
+
+#[cfg(test)]
 mod sidebar_view_tests {
     use super::*;
     use crate::daemon::SidebarViewPatch;
@@ -1459,7 +1620,7 @@ mod context_resume_tests {
     #[test]
     fn context_resume_projects_structured_and_terminal_states() {
         let mut structured = Instance::new("structured", "/tmp/structured");
-        structured.view = crate::session::View::Structured;
+        structured.runtime = crate::session::View::Structured;
         assert_eq!(
             context_resume_for(&structured),
             ContextResumeAvailability::Unavailable {
@@ -1601,6 +1762,7 @@ mod workspace_ordering_tests {
                 reason: ContextResumeUnavailableReason::NoTarget,
             }),
             rate_limit: None,
+            rate_limit_known: None,
             rate_limit_auto_resume: None,
             rate_limit_failover_to: None,
             rate_limit_pool_exhausted: None,
@@ -1644,9 +1806,14 @@ mod workspace_ordering_tests {
     #[test]
     fn a_confined_caller_never_sees_the_state_of_other_accounts() {
         let mut row = mock_response("s1", "/tmp/repo", None);
-        row.rate_limit_pool_exhausted = Some(crate::daemon::PoolExhausted { next_free: None });
-        for owner in ["s1", "s2"] {
-            assert_eq!(confined_row(&row, owner).rate_limit_pool_exhausted, None);
+        for no_other_account in [false, true] {
+            row.rate_limit_pool_exhausted = Some(crate::daemon::PoolExhausted {
+                no_other_account,
+                next_free: None,
+            });
+            for owner in ["s1", "s2"] {
+                assert_eq!(confined_row(&row, owner).rate_limit_pool_exhausted, None);
+            }
         }
     }
 
@@ -1672,6 +1839,220 @@ mod workspace_ordering_tests {
         ] {
             assert_eq!(workspace_id_for_session(&response), expected);
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn canonical_quota_metadata_preserves_known_absent_unknown_and_sql_failure() {
+        use crate::acp::event_sender::EventMetadata;
+        use crate::acp::event_store::ControlKnowledge::Known;
+        use crate::acp::state::{test_support::prompt, Event, RateLimitInfo};
+        for (present, background, shelf, undated) in [
+            (false, false, "live", false),
+            (true, false, "live", false),
+            (false, true, "live", false),
+            (true, true, "live", false),
+            (true, false, "live", true),
+            (true, false, "archived", false),
+            (true, false, "trashed", false),
+            (false, false, "terminal", false),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let project = tempdir().unwrap();
+            let mut row = Instance::new("quota metadata", project.path().to_str().unwrap());
+            row.source_profile = "default".into();
+            row.runtime = if shelf == "terminal" {
+                crate::session::View::Terminal
+            } else {
+                crate::session::View::Structured
+            };
+            row.status = if background {
+                crate::session::Status::Running
+            } else {
+                crate::session::Status::Idle
+            };
+            if shelf == "archived" {
+                row.archive();
+            }
+            if shelf == "trashed" {
+                row.trash();
+            }
+            let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+            // Snapshot DATA only: no worker is installed and no runtime or I/O grant is created.
+            let mut workers = HashMap::new();
+            if present {
+                workers.insert(
+                    row.id.clone(),
+                    crate::acp::supervisor::WorkerSnapshot {
+                        state: crate::daemon::AcpWorkerState::Running,
+                        start: None,
+                        native_session_id: None,
+                    },
+                );
+            }
+            let input = prompt("interrupted main");
+            state
+                .acp_event_store
+                .record(&row.id, 1, &input, &EventMetadata::host(&input))
+                .unwrap();
+            let mut metadata = crate::server::test_support::sql_projection_metadata();
+            state
+                .acp_event_store
+                .record(&row.id, 2, &Event::ThinkingStarted, &metadata)
+                .unwrap();
+            metadata.operation.as_mut().unwrap().outcome =
+                Some(crate::acp::protocol::AcpOriginalRequestResult::Failed);
+            metadata.prompt_observation =
+                Some(crate::acp::protocol::AcpPromptObservation::Written {
+                    window_id: crate::acp::protocol::AcpPromptWindowId::new(),
+                });
+            let reset = crate::time::Timestamp::now() + crate::time::Duration::hours(1);
+            let quota = Event::RateLimit {
+                info: RateLimitInfo {
+                    status: "limited".into(),
+                    resets_at: (!undated).then_some(reset),
+                    kind: "usage".into(),
+                },
+            };
+            state
+                .acp_event_store
+                .record(&row.id, 3, &quota, &metadata)
+                .unwrap();
+            state
+                .acp_event_store
+                .record(
+                    &row.id,
+                    4,
+                    &Event::Stopped {
+                        reason: "rate_limited".into(),
+                        initiator: None,
+                    },
+                    &metadata,
+                )
+                .unwrap();
+            if background {
+                let event = Event::BackgroundAgentLaunched {
+                    agent_id: "background".into(),
+                    tool_call_id: "background-tool".into(),
+                    description: "historical work".into(),
+                    prompt: "historical work".into(),
+                    model: "test".into(),
+                    output_file: String::new(),
+                    workflow: None,
+                    started_at: crate::time::Timestamp::now(),
+                };
+                state
+                    .acp_event_store
+                    .record(&row.id, 5, &event, &EventMetadata::history())
+                    .unwrap();
+            }
+            assert_eq!(
+                state
+                    .acp_event_store
+                    .has_in_flight_main_turn(&row.id)
+                    .unwrap(),
+                Known(false)
+            );
+            let controls = queue_control_states(&state).await;
+            let projected = project_sessions(&state, &workers, &controls)
+                .await
+                .expect("canonical projection");
+            let response = &projected[0];
+            let eligible = shelf == "live";
+            assert_eq!(response.rate_limit.is_some(), eligible);
+            assert_eq!(response.rate_limit_known, eligible.then_some(true));
+            assert_eq!(response.rate_limit_auto_resume, eligible.then_some(false));
+            assert_eq!(
+                response.acp_worker_state == crate::daemon::AcpWorkerState::Running,
+                present
+            );
+            if eligible {
+                assert_eq!(response.status, row.status.wire_str());
+                assert_eq!(
+                    response.rate_limit.as_ref().unwrap().resets_at,
+                    (!undated).then_some(reset)
+                );
+                state
+                    .acp_event_store
+                    .test_conn()
+                    .execute(
+                        "DELETE FROM acp_events WHERE session_id=?1 AND seq<4",
+                        [&row.id],
+                    )
+                    .unwrap();
+                state.acp_event_store.control_cache().forget(&row.id);
+                let controls = queue_control_states(&state).await;
+                let unknown = project_sessions(&state, &workers, &controls).await.unwrap();
+                assert_eq!(
+                    serde_json::to_value(&unknown[0]).unwrap()["rate_limit_known"],
+                    false
+                );
+                assert_eq!(unknown[0].status, row.status.wire_str());
+                let next = state.acp_event_store.highest_seq(&row.id).unwrap() + 1;
+                let new_input = prompt("new explicit main intent");
+                state
+                    .acp_event_store
+                    .record(&row.id, next, &new_input, &EventMetadata::host(&new_input))
+                    .unwrap();
+                let absent = project_sessions(&state, &workers, &controls).await.unwrap();
+                assert_eq!(absent[0].rate_limit_known, Some(true));
+                assert!(absent[0].rate_limit.is_none());
+                state
+                    .acp_event_store
+                    .test_conn()
+                    .execute_batch(
+                        "ALTER TABLE acp_rate_limit_budgets RENAME TO hidden_list_budgets",
+                    )
+                    .unwrap();
+                state.acp_event_store.control_cache().forget(&row.id);
+                let unreadable = project_sessions(&state, &workers, &controls).await.unwrap();
+                assert_eq!(unreadable[0].rate_limit_known, Some(false));
+                assert!(unreadable[0].rate_limit.is_none());
+                state
+                    .acp_event_store
+                    .test_conn()
+                    .execute_batch(
+                        "ALTER TABLE hidden_list_budgets RENAME TO acp_rate_limit_budgets",
+                    )
+                    .unwrap();
+            }
+            state.shutdown.cancel();
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn unreadable_quota_history_does_not_hide_other_sessions() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempdir().unwrap();
+        let mut broken = Instance::new("broken", project.path().to_str().unwrap());
+        let mut healthy = Instance::new("healthy", project.path().to_str().unwrap());
+        broken.runtime = crate::session::View::Structured;
+        healthy.runtime = crate::session::View::Structured;
+        let state = crate::server::test_support::build_test_app_state(vec![
+            broken.clone(),
+            healthy.clone(),
+        ]);
+        state
+            .acp_event_store
+            .test_conn()
+            .execute(
+                "INSERT INTO acp_events (session_id, seq, event_json, created_at, discriminant)
+                 VALUES (?1, 1, '{', 0, 'RateLimit')",
+                [&broken.id],
+            )
+            .unwrap();
+
+        let sessions = project_sessions(&state, &HashMap::new(), &HashMap::new())
+            .await
+            .unwrap();
+        let broken = sessions.iter().find(|row| row.id == broken.id).unwrap();
+        assert_eq!(broken.rate_limit_known, Some(false));
+        assert!(broken.rate_limit.is_none());
+        let healthy = sessions.iter().find(|row| row.id == healthy.id).unwrap();
+        assert_eq!(healthy.rate_limit_known, Some(true));
+        assert!(healthy.rate_limit.is_none());
+        state.shutdown.cancel();
     }
 
     #[tokio::test]

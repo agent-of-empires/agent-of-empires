@@ -134,11 +134,24 @@ fn compare(events: &[Event], split: usize) -> TranscriptModel {
                 let value = context.parse(writer.finish()?)?;
                 let input = context.event(value)?;
                 if index < split {
-                    disk.observe_prior(seq, input)?;
-                    memory.observe_prior(seq, event);
+                    disk.observe_prior(
+                        seq,
+                        input,
+                        &crate::acp::event_sender::EventMetadata::history(),
+                    )?;
+                    memory.observe_prior(
+                        seq,
+                        event,
+                        &crate::acp::event_sender::EventMetadata::history(),
+                    );
                 } else {
                     let actual = disk
-                        .apply_recorded(seq, input, None)?
+                        .apply_recorded(
+                            seq,
+                            input,
+                            None,
+                            &crate::acp::event_sender::EventMetadata::history(),
+                        )?
                         .into_iter()
                         .map(|delta| disk_delta(&context, &delta.unwrap()))
                         .collect::<Vec<_>>();

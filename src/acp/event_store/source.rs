@@ -60,9 +60,11 @@ impl EventStore {
             Some(seq) => ("=", seq),
             None => (">", query.after),
         };
-        let found: Option<(i64, i64, i64)> = transaction.query_row(
-            &format!("SELECT rowid, seq, created_at FROM {table} WHERE session_id = ?1 AND seq {comparison} ?2 ORDER BY seq LIMIT 1"),
-            rusqlite::params![session, i64::try_from(sequence).unwrap_or(i64::MAX)], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        let found: Option<(i64, i64, i64, i64, Option<String>)> = transaction.query_row(
+            &format!("SELECT rowid, seq, created_at, scope, qualification_json FROM {table} WHERE session_id = ?1 AND seq {comparison} ?2 ORDER BY seq LIMIT 1"),
+            rusqlite::params![session, i64::try_from(sequence).unwrap_or(i64::MAX)], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            },
         ).optional()?;
         let mut meta = RetainedSourceMeta {
             history_identity: identity,
@@ -75,9 +77,23 @@ impl EventStore {
             invalid: false,
             recorded_at: None,
             ends_import: false,
+            scope: None,
+            operation: None,
+            prompt_observation: None,
+            output_uncertainty: None,
+            clear_after_seq: None,
         };
         let bytes = match found {
-            Some((rowid, seq, created_at)) => {
+            Some((rowid, seq, created_at, scope, qualification)) => {
+                let metadata = crate::acp::event_sender::EventMetadata::decode_private(
+                    scope,
+                    qualification.as_deref(),
+                )?;
+                meta.scope = Some(metadata.scope.public());
+                meta.operation = metadata.operation;
+                meta.prompt_observation = metadata.prompt_observation;
+                meta.output_uncertainty = metadata.output_uncertainty;
+                meta.clear_after_seq = metadata.clear_after_seq;
                 meta.seq = Some(u64::try_from(seq)?);
                 meta.recorded_at = crate::time::Timestamp::from_millis(created_at);
                 let blob =

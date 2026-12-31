@@ -10,10 +10,14 @@ use sha2::{Digest, Sha256};
 
 use super::records::{put, record, take, Byte, Owned, RowArena};
 use super::{invalid, Context, Disk};
-use crate::acp::transcript::{
-    reducer::{Buffer, ToolLifecycle},
-    storage::{Changes, DeltaOf, Outputs, RowOf, Rows, Set, Tools},
-    TranscriptDelta, UnfinishedToolOutput,
+use crate::acp::{
+    establishment::NativeOperationId,
+    protocol::AcpPromptWindowId,
+    transcript::{
+        reducer::{Buffer, ToolLifecycle},
+        storage::{Changes, DeltaOf, Outputs, RowOf, Rows, Set, Tools},
+        ToolOwner, TranscriptDelta, UnfinishedToolOutput,
+    },
 };
 
 pub struct DiskRows(pub(super) RowArena);
@@ -247,13 +251,80 @@ impl Set<Disk> for DiskSet {
     }
 }
 
+#[derive(Clone, Copy)]
+struct UuidBytes([u8; 16]);
+impl Record for UuidBytes {
+    const SIZE: usize = 16;
+    fn encode(&self, bytes: &mut [u8]) {
+        bytes.copy_from_slice(&self.0);
+    }
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let bytes: [u8; 16] = bytes.try_into().map_err(io::Error::other)?;
+        Ok(Self(bytes))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OwnerRecord {
+    kind: Byte,
+    uuid: UuidBytes,
+}
+impl Record for OwnerRecord {
+    const SIZE: usize = 1 + 16;
+    fn encode(&self, bytes: &mut [u8]) {
+        let mut position = 0;
+        put(&self.kind, bytes, &mut position);
+        put(&self.uuid, bytes, &mut position);
+    }
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() != Self::SIZE {
+            return Err(invalid("invalid retained owner size"));
+        }
+        let mut position = 0;
+        Ok(Self {
+            kind: take(bytes, &mut position)?,
+            uuid: take(bytes, &mut position)?,
+        })
+    }
+}
+impl OwnerRecord {
+    fn from_owner(owner: Option<ToolOwner>) -> Self {
+        match owner {
+            Some(ToolOwner::Operation(id)) => Self {
+                kind: Byte(1),
+                uuid: UuidBytes(id.uuid().into_bytes()),
+            },
+            Some(ToolOwner::WrittenWindow(id)) => Self {
+                kind: Byte(2),
+                uuid: UuidBytes(id.uuid().into_bytes()),
+            },
+            None => Self {
+                kind: Byte(0),
+                uuid: UuidBytes([0; 16]),
+            },
+        }
+    }
+    fn into_owner(self) -> io::Result<Option<ToolOwner>> {
+        let id = uuid::Uuid::from_bytes(self.uuid.0);
+        match self.kind.0 {
+            0 => Ok(None),
+            1 => Ok(Some(ToolOwner::Operation(NativeOperationId::from_uuid(id)))),
+            2 => Ok(Some(ToolOwner::WrittenWindow(
+                AcpPromptWindowId::from_uuid(id),
+            ))),
+            _ => Err(invalid("invalid retained tool owner")),
+        }
+    }
+}
+
 struct Life {
     id: TextRef,
     kind: Byte,
     first_seq: Option<u64>,
     text: TextRef,
+    owner: OwnerRecord,
 }
-record!(Life { id: TextRef, kind: Byte, first_seq: Option<u64>, text: TextRef });
+record!(Life { id: TextRef, kind: Byte, first_seq: Option<u64>, text: TextRef, owner: OwnerRecord });
 impl Keyed for Life {
     fn key(&self) -> TextRef {
         self.id
@@ -271,12 +342,14 @@ impl Life {
             kind: Byte(kind),
             first_seq: buffer.first_seq,
             text: buffer.text,
+            owner: OwnerRecord::from_owner(buffer.owner),
         }
     }
     fn state(self) -> io::Result<ToolLifecycle<TextRef>> {
         let buffer = Buffer {
             first_seq: self.first_seq,
             text: self.text,
+            owner: self.owner.into_owner()?,
         };
         Ok(match self.kind.0 {
             0 => ToolLifecycle::Buffered(buffer),

@@ -75,6 +75,7 @@ pub fn read(
             break;
         };
         incomplete |= meta.invalid || sequence != query.after.saturating_add(1);
+        let metadata = retained_metadata(&meta);
         if meta.omitted {
             body(response, &mut io::sink(), 0, runtime, cancellation)?;
             let event = if meta.ends_import {
@@ -82,7 +83,14 @@ pub fn read(
             } else {
                 View::Other
             };
-            apply(&context, &mut model, sequence, event, meta.recorded_at)?;
+            apply_with_metadata(
+                &context,
+                &mut model,
+                sequence,
+                event,
+                meta.recorded_at,
+                &metadata,
+            )?;
         } else {
             let total = meta.total_bytes;
             let recorded_at = meta.recorded_at;
@@ -98,6 +106,7 @@ pub fn read(
                     || meta.invalid
                     || meta.total_bytes != total
                     || meta.recorded_at != recorded_at
+                    || retained_metadata(&meta) != metadata
                 {
                     return Err(invalid("retained event changed during read").into());
                 }
@@ -110,10 +119,24 @@ pub fn read(
                 .store
                 .with_transaction(|_| context.parse(input).and_then(|value| context.event(value)));
             match event {
-                Ok(event) => apply(&context, &mut model, sequence, event, recorded_at)?,
+                Ok(event) => apply_with_metadata(
+                    &context,
+                    &mut model,
+                    sequence,
+                    event,
+                    recorded_at,
+                    &metadata,
+                )?,
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     incomplete = true;
-                    apply(&context, &mut model, sequence, View::Other, recorded_at)?;
+                    apply_with_metadata(
+                        &context,
+                        &mut model,
+                        sequence,
+                        View::Other,
+                        recorded_at,
+                        &metadata,
+                    )?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -159,15 +182,33 @@ pub fn probe(
     Ok(meta)
 }
 
-fn apply(
+fn retained_metadata(meta: &RetainedSourceMeta) -> crate::acp::event_sender::EventMetadata {
+    use crate::acp::event_sender::{EventMetadata, EventScope};
+    use crate::acp::protocol::AcpEventScope;
+    EventMetadata {
+        scope: match meta.scope {
+            Some(AcpEventScope::SessionCurrent) => EventScope::SessionCurrent,
+            Some(AcpEventScope::OperationCurrent) => EventScope::OperationCurrent,
+            _ => EventScope::HistoryOnly,
+        },
+        operation: meta.operation,
+        prompt_observation: meta.prompt_observation,
+        output_uncertainty: meta.output_uncertainty,
+        clear_after_seq: meta.clear_after_seq,
+        ..EventMetadata::history()
+    }
+}
+
+fn apply_with_metadata(
     context: &Context,
     model: &mut Replay,
     sequence: u64,
     event: View<'_, Disk>,
     recorded_at: Option<crate::time::Timestamp>,
+    metadata: &crate::acp::event_sender::EventMetadata,
 ) -> io::Result<()> {
     context.store.with_transaction(|_| {
-        model.apply_recorded(sequence, event, recorded_at)?;
+        model.apply_recorded(sequence, event, recorded_at, metadata)?;
         Ok(())
     })
 }

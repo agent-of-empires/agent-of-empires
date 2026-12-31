@@ -971,6 +971,11 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::resolve_elicitation).layer(read_only.clone()),
         )
         .route("/api/acp/agents", get(api::list_acp_agents))
+        .route("/api/acp/prune/plan", post(api::plan_acp_prune))
+        .route(
+            "/api/acp/prune/apply",
+            post(api::apply_acp_prune).layer(read_only.clone()),
+        )
         .route("/api/acp/launches", get(api::list_acp_launches))
         .route("/api/acp/option-catalog", get(api::get_option_catalog))
         .route(

@@ -107,7 +107,12 @@ async fn retained_reader_recovers_discovery_and_uses_pre_trash_roots() {
     let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
     state
         .acp_event_store
-        .record(&inst.id, 1, &tool("edit"))
+        .record(
+            &inst.id,
+            1,
+            &tool("edit"),
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
     state
         .acp_event_store
@@ -123,6 +128,7 @@ async fn retained_reader_recovers_discovery_and_uses_pre_trash_roots() {
                 async_subagent: false,
                 output_redacted: false,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let failing = Arc::new(AtomicBool::new(false));
@@ -217,6 +223,7 @@ async fn retained_reader_recovers_discovery_and_uses_pre_trash_roots() {
                 text: "REPLACEMENT-CONTENT".into(),
                 message_id: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let mut updates = view.worker.as_ref().unwrap().results.clone();
@@ -260,7 +267,12 @@ async fn retained_empty_history_still_discloses_known_loss() {
     let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
     state
         .acp_event_store
-        .record(&instance.id, 3, &Event::ThinkingStarted)
+        .record(
+            &instance.id,
+            3,
+            &Event::ThinkingStarted,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
     let (endpoint, server) = serve(
         Router::new()
@@ -305,7 +317,12 @@ async fn mounted_reader_acquires_backfilled_stop_and_same_bounds_replacement() {
     let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
     state
         .acp_event_store
-        .record(&inst.id, 1, &tool("pending"))
+        .record(
+            &inst.id,
+            1,
+            &tool("pending"),
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
     state
         .acp_event_store
@@ -316,6 +333,7 @@ async fn mounted_reader_acquires_backfilled_stop_and_same_bounds_replacement() {
                 tool_call_id: "pending".into(),
                 content: "BEFORE-TEARDOWN".into(),
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     state
@@ -327,6 +345,7 @@ async fn mounted_reader_acquires_backfilled_stop_and_same_bounds_replacement() {
                 text: "CONCURRENT-SUMMARY".into(),
                 summarized_until_seq: 2,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let (endpoint, server) = serve(
@@ -356,6 +375,7 @@ async fn mounted_reader_acquires_backfilled_stop_and_same_bounds_replacement() {
                 reason: "teardown complete".into(),
                 initiator: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     wait_for(&mut view, &mut terminal, 0, |view, text| {
@@ -376,6 +396,7 @@ async fn mounted_reader_acquires_backfilled_stop_and_same_bounds_replacement() {
                     text: "REPLACEMENT-CONTENT\n\n".into(),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
     }
@@ -425,6 +446,8 @@ async fn recorded_times_survive_retained_paint_and_copy_without_labeling_imports
     }
     let assigned = Event::AcpSessionAssigned {
         acp_session_id: "PRIVATE-NATIVE-ID".into(),
+        connection_ready: false,
+        native_subject: None,
     };
     let imported_at = Timestamp::parse_rfc3339("2001-02-03T04:05:00Z").unwrap();
     let live_at = Timestamp::parse_rfc3339("2001-02-03T04:17:00Z").unwrap();
@@ -564,6 +587,7 @@ async fn dropping_a_mounted_reader_cancels_an_in_flight_reload() {
                 text: "KEPT-CONTENT".into(),
                 message_id: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let started = Arc::new(tokio::sync::Notify::new());
@@ -610,6 +634,7 @@ async fn dropping_a_mounted_reader_cancels_an_in_flight_reload() {
                 text: "REPLACEMENT".into(),
                 message_id: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), started.notified())
@@ -642,7 +667,15 @@ async fn selection_copy_rebuilds_an_evicted_width_without_losing_offscreen_conte
     let mut inst = crate::session::Instance::new("evicted width copy", "/repo");
     inst.trash();
     let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
-    state.acp_event_store.record(&inst.id, 1, &event).unwrap();
+    state
+        .acp_event_store
+        .record(
+            &inst.id,
+            1,
+            &event,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
+        .unwrap();
     let (endpoint, server) = serve(
         Router::new()
             .route(
@@ -731,6 +764,7 @@ async fn stable_gaps_and_unrelated_writes_do_not_reload_retained_content() {
                     text: text.into(),
                     message_id: Some(text.into()),
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
     }
@@ -766,6 +800,7 @@ async fn stable_gaps_and_unrelated_writes_do_not_reload_retained_content() {
                     reason: "done".into(),
                     initiator: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         observed_probes.recv().await.unwrap();
@@ -783,6 +818,7 @@ async fn stable_gaps_and_unrelated_writes_do_not_reload_retained_content() {
                 text: "BACKFILLED".into(),
                 message_id: Some("backfill".into()),
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     wait_for(&mut view, &mut terminal, 0, |view, text| {
@@ -801,7 +837,7 @@ async fn persisted_attachment_forms_render_and_copy_the_same_prompt_and_count() 
     use crate::acp::event_store::EventStore;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.db");
-    let store = Arc::new(EventStore::open(&path, 0).unwrap());
+    let store = Arc::new(EventStore::open(&path, 0, Default::default()).unwrap());
     let schema = crate::events::Schema::new("acp").unwrap();
     let connection = rusqlite::Connection::open(&path).unwrap();
     let forms = [
@@ -911,6 +947,7 @@ async fn failed_reader_backs_off_until_a_usable_window_resets_retry_cadence() {
                 text: "LAST-READABLE-WINDOW".into(),
                 message_id: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let failing = Arc::new(AtomicBool::new(true));
@@ -1073,6 +1110,7 @@ async fn dropping_retained_view_keeps_original_helper_owned_before_newer_live_co
                 text: "ORIGINAL-RETAINED-COPY".into(),
                 message_id: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let (endpoint, server) = serve(
@@ -1167,6 +1205,7 @@ async fn source_replacement_cancels_already_prepared_copy_before_clipboard_admis
                 text: "GENERATION-A-CONTENT".into(),
                 message_id: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let (endpoint, server) = serve(
@@ -1195,6 +1234,7 @@ async fn source_replacement_cancels_already_prepared_copy_before_clipboard_admis
                 text: "GENERATION-B-CONTENT".into(),
                 message_id: Some("next".into()),
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let mut updates = view.worker.as_ref().unwrap().results.clone();
@@ -1285,7 +1325,12 @@ async fn oversized_tool_output_copies_exactly_after_width_eviction() {
     let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
     state
         .acp_event_store
-        .record(&inst.id, 1, &tool("large"))
+        .record(
+            &inst.id,
+            1,
+            &tool("large"),
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
     state
         .acp_event_store
@@ -1301,6 +1346,7 @@ async fn oversized_tool_output_copies_exactly_after_width_eviction() {
                 async_subagent: false,
                 output_redacted: false,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let (endpoint, server) = serve(

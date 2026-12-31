@@ -418,6 +418,20 @@ impl Backend for Disk {
     fn retain_output<'a>(&self, value: List) -> io::Result<List> {
         self.0.check_list(value)
     }
+    fn text_output(&self, value: TextRef) -> io::Result<List> {
+        let source = self.0.spool.view(value)?;
+        let mut bytes = vec![0u8; usize::try_from(value.len).map_err(io::Error::other)?];
+        if !bytes.is_empty() && source.read_at(0, &mut bytes)? != bytes.len() {
+            return Err(invalid("retained text disappeared"));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let json = serde_json::to_vec(&vec![crate::acp::state::ToolOutputBlock::Text { text }])
+            .map_err(io::Error::other)?;
+        let json = self.0.spool.append(&json)?;
+        let value = self.0.parse(json)?;
+        self.0.list(value)
+    }
     fn retain_attachments<'a>(&self, value: List) -> io::Result<List> {
         self.0.check_list(value)
     }

@@ -54,10 +54,19 @@ fn fold(
                 let value = context.parse(writer.finish()?)?;
                 let event = context.event(value)?;
                 if index < split {
-                    model.observe_prior(index as u64 + 1, event)?;
+                    model.observe_prior(
+                        index as u64 + 1,
+                        event,
+                        &crate::acp::event_sender::EventMetadata::history(),
+                    )?;
                 } else {
                     for delta in model
-                        .apply_recorded(index as u64 + 1, event, None)?
+                        .apply_recorded(
+                            index as u64 + 1,
+                            event,
+                            None,
+                            &crate::acp::event_sender::EventMetadata::history(),
+                        )?
                         .into_iter()
                     {
                         match delta? {

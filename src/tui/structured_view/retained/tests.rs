@@ -18,7 +18,12 @@ fn project(
                 let mut writer = context.spool.writer();
                 serde_json::to_writer(&mut writer, &event).unwrap();
                 let value = context.parse(writer.finish()?)?;
-                model.apply_recorded(position as u64 + 1, context.event(value)?, None)?;
+                model.apply_recorded(
+                    position as u64 + 1,
+                    context.event(value)?,
+                    None,
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )?;
                 Ok(())
             })
             .unwrap();

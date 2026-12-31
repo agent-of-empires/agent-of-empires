@@ -130,8 +130,10 @@ struct Head {
     kind: Byte,
     flags: Byte,
     unprompted_turn: Option<u64>,
+    seq: u64,
+    clear_after_seq: Option<u64>,
 }
-record!(Head { id: TextRef, group: TextRef, text: TextRef, tool_id: Option<TextRef>, at: Stamp, kind: Byte, flags: Byte, unprompted_turn: Option<u64> });
+record!(Head { id: TextRef, group: TextRef, text: TextRef, tool_id: Option<TextRef>, at: Stamp, kind: Byte, flags: Byte, unprompted_turn: Option<u64>, seq: u64, clear_after_seq: Option<u64> });
 
 struct PromptRecord {
     seq: u64,
@@ -279,6 +281,8 @@ impl RowArena {
         };
         Ok(crate::acp::transcript::TranscriptRow {
             id: head.id,
+            seq: head.seq,
+            clear_after_seq: head.clear_after_seq,
             group_id: head.group,
             kind: decode_kind(head.kind.0)?,
             at: head.at.0,
@@ -323,6 +327,8 @@ impl RowArena {
                 kind: Byte(encode_kind(row.kind)),
                 flags: Byte(flags),
                 unprompted_turn: row.unprompted_turn,
+                seq: row.seq,
+                clear_after_seq: row.clear_after_seq,
             },
         )?;
         store.write(
@@ -425,7 +431,6 @@ fn encode_kind(kind: TranscriptRowKind) -> u8 {
         UserPrompt => 6,
         UserDiffComments => 7,
         ElicitationAnswered => 8,
-        EmptyOutput => 9,
         ContextReset => 10,
         SessionCleared => 11,
         Compacted => 12,
@@ -447,7 +452,6 @@ fn decode_kind(kind: u8) -> io::Result<TranscriptRowKind> {
         6 => UserPrompt,
         7 => UserDiffComments,
         8 => ElicitationAnswered,
-        9 => EmptyOutput,
         10 => ContextReset,
         11 => SessionCleared,
         12 => Compacted,

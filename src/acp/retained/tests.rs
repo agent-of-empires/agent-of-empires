@@ -38,7 +38,14 @@ fn feed(context: &Context, model: &mut Replay, seq: u64, event: Event) {
     let input = writer.finish().unwrap();
     let value = context.parse(input).unwrap();
     let event = context.event(value).unwrap();
-    model.apply_recorded(seq, event, None).unwrap();
+    model
+        .apply_recorded(
+            seq,
+            event,
+            None,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
+        .unwrap();
 }
 fn text(context: &Context, value: TextRef) -> String {
     let mut bytes = Vec::new();
@@ -147,7 +154,12 @@ fn retained_snapshots_survive_eviction_reuse_and_row_removal() {
     let input = writer.finish().unwrap();
     let value = context.parse(input).unwrap();
     model
-        .apply_recorded(11, context.event(value).unwrap(), None)
+        .apply_recorded(
+            11,
+            context.event(value).unwrap(),
+            None,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
 
     let elicitation = Elicitation {
@@ -167,7 +179,12 @@ fn retained_snapshots_survive_eviction_reuse_and_row_removal() {
     serde_json::to_writer(&mut writer, &event).unwrap();
     let value = context.parse(writer.finish().unwrap()).unwrap();
     model
-        .apply_recorded(12, context.event(value).unwrap(), None)
+        .apply_recorded(
+            12,
+            context.event(value).unwrap(),
+            None,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
 
     let mut eviction = context.spool.writer();

@@ -10,8 +10,12 @@ use super::storage::{
     ToolOf, Tools,
 };
 use super::{
-    TranscriptRow, TranscriptRowKind, UnfinishedToolOutput, LOAD_FAILED_PREFIX, WITHHELD_OUTPUT,
+    ToolOwner, TranscriptRow, TranscriptRowKind, UnfinishedToolOutput, LOAD_FAILED_PREFIX,
+    WITHHELD_OUTPUT,
 };
+use crate::acp::establishment::NativeOperationId;
+use crate::acp::event_sender::{EventMetadata, EventScope};
+use crate::acp::protocol::{AcpPromptObservation, AcpPromptWindowId};
 use crate::acp::state::{PayloadCollection, PromptHandoffFailure, ToolCall};
 
 struct ToolUpdate<'a, B: Backend> {
@@ -40,14 +44,70 @@ impl<B: Backend> Default for ToolUpdate<'_, B> {
 pub struct Buffer<Text> {
     pub first_seq: Option<u64>,
     pub text: Text,
+    #[serde(default)]
+    pub owner: Option<ToolOwner>,
 }
 impl<Text> Buffer<Text> {
     pub fn empty(text: Text) -> Self {
         Self {
             first_seq: None,
             text,
+            owner: None,
         }
     }
+    pub fn owned(text: Text, owner: Option<ToolOwner>) -> Self {
+        Self {
+            first_seq: None,
+            text,
+            owner,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ToolSweep {
+    All,
+    Operation(NativeOperationId, Option<AcpPromptWindowId>),
+}
+
+fn sweep_includes<B: Backend>(sweep: ToolSweep, tool: &ToolLifecycle<B::Text>) -> bool {
+    let output = match tool {
+        ToolLifecycle::Buffered(output) | ToolLifecycle::Open(output) => output,
+        ToolLifecycle::Terminal(_) => return false,
+    };
+    match (sweep, output.owner) {
+        (ToolSweep::All, _) => true,
+        (ToolSweep::Operation(id, _), Some(ToolOwner::Operation(owner))) => id == owner,
+        (ToolSweep::Operation(_, window), Some(ToolOwner::WrittenWindow(owner))) => {
+            window == Some(owner)
+        }
+        _ => false,
+    }
+}
+
+fn closes_view<B: Backend>(view: &View<'_, B>, metadata: &EventMetadata) -> bool {
+    matches!(
+        view,
+        View::AgentStartupError { .. } | View::IncompatibleAgent | View::AgentSwitched { .. }
+    ) || (matches!(view, View::Stopped)
+        && metadata.operation.is_none()
+        && metadata.native_autonomous.is_none())
+}
+
+fn tool_sweep_view<B: Backend>(view: &View<'_, B>, metadata: &EventMetadata) -> Option<ToolSweep> {
+    if closes_view(view, metadata) {
+        return Some(ToolSweep::All);
+    }
+    if matches!(view, View::Stopped) && metadata.native_autonomous.is_none() {
+        let operation = metadata.operation?;
+        let window = ToolOwner::written_window(metadata)
+            .filter(|window| metadata.output_uncertainty != Some(*window));
+        return Some(ToolSweep::Operation(
+            operation.correlation.operation_id,
+            window,
+        ));
+    }
+    None
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ToolLifecycle<Text> {
@@ -88,6 +148,7 @@ pub(crate) struct Core<B: Backend> {
     steering: bool,
     pub(super) unprompted_turn: Option<u64>,
     pub(super) imported: Option<bool>,
+    pub(super) active_operation: Option<NativeOperationId>,
     recorded_at: Option<Timestamp>,
 }
 
@@ -113,6 +174,7 @@ impl<B: Backend> Core<B> {
             steering: false,
             unprompted_turn: None,
             imported: None,
+            active_operation: None,
             recorded_at: None,
             backend,
         })
@@ -229,7 +291,12 @@ impl<B: Backend> Core<B> {
         }
     }
 
-    fn observe_turn(&mut self, seq: u64, event: &View<'_, B>) -> Result<(), B::Error> {
+    fn observe_turn(
+        &mut self,
+        seq: u64,
+        event: &View<'_, B>,
+        metadata: &EventMetadata,
+    ) -> Result<(), B::Error> {
         match event {
             View::UserPromptSent { synthesized, .. } => {
                 self.begin_turn();
@@ -240,7 +307,7 @@ impl<B: Backend> Core<B> {
                 self.unprompted_turn = None;
             }
             View::PromptCapabilities { steering } => self.steering = *steering,
-            View::Stopped => {
+            View::Stopped if closes_view(event, metadata) => {
                 self.turn_active = false;
                 self.unprompted_turn = Some(seq);
             }
@@ -249,7 +316,7 @@ impl<B: Backend> Core<B> {
                 self.turn_active = false;
                 self.turn_has_output = true;
             }
-            View::ThinkingStarted => {
+            View::ThinkingStarted if metadata.native_autonomous.is_none() => {
                 self.turn_active = true;
                 self.turn_has_output = true;
             }
@@ -277,29 +344,38 @@ impl<B: Backend> Core<B> {
         Ok(())
     }
 
-    pub fn observe_prior<'a>(&mut self, seq: u64, event: View<'a, B>) -> Result<(), B::Error> {
+    pub fn observe_prior<'a>(
+        &mut self,
+        seq: u64,
+        event: View<'a, B>,
+        metadata: &EventMetadata,
+    ) -> Result<(), B::Error> {
         if seq <= self.last_seq {
             return Ok(());
         }
         self.last_seq = seq;
         self.observe_import(&event);
-        self.observe_turn(seq, &event)?;
+        self.observe_turn(seq, &event, metadata)?;
+        self.observe_operation(&event, metadata);
         self.close_other_groups(&event);
+        let sweep = tool_sweep_view(&event, metadata);
         match event {
             View::ToolCallStarted { tool_call } => {
                 if !self.elicitation_tool_ids.contains(tool_call.id)? {
-                    self.track_tool_start(tool_call.id, true)?;
+                    self.track_tool_start(tool_call.id, true, ToolOwner::from_metadata(metadata))?;
                 }
             }
             View::ToolCallUpdated { tool_call_id, .. } => {
                 if !self.elicitation_tool_ids.contains(tool_call_id)? {
-                    self.track_tool_start(tool_call_id, false)?;
+                    self.track_tool_start(tool_call_id, false, ToolOwner::from_metadata(metadata))?;
                 }
             }
             View::ToolCallContent {
                 tool_call_id,
                 content,
-            } => self.buffer_tool_output(tool_call_id, content)?,
+            } => {
+                self.buffer_tool_output(tool_call_id, content, ToolOwner::from_metadata(metadata))?
+            }
             View::ElicitationRequested {
                 tool_call_id: Some(id),
             } => {
@@ -319,15 +395,36 @@ impl<B: Backend> Core<B> {
             View::AgentThoughtChunk { text, message_id } => {
                 self.thought_chunk(text, message_id)?;
             }
-            View::Stopped
-            | View::AgentStartupError { .. }
-            | View::IncompatibleAgent
-            | View::AgentSwitched { .. } => {
-                self.sweep_open_tools(seq, false)?;
+            _ => {
+                if let Some(sweep) = sweep {
+                    self.sweep_open_tools(seq, false, sweep)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_operation(&mut self, event: &View<'_, B>, metadata: &EventMetadata) {
+        let current = matches!(
+            metadata.scope,
+            EventScope::SessionCurrent | EventScope::OperationCurrent
+        );
+        match event {
+            View::ThinkingStarted if current && metadata.native_autonomous.is_none() => {
+                self.active_operation = metadata.operation.map(|o| o.correlation.operation_id)
+            }
+            View::AgentSwitched { .. } | View::AcpConnectionUnavailable if current => {
+                self.active_operation = None
+            }
+            View::Stopped | View::PromptRuntimeError { .. }
+                if metadata
+                    .operation
+                    .is_some_and(|o| self.active_operation == Some(o.correlation.operation_id)) =>
+            {
+                self.active_operation = None
             }
             _ => {}
         }
-        Ok(())
     }
 
     pub fn apply_recorded<'a>(
@@ -335,20 +432,28 @@ impl<B: Backend> Core<B> {
         seq: u64,
         event: View<'a, B>,
         recorded_at: Option<Timestamp>,
+        metadata: &EventMetadata,
     ) -> Result<B::Changes, B::Error> {
         self.recorded_at = recorded_at;
-        let result = self.apply(seq, event);
+        let result = self.apply(seq, event, metadata);
         self.recorded_at = None;
         result
     }
 
-    fn apply<'a>(&mut self, seq: u64, event: View<'a, B>) -> Result<B::Changes, B::Error> {
+    pub(super) fn apply<'a>(
+        &mut self,
+        seq: u64,
+        event: View<'a, B>,
+        metadata: &EventMetadata,
+    ) -> Result<B::Changes, B::Error> {
         if seq <= self.last_seq {
             return Ok(self.backend.changes());
         }
         self.last_seq = seq;
         self.observe_import(&event);
         self.close_other_groups(&event);
+        self.observe_operation(&event, metadata);
+        let sweep = tool_sweep_view(&event, metadata);
         match event {
             View::AgentMessageChunk { text, message_id } => {
                 let (group, message_start) = self.message_chunk(text, message_id)?;
@@ -435,6 +540,9 @@ impl<B: Backend> Core<B> {
                                     tool_starts.remove(backend.borrow(id))?;
                                 }
                             }
+                            row.seq = existing.seq;
+                            row.imported = existing.imported;
+                            row.unprompted_turn = existing.unprompted_turn;
                             row.group_id = existing.group_id.clone();
                             *existing = row;
                             Ok(patch::<B>(existing))
@@ -490,7 +598,9 @@ impl<B: Backend> Core<B> {
                     );
                 self.append_one(row)
             }
-            View::ToolCallStarted { tool_call } => self.on_tool_started(tool_call),
+            View::ToolCallStarted { tool_call } => {
+                self.on_tool_started(tool_call, ToolOwner::from_metadata(metadata))
+            }
             View::ToolCallCompleted {
                 tool_call_id,
                 is_error,
@@ -515,7 +625,12 @@ impl<B: Backend> Core<B> {
                 let mut changes = if known {
                     self.backend.changes()
                 } else {
-                    self.ensure_tool_start(tool_call_id, &ToolUpdate::default(), completed_at)?
+                    self.ensure_tool_start(
+                        tool_call_id,
+                        &ToolUpdate::default(),
+                        completed_at,
+                        None,
+                    )?
                 };
                 self.turn_has_output = true;
                 let mut row = self.completion_row(seq, tool_call_id, is_error, content)?;
@@ -533,8 +648,22 @@ impl<B: Backend> Core<B> {
                 tool_call_id,
                 content,
             } => {
-                self.buffer_tool_output(tool_call_id, content)?;
-                Ok(self.backend.changes())
+                self.buffer_tool_output(tool_call_id, content, ToolOwner::from_metadata(metadata))?;
+                if !matches!(
+                    self.tools.get(tool_call_id)?,
+                    Some((_, state)) if matches!(&*state, ToolLifecycle::Open(_))
+                ) {
+                    return Ok(self.backend.changes());
+                }
+                let Some(index) = self.find_tool_start(tool_call_id)? else {
+                    return Ok(self.backend.changes());
+                };
+                let output = self.backend.text_output(content)?;
+                let delta = self.rows.update(index, |row| {
+                    row.output = output;
+                    Ok(patch::<B>(row))
+                })?;
+                self.one(delta)
             }
             View::ToolCallUpdated {
                 tool_call_id,
@@ -556,6 +685,7 @@ impl<B: Backend> Core<B> {
                     presentation: tool_presentation,
                 },
                 started_at,
+                ToolOwner::from_metadata(metadata),
             ),
             View::ElicitationRequested { tool_call_id } => {
                 let Some(id) = tool_call_id else {
@@ -581,23 +711,31 @@ impl<B: Backend> Core<B> {
                 self.append_one(row)
             }
             View::Stopped => {
-                let empty = self.turn_active && !self.turn_has_output;
-                let mut changes = self.sweep_open_tools(seq, true)?;
-                if empty {
-                    let id = self
-                        .backend
-                        .text(&[Part::Literal("empty-"), Part::Number(seq)])?;
-                    let text = self
-                        .backend
-                        .text(&[Part::Literal("Command produced no output.")])?;
-                    changes.push(self.push(id, TranscriptRowKind::EmptyOutput, text)?)?;
+                if metadata.operation.is_none() && metadata.native_autonomous.is_none() {
+                    self.turn_active = false;
+                    self.unprompted_turn = Some(seq);
                 }
-                self.turn_active = false;
-                self.unprompted_turn = Some(seq);
+                let mut changes = match sweep {
+                    Some(sweep) => self.sweep_open_tools(seq, true, sweep)?,
+                    None => self.backend.changes(),
+                };
+                let uncertain = matches!(
+                    (metadata.prompt_observation, metadata.output_uncertainty),
+                    (
+                        Some(AcpPromptObservation::Written { window_id }),
+                        Some(uncertain)
+                    ) if window_id == uncertain
+                );
+                if metadata.operation.is_some_and(|o| o.outcome.is_some()) && uncertain {
+                    let text = self.backend.text(&[Part::Literal(
+                        "Part of this answer may belong to another prompt.",
+                    )])?;
+                    changes.push(self.notice(seq, text)?)?;
+                }
                 Ok(changes)
             }
             View::AgentStartupError { message } => {
-                let mut changes = self.sweep_open_tools(seq, true)?;
+                let mut changes = self.sweep_open_tools(seq, true, ToolSweep::All)?;
                 self.turn_active = false;
                 self.turn_has_output = true;
                 let text = self
@@ -606,13 +744,21 @@ impl<B: Backend> Core<B> {
                 changes.push(self.notice(seq, text)?)?;
                 Ok(changes)
             }
+            View::AcpConnectionUnavailable => {
+                let text = self.backend.text(&[Part::Literal(
+                    "The connection to the agent was lost. Restart the session to try again.",
+                )])?;
+                let delta = self.notice(seq, text)?;
+                self.one(delta)
+            }
             View::IncompatibleAgent => {
-                let changes = self.sweep_open_tools(seq, true)?;
+                let changes = self.sweep_open_tools(seq, true, ToolSweep::All)?;
                 self.turn_active = false;
                 Ok(changes)
             }
             View::AgentSwitched { from, to, reason } => {
-                let mut changes = self.sweep_open_tools(seq, true)?;
+                let mut changes = self.sweep_open_tools(seq, true, ToolSweep::All)?;
+                self.turn_active = false;
                 let id = self
                     .backend
                     .text(&[Part::Literal("agent-switched-"), Part::Number(seq)])?;
@@ -635,7 +781,9 @@ impl<B: Backend> Core<B> {
                 let text = self.backend.text(&[Part::Literal(
                     "Conversation cleared, the model no longer remembers earlier turns.",
                 )])?;
-                self.push_one(id, TranscriptRowKind::SessionCleared, text)
+                let mut row = self.grouped_row(id, TranscriptRowKind::SessionCleared, text)?;
+                row.clear_after_seq = metadata.clear_after_seq;
+                self.append_one(row)
             }
             View::ConversationCompacted => {
                 self.turn_has_output = true;
@@ -777,6 +925,9 @@ impl<B: Backend> Core<B> {
                     .text(&[Part::Literal("summary-"), Part::Number(seq)])?;
                 self.push_one(id, TranscriptRowKind::Summary, self.backend.retain(text)?)
             }
+            View::ThinkingStarted if metadata.native_autonomous.is_some() => {
+                Ok(self.backend.changes())
+            }
             View::ThinkingStarted => {
                 self.turn_active = true;
                 self.turn_has_output = true;
@@ -794,6 +945,7 @@ impl<B: Backend> Core<B> {
         &mut self,
         id: B::Input<'a>,
         reopen_terminal: bool,
+        owner: Option<ToolOwner>,
     ) -> Result<bool, B::Error> {
         let current = self.tools.get(id)?.map(|(cursor, state)| {
             (
@@ -810,7 +962,8 @@ impl<B: Backend> Core<B> {
             Some((cursor, 1)) => {
                 let empty = self.backend.empty_text();
                 self.tools.update(cursor, |state| {
-                    let output = state.finish(empty);
+                    let mut output = state.finish(empty);
+                    output.owner = owner;
                     *state = ToolLifecycle::Open(output);
                     Ok(())
                 })?;
@@ -819,7 +972,7 @@ impl<B: Backend> Core<B> {
             Some((cursor, 2)) => {
                 let empty = self.backend.empty_text();
                 self.tools.update(cursor, |state| {
-                    *state = ToolLifecycle::Open(Buffer::empty(empty));
+                    *state = ToolLifecycle::Open(Buffer::owned(empty, owner));
                     Ok(())
                 })?;
                 self.tools.promote(cursor)?;
@@ -827,7 +980,7 @@ impl<B: Backend> Core<B> {
             Some(_) => {}
             None => self.tools.insert(
                 self.backend.retain(id)?,
-                ToolLifecycle::Open(Buffer::empty(self.backend.empty_text())),
+                ToolLifecycle::Open(Buffer::owned(self.backend.empty_text(), owner)),
             )?,
         }
         Ok(reopened)
@@ -837,6 +990,7 @@ impl<B: Backend> Core<B> {
         &mut self,
         id: B::Input<'a>,
         content: B::Input<'a>,
+        owner: Option<ToolOwner>,
     ) -> Result<(), B::Error> {
         if self.elicitation_tool_ids.contains(id)? {
             return Ok(());
@@ -859,6 +1013,7 @@ impl<B: Backend> Core<B> {
                 ToolLifecycle::Buffered(Buffer {
                     first_seq: Some(self.last_seq),
                     text: self.backend.retain(content)?,
+                    owner,
                 }),
             )?,
         }
@@ -882,11 +1037,15 @@ impl<B: Backend> Core<B> {
         }
     }
 
-    fn on_tool_started<'a>(&mut self, tool: InputTool<'a, B>) -> Result<B::Changes, B::Error> {
+    fn on_tool_started<'a>(
+        &mut self,
+        tool: InputTool<'a, B>,
+        owner: Option<ToolOwner>,
+    ) -> Result<B::Changes, B::Error> {
         if self.elicitation_tool_ids.contains(tool.id)? {
             return Ok(self.backend.changes());
         }
-        let reopened = self.track_tool_start(tool.id, true)?;
+        let reopened = self.track_tool_start(tool.id, true, owner)?;
         self.turn_has_output = true;
         let Some(index) = self.find_tool_start(tool.id)? else {
             let tool = self.backend.retain_tool(tool)?;
@@ -912,6 +1071,7 @@ impl<B: Backend> Core<B> {
         id: B::Input<'a>,
         update: ToolUpdate<'a, B>,
         started_at: Option<Timestamp>,
+        owner: Option<ToolOwner>,
     ) -> Result<B::Changes, B::Error> {
         let terminal = self
             .tools
@@ -922,8 +1082,12 @@ impl<B: Backend> Core<B> {
         {
             return Ok(self.backend.changes());
         }
-        let mut synthesized =
-            self.ensure_tool_start(id, &update, started_at.unwrap_or_else(|| self.clock()))?;
+        let mut synthesized = self.ensure_tool_start(
+            id,
+            &update,
+            started_at.unwrap_or_else(|| self.clock()),
+            owner,
+        )?;
         if !synthesized.is_empty() {
             if let Some(parent) = update.parent {
                 let index = self.find_tool_start(id)?.expect("tool start exists");
@@ -988,11 +1152,12 @@ impl<B: Backend> Core<B> {
         id: B::Input<'a>,
         update: &ToolUpdate<'a, B>,
         started_at: Timestamp,
+        owner: Option<ToolOwner>,
     ) -> Result<B::Changes, B::Error> {
         if self.find_tool_start(id)?.is_some() {
             return Ok(self.backend.changes());
         }
-        self.track_tool_start(id, false)?;
+        self.track_tool_start(id, false, owner)?;
         self.turn_has_output = true;
         let tool = ToolCall {
             id: self.backend.retain(id)?,
@@ -1074,12 +1239,20 @@ impl<B: Backend> Core<B> {
         Ok(row)
     }
 
-    fn sweep_open_tools(&mut self, seq: u64, emit_rows: bool) -> Result<B::Changes, B::Error> {
+    fn sweep_open_tools(
+        &mut self,
+        seq: u64,
+        emit_rows: bool,
+        sweep: ToolSweep,
+    ) -> Result<B::Changes, B::Error> {
         let now = emit_rows.then(|| self.clock());
         let mut changes = self.backend.changes();
         let mut after = None;
         loop {
             let next = self.tools.next(after)?.map(|(cursor, id, state)| {
+                if !sweep_includes::<B>(sweep, &state) {
+                    return (cursor, 0, None);
+                }
                 let (kind, output) = match &*state {
                     ToolLifecycle::Buffered(output) => (1, output),
                     ToolLifecycle::Open(output) => (2, output),
@@ -1115,6 +1288,7 @@ impl<B: Backend> Core<B> {
                         self.backend.borrow(&id),
                         &ToolUpdate::default(),
                         now.expect("sweep timestamp"),
+                        None,
                     )?;
                     for delta in started.into_iter() {
                         changes.push(delta?)?;
@@ -1180,6 +1354,8 @@ impl<B: Backend> Core<B> {
     ) -> RowOf<B> {
         TranscriptRow {
             id,
+            seq: 0,
+            clear_after_seq: None,
             group_id,
             kind,
             at: self.clock(),
@@ -1217,7 +1393,8 @@ impl<B: Backend> Core<B> {
         row.tool = Some(tool);
         Ok(row)
     }
-    fn append(&mut self, row: RowOf<B>) -> Result<DeltaOf<B>, B::Error> {
+    fn append(&mut self, mut row: RowOf<B>) -> Result<DeltaOf<B>, B::Error> {
+        row.seq = self.last_seq;
         self.row_ids.insert(row.id.clone())?;
         let index = self.rows.len();
         self.rows.push(&row)?;
@@ -1335,6 +1512,8 @@ pub struct TranscriptPrefixState {
     unprompted_turn: Option<u64>,
     #[serde(default)]
     imported: Option<bool>,
+    #[serde(default)]
+    active_operation: Option<NativeOperationId>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1352,6 +1531,8 @@ pub struct TranscriptGrouping {
     unprompted_turn: Option<u64>,
     #[serde(default)]
     imported: Option<bool>,
+    #[serde(default)]
+    active_operation: Option<NativeOperationId>,
 }
 
 impl TranscriptGrouping {
@@ -1364,6 +1545,34 @@ impl TranscriptGrouping {
 }
 
 impl Core<Memory> {
+    pub(super) fn into_retained_parts(self) -> (Vec<TranscriptRow>, Vec<UnfinishedToolOutput>) {
+        let rows = self.rows;
+        let elicitation_tool_ids = self.elicitation_tool_ids;
+        let retained_orphans = self.retained_orphans;
+        let mut unfinished: Vec<_> = Tools::<Memory>::into_iter(self.tools)
+            .filter_map(|entry| {
+                let (tool_call_id, lifecycle) = entry.ok()?;
+                if elicitation_tool_ids.contains(&tool_call_id) {
+                    return None;
+                }
+                let (ToolLifecycle::Buffered(output)
+                | ToolLifecycle::Open(output)
+                | ToolLifecycle::Terminal(output)) = lifecycle;
+                if output.text.is_empty() {
+                    return None;
+                }
+                Some(UnfinishedToolOutput {
+                    tool_call_id,
+                    text: output.text,
+                    first_seq: output.first_seq?,
+                })
+            })
+            .chain(retained_orphans)
+            .collect();
+        unfinished.sort_by_key(|output| output.first_seq);
+        (rows, unfinished)
+    }
+
     pub(super) fn grouping(&self) -> TranscriptGrouping {
         TranscriptGrouping {
             open_message_group: self.open_message_group.clone(),
@@ -1377,6 +1586,7 @@ impl Core<Memory> {
             steering: self.steering,
             unprompted_turn: self.unprompted_turn,
             imported: self.imported,
+            active_operation: self.active_operation,
         }
     }
 
@@ -1393,6 +1603,7 @@ impl Core<Memory> {
             steering: grouping.steering,
             unprompted_turn: grouping.unprompted_turn,
             imported: grouping.imported,
+            active_operation: grouping.active_operation,
             last_seq,
             ..Self::default()
         }
@@ -1419,6 +1630,7 @@ impl Core<Memory> {
             steering: self.steering,
             unprompted_turn: self.unprompted_turn,
             imported: self.imported,
+            active_operation: self.active_operation,
         }
     }
 
@@ -1439,6 +1651,7 @@ impl Core<Memory> {
             steering: prefix.steering,
             unprompted_turn: prefix.unprompted_turn,
             imported: prefix.imported,
+            active_operation: prefix.active_operation,
             ..Self::default()
         }
     }
@@ -1475,6 +1688,7 @@ impl Clone for Core<Memory> {
             steering: self.steering,
             unprompted_turn: self.unprompted_turn,
             imported: self.imported,
+            active_operation: self.active_operation,
             recorded_at: None,
         }
     }

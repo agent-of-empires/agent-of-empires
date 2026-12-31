@@ -335,17 +335,13 @@ fn retained_copy_quit_reaps_hung_helper_before_its_thirty_second_timeout() {
     let store = EventStore::open(
         &crate::harness::app_dir_in(h.home_path()).join("acp_events.db"),
         0,
+        Default::default(),
     )
     .unwrap();
-    store
-        .record(
-            &id,
-            1,
-            &Event::AgentMessageChunk {
-                text: "RETAINED-CLIPBOARD-SHUTDOWN".into(),
-                message_id: None,
-            },
-        )
+    store.record(&id, 1, &Event::AgentMessageChunk {
+        text: "RETAINED-CLIPBOARD-SHUTDOWN".into(),
+        message_id: None,
+    }, &crate::acp::event_sender::EventMetadata::history())
         .unwrap();
     drop(store);
     h.start_daemon();

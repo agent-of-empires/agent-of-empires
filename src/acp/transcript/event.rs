@@ -8,6 +8,7 @@ macro_rules! event_view {
     ($lifetime:lifetime, $backend:ident; $($variant:ident $({$($field:ident: $ty:ty),* $(,)?})?),* $(,)?) => {
         pub enum View<$lifetime, $backend: Backend> {
             $($variant $({$($field: $ty),*})?),*,
+            AcpConnectionUnavailable,
             AcpSessionAssigned,
             Other,
         }
@@ -312,6 +313,7 @@ pub(crate) fn memory(event: &Event) -> View<'_, Memory> {
             answers,
         },
         Event::Stopped { .. } => View::Stopped,
+        Event::AcpConnectionUnavailable { .. } => View::AcpConnectionUnavailable,
         Event::AgentStartupError { message, .. } => View::AgentStartupError { message },
         Event::IncompatibleAgent { .. } => View::IncompatibleAgent,
         Event::AgentSwitched { from, to, reason } => View::AgentSwitched { from, to, reason },

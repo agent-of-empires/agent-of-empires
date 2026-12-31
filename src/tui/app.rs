@@ -3024,8 +3024,17 @@ impl App {
     /// Deliver paste buffered for the row whose in-flight mount just took the
     /// screen for Enter; `poll_structured_mount` names that row.
     async fn drain_structured_paste(&mut self) {
-        if let Some(sid) = self.structured_paste_drain.take() {
-            self.drain_pending_paste_for_structured_view(&sid).await;
+        let Some(sid) = self.structured_paste_drain.as_deref() else {
+            return;
+        };
+        match self.home.structured_preview.as_ref() {
+            Some(view) if view.session_id() == sid && !view.can_submit_prompt_intent() => {}
+            Some(view) if view.session_id() == sid => {
+                if let Some(sid) = self.structured_paste_drain.take() {
+                    self.drain_pending_paste_for_structured_view(&sid).await;
+                }
+            }
+            _ => self.structured_paste_drain = None,
         }
     }
 
@@ -4589,7 +4598,7 @@ mod tests {
         crate::session::get_profile_dir("test").unwrap();
         let mut row =
             crate::session::Instance::new("approval presentation", home.path().to_str().unwrap());
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.source_profile = "test".into();
         crate::session::Storage::new_unwatched("test")
             .unwrap()
@@ -4971,7 +4980,7 @@ mod tests {
         for title in ["first", "second"] {
             let cwd = std::env::temp_dir().join(title);
             let mut inst = Instance::new(title, &cwd.to_string_lossy());
-            inst.view = View::Structured;
+            inst.runtime = View::Structured;
             inst.source_profile = "test".into();
             rows.push(inst);
         }
@@ -7381,6 +7390,7 @@ mod tests {
                         .collect(),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         let router = Router::new()
@@ -7595,6 +7605,7 @@ mod tests {
                     text: "NEW-RETAINED".into(),
                     message_id: Some("next".into()),
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         settle(&mut app, &mut terminal, &theme, |app, _| {

@@ -141,8 +141,24 @@ async fn retained_queue_drain_retry_preserves_merged_ids_without_duplicate_rows(
         row_id: "queued-first".into(),
         failure: failure.clone(),
     };
-    state.acp_event_store.record(&id, 1, &prompt).unwrap();
-    state.acp_event_store.record(&id, 2, &failed).unwrap();
+    state
+        .acp_event_store
+        .record(
+            &id,
+            1,
+            &prompt,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
+        .unwrap();
+    state
+        .acp_event_store
+        .record(
+            &id,
+            2,
+            &failed,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
+        .unwrap();
     let (client, server) = serve(
         Router::new()
             .route(
@@ -160,8 +176,24 @@ async fn retained_queue_drain_retry_preserves_merged_ids_without_duplicate_rows(
     if let Event::UserPromptSent { text, .. } = &mut retry {
         *text = "edited before retry".into();
     }
-    state.acp_event_store.record(&id, 3, &retry).unwrap();
-    state.acp_event_store.record(&id, 4, &failed).unwrap();
+    state
+        .acp_event_store
+        .record(
+            &id,
+            3,
+            &retry,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
+        .unwrap();
+    state
+        .acp_event_store
+        .record(
+            &id,
+            4,
+            &failed,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
+        .unwrap();
     let result = snapshot(client, id).await.unwrap();
     assert_eq!(result.rows.len(), 1);
     assert_eq!(result.rows[0].0, TranscriptRowKind::UserPrompt);
@@ -250,7 +282,12 @@ async fn retained_blocks_preserve_groups_output_precedence_and_elicitation_remov
     for (index, event) in events.iter().enumerate() {
         state
             .acp_event_store
-            .record(&id, index as u64 + 1, event)
+            .record(
+                &id,
+                index as u64 + 1,
+                event,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
     }
     let (client, server) = serve(
@@ -313,6 +350,7 @@ async fn retained_read_rejects_content_changes_between_byte_blocks() {
                 text: "retained-1\n".repeat(16_384),
                 message_id: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let appended = Arc::new(AtomicBool::new(false));
@@ -336,6 +374,7 @@ async fn retained_read_rejects_content_changes_between_byte_blocks() {
                                         text: "retained-2".into(),
                                         message_id: None,
                                     },
+                                    &crate::acp::event_sender::EventMetadata::history(),
                                 )
                                 .unwrap();
                         }
@@ -367,7 +406,9 @@ async fn retained_read_rejects_content_changes_between_byte_blocks() {
 async fn retained_read_preserves_later_content_after_pinned_sequence_gaps() {
     use crate::acp::event_store::EventStore;
     let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(EventStore::open(&directory.path().join("events.db"), 3).unwrap());
+    let store = Arc::new(
+        EventStore::open(&directory.path().join("events.db"), 3, Default::default()).unwrap(),
+    );
     let inst = crate::session::Instance::new("pinned retained blocks", "/tmp");
     let id = inst.id.clone();
     store
@@ -377,6 +418,7 @@ async fn retained_read_preserves_later_content_after_pinned_sequence_gaps() {
             &Event::AvailableCommandsUpdated {
                 commands: Vec::new(),
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     for sequence in 2..=20 {
@@ -388,6 +430,7 @@ async fn retained_read_preserves_later_content_after_pinned_sequence_gaps() {
                     text: format!("message-{sequence}"),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
     }
@@ -428,7 +471,7 @@ async fn persisted_attachment_objects_and_sequences_keep_prompt_and_completeness
     use crate::acp::event_store::EventStore;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.db");
-    let store = Arc::new(EventStore::open(&path, 0).unwrap());
+    let store = Arc::new(EventStore::open(&path, 0, Default::default()).unwrap());
     let schema = crate::events::Schema::new("acp").unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     let forms = [
@@ -491,7 +534,7 @@ async fn malformed_incompatibility_does_not_stop_a_retained_tool() {
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.db");
-    let store = Arc::new(EventStore::open(&path, 0).unwrap());
+    let store = Arc::new(EventStore::open(&path, 0, Default::default()).unwrap());
     let schema = crate::events::Schema::new("acp").unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     let cases = [
@@ -563,7 +606,12 @@ async fn malformed_incompatibility_does_not_stop_a_retained_tool() {
             diffs: Vec::new(),
         };
         store
-            .record(&instance.id, 1, &Event::ToolCallStarted { tool_call })
+            .record(
+                &instance.id,
+                1,
+                &Event::ToolCallStarted { tool_call },
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
         let raw = json!({"IncompatibleAgent": payload}).to_string();
         assert_eq!(serde_json::from_str::<Event>(&raw).is_ok(), valid, "{raw}");
@@ -614,7 +662,12 @@ async fn retained_source_endpoint_returns_raw_conflict_for_stale_identity() {
     let state = crate::server::test_support::build_test_app_state(vec![instance]);
     state
         .acp_event_store
-        .record(&id, 1, &Event::ThinkingStarted)
+        .record(
+            &id,
+            1,
+            &Event::ThinkingStarted,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
     let app = Router::new()
         .route(
@@ -635,7 +688,12 @@ async fn retained_source_endpoint_returns_raw_conflict_for_stale_identity() {
     .unwrap();
     state
         .acp_event_store
-        .record(&id, 2, &Event::ThinkingEnded)
+        .record(
+            &id,
+            2,
+            &Event::ThinkingEnded,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
     let stale = app
         .oneshot(
@@ -658,7 +716,12 @@ async fn retained_loader_rejects_coherent_successful_blocks_with_distinct_identi
     for sequence in 1..=2 {
         state
             .acp_event_store
-            .record(&id, sequence, &Event::ThinkingStarted)
+            .record(
+                &id,
+                sequence,
+                &Event::ThinkingStarted,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
     }
     let calls = Arc::new(AtomicUsize::new(0));
@@ -729,7 +792,14 @@ async fn retained_source_snapshot_does_not_block_publication_and_rejects_stale_i
         text: "old snapshot bytes".into(),
         message_id: None,
     };
-    store.record(&id, 1, &event).unwrap();
+    store
+        .record(
+            &id,
+            1,
+            &event,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
+        .unwrap();
     let expected = serde_json::to_vec(&event).unwrap();
     let (entered, release) = gate_retained_read(&store, &id, RetainedReadStage::Snapshot);
     let reader_store = Arc::clone(&store);
@@ -742,16 +812,19 @@ async fn retained_source_snapshot_does_not_block_publication_and_rejects_stale_i
         .recv_timeout(deadline)
         .expect("source reader must establish its snapshot");
     let (tx, mut broadcasts) = tokio::sync::broadcast::channel(4);
-    let sink = ChannelSink::new(
-        tx,
-        Arc::clone(&store),
-        Arc::new(crate::acp::control_cache::ControlStateCache::new()),
-    );
+    let sink = ChannelSink::new(tx, Arc::clone(&store));
     let (done, completed) = mpsc::channel();
     let writer_id = id.clone();
     let writer = std::thread::spawn(move || {
-        let persisted = sink.publish_persisted("unrelated", 1, &Event::ThinkingStarted)
-            && sink.publish_persisted(&writer_id, 2, &Event::ThinkingEnded);
+        let persisted = sink.publish_persisted(
+            "unrelated",
+            1,
+            &crate::acp::event_sender::AcpEventData::from_host(Event::ThinkingStarted),
+        ) && sink.publish_persisted(
+            &writer_id,
+            2,
+            &crate::acp::event_sender::AcpEventData::from_host(Event::ThinkingEnded),
+        );
         done.send(persisted).unwrap();
     });
     let publication = completed.recv_timeout(deadline);
@@ -851,7 +924,12 @@ async fn malformed_retained_events_preserve_valid_output_and_report_incompletene
     for (index, event) in events.iter().enumerate() {
         state
             .acp_event_store
-            .record(&session, index as u64 + 1, event)
+            .record(
+                &session,
+                index as u64 + 1,
+                event,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
