@@ -1602,7 +1602,7 @@ describe("sendPrompt outcomes", () => {
       expect(outcome).toMatchObject({
         kind: "unsent",
         text: "wake me up",
-        rowId: null,
+        rowId: expect.any(String),
         message: expect.stringMatching(/wake/i),
       });
       await flushAsync();
@@ -2576,14 +2576,22 @@ describe("server queue", () => {
   it.each([
     ["never sends a dropped", "drop"],
     ["never sends a cleared", "clear"],
-    ["never sends a refused", "refusal"],
+    ["never sends a put back", "put back"],
+    ["keeps as Not sent a refused", "refusal"],
+    ["keeps as Not sent an unwoken Session's", "wake"],
     ["keeps an undeliverable", "not ready"],
     ["keeps an unanswered", "network"],
   ])("%s waiting prompt after a page reload with full storage", async (_, how) => {
     serverBusy = true;
     const id = `sess-waiting-full-${how.replaceAll(" ", "-")}`;
-    const hook = await openSession(id);
-    const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+    if (how === "wake")
+      vi.mocked(setSessionSnooze)
+        .mockResolvedValueOnce({} as SessionResponse)
+        .mockResolvedValueOnce(null);
+    const hook = await openSession(id, "running", null, how === "wake" ? "2099-01-01T00:00:00Z" : null);
+    const { answerFirst, finish, settled } = await holdFirstWhileSecondWaits(hook);
+    // No saved transcript is left to evict.
+    for (const key of Object.keys(localStorage)) if (key.startsWith("aoe:acp-state:")) localStorage.removeItem(key);
     const used = () => Object.entries(localStorage).reduce((sum, [k, v]) => sum + k.length + v.length, 0);
     const { setItem } = Storage.prototype;
     const limit = used();
@@ -2601,15 +2609,24 @@ describe("server queue", () => {
       if (how === "drop") act(() => hook.result.current.removeQueuedPrompt(rowId));
       else if (how === "clear") act(() => hook.result.current.clearQueue([rowId]));
       else {
-        if (how === "refusal") promptFailures.set("second", 429);
+        if (how === "refusal" || how === "put back") promptFailures.set("second", 429);
         else if (how === "network") promptFailures.set("second", "network");
         else {
           workerDown = true;
           queuePostUncommitted = fallback.promise;
         }
         await answerFirst();
-        await waitFor(() => expect(timesPosted("second")).toBe(how === "refusal" ? 1 : 2));
+        const posts = { wake: 0, refusal: 1, "put back": 1 }[how] ?? 2;
+        await waitFor(() => expect(timesPosted("second")).toBe(posts));
         await flushAsync();
+      }
+      const second = ["put back", "refusal", "wake"].includes(how) ? (await settled())[1] : null;
+      const outcome = second?.status === "fulfilled" ? second.value : null;
+      if (outcome?.kind === "unsent") {
+        const { restoreUnsentPrompt, markPromptNotSent } = hook.result.current;
+        // As AcpRuntime does, by whether the composer holds newer text.
+        if (how === "put back") act(() => restoreUnsentPrompt(outcome.rowId!));
+        else act(() => markPromptNotSent(outcome.rowId!, outcome.text, undefined, outcome.reason));
       }
       const posted = timesPosted("second");
       const lists = () => calls.filter((c) => c.method === "GET" && c.url.includes("/queue")).length;
@@ -2628,6 +2645,8 @@ describe("server queue", () => {
       await waitFor(() => expect(lists()).toBeGreaterThan(listed));
       expect(shown()).not.toContain("second");
       expect(timesPosted("second")).toBe(posted);
+      const notSent = reloaded.result.current.state.optimisticRows.filter((r) => r.notSent).map((r) => r.text);
+      expect(notSent).toEqual(how === "refusal" || how === "wake" ? ["second"] : []);
     } finally {
       full.mockRestore();
       fallback.resolve();

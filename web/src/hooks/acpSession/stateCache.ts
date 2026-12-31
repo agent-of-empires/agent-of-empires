@@ -182,6 +182,13 @@ interface PendingEntry {
   row: QueuedPrompt;
 }
 
+/** What `dropPendingRow` leaves: no row to send, but maybe the text of a refused one until its Not sent row is stored. */
+interface DroppedEntry {
+  savedAt: number;
+  row?: undefined;
+  unsent?: string;
+}
+
 const pendingPrefix = (sessionId: string) => `${PENDING_KEY_PREFIX}${sessionId}:`;
 // Written when a tab confirms or removes a row, so a legacy transcript copy is never adopted again.
 const donePrefix = (sessionId: string) => `${PENDING_DONE_KEY_PREFIX}${sessionId}:`;
@@ -260,7 +267,7 @@ function hasStored(key: string): boolean {
 /** Removed or answered: its mark is stored, or its entry is empty because the mark had no room. */
 function isFinished(sessionId: string, id: string): boolean {
   if (hasStored(donePrefix(sessionId) + id)) return true;
-  const entry = parseEntry<{ savedAt: number; row?: QueuedPrompt }>(safeGetItem(pendingPrefix(sessionId) + id));
+  const entry = parseEntry<PendingEntry | DroppedEntry>(safeGetItem(pendingPrefix(sessionId) + id));
   return entry !== null && !entry.row;
 }
 
@@ -340,10 +347,23 @@ function writeDoneMark(sessionId: string, id: string): boolean {
 }
 
 /** Empties the entry of a row that must not be sent again: dropped, or answered. That always fits and makes room for its
- *  terminal mark, so a reload can't send it either. */
-export function dropPendingRow(sessionId: string, id: string): void {
+ *  terminal mark, so a reload can't send it either. A refused row's text, `unsent`, stays in it. */
+export function dropPendingRow(sessionId: string, id: string, unsent?: string): void {
   const key = pendingPrefix(sessionId) + id;
-  if (hasStored(key)) safeSetItem(key, JSON.stringify({ savedAt: Date.now() }));
+  if (!hasStored(key)) return;
+  const store = (text?: string) =>
+    safeSetItem(key, JSON.stringify({ savedAt: Date.now(), unsent: text } satisfies DroppedEntry));
+  const stored = parseEntry<PendingEntry | DroppedEntry>(safeGetItem(key))?.row?.text;
+  // An edit that was too long to store may not fit here either.
+  if (!store(unsent) && unsent !== undefined) store(stored);
+}
+
+const unsentText = (sessionId: string, id: string) =>
+  parseEntry<DroppedEntry>(safeGetItem(pendingPrefix(sessionId) + id))?.unsent;
+
+/** Once a refused row's Not sent row is stored, dismissed or put back, its first entry gives the text up. */
+export function releaseUnsentText(sessionId: string, id: string): void {
+  if (unsentText(sessionId, id) !== undefined) dropPendingRow(sessionId, id);
 }
 
 function syncPendingRows(sessionId: string, state: AcpState): void {
@@ -357,7 +377,7 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
     for (const id of knownPendingIds.get(sessionId) ?? []) {
       if (ids.has(id)) continue;
       // The terminal mark goes first; until it is stored the row stays tracked and its entry stays, so this retries.
-      if (!writeDoneMark(sessionId, id)) {
+      if (unsentText(sessionId, id) !== undefined || !writeDoneMark(sessionId, id)) {
         known.add(id);
         continue;
       }
@@ -451,8 +471,29 @@ function readLabelledRows(sessionId: string): ActivityRow[] {
   return rows.sort((a, b) => a.at.localeCompare(b.at));
 }
 
+/** Refused rows whose text is only in their first entry: the page closed, or storage had no room for more. */
+function readUnsentRows(sessionId: string): ActivityRow[] {
+  const rows: ActivityRow[] = [];
+  for (const k of keysWithPrefix(pendingPrefix(sessionId))) {
+    const id = k.slice(pendingPrefix(sessionId).length);
+    const entry = parseEntry<DroppedEntry>(window.localStorage.getItem(k));
+    // With a colon, it is a row of a Session whose id continues this one.
+    if (id.includes(":") || entry?.unsent === undefined || Date.now() - entry.savedAt > STATE_TTL_MS) continue;
+    rows.push({
+      id,
+      kind: "user_prompt",
+      text: entry.unsent,
+      at: new Date(entry.savedAt).toISOString(),
+      notSent: true,
+    });
+  }
+  return rows;
+}
+
 // A row whose entry went past the cap: it stays on screen, unstored, and isn't written again.
 const CAPPED = "capped";
+// A row whose entry had no room yet, while `readUnsentRows` finds its text.
+const UNSTORED = "unstored";
 
 /** Keeps the newest rows' entries; the oldest go past the cap. */
 function capLabelledRows(sessionId: string, labels: Map<string, string>): void {
@@ -476,6 +517,7 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
       if (live.has(id)) continue;
       try {
         window.localStorage.removeItem(labelledKey(sessionId, id));
+        releaseUnsentText(sessionId, id);
       } catch {
         labels.set(id, label);
       }
@@ -502,8 +544,10 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
         // Not tracked as stored when the write fails, so the next sync retries it.
         if (!storeWithEviction(key, body)) {
           if (before) labels.set(row.id, before);
+          else if (unsentText(sessionId, row.id) !== undefined) labels.set(row.id, UNSTORED);
           continue;
         }
+        releaseUnsentText(sessionId, row.id);
         wrote = true;
       }
       labels.set(row.id, label);
@@ -562,7 +606,9 @@ export function sweepOrphanAcpState(sessionIds: ReadonlySet<string>): void {
 
 /** The state with its stored labelled rows back in the transcript, dropping any whose server row replaces it. */
 function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
-  const rows = readLabelledRows(sessionId);
+  const stored = readLabelledRows(sessionId);
+  const unstored = readUnsentRows(sessionId).filter((u) => !stored.some((r) => r.id === u.id));
+  const rows = stored.concat(unstored).sort((a, b) => a.at.localeCompare(b.at));
   const labels = new Map<string, string>();
   storedLabels.set(sessionId, labels);
   if (rows.length === 0) return state;
@@ -576,9 +622,10 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
     const held = server ? landedNotSent(row, server, state.lastSeq) : landed.has(row.id) ? null : row;
     if (!held) {
       window.localStorage.removeItem(labelledKey(sessionId, row.id));
+      releaseUnsentText(sessionId, row.id);
       continue;
     }
-    labels.set(row.id, storedLabelOf(row));
+    labels.set(row.id, unstored.includes(row) ? UNSTORED : storedLabelOf(row));
     if (!shown.has(row.id)) back.push(held);
   }
   return back.length > 0 ? { ...state, optimisticRows: state.optimisticRows.concat(back) } : state;
