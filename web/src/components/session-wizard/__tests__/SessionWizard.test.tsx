@@ -2017,19 +2017,22 @@ describe("SessionWizard Yolo mode", () => {
     vi.mocked(fetchSettings).mockResolvedValueOnce({
       session: { yolo_mode_default: false },
       sandbox: {},
+      acp: { structured_view: "terminal" },
+    } as never);
+    renderWizard({ path: "/tmp/proj", tool: "copilot" });
+    await waitFor(() => expect(yoloRow()).toContain("asks before running commands"));
+    expect(yolo().getAttribute("aria-checked")).toBe("false");
+    expect(yolo().disabled).toBe(false);
+    cleanup();
+
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      session: { yolo_mode_default: false },
+      sandbox: {},
+      acp: { structured_view: "structured" },
     } as never);
     renderWizard({ path: "/tmp/proj", tool: "copilot" });
     await waitFor(() => expect(yoloRow()).toContain("always on for copilot"));
     expect(yolo().getAttribute("aria-checked")).toBe("true");
-    expect(yolo().disabled).toBe(true);
-
-    fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
-    await waitFor(() => expect(yoloRow()).toContain("asks before running commands"));
-    expect(yolo().getAttribute("aria-checked")).toBe("false");
-    expect(yolo().disabled).toBe(false);
-
-    fireEvent.click(screen.getByRole("radio", { name: "Structured view" }));
-    await waitFor(() => expect(yoloRow()).toContain("always on for copilot"));
     expect(yolo().disabled).toBe(true);
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));

@@ -6668,7 +6668,7 @@ async fn an_omitted_view_opens_a_worker_for_a_worker_only_tool() {
         .find(|row| row.id == id)
         .cloned()
         .unwrap();
-    assert_eq!(row.view, crate::session::View::Structured);
+    assert_eq!(row.runtime, crate::session::View::Structured);
     assert_eq!(row.pending_initial_turn.as_ref().unwrap().text, "go");
 }
 
