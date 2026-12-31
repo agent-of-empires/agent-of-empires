@@ -2486,6 +2486,16 @@ mod metadata_tests {
             Ok(self.rows.lock().unwrap().clone())
         }
 
+        fn try_load(&self) -> anyhow::Result<Option<Vec<crate::session::Instance>>> {
+            match self.rows.try_lock() {
+                Ok(rows) => Ok(Some(rows.clone())),
+                Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    anyhow::bail!("origin store lock is poisoned")
+                }
+            }
+        }
+
         fn check_available(&self) -> anyhow::Result<()> {
             self.storage.check_available()
         }

@@ -1004,8 +1004,12 @@ let stored_ms=match recorded { super::RecordDisposition::Inserted=>created_at_ms
                 session_id,
                 self.max_events_per_session,
             ) {
-                super::prune_completed_pairs(&conn, &self.schema, session_id, cutoff);
-                super::prune_superseded_turn_starts(&conn, &self.schema, session_id, cutoff);
+                if let Err(e) = super::prune_completed_pairs(&conn, &self.schema, session_id, cutoff) {
+                    tracing::warn!(target: "acp.event_store", "prune completed work {session_id}: {e:#}");
+                }
+                if let Err(e) = super::prune_superseded_turn_starts(&conn, &self.schema, session_id, cutoff) {
+                    tracing::warn!(target: "acp.event_store", "prune superseded turn starts {session_id}: {e}");
+                }
             }
         }
 self.bump_revision();

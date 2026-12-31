@@ -593,6 +593,15 @@ suggest_words = true   # suggest a word you fixed in two dictated messages for M
 
 Only with your own Speech server, see [Dictation](../structured-view/interface.md#dictation). It is the switch **Suggest words I fix twice** under **Settings > Speech**. Global only. The connection to the server is not in this file.
 
+## Voice
+
+```toml
+[voice]
+enabled = false   # turn on realtime voice sessions
+```
+
+Off by default. This is the switch **Enable voice sessions** under **Settings > Voice**. Global only. Voice calls are not available yet. The provider connection and API key are stored in `voice.json` in the app directory, not in this file; the routes are described under [Voice](../api.md#voice).
+
 ## Updates
 
 ```toml
