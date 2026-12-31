@@ -3669,9 +3669,22 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
     row.acp_session_id = Some("retained-lifecycle-receipt".into());
     row.resume_intent = crate::session::ResumeIntent::Use("retained-lifecycle-receipt".into());
     let id = row.id.clone();
+    let launcher = {
+        let runtime = tempfile::TempDir::new_in("/tmp")?;
+        let (_runtime, calls) =
+            crate::session::test_support::failing_container_runtime(runtime.path());
+        let path = std::env::var_os("PATH");
+        let launcher = agent.launcher(true);
+        assert!(
+            !calls.exists(),
+            "fixture migrations called the inherited runtime"
+        );
+        assert_eq!(std::env::var_os("PATH"), path);
+        launcher
+    };
     let state = crate::server::test_support::build_test_app_state_with_launcher(
         vec![row.clone()],
-        agent.launcher(true),
+        launcher,
     );
 
     let storage = Storage::new("receipt", state.file_watch.clone())?;
