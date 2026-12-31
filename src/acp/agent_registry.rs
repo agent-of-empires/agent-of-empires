@@ -1030,8 +1030,18 @@ mod tests {
                 filesystem: "host".into(),
                 exported_default_store: None,
             };
+            let mut choice = row.conversation_state();
+            choice.establish_acp_identity(
+                "adapter",
+                Some(&observed),
+                false,
+                false,
+                Some(crate::agents::acp_transcript_cli_resumable(
+                    &registry, tool, tool,
+                )),
+            );
             assert_eq!(
-                row.record_observed_acp_store(&registry, "adapter", Some(&observed)),
+                choice.binding.is_some(),
                 want && tool == "claude",
                 "{plugin} {declared:?}"
             );

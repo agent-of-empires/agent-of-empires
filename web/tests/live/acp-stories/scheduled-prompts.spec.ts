@@ -55,12 +55,20 @@ test("a held message survives restart and Send now waits for the current turn", 
 });
 
 test("an overdue message respects a durable Stop and sends after an explicit start", async ({ spawnServe }) => {
-  const { serve, sessionId } = await startAcpSession(spawnServe, { title: "stopped-scheduled-follow-up" });
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "stopped-scheduled-follow-up",
+    fakeAcpScript: script(
+      endTurn(chunk("Working on ordinary follow-up"), HOLD),
+      endTurn(chunk("Overdue follow-up done")),
+    ),
+  });
   const acp = `${serve.baseUrl}/api/sessions/${sessionId}/acp`;
   const id = randomUUID();
   const ordinary = await postAcp(serve.baseUrl, sessionId, "/prompt", { prompt_id: id, text: "Ordinary follow-up" });
   expect(ordinary.ok).toBe(true);
+  await expect.poll(() => replayJson(serve.baseUrl, sessionId)).toContain("Working on ordinary follow-up");
   expect((await fetch(acp, { method: "DELETE" })).status).toBe(204);
+  releaseTurn(serve);
   const text = "Overdue follow-up";
   const create = {
     action: "create",

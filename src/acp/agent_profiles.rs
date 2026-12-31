@@ -772,6 +772,7 @@ pub static OPENCODE: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "opencode".into();
         p.execution.clear_aliases = strs(&["/new"]);
+        p.execution.clear_requires_driven_reset = true;
         p.native_config_agent = Some("opencode");
         p.todos = true;
         p.subagent_tool_names = strs(&["task"]);
@@ -828,6 +829,7 @@ pub static OMP: CoreProfile = LazyLock::new(|| {
         p.key = "omp".into();
         p.execution.clear_aliases = strs(&["/new"]);
         p.acp_yolo_flag = Some("--auto-approve");
+        p.execution.clear_requires_driven_reset = true;
         p.native_config_agent = Some("omp");
         // `omp acp` replaces a header or `env` value that is exactly an environment variable
         // name with that variable's value; `Bearer ${NAME}` stays literal.
@@ -843,6 +845,7 @@ pub static KIMI: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "kimi".into();
         p.execution.clear_aliases = strs(&["/new"]);
+        p.execution.clear_requires_driven_reset = true;
         p.execution.yolo_mode_id = Some("yolo".into());
         p.native_config_agent = Some("kimi");
         p.taxonomy_reviewed = true;
