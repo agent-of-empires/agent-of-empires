@@ -41,8 +41,27 @@ pub struct SpecialTitles {
     pub workflow_names: Vec<String>,
 }
 
-/// Card headers by exact tool title or tool name.
-pub type ToolPresentations = BTreeMap<String, AgentToolPresentationDeclaration>;
+/// Pin the lookup rule alongside the table. Older pins match only exact titles.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ToolPresentations {
+    #[serde(
+        rename = "tool_presentations",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(super) by_title: BTreeMap<String, AgentToolPresentationDeclaration>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    match_tool_names: bool,
+}
+
+impl ToolPresentations {
+    pub(super) fn by_name(&self, name: &str) -> Option<&AgentToolPresentationDeclaration> {
+        if !self.match_tool_names {
+            return None;
+        }
+        self.by_title.get(name)
+    }
+}
 
 /// The header `presentations` declares for `title`, else for `tool_name`: the primary text is
 /// the first template that fully resolves, else the first string among `primary_args`, else
@@ -55,8 +74,9 @@ pub fn tool_presentation(
     raw_input: Option<&serde_json::Value>,
 ) -> Option<crate::acp::state::ToolPresentation> {
     let decl = presentations
+        .by_title
         .get(title)
-        .or_else(|| presentations.get(tool_name?))?;
+        .or_else(|| presentations.by_name(tool_name?))?;
     let clean = |text: &str, max: usize| -> String {
         text.chars().filter(|c| !c.is_control()).take(max).collect()
     };
@@ -167,7 +187,7 @@ pub struct Execution {
     pub legacy_mode_fallback: bool,
     /// Card headers for calls whose envelope carries none. Pinned with the worker, so a
     /// reattach draws the same headers.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(flatten)]
     pub tool_presentations: ToolPresentations,
     /// The worker was launched through the agent's own valid `agent_acp_cmd`. Not sent to
     /// clients; it decides whether `live_execution` reads the configured reset alias.
@@ -596,7 +616,8 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
             skill_names: strs(&["skill", "claude-skill"]),
             workflow_names: strs(&["Workflow"]),
         };
-        p.execution.tool_presentations = BTreeMap::from([
+        p.execution.tool_presentations.match_tool_names = true;
+        p.execution.tool_presentations.by_title = BTreeMap::from([
             with(
                 header(
                     "ScheduleWakeup",
@@ -1042,13 +1063,13 @@ pub(crate) fn resolve_session(
         }
     }
     // A header only changes what is drawn, so any launching plugin's table replaces core's.
-    if let Some(declared) = row
-        .and_then(|row| row.declared_profile.as_ref())
-        .filter(|declared| !declared.tool_presentations.is_empty())
-    {
-        execution
-            .tool_presentations
-            .clone_from(&declared.tool_presentations);
+    if let Some((row, declared)) = row.and_then(|r| Some((r, r.declared_profile.as_ref()?))) {
+        if !declared.tool_presentations.is_empty() {
+            execution.tool_presentations = ToolPresentations {
+                by_title: declared.tool_presentations.clone(),
+                match_tool_names: row.match_tool_names,
+            };
+        }
     }
     execution.own_command = session.runs_own_acp_cmd(agent);
     SessionProfile {

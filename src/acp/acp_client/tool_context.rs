@@ -227,15 +227,16 @@ pub(super) fn restore_presented_title(
     update: &SessionUpdate,
 ) -> Option<String> {
     let mut cache = cache.lock().expect("tool context cache mutex poisoned");
-    let declared_name =
-        |name: Option<&str>| clean_tool_name(name).filter(|name| presentations.contains_key(name));
+    let declared_name = |name: Option<&str>| {
+        clean_tool_name(name).filter(|name| presentations.by_name(name).is_some())
+    };
     match update {
         SessionUpdate::ToolCall(tc) => {
             let id = tc.tool_call_id.0.as_ref();
             if let Some(name) = declared_name(tc.name.as_deref()) {
                 cache.presented_names.insert(id.to_string(), name);
             }
-            if presentations.contains_key(&tc.title) {
+            if presentations.by_title.contains_key(&tc.title) {
                 cache
                     .presented_titles
                     .insert(id.to_string(), tc.title.clone());
@@ -252,7 +253,7 @@ pub(super) fn restore_presented_title(
                     .presented_titles
                     .get(id)
                     .or_else(|| cache.presented_names.get(id)),
-                Some(title) if presentations.contains_key(title) => {
+                Some(title) if presentations.by_title.contains_key(title) => {
                     cache.presented_titles.insert(id.to_string(), title.clone());
                     None
                 }

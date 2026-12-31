@@ -371,6 +371,8 @@ impl AgentRegistry {
             }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
+            agent.match_tool_names = plugin.manifest.api_version >= 76
+                && profile.is_some_and(|p| !p.tool_presentations.is_empty());
             // A takeover that says nothing keeps the bundled agent's answer.
             agent.structured_fork = acp.structured_fork.unwrap_or_else(|| {
                 replaced
@@ -809,6 +811,39 @@ mod tests {
             acp(e).adapter.as_mut().unwrap().upstream_package = "@acme/other-acp".into();
         });
         assert!(!other.same_plugin_row(&admitted));
+    }
+
+    #[test]
+    fn pinned_headers_match_titles_first_and_names_only_from_api_76() {
+        use crate::acp::agent_profiles::{resolve_session, tool_presentation, Execution};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        for api in [74, 75, 76] {
+            let mut plugin = acp_plugin("acme.zeta", "zzzeta", "zeta-acp", &[], &dir);
+            plugin.manifest.api_version = api;
+            plugin.manifest.agent_integrations[0].profile = Some(
+                toml::from_str(
+                    "[tool_presentations.Deploy]\nlabel = 'by title'\n\
+                     [tool_presentations.Publish]\nlabel = 'by name'",
+                )
+                .unwrap(),
+            );
+            let registry = registry_of(vec![plugin]);
+            let session = resolve_session(&registry, &Default::default(), "zeta-acp");
+            let pin = serde_json::to_value(session.execution).unwrap();
+            let execution: Execution = serde_json::from_value(pin).unwrap();
+            let table = &execution.tool_presentations;
+            let label = |title| {
+                tool_presentation(table, title, Some("Publish"), None).and_then(|h| h.label)
+            };
+            assert_eq!(label("Deploy").as_deref(), Some("by title"), "API {api}");
+            assert_eq!(
+                label("Push to prod").as_deref(),
+                (api == 76).then_some("by name"),
+                "API {api}"
+            );
+        }
     }
 
     #[test]

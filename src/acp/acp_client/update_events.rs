@@ -2286,6 +2286,22 @@ mod tests {
     }
 
     #[test]
+    fn a_title_only_pin_does_not_restore_a_native_name_as_a_title() {
+        let cache = crate::acp::acp_client::tool_context::ToolContextCache::default();
+        let pin: agent_profiles::Execution = serde_json::from_value(json!({
+            "tool_presentations": {"Publish": {"label": "publish"}}
+        }))
+        .unwrap();
+        let mut start = AcpToolCall::new("legacy", "Push to prod");
+        start.name = Some("Publish".into());
+        let start = SessionUpdate::ToolCall(start);
+        assert!(restore_presented_title(&cache, &pin.tool_presentations, &start).is_none());
+        let input = ToolCallUpdateFields::new().raw_input(json!({"target": "prod"}));
+        let late = tool_update("legacy", input);
+        assert!(restore_presentation(&cache, &pin.tool_presentations, &late).is_none());
+    }
+
+    #[test]
     fn tool_name_is_carried_and_finds_a_declared_header() {
         let cache = crate::acp::acp_client::tool_context::ToolContextCache::default();
         let table = &agent_profiles::CLAUDE.execution.tool_presentations;

@@ -271,7 +271,7 @@ pub struct SessionState {
 impl SessionState {
     /// An empty table is a record from before headers were pinned; the profile's applies.
     fn pin_presentations(&self, execution: Option<&agent_profiles::Execution>) {
-        if let Some(execution) = execution.filter(|e| !e.tool_presentations.is_empty()) {
+        if let Some(execution) = execution.filter(|e| !e.tool_presentations.by_title.is_empty()) {
             _ = self
                 .tool_presentations
                 .set(Arc::new(execution.tool_presentations.clone()));
