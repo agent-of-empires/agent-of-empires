@@ -145,6 +145,14 @@ impl Drop for ReleasedContainer {
     }
 }
 
+#[derive(Default)]
+pub struct SandboxReleaseRemoval {
+    /// A container was removed, even if another removal failed afterwards.
+    pub container_removed: bool,
+    /// The recorded binding may be forgotten. Removing another container is not enough.
+    pub pin_removed: bool,
+}
+
 /// Release a sandbox session's hold on its worktree directory ahead of a `git worktree move`.
 ///
 /// A sandbox container bind-mounts the worktree, and one that runs makes the move fail. A
@@ -162,7 +170,7 @@ pub fn release_sandbox_container(
     pin: Option<&SandboxPin>,
     worktree: &Path,
     remove: bool,
-    pin_removed: &mut bool,
+    removal: &mut SandboxReleaseRemoval,
 ) -> Result<ReleasedContainer, RenameRefusal> {
     let mut released = ReleasedContainer {
         container: None,
@@ -182,7 +190,7 @@ pub fn release_sandbox_container(
     // it: deleted on consent, or refused.
     let elsewhere = pinned_elsewhere(pin);
     if let Some(pin) = &elsewhere {
-        *pin_removed = pin
+        let removed = pin
             .runtime
             .release_stopped_slot(&container.name, &pin.container_id, true, remove)
             .map_err(|error| match error.downcast::<DockerError>() {
@@ -193,10 +201,12 @@ pub fn release_sandbox_container(
                     RenameRefusal::ContainerHoldsWorktree
                 }
             })?;
+        removal.pin_removed |= removed;
+        removal.container_removed |= removed;
     }
-    let set_aside = container.set_aside_for_new_mounts(remove);
+    let set_aside = container.set_aside_for_new_mounts(remove, &mut removal.container_removed);
     // The configured runtime removed the container a pin of its own names.
-    *pin_removed |= remove
+    removal.pin_removed |= remove
         && elsewhere.is_none()
         && pin
             .is_some_and(|pin| set_aside.is_ok() || confirmed_gone(&container, &pin.container_id));
@@ -529,27 +539,28 @@ pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()
         .sandbox_pin
         .as_ref()
         .filter(|pin| recorded == Some(pin.container_id.as_str()));
-    let stopped = if let Some(pin) = pin {
-        pin.stop_recorded(deadline)
-    } else {
-        tracing::warn!(target: "containers.runtime", session = %row.id,
-            "recorded sandbox container target is not pinned; leaving it running");
-        Ok(())
+    let stopped = match pin {
+        Some(pin) => pin.stop_recorded(deadline),
+        None if recorded.is_some() => Err(anyhow::anyhow!(
+            "the recorded sandbox container has no matching endpoint pin"
+        )),
+        None => Ok(()),
     };
     let switch = row.unsaved_container.as_deref();
-    if (pin.is_none() || switch.is_some()) && std::time::Instant::now() < deadline {
-        // Without a verified pin, keep the legacy unrecorded-slot cleanup. With a verified
-        // pin, a different ID on the configured engine proves nothing about an unsaved switch.
+    let configured = if recorded.is_none() || switch.is_some() {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "sandbox stop deadline expired"
+        );
         let runtime = crate::containers::get_container_runtime();
         let name = DockerContainer::generate_name(&row.id);
-        if let Err(error) = runtime.stop_configured_slot(&name, deadline, |id, label| {
-            (pin.is_none() && recorded != Some(id)) || switch.is_some_and(|s| label == Some(s))
-        }) {
-            tracing::warn!(target: "containers.runtime", session = %row.id, %error,
-                "could not stop the unrecorded sandbox container");
-        }
-    }
-    stopped
+        runtime.stop_configured_slot(&name, deadline, |_, label| {
+            recorded.is_none() || switch.is_some_and(|s| label == Some(s))
+        })
+    } else {
+        Ok(())
+    };
+    stopped.and(configured)
 }
 
 /// Inputs for an in-place worktree workdir edit.
@@ -909,7 +920,7 @@ mod tests {
                 None,
                 &worktree,
                 remove,
-                &mut false,
+                &mut SandboxReleaseRemoval::default(),
             ) {
                 Ok(released) => {
                     assert!(after.is_some() || remove, "{row:?}");
@@ -974,10 +985,16 @@ mod tests {
                 pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
             }
 
-            let refused =
-                release_sandbox_container(id, true, Some(&pin), root.path(), true, &mut false)
-                    .err()
-                    .expect("refused");
+            let refused = release_sandbox_container(
+                id,
+                true,
+                Some(&pin),
+                root.path(),
+                true,
+                &mut SandboxReleaseRemoval::default(),
+            )
+            .err()
+            .expect("refused");
             assert_eq!(
                 matches!(refused, RenameRefusal::ContainerLeaveRequired(_)),
                 silent,
@@ -1012,10 +1029,15 @@ mod tests {
                 assert!(leave_unreachable_pin(&mut row).unwrap().is_some());
                 assert!(row.sandbox_pin.is_none());
                 let remove = agree_to_container_loss(id, true, None, false, true).unwrap();
-                assert!(
-                    release_sandbox_container(id, true, None, root.path(), remove, &mut false)
-                        .is_ok()
-                );
+                assert!(release_sandbox_container(
+                    id,
+                    true,
+                    None,
+                    root.path(),
+                    remove,
+                    &mut SandboxReleaseRemoval::default(),
+                )
+                .is_ok());
             }
             assert_eq!(container_file_names(&pinned).is_empty(), reachable);
         }
@@ -1061,12 +1083,17 @@ mod tests {
             if parked {
                 pin.container_id = format!("old-{name}");
             }
-            let mut removed = false;
+            let mut removal = SandboxReleaseRemoval::default();
             let released =
-                release_sandbox_container(id, true, Some(&pin), root.path(), true, &mut removed);
+                release_sandbox_container(id, true, Some(&pin), root.path(), true, &mut removal);
             assert_eq!(released.is_ok(), ok, "{rm} {pinned_rm}");
             let gone = !parked && pinned_rm != "exit 1";
-            assert_eq!(removed, gone, "{rm} {pinned_rm}");
+            assert_eq!(removal.pin_removed, gone, "{rm} {pinned_rm}");
+            assert_eq!(
+                removal.container_removed,
+                pinned_rm != "exit 1",
+                "{rm} {pinned_rm}"
+            );
         }
     }
 
@@ -1337,9 +1364,9 @@ esac"#,
                 true,
                 false,
             ),
-            (true, None, Some("configured-id"), 0, "", false, true),
+            (true, None, Some("configured-id"), 0, "", false, false),
             (true, None, None, 0, "", false, true),
-            (true, Some("c1"), Some("c2"), 0, "", false, true),
+            (true, Some("c1"), Some("c2"), 0, "", false, false),
             (false, Some("c1"), Some("c1"), 0, "", false, true),
         ];
         for (sandboxed, pinned, recorded, code, stderr, called, ok) in cases {
@@ -1369,7 +1396,7 @@ esac"#,
             let configured_log = std::fs::read_to_string(&configured_calls).unwrap_or_default();
             assert_eq!(
                 configured_log.lines().last() == Some("stop -t 5 configured-id"),
-                sandboxed && !called && recorded != Some("configured-id"),
+                sandboxed && recorded.is_none(),
                 "{label}: {configured_log}"
             );
         }

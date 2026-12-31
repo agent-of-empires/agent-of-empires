@@ -10110,6 +10110,117 @@ async fn explicit_rename_releases_stale_sandbox_before_adopting_checkout() -> an
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn recovered_branch_rename_reports_removed_sandbox_when_git_is_unconfirmed(
+) -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_files_runtime, fake_sandbox_pin, isolate_app_dir, missing_container_runtime,
+        path_prepended,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _home = isolate_app_dir();
+    crate::session::config::update_config(|c| {
+        c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let (root, mut row, moved, original_mount) = moved_worktree_fixture()?;
+    let (_, recorded) = container_files_runtime(&root.path().join("recorded-engine"), ":");
+    let (_ambient, _) = missing_container_runtime(root.path());
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 0, "");
+    pin.runtime.program = root.path().join("recorded-engine/runtime-bin/docker");
+    let guest = recorded.join(&name);
+    std::fs::write(&guest, "false")?;
+    let (dev, ino) = crate::process::metadata_identity(&original_mount);
+    row.sandbox_pin = Some(pin);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "container_id": name, "image": "fixture",
+        "container_name": name, "workspace_root_identity": { "dev": dev, "ino": ino }
+    }))?);
+    let original = row.project_path.clone();
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let real_git = which::which("git")?;
+    let git_bin = root.path().join("git-bin");
+    std::fs::create_dir(&git_bin)?;
+    let shim = git_bin.join("git");
+    // Let Git rename the branch, then detach only the recovered checkout's HEAD so the rename
+    // cannot verify that checkout. Do not disturb the earlier Git and recovery probes.
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+matches_rename() {
+    while [ "$1" = -c ]; do shift 2; done
+    [ "$#" -eq 4 ] && [ "$1" = branch ] && [ "$2" = -m ] && [ "$3" = recorded ] && [ "$4" = new ]
+}
+if [ "$(pwd -P)" = "$AOE_TEST_RENAME_ROOT/repo/.git" ] && matches_rename "$@"; then
+    "$AOE_TEST_REAL_GIT" "$@" || exit $?
+    checkout="$AOE_TEST_RENAME_ROOT/moved"
+    oid=$("$AOE_TEST_REAL_GIT" -C "$checkout" rev-parse HEAD) || exit $?
+    exec "$AOE_TEST_REAL_GIT" -C "$checkout" update-ref --no-deref HEAD "$oid"
+fi
+exec "$AOE_TEST_REAL_GIT" "$@"
+"#,
+    )?;
+    std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755))?;
+    let _git = path_prepended(&git_bin)
+        .and_set("AOE_TEST_REAL_GIT", real_git)
+        .and_set("AOE_TEST_RENAME_ROOT", root.path().canonicalize()?);
+
+    let response = rename_session(
+        State(state),
+        Path(id),
+        cli_rename_test_headers(),
+        Ok(Json(RenameSessionBody {
+            title: None,
+            group: None,
+            profile: None,
+            rename_branch: false,
+            cli: Some(crate::daemon::CliRenameOptions {
+                expected_profile: "default".into(),
+                branch: Some("new".into()),
+            }),
+            remove_container: true,
+            leave_container: false,
+        })),
+    )
+    .await
+    .into_response();
+    let response = assert_response_status(
+        response,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "unconfirmed Git branch rename",
+    )
+    .await;
+    let checkout = git2::Repository::open(&moved)?;
+    assert!(checkout.head_detached()?);
+    assert!(checkout.find_reference("refs/heads/new").is_ok());
+    assert!(!guest.exists());
+    let persisted = &storage.load()?[0];
+    assert_eq!(persisted.project_path, original);
+    assert_eq!(persisted.worktree_info.as_ref().unwrap().branch, "recorded");
+    assert!(persisted.sandbox_pin.is_none());
+    assert!(!response
+        .headers()
+        .contains_key(crate::daemon::ERROR_CODE_HEADER));
+    let body = start_response_json(response).await;
+    assert_eq!(body["error"], "persist_failed", "{body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        message.contains("Git branch rename outcome could not be verified"),
+        "{body}"
+    );
+    assert!(
+        message.contains("outside its mounted folders") && !message.contains('/'),
+        "{body}"
+    );
+    Ok(())
+}
+
 /// A rename or an attach costs the session its container on every runtime. It keeps both and
 /// says so with one code, and goes on once the request agrees to lose the container. A move to
 /// the trash and back keeps the container and the folder without asking.
@@ -10365,6 +10476,102 @@ async fn both_name_edits_report_the_first_removal_when_the_second_engine_refuses
         let row = &storage.load()?[0];
         assert_eq!(row.project_path, original);
         assert!(row.sandbox_pin.is_none());
+        assert_eq!(checkout.head()?.shorthand()?, "old");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn both_name_edits_report_primary_removal_when_retired_cleanup_fails() -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_file_names, container_files_runtime, isolate_app_dir, TieWorkdirToNameGuard,
+    };
+
+    for tied in [true, false] {
+        let _home = isolate_app_dir();
+        let _tie = TieWorkdirToNameGuard::set(tied);
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })?;
+        let root = tempfile::tempdir()?;
+        let (checkout, mut row) = explicit_branch_fixture(root.path())?;
+        let original = row.project_path.clone();
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        let retired = format!("moved-{name}");
+        let (_runtime, configured) = container_files_runtime(
+            root.path(),
+            &format!(
+                r#"if [ "$target" = '{retired}' ]; then
+                printf '%s' "$target" > ../retired-removal-attempt
+                printf 'Could not remove %s/%s\n' "$PWD" "$target" >&2
+                exit 1
+            fi"#
+            ),
+        );
+        std::fs::write(configured.join(&name), "false")?;
+        std::fs::write(configured.join(&retired), "false")?;
+        row.status = Status::Stopped;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": name,
+        }))?);
+        let id = row.id.clone();
+        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let response = if tied {
+            rename_session(
+                State(state),
+                Path(id),
+                Default::default(),
+                Ok(Json(RenameSessionBody {
+                    title: Some("Next".into()),
+                    group: None,
+                    profile: None,
+                    rename_branch: false,
+                    cli: None,
+                    remove_container: true,
+                    leave_container: false,
+                })),
+            )
+            .await
+            .into_response()
+        } else {
+            set_worktree_name(
+                State(state),
+                Path(id),
+                Ok(Json(SetWorktreeNameBody {
+                    name: "next".into(),
+                    rename_branch: false,
+                    expected_profile: None,
+                    remove_container: true,
+                    leave_container: false,
+                })),
+            )
+            .await
+            .into_response()
+        };
+
+        let response =
+            assert_response_status(response, StatusCode::CONFLICT, "retired cleanup refused").await;
+        assert_eq!(
+            response
+                .headers()
+                .get(crate::daemon::ERROR_CODE_HEADER)
+                .and_then(|code| code.to_str().ok()),
+            Some("session_running")
+        );
+        let body = start_response_json(response).await;
+        assert_eq!(body["error"], "session_running", "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("outside its mounted folders"), "{body}");
+        assert!(!message.contains('/'), "{body}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("retired-removal-attempt"))?,
+            retired
+        );
+        assert_eq!(container_file_names(&configured), [retired.as_str()]);
+        assert_eq!(storage.load()?[0].project_path, original);
         assert_eq!(checkout.head()?.shorthand()?, "old");
     }
     Ok(())

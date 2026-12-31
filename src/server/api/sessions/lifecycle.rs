@@ -2069,11 +2069,15 @@ async fn finish_structured_user_stop(
                     }) else {
                         return;
                     };
-                    if let Err(error) = release_structured_stop(native, id.clone(), generation, worker_only).await {
-                    tracing::warn!(target: "http.api.sessions", session = %id, %error, "settled Worker stop could not release its reservation");
-                } else {
-                    clear_structured_stop_revival(&pending, &id, generation).await;
-                }
+                    match release_structured_stop(native, id.clone(), generation, worker_only).await {
+                        Ok(sandbox_error) => {
+                            clear_structured_stop_revival(&pending, &id, generation).await;
+                            if let Some(error) = sandbox_error {
+                                tracing::warn!(target: "containers.runtime", session = %id, %error, "settled Worker stop could not confirm sandbox stop");
+                            }
+                        }
+                        Err(error) => tracing::warn!(target: "http.api.sessions", session = %id, %error, "settled Worker stop could not release its reservation"),
+                    }
             });
             return Err(crate::server::api::api_error_with_code_header(
                 ApiErrorCode::AcpWorkerRetirementPending,
@@ -2085,8 +2089,16 @@ async fn finish_structured_user_stop(
     }
     let released = release_structured_stop(native, id.to_owned(), generation, worker_only).await;
     publication.map_err(|error| structured_lifecycle_error(state, error))?;
-    released.map_err(|error| structured_lifecycle_error(state, error))?;
+    let sandbox_error = released.map_err(|error| structured_lifecycle_error(state, error))?;
     clear_structured_stop_revival(state, id, generation).await;
+    if let Some(error) = sandbox_error {
+        tracing::warn!(target: "containers.runtime", session = %id, %error, "sandbox stop after structured stop failed");
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "teardown_pending",
+            "AoE could not confirm the sandbox container stopped. Check its runtime and retry Stop.",
+        ));
+    }
     Ok(())
 }
 
@@ -2095,26 +2107,31 @@ async fn release_structured_stop(
     id: String,
     generation: u64,
     worker_only: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<anyhow::Error>> {
     use crate::session::SessionStore;
     tokio::task::spawn_blocking(move || {
         let lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
         native.storage().verify_bound_profile()?;
         let rows = native.storage().load()?;
-        if let Some(row) = rows.iter().find(|row| row.id == id && row.lifecycle_generation == generation) {
-            crate::hooks::cleanup_hook_status_dir(&id);
-            if !worker_only {
-                if let Err(error) = crate::session::worktree_edit::stop_pinned_sandbox_container(row) {
-                    tracing::warn!(target: "containers.runtime", session = %id, %error, "sandbox container stop after structured stop failed");
+        let sandbox_error = rows
+            .iter()
+            .find(|row| row.id == id && row.lifecycle_generation == generation)
+            .and_then(|row| {
+                crate::hooks::cleanup_hook_status_dir(&id);
+                if worker_only {
+                    None
+                } else {
+                    crate::session::worktree_edit::stop_pinned_sandbox_container(row).err()
                 }
-            }
-        }
+            });
+        // Keep the durable Stop, but release this attempt so the caller can retry.
         native.release_lifecycle_reservation(
             &id,
             crate::session::LifecycleRelease::Reservation(LifecycleOperation::Stop),
             generation,
             Some(lifecycle),
-        )
+        )?;
+        Ok(sandbox_error)
     })
     .await?
 }
@@ -7246,6 +7263,103 @@ mod durable_stop_tests {
                 },
                 "superseded={superseded}, kill={kill:?}"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn structured_stop_retries_a_legacy_podman_pin_only_after_id_verification() {
+        use crate::session::test_support::{fake_sandbox_pin, isolate_app_dir, write_script};
+
+        let _home = isolate_app_dir();
+        let runtime = tempfile::tempdir().unwrap();
+        let (mut pin, calls) = fake_sandbox_pin(runtime.path(), "pinned-id", 0, "");
+        pin.runtime.kind = crate::session::ContainerRuntimeName::Podman;
+        pin.runtime.endpoint = "local://podman".into();
+        let observed = runtime.path().join("observed");
+        let denied = runtime.path().join("denied");
+        let stopped = runtime.path().join("stopped");
+        write_script(
+            &pin.runtime.program,
+            &format!(
+                r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+  '--remote=false container inspect -f {{{{.ID}}}} pinned-id')
+    cat '{}' || {{ echo 'container not found' >&2; exit 1; }} ;;
+  '--remote=false inspect --format '*pinned-id) ;;
+  '--remote=false stop -t 5 pinned-id') test ! -f '{}' && : > '{}' ;;
+  *) exit 64 ;;
+esac"#,
+                calls.display(),
+                observed.display(),
+                denied.display(),
+                stopped.display()
+            ),
+        );
+        let mut row = Instance::new("legacy sandbox", runtime.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.status = Status::Running;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fake", "container_name": "legacy", "container_id": "pinned-id",
+        })).unwrap());
+        row.sandbox_pin = Some(pin);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        for (observed_id, stop_fails, via_delete) in [
+            (None, false, true),
+            (Some("other-id"), false, false),
+            (Some("pinned-id"), true, true),
+            (Some("pinned-id"), false, false),
+        ] {
+            std::fs::write(&calls, "").unwrap();
+            if let Some(id) = observed_id {
+                std::fs::write(&observed, id).unwrap();
+            }
+            if stop_fails {
+                std::fs::write(&denied, "").unwrap();
+            } else if denied.exists() {
+                std::fs::remove_file(&denied).unwrap();
+            }
+            let (at, id) = (State(state.clone()), Path(row.id.clone()));
+            let response = if via_delete {
+                crate::server::api::shutdown_acp(at, id, axum::extract::Query(Default::default()))
+                    .await
+                    .into_response()
+            } else {
+                stop_session(at, id, axum::body::Bytes::new())
+                    .await
+                    .into_response()
+            };
+            let target_verified = observed_id == Some("pinned-id");
+            if target_verified && !stop_fails {
+                assert!(response.status().is_success());
+            } else {
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"], "teardown_pending");
+                assert!(body["message"].as_str().unwrap().contains("retry Stop"));
+            }
+            let log = std::fs::read_to_string(&calls).unwrap();
+            assert_eq!(
+                log.lines().next(),
+                Some("--remote=false container inspect -f {{.ID}} pinned-id")
+            );
+            assert_eq!(
+                log.lines().filter(|line| line.contains(" stop ")).count(),
+                usize::from(target_verified)
+            );
+            assert_eq!(stopped.exists(), target_verified && !stop_fails);
+            let retained =
+                crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+            assert_eq!(retained.sandbox_pin, row.sandbox_pin);
+            assert_eq!(retained.status, Status::Stopped);
+            assert!(retained.is_idle_dormant() && retained.lifecycle_reservation.is_none());
         }
     }
 

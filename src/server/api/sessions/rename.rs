@@ -16,7 +16,8 @@ use crate::session::rename_transaction::{
     rekey_warning, RenameRefusal, WorktreeChange,
 };
 use crate::session::worktree_edit::{
-    self, BranchRenameRefused, BranchRenameUnconfirmed, ExplicitBranchEdit, WorktreeEditError,
+    self, BranchRenameRefused, BranchRenameUnconfirmed, ExplicitBranchEdit, SandboxReleaseRemoval,
+    WorktreeEditError,
 };
 use crate::session::worktree_reconcile::{inspect_worktree_path, WorktreePathResolution};
 use crate::session::SessionStore;
@@ -1141,7 +1142,7 @@ async fn edit_session(
                     },
                 )
             } else {
-                let mut pin_gone = false;
+                let mut removal = SandboxReleaseRemoval::default();
                 let released = ensure_container_released(
                     &before.id,
                     before.is_sandboxed(),
@@ -1152,11 +1153,13 @@ async fn edit_session(
                     },
                     current_path,
                     removes_container,
-                    &mut pin_gone,
+                    &mut removal,
                 );
-                pin_removed.store(pin_gone, std::sync::atomic::Ordering::SeqCst);
+                pin_removed.store(removal.pin_removed, std::sync::atomic::Ordering::SeqCst);
                 removed_flag.store(
-                    pin_gone || (removes_container && released.is_ok()),
+                    removal.container_removed
+                        || removal.pin_removed
+                        || (removes_container && released.is_ok()),
                     std::sync::atomic::Ordering::SeqCst,
                 );
                 let released = released?;
@@ -1358,7 +1361,7 @@ fn session_edit_error(
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "persist_failed",
-            "The Git branch rename outcome could not be verified; inspect the worktree before retrying",
+            describe("The Git branch rename outcome could not be verified; inspect the worktree before retrying."),
         );
     }
     if partial {
@@ -1455,10 +1458,10 @@ fn session_edit_error(
     }
     if let Some(error) = error.downcast_ref::<WorktreeEditError>() {
         let (status, message) = worktree_edit_error_response(error);
+        let message = describe(&message);
         if matches!(error, WorktreeEditError::ContainerHolds(_)) {
             return api_error_with_code_header(ApiErrorCode::ContainerRemovalRequired, message);
         }
-        let message = describe(&message);
         if !typed_worktree_errors {
             return api_error(status, "worktree_edit_failed", message);
         }

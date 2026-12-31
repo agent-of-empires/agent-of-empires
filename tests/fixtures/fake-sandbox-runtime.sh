@@ -179,6 +179,12 @@ case "$1" in
                 '{{.Config.WorkingDir}}') cat "$resource/workdir" ;;
                 *sandbox-store-generation*) cat "$resource/generation" ;;
                 *agent-tool*) cat "$resource/agent" ;;
+                '{{.Id}}|{{json (index .Config.Labels "com.agent-of-empires.switch")}}')
+                    if [ -e "$resource/switch" ]; then
+                        printf '%s|"%s"\n' "$id" "$(cat "$resource/switch")"
+                    else
+                        printf '%s|null\n' "$id"
+                    fi ;;
                 *empires.switch*) cat "$resource/switch" 2>/dev/null || true ;;
                 *mount-fingerprint*) cat "$resource/fingerprint" ;;
                 *shared-credential-mounts*) cat "$resource/shared" 2>/dev/null || true ;;

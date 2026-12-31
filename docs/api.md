@@ -2215,7 +2215,7 @@ generation, even when `expected_generation` is omitted.
 
 ## Explicit structured worker stop
 
-`DELETE /api/sessions/:id/acp` is a durable user stop, not a daemon detach. It commits the native stopped/dormant generation before retiring the captured original worker and returns `204` only after retirement is proven. Generic `POST /api/sessions/:id/stop` uses the same structured-worker stop boundary.
+`DELETE /api/sessions/:id/acp` is a durable user stop, not a daemon detach. It commits the native stopped/dormant generation before retiring the captured original worker and returns `204` only after retirement and sandbox stop are confirmed. Generic `POST /api/sessions/:id/stop` uses the same boundary. If the sandbox stop cannot be confirmed, the Session stays stopped and the request answers `409 teardown_pending`. Check the container runtime, then retry Stop.
 
 Admitted stop work survives HTTP cancellation; its committed native fence survives daemon reconstruction. Automatic reconciliation does not resume a committed stop. A later explicit spawn, start, restart, backend/provider switch or accepted prompt proves original retirement before consuming only its observed stop generation and token; a newer stop wins. A `no_revive` prompt cannot clear the stop.
 

@@ -18,7 +18,7 @@ use crate::time::Timestamp;
 use crate::git::GitWorktree;
 use crate::session::rename_transaction::RenameRefusal;
 use crate::session::worktree_edit::{
-    has_sandbox_container, release_sandbox_container, RecordedFound,
+    has_sandbox_container, release_sandbox_container, RecordedFound, SandboxReleaseRemoval,
 };
 use crate::session::Instance;
 
@@ -536,8 +536,7 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         inst.sandbox_pin.as_ref(),
         &current,
         false,
-        // Without consent nothing pinned is deleted.
-        &mut false,
+        &mut SandboxReleaseRemoval::default(),
     ) {
         Ok(released) => released,
         Err(RenameRefusal::ContainerRemovalRequired(_)) => {

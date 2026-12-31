@@ -143,26 +143,40 @@ impl crate::session::SandboxPin {
     /// Structured Stop already knows the target. Comparing with the configured runtime is
     /// unnecessary, and its probes could spend the budget before the saved runtime gets a turn.
     pub(crate) fn stop_recorded(&self, deadline: std::time::Instant) -> anyhow::Result<()> {
-        let mut recorded;
-        let runtime = if self.runtime.kind == crate::session::ContainerRuntimeName::Podman
-            && self.runtime.endpoint == "local://podman"
+        if self.runtime.kind != crate::session::ContainerRuntimeName::Podman
+            || self.runtime.endpoint != "local://podman"
         {
-            let store = self.store.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "cannot stop pinned Podman container: its local store was not recorded"
-                )
-            })?;
-            recorded = self.runtime.clone();
-            // Do not let changed Podman configuration select a remote or a different store.
-            recorded.global_arguments.push("--remote=false".into());
+            return self
+                .runtime
+                .stop_container_elsewhere(&self.container_id, deadline)
+                .map(drop);
+        }
+        let mut recorded = self.runtime.clone();
+        recorded.global_arguments.push("--remote=false".into());
+        if let Some(store) = &self.store {
             recorded.global_arguments.extend(store.arguments());
-            &recorded
-        } else {
-            &self.runtime
-        };
-        runtime
-            .stop_container_elsewhere(&self.container_id, deadline)
-            .map(drop)
+            return recorded
+                .stop_container_elsewhere(&self.container_id, deadline)
+                .map(drop);
+        }
+        // A legacy pin did not record the store. Only a positive match for its immutable
+        // ID can authorize a stop; absence in the store selected now says nothing.
+        let args = ["container", "inspect", "-f", "{{.ID}}", &self.container_id].map(str::to_owned);
+        let until = deadline.min(std::time::Instant::now() + RECORDED_PROBE_LIMIT);
+        let observed = recorded
+            .runtime()
+            .base
+            .probe_output_until(&mut recorded.command(&args), until)?;
+        anyhow::ensure!(
+            observed.status.success()
+                && std::str::from_utf8(&observed.stdout)?.trim() == self.container_id,
+            "could not verify the legacy Podman container on its recorded route"
+        );
+        anyhow::ensure!(
+            recorded.stop_container_elsewhere(&self.container_id, deadline)?,
+            "the legacy Podman container could no longer be verified at stop"
+        );
+        Ok(())
     }
 }
 
@@ -1155,11 +1169,6 @@ esac"#,
             ),
         );
 
-        // The ambient store is not authority for a legacy local pin with no saved store.
-        assert!(pin
-            .stop_recorded(Instant::now() + RECORDED_STOP_BUDGET)
-            .is_err());
-        assert!(!calls.exists());
         pin.store = Some(PodmanStore {
             graph_root: "/saved".into(),
             run_root: "/run/saved".into(),

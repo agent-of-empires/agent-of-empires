@@ -245,10 +245,15 @@ impl DockerContainer {
 
     /// Sets the stopped container aside for a change to the session's folders, after which it
     /// must not run again. `false` when there is none, also because `remove` asked to delete it.
-    /// The runtime refuses to delete one that came up meanwhile.
-    pub(crate) fn set_aside_for_new_mounts(&mut self, remove: bool) -> Result<bool> {
+    /// The runtime refuses to delete one that came up meanwhile. Records successful removal
+    /// even when a later cleanup fails.
+    pub(crate) fn set_aside_for_new_mounts(
+        &mut self,
+        remove: bool,
+        removed: &mut bool,
+    ) -> Result<bool> {
         if remove {
-            return match self.remove_every_name(false) {
+            return match self.remove_every_name_recording(false, removed) {
                 Teardown::Failed(error) => Err(error),
                 Teardown::Removed | Teardown::AlreadyGone => Ok(false),
             };
@@ -512,7 +517,7 @@ impl DockerContainer {
                 "keeping the replaced container: the new one is not seen running");
             return;
         }
-        if let Err(error) = self.remove_asides(true) {
+        if let Err(error) = self.remove_asides(true, &mut false) {
             tracing::warn!(target: "containers.runtime", name = %self.name, %error,
                 "could not remove the replaced container; the next launch tries again");
             return;
@@ -534,33 +539,38 @@ impl DockerContainer {
             return Ok(());
         }
         if session_gone {
-            return self.remove_asides(true).map(|_| ());
+            return self.remove_asides(true, &mut false);
         }
         self.restore_aside()
     }
 
-    /// Whether there was one to remove.
-    fn remove_asides(&self, force: bool) -> Result<bool> {
-        let mut removed = false;
+    fn remove_asides(&self, force: bool, removed: &mut bool) -> Result<()> {
         for aside in self.asides()? {
             match self.runtime.remove(&aside, force) {
-                Ok(()) => removed = true,
+                Ok(()) => *removed = true,
                 Err(DockerError::ContainerNotFound(_)) => {}
                 Err(error) => return Err(error),
             }
         }
-        Ok(removed)
+        Ok(())
     }
 
     /// Removes the container and any it replaced.
     pub(super) fn remove_every_name(&self, force: bool) -> Teardown {
-        let removed = super::classify_removal(self.remove(force));
-        if matches!(removed, Teardown::Failed(_)) {
-            return removed;
-        }
-        match self.remove_asides(force) {
-            Ok(true) => Teardown::Removed,
-            Ok(false) => removed,
+        self.remove_every_name_recording(force, &mut false)
+    }
+
+    fn remove_every_name_recording(&self, force: bool, removed: &mut bool) -> Teardown {
+        let mut removed_here = match super::classify_removal(self.remove(force)) {
+            Teardown::Removed => true,
+            Teardown::AlreadyGone => false,
+            failure @ Teardown::Failed(_) => return failure,
+        };
+        let cleanup = self.remove_asides(force, &mut removed_here);
+        *removed |= removed_here;
+        match cleanup {
+            Ok(()) if removed_here => Teardown::Removed,
+            Ok(()) => Teardown::AlreadyGone,
             Err(error) => Teardown::Failed(error),
         }
     }
