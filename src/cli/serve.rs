@@ -1601,8 +1601,8 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     )
     .await;
 
-    let cleanup = clear_serve_state(std::process::id() as i32);
-    result.and(cleanup.map(drop))
+    let cleanup = clear_stopped_daemon_state(std::process::id() as i32);
+    result.and(cleanup)
 }
 
 /// URL a CityHall-hosted workspace fetches its config bundle from. Unset means
@@ -5524,7 +5524,7 @@ mod tests {
             let _guard = crate::session::test_support::isolate_app_dir();
             let dir = crate::session::get_app_dir().unwrap();
             publish(&dir, 4242);
-            let blocked = dir.join("serve.url");
+            let blocked = dir.join("serve.mode");
             std::fs::remove_file(&blocked).unwrap();
             std::fs::create_dir(&blocked).unwrap();
 
