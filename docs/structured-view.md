@@ -137,7 +137,7 @@ aoe add . --agent codex --effort high
 - Node.js 22+ on `PATH` (the structured view spawns an ACP agent subprocess).
 - For Claude Code, a `claude auth login` session.
 
-For the adapters aoe pins, a Session start downloads a Node when none fits. For other adapters, a missing or too old Node makes the session fall back to the terminal view with an actionable warning. Verify with `aoe acp doctor`:
+For the adapters aoe pins, a Session start downloads a Node when none fits. For other adapters, a missing or too old Node makes the session fall back to the terminal view with an actionable warning when the Agent has a terminal launch command; an Agent with only an ACP command is refused and must install its adapter. Verify with `aoe acp doctor`:
 
 ```bash
 aoe acp doctor                                  # reports Node + each configured agent's reachability

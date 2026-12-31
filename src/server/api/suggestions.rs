@@ -1311,6 +1311,7 @@ pub(super) async fn start_suggestion_with(
         create,
         super::sessions::CreateOrigin {
             initial_turn: None,
+            prompt_follows_final_view: false,
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: crate::plugin::suggestions::StartedVia::Start(sent),
             auto_start: auto,

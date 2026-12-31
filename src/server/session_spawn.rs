@@ -603,8 +603,8 @@ pub(crate) async fn spawn_structured_session(
             instance.acp_effort = explicit_effort;
             if cli.is_some() && instance.is_structured() {
                 use crate::session::builder::structured::{
-                    preparation_hooks_apply, validate_structured_choice, StructuredChoice,
-                    StructuredChoiceError,
+                    has_terminal_command, preparation_hooks_apply, validate_structured_choice,
+                    StructuredChoice, StructuredChoiceError,
                 };
                 let choice = StructuredChoice {
                     tool: &instance.tool,
@@ -624,6 +624,11 @@ pub(crate) async fn spawn_structured_session(
                     if matches!(error, StructuredChoiceError::NotCapable(_))
                         || instance.agent_name.is_some()
                         || instance.acp_effort.is_some()
+                        || !has_terminal_command(
+                            &instance.tool,
+                            &instance.command,
+                            &resolved_config,
+                        )
                     {
                         validation_error = Some(anyhow::Error::new(error));
                     } else {

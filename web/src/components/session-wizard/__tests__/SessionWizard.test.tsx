@@ -2563,6 +2563,19 @@ describe("SessionWizard First message", () => {
     expect(createSession).not.toHaveBeenCalled();
     expect(field()?.value).toBe("fix the test");
   });
+
+  it("preserves the displayed runtime for an empty First message when the settings cannot confirm it", async () => {
+    const ownPi = agent("own-pi", { kind: "custom", always_yolo: true, acp_always_yolo: false });
+    vi.mocked(fetchProfileAgents).mockResolvedValue([ownPi]);
+    vi.mocked(fetchSettings).mockRejectedValue(new Error("offline"));
+    renderWizard({ path: "/tmp/proj", tool: "own-pi" });
+    await waitFor(() =>
+      expect(screen.getByTestId("wizard-yolo-row").textContent).toContain("asks before running commands"),
+    );
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ tool: "own-pi", view: "structured", yolo_mode: false });
+  });
 });
 
 describe("SessionWizard suggestion link", () => {

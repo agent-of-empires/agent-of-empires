@@ -2405,6 +2405,10 @@ fn named_default(
     let has_command = |command: &String| !command.trim().is_empty();
     if session.custom_agents.get(name).is_some_and(has_command)
         || available.iter().any(|tool| tool == name)
+        || session
+            .agent_acp_cmd
+            .get(name)
+            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok())
     {
         return Ok(name.to_owned());
     }
@@ -2552,6 +2556,7 @@ mod tests {
             (Some("Claude"), custom_claude, Ok("Claude".into())),
             (Some("zz-helper"), None, Ok("zz".into())),
             (Some("second"), None, Ok("second".into())),
+            (Some("worker-only"), None, Ok("worker-only".into())),
             (Some(" "), None, Ok("first".into())),
             (None, None, Ok("first".into())),
             (Some(" nope "), None, unresolved("nope")),
@@ -2564,6 +2569,9 @@ mod tests {
             for (name, command) in base.into_iter().chain(extra) {
                 session.custom_agents.insert(name.into(), command.into());
             }
+            session
+                .agent_acp_cmd
+                .insert("worker-only".into(), "claude-agent-acp".into());
             session.default_tool = default.map(String::from);
             let got = match resolve_session_default(&session, &available) {
                 Ok(tool) => Ok(tool),

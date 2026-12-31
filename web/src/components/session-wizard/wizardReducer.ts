@@ -305,8 +305,8 @@ function setField(data: WizardData, field: string, value: unknown, agents: Agent
     if (!next.structuredViewDirty && !next.importAcpSessionId)
       next.useStructuredView = defaultStructuredView(next, String(value), agents);
   }
-  // A command override gives a worker-only Agent a terminal program again.
-  if (field === "commandOverride" && !next.structuredViewDirty)
+  // A command override gives a worker-only Agent a terminal program again; an import stays Structured.
+  if (field === "commandOverride" && !next.structuredViewDirty && !next.importAcpSessionId)
     next.useStructuredView = defaultStructuredView(next, next.tool, agents);
   if (field === "useWorktree") next.worktreeDirty = true;
   if (field === "useWorkspace") next.workspaceDirty = true;

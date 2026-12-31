@@ -226,6 +226,26 @@ describe("leaving an import restores the prefill or default", () => {
     expect(importing.data.useStructuredView).toBe(true);
     expect(reducer(importing, set("scratch", true)).data.useStructuredView).toBe(false);
   });
+
+  it("keeps an active import structured when its command override changes", () => {
+    const importing = makeState({
+      importAcpSessionId: "abc",
+      tool: "worker",
+      profileStructuredDefault: false,
+      structuredViewOffered: true,
+      useStructuredView: true,
+      agentModel: "m",
+      agentEffort: "high",
+    });
+    const next = reducer(importing, set("commandOverride", "worker-cli"));
+    expect(next.data).toMatchObject({
+      importAcpSessionId: "abc",
+      useStructuredView: true,
+      structuredViewDirty: false,
+      agentModel: "m",
+      agentEffort: "high",
+    });
+  });
 });
 
 describe("SET_FIELD mutual exclusion", () => {

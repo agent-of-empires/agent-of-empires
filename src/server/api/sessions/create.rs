@@ -755,38 +755,27 @@ pub(crate) async fn resolve_omitted_view(
     .await
 }
 
-/// The runtime a create that names no view opens in after the default adapter fallback. A
-/// defaulted Structured view whose adapter is missing opens Terminal; an explicit request is
-/// refused instead. Shared with MCP so it decides prompt delivery from the runtime the create
-/// will actually use.
-pub(crate) async fn resolve_effective_view(
-    body: &CreateSessionBody,
-    profile: &str,
-) -> crate::session::View {
-    let view = resolve_omitted_view(body, profile).await;
-    let importing = body
-        .import_acp_session_id
-        .as_deref()
-        .is_some_and(|id| !id.is_empty());
-    if body.view.is_some()
-        || importing
-        || view != crate::session::View::Structured
-        || missing_structured_adapter(body, profile).await.is_none()
-    {
-        return view;
-    }
-    crate::session::View::Terminal
-}
-
 /// Why a Structured-view create cannot start: its adapter resolves nowhere. Judged in the
 /// create's own context, with the hooks and launch directory it will launch with.
-async fn missing_structured_adapter(body: &CreateSessionBody, profile: &str) -> Option<String> {
+struct MissingStructuredAdapter {
+    message: String,
+    /// Whether the tool the create would launch after a terminal fallback has a terminal
+    /// program. An ACP-only tool has none, so it is refused instead.
+    has_terminal_command: bool,
+}
+
+async fn missing_structured_adapter(
+    body: &CreateSessionBody,
+    profile: &str,
+    terminal_tool: &str,
+) -> Option<MissingStructuredAdapter> {
     let profile = profile.to_string();
     let project_path = std::path::PathBuf::from(&body.path);
     // These launch in a directory provisioned later, not `body.path`.
     let launch_dir_known =
         !(body.scratch || create_body_uses_worktree(body) || !body.extra_repo_paths.is_empty());
     let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
+    let terminal_tool = terminal_tool.to_string();
     let (command_override, sandboxed) = (body.command_override.clone(), body.sandbox == Some(true));
     let (scratch, trust_hooks, skip_on_create) =
         (body.scratch, body.trust_hooks, body.skip_on_create);
@@ -816,8 +805,16 @@ async fn missing_structured_adapter(body: &CreateSessionBody, profile: &str) -> 
                 )
             },
         };
+        let has_terminal_command = crate::session::builder::structured::has_terminal_command(
+            &terminal_tool,
+            &command_override,
+            &config,
+        );
         match validate_structured_choice(&choice, &config) {
-            Err(StructuredChoiceError::AdapterMissing(msg)) => Some(msg),
+            Err(StructuredChoiceError::AdapterMissing(message)) => Some(MissingStructuredAdapter {
+                message,
+                has_terminal_command,
+            }),
             _ => None,
         }
     })
@@ -1804,6 +1801,9 @@ pub async fn create_session(
 pub(crate) struct CreateOrigin {
     /// A structured session's first prompt, delivered once its worker runs.
     pub(crate) initial_turn: Option<crate::server::session_spawn::InitialTurn>,
+    /// Whether `initial_turn` is a raw prompt whose normalization and storage follow the
+    /// view the create finally picks. A terminal prompt is left for the caller to deliver.
+    pub(crate) prompt_follows_final_view: bool,
     /// Attributes the body's own `initial_prompt` when no `initial_turn` is given.
     pub(crate) prompt_origin: crate::daemon::PromptOrigin,
     pub(crate) via: crate::plugin::suggestions::StartedVia,
@@ -1835,6 +1835,7 @@ impl CreateOrigin {
     pub(crate) fn wizard(prompt_origin: crate::daemon::PromptOrigin) -> Self {
         Self {
             initial_turn: None,
+            prompt_follows_final_view: false,
             prompt_origin,
             via: crate::plugin::suggestions::StartedVia::Wizard,
             auto_start: None,
@@ -1853,12 +1854,13 @@ pub(crate) async fn create_session_with(
     state: Arc<AppState>,
     local_owner: bool,
     reference: &str,
-    wait_ready: bool,
+    mut wait_ready: bool,
     mut body: CreateSessionBody,
     origin: CreateOrigin,
 ) -> axum::response::Response {
     let CreateOrigin {
         initial_turn,
+        prompt_follows_final_view,
         prompt_origin: body_prompt_origin,
         via,
         auto_start,
@@ -2414,12 +2416,18 @@ pub(crate) async fn create_session_with(
         .import_acp_session_id
         .as_deref()
         .is_some_and(|id| !id.is_empty());
-    // A defaulted view is a preference, not a request: an Agent whose adapter is missing
-    // opens terminal. Judged here, before the policy refusal below, because the policy only
-    // governs Sessions that actually run ACP.
+    // A defaulted view is a preference, not a request: an Agent with a terminal program
+    // opens terminal when its adapter is missing. An ACP-only Agent is refused instead.
+    // Judged here, before the policy refusal below, because the policy only governs
+    // Sessions that actually run ACP.
     if implicit_view && !importing && body.view == Some(crate::session::View::Structured) {
-        if let Some(msg) = missing_structured_adapter(&body, validation_profile).await {
-            resolution_warnings.push(format!("{msg}; using terminal view"));
+        if let Some(miss) =
+            missing_structured_adapter(&body, validation_profile, &requested_tool).await
+        {
+            if !miss.has_terminal_command {
+                return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", miss.message);
+            }
+            resolution_warnings.push(format!("{}; using terminal view", miss.message));
             body.view = Some(crate::session::View::Terminal);
             // The pool order places structured sessions only.
             body.tool = requested_tool;
@@ -2461,9 +2469,9 @@ pub(crate) async fn create_session_with(
     // A structured session whose adapter resolves nowhere could only fail to
     // start, so refuse it before anything is provisioned.
     if (body.view == Some(crate::session::View::Structured) && !implicit_view) || importing {
-        let missing = missing_structured_adapter(&body, validation_profile).await;
-        if let Some(msg) = missing {
-            return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", msg);
+        let missing = missing_structured_adapter(&body, validation_profile, &body.tool).await;
+        if let Some(miss) = missing {
+            return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", miss.message);
         }
     }
 
@@ -2716,6 +2724,30 @@ pub(crate) async fn create_session_with(
         }
     }
 
+    let mut initial_turn = initial_turn;
+    if prompt_follows_final_view {
+        if let Some(turn) = initial_turn.as_ref() {
+            if body.view == Some(crate::session::View::Structured) {
+                if turn.text.trim().is_empty() {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "The prompt is empty",
+                    );
+                }
+            } else {
+                if crate::server::mcp::terminal_text(turn.text.clone()).is_none() {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "The prompt is empty",
+                    );
+                }
+                initial_turn = None;
+                wait_ready = true;
+            }
+        }
+    }
     let initial_turn = initial_turn.or(body
         .initial_prompt
         .take()

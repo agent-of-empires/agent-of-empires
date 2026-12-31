@@ -783,6 +783,11 @@ fn resolve_host_creation(
                 crate::session::builder::structured::StructuredChoiceError::NotCapable(_)
             ) || body.agent_name.is_some()
                 || body.agent_effort.is_some()
+                || !crate::session::builder::structured::has_terminal_command(
+                    &body.tool,
+                    &body.command_override,
+                    &config,
+                )
             {
                 bail!("{error}");
             }

@@ -1388,6 +1388,18 @@ pub mod structured {
             || crate::acp::inherited_acp_base(tool, &config.session.agent_detect_as).is_some()
     }
 
+    /// Whether `tool` has a terminal launch program: an explicit command, a configured custom
+    /// agent or plugin command, or a built-in binary. An ACP-only tool has none, so it cannot
+    /// fall back to terminal view.
+    pub fn has_terminal_command(
+        tool: &str,
+        command_override: &str,
+        config: &crate::session::Config,
+    ) -> bool {
+        !command_override.trim().is_empty()
+            || !config.session.launch_command_for(tool).trim().is_empty()
+    }
+
     /// Why a structured-view choice is refused before anything is provisioned.
     #[derive(Debug, PartialEq, Eq)]
     pub enum StructuredChoiceError {
@@ -1480,11 +1492,17 @@ pub mod structured {
             .agent_name
             .filter(|name| !name.is_empty())
             .unwrap_or(choice.tool);
+        let has_terminal = has_terminal_command(choice.tool, choice.command_override, config);
         if !tool_acp_capable(agent, config) {
+            let turn_off = if has_terminal {
+                " Or turn Structured off for a terminal session."
+            } else {
+                ""
+            };
             return Err(StructuredChoiceError::NotCapable(format!(
                 "tool `{agent}` is not ACP-capable: it has no agent registry entry and no \
                  [session.agent_acp_cmd] command. Run `aoe acp doctor` to see configured \
-                 agents, or turn Structured off for a terminal session."
+                 agents.{turn_off}"
             )));
         }
         if choice.sandboxed {
@@ -1502,16 +1520,25 @@ pub mod structured {
         {
             return Ok(());
         }
+        let recovery = if has_terminal {
+            " Or turn Structured off for a terminal session."
+        } else {
+            " Install the adapter, then retry."
+        };
         if let Some(reason) = pinned_block(&spec, config, host_environment, choice.project_path) {
             return Err(StructuredChoiceError::AdapterMissing(format!(
-                "{reason}. Or turn Structured off for a terminal session."
+                "{reason}.{recovery}"
             )));
         }
         let hint = crate::acp::install_hints::install_hint_for(command)
             .unwrap_or("install via your package manager and retry");
+        let doctor = if has_terminal {
+            " Or run `aoe acp doctor --fix`, or turn Structured off for a terminal session."
+        } else {
+            " Or run `aoe acp doctor --fix` to install it, then retry."
+        };
         Err(StructuredChoiceError::AdapterMissing(format!(
-            "Connector `{command}` is not installed or not on $PATH. Install: {hint}. \
-             Or run `aoe acp doctor --fix`, or turn Structured off for a terminal session."
+            "Connector `{command}` is not installed or not on $PATH. Install: {hint}.{doctor}"
         )))
     }
 

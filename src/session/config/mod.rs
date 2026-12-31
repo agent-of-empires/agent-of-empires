@@ -2127,7 +2127,8 @@ impl AcpConfig {
     /// named in `structured_view_agents`, else `structured_view` decides, with
     /// `auto` read as `auto`. `off` keeps Structured view hidden, so nothing
     /// opens there. This is the view's default, not a request: a caller that
-    /// cannot run Structured view still opens terminal.
+    /// cannot run Structured view still opens terminal when it has a terminal
+    /// program; an ACP-only caller gets the adapter refusal.
     pub fn starts_structured_for(&self, tool: &str, auto: AutoView) -> bool {
         let tool = tool.trim();
         self.structured_view.is_offered()

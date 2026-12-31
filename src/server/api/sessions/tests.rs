@@ -6672,6 +6672,46 @@ async fn an_omitted_view_opens_a_worker_for_a_worker_only_tool() {
     assert_eq!(row.pending_initial_turn.as_ref().unwrap().text, "go");
 }
 
+/// An ACP-only tool with no terminal program cannot fall back to terminal when its adapter is
+/// missing, so the defaulted view refuses with installation guidance before creating a row.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_worker_only_tool_without_its_adapter_is_refused() {
+    use crate::server::test_support as support;
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir().unwrap();
+    crate::session::purge_owners::initialize(&app).unwrap();
+    crate::tmux::tool_retirement::initialize(&app).unwrap();
+    crate::session::Storage::new_unwatched("test").unwrap();
+    let adapter = format!("aoe-test-missing-{}", std::process::id());
+    crate::session::config::update_config(|config| {
+        config
+            .session
+            .agent_acp_cmd
+            .insert("worker-only".into(), adapter.clone());
+    })
+    .unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let _path = crate::session::test_support::EnvGuard::set(&[("PATH", project.path())]);
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let state = support::build_test_app_state(Vec::new());
+    support::refresh_canonical_metadata_for_test(&state).await;
+    let (status, body) = post_create(
+        &state,
+        serde_json::json!({
+            "path": project.path(), "tool": "worker-only", "profile": "test", "cli": {},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "acp_adapter_missing", "{body}");
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(message.contains(&adapter), "{body}");
+    assert!(message.contains("aoe acp doctor --fix"), "{body}");
+    assert!(!message.contains("turn Structured off"), "{body}");
+    assert!(state.instances.read().await.is_empty());
+}
+
 #[test]
 fn create_sources_are_mutually_exclusive() {
     for (view, import, raw_fork, row_fork, conflicts) in [
