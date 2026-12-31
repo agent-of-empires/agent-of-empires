@@ -296,27 +296,35 @@ async fn killall_stops_owned_runtimes_without_confirmation_and_keeps_stored_sess
             let output = fixture.tmux(&["new-session", "-d", "-s", name, "sleep 600"]);
             assert!(output.status.success(), "{output:?}");
         }
-        let worker = (!daemon).then(|| fixture.worker("owned-worker"));
-        let mut command = fixture.command(&["killall"]);
+        let mut worker = (!daemon).then(|| fixture.worker("owned-worker"));
+        let mut command = tokio::process::Command::from(fixture.command(&["killall"]));
         if keep_daemon {
             command.arg("--keep-daemon");
         }
-        let mut command = tokio::process::Command::from(command);
-        let output = match worker {
-            None => command.output().await.unwrap(),
-            Some((mut worker, record)) => {
-                // Reap the worker while `killall` waits for it, as its real parent would.
-                let (output, exit) = tokio::join!(
-                    command.output(),
-                    tokio::time::timeout(std::time::Duration::from_secs(30), worker.wait())
-                );
-                exit.expect("killall left its owned worker running")
-                    .unwrap();
-                assert!(!record.exists());
-                output.unwrap()
+        let mut killall = command.stdin(Stdio::null()).spawn().unwrap();
+        // One deadline for both. The worker is reaped while `killall` waits for it, as its
+        // real parent would.
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let worker_exit = async {
+                if let Some((worker, _)) = &mut worker {
+                    worker.wait().await.unwrap();
+                }
+            };
+            tokio::join!(killall.wait(), worker_exit).0.unwrap()
+        })
+        .await;
+        let Ok(status) = stopped else {
+            // Either process may already be gone.
+            let _ = killall.kill().await;
+            if let Some((mut worker, _)) = worker {
+                let _ = worker.kill().await;
             }
+            panic!("killall or its owned worker was still running after 30s");
         };
-        assert!(output.status.success(), "{output:?}");
+        assert!(status.success(), "{status}");
+        if let Some((_, record)) = worker {
+            assert!(!record.exists());
+        }
         let has = |name: &str| fixture.tmux(&["has-session", "-t", name]).status.success();
         assert!(!has(&owned));
         assert!(has("bystander"));

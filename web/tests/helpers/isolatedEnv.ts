@@ -64,6 +64,7 @@ export const HOST_STATE_VARS = new Set([
   "AOE_UDS_UMASK_TEST_ENTERED",
   "AOE_VT_BRIDGE_TEST_SOCKET",
   "AOE_GITHUB_CLONE_BASE", // redirects plugin clones at a host path or tree
+  "AOE_HOOK_BASE", // a debug daemon would read and remove hook files in a host directory
   // Set by aoe for the sandbox MCP forwarder it spawns (a credential
   // reference plus the session it belongs to); a host value could only
   // smuggle a credential or session into a spec.
