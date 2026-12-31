@@ -702,6 +702,19 @@ impl ControlStateCache {
         super::transcript_rung::build(store, session_id, &slot.gate)
     }
 
+    /// [`EventStore::prune_before`] while no transcript rung is being built. Blocking.
+    pub fn prune(
+        &self,
+        store: &EventStore,
+        session_id: &str,
+        before_ms: i64,
+        deleted: &mut u64,
+    ) -> anyhow::Result<()> {
+        let slot = self.slot(session_id);
+        let _flight = lock(&slot.rung_flight);
+        store.prune_before(session_id, before_ms, deleted)
+    }
+
     /// An append failure is not durable history. Retain only its original,
     /// bounded semantics, scoped just like a live native observation.
     pub fn record_failed_observation(

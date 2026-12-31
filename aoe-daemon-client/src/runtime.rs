@@ -177,6 +177,8 @@ pub struct RuntimeInfo {
     pub cli_set_session_id: bool,
     #[serde(default)]
     pub cli_worktree_cleanup_guarded: bool,
+    #[serde(default)]
+    pub cli_acp_prune: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,
