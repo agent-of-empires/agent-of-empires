@@ -171,18 +171,17 @@ impl EventStore {
 
     /// Adds each committed delete to `deleted`, so a failure still tells what is gone.
     pub fn prune_before(&self, session_id: &str, before_ms: i64, deleted: &mut u64) -> Result<()> {
-        let (newest, mut after, cutoff) = {
+        let (mut after, cutoff) = {
             let conn = self.reader();
-            let newest = events::try_highest_seq(&conn, &self.schema, session_id)?;
             let Some(cutoff) = prune_cutoff(&conn, &self.schema, session_id, before_ms)? else {
                 return Ok(());
             };
             let first = events::try_lowest_seq(&conn, &self.schema, session_id)?.unwrap_or(1);
-            (newest, first as i64 - 1, cutoff)
+            (first as i64 - 1, cutoff)
         };
         while after < cutoff {
             let through = cutoff.min(after + BATCH);
-            *deleted += self.prune_batch(session_id, newest, |tx| {
+            *deleted += self.prune_batch(session_id, before_ms, cutoff, |tx| {
                 let pruned = events::prune_through(
                     tx,
                     &self.schema,
@@ -204,23 +203,35 @@ impl EventStore {
             })?;
             after = through;
         }
-        *deleted += self.prune_batch(session_id, newest, |tx| {
+        *deleted += self.prune_batch(session_id, before_ms, cutoff, |tx| {
             self.prune_ended(tx, session_id, cutoff)
         })?;
         Ok(())
     }
 
-    /// Deletes nothing once the newest seq is below `newest`: the log was replaced since the
-    /// cutoff was read, and the cutoff would hit new events.
+    /// Deletes nothing once an event at `cutoff` is as new as `before_ms`: the log was replaced
+    /// since the cutoff was read.
     fn prune_batch(
         &self,
         session_id: &str,
-        newest: u64,
+        before_ms: i64,
+        cutoff: i64,
         delete: impl FnOnce(&Connection) -> Result<usize>,
     ) -> Result<u64> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if events::try_highest_seq(&tx, &self.schema, session_id)? < newest {
+        let newest_to_delete: Option<i64> = tx
+            .query_row(
+                &format!(
+                    "SELECT created_at FROM {events}
+                     WHERE session_id = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT 1",
+                    events = self.schema.events_table()
+                ),
+                params![session_id, cutoff],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if newest_to_delete.is_none_or(|created_at| created_at >= before_ms) {
             return Ok(0);
         }
         let deleted = delete(&tx)?;
@@ -442,9 +453,12 @@ mod tests {
         let store = EventStore::temporary_for_test(0).unwrap();
         store.test_record_all("s-1", &vec![agent_chunk("new"); 3]);
         let delete = |tx: &Connection| Ok(tx.execute("DELETE FROM acp_events", [])?);
-        assert_eq!(store.prune_batch("s-1", 1_100, delete).unwrap(), 0);
+        let prune = |cutoff| store.prune_batch("s-1", BEFORE, cutoff, delete).unwrap();
+        stamp(&store, "s-1", 1..=3, BEFORE);
+        assert_eq!([prune(0), prune(1), prune(3), prune(1_100)], [0; 4]);
         assert_eq!(seqs(&store.replay_from("s-1", 0).unwrap()), [1, 2, 3]);
-        assert_eq!(store.prune_batch("s-1", 3, delete).unwrap(), 3);
+        stamp(&store, "s-1", 1..=1, OLD);
+        assert_eq!([prune(2), prune(1)], [0, 3]);
     }
 
     #[test]
