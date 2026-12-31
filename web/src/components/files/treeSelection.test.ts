@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   deletedBy,
   movedAway,
+  followUp,
   movedSelection,
+  navigated,
   openingGate,
   reopenedSelection,
   repoFolder,
@@ -99,5 +101,19 @@ describe("tree selection", () => {
     beforeTab("tab.rs");
     gate.defer(() => false, open)("other-session.rs");
     expect(opened).toEqual(["plain.rs", "second.rs"]);
+  });
+
+  it("counts what the person opened or showed, not the tree following a move or closing a deleted file", () => {
+    const file = { path: "a.rs" };
+    const was = { file, agentTab: null, view: "files" };
+    const moved = movedSelection(file, "a.rs", "b.rs", folderOf);
+    expect(navigated(was, { ...was, file: moved }, false)).toBe(false);
+    expect(navigated(was, { ...was, file: followUp({ ...file, kept: false }) }, false)).toBe(false);
+    expect(navigated(was, { ...was, file: null }, true)).toBe(false);
+    // Closed, opened, a tab or a phone view picked by the person.
+    expect(navigated(was, { ...was, file: null }, false)).toBe(true);
+    expect(navigated(was, { ...was, file: { path: "c.rs" } }, false)).toBe(true);
+    expect(navigated(was, { ...was, agentTab: file }, false)).toBe(true);
+    expect(navigated(was, { ...was, view: "diff" }, false)).toBe(true);
   });
 });

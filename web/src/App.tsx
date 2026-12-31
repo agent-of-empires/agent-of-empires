@@ -366,7 +366,9 @@ import { FilesPane, type FileTreeProps } from "./components/FilesPane";
 import { isWithin } from "./lib/treePath";
 import {
   deletedBy,
+  followUp,
   movedAway,
+  navigated,
   openingGate,
   movedSelection,
   reopenedSelection,
@@ -374,6 +376,7 @@ import {
   resolvedTreePath,
   treePathOf,
   type ResolvedTreePath,
+  type Shown,
 } from "./components/files/treeSelection";
 import { FileContentViewer } from "./components/diff/FileContentViewer";
 import { MainViewTabs } from "./components/MainViewTabs";
@@ -1463,7 +1466,7 @@ function AppContent({
     setSelectedFile(null);
   } else if (selectedFile && keptSelectionListed(selectedFile, diffFilesLoading, diffFiles)) {
     // The same copy for the Agent tab keeps its identity check with the selection.
-    const plain = { ...selectedFile, kept: false };
+    const plain = followUp({ ...selectedFile, kept: false });
     setSelectedFile(plain);
     if (agentTabFor === selectedFile) setAgentTabFor(plain);
   }
@@ -2365,10 +2368,15 @@ function AppContent({
   const clearTreeFocus = useCallback(() => setTreeFocusPath(null), []);
 
   // Each change of the open file, of the main tab shown or of a phone's view, and the open file's own row showing it
-  // again, counts as an opening.
+  // again, counts as an opening; the tree following a move or closing a deleted file does not.
   const [openings] = useState(openingGate);
+  const closedByTree = useRef(false);
+  const shown = useRef<Shown>({ file: selectedFile, agentTab: agentTabFor, view: agentView });
   useEffect(() => {
-    openings.opened();
+    const now = { file: selectedFile, agentTab: agentTabFor, view: agentView };
+    if (navigated(shown.current, now, closedByTree.current)) openings.opened();
+    shown.current = now;
+    closedByTree.current = false;
   }, [openings, selectedFile, agentTabFor, agentView]);
 
   // The `/file` viewer resolves tree paths against the session root.
@@ -2436,6 +2444,7 @@ function AppContent({
         if (!file) return file;
         // Opened through a link whose target moved, its path no longer names the file.
         const gone = movedAway(file, from, treeFolderOf, resolvedTreePath(file, openTreePath.current));
+        if (gone) closedByTree.current = true;
         if (!moved.has(file)) moved.set(file, gone ? null : movedSelection(file, from, to, treeFolderOf));
         return moved.get(file)!;
       };
@@ -2454,7 +2463,9 @@ function AppContent({
       treeEdits.current += 1;
       setSelectedFile((file) => {
         const resolved = file && resolvedTreePath(file, openTreePath.current);
-        return file && deletedBy(file, path, treeFolderOf, resolved) ? null : file;
+        if (!file || !deletedBy(file, path, treeFolderOf, resolved)) return file;
+        closedByTree.current = true;
+        return null;
       });
     },
     [treeSessionActive, treeFolderOf],

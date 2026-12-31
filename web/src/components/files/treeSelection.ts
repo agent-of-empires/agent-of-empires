@@ -39,11 +39,33 @@ export function movedSelection<T extends Selection>(
   const path = treePathOf(file, folderOf);
   if (path === null || !isWithin(from, path)) return file;
   const next = to + path.slice(from.length);
-  if (!file.repoName) return { ...file, path: next, kept: true };
+  if (!file.repoName) return followUp({ ...file, path: next, kept: true });
   const folder = folderOf(file.repoName);
   if (folder !== null && next.startsWith(`${folder}/`))
-    return { ...file, path: next.slice(folder.length + 1), kept: true };
-  return { ...file, path: next, repoName: undefined, external: true, kept: true };
+    return followUp({ ...file, path: next.slice(folder.length + 1), kept: true });
+  return followUp({ ...file, path: next, repoName: undefined, external: true, kept: true });
+}
+
+const followUps = new WeakSet<object>();
+
+/** Marks a selection App made to follow the tree, which the person did not open. */
+export function followUp<T extends object>(file: T): T {
+  followUps.add(file);
+  return file;
+}
+
+/** What the main area shows: the open file, the file whose Agent tab is shown, and a phone's view. */
+export interface Shown {
+  file: object | null;
+  agentTab: object | null;
+  view: string;
+}
+
+/** Whether the main area changed by the person's doing, not by the tree following a move or closing what it deleted. */
+export function navigated(was: Shown, now: Shown, closedByTree: boolean): boolean {
+  const changed = (from: object | null, to: object | null) =>
+    from !== to && !(to === null ? closedByTree : followUps.has(to));
+  return changed(was.file, now.file) || changed(was.agentTab, now.agentTab) || was.view !== now.view;
 }
 
 /** The tree path a file viewer resolved an opening to, once its read landed. */
