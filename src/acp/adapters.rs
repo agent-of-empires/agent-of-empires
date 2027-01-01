@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::acp::adapter_lock::{self, AdapterLockError};
@@ -121,6 +122,8 @@ pub enum AdapterError {
     NpmFailed(String),
     #[error("npm ci did not finish within {}s", .0.as_secs())]
     NpmTimedOut(std::time::Duration),
+    #[error("connector installation was cancelled")]
+    Cancelled,
     #[error("connector `{0}` is missing after its install")]
     BinaryMissing(String),
     #[error("`{adapter}` needs Node {major}.{minor} or newer to run its sources; found {found}")]
@@ -554,6 +557,16 @@ pub fn install(
     binary: &str,
     timeout: Option<std::time::Duration>,
 ) -> Result<(), AdapterError> {
+    install_with_cancel(app_dir, node, binary, timeout, &CancellationToken::new())
+}
+
+fn install_with_cancel(
+    app_dir: &Path,
+    node: &ResolvedNode,
+    binary: &str,
+    timeout: Option<std::time::Duration>,
+    cancel: &CancellationToken,
+) -> Result<(), AdapterError> {
     let adapter = lookup(binary).ok_or_else(|| AdapterError::UnknownAdapter(binary.to_string()))?;
     if installation_is_current(app_dir, binary) {
         info!(target: "acp.adapters", adapter = binary, "already current; nothing to install");
@@ -588,6 +601,7 @@ pub fn install(
         &build,
         node,
         timeout,
+        cancel,
         || installation_is_current(app_dir, binary),
         |staged| {
             if let Some(entry) = adapter.entry {
@@ -625,6 +639,26 @@ pub fn install_plugin(
     timeout: Option<std::time::Duration>,
     approved_now: impl Fn() -> Option<String>,
 ) -> Result<(), AdapterError> {
+    install_plugin_with_cancel(
+        app_dir,
+        node,
+        adapter,
+        expected_digest,
+        timeout,
+        approved_now,
+        &CancellationToken::new(),
+    )
+}
+
+fn install_plugin_with_cancel(
+    app_dir: &Path,
+    node: &ResolvedNode,
+    adapter: &PluginAdapter,
+    expected_digest: &str,
+    timeout: Option<std::time::Duration>,
+    approved_now: impl Fn() -> Option<String>,
+    cancel: &CancellationToken,
+) -> Result<(), AdapterError> {
     sweep_orphaned_plugin_adapters(app_dir);
     let inputs = adapter_lock::read_inputs(&adapter.plugin_dir, &adapter.package_dir)?;
     adapter_lock::validate(
@@ -661,6 +695,7 @@ pub fn install_plugin(
         &build,
         node,
         timeout,
+        cancel,
         || adapter.package_bin(&final_dir).is_ok(),
         |staged| {
             adapter.package_bin(staged)?;
@@ -703,6 +738,13 @@ struct VersionBuild<'a> {
 
 pub(crate) const GRANT_LOCK: &str = ".plugin-grant.lock";
 
+fn remove_install_dir(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Held across a grant write that can still roll back, and across an adapter's approval
 /// recheck and publish. Taken after `.install.lock`, never before it.
 pub(crate) fn lock_grant(app_dir: &Path) -> anyhow::Result<StorageFlock> {
@@ -710,25 +752,91 @@ pub(crate) fn lock_grant(app_dir: &Path) -> anyhow::Result<StorageFlock> {
         .with_context(|| format!("locking {}", app_dir.join(GRANT_LOCK).display()))
 }
 
+const INSTALL_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+// Observe the installer's first actual lock conflict, not a scheduling window.
+// Each installer runs on its own thread, so other installs cannot signal it.
+#[cfg(test)]
+std::thread_local! {
+    static INSTALL_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<&'static str>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn signal_install_wait(lock: &'static str) {
+    if let Some(waiter) = INSTALL_WAIT.take() {
+        _ = waiter.send(lock);
+    }
+}
+
+fn check_install_cancel(cancel: &CancellationToken) -> Result<(), AdapterError> {
+    if cancel.is_cancelled() {
+        return Err(AdapterError::Cancelled);
+    }
+    Ok(())
+}
+
+fn lock_install_serial<'a>(
+    installing: &'a std::sync::Mutex<()>,
+    cancel: Option<&CancellationToken>,
+) -> Result<std::sync::MutexGuard<'a, ()>, AdapterError> {
+    use std::sync::TryLockError;
+
+    let Some(cancel) = cancel else {
+        return Ok(installing.lock().unwrap_or_else(|p| p.into_inner()));
+    };
+    loop {
+        check_install_cancel(cancel)?;
+        match installing.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                signal_install_wait("serial");
+                std::thread::sleep(INSTALL_LOCK_POLL);
+            }
+        }
+    }
+}
+
 /// Lock `parent/.install.lock`. An uninstall unlinks the file, so after locking, check the
 /// held file is still the one at the path; otherwise reopen and retry.
-fn lock_install(parent: &Path) -> std::io::Result<std::fs::File> {
+fn lock_install(
+    parent: &Path,
+    cancel: Option<&CancellationToken>,
+) -> Result<std::fs::File, AdapterError> {
     let path = parent.join(".install.lock");
     for _ in 0..8 {
+        if let Some(cancel) = cancel {
+            check_install_cancel(cancel)?;
+        }
         std::fs::create_dir_all(parent)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&path)?;
-        file.lock()?;
+        if let Some(cancel) = cancel {
+            loop {
+                check_install_cancel(cancel)?;
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        #[cfg(test)]
+                        signal_install_wait("file");
+                        std::thread::sleep(INSTALL_LOCK_POLL);
+                    }
+                    Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+                }
+            }
+        } else {
+            file.lock()?;
+        }
         if lock_is_current(&file, &path) {
             return Ok(file);
         }
     }
-    Err(std::io::Error::other(
-        "the install lock keeps being removed",
-    ))
+    Err(std::io::Error::other("the install lock keeps being removed").into())
 }
 
 #[cfg(unix)]
@@ -752,15 +860,31 @@ fn build_version(
     build: &VersionBuild<'_>,
     node: &ResolvedNode,
     timeout: Option<std::time::Duration>,
+    cancel: &CancellationToken,
     installed: impl Fn() -> bool,
     verify: impl FnOnce(&Path) -> Result<Option<StorageFlock>, AdapterError>,
 ) -> Result<bool, AdapterError> {
     static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _serialized = INSTALLING.lock().unwrap_or_else(|p| p.into_inner());
+    build_version_with_mutex(&INSTALLING, build, node, timeout, cancel, installed, verify)
+}
+
+fn build_version_with_mutex(
+    installing: &std::sync::Mutex<()>,
+    build: &VersionBuild<'_>,
+    node: &ResolvedNode,
+    timeout: Option<std::time::Duration>,
+    cancel: &CancellationToken,
+    installed: impl Fn() -> bool,
+    verify: impl FnOnce(&Path) -> Result<Option<StorageFlock>, AdapterError>,
+) -> Result<bool, AdapterError> {
+    let bounded_cancel = timeout.map(|_| cancel);
+    let _serialized = lock_install_serial(installing, bounded_cancel)?;
+    check_install_cancel(cancel)?;
     let (binary, parent) = (build.binary, &build.parent);
     let final_dir = parent.join(&build.digest[..build.digest.len().min(16)]);
     // `aoe acp doctor --fix` and the Daemon can install at once.
-    let _install_lock = lock_install(parent)?;
+    let _install_lock = lock_install(parent, bounded_cancel)?;
+    check_install_cancel(cancel)?;
     let current = std::fs::read_to_string(final_dir.join(DIGEST_FILE))
         .is_ok_and(|marker| marker.trim() == build.digest);
     if current && installed() {
@@ -771,7 +895,7 @@ fn build_version(
     // Build in a sibling temp dir, then publish by rename so readers never
     // see a half-built node_modules.
     let tmp = parent.join(format!(".tmp.{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    remove_install_dir(&tmp)?;
     std::fs::create_dir_all(&tmp)?;
     for (path, contents) in &build.files {
         let target = tmp.join(path);
@@ -797,13 +921,16 @@ fn build_version(
     let status = match timeout {
         // The Daemon's install: npm's output goes to the aoe log, not the Daemon's stdio.
         Some(limit) => crate::process::run_until_cancelled_process_group_keeping_tail(
-            &mut cmd,
-            limit,
-            &tokio_util::sync::CancellationToken::new(),
-            None,
+            &mut cmd, limit, cancel, None,
         )
         .map(|output| {
-            let output = output.ok_or(AdapterError::NpmTimedOut(limit))?;
+            let output = output.ok_or_else(|| {
+                if cancel.is_cancelled() {
+                    AdapterError::Cancelled
+                } else {
+                    AdapterError::NpmTimedOut(limit)
+                }
+            })?;
             log_npm_output(binary, &output);
             Ok(output.status)
         }),
@@ -812,15 +939,15 @@ fn build_version(
     .map_err(AdapterError::from)
     .and_then(std::convert::identity)
     .inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&tmp);
+        _ = std::fs::remove_dir_all(&tmp);
     })?;
     if !status.success() {
-        let _ = std::fs::remove_dir_all(&tmp);
+        _ = std::fs::remove_dir_all(&tmp);
         return Err(AdapterError::NpmFailed(status.to_string()));
     }
     // A grant lock from `verify` is held until the version is published and the old ones pruned.
     let _grant = verify(&tmp).inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&tmp);
+        _ = std::fs::remove_dir_all(&tmp);
     })?;
 
     // Published with its lease, so cleanup never finds a live version without one.
@@ -830,10 +957,11 @@ fn build_version(
     std::fs::write(tmp.join(DIGEST_FILE), format!("{}\n", build.digest))?;
 
     // Anything here failed the digest check, so it is an incomplete install.
-    let _ = std::fs::remove_dir_all(&final_dir);
-    std::fs::rename(&tmp, &final_dir).inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&tmp);
-    })?;
+    remove_install_dir(&final_dir)
+        .and_then(|()| std::fs::rename(&tmp, &final_dir))
+        .inspect_err(|_| {
+            _ = std::fs::remove_dir_all(&tmp);
+        })?;
     info!(target: "acp.adapters", adapter = binary, "installed");
     remove_unused_versions(parent, &final_dir);
     Ok(true)
@@ -882,14 +1010,24 @@ pub async fn ensure(
         Err(e) => return Err(e.into()),
     };
     let (dir, adapter) = (app_dir.to_path_buf(), adapter.clone());
+    // Each bounded install owns its cancellation signal. Dropping a queued waiter
+    // cannot affect another install, and dropping the owner also stops its npm.
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = timeout.map(|_| cancel.clone().drop_guard());
     tokio::task::spawn_blocking(move || match &adapter {
-        AdapterRef::Core(binary) => install(&dir, &node, binary, timeout),
+        AdapterRef::Core(binary) => install_with_cancel(&dir, &node, binary, timeout, &cancel),
         // Checked above; an empty digest matches no inputs.
         AdapterRef::Plugin(plugin) => {
             let granted = plugin.granted_digest.as_deref().unwrap_or_default();
-            install_plugin(&dir, &node, plugin, granted, timeout, || {
-                approved_digest(&plugin.plugin_id, &plugin.agent_id)
-            })
+            install_plugin_with_cancel(
+                &dir,
+                &node,
+                plugin,
+                granted,
+                timeout,
+                || approved_digest(&plugin.plugin_id, &plugin.agent_id),
+                &cancel,
+            )
         }
     })
     .await
@@ -1163,9 +1301,9 @@ fn remove_plugin_adapters_inner(app_dir: &Path, plugin_id: &str, wait: bool) {
                 }
             }
         }
-        let _ = std::fs::remove_dir(&agent_dir);
+        _ = std::fs::remove_dir(&agent_dir);
     }
-    let _ = std::fs::remove_dir(&root);
+    _ = std::fs::remove_dir(&root);
 }
 
 /// Remove the unleased versions in `parent`, and `parent` when none is left, while holding
@@ -1180,7 +1318,7 @@ fn clean_locked_binary_dir(parent: &Path, lock: &std::fs::File) -> bool {
     let empty = std::fs::read_dir(parent)
         .is_ok_and(|rest| rest.flatten().all(|e| e.file_name() == ".install.lock"));
     if empty {
-        let _ = std::fs::remove_dir_all(parent);
+        _ = std::fs::remove_dir_all(parent);
     }
     true
 }
@@ -1707,6 +1845,339 @@ mod tests {
         assert!(staged.is_empty(), "{staged:?}");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn dropping_the_install_owner_stops_npm_without_cancelling_other_waiters() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        fn child_running(pid: u32) -> bool {
+            crate::process::process_executing(pid)
+                .unwrap_or_else(|_| crate::process::worker::is_pid_alive(pid))
+        }
+
+        // If a regression fails the assertion, let the original fixture finish rather
+        // than leaving a sleeping process (or making runtime shutdown wait for its timeout).
+        struct ReleaseFixture {
+            release: PathBuf,
+            pid_file: PathBuf,
+        }
+        impl Drop for ReleaseFixture {
+            fn drop(&mut self) {
+                _ = std::fs::write(&self.release, b"");
+                if let Ok(pid) = std::fs::read_to_string(&self.pid_file) {
+                    if let Ok(pid) = pid.trim().parse::<u32>() {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while child_running(pid) && std::time::Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("app");
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let node = bin.join("node");
+        let npm = bin.join("npm");
+        let pid_file = temp.path().join("npm-child.pid");
+        let started = temp.path().join("started");
+        let release = temp.path().join("release");
+        let _release = ReleaseFixture {
+            release: release.clone(),
+            pid_file: pid_file.clone(),
+        };
+        let quote = |path: &Path| shell_words::quote(path.to_str().unwrap()).into_owned();
+        std::fs::write(&node, "#!/bin/sh\nprintf 'v99.0.0\\n'\n").unwrap();
+        std::fs::write(
+            &npm,
+            format!(
+                r#"#!/bin/sh
+set -eu
+if mkdir {started} 2>/dev/null; then
+    sleep 30 &
+    child=$!
+    printf '%s\n' "$child" > {pid_file}
+    while [ ! -e {release} ]; do sleep 0.05; done
+    kill "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+    exit 1
+fi
+mkdir -p node_modules/.bin
+printf '#!/bin/sh\nexit 0\n' > node_modules/.bin/codex-acp
+chmod +x node_modules/.bin/codex-acp
+"#,
+                started = quote(&started),
+                pid_file = quote(&pid_file),
+                release = quote(&release)
+            ),
+        )
+        .unwrap();
+        for path in [&node, &npm] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&old_path)))
+                .unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", node)])
+            .and_set("PATH", path);
+
+        let launch = || {
+            let app = app.clone();
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                entered_tx.send(()).unwrap();
+                ensure(
+                    &app,
+                    &AdapterRef::Core("codex-acp"),
+                    Some(Duration::from_secs(30)),
+                )
+                .await
+            });
+            (task, entered)
+        };
+        let (mut owner, entered) = launch();
+        entered.await.unwrap();
+        let child = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = pid.trim().parse::<u32>() {
+                        break pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the owning install has actually started npm");
+        assert!(child_running(child));
+
+        // A waiter has polled ensure behind the active owner's serial lock.
+        let (unwanted, entered) = launch();
+        entered.await.unwrap();
+        unwanted.abort();
+        assert!(matches!(unwanted.await, Err(error) if error.is_cancelled()));
+        // The process runner polls its cancellation on a blocking thread. Retain
+        // an observation window well beyond its 25 ms poll interval before aborting
+        // the owner, so a shared cancellation signal cannot hide behind that abort.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut owner)
+                .await
+                .is_err(),
+            "cancelling a waiter must not complete the owning install"
+        );
+        assert!(
+            child_running(child),
+            "cancelling a waiter must not stop another install"
+        );
+        assert!(!owner.is_finished());
+
+        let (mut wanted, entered) = launch();
+        entered.await.unwrap();
+        assert!(
+            !wanted.is_finished(),
+            "the second wanted install is waiting for its turn"
+        );
+        owner.abort();
+        assert!(matches!(owner.await, Err(error) if error.is_cancelled()));
+        let outcome = tokio::time::timeout(Duration::from_secs(10), &mut wanted).await;
+        if outcome.is_err() {
+            // Complete both fixture jobs before restoring the environment, even on red.
+            std::fs::write(&release, b"").unwrap();
+            _ = wanted.await;
+        }
+        outcome
+            .expect("a wanted install should proceed without waiting for the abandoned npm timeout")
+            .unwrap()
+            .expect("the wanted install completes");
+        assert!(!child_running(child), "the abandoned npm child still runs");
+        assert!(installation_is_current(&app, "codex-acp"));
+        let parent = bundled_adapters_dir(&app).join("codex-acp");
+        assert!(std::fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().starts_with(".tmp.")));
+    }
+
+    #[cfg(unix)]
+    fn lock_test_node(root: &Path) -> ResolvedNode {
+        use std::os::unix::fs::PermissionsExt;
+        let node_bin = root.join("bin/node");
+        std::fs::create_dir_all(node_bin.parent().unwrap()).unwrap();
+        std::fs::write(
+            &node_bin,
+            "#!/bin/sh\nset -eu\nmkdir -p node_modules/.bin\nprintf '#!/bin/sh\\nexit 0\\n' > node_modules/.bin/codex-acp\nchmod +x node_modules/.bin/codex-acp\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let npm_cli = root.join("lib/node_modules/npm/bin/npm-cli.js");
+        std::fs::create_dir_all(npm_cli.parent().unwrap()).unwrap();
+        std::fs::write(npm_cli, b"").unwrap();
+        ResolvedNode {
+            path: node_bin,
+            version: "v99.0.0".to_string(),
+            source: NodeSource::Bundled,
+        }
+    }
+
+    #[cfg(unix)]
+    fn lock_test_build(parent: PathBuf) -> VersionBuild<'static> {
+        VersionBuild {
+            binary: "codex-acp",
+            parent,
+            digest: "0123456789abcdef".into(),
+            files: vec![],
+            npm_flags: &[],
+        }
+    }
+
+    #[cfg(unix)]
+    fn install_lock_test_version(
+        installing: &std::sync::Mutex<()>,
+        build: &VersionBuild<'_>,
+        node: &ResolvedNode,
+        cancel: &CancellationToken,
+    ) -> Result<bool, AdapterError> {
+        build_version_with_mutex(
+            installing,
+            build,
+            node,
+            Some(std::time::Duration::from_secs(10)),
+            cancel,
+            || false,
+            |staged| {
+                if staged.join("node_modules/.bin/codex-acp").is_file() {
+                    Ok(None)
+                } else {
+                    Err(AdapterError::BinaryMissing(build.binary.into()))
+                }
+            },
+        )
+    }
+
+    /// The abandoned build holds the local serial gate while another open file
+    /// description owns its install lock. Cancelling it must let a wanted build
+    /// for a different directory publish without releasing that external lock.
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_install_releases_serial_gate_while_install_file_is_locked() {
+        use std::sync::{mpsc, Mutex, TryLockError};
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let node = lock_test_node(&temp.path().join("node"));
+        let abandoned = lock_test_build(temp.path().join("abandoned"));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let wanted = lock_test_build(temp.path().join("wanted"));
+        let installing = Mutex::new(());
+        let cancel = CancellationToken::new();
+        let wanted_cancel = CancellationToken::new();
+
+        std::thread::scope(|scope| {
+            let held = lock_install(&abandoned.parent, None).unwrap();
+            let probe = std::fs::OpenOptions::new()
+                .write(true)
+                .open(abandoned.parent.join(".install.lock"))
+                .unwrap();
+            assert!(matches!(
+                probe.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            let (abandoned_tx, abandoned_rx) = mpsc::channel();
+            let (serial, first_build, node_ref, first_cancel) =
+                (&installing, &abandoned, &node, &cancel);
+            let first = scope.spawn(move || {
+                INSTALL_WAIT.set(Some(entered_tx));
+                _ = abandoned_tx.send(install_lock_test_version(
+                    serial,
+                    first_build,
+                    node_ref,
+                    first_cancel,
+                ));
+            });
+            let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+            let held_serial = matches!(installing.try_lock(), Err(TryLockError::WouldBlock));
+
+            cancel.cancel();
+            let abandoned_before_release = abandoned_rx.recv_timeout(Duration::from_secs(3));
+            let (wanted_tx, wanted_rx) = mpsc::channel();
+            let (wanted_build, wanted_token) = (&wanted, &wanted_cancel);
+            let second = scope.spawn(move || {
+                _ = wanted_tx.send(install_lock_test_version(
+                    serial,
+                    wanted_build,
+                    node_ref,
+                    wanted_token,
+                ));
+            });
+            let wanted_before_release = wanted_rx.recv_timeout(Duration::from_secs(5));
+            let published_before_release = wanted
+                .parent
+                .join(&wanted.digest)
+                .join("node_modules/.bin/codex-acp")
+                .is_file();
+
+            // Release and join even on red before asserting, so a failed
+            // regression cannot strand an installer or hang the test runtime.
+            drop(held);
+            first.join().unwrap();
+            second.join().unwrap();
+            assert!(
+                entered == Ok("file") && held_serial,
+                "the owner did not reach the contended lock"
+            );
+            assert!(
+                matches!(abandoned_before_release, Ok(Err(AdapterError::Cancelled))),
+                "abandoned install did not cancel before external lock release: {abandoned_before_release:?}"
+            );
+            assert!(
+                matches!(wanted_before_release, Ok(Ok(true))) && published_before_release,
+                "wanted install did not publish before external lock release: {wanted_before_release:?}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_install_does_not_wait_for_the_serial_gate() {
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let node = lock_test_node(&temp.path().join("node"));
+        let build = lock_test_build(temp.path().join("abandoned"));
+        let installing = Mutex::new(());
+        let cancel = CancellationToken::new();
+
+        std::thread::scope(|scope| {
+            let held = installing.lock().unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (result_tx, result_rx) = mpsc::channel();
+            let (serial, build_ref, node_ref, token) = (&installing, &build, &node, &cancel);
+            let worker = scope.spawn(move || {
+                INSTALL_WAIT.set(Some(entered_tx));
+                _ = result_tx.send(install_lock_test_version(
+                    serial, build_ref, node_ref, token,
+                ));
+            });
+            let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+            cancel.cancel();
+            let before_release = result_rx.recv_timeout(Duration::from_secs(3));
+
+            drop(held);
+            worker.join().unwrap();
+            assert_eq!(entered, Ok("serial"), "installer never contended");
+            assert!(
+                matches!(before_release, Ok(Err(AdapterError::Cancelled))),
+                "installer waited for serial gate after cancellation: {before_release:?}"
+            );
+        });
+    }
+
     /// An install removes an old version only once no runner holds its lease,
     /// and never a concurrent install's staging dir.
     #[test]
@@ -1817,12 +2288,12 @@ mod tests {
     fn lock_install_reopens_a_lock_file_removed_under_it() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("zeta-acp");
-        let first = lock_install(&parent).unwrap();
+        let first = lock_install(&parent, None).unwrap();
         let path = parent.join(".install.lock");
         std::fs::remove_file(&path).unwrap();
         assert!(!lock_is_current(&first, &path));
 
-        let second = lock_install(&parent).unwrap();
+        let second = lock_install(&parent, None).unwrap();
         assert!(lock_is_current(&second, &path));
         assert!(!lock_is_current(&first, &path));
     }
@@ -1832,9 +2303,9 @@ mod tests {
     fn cleanup_skips_a_dir_whose_lock_file_was_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("zeta-acp");
-        let old = lock_install(&parent).unwrap();
+        let old = lock_install(&parent, None).unwrap();
         std::fs::remove_file(parent.join(".install.lock")).unwrap();
-        let _new = lock_install(&parent).unwrap();
+        let _new = lock_install(&parent, None).unwrap();
 
         assert!(!clean_locked_binary_dir(&parent, &old));
         assert!(parent.exists());
@@ -1890,7 +2361,7 @@ mod tests {
         std::fs::create_dir_all(&version).unwrap();
         std::fs::write(version.join(LEASE_FILE), b"").unwrap();
         std::fs::write(version.join(DIGEST_FILE), "v").unwrap();
-        let held = lock_install(&parent).unwrap();
+        let held = lock_install(&parent, None).unwrap();
 
         sweep_orphaned_plugin_adapters(&app_dir);
         assert!(version.exists(), "a busy dir is left for a later sweep");

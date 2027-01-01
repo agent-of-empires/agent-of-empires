@@ -112,8 +112,8 @@ pub(super) struct Shared {
     pub(super) ingress: Arc<SessionIngress>,
     pub(super) session_label: String,
     pub(super) profile: &'static AgentProfile,
-    /// Set between a successful `session/load` and the first prompt, while
-    /// the adapter replays history the event store already holds.
+    /// Set while a `session/load` replays history the event store already holds;
+    /// until the first prompt for a profile that `replays_after_load`.
     pub(super) suppress_history_replay: AtomicBool,
     /// Set from an import's `session/load` until the first prompt, when
     /// replayed user messages are the only record of them (#2276). Any other
@@ -171,7 +171,8 @@ pub(super) struct Shared {
     /// Children the load replayed, in order, merged into `subagents` and
     /// published once when the load replies.
     pub(super) replayed_children: std::sync::Mutex<Vec<String>>,
-    /// Children the log holds; a replay or post-load state leaves them as logged.
+    /// Children of the adapter a load replaced; each keeps its logged row until
+    /// it works again. Empty on a reattach, whose children are still live.
     pub(super) logged_subagents: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Background children whose card waits for their final answer; see
     /// `subagents.rs`.
@@ -477,9 +478,9 @@ impl Shared {
                         reason: crate::acp::state::IntegrationLostReason::ProxyExited,
                     }
                 };
-                let _ = self.event_tx.send(event).await;
+                _ = self.event_tx.send(event).await;
             } else {
-                let _ = self
+                _ = self
                     .event_tx
                     .send_control_plane_loss(Arc::clone(&self.connection_state), observation)
                     .await;
@@ -507,8 +508,8 @@ impl Shared {
     pub(super) async fn wait_after_cancel_send(&self) {
         let gate = self.state.cancel_after_send.lock().unwrap().take();
         if let Some((entered, release)) = gate {
-            let _ = entered.send(());
-            let _ = release.await;
+            _ = entered.send(());
+            _ = release.await;
         }
     }
 
@@ -535,7 +536,7 @@ impl Shared {
             } else {
                 &sender
             };
-            let _ = sender.send(event).await;
+            _ = sender.send(event).await;
         }
     }
 
@@ -718,7 +719,7 @@ impl Shared {
             {
                 let gate = shared.state.terminal_before_clear.lock().unwrap().take();
                 if let Some((entered, release)) = gate {
-                    let _ = entered.send(());
+                    _ = entered.send(());
                     release
                         .await
                         .expect("release original terminal publication cleanup");
@@ -778,7 +779,7 @@ impl Shared {
                     let sender = self
                         .event_tx
                         .with_autonomous(notification.metadata, notification.constructor_scope);
-                    let _ = sender.send(notification.event).await;
+                    _ = sender.send(notification.event).await;
                 }
             }
             PendingIngress::Update(notification) => {
@@ -794,7 +795,7 @@ impl Shared {
                 let sender = self
                     .event_tx
                     .with_scoped_metadata(metadata, auth.current_scope);
-                let _ = sender
+                _ = sender
                     .send(Event::AuthStatusUpdated {
                         status: Some(auth.status),
                     })
@@ -852,6 +853,10 @@ impl Shared {
             }
             PendingIngress::NativeLost => self.publish_connection_unavailable().await,
             PendingIngress::Replayed(marker) => {
+                self.aoe.set_loading_history(false);
+                if !self.profile.replays_after_load {
+                    self.end_history_replay();
+                }
                 if let Some(control) = &self.control {
                     control.mark_session_replayed(marker);
                 }
@@ -1043,13 +1048,7 @@ impl Shared {
                     self.ingress
                         .mark_delivered(&update.notification.session_id, &child);
                     if update.suppress_replay {
-                        self.handle_suppressed_subagent_update(
-                            &sender,
-                            route,
-                            update.notification.session_id,
-                            child,
-                        )
-                        .await;
+                        self.merge_replayed_subagent(route, update.notification.session_id, child);
                         return None;
                     }
                     self.handle_subagent_update(
@@ -1163,7 +1162,7 @@ impl Shared {
                         .unwrap()
                         .take()
                     {
-                        let _ = entered.send(());
+                        _ = entered.send(());
                     }
                 }
                 #[cfg(not(test))]
@@ -1174,7 +1173,7 @@ impl Shared {
                     .unwrap()
                     .remove(&(Arc::as_ptr(&self.connection_state) as usize))
                 {
-                    let _ = folded.send(());
+                    _ = folded.send(());
                 }
             }
             let fold = history.as_ref().map(|history| {
@@ -1187,7 +1186,7 @@ impl Shared {
             match fold {
                 Some(CompactionFold::Skip) => return,
                 Some(CompactionFold::Patch(event)) => {
-                    let _ = historical.send(*event).await;
+                    _ = historical.send(*event).await;
                     return;
                 }
                 _ => {}
@@ -1211,7 +1210,7 @@ impl Shared {
                 _ => None,
             };
             if let Some((id, in_flight)) = tool_activity {
-                let _ = super::command_loop::current_effect_wait(
+                _ = super::command_loop::current_effect_wait(
                     current_scope.as_deref(),
                     true,
                     &self.connection_state,
@@ -1471,7 +1470,7 @@ impl Shared {
             if let Event::BackgroundTaskStarted { task_id, .. } = &event {
                 if !matches!(self.bg_transcript_source, TranscriptSource::Host) {
                     if !suppress_replay {
-                        let _ = sender.send(unseen_task_end(task_id)).await;
+                        _ = sender.send(unseen_task_end(task_id)).await;
                     }
                     continue;
                 }
@@ -1582,7 +1581,7 @@ impl Shared {
                 },
                 Some(Arc::clone(scope)),
             );
-            let _ = sender
+            _ = sender
                 .send(Event::TurnStarted {
                     generation: identity.generation,
                     ordinal: identity.ordinal,
@@ -1831,7 +1830,7 @@ impl Shared {
         {
             return;
         }
-        let _ = super::command_loop::current_effect_wait(
+        _ = super::command_loop::current_effect_wait(
             Some(scope),
             true,
             &self.connection_state,
@@ -1916,13 +1915,11 @@ impl Shared {
         {
             if let SessionUpdate::SubagentUpdate(update) = notification.update {
                 if let Some(route) = self.ingress.child_route(&update.session_id) {
-                    self.handle_suppressed_subagent_update(
-                        &self.event_tx,
+                    self.merge_replayed_subagent(
                         &(update.session_id.clone(), route),
                         notification.session_id,
                         update,
-                    )
-                    .await;
+                    );
                 }
             }
             return;
@@ -2145,7 +2142,7 @@ impl Shared {
             if let Event::BackgroundTaskStarted { task_id, .. } = &event {
                 if !matches!(self.bg_transcript_source, TranscriptSource::Host) {
                     if !suppressing {
-                        let _ = self.event_tx.send(unseen_task_end(task_id)).await;
+                        _ = self.event_tx.send(unseen_task_end(task_id)).await;
                     }
                     continue;
                 }

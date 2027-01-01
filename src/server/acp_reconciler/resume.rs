@@ -79,6 +79,15 @@ impl ResumeTarget {
         refusal: worker_registry::ControlAdmissionRefusal,
         origin: Option<&crate::acp::runner_lifecycle::Lease>,
     ) -> ResumeOutcome {
+        self.observed_refusal(refusal, origin, false)
+    }
+
+    fn observed_refusal(
+        &self,
+        refusal: worker_registry::ControlAdmissionRefusal,
+        origin: Option<&crate::acp::runner_lifecycle::Lease>,
+        registry_observed: bool,
+    ) -> ResumeOutcome {
         ResumeOutcome::Unavailable {
             scope: match origin {
                 Some(lease) => lease.native_scope().ok().flatten(),
@@ -86,6 +95,7 @@ impl ResumeTarget {
             },
             refusal,
             originating_epoch: origin.map(|lease| lease.epoch()),
+            registry_observed,
         }
     }
 
@@ -367,26 +377,21 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                         legacy = Some((attested, frontier));
                         Some(record)
                     } else {
-                        return target.unavailable(refusal, None);
+                        return target.observed_refusal(refusal, None, true);
                     }
                 } else {
-                    return target.unavailable(refusal, None);
+                    return target.observed_refusal(refusal, None, true);
                 }
             } else {
                 tracing::warn!(target: "acp.supervisor", session = %id, ?refusal,
                     "resume: retained runtime admission refused");
-                return target.unavailable(refusal, None);
+                return target.observed_refusal(refusal, None, true);
             }
         }
         Ok(Err(error)) if error.is::<worker_registry::RegistryBusy>() => {
             return ResumeOutcome::RegistryBusy;
         }
-        Ok(Err(_)) => {
-            return target.unavailable(
-                worker_registry::ControlAdmissionRefusal::unconfirmed(None),
-                None,
-            );
-        }
+        Ok(Err(_)) => return ResumeOutcome::Retry,
         Err(error) => {
             tracing::warn!(target: "acp.supervisor", session = %id, %error,
                 "resume: retained runtime admission probe failed");
@@ -441,7 +446,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
         Err(error) if error.is_registry_busy() => return ResumeOutcome::RegistryBusy,
         Err(SupervisorError::Acp(
             crate::acp::acp_client::AcpError::RetainedRuntimeUnavailable(refusal),
-        )) => return target.unavailable(*refusal, None),
+        )) => return target.observed_refusal(*refusal, None, true),
         Err(error @ SupervisorError::CapacityFull { .. }) => {
             return ResumeOutcome::CapacityDeferred {
                 message: error.to_string(),
@@ -562,7 +567,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                     Err(error) if error.is_registry_busy() => return ResumeOutcome::RegistryBusy,
                     Err(SupervisorError::Acp(
                         crate::acp::acp_client::AcpError::RetainedRuntimeUnavailable(refusal),
-                    )) => return target.unavailable(*refusal, None),
+                    )) => return target.observed_refusal(*refusal, None, true),
                     Err(error @ SupervisorError::CapacityFull { .. }) => {
                         return ResumeOutcome::CapacityDeferred {
                             message: error.to_string(),
@@ -1171,7 +1176,7 @@ pub(crate) async fn trigger_resume_observing(
                 match attached {
                     Err(error @ SupervisorError::StopSuperseded(_)) => {
                         if let Some(reply) = stop_refused {
-                            let _ = reply.send(error);
+                            _ = reply.send(error);
                         }
                     }
                     Err(error) => {
@@ -1188,7 +1193,7 @@ pub(crate) async fn trigger_resume_observing(
                 tracing::debug!(target: "acp.supervisor", session = %target.id, %error,
                     "reserved resume did not settle the prior turn");
                 if let Some(reply) = stop_refused {
-                    let _ = reply.send(error);
+                    _ = reply.send(error);
                 }
                 return;
             }
@@ -1217,7 +1222,7 @@ pub(crate) async fn trigger_resume_observing(
                 | Ok(()) => {}
                 Err(error @ SupervisorError::StopSuperseded(_)) => {
                     if let Some(reply) = stop_refused {
-                        let _ = reply.send(error);
+                        _ = reply.send(error);
                     }
                 }
                 Err(error) => {
@@ -1267,9 +1272,8 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
         else {
             continue;
         };
-        let drained = query_flushed(
-            supervisor,
-            &state.acp_event_store,
+        let drained = super::try_query_flushed(
+            state,
             &id,
             "draining stale worker live work",
             move |store, id| {
@@ -1884,6 +1888,7 @@ while True:
                 let owner = live.state.acp_supervisor.current_native_availability(&id)
                     .await.unwrap().owner.unwrap();
                 let paused = live.client.pause_drain().await;
+                live.client.prepare_retirement_checkpoint().await.unwrap();
                 let guard = crate::process::test_support::RunnerProcessGuard::capture(owner.pid, owner.birth_fingerprint).unwrap();
                 guard.kill().expect("retire only this fixture's captured private Native owner");
                 tokio::time::timeout(Duration::from_secs(10), async {
@@ -1943,6 +1948,7 @@ while True:
                 let owner = live.state.acp_supervisor.current_native_availability(&id)
                     .await.unwrap().owner.unwrap();
                 let paused = live.client.pause_drain().await;
+                live.client.prepare_retirement_checkpoint().await.unwrap();
                 let guard = crate::process::test_support::RunnerProcessGuard::capture(owner.pid, owner.birth_fingerprint).unwrap();
                 guard.kill().expect("retire only this fixture's captured private Native owner");
                 tokio::time::timeout(Duration::from_secs(10), async {

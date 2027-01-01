@@ -184,7 +184,7 @@ pub struct TestDrainPause {
 impl Drop for TestDrainPause {
     fn drop(&mut self) {
         if let Some(release) = self.release.take() {
-            let _ = release.send(());
+            _ = release.send(());
         }
     }
 }
@@ -215,8 +215,8 @@ impl TestDrainReceiveOwner {
             };
             if let Some(TestDrainPauseRequest { entered, release }) = request {
                 // This is the real next-receive boundary: no event has been removed.
-                let _ = entered.send(());
-                let _ = release.await;
+                _ = entered.send(());
+                _ = release.await;
                 lock_recover(&self.control.state).paused = false;
                 continue;
             }
@@ -667,6 +667,12 @@ impl RetirementResources {
         }
     }
 
+    pub(super) fn publication_pending(&self) -> bool {
+        self.pending_publications
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+    }
+
     /// Observe the drain's current item, not the next one it might receive.
     pub(super) async fn wait_for_pending_publication(&self) {
         let completed = self.publication_completed.notified();
@@ -736,7 +742,12 @@ pub(super) async fn settle_retained_drain(lease: &Lease, abort: bool) {
             if abort {
                 task.abort();
             }
-            let _ = task.await;
+            match task.await {
+                Err(error) if !error.is_cancelled() => {
+                    warn!(target: "acp.supervisor", %error, "retired drain failed before teardown");
+                }
+                _ => {}
+            }
             slot.take();
         }
         drop(slot);
@@ -853,7 +864,7 @@ pub(super) async fn tear_down_lease(
         return Settlement::Proven;
     }
     // Only the owner of the original unreaped Child can fill a missing birth.
-    let _ = lease.attest_runner().await;
+    _ = lease.attest_runner().await;
     // A stop can add the captured predecessor while the current runner awaits exit.
     // Its owned Child can also certify a weak current role during another await.
     let mut current_attempted = None;
@@ -2622,7 +2633,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 if !lease.record_runner(identity) {
                     return Err(SupervisorError::Superseded(session_id.into()));
                 }
-                let _ = lifecycle.begin_stop_with_initiator(
+                _ = lifecycle.begin_stop_with_initiator(
                     session_id,
                     stop_reason,
                     fence.initiator,
@@ -3854,10 +3865,10 @@ mod tests {
                     trying.send(()).unwrap();
                     if plugins {
                         let _registry = crate::plugin::install_test_registry(Vec::new());
-                        let _ = begun.send(());
+                        _ = begun.send(());
                     } else {
                         let _write = writer.mcp_write();
-                        let _ = begun.send(());
+                        _ = begun.send(());
                     }
                 });
                 spawned.send(change).unwrap();
@@ -4501,7 +4512,7 @@ mod tests {
             let birth = crate::process::process_birth_identity(id)
                 .unwrap()
                 .expect("capture the original helper before reaping it");
-            let _ = child.wait();
+            child.wait().unwrap();
             (id, birth)
         };
         let mut record = worker_record(
@@ -4878,7 +4889,7 @@ mod tests {
                 assert!(control.signals().is_empty());
                 assert!(control.releases().is_empty());
             } else {
-                let _ = sup.shutdown(id).await;
+                _ = sup.shutdown(id).await;
             }
             assert_eq!(
                 worker_registry::peek_restart_marker(id),
@@ -5030,8 +5041,8 @@ mod tests {
         fn park(&self, event: &Event) -> bool {
             let parks = (self.park_on)(event);
             if parks {
-                let _ = self.entered.send(());
-                let _ = self.release.lock().unwrap().recv();
+                self.entered.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
             }
             parks
         }
@@ -5047,7 +5058,7 @@ mod tests {
             let parked = self.park(data.event.as_ref());
             self.inner.publish(session_id, seq, data);
             if parked {
-                let _ = self.done.send(());
+                self.done.send(()).unwrap();
             }
         }
         fn publish_persisted(
@@ -5059,7 +5070,7 @@ mod tests {
             let parked = self.park(data.event.as_ref());
             let persisted = self.inner.publish_persisted(session_id, seq, data);
             if parked {
-                let _ = self.done.send(());
+                self.done.send(()).unwrap();
             }
             persisted
         }
@@ -5082,7 +5093,7 @@ mod tests {
                 replay,
             );
             if parked {
-                let _ = self.done.send(());
+                self.done.send(()).unwrap();
             }
             persisted
         }

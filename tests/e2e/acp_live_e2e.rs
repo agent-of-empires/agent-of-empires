@@ -68,11 +68,39 @@ fn tui_acp_answers_an_option_list_approval_with_live_daemon() {
     }
   ]
 }"#;
-    let (mut h, session_id) = live_session(
-        "acp_option_list_approval",
-        QUESTION_SCRIPT,
-        "ask me something",
-    );
+    let name = "acp_option_list_approval";
+    let mut h = TuiTestHarness::new_acp(name, QUESTION_SCRIPT);
+    let (port, session_id) = h.start_structured_session(name);
+    let protocol = agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
+    // CLI success includes queuing before the worker is ready.
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://127.0.0.1:{port}/sessions/{session_id}/acp/ws?frames=0&protocol={protocol}"
+            ))
+            .await
+            .expect("connect to the live ACP projection");
+            loop {
+                let message = ws
+                    .next()
+                    .await
+                    .expect("ACP stream closed before readiness")
+                    .unwrap();
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if frame["kind"] == "reduced_state"
+                        && frame["state"]["connection_ready"] == true
+                        && frame["state"]["connection_unavailable"].is_null()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the worker must be ready before submitting the approval prompt");
+    });
+    h.run_cli_ok(&["acp", "prompt", &session_id, "ask me something"]);
     h.spawn(&["acp", "attach", &session_id]);
 
     h.wait_for("Approval 1/1 · Pick an option");

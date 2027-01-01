@@ -77,7 +77,7 @@ struct ManagedCaptureLease(std::fs::File);
 impl Drop for ManagedCaptureLease {
     fn drop(&mut self) {
         // Through the trait, so the release matches the `fs2` lock.
-        let _ = fs2::FileExt::unlock(&self.0);
+        _ = fs2::FileExt::unlock(&self.0);
     }
 }
 
@@ -795,13 +795,16 @@ impl Instance {
                     crate::session::sync::pending_poller_observation_matches(inst, |observation| {
                         inst.observation_is_current_pi_path(observation)
                     });
-                if retry_pi_path {
-                    let _ = crate::session::sync::drain_and_persist_session_ids_lifecycle_locked(
+                let retried = if retry_pi_path {
+                    crate::session::sync::drain_and_persist_session_ids_lifecycle_locked(
                         std::slice::from_mut(self),
                         storage,
-                    );
-                }
-                drained.map(|_| ())
+                    )
+                    .map(|_| ())
+                } else {
+                    Ok(())
+                };
+                drained.and(retried)
             }
             _ => Ok(()),
         };
@@ -977,7 +980,7 @@ mod tests {
         crate::hooks::write_session_id_via_guard(&inst.id, CODEX_PUBLISHED, None).unwrap();
         // The launch order `start` follows: flush the publication, then acquire.
         inst.reconcile_sidecar_into_disk().unwrap();
-        let _expected = inst.apply_fresh_launch_intent();
+        inst.apply_fresh_launch_intent();
 
         assert_eq!(
             storage.load().unwrap()[0].agent_session_id.as_deref(),

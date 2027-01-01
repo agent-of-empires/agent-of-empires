@@ -807,7 +807,7 @@ async fn compare_transports_with(
         }
         shutdown.cancel();
         owner.abort();
-        let _ = owner.await;
+        _ = owner.await;
         http.await.unwrap();
     }
     for (args, _) in &served {

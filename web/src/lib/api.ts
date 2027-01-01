@@ -2489,24 +2489,38 @@ export async function acpTerminalCheck(
 
 /** Switch a session into terminal view. Without `conversation` the server picks. `expected` is the
  *  plan the user confirmed; the server refuses with `plan_changed` when it no longer holds. A body is
- *  sent only when `conversation` or `expected` is given. `code` is the `AoE-Error-Code` of a refusal. */
+ *  sent only when `conversation` or `expected` is given. Fresh recovery can require native
+ *  history preservation. Refusals include their typed headers. */
 export async function acpDisable(
   sessionId: string,
   conversation?: "continue" | "fresh",
   expected?: Pick<TerminalCheck, "context" | "reason">,
-): Promise<{ ok: true; data: ViewSwitchResponse } | { ok: false; message?: string; code?: string }> {
+  preserveNativeHistory?: boolean,
+): Promise<
+  { ok: true; data: ViewSwitchResponse } | { ok: false; message?: string; code?: string; managedResumeCause?: string }
+> {
   try {
     const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", {
       method: "POST",
       ...((conversation || expected) && {
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversation, expected }),
+        body: JSON.stringify({
+          conversation,
+          expected,
+          ...(preserveNativeHistory && { preserve_native_history: true }),
+        }),
       }),
     });
     if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
     const message = (await response.text()).trim();
-    const code = response.headers.get("AoE-Error-Code") ?? undefined;
-    return { ok: false, ...(message && { message }), ...(code && { code }) };
+    const code = response.headers.get("AoE-Error-Code");
+    const managedResumeCause = response.headers.get("AoE-Managed-Resume-Cause");
+    return {
+      ok: false,
+      ...(message && { message }),
+      ...(code && { code }),
+      ...(managedResumeCause && { managedResumeCause }),
+    };
   } catch {
     return { ok: false };
   }
@@ -4080,12 +4094,29 @@ export async function restoreSession(id: string): Promise<SessionMutation | null
  *  stops (but does not remove) the Docker container for plain sessions, or
  *  shuts down the worker for structured-view sessions. The session record is
  *  preserved with status `Stopped` and can be resumed later. NOT a delete. */
-export async function stopSession(id: string): Promise<SessionResponse | null> {
+export async function stopSessionWithReceipt(
+  id: string,
+): Promise<{ session: SessionResponse; mutation: SessionMutation | null } | { refused: true } | null> {
   try {
-    return await sessionUpdate(id, "stop", jsonInit("POST"));
+    const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/stop`, jsonInit("POST"));
+    if (!response.ok) {
+      // Only the structured Stop path can use this code as a pre-admission refusal.
+      return response.status === 409 && response.headers.get("AoE-Error-Code") === "lifecycle_locked"
+        ? { refused: true }
+        : null;
+    }
+    const session = (await response.json()) as SessionResponse;
+    if (session?.id !== id) return null;
+    const cursor = runtimeCursor(response);
+    return { session, mutation: cursor && cursor.revision > 0n ? { session, cursor } : null };
   } catch {
     return null;
   }
+}
+
+export async function stopSession(id: string): Promise<SessionResponse | null> {
+  const result = await stopSessionWithReceipt(id);
+  return result && "session" in result ? result.session : null;
 }
 
 /** A 409 code for a start refused because the session is archived or trashed. */

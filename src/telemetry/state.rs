@@ -68,27 +68,17 @@ fn save_state(state: &TelemetryState) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }
 
-struct StateFlock {
-    file: std::fs::File,
-}
-
-impl Drop for StateFlock {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
-    }
-}
-
-fn acquire_state_flock() -> Result<StateFlock> {
+fn acquire_state_flock() -> Result<std::fs::File> {
     let file = open_state_lock_file()?;
     let started = Instant::now();
     loop {
         match file.try_lock_exclusive() {
-            Ok(()) => return Ok(StateFlock { file }),
+            Ok(()) => return Ok(file),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if started.elapsed() >= LOCK_ACQUIRE_BUDGET {
                     anyhow::bail!("telemetry state lock contended beyond budget");
@@ -101,10 +91,10 @@ fn acquire_state_flock() -> Result<StateFlock> {
 }
 
 /// Blocking, for explicit opt-out and reset: the file must actually be deleted.
-fn acquire_state_flock_blocking() -> Result<StateFlock> {
+fn acquire_state_flock_blocking() -> Result<std::fs::File> {
     let file = open_state_lock_file()?;
     FileExt::lock_exclusive(&file)?;
-    Ok(StateFlock { file })
+    Ok(file)
 }
 
 fn open_state_lock_file() -> Result<std::fs::File> {

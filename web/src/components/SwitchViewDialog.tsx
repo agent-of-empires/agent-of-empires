@@ -140,6 +140,7 @@ function ToTerminalDialog({
   const [check, setCheck] = useState<Check>({ status: "loading" });
   const [switching, setSwitching] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [offerFresh, setOfferFresh] = useState(false);
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const userMovedFocus = useRef(false);
@@ -167,10 +168,12 @@ function ToTerminalDialog({
     setError(null);
     onConfirm?.();
     const { context, reason } = check.data;
-    const result = await acpDisable(sessionId, plan.conversation, { context, reason });
+    const conversation = offerFresh ? "fresh" : plan.conversation;
+    const result = await acpDisable(sessionId, conversation, { context, reason }, offerFresh);
     if (result.ok) return onSwitched();
     if (result.code === "plan_changed") {
       const fresh = await acpTerminalCheck(sessionId);
+      setOfferFresh(false);
       setSwitching(false);
       if (fresh.ok) {
         setError(result.message ?? "What this switch does changed since you checked; review it and confirm again");
@@ -180,6 +183,20 @@ function ToTerminalDialog({
         status: "failed",
         message: fresh.message ?? "Couldn't check whether the conversation carries over.",
       });
+    }
+    if (
+      conversation === "continue" &&
+      result.code === "managed_resume_refused" &&
+      (result.managedResumeCause === "previous_probe_failed" ||
+        result.managedResumeCause === "previous_probe_failed_in_sandbox_transcript")
+    ) {
+      flushSync(() => {
+        setOfferFresh(true);
+        setSwitching(false);
+        setError(result.message ?? "The previous terminal resume probe failed.");
+      });
+      cancelButtonRef.current?.focus();
+      return;
     }
     setSwitching(false);
     setError(result.message ?? "Failed to switch to terminal");
@@ -196,14 +213,16 @@ function ToTerminalDialog({
     document.addEventListener("focusin", onFocusIn);
     return () => document.removeEventListener("focusin", onFocusIn);
   }, []);
-  useConfirmKeys(cancel, handleConfirm, switching || !canConfirm);
+  // Fresh requires activating its button, not the dialog's default Enter shortcut.
+  useConfirmKeys(cancel, handleConfirm, switching || !canConfirm || offerFresh);
 
-  const body =
-    plan?.body ?? (check.status === "failed" ? check.message : "Checking whether the conversation carries over...");
+  const body = offerFresh
+    ? "Start a new conversation in the terminal without deleting the original. This changes the Session's runtime for every client."
+    : (plan?.body ?? (check.status === "failed" ? check.message : "Checking whether the conversation carries over..."));
   return (
     <Frame
       title="Switch to terminal"
-      confirmLabel={plan?.confirmLabel ?? "Switch to terminal"}
+      confirmLabel={offerFresh ? "Fresh" : (plan?.confirmLabel ?? "Switch to terminal")}
       switching={switching}
       confirmDisabled={!canConfirm}
       buttonRef={confirmButtonRef}
