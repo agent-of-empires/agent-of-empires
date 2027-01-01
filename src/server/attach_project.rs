@@ -30,7 +30,8 @@ pub(crate) enum AttachError {
     Unconfirmed,
     /// A turn is in flight.
     TurnInFlight,
-    /// `sandbox.required` refuses the restart, or the global config could not be read.
+    /// `sandbox.required` or the sandbox's store refuses the restart, or the global config
+    /// could not be read.
     SandboxPolicy(anyhow::Error),
     /// Validation, git, or persistence failure from the session-domain half.
     Rejected(anyhow::Error),
@@ -118,6 +119,7 @@ pub(crate) async fn attach_project(
                 ensure_worktree_unshared(storage.storage(), &instance.id, worktree)?;
             }
             plan.check_placement_filesystems()?;
+            plan.ensure_safe_relaunch(&instance)?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
             let original_identity = if restarts {
@@ -134,6 +136,8 @@ pub(crate) async fn attach_project(
         .map_err(|error| {
             if error.is::<crate::session::SessionGone>() {
                 AttachError::NotFound
+            } else if error.is::<crate::session::SandboxStoreLinked>() {
+                AttachError::SandboxPolicy(error)
             } else {
                 AttachError::Rejected(error)
             }
@@ -575,12 +579,23 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn sandbox_required_refuses_an_attachment_that_restarts_a_host_session() {
-        let _home = crate::session::test_support::isolate_app_dir();
+    async fn an_attachment_whose_restart_would_be_refused_keeps_the_worker() {
+        // A host session under `sandbox.required`, or a sandbox whose store the added repo holds.
+        for sandboxed in [false, true] {
+            refuse_attachment(sandboxed).await;
+        }
+    }
+
+    async fn refuse_attachment(sandboxed: bool) {
+        let home = crate::session::test_support::isolate_app_dir();
         let (main, _) = crate::git::test_support::init_repo();
         let (added, _) = crate::git::test_support::init_repo();
         let mut row = crate::session::Instance::new("Host", main.path().to_str().unwrap());
         row.runtime = crate::session::View::Structured;
+        if sandboxed {
+            row.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+            std::os::unix::fs::symlink(added.path(), home.path().join(".claude")).unwrap();
+        }
         support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = support::build_test_app_state(vec![row.clone()]);
         support::refresh_canonical_metadata_for_test(&state).await;
@@ -592,10 +607,134 @@ mod tests {
         let Err(AttachError::SandboxPolicy(error)) = result else {
             panic!("attachment was not refused");
         };
-        assert!(error.is::<crate::session::config::SandboxRequired>());
+        if sandboxed {
+            assert!(error.is::<crate::session::SandboxStoreLinked>());
+        } else {
+            assert!(error.is::<crate::session::config::SandboxRequired>());
+        }
         assert!(state.acp_supervisor.is_running(&row.id).await);
         let stored = crate::session::Storage::open_unwatched("default").unwrap();
         assert!(stored.load().unwrap()[0].workspace_info.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn primary_repo_removing_an_attach_mask_keeps_worker_container_and_checkout() {
+        use crate::session::{Instance, Storage, View, WorktreeInfo};
+        let home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let (_runtime, _) = crate::session::test_support::missing_container_runtime(root.path());
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let old = root.path().join("checkout");
+        crate::git::GitWorktree::new(main.path().into())
+            .unwrap()
+            .create_worktree("feature", &old, true, None)
+            .unwrap();
+        std::fs::write(old.join("uncommitted"), "keep").unwrap();
+        std::fs::create_dir_all(main.path().join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            main.path().join(".agent-of-empires/config.toml"),
+            "[sandbox]\nvolume_ignores = []\n",
+        )
+        .unwrap();
+        std::fs::create_dir(added.path().join("cache")).unwrap();
+        std::os::unix::fs::symlink(added.path().join("cache"), home.path().join(".claude"))
+            .unwrap();
+        crate::session::update_config(|config| {
+            config.sandbox.volume_ignores = vec!["cache".into()];
+        })
+        .unwrap();
+        let mut row = Instance::new("Boxed", old.to_str().unwrap());
+        row.tool = "claude".into();
+        row.runtime = View::Structured;
+        row.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        row.worktree_info = Some(WorktreeInfo {
+            branch: "feature".into(),
+            main_repo_path: main.path().to_str().unwrap().into(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        let pinned = root.path().join("pinned");
+        std::fs::create_dir(&pinned).unwrap();
+        let (pin, calls) =
+            crate::session::test_support::fake_sandbox_pin(&pinned, "kept-container", 0, "");
+        let container = pinned.join("container-exists");
+        std::fs::write(&container, "keep").unwrap();
+        let inspected = serde_json::json!([{
+            "Id": "kept-container",
+            "State": { "Running": true },
+            "Mounts": [{
+                "Type": "bind", "Source": main.path(),
+                "Destination": "/primary", "RW": true
+            }]
+        }]);
+        crate::session::test_support::write_script(
+            &pin.runtime.program,
+            &format!(
+                "printf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n'container inspect') echo '{}' ;;\n'container rm'|rm\\ *) rm -f '{}'; exit 1 ;;\n*) exit 1 ;;\nesac",
+                calls.display(), inspected, container.display()
+            ),
+        );
+        row.sandbox_pin = Some(pin);
+        let planned = crate::session::attach_project::plan(
+            &row,
+            "default",
+            added.path(),
+            ExistingBranch::Refuse,
+        )
+        .unwrap();
+        let workspace = planned.workspace_dir().to_path_buf();
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = support::build_test_app_state(vec![row.clone()]);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        let worker = state.acp_supervisor.test_insert_worker(&row.id).await;
+
+        let result =
+            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        let Err(AttachError::SandboxPolicy(error)) = result else {
+            panic!("attachment was not refused before quiescing");
+        };
+        assert!(
+            error.is::<crate::session::SandboxStoreLinked>(),
+            "{error:#}"
+        );
+        assert!(
+            state
+                .acp_supervisor
+                .is_current_worker_generation(&row.id, worker)
+                .await
+        );
+        assert!(state.acp_supervisor.is_running(&row.id).await);
+        assert_eq!(std::fs::read_to_string(&container).unwrap(), "keep");
+        let runtime_calls = std::fs::read_to_string(calls).unwrap_or_default();
+        assert!(
+            !runtime_calls
+                .lines()
+                .any(|line| line.starts_with("rm ") || line.starts_with("container rm ")),
+            "{runtime_calls}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(old.join("uncommitted")).unwrap(),
+            "keep"
+        );
+        assert!(old.join(".git").exists());
+        assert!(!workspace.exists());
+        assert!(!crate::git::GitWorktree::new(added.path().into())
+            .unwrap()
+            .branch_exists("feature")
+            .unwrap());
+        let stored = Storage::open_unwatched("default")
+            .unwrap()
+            .load()
+            .unwrap()
+            .remove(0);
+        assert_eq!(stored.project_path, row.project_path);
+        assert_eq!(stored.worktree_info, row.worktree_info);
+        assert_eq!(stored.sandbox_pin, row.sandbox_pin);
+        assert_eq!(stored.lifecycle_generation, row.lifecycle_generation);
+        assert!(stored.workspace_info.is_none());
     }
 
     #[tokio::test]

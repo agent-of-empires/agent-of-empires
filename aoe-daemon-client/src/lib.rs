@@ -248,6 +248,13 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             .unwrap_or_else(|| "Sandbox login required; run `aoe sandbox login` on the Daemon host".into()),
         Some(ApiErrorCode::SandboxLoginUnsupported) => rejection_message(body)
             .unwrap_or_else(|| "Sandbox login is unsupported by this runtime; use host_seed or Docker/Podman".into()),
+        // A refused create has already unpacked the body to its message.
+        Some(ApiErrorCode::SandboxStoreLinked) if !body.is_empty() => {
+            rejection_message(body).unwrap_or_else(|| body.into())
+        }
+        Some(ApiErrorCode::SandboxStoreLinked) => {
+            "A symlink on the way to the sandbox's files leads through a folder a sandbox can write".into()
+        }
         Some(ApiErrorCode::SandboxRequired) => rejection_message(body)
             .unwrap_or_else(|| "`sandbox.required` is on, so the session cannot run outside a sandbox".into()),
         Some(ApiErrorCode::SandboxConfigUnreadable) => rejection_message(body)
@@ -331,6 +338,10 @@ fn public_creation_failure(body: &str, local_owner: bool) -> String {
             | "agent_unavailable"
             | "default_agent_unresolved"
     );
+    if !local_owner && failure.error == ApiErrorCode::SandboxStoreLinked.as_str() {
+        // The message names host paths. Without it the code has its own sentence.
+        return String::new();
+    }
     if !public && !local_owner {
         return "Session creation refused; inspect the Daemon log".to_owned();
     }
@@ -1688,6 +1699,7 @@ impl DaemonClient {
                             | ApiErrorCode::StartFailed
                             | ApiErrorCode::SandboxLoginRequired
                             | ApiErrorCode::SandboxLoginUnsupported
+                            | ApiErrorCode::SandboxStoreLinked
                             | ApiErrorCode::BeforeStartHookFailed
                             | ApiErrorCode::WorktreeRestoreFailed
                             | ApiErrorCode::AgentExtensionRefused

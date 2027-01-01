@@ -2082,8 +2082,8 @@ function AppContent({
     // shows; close it once the switch resolves.
     const enabled = await acpEnable(switchViewTarget.sessionId);
     setSwitchViewTarget(null);
-    if (!enabled) {
-      toastBus.handler?.error("Failed to switch to structured view");
+    if (!enabled.ok) {
+      toastBus.handler?.error(enabled.message ?? "Failed to switch to structured view");
       return;
     }
     toastBus.handler?.info("Switched to structured view");

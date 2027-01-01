@@ -2441,9 +2441,16 @@ export interface ViewSwitchResponse {
 
 /** Switch a session into structured view (POST /acp/enable). For a claude
  *  session with a resumable transcript the conversation is carried over; other
- *  agents restart fresh. Resolves with the updated view or null on non-2xx. */
-export async function acpEnable(sessionId: string): Promise<ViewSwitchResponse | null> {
-  return fetchJson<ViewSwitchResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/acp/enable`, { method: "POST" });
+ *  agents restart fresh. */
+export async function acpEnable(sessionId: string): Promise<{ ok: true } | { ok: false; message?: string }> {
+  try {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/enable`, { method: "POST" });
+    if (response.ok) return { ok: true };
+    const text = await response.text();
+    return { ok: false, ...(text && { message: parseApiErrorText(text, response.status) }) };
+  } catch {
+    return { ok: false };
+  }
 }
 
 /** Mirrors `TerminalSwitchReason` in src/acp/protocol.rs. */
@@ -2512,7 +2519,8 @@ export async function acpDisable(
       }),
     });
     if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
-    const message = (await response.text()).trim();
+    const text = (await response.text()).trim();
+    const message = text && parseApiErrorText(text, response.status);
     const code = response.headers.get("AoE-Error-Code");
     const managedResumeCause = response.headers.get("AoE-Managed-Resume-Cause");
     return {

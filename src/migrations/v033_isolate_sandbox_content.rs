@@ -943,6 +943,9 @@ fn live_exposure(id: &str) -> Result<Vec<PathBuf>> {
 thread_local! {
     pub(crate) static EXPOSED_SOURCES: std::cell::RefCell<Option<Vec<PathBuf>>> =
         const { std::cell::RefCell::new(None) };
+    /// What the current runtime answers [`trashed_container_runs`] in test mode.
+    pub(crate) static TRASHED_CONTAINER_RUNS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 fn retain_legacy_original_with(
@@ -1084,7 +1087,11 @@ fn can_prove_mounts(
 /// it against this process's current directory and binds that path, so it is a
 /// host path and can reach the recovery namespace.
 fn extra_volume_host_source(entry: &str) -> Option<PathBuf> {
-    let (source, _) = entry.split_once(':')?;
+    host_source(entry.split_once(':')?.0)
+}
+
+/// [`extra_volume_host_source`] for the source alone.
+pub(crate) fn host_source(source: &str) -> Option<PathBuf> {
     let source = PathBuf::from(source);
     if source.is_absolute() {
         return Some(source);
@@ -1276,20 +1283,22 @@ type ExposureProbe<'a> = dyn Fn(&str) -> Result<Vec<PathBuf>> + 'a;
 struct Exposure {
     /// Declared or live mounts that reach the namespace or cannot be resolved.
     exposed: Vec<String>,
-    /// Live sandboxes whose actual mounts cannot be proven, by id.
-    unproven: Vec<(String, String)>,
+    /// Live sandboxes whose actual mounts cannot be proven, and trashed ones without a running
+    /// container that reach the namespace, by id. These hold back moving an original, but not
+    /// another fresh launch.
+    retirement_only: Vec<(String, String)>,
 }
 
 impl Exposure {
     /// The refusal a caller owes, naming every blocker. A transaction that
-    /// retires content into the namespace is held by any unproven sandbox; one
-    /// that only admits `fresh` is held by that sandbox's own mounts alone.
+    /// retires content into the namespace is held by any unproven or trashed sandbox; one
+    /// that only admits `fresh` counts those for `fresh` itself alone.
     fn refusal(&self, fresh: Option<&str>) -> Option<String> {
         let messages: Vec<_> = self
             .exposed
             .iter()
             .chain(
-                self.unproven
+                self.retirement_only
                     .iter()
                     .filter(|(id, _)| fresh.is_none_or(|fresh| fresh == id))
                     .map(|(_, message)| message),
@@ -1298,6 +1307,203 @@ impl Exposure {
             .collect();
         (!messages.is_empty()).then(|| messages.join("; "))
     }
+}
+
+fn is_trashed(row: &Value) -> bool {
+    row.get("trashed_at").is_some_and(|at| !at.is_null())
+}
+
+/// Whether the container of the trashed session `row` may still run, because the stop on the way
+/// to the trash failed. Asks the runtime it was created on and the current one, which can differ.
+/// A runtime that cannot answer counts as running.
+pub(crate) fn trashed_container_runs(row: &Value) -> bool {
+    use crate::containers::{DockerContainer, Probe};
+    if let Some(pin) = recorded_pin(row) {
+        match pin.and_then(|pin| pin.runtime.container_runs(&pin.container_id)) {
+            Ok(false) => {}
+            Ok(true) => return true,
+            Err(error) => {
+                tracing::warn!(target: "containers.runtime", session = row_id(row), %error, "cannot tell whether a trashed session's container runs");
+                return true;
+            }
+        }
+    }
+    if crate::test_mode::on() {
+        return TRASHED_CONTAINER_RUNS.with(std::cell::Cell::get);
+    }
+    let container = DockerContainer::from_session_id(row_id(row));
+    // Apple Container cannot inspect a container that is gone.
+    !matches!(container.exists(), Ok(false))
+        && !matches!(container.probe_running(), Probe::NotRunning)
+}
+
+/// The runtime and container `row` was last launched on, or `None` when it has no record.
+fn recorded_pin(row: &Value) -> Option<Result<crate::session::SandboxPin>> {
+    let pin = row.get("sandbox_pin").filter(|pin| !pin.is_null())?;
+    Some(serde_json::from_value(pin.clone()).map_err(Into::into))
+}
+
+fn row_id(row: &Value) -> &str {
+    row.get("id").and_then(Value::as_str).unwrap_or_default()
+}
+
+/// The stored session a mount belongs to.
+#[derive(Clone)]
+pub(crate) struct MountOwner {
+    /// Quoted, with its place when the session is not in the list.
+    pub name: String,
+    /// The row of a trashed session, whose mounts count only while its container runs.
+    pub trashed: Option<Value>,
+    /// Whether the runtime of its container keeps a read-only mount read-only.
+    pub read_only_holds: bool,
+}
+
+impl MountOwner {
+    pub fn trashed_container(&self) -> Option<String> {
+        let row = self.trashed.as_ref()?;
+        Some(crate::containers::DockerContainer::generate_name(row_id(
+            row,
+        )))
+    }
+}
+
+/// The folders of its own that AoE mounts writable in the sandbox of `row`: hook status, staged
+/// settings, artifacts and agent stores. Counted even when an `extra_volumes` entry shadows one.
+fn private_folders(
+    row: &Value,
+    id: &str,
+    home: &Path,
+    config: &crate::session::Config,
+) -> Vec<PathBuf> {
+    let tool = row.get("tool").and_then(Value::as_str).unwrap_or_default();
+    let mut folders: Vec<_> = crate::hooks::hook_status_dir(id).into_iter().collect();
+    folders.extend(crate::hooks::declared_sandbox_dir(id).map(|dir| dir.join("config")));
+    folders.extend(crate::session::artifacts::artifact_dir_path(id));
+    match row_roots(row, tool, home, config) {
+        Ok(roots) => folders.extend(roots.into_iter().map(|root| root.path)),
+        Err(error) => {
+            tracing::warn!(target: "session.store", session = %id, %error, "cannot tell which store a sandboxed session mounts");
+        }
+    }
+    folders
+}
+
+/// What one session's sandbox can mount.
+pub(crate) struct SandboxMounts {
+    /// `None` is the session being started.
+    pub owner: Option<MountOwner>,
+    pub session_id: String,
+    /// The runtime and container it was last launched on.
+    pub pin: Option<Result<crate::session::SandboxPin>>,
+    pub mounts: Vec<crate::containers::VolumeMount>,
+}
+
+/// What the sandbox of every stored session can mount. For `own_id`, the session being started,
+/// `own` replaces the mounts of its stored row, except the folders AoE keeps for it.
+pub(crate) fn sandbox_mounts(
+    app: &Path,
+    own_id: Option<&str>,
+    mut own: Vec<crate::containers::VolumeMount>,
+) -> Result<Vec<SandboxMounts>> {
+    use crate::session::config::container_config::sandbox_exposure_mounts;
+    use crate::session::store_links::planned_mounts;
+    let home = dirs::home_dir().context("Could not find home directory")?;
+    let mut mounts = Vec::new();
+    let mut own_pin = None;
+    for (path, registry) in read_registries(app)? {
+        let rows = registry
+            .as_array()
+            .context("session registry must be an array")?;
+        let mut sandboxed = rows
+            .iter()
+            .filter(|row| {
+                row.pointer("/sandbox_info/enabled")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            })
+            .peekable();
+        if sandboxed.peek().is_none() {
+            continue;
+        }
+        let profile = layout::profile_for_registry(app, &path);
+        let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
+        for row in sandboxed {
+            let id = row_id(row);
+            let private = private_folders(row, id, &home, &config)
+                .into_iter()
+                .map(|folder| crate::containers::VolumeMount {
+                    host_path: folder.to_string_lossy().into_owned(),
+                    container_path: String::new(),
+                    read_only: false,
+                });
+            let pin = recorded_pin(row);
+            let read_only_holds = pin.as_ref().is_none_or(|pin| {
+                pin.as_ref()
+                    .is_ok_and(|pin| pin.runtime.supports_read_only_volumes())
+            });
+            if own_id == Some(id) {
+                for mount in &mut own {
+                    mount.read_only &= read_only_holds;
+                }
+                own.extend(private);
+                own_pin = pin;
+                continue;
+            }
+            let Some(project) = row.get("project_path").and_then(Value::as_str) else {
+                continue;
+            };
+            let planned = row
+                .get("workspace_info")
+                .filter(|value| !value.is_null())
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(anyhow::Error::from)
+                .and_then(|workspace| planned_mounts(project, workspace.as_ref(), &config.sandbox));
+            // One session whose project cannot be read must not stop every other launch.
+            let mut planned = planned.or_else(|error| {
+                tracing::warn!(target: "session.store", %error, "using a sandboxed session's project path as its only project mount");
+                let project = crate::containers::VolumeMount {
+                    host_path: project.to_owned(),
+                    container_path: String::new(),
+                    read_only: false,
+                };
+                // Without a container path, no mask can be placed.
+                sandbox_exposure_mounts(vec![project], "", &config.sandbox).map(|mut mounts| {
+                    mounts.retain(|mount| !mount.host_path.is_empty());
+                    mounts
+                })
+            })?;
+            let title = row.get("title").and_then(Value::as_str).unwrap_or(project);
+            let place = if is_trashed(row) {
+                " (in the trash)"
+            } else if row.get("archived_at").is_some_and(|at| !at.is_null()) {
+                " (archived)"
+            } else {
+                ""
+            };
+            planned.extend(private);
+            let owner = MountOwner {
+                name: format!("\"{title}\"{place}"),
+                trashed: is_trashed(row).then(|| row.clone()),
+                read_only_holds,
+            };
+            mounts.push(SandboxMounts {
+                owner: Some(owner),
+                session_id: id.to_owned(),
+                pin,
+                mounts: planned,
+            });
+        }
+    }
+    // First, so that a link the session being started can write is reported as its own.
+    let own = SandboxMounts {
+        owner: None,
+        session_id: own_id.unwrap_or_default().to_owned(),
+        pin: own_pin,
+        mounts: own,
+    };
+    mounts.insert(0, own);
+    Ok(mounts)
 }
 
 /// What keeps the recovery namespace from being proven private. Callers that
@@ -1332,7 +1538,7 @@ fn recovery_exposure(
                 // A mount that cannot be proved clear is not proved clear, but
                 // its declared mounts below are still checked.
                 Err(error) => {
-                    found.unproven.push((id.to_owned(), format!(
+                    found.retirement_only.push((id.to_owned(), format!(
                         "sandbox {id}: cannot prove its mounts stay clear of the isolation recovery namespace ({error}); stop it and retry"
                     )));
                     Vec::new()
@@ -1363,6 +1569,7 @@ fn recovery_exposure(
                         .map(|mount| PathBuf::from(mount.host_path)),
                 );
             }
+            let mut exposed = None;
             for source in sources {
                 let canonical = match canonical_expected_path(&source) {
                     Ok(canonical) => canonical,
@@ -1370,7 +1577,7 @@ fn recovery_exposure(
                     // privacy, and one unanswerable entry must not stop every
                     // other session from moving.
                     Err(error) => {
-                        found.exposed.push(format!(
+                        exposed = Some(format!(
                             "sandbox {id} declares the mount {} that cannot be resolved ({error}); remove it and retry",
                             source.display()
                         ));
@@ -1383,12 +1590,23 @@ fn recovery_exposure(
                         || target.starts_with(&canonical)
                         || canonical.starts_with(target)
                 }) {
-                    found.exposed.push(format!(
+                    exposed = Some(format!(
                         "sandbox {id} exposes the isolation recovery namespace through {}; remove that mount before migrating",
                         source.display()
                     ));
                     break;
                 }
+            }
+            match exposed {
+                Some(message) if is_trashed(row) && !trashed_container_runs(row) => {
+                    found.retirement_only.push((id.to_owned(), message));
+                }
+                Some(message) if is_trashed(row) => found.exposed.push(format!(
+                    "{message} (it is in the trash, but its container {} may still run; stop it in the runtime it was created with)",
+                    crate::containers::DockerContainer::generate_name(id)
+                )),
+                Some(message) => found.exposed.push(message),
+                None => {}
             }
         }
     }
@@ -2698,6 +2916,7 @@ pub(crate) fn admit_fresh_instance(
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
     let config =
         crate::session::config::profile_config::resolve_config(&instance.effective_profile())?;
+    crate::session::store_links::ensure_safe_instance_stores(instance, &config)?;
     ensure_fresh_content(
         &app,
         &home,
@@ -3685,6 +3904,67 @@ mod tests {
         );
     }
 
+    /// A trashed sandbox whose container does not run does not hold back another fresh launch,
+    /// which moves nothing into the recovery namespace. It still holds back moving an original
+    /// there.
+    #[test]
+    #[serial_test::serial]
+    fn a_trashed_exposed_sandbox_holds_only_retirement() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let other = "2222222222222222";
+        let (app, registry, instance, roots) = stopped_original_beside(temporary.path(), &[other]);
+        let probe = |id: &str| {
+            Ok(if id == other {
+                vec![home.clone()]
+            } else {
+                Vec::new()
+            })
+        };
+        let targets = migration_targets(&app, &roots).unwrap();
+        for (trashed, runs) in [(false, false), (true, false), (true, true)] {
+            TRASHED_CONTAINER_RUNS.with(|hook| hook.set(runs));
+            let mut rows: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+            for row in rows.as_array_mut().unwrap() {
+                if trashed && row["id"] == other {
+                    row["trashed_at"] = serde_json::json!("2026-01-01T00:00:00Z");
+                }
+            }
+            fs::write(&registry, serde_json::to_vec(&rows).unwrap()).unwrap();
+            let found = recovery_exposure(&app, &targets, &probe).unwrap();
+            assert!(found.refusal(None).is_some(), "trashed={trashed}");
+            assert_eq!(
+                found.refusal(Some(&instance.id)).is_none(),
+                trashed && !runs,
+                "trashed={trashed} runs={runs}"
+            );
+            assert!(found.refusal(Some(other)).is_some(), "trashed={trashed}");
+        }
+        TRASHED_CONTAINER_RUNS.with(|hook| hook.set(false));
+    }
+
+    /// The runtime setting can change after a container was created.
+    #[test]
+    #[serial_test::serial]
+    fn a_trashed_container_is_asked_for_on_the_runtime_it_was_created_on() {
+        let gone = "No such container: c1";
+        for (answer, current, runs) in [
+            (gone, false, false),
+            (gone, true, true),
+            ("cannot connect", false, true),
+        ] {
+            TRASHED_CONTAINER_RUNS.with(|hook| hook.set(current));
+            let runtime = tempfile::tempdir().unwrap();
+            let (mut pin, _) =
+                crate::session::test_support::fake_sandbox_pin(runtime.path(), "c1", 1, answer);
+            pin.runtime.cwd = runtime.path().join("deleted");
+            let row = serde_json::json!({ "id": "2222222222222222", "sandbox_pin": pin });
+            assert_eq!(trashed_container_runs(&row), runs, "{answer} {current}");
+        }
+        TRASHED_CONTAINER_RUNS.with(|hook| hook.set(false));
+    }
+
     /// A live sandbox whose mounts cannot be proven still holds any transaction
     /// that retires an original into the recovery namespace, and every such
     /// sandbox is named. Fresh admission retires nothing there, so only the
@@ -3976,6 +4256,14 @@ mod tests {
         .unwrap();
         fs::write(root.join("history.jsonl"), b"HOST_IMPORTABLE_HISTORY").unwrap();
         fs::write(root.join("settings.json"), b"{}").unwrap();
+        // The store was certified behind a symlink that is a real folder now, as
+        // `SandboxStoreLinked` advises.
+        let agent = home.join(".claude");
+        fs::rename(&agent, home.join("linked")).unwrap();
+        std::os::unix::fs::symlink("linked", &agent).unwrap();
+        certify_owned_test_root(&app, &instance.id, &root.canonicalize().unwrap()).unwrap();
+        fs::remove_file(&agent).unwrap();
+        fs::rename(home.join("linked"), &agent).unwrap();
         // A link out of the carried tree must not smuggle the retired history back.
         std::os::unix::fs::symlink("../history.jsonl", root.join("projects/leak")).unwrap();
         let mut row = serde_json::to_value(&instance).unwrap();

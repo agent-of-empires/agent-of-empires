@@ -583,6 +583,80 @@ impl AttachPlan {
         &self.workspace_dir
     }
 
+    /// `instance` as its launch after the attach sees it, for a check of that launch.
+    pub fn attached(&self, instance: &super::Instance) -> super::Instance {
+        let primary = match &self.conversion {
+            Conversion::Append { .. } => None,
+            Conversion::MoveIn { primary, .. } | Conversion::WorktreePrimary { primary, .. } => {
+                Some(primary.clone())
+            }
+        };
+        let mut attached = instance.clone();
+        if self.moves_session {
+            attached.project_path = self.workspace_dir.to_string_lossy().into_owned();
+        }
+        attached.workspace_info = Some(attached_workspace(
+            instance,
+            &self.workspace_dir,
+            primary,
+            self.added_repo(),
+        ));
+        attached
+    }
+
+    /// Check the next launch before stopping a worker or preparing any checkout. Its primary
+    /// checkout may not exist yet, but the plan has already identified its settings repository.
+    pub fn ensure_safe_relaunch(&self, instance: &super::Instance) -> Result<()> {
+        if !instance.is_sandboxed() {
+            return Ok(());
+        }
+        let attached = self.attached(instance);
+        let config = super::config::profile_config::resolve_config(&instance.effective_profile())?;
+        let primary = attached
+            .workspace_info
+            .as_ref()
+            .and_then(|workspace| workspace.repos.first())
+            .context("attachment has no primary repository")?;
+        super::store_links::ensure_safe_agent_stores(
+            &attached.tool,
+            Some(&attached.get_tool_command()),
+            &config.session,
+            &attached.id,
+            || {
+                super::store_links::planned_mounts_with_config_source(
+                    &attached.project_path,
+                    attached.workspace_info.as_ref(),
+                    &config.sandbox,
+                    Path::new(&primary.main_repo_path),
+                )
+            },
+        )
+    }
+
+    fn added_repo(&self) -> WorkspaceRepo {
+        let main_repo = self.added_main_repo.to_string_lossy().into_owned();
+        WorkspaceRepo {
+            name: self.added_name.clone(),
+            source_path: main_repo.clone(),
+            branch: self.added_branch.branch.clone(),
+            worktree_path: self.added_worktree.to_string_lossy().into_owned(),
+            main_repo_path: main_repo,
+            managed_by_aoe: true,
+            // True when the branch was already there and the caller opted into
+            // reusing it, so deleting the session leaves the user's branch alone.
+            branch_preexisting: !self.added_branch.create,
+            // Recorded only when aoe forked the branch from this base; an
+            // attach-existing-branch repo has no base of its own.
+            base_branch: self
+                .added_branch
+                .create
+                .then(|| self.added_branch.base.clone())
+                .flatten(),
+            base_branch_override: None,
+            diff_base_generation: 0,
+        }
+    }
+
     /// The session's own worktree, when attaching moves it.
     pub fn moved_worktree(&self) -> Option<&Path> {
         match &self.conversion {
@@ -610,6 +684,8 @@ fn execute_with_intent(
     plan: AttachPlan,
     record_intent: impl FnOnce(PendingAttachMove) -> Result<()>,
 ) -> Result<PreparedAttach> {
+    plan.ensure_safe_relaunch(instance)?;
+    let added_repo = plan.added_repo();
     let AttachPlan {
         conversion,
         workspace_dir,
@@ -811,9 +887,6 @@ fn execute_with_intent(
     }
 
     let repo = WorkspaceRepo {
-        name: repo_name,
-        source_path: main_repo_path.to_string_lossy().to_string(),
-        branch: plan.branch.clone(),
         worktree_path: undo
             .added
             .as_ref()
@@ -821,25 +894,33 @@ fn execute_with_intent(
             .path
             .to_string_lossy()
             .into_owned(),
-        main_repo_path: main_repo_path.to_string_lossy().to_string(),
-        managed_by_aoe: true,
-        // True when the branch was already there and the caller opted into
-        // reusing it, so deleting the session leaves the user's branch alone.
-        branch_preexisting: !plan.create,
-        // Recorded only when aoe forked the branch from this base; an
-        // attach-existing-branch repo has no base of its own.
-        base_branch: plan.create.then(|| plan.base.clone()).flatten(),
-        base_branch_override: None,
-        diff_base_generation: 0,
+        ..added_repo
     };
+    let workspace_info = attached_workspace(instance, &workspace_dir, primary, repo.clone());
 
-    // The repo list the session ends up with: whatever it already had, then the
-    // session's own repo when this converted it, then the new one.
+    Ok(PreparedAttach {
+        outcome: AttachOutcome {
+            repo,
+            warnings,
+            moved_to,
+            workspace_info,
+        },
+        undo,
+    })
+}
+
+/// The workspace a session ends up with: the repos it already had, then its own repo when the
+/// attach converted it, then the new one.
+fn attached_workspace(
+    instance: &super::Instance,
+    workspace_dir: &Path,
+    primary: Option<WorkspaceRepo>,
+    added: WorkspaceRepo,
+) -> WorkspaceInfo {
     let mut repos: Vec<WorkspaceRepo> = instance.all_repos().to_vec();
     repos.extend(primary);
-    repos.push(repo.clone());
-
-    let workspace_info = WorkspaceInfo {
+    repos.push(added);
+    WorkspaceInfo {
         branch: session_branch(instance)
             .map(str::to_string)
             .unwrap_or_else(|| repos[0].branch.clone()),
@@ -851,17 +932,7 @@ fn execute_with_intent(
             .map(|ws| ws.created_at)
             .unwrap_or_else(Timestamp::now),
         cleanup_on_delete: true,
-    };
-
-    Ok(PreparedAttach {
-        outcome: AttachOutcome {
-            repo,
-            warnings,
-            moved_to,
-            workspace_info,
-        },
-        undo,
-    })
+    }
 }
 
 fn reserve_private_directory(parent: &Path, preferred: &Path) -> Result<AnchoredDir> {
@@ -2538,6 +2609,92 @@ mod tests {
     /// workspace it has. Nothing moves, which is the one shape that needs no
     /// stop-and-start, so `moves_session` has to stay false and the recorded
     /// `project_path` has to be left for the caller to keep.
+    #[test]
+    #[serial_test::serial]
+    fn the_check_before_an_attach_sees_the_mounts_of_the_next_launch() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        std::os::unix::fs::symlink(added.path(), home.path().join(".claude")).unwrap();
+        let mut row = Instance::new("Boxed", main.path().to_str().unwrap());
+        row.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        crate::session::ensure_safe_relaunch(&row).unwrap();
+
+        let plan = plan(&row, "default", added.path(), ExistingBranch::Refuse).unwrap();
+        let attached = plan.attached(&row);
+        let refused = crate::session::ensure_safe_relaunch(&attached).unwrap_err();
+        assert!(refused.is::<crate::session::SandboxStoreLinked>());
+
+        // A read-only `extra_volumes` entry replaces the added repo's own mount.
+        let source = added.path().canonicalize().unwrap();
+        let mounts = crate::session::store_links::planned_mounts(
+            &attached.project_path,
+            attached.workspace_info.as_ref(),
+            &Default::default(),
+        )
+        .unwrap();
+        let mount = mounts
+            .iter()
+            .find(|mount| Path::new(&mount.host_path) == source)
+            .unwrap();
+        let entry = format!("{}:{}:ro", mount.host_path, mount.container_path);
+        crate::session::update_config(|config| config.sandbox.extra_volumes = vec![entry]).unwrap();
+        crate::session::ensure_safe_relaunch(&attached).unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn attach_revalidation_uses_the_primary_repository_before_moving_a_checkout() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let (_runtime, _) = crate::session::test_support::missing_container_runtime(root.path());
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let old = root.path().join("checkout");
+        crate::git::GitWorktree::new(main.path().into())
+            .unwrap()
+            .create_worktree("feature", &old, true, None)
+            .unwrap();
+        std::fs::create_dir_all(main.path().join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            main.path().join(".agent-of-empires/config.toml"),
+            "[sandbox]\nvolume_ignores = []\n",
+        )
+        .unwrap();
+        std::fs::create_dir(added.path().join("cache")).unwrap();
+        std::os::unix::fs::symlink(added.path().join("cache"), home.path().join(".claude"))
+            .unwrap();
+        crate::session::update_config(|config| {
+            config.sandbox.volume_ignores = vec!["cache".into()];
+        })
+        .unwrap();
+        let mut row = Instance::new("Boxed", old.to_str().unwrap());
+        row.tool = "claude".into();
+        row.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        row.worktree_info = Some(WorktreeInfo {
+            branch: "feature".into(),
+            main_repo_path: main.path().to_str().unwrap().into(),
+            managed_by_aoe: true,
+            created_at: Timestamp::now(),
+            base_branch: None,
+        });
+        let planned = plan(&row, "default", added.path(), ExistingBranch::Refuse).unwrap();
+        let workspace = planned.workspace_dir().to_path_buf();
+        let error = execute(&row, planned)
+            .err()
+            .expect("attachment must be refused");
+        assert!(
+            error.is::<crate::session::SandboxStoreLinked>(),
+            "{error:#}"
+        );
+        assert!(old.join(".git").exists());
+        assert!(!workspace.exists());
+        assert!(!crate::git::GitWorktree::new(added.path().into())
+            .unwrap()
+            .branch_exists("feature")
+            .unwrap());
+    }
+
     #[test]
     #[serial_test::serial]
     fn appending_to_an_existing_workspace_moves_nothing() {

@@ -273,6 +273,9 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
         SupervisorError::SandboxRequired(required) => {
             return crate::server::api::sandbox_required_response(required)
         }
+        SupervisorError::SandboxStoreLinked(linked) => {
+            return crate::server::api::sandbox_store_linked_response(linked)
+        }
         SupervisorError::SessionGone(_) => return session_not_found(),
         SupervisorError::Acp(_) | SupervisorError::InvalidAgentCommand(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -417,6 +420,9 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     }
     if let Some(unsupported) = error.downcast_ref::<crate::session::SandboxLoginUnsupported>() {
         return crate::server::api::sandbox_login_unsupported_response(unsupported);
+    }
+    if let Some(linked) = error.downcast_ref::<crate::session::SandboxStoreLinked>() {
+        return crate::server::api::sandbox_store_linked_response(linked);
     }
     if let Some(hook) = error.downcast_ref::<crate::session::BeforeStartHookError>() {
         // The hook's own failure, in fixed words; a switch queues nothing.
@@ -768,6 +774,36 @@ mod tests {
         assert_eq!(body["error"], "acp_connection_unavailable");
         assert_eq!(body["unavailability"]["cause"], "ownership_unconfirmed");
         assert!(body["message"].as_str().unwrap().contains("Restart"));
+    }
+
+    #[tokio::test]
+    async fn supervisor_linked_store_refusal_maps_to_the_spawn_conflict() {
+        let linked = crate::session::SandboxStoreLinked(crate::session::LinkedStore {
+            link: "/home/user/parent-store".into(),
+            target: "/home/user/project/claude".into(),
+            folder: "/home/user/project".into(),
+            link_in_folder: false,
+            agent_config_link: false,
+            session: None,
+            trashed_container: None,
+            unverified_container_mask: false,
+        });
+        let message = linked.to_string();
+        let response =
+            supervisor_error_response("spawn failed", &SupervisorError::SandboxStoreLinked(linked));
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "sandbox_store_linked"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"error": "sandbox_store_linked", "message": message})
+        );
     }
 
     /// #4116: a peer can archive or purge the stored row after the handler's memory check; the

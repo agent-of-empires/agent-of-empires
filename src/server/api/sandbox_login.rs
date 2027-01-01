@@ -469,6 +469,11 @@ pub async fn leave_sandbox_login(
 /// The error text is already free of the code, the link and its `state`: the helper builds
 /// it from redacted output.
 fn login_error_response(error: LoginError) -> Response {
+    if let LoginError::Other(cause) = &error {
+        if let Some(linked) = cause.downcast_ref::<crate::session::SandboxStoreLinked>() {
+            return crate::server::api::sandbox_store_linked_response(linked);
+        }
+    }
     let (status, code, message) = match error {
         LoginError::Busy => (
             StatusCode::CONFLICT,

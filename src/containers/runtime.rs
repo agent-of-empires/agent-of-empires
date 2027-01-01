@@ -524,16 +524,24 @@ impl ContainerRuntime {
 
     /// Read actual runtime configuration, not desired create arguments.
     pub(crate) fn inspect_container(&self, name_or_id: &str) -> Result<Option<InspectedContainer>> {
-        let mut command = self.base.command();
+        self.inspect_container_with_command(name_or_id, || self.base.command())
+    }
+
+    pub(crate) fn inspect_container_with_command(
+        &self,
+        name_or_id: &str,
+        mut command: impl FnMut() -> std::process::Command,
+    ) -> Result<Option<InspectedContainer>> {
+        let mut inspect = command();
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
-                command.args(["container", "inspect", name_or_id]);
+                inspect.args(["container", "inspect", name_or_id]);
             }
             RuntimeKind::AppleContainer => {
-                command.args(["inspect", name_or_id]);
+                inspect.args(["inspect", name_or_id]);
             }
         }
-        let output = self.base.probe_output(&mut command)?;
+        let output = self.base.probe_output(&mut inspect)?;
         if !output.status.success() {
             return Err(DockerError::InspectFailed(
                 String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -547,9 +555,9 @@ impl ContainerRuntime {
         };
         if matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
             Self::resolve_docker_volume_mounts(&mut inspected, |name| {
-                let mut command = self.base.command();
-                command.args(["volume", "inspect", name]);
-                let output = self.base.probe_output(&mut command)?;
+                let mut inspect = command();
+                inspect.args(["volume", "inspect", name]);
+                let output = self.base.probe_output(&mut inspect)?;
                 if !output.status.success() {
                     return Err(DockerError::InspectFailed(
                         String::from_utf8_lossy(&output.stderr).trim().to_owned(),

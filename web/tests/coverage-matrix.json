@@ -5187,7 +5187,7 @@
         "web/src/components/SwitchViewDialog.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "The switch dialogs say the conversation continues when it has a saved transcript or can be resumed, otherwise the agent starts fresh. SwitchViewDialog.test.tsx covers the conditional confirmation copy, and that Escape does nothing while the switch is pending and closes the dialog as soon as a failed switch shows its error."
+      "notes": "The switch dialogs say the conversation continues when it has a saved transcript or can be resumed, otherwise the agent starts fresh. An enable refused with sandbox_store_linked (409) shows the Daemon's path and repair advice, closes the confirmation without a success notice, and leaves the terminal's Switch to structured view action available; no enable request is sent before confirmation. SwitchViewDialog.test.tsx covers the conditional confirmation copy, and that Escape does nothing while the switch is pending and closes the dialog as soon as a failed switch shows its error."
     },
     {
       "id": "acp.switch-view-api",

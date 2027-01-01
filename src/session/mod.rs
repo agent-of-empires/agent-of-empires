@@ -50,6 +50,7 @@ pub mod smart_rename;
 pub mod status_change;
 pub mod stop;
 mod storage;
+pub(crate) mod store_links;
 pub mod sync;
 #[cfg(any(test, debug_assertions))]
 pub mod test_support;
@@ -167,6 +168,9 @@ pub use storage::{
     try_acquire_terminal_handoff_driver, with_storages_locked, TerminalHandoffDriver,
 };
 pub use storage::{InvalidSessionMutation, SessionsFileCache};
+pub use store_links::{
+    ensure_safe_relaunch, ensure_safe_relaunch_from, LinkedStore, SandboxStoreLinked,
+};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

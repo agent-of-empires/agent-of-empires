@@ -6,7 +6,7 @@ import type { AgentProfile } from "../../lib/agentProfile";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { writeClipboard } from "../../lib/clipboard";
 import type { AcpWorkerState } from "../../lib/types";
-import type { AdapterUnavailableReason, StartupCause } from "../../lib/acpTypes";
+import { isSandboxFolderCause, type AdapterUnavailableReason, type StartupCause } from "../../lib/acpTypes";
 import { SandboxLoginDialog } from "../SandboxLoginDialog";
 import { splitInstallHint, startupErrorCause, useAdapterInstall } from "./adapterRecovery";
 import { BUTTON_INLINE, BUTTON_SECONDARY_SM } from "../../lib/surfaces";
@@ -260,7 +260,7 @@ export function StartupErrorBanner({
   // The refusal says what to change; the adapter and credentials remediation does not apply.
   const loginUnsupported = cause?.kind === "sandbox_login_unsupported";
   const loginCase = loginRequired || loginUnsupported;
-  const unreadableConfig = cause?.kind === "sandbox_config_unreadable";
+  const folderRefused = isSandboxFolderCause(cause);
   const [info, setInfo] = useState<AgentInstallInfo | null>(null);
   const [infoRequest, setInfoRequest] = useState(0);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -309,9 +309,16 @@ export function StartupErrorBanner({
       unavailableRemediation(cause.adapter, cause.reason, retryAfter, cause.repair)
     ) : cause?.kind === "sandbox_config_unreadable" ? (
       unreadableConfigRemediation(cause.path, retryAfter, cause.repair)
+    ) : cause?.kind === "sandbox_store_linked" ? (
+      <span className="wrap-anywhere">
+        {cause.problem} {cause.fix}
+      </span>
     ) : null;
   const launchRefused =
-    refusalCode === "worker_capacity_full" || refusalCode === "agent_not_allowed" || refusalCode === "sandbox_required";
+    refusalCode === "worker_capacity_full" ||
+    refusalCode === "agent_not_allowed" ||
+    refusalCode === "sandbox_required" ||
+    refusalCode === "sandbox_store_linked";
   const specific = loginCase
     ? null
     : (pinned ??
@@ -373,7 +380,7 @@ export function StartupErrorBanner({
   const errorLine = startupErrorCause(message);
   const firstLine = errorLine.split("\n")[0]!.replace(CLIENT_ERROR_PREFIX, "");
   const changed =
-    retriedError === null || unreadableConfig
+    retriedError === null || folderRefused
       ? null
       : errorLine === startupErrorCause(retriedError)
         ? "Same error as before."

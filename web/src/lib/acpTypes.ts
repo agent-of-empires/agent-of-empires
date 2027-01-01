@@ -767,6 +767,7 @@ export type StartupCause =
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
   | { kind: "sandbox_login_unsupported" }
   | { kind: "sandbox_config_unreadable"; path: string; repair?: string }
+  | { kind: "sandbox_store_linked"; problem: string; fix: string }
   | { kind: "adapter_setup_failed"; adapter: string; repair?: string }
   | { kind: "agent_cli_missing"; agent: string }
   | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string }
@@ -785,11 +786,17 @@ const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
   "sandbox_login_required",
   "sandbox_login_unsupported",
   "sandbox_config_unreadable",
+  "sandbox_store_linked",
   "adapter_setup_failed",
   "agent_cli_missing",
   "adapter_unavailable",
   "auth_required",
 ];
+
+/** A sandbox folder the Daemon refused to use: the user fixes the folder, not the connector. */
+export function isSandboxFolderCause(cause: StartupCause | null | undefined): boolean {
+  return cause?.kind === "sandbox_config_unreadable" || cause?.kind === "sandbox_store_linked";
+}
 
 /** `error` of the 409 a launch held until the sandbox login exists answers with. */
 export const SANDBOX_LOGIN_REQUIRED_CODE = "sandbox_login_required";
@@ -2006,12 +2013,10 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     next.startupError = event.AgentStartupError.message;
     next.startupCause = diagnosed;
     next.startupRefusalCode = undefined;
-    // Missing sign-in still compares Retry errors. Unreadable config can precede the Retry's HTTP error.
+    // Missing sign-in still compares Retry errors. A refused sandbox folder can precede the Retry's HTTP error.
     const comparable = !diagnosed || diagnosed.kind === "auth_required";
     const retried =
-      diagnosed?.kind === "sandbox_config_unreadable" || (state.restartInFlight && comparable)
-        ? state.retriedError
-        : null;
+      isSandboxFolderCause(diagnosed) || (state.restartInFlight && comparable) ? state.retriedError : null;
     endRestart(next);
     next.retriedError = retried;
     next.restartFailedStart = state.restartInFlight && state.retriedError === null;

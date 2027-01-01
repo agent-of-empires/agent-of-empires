@@ -6876,6 +6876,16 @@ fn public_create_session_error_forwards_typed_causes_as_fixed_templates() {
             .unwrap_err()
     };
     let generic = ("create_failed", "Failed to create session".to_string());
+    let linked = crate::session::SandboxStoreLinked(crate::session::LinkedStore {
+        link: "/home/u/.claude".into(),
+        target: "/home/u/dotfiles/claude".into(),
+        link_in_folder: false,
+        agent_config_link: true,
+        session: None,
+        trashed_container: None,
+        unverified_container_mask: false,
+        folder: "/home/u/dotfiles".into(),
+    });
     let rows: Vec<(&str, anyhow::Error, (&str, String))> = vec![
         (
             "repo hook exit code",
@@ -6917,6 +6927,11 @@ fn public_create_session_error_forwards_typed_causes_as_fixed_templates() {
                 "hook_failed",
                 "An on_create hook exited with code 6.".into(),
             ),
+        ),
+        (
+            "store behind a symlink a sandbox can redirect",
+            linked.clone().into(),
+            ("sandbox_store_linked", linked.to_string()),
         ),
         (
             "runtime not installed",
@@ -7153,6 +7168,12 @@ fn public_create_session_error_forwards_typed_causes_as_fixed_templates() {
         assert_eq!(got, expected, "{label}");
     }
 
+    let stage = crate::server::create_progress::CreateStage::StartingContainer;
+    let refused = create_failure_response(create_failure(&linked.into(), stage, "ref").unwrap());
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let code = &refused.headers()[crate::daemon::ERROR_CODE_HEADER];
+    assert_eq!(code, "sandbox_store_linked");
+
     // Direct responses and replayed failures share the same message cap.
     for (long, code) in [
         (
@@ -7184,6 +7205,53 @@ fn public_create_session_error_forwards_typed_causes_as_fixed_templates() {
         let registry = crate::server::create_progress::CreateProgressRegistry::default();
         registry.record_failure("long", failure.clone());
         assert_eq!(registry.recent_failure("long").unwrap(), failure);
+    }
+}
+
+/// The user fixes the link and sends the same create again, with or without a create hook.
+#[tokio::test]
+async fn a_linked_store_refusal_is_not_replayed() {
+    let linked = crate::session::SandboxStoreLinked(crate::session::LinkedStore {
+        link: "/home/u/.claude".into(),
+        target: "/home/u/dotfiles/claude".into(),
+        link_in_folder: false,
+        agent_config_link: true,
+        session: None,
+        trashed_container: None,
+        unverified_container_mask: false,
+        folder: "/home/u/dotfiles".into(),
+    });
+    // Container setup, and with it the check, runs inside the on_create hooks.
+    let in_hook = || anyhow::Error::new(CreateHookFailed::new(linked.clone().into(), None, true));
+    assert!(local_create_hook_error_response(&in_hook(), true).is_none());
+    let stage = crate::server::create_progress::CreateStage::StartingContainer;
+    let failure = create_failure(&in_hook(), stage, "ref").unwrap();
+    assert_eq!(failure.status, StatusCode::CONFLICT);
+    let registry = crate::server::create_progress::CreateProgressRegistry::default();
+    let left_behind = in_hook().context(crate::server::session_spawn::RollbackUnconfirmed);
+    for (key, error, replayed) in [
+        ("linked", linked.clone().into(), None),
+        ("in a hook", in_hook(), None),
+        ("left behind", left_behind, Some("sandbox_store_linked")),
+        (
+            "cancelled and left behind",
+            anyhow::Error::new(crate::server::session_service::CreationCancelled)
+                .context(crate::server::session_spawn::RollbackUnconfirmed),
+            Some("creation_cancelled"),
+        ),
+        (
+            "sandbox now required and left behind",
+            anyhow::Error::new(crate::session::config::SandboxRequired)
+                .context(crate::server::session_spawn::RollbackUnconfirmed),
+            Some("sandbox_required"),
+        ),
+        ("other", anyhow::anyhow!("boom"), Some("create_failed")),
+    ] {
+        let create = async { Err::<(), _>(error) };
+        let progress = Default::default();
+        _ = create::run_create_task(create, &registry, &progress, Some(key), "ref").await;
+        let code = registry.recent_failure(key).map(|failure| failure.code);
+        assert_eq!(code, replayed, "{key}");
     }
 }
 
@@ -7436,7 +7504,7 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
         // that leaves the cwd in place must not interrupt it. The quiesce runs
         // before the git edit, so the assertion holds even though the edit then
         // fails on a fixture with no real worktree to move.
-        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::test_support::isolate_app_dir();
 
         struct Case {
             id: &'static str,
@@ -7444,6 +7512,9 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
             new_title: &'static str,
             // Whether the new title's slug relocates the worktree directory.
             moves_cwd: bool,
+            // Whether the sandbox store leads to where the worktree goes.
+            linked: bool,
+            worker: bool,
         }
         // The cwd-stable row's slug ("my-session") equals the existing leaf, so
         // the edit is a no-op move; the cwd-moving row's slug differs, forcing
@@ -7454,18 +7525,40 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
                 leaf: "my-session",
                 new_title: "My Session!",
                 moves_cwd: false,
+                linked: false,
+                worker: true,
             },
             Case {
                 id: "quiesce-cwd-moving",
                 leaf: "old-leaf",
                 new_title: "A Brand New Name",
                 moves_cwd: true,
+                linked: false,
+                worker: true,
+            },
+            Case {
+                id: "quiesce-linked-store",
+                leaf: "old-leaf",
+                new_title: "A Brand New Name",
+                moves_cwd: true,
+                linked: true,
+                worker: true,
+            },
+            // Nothing would restart, so the next launch shows the reason instead.
+            Case {
+                id: "stopped-linked-store",
+                leaf: "old-leaf",
+                new_title: "A Brand New Name",
+                moves_cwd: true,
+                linked: true,
+                worker: false,
             },
         ];
 
         for case in cases {
             let paths = tempfile::tempdir().unwrap();
             let project_path = paths.path().join(case.leaf);
+            std::fs::create_dir(&project_path).unwrap();
             let mut inst = Instance::new(
                 "Original title",
                 project_path.to_str().expect("UTF-8 temp path"),
@@ -7476,6 +7569,12 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
             // misses and quiesce closes.
             inst.status = Status::Idle;
             inst.runtime = crate::session::View::Structured;
+            if case.linked {
+                inst.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+                let target = paths.path().join("a-brand-new-name");
+                _ = std::fs::remove_file(app_dir.path().join(".claude"));
+                std::os::unix::fs::symlink(target, app_dir.path().join(".claude")).unwrap();
+            }
             inst.worktree_info = Some(worktree(
                 case.leaf,
                 paths
@@ -7487,10 +7586,12 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
             ));
 
             let (_storage, state) = build_rename_test_state(vec![inst.clone()], vec![inst]);
-            state.acp_supervisor.test_insert_worker(case.id).await;
+            if case.worker {
+                state.acp_supervisor.test_insert_worker(case.id).await;
+            }
 
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            _ = rename_session(
+            let response = rename_session(
                 State(state.clone()),
                 Path(case.id.to_string()),
                 Default::default(),
@@ -7504,10 +7605,15 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
             )
             .await
             .into_response();
+            let refused = response
+                .headers()
+                .get(crate::daemon::ERROR_CODE_HEADER)
+                .is_some_and(|code| code == "sandbox_store_linked");
+            assert_eq!(refused, case.linked && case.worker, "{}", case.id);
 
             assert_eq!(
                 state.acp_supervisor.is_running(case.id).await,
-                !case.moves_cwd,
+                case.worker && (!case.moves_cwd || case.linked),
                 "{}: worker should be {} for moves_cwd={}",
                 case.id,
                 if case.moves_cwd {
@@ -10407,6 +10513,119 @@ async fn cli_tied_rename_refuses_occupied_path_without_retiring_the_worker() -> 
     assert!(state.acp_supervisor.is_running(&row.id).await);
     assert_eq!(std::fs::read(storage.sessions_path())?, before);
     assert_eq!(checkout.head()?.shorthand()?, "old");
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn linked_worktree_rename_projects_mounts_before_retiring_the_worker() -> anyhow::Result<()> {
+    let home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(true);
+    let root = tempfile::tempdir()?;
+    let (checkout, mut row) = explicit_branch_fixture(root.path())?;
+    let main = std::path::PathBuf::from(&row.worktree_info.as_ref().unwrap().main_repo_path);
+    let parent = root.path().canonicalize()?.join("worktrees");
+    std::fs::create_dir(&parent)?;
+    let source = parent.join("fixed");
+    crate::git::GitWorktree::new(main)?.move_worktree(checkout.workdir().unwrap(), &source)?;
+    row.project_path = source.to_str().unwrap().into();
+    row.status = Status::Idle;
+    row.runtime = crate::session::View::Structured;
+    row.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+    let destination = parent.join("new-title");
+    std::os::unix::fs::symlink(&destination, home.path().join(".claude"))?;
+    crate::session::update_config(|config| {
+        // This replaces the nonexistent-path fallback, not the linked-worktree mount.
+        config.sandbox.extra_volumes = vec!["cache:/workspace/new-title".into()];
+    })?;
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    state.acp_supervisor.test_insert_worker(&row.id).await;
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let before = std::fs::read(storage.sessions_path())?;
+    let response = rename_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        Default::default(),
+        Ok(Json(RenameSessionBody {
+            title: Some("New title".into()),
+            group: None,
+            profile: None,
+            rename_branch: false,
+            cli: None,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_store_linked"
+    );
+    assert!(state.acp_supervisor.is_running(&row.id).await);
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert!(source.is_dir());
+    assert!(!destination.exists());
+    assert_eq!(git2::Repository::open(&source)?.head()?.shorthand()?, "old");
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn inside_repo_rename_does_not_trust_a_disappearing_glob_mask() -> anyhow::Result<()> {
+    let home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(true);
+    let root = tempfile::tempdir()?;
+    let (_runtime, _) = crate::session::test_support::missing_container_runtime(root.path());
+    let (checkout, mut row) = explicit_branch_fixture(root.path())?;
+    let main = std::path::PathBuf::from(&row.worktree_info.as_ref().unwrap().main_repo_path)
+        .canonicalize()?;
+    let source = main.join("fixed-cache");
+    crate::git::GitWorktree::new(main.clone())?
+        .move_worktree(checkout.workdir().unwrap(), &source)?;
+    row.project_path = source.to_str().unwrap().into();
+    row.status = Status::Idle;
+    row.runtime = crate::session::View::Structured;
+    row.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+    let destination = main.join("new-title");
+    std::os::unix::fs::symlink(&source, home.path().join(".claude"))?;
+    crate::session::update_config(|config| {
+        // The current directory matches, but the future layout has no directory at this
+        // name. A mask inferred from it cannot establish protection after the move.
+        config.sandbox.volume_ignores = vec!["fixed-*".into()];
+    })?;
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    state.acp_supervisor.test_insert_worker(&row.id).await;
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let before = std::fs::read(storage.sessions_path())?;
+    let gitfile = std::fs::read(source.join(".git"))?;
+    let uncommitted = std::fs::read(source.join("uncommitted"))?;
+    let response = rename_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        Default::default(),
+        Ok(Json(RenameSessionBody {
+            title: Some("New title".into()),
+            group: None,
+            profile: None,
+            rename_branch: false,
+            cli: None,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_store_linked"
+    );
+    assert!(state.acp_supervisor.is_running(&row.id).await);
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert!(source.is_dir());
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read(source.join(".git"))?, gitfile);
+    assert_eq!(std::fs::read(source.join("uncommitted"))?, uncommitted);
+    assert_eq!(std::fs::read_link(home.path().join(".claude"))?, source);
+    assert_eq!(git2::Repository::open(&source)?.head()?.shorthand()?, "old");
     Ok(())
 }
 
@@ -13479,80 +13698,460 @@ async fn a_create_without_setup_keeps_the_session_and_tags_it() {
 /// too. Each distinct cancelled key also occupies one of the registry's
 /// `MAX_FAILURES` slots for a whole `FAILURE_TTL`, and when those run out every
 /// keyed create is refused with `create_failures_full`, including the TUI's,
-/// which has no way to release one.
+/// which has no way to release one. One whose rollback is not confirmed is kept,
+/// and replays the answer its own request got.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_cancelled_create_does_not_freeze_its_idempotency_key() {
     use crate::server::test_support as support;
-    let _home = crate::session::test_support::isolate_app_dir();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
-    crate::session::config::update_app_state(|state| {
-        state.has_acknowledged_agent_hooks = true;
-    })
-    .expect("acknowledge the agent hook paths");
-    // The refused create rolls its row back through the purge-owner registry,
-    // which a fresh app dir has not initialized, and the retry would then find
-    // that half-created row instead of running again.
-    crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-    support::seed_instances_on_disk_for_test("test", Vec::new());
-    let (launcher, _launches) = support::counting_failing_launcher();
-    let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
-    support::refresh_canonical_metadata_for_test(&state).await;
-    let gate = tempfile::tempdir().unwrap();
-    let (started, release) = (gate.path().join("started"), gate.path().join("release"));
-    let hook = format!(
-        ": > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done",
-        started.display(),
-        release.display()
-    );
-    let project = project_with_on_create_hooks(&[hook.as_str()]);
-    let mut body = serde_json::json!({
-        "title": "cancelled-create", "path": project.path(), "tool": "claude",
-        "view": "structured", "profile": "test", "trust_hooks": true,
-        "trust_review": reviewed_creation_trust("test", project.path()),
-        "idempotency_key": "cancelled-create",
-    });
-    body["path"] = serde_json::to_value(project.path()).unwrap();
+    for rolled_back in [true, false] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .expect("acknowledge the agent hook paths");
+        // The rollback goes through the purge-owner registry, which a fresh app
+        // dir has not initialized, so without this it leaves the row behind.
+        if rolled_back {
+            crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+        }
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+        support::seed_instances_on_disk_for_test("test", Vec::new());
+        let (launcher, _launches) = support::counting_failing_launcher();
+        let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        let gate = tempfile::tempdir().unwrap();
+        let (started, release) = (gate.path().join("started"), gate.path().join("release"));
+        let hook = format!(
+            ": > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done",
+            started.display(),
+            release.display()
+        );
+        let project = project_with_on_create_hooks(&[hook.as_str()]);
+        let body = serde_json::json!({
+            "title": "cancelled-create", "path": project.path(), "tool": "claude",
+            "view": "structured", "profile": "test", "trust_hooks": true,
+            "trust_review": reviewed_creation_trust("test", project.path()),
+            "idempotency_key": "cancelled-create",
+        });
 
-    let create = tokio::spawn({
-        let (state, body) = (state.clone(), body.clone());
-        async move { post_create_raw(&state, body).await }
-    });
-    wait_for("the on_create hook to start", || started.exists()).await;
+        let create = tokio::spawn({
+            let (state, body) = (state.clone(), body.clone());
+            async move { post_create_raw(&state, body).await }
+        });
+        wait_for("the on_create hook to start", || started.exists()).await;
 
-    // The reservation is published before provisioning, and the hook running
-    // means the creation is registered, so its id addresses a live entry.
-    let reserved = {
-        let instances = state.instances.read().await;
-        instances
+        // The reservation is published before provisioning, and the hook running
+        // means the creation is registered, so its id addresses a live entry.
+        let reserved = {
+            let instances = state.instances.read().await;
+            instances
+                .iter()
+                .find(|row| row.idempotency_key.as_deref() == Some("cancelled-create"))
+                .map(|row| row.id.clone())
+                .expect("a reserved row carries the create's idempotency key")
+        };
+        assert!(
+            state.session_service.cancel_creation(&reserved),
+            "the in-flight creation must be cancellable"
+        );
+        std::fs::write(&release, "").unwrap();
+        let first = create.await.unwrap();
+        let (status, code, body_json) = &first;
+        assert_eq!(*status, axum::http::StatusCode::CONFLICT, "{body_json}");
+        assert_eq!(code.as_deref(), Some("creation_cancelled"), "{body_json}");
+
+        if rolled_back {
+            assert!(
+                support::load_instances_from_disk_for_test("test").is_empty(),
+                "cancelled creation rollback must remove its row before the key can be retried"
+            );
+            let (again, session) = post_create(&state, body).await;
+            assert_eq!(again, axum::http::StatusCode::CREATED, "{again} {session}");
+            assert!(
+                state
+                    .create_progress
+                    .recent_failure("cancelled-create")
+                    .is_none(),
+                "a cancelled create must not occupy a replay slot"
+            );
+        } else {
+            let message = body_json["message"].as_str().unwrap();
+            assert!(message.contains("not confirmed"), "{message}");
+            assert!(
+                state
+                    .instances
+                    .read()
+                    .await
+                    .iter()
+                    .any(|row| row.id == reserved),
+                "the row must survive for this case to mean anything"
+            );
+            assert_eq!(post_create_raw(&state, body).await, first);
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn hook_storage_create_response(
+    state: &std::sync::Arc<AppState>,
+    body: serde_json::Value,
+    local_owner: bool,
+) -> (StatusCode, Option<String>, axum::body::Bytes) {
+    let response = create_session(
+        State(state.clone()),
+        axum::extract::Query(CreateSessionQuery { wait: None }),
+        None,
+        local_owner.then_some(axum::Extension(
+            crate::server::principal::Principal::LocalPeer {
+                uid: nix::unistd::geteuid().as_raw(),
+            },
+        )),
+        None,
+        axum::http::HeaderMap::new(),
+        Ok(Json(serde_json::from_value(body).unwrap())),
+    )
+    .await
+    .into_response();
+    let status = response.status();
+    let code = response
+        .headers()
+        .get(crate::daemon::ERROR_CODE_HEADER)
+        .map(|code| code.to_str().unwrap().to_owned());
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, code, bytes)
+}
+
+/// The store fails inside run_create_hooks' container preparation, not at the
+/// later creation commit. CreateHookFailed holds that cause outside source().
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn unavailable_storage_during_hook_container_preparation_replays_its_typed_outcome() {
+    use crate::server::test_support as support;
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::time::Duration;
+
+    for local_owner in [false, true] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        crate::session::purge_owners::initialize(&app).unwrap();
+        crate::tmux::tool_retirement::initialize(&app).unwrap();
+        support::seed_instances_on_disk_for_test("test", Vec::new());
+        let (launcher, launches) = support::counting_failing_launcher();
+        let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+
+        let runtime = tempfile::tempdir().unwrap();
+        let ready_path = runtime.path().join("ready");
+        let release_path = runtime.path().join("release");
+        for path in [&ready_path, &release_path] {
+            nix::unistd::mkfifo(path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        }
+        // Both FIFOs have an owner before spawning the CLI. Readiness is an
+        // actual CLI write, not a timer or filesystem polling loop.
+        let open_fifo = |path: &std::path::Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap()
+        };
+        // SAFETY: AsyncFd owns this nonblocking File; nothing closes or replaces its fd.
+        let ready = unsafe { tokio::io::unix::AsyncFd::register(open_fifo(&ready_path)) }.unwrap();
+        struct ReleasePreparation(std::fs::File);
+        impl Drop for ReleasePreparation {
+            fn drop(&mut self) {
+                // Also unblock the real CLI if an assertion fails before release.
+                _ = self.0.write_all(b"continue\n");
+            }
+        }
+        let release = ReleasePreparation(open_fifo(&release_path));
+        let calls = runtime.path().join("calls");
+        let script = format!(
+            r#"printf '%s\n' "$*" >> '{calls}'
+case "$*" in
+    --version|info|'system status') exit 0 ;;
+    'container inspect '*|'logs '*) echo 'Error: No such container' >&2; exit 1 ;;
+    'image inspect w79-hook-storage:latest')
+        printf 'ready\n' > '{ready}'
+        read answer < '{release}'
+        exit 0 ;;
+esac
+exit 1"#,
+            calls = calls.display(),
+            ready = ready_path.display(),
+            release = release_path.display(),
+        );
+        for name in ["docker", "podman", "container"] {
+            crate::session::test_support::write_script(&runtime.path().join(name), &script);
+        }
+        let _runtime_path = crate::session::test_support::path_prepended(runtime.path());
+        let project = project_with_on_create_hooks(&["printf on-create-must-not-run"]);
+        let body = serde_json::json!({
+            "title": "hook-storage-unconfirmed", "path": project.path(), "tool": "claude",
+            "view": "structured", "profile": "test", "sandbox": true,
+            "sandbox_image": "w79-hook-storage:latest", "trust_hooks": true,
+            "trust_review": reviewed_creation_trust("test", project.path()),
+            "idempotency_key": "hook-storage-unconfirmed",
+        });
+        let mut request = tokio::spawn({
+            let (state, body) = (state.clone(), body.clone());
+            async move { hook_storage_create_response(&state, body, local_owner).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                () = async {
+                    loop {
+                        let mut readiness = ready.readable().await.unwrap();
+                        match readiness.try_io(|fd| {
+                            let mut byte = [0];
+                            let mut file = fd.get_ref();
+                            file.read(&mut byte)
+                        }) {
+                            Ok(Ok(1)) => break,
+                            Ok(Ok(n)) => panic!("expected a CLI readiness byte, got {n}"),
+                            Ok(Err(error)) => panic!("read CLI readiness: {error}"),
+                            Err(_) => continue,
+                        }
+                    }
+                } => {},
+                response = &mut request => panic!("create returned before container preparation: {response:?}"),
+            }
+        })
+        .await
+        .expect("the real runtime reaches on_create container preparation");
+
+        let storage = Storage::open_unwatched("test").unwrap();
+        let rows = storage.load().unwrap();
+        let row = rows
             .iter()
-            .find(|row| row.idempotency_key.as_deref() == Some("cancelled-create"))
-            .map(|row| row.id.clone())
-            .expect("a reserved row carries the create's idempotency key")
-    };
-    assert!(
-        state.session_service.cancel_creation(&reserved),
-        "the in-flight creation must be cancellable"
-    );
-    std::fs::write(&release, "").unwrap();
-    let (status, code, body_json) = create.await.unwrap();
-    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body_json}");
-    assert_eq!(code.as_deref(), Some("creation_cancelled"), "{body_json}");
-    assert!(
-        support::load_instances_from_disk_for_test("test").is_empty(),
-        "cancelled creation rollback must remove its row before the key can be retried"
-    );
-
-    let (again, session) = post_create(&state, body).await;
-    assert_eq!(again, axum::http::StatusCode::CREATED, "{again} {session}");
-    assert!(
-        state
+            .find(|row| row.idempotency_key.as_deref() == Some("hook-storage-unconfirmed"))
+            .expect("container preparation has a durable creation reservation");
+        assert_eq!(row.status, Status::Creating);
+        assert!(row.lifecycle_reservation.is_some());
+        let id = row.id.clone();
+        let original = std::fs::read(storage.sessions_path()).unwrap();
+        // A corrupt JSON file alone would not fail check_available for a create:
+        // its checkpoint verifies the bound profile directory. Move that actual
+        // directory away while the CLI is parked, making the real store unavailable.
+        let profile_dir = storage.sessions_path().parent().unwrap();
+        let displaced = runtime.path().join("displaced-profile");
+        std::fs::rename(profile_dir, &displaced).unwrap();
+        std::fs::create_dir(profile_dir).unwrap();
+        drop(release);
+        let first = tokio::time::timeout(Duration::from_secs(10), request)
+            .await
+            .expect("the failed container preparation settles")
+            .unwrap();
+        assert_eq!(first.0, StatusCode::SERVICE_UNAVAILABLE, "{:?}", first);
+        assert_eq!(first.1.as_deref(), Some("outcome_unconfirmed"));
+        let response: serde_json::Value = serde_json::from_slice(&first.2).unwrap();
+        assert_eq!(response["error"], "outcome_unconfirmed");
+        assert_eq!(response["stage"], "starting_container");
+        assert!(response["message"]
+            .as_str()
+            .unwrap()
+            .contains("cleanup was not confirmed"));
+        assert!(response["reference"]
+            .as_str()
+            .is_some_and(|reference| !reference.is_empty()));
+        assert!(!String::from_utf8_lossy(&first.2).contains(&app.display().to_string()));
+        assert!(!String::from_utf8_lossy(&first.2).contains("on_create hook failed"));
+        assert!(state.instances.read().await.iter().any(|row| row.id == id));
+        assert_eq!(
+            *state.canonical_health.read().await,
+            crate::daemon::RuntimeHealth::Degraded {
+                code: crate::daemon::ReloadFailureCode::ProfileData,
+                profiles: vec!["test".into()],
+            }
+        );
+        let retained = state
             .create_progress
-            .recent_failure("cancelled-create")
-            .is_none(),
-        "a cancelled create must not occupy a replay slot"
-    );
+            .recent_failure("hook-storage-unconfirmed")
+            .expect("unconfirmed cleanup retains the typed failure");
+        assert_eq!(retained.code, "outcome_unconfirmed");
+        assert_eq!(retained.status, first.0);
+        assert_eq!(retained.reference, response["reference"].as_str().unwrap());
+        let calls_before_retry = std::fs::read(&calls).unwrap();
+        let runtime_calls = String::from_utf8_lossy(&calls_before_retry);
+        assert!(runtime_calls
+            .lines()
+            .any(|line| line == "image inspect w79-hook-storage:latest"));
+        assert!(
+            !runtime_calls.lines().any(|line| {
+                line.starts_with("exec ") || line.starts_with("create ") || line.starts_with("run ")
+            }),
+            "{runtime_calls}"
+        );
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            hook_storage_create_response(&state, body, local_owner).await,
+            first,
+            "local_owner={local_owner}: same-key retry must replay status, code, body and reference"
+        );
+        assert_eq!(std::fs::read(&calls).unwrap(), calls_before_retry);
+        assert_eq!(
+            std::fs::read(displaced.join("sessions.json")).unwrap(),
+            original
+        );
+        assert!(!storage.sessions_path().exists());
+    }
+}
+
+/// Confirmed rollback stays retryable; this complements the real unavailable
+/// store probe above, whose deliberately displaced profile prevents rollback.
+#[tokio::test]
+async fn a_hook_preparation_storage_refusal_with_confirmed_rollback_is_not_replayed() {
+    use crate::server::create_progress::{CreateProgress, CreateProgressRegistry, CreateStage};
+    let failures = CreateProgressRegistry::default();
+    let progress = CreateProgress::default();
+    progress.set_stage(CreateStage::StartingContainer);
+    let error = create::run_create_task(
+        async {
+            Err::<(), _>(anyhow::Error::new(CreateHookFailed::new(
+                anyhow::anyhow!("private-store-path")
+                    .context(crate::session::NativeStoreUnavailable),
+                Some("private-hook-origin"),
+                false,
+            )))
+        },
+        &failures,
+        &progress,
+        Some("confirmed-hook-storage"),
+        "hook-storage-reference",
+    )
+    .await
+    .unwrap_err();
+    assert!(create_failure(&error, progress.stage(), "hook-storage-reference").is_none());
+    assert!(failures.recent_failure("confirmed-hook-storage").is_none());
+    for local_owner in [false, true] {
+        assert!(local_create_hook_error_response(&error, local_owner).is_none());
+    }
+}
+
+/// A storage failure after reservation must replay the original typed unavailable
+/// outcome, not reinterpret the retained row or turn the failure into a 400.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_storage_failure_with_unconfirmed_rollback_replays_its_typed_outcome() {
+    use crate::server::test_support as support;
+    for with_hook in [false, true] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .expect("acknowledge the agent hook paths");
+        let app = crate::session::get_app_dir().unwrap();
+        crate::session::purge_owners::initialize(&app).unwrap();
+        crate::tmux::tool_retirement::initialize(&app).unwrap();
+        support::seed_instances_on_disk_for_test("test", Vec::new());
+        let (launcher, launches) = support::counting_failing_launcher();
+        let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        let marker = tempfile::tempdir().unwrap();
+        let calls = marker.path().join("calls");
+        let hook = format!("echo ran >> '{}'", calls.display());
+        let project = if with_hook {
+            project_with_on_create_hooks(&[hook.as_str()])
+        } else {
+            tempfile::tempdir().unwrap()
+        };
+        let mut body = serde_json::json!({
+            "title": "storage-unconfirmed", "path": project.path(), "tool": "claude",
+            "view": "structured", "profile": "test", "idempotency_key": "storage-unconfirmed",
+        });
+        if with_hook {
+            body["trust_hooks"] = true.into();
+            body["trust_review"] =
+                serde_json::to_value(reviewed_creation_trust("test", project.path())).unwrap();
+        }
+        let mut commits = state.session_service.arm_creation_commit();
+        let mut request = tokio::spawn({
+            let (state, body) = (state.clone(), body.clone());
+            async move { post_create_raw(&state, body).await }
+        });
+        let (id, release) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                commit = commits.recv() => commit.expect("creation commit gate is open"),
+                response = &mut request => panic!("create returned before finalization: {response:?}"),
+            }
+        })
+        .await
+        .expect("creation reaches its final commit");
+        let storage = Storage::open_unwatched("test").unwrap();
+        let reserved = storage.load().unwrap();
+        let row = reserved.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.status, Status::Creating);
+        assert_eq!(row.idempotency_key.as_deref(), Some("storage-unconfirmed"));
+        assert!(row.lifecycle_reservation.is_some());
+        if with_hook {
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "ran\n");
+        }
+
+        // The reservation and setup are complete. Damage the real store before
+        // finalization reads it again; even initialized rollback ownership cannot
+        // remove the reserved row from this unreadable store.
+        let damaged = b"not session JSON";
+        std::fs::write(storage.sessions_path(), damaged).unwrap();
+        release.send(()).unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), request)
+            .await
+            .expect("failed creation settles")
+            .unwrap();
+        let (status, code, response) = &first;
+        assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+        assert_eq!(code.as_deref(), Some("outcome_unconfirmed"), "{response}");
+        assert_eq!(response["error"], "outcome_unconfirmed");
+        assert!(response["message"]
+            .as_str()
+            .unwrap()
+            .contains("cleanup was not confirmed"));
+        assert_eq!(response["stage"], "starting");
+        assert!(response["reference"]
+            .as_str()
+            .is_some_and(|reference| !reference.is_empty()));
+        assert_eq!(
+            *state.canonical_health.read().await,
+            crate::daemon::RuntimeHealth::Degraded {
+                code: crate::daemon::ReloadFailureCode::ProfileData,
+                profiles: vec!["test".into()],
+            }
+        );
+        assert!(state.instances.read().await.iter().any(|row| row.id == id));
+        let failure = state
+            .create_progress
+            .recent_failure("storage-unconfirmed")
+            .expect("unconfirmed rollback must retain its replay result");
+        assert_eq!(failure.status, *status);
+        assert_eq!(failure.code, "outcome_unconfirmed");
+        assert_eq!(failure.reference, response["reference"].as_str().unwrap());
+
+        // Retry while storage is still degraded, with exactly the same body/key.
+        // Header, body, stage and original request reference must all survive.
+        assert_eq!(post_create_raw(&state, body).await, first);
+        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), damaged);
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        if with_hook {
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "ran\n");
+        }
+    }
 }
 
 #[tokio::test]

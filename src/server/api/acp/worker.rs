@@ -439,7 +439,7 @@ async fn spawn_acp_inner(
             drop(reservation);
             match prepared {
                 Some(prepared) => prepared.fail_preparation(&agent, &e, exclusion),
-                None => publish_unreadable_config(&state, &instance, exclusion, &e).await,
+                None => publish_store_refusal(&state, &instance, exclusion, &e).await,
             }
             return launch_error_response("sandbox container ensure", &e);
         }
@@ -491,12 +491,41 @@ async fn spawn_acp_inner(
         }
         None => RetryStartingGuard::begin(&state, &id, origin, reservation.lease().epoch()).await,
     };
+    // Without a Retry guard, only publish the refusal if no newer event took ownership.
+    let unguarded_seq = starting
+        .is_none()
+        .then(|| state.acp_supervisor.latest_seq(&id));
     // The request owns its admitted selection; the MCP hint no longer applies.
     crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
     drop(exclusion);
     if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
         if let Some(starting) = starting {
             starting.fail(&agent, &e);
+        } else if let (SupervisorError::SandboxStoreLinked(_), Some(seq)) = (&e, unguarded_seq) {
+            if let Some(_admission) = super::view::admit_startup_error(
+                &state,
+                &id,
+                &instance.source_profile,
+                instance.lifecycle_generation,
+            )
+            .await
+            {
+                if !spawn_request.cancellation().is_cancelled()
+                    && state.acp_supervisor.worker_state(&id).await
+                        == crate::daemon::AcpWorkerState::Absent
+                {
+                    state.acp_supervisor.publish_if_seq(
+                        &id,
+                        &crate::acp::Event::AgentStartupError {
+                            message: structured_spawn_error_message(&e, &agent),
+                            cause: e.startup_cause(),
+                            scheduled_wake: false,
+                            native_subject: None,
+                        },
+                        seq,
+                    );
+                }
+            }
         }
         return supervisor_error_response("spawn failed", &e);
     }
@@ -737,9 +766,16 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     {
         return refused;
     }
+    // Before anything is cancelled; `retire_restart_worker` checks again.
+    if let Some(refused) = crate::server::api::refuse_linked_store(&preflight_instance).await {
+        return refused;
+    }
     let stop_request = state
         .acp_supervisor
         .begin_restart_stop_request(&id, &restart)
+        .await;
+    #[cfg(test)]
+    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#stop-requested"))
         .await;
     let was_resuming = stop_request.cancelled_launch()
         || state.acp_supervisor.worker_state(&id).await == crate::daemon::AcpWorkerState::Resuming;
@@ -1011,7 +1047,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             drop(reservation);
             match prepared {
                 Some(prepared) => prepared.fail_preparation(&agent, &error, exclusion),
-                None => publish_unreadable_config(&state, &instance, exclusion, &error).await,
+                None => publish_store_refusal(&state, &instance, exclusion, &error).await,
             }
             return launch_error_response("sandbox container ensure", &error);
         }
@@ -1232,14 +1268,19 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
 
 /// Published under the failed launch's `exclusion`, so its error can't land on a newer launch or
 /// replace a newer launch's error.
-async fn publish_unreadable_config(
+async fn publish_store_refusal(
     state: &Arc<AppState>,
     instance: &crate::session::Instance,
     exclusion: Option<crate::server::acp_sandbox::LaunchExclusion>,
     error: &anyhow::Error,
 ) {
-    let (Some(cause @ StartupCause::SandboxConfigUnreadable { .. }), Some(_exclusion)) =
-        (StartupCause::of_launch_error(error), exclusion)
+    let (
+        Some(
+            cause @ (StartupCause::SandboxConfigUnreadable { .. }
+            | StartupCause::SandboxStoreLinked { .. }),
+        ),
+        Some(_exclusion),
+    ) = (StartupCause::of_launch_error(error), exclusion)
     else {
         return;
     };
@@ -1571,7 +1612,9 @@ async fn retire_restart_worker(
             native.storage(),
         )?;
         // Refuse before arming a new selection or retiring a worker not already cancelled.
-        let attempt = match crate::session::config::enforce_sandbox(row.is_sandboxed()) {
+        let allowed = crate::session::config::enforce_sandbox(row.is_sandboxed())
+            .and_then(|()| crate::session::ensure_safe_relaunch(&row));
+        let attempt = match allowed {
             Ok(()) => {
                 let mut attempt = None;
                 let store: &dyn crate::session::SessionStore = &native;
@@ -2367,6 +2410,10 @@ async fn switch_acp_agent_inner(
         Ok(agent) => agent,
         Err(resp) => return resp,
     };
+    // Before the stop is consumed, so a refusal keeps it.
+    if let Some(refused) = crate::server::api::refuse_linked_store(&instance).await {
+        return refused;
+    }
     let (native, exclusion) = match launch_store_for(&state, &instance, exclusion).await {
         Ok(store) => store,
         Err(response) => return response,
@@ -2766,6 +2813,10 @@ async fn switch_acp_provider_inner(
             "turn_active",
             "the session is mid-turn; switch providers once it finishes",
         );
+    }
+    // Before the stop is consumed, so a refusal keeps it.
+    if let Some(refused) = crate::server::api::refuse_linked_store(&instance).await {
+        return refused;
     }
     let (instance, resume_reservation) =
         match crate::server::api::sessions::resume_structured_stop_deferred(&state, instance, None)
@@ -4778,6 +4829,141 @@ mod tests {
             commands.lock().unwrap().is_empty(),
             "no shutdown reached the worker"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_linked_store_refuses_a_restart_and_keeps_the_worker() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(project.path(), home.path().join(".claude")).unwrap();
+        let mut instance =
+            crate::session::Instance::new("linked", project.path().to_str().unwrap());
+        instance.runtime = crate::session::View::Structured;
+        // A refusal does not consume the user's stop either.
+        instance.status = crate::session::Status::Stopped;
+        instance.agent_name = Some("claude".into());
+        instance.source_profile = "default".into();
+        instance.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        crate::server::test_support::select_retained_for_test(&mut instance);
+        let id = instance.id.clone();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            "default",
+            vec![instance.clone()],
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![instance]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let commands = state
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(&id)
+            .await;
+
+        let restart = serde_json::from_value(serde_json::json!({})).unwrap();
+        let restart = restart_acp(State(state.clone()), Path(id.clone()), Ok(Json(restart)))
+            .await
+            .into_response();
+        let switch = serde_json::from_value(serde_json::json!({ "provider": "bedrock" })).unwrap();
+        let switch = switch_acp_provider(State(state.clone()), Path(id.clone()), Ok(Json(switch)))
+            .await
+            .into_response();
+
+        let agent = serde_json::from_value(serde_json::json!({ "target": "codex" })).unwrap();
+        let agent = switch_acp_agent(State(state.clone()), Path(id.clone()), Ok(Json(agent)))
+            .await
+            .into_response();
+
+        for response in [restart, switch, agent] {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let code = &response.headers()[crate::daemon::ERROR_CODE_HEADER];
+            assert_eq!(code, "sandbox_store_linked");
+        }
+        let stored = crate::session::Storage::open_unwatched("default").unwrap();
+        assert_eq!(
+            stored.load().unwrap()[0].status,
+            crate::session::Status::Stopped
+        );
+        let worker = state.acp_supervisor.worker_state(&id).await;
+        assert_eq!(worker, crate::daemon::AcpWorkerState::Running);
+        state.acp_supervisor.test_flush_worker_commands(&id).await;
+        assert!(commands.lock().unwrap().is_empty(), "nothing stopped it");
+    }
+
+    /// A restart that cancels a launch checks the store before the cancel and again before it
+    /// authorizes a replacement. A late refusal settles the cancelled launch and nothing else.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_linked_store_refuses_a_restart_before_and_after_it_cancels_a_launch() {
+        use crate::server::acp_events::retry_test_gate::RevertGate;
+        use crate::server::test_support as support;
+
+        for late in [false, true] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let project = tempfile::tempdir().unwrap();
+            let store = home.path().join(".claude");
+            let link = || std::os::unix::fs::symlink(project.path(), &store).unwrap();
+            let mut instance =
+                crate::session::Instance::new("in-flight", project.path().to_str().unwrap());
+            instance.runtime = crate::session::View::Structured;
+            instance.agent_name = Some("claude".into());
+            instance.source_profile = "default".into();
+            instance.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+            support::select_retained_for_test(&mut instance);
+            let id = instance.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![instance.clone()]);
+            let state = support::build_test_app_state(vec![instance]);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let stored = || {
+                let storage = crate::session::Storage::open_unwatched("default").unwrap();
+                storage.load().unwrap().remove(0)
+            };
+            let before = stored();
+            let reservation = state
+                .acp_supervisor
+                .reserve_spawn(
+                    &id,
+                    crate::acp::supervisor::ResumeKind::Spawn,
+                    crate::process::worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .unwrap();
+            let launch = reservation.lease().clone();
+            if !late {
+                link();
+            }
+
+            let (gate, stop_requested) = RevertGate::arm(&format!("{id}#stop-requested"));
+            let request = serde_json::from_value(serde_json::json!({})).unwrap();
+            let restart = tokio::spawn({
+                let (state, id) = (state.clone(), id.clone());
+                async move {
+                    restart_acp(State(state), Path(id), Ok(Json(request)))
+                        .await
+                        .into_response()
+                }
+            });
+            let held = if late {
+                stop_requested.await.unwrap();
+                assert!(launch.cancellation().is_cancelled());
+                link();
+                drop(reservation);
+                gate.release();
+                None
+            } else {
+                Some(reservation)
+            };
+
+            let response = restart.await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "late: {late}");
+            let code = &response.headers()[crate::daemon::ERROR_CODE_HEADER];
+            assert_eq!(code, "sandbox_store_linked", "late: {late}");
+            assert_eq!(launch.cancellation().is_cancelled(), late);
+            let after = stored();
+            assert_eq!(after.acp_session_id, before.acp_session_id);
+            assert_eq!(after.acp_establishment, before.acp_establishment);
+            // Neither case leaves a replacement: the first keeps the launch, the second settles it.
+            let current = state.acp_supervisor.test_current_lease(&id);
+            assert!(current == held.as_ref().map(|held| held.lease().clone()));
+        }
     }
 
     #[tokio::test]

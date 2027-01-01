@@ -1291,13 +1291,20 @@ mutation, so a native caller can fence the acknowledgement against the snapshot
 it was applied at. It is not a canonical commit receipt: the current phase
 finishes before the daemon rolls back its owned resources, except that an image
 pull is stopped. The original creation request then returns `409`
-with `aoe-error-code: creation_cancelled`. Cleanup failures retain resources.
+with `aoe-error-code: creation_cancelled`. Cleanup failures retain resources;
+the message then says that cleanup was not confirmed, and a retry with the same
+`idempotency_key` gets the same answer for 24 hours, or until the Daemon restarts.
 Repeated requests remain accepted until finalization; after the hook boundary
 or completion, the route returns `409` with `creation_not_pending`. Cancelling
 does not revoke trust or undo arbitrary hook effects. A disconnected client
 does not implicitly cancel admitted work. Read-only mode refuses cancellation;
 CityHall permits only structured targets. Wait for the authoritative snapshot
 before treating the row as removed.
+
+If storage becomes unavailable or launch finalization is pending and cleanup
+cannot be confirmed, the create and its same-key retry both return `503` with
+`AoE-Error-Code: outcome_unconfirmed` and the same recorded failure. Check the
+Session list before creating again.
 
 On quit, the TUI gives its original authenticated daemon up to two seconds to
 resolve that creation's exact request key and acknowledge direct cancellation.
@@ -1607,7 +1614,8 @@ is running is cancelled.
 A create waiting on the cancelled pull fails with `400`:
 `sandbox_image_update_failed` for a `pull_latest_image` pull, or
 `sandbox_image_pull_failed` for a missing image's pull. The failure isn't kept
-under its `idempotency_key`, so a retry with the same key runs again. A create
+under its `idempotency_key` once the create is rolled back, so a retry with the
+same key runs again. A create
 that was itself cancelled gets its own cancellation's `409 creation_cancelled`
 instead.
 
@@ -1835,7 +1843,7 @@ A structured-view prompt (`POST /api/sessions/{id}/acp/prompt`) that would reviv
 
 If the session's `host_hooks.before_start` hook fails while that launch is admitted, the prompt is kept the same way and the answer is `502` with `{"error": "before_start_hook_failed", "message", "queued_id"}`. Nothing is held: the next launch that works delivers the queue. `message` is fixed text and never carries the hook's command or output.
 
-`/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
+`/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`. When a symlink on the way to the sandbox's store is in, or leads to, a folder a sandboxed session mounts writable, `/start`, `/ensure`, `/restart`, `/recreate-container`, `/container-terminal`, `/acp/spawn`, `POST /api/sessions` and the view, agent and provider switches answer `409` `{"error": "sandbox_store_linked", "message"}`, as do a project attachment, and a worktree or profile move while the structured view agent runs, before anything is stopped, and a structured view's startup error has the `cause` `{"kind": "sandbox_store_linked", "problem", "fix"}`. A fork of a sandboxed session is refused the same way when its source's store is blocked, even when its own store is safe: a Structured view fork at `/acp/spawn`, a Terminal view fork when it copies the conversation. A create refused this way isn't kept under its `idempotency_key` once it is rolled back, so a retry with the same key runs again. If the rollback isn't confirmed, a retry gets the same refusal for 24 hours, or until the Daemon restarts. After that, a leftover session still `Creating` answers `409 create_outcome_unknown` and any other leftover session is returned with `200`. With no leftover session the retry creates again, except that one naming an earlier Daemon run in `retry_origin` answers `409 create_outcome_unknown`.
 
 While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`, except for a Structured view fork of a sandboxed session, which follows its source.
 

@@ -14,8 +14,8 @@ use tokio::sync::{broadcast, RwLock};
 use super::state::{instance_lock_in, AppState};
 #[cfg(test)]
 pub(crate) use crate::acp::startup_claim::retry_test_gate;
-use crate::acp::startup_claim::StartupErrorClaim;
 pub(crate) use crate::acp::startup_claim::{RetryAttempt, RetryOrigin, RetryStarting};
+use crate::acp::startup_claim::{RetryRowIdentity, StartupErrorClaim};
 use crate::acp::state::Event;
 use crate::server::{acp_ws, api};
 
@@ -2678,18 +2678,22 @@ fn status_before_retry(origin: RetryOrigin) -> Status {
 /// A Retry's `Starting`, held until the launch succeeds. Dropped armed (an error return, a
 /// panic or a cancelled handler), it restores the prior status unless a newer frame moved the
 /// row or a later attempt owns it. A resumed stop's launch failure is new instead: it is
-/// published as the Agent's startup error.
+/// published as the Agent's startup error. A linked-store refusal is also published on a
+/// retry from Error, so the dashboard shows the new repair instructions.
 pub(crate) struct RetryStartingGuard {
     state: Arc<AppState>,
     id: String,
     attempt: u64,
     epoch: Option<u64>,
     origin: RetryOrigin,
+    // Error diagnostics cannot follow a row replacement. ResumedStop instead uses
+    // the owner's identity, which a confirmed profile move may update.
+    error_row: Option<RetryRowIdentity>,
     failure: Option<RetryFailure>,
     armed: bool,
 }
 
-/// A resumed stop's launch failure, published as the Agent's startup error.
+/// A launch failure to consider for publication as the Agent's startup error.
 struct RetryFailure {
     message: String,
     cause: Option<crate::acp::state::StartupCause>,
@@ -2781,7 +2785,7 @@ impl RetryStartingGuard {
                 origin,
                 rolled_back: false,
                 resumed_row: (origin == RetryOrigin::ResumedStop)
-                    .then(|| crate::acp::startup_claim::RetryRowIdentity::of(inst)),
+                    .then(|| RetryRowIdentity::of(inst)),
                 restored_idle: false,
             },
         );
@@ -2799,6 +2803,7 @@ impl RetryStartingGuard {
             attempt,
             epoch,
             origin,
+            error_row: (origin == RetryOrigin::Error).then(|| RetryRowIdentity::of(inst)),
             failure: None,
             armed: true,
         })
@@ -2858,7 +2863,8 @@ impl RetryStartingGuard {
     /// The launch failed with `error`: for a resumed stop, the Agent's startup error when the Agent
     /// failed to start. A refusal the handler answers itself rolls back quietly, as does a failure
     /// the supervisor already reported: it parks a rate-limited session, and publishes an
-    /// incompatible Agent's own startup error.
+    /// incompatible Agent's own startup error. A linked-store refusal needs both the HTTP
+    /// response and the durable startup cause.
     pub(crate) fn fail(mut self, agent: &str, error: &crate::acp::supervisor::SupervisorError) {
         use crate::acp::{acp_client::AcpError, supervisor::SupervisorError as E};
         let agent_failed = match error {
@@ -2868,7 +2874,7 @@ impl RetryStartingGuard {
                 | AcpError::RetainedRuntimeUnavailable(_)
                 | AcpError::IncompatibleAgent(_),
             ) => false,
-            E::Acp(_) | E::InvalidAgentCommand(_) => true,
+            E::Acp(_) | E::InvalidAgentCommand(_) | E::SandboxStoreLinked(_) => true,
             E::UnknownSession(_)
             | E::UnknownAgent(_)
             | E::AgentRetired(_)
@@ -2921,12 +2927,14 @@ impl Drop for RetryStartingGuard {
         let id = std::mem::take(&mut self.id);
         let (attempt, epoch) = (self.attempt, self.epoch);
         let origin = self.origin;
+        let error_row = self.error_row.take();
         let failure = self.failure.take();
         self.state
             .runtime
             .work
             .spawn("server.acp.retry_starting_revert", async move {
-                revert_retry_starting(&state, &id, attempt, epoch, origin, failure).await;
+                revert_retry_starting(&state, &id, attempt, epoch, origin, error_row, failure)
+                    .await;
                 #[cfg(test)]
                 retry_test_gate::RevertGate::wait(&format!("{id}#reverted")).await;
             });
@@ -2954,6 +2962,7 @@ async fn revert_retry_starting(
     attempt: u64,
     epoch: Option<u64>,
     origin: RetryOrigin,
+    error_row: Option<RetryRowIdentity>,
     failure: Option<RetryFailure>,
 ) {
     #[cfg(test)]
@@ -2971,26 +2980,40 @@ async fn revert_retry_starting(
         }
     }
     let mut instances = state.instances.write().await;
-    let failure = failure.filter(|_| origin == RetryOrigin::ResumedStop);
+    let failure = failure.filter(|failure| {
+        origin == RetryOrigin::ResumedStop
+            || matches!(
+                failure.cause,
+                Some(crate::acp::state::StartupCause::SandboxStoreLinked { .. })
+            )
+    });
+    let matches_error_row = |row: &Instance| {
+        !row.is_idle_dormant()
+            && error_row
+                .as_ref()
+                .is_some_and(|identity| identity.matches(row))
+    };
     {
         let mut owners = state
             .retry_starting
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         // A newer frame settled the row, or a later attempt owns it now.
-        let Some(owner) = owners
-            .get_mut(id)
-            .filter(|owner| owner.attempt == attempt && !owner.rolled_back)
-        else {
+        let Some(owner) = owners.get_mut(id).filter(|owner| {
+            owner.attempt == attempt && owner.origin == origin && !owner.rolled_back
+        }) else {
             return;
         };
         // A replacement may retain the same id and Starting projection. Never
-        // let the old resumed Stop restore or publish for that replacement.
-        if origin == RetryOrigin::ResumedStop
+        // publish for that replacement, or restore a resumed Stop onto it.
+        if (origin == RetryOrigin::ResumedStop || failure.is_some())
             && !instances
                 .iter()
                 .find(|row| row.id == id)
-                .is_some_and(|row| owner.matches_resumed_row(row))
+                .is_some_and(|row| match origin {
+                    RetryOrigin::ResumedStop => owner.matches_resumed_row(row),
+                    RetryOrigin::Error => matches_error_row(row),
+                })
         {
             owners.remove(id);
             return;
@@ -3007,12 +3030,13 @@ async fn revert_retry_starting(
             exclusion: _exclusion,
         }) = failure
         {
-            let identity = (inst.created_at, inst.lifecycle_generation);
+            let lifecycle = (inst.created_at, inst.lifecycle_generation);
             tracing::info!(
                 target: "acp.retry_starting",
                 session = %id,
                 attempt,
-                "Retry from a resumed stop failed; publishing its startup error"
+                ?origin,
+                "Retry launch failed; publishing its startup error"
             );
             drop(instances);
             let claim = StartupErrorClaim {
@@ -3046,18 +3070,21 @@ async fn revert_retry_starting(
                         .retry_starting
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    let Some(owner) = owners
-                        .get(id)
-                        .filter(|owner| owner.attempt == attempt && !owner.rolled_back)
-                    else {
+                    let Some(owner) = owners.get(id).filter(|owner| {
+                        owner.attempt == attempt && owner.origin == origin && !owner.rolled_back
+                    }) else {
                         return Ok(None);
                     };
                     let Some(row) = rows.iter_mut().find(|row| {
                         row.id == id
                             && row.status == Status::Starting
-                            && row.created_at == identity.0
-                            && row.lifecycle_generation == identity.1
-                            && owner.matches_resumed_row(row)
+                            && match origin {
+                                RetryOrigin::ResumedStop => {
+                                    (row.created_at, row.lifecycle_generation) == lifecycle
+                                        && owner.matches_resumed_row(row)
+                                }
+                                RetryOrigin::Error => matches_error_row(row),
+                            }
                     }) else {
                         return Ok(None);
                     };
@@ -4949,32 +4976,39 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn resumed_retry_startup_is_rejected_after_queue_gate() {
-        assert_resumed_retry_startup_publication("queue").await;
+        assert_retry_startup_publication("queue").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn resumed_retry_startup_is_rejected_after_writer_accepted_gate() {
-        assert_resumed_retry_startup_publication("accepted").await;
+        assert_retry_startup_publication("accepted").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn resumed_retry_startup_cannot_change_replacement_through_delayed_listener() {
-        assert_resumed_retry_startup_publication("delayed-listener").await;
+        assert_retry_startup_publication("delayed-listener").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn resumed_retry_startup_still_reports_current_row_failure() {
-        assert_resumed_retry_startup_publication("same-row").await;
+        assert_retry_startup_publication("same-row").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn error_retry_linked_store_failure_settles_only_its_own_row() {
+        assert_retry_startup_publication("error-linked").await;
+        assert_retry_startup_publication("error-linked-replacement").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn resumed_retry_startup_settles_after_later_conversation_summary() {
-        assert_resumed_retry_startup_publication("summary").await;
-        assert_resumed_retry_startup_publication("summary-replacement").await;
+        assert_retry_startup_publication("summary").await;
+        assert_retry_startup_publication("summary-replacement").await;
     }
 
     #[test]
@@ -5002,44 +5036,44 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn resumed_retry_startup_settles_after_later_session_notice() {
-        assert_resumed_retry_startup_publication("notice").await;
-        assert_resumed_retry_startup_publication("notice-replacement").await;
+        assert_retry_startup_publication("notice").await;
+        assert_retry_startup_publication("notice-replacement").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn resumed_retry_startup_cannot_be_cancelled_by_a_notice() {
-        assert_resumed_retry_startup_publication("notice-accepted").await;
+        assert_retry_startup_publication("notice-accepted").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn resumed_retry_startup_cannot_be_overtaken_by_an_unqueued_notice() {
-        assert_resumed_retry_startup_publication("notice-queue").await;
+        assert_retry_startup_publication("notice-queue").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn resumed_retry_startup_cannot_be_overtaken_by_a_summary() {
-        assert_resumed_retry_startup_publication("summary-queue").await;
+        assert_retry_startup_publication("summary-queue").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn resumed_retry_startup_waits_for_a_reserved_notice_before_replay() {
-        assert_resumed_retry_startup_publication("notice-reserved").await;
+        assert_retry_startup_publication("notice-reserved").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn admitted_retry_startup_follows_a_profile_move_before_receipt() {
-        assert_resumed_retry_startup_publication("profile-move").await;
+        assert_retry_startup_publication("profile-move").await;
     }
 
     /// Retry startup publication is an attempt-owned diagnostic. A replacement
     /// after sequence allocation cannot receive it; after a valid old publication
     /// neither a delayed listener nor the delayed receipt may fail its replacement.
-    async fn assert_resumed_retry_startup_publication(case: &str) {
+    async fn assert_retry_startup_publication(case: &str) {
         use crate::acp::supervisor::SupervisorError;
         use retry_test_gate::BlockingGate;
         use std::time::Duration;
@@ -5048,7 +5082,14 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
         let deadline = Duration::from_secs(10);
         let mut inst = stopped_structured_instance();
-        inst.status = Status::Idle;
+        let error_retry = matches!(case, "error-linked" | "error-linked-replacement");
+        let origin = if error_retry {
+            inst.status = Status::Error;
+            RetryOrigin::Error
+        } else {
+            inst.status = Status::Idle;
+            RetryOrigin::ResumedStop
+        };
         let moving = (case == "profile-move").then(|| {
             inst.source_profile = "source".into();
             inst.clone()
@@ -5065,9 +5106,9 @@ mod tests {
         // consumed the earlier broadcast, even when it updates no row.
         let listener = tokio::spawn(acp_event_listener(state.clone()));
         let mut raw = state.acp_events_tx.subscribe();
-        let guard = RetryStartingGuard::begin(&state, &id, RetryOrigin::ResumedStop, NO_LAUNCH)
+        let guard = RetryStartingGuard::begin(&state, &id, origin, NO_LAUNCH)
             .await
-            .expect("resume owns Starting");
+            .expect("Retry owns Starting");
         let mut changes = state.status_tx.subscribe();
         // A previous worker's MCP check can finish after the failure was stored.
         let notice_fence = state.acp_supervisor.notice_fence(&id);
@@ -5077,12 +5118,27 @@ mod tests {
             "accepted"
         };
         let (gate, entered) = BlockingGate::arm(&format!("{id}#{gate_at}"));
-        guard.fail(
-            "codex",
-            &SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn(
+        let error = if error_retry {
+            SupervisorError::SandboxStoreLinked(crate::session::SandboxStoreLinked(
+                crate::session::LinkedStore {
+                    link: "/workspace/store".into(),
+                    target: "/data/store".into(),
+                    folder: "/workspace".into(),
+                    link_in_folder: true,
+                    agent_config_link: false,
+                    session: None,
+                    trashed_container: None,
+                    unverified_container_mask: false,
+                },
+            ))
+        } else {
+            SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn(
                 "test Retry preparation diagnostic".into(),
-            )),
-        );
+            ))
+        };
+        let expected_cause = error.startup_cause();
+        let expected_message = error.to_string();
+        guard.fail("codex", &error);
         tokio::time::timeout(deadline, entered)
             .await
             .expect("startup publication reaches its gate")
@@ -5206,7 +5262,8 @@ mod tests {
             | "summary"
             | "summary-replacement"
             | "notice"
-            | "notice-replacement" => {
+            | "notice-replacement"
+            | "error-linked-replacement" => {
                 // Force the durable publication to precede replacement,
                 // while both the listener and rollback receipt are unable
                 // to acquire the rows lock. Writer must not require it.
@@ -5228,7 +5285,7 @@ mod tests {
                 })
                 .await
                 .expect("writer persists and broadcasts without the rows lock");
-                if case != "delayed-listener" {
+                if !matches!(case, "delayed-listener" | "error-linked-replacement") {
                     let startup_seq = state.acp_supervisor.latest_seq(&id);
                     if matches!(case, "notice" | "notice-replacement") {
                         assert!(state.acp_supervisor.publish_notice(
@@ -5251,7 +5308,14 @@ mod tests {
                         .iter()
                         .any(|row| row.id == id && row.status == Status::Starting));
                 }
-                if !matches!(case, "summary" | "notice") {
+                if case == "error-linked-replacement" {
+                    // Neither generation nor creation time changed, so the profile
+                    // alone must fence the receipt when the owner remains in place.
+                    rows.iter_mut()
+                        .find(|row| row.id == id)
+                        .unwrap()
+                        .source_profile = "replacement".into();
+                } else if !matches!(case, "summary" | "notice") {
                     rows.iter_mut()
                         .find(|row| row.id == id)
                         .unwrap()
@@ -5261,7 +5325,7 @@ mod tests {
                 }
                 drop(rows);
             }
-            "same-row" => gate.release(),
+            "same-row" | "error-linked" => gate.release(),
             _ => unreachable!(),
         }
         drained(&state).await;
@@ -5278,6 +5342,8 @@ mod tests {
             loop {
                 let change = changes.recv().await.expect("status stream open");
                 if change.instance_id == id && change.new == Status::Error {
+                    assert_eq!(change.old, Status::Starting, "{case}");
+                    assert!(!change.restores_prior, "{case}");
                     errors += 1;
                 }
                 if change.instance_id == sentinel_id && change.new == Status::Error {
@@ -5300,13 +5366,15 @@ mod tests {
                 count_raw += 1;
             }
         }
-        let messages: Vec<_> = state
+        let diagnostics: Vec<_> = state
             .acp_event_store
             .replay_from(&id, 0)
             .unwrap()
             .into_iter()
             .filter_map(|stored| match stored.event.as_ref() {
-                crate::acp::Event::AgentStartupError { message, .. } => Some(message.clone()),
+                crate::acp::Event::AgentStartupError { message, cause, .. } => {
+                    Some((message.clone(), cause.clone()))
+                }
                 _ => None,
             })
             .collect();
@@ -5319,9 +5387,18 @@ mod tests {
             .unwrap()
             .clone();
         let cache = state.acp_control_cache.start_error(&id);
+        let assert_diagnostic = || {
+            assert_eq!(count_raw, 1, "{case}");
+            assert!(
+                matches!(diagnostics.as_slice(), [(message, cause)]
+                    if message.contains(expected_message.as_str()) && cause == &expected_cause),
+                "{case}: expected one durable startup diagnostic, got {diagnostics:?}"
+            );
+        };
         if matches!(
             case,
             "same-row"
+                | "error-linked"
                 | "summary"
                 | "notice"
                 | "profile-move"
@@ -5334,20 +5411,27 @@ mod tests {
                 assert_eq!(row.source_profile, "target");
             }
             assert_eq!(row.lifecycle_generation, original_generation);
-            assert_eq!(row.status, Status::Error);
+            assert_eq!(row.status, Status::Error, "{case}");
             assert_eq!(errors, 1, "{case}");
-            assert_eq!(count_raw, 1, "{case}");
-            assert!(
-                matches!(messages.as_slice(), [message] if message.contains("test Retry preparation diagnostic"))
-            );
-            assert!(
-                cache.is_some_and(|error| error
-                    .message
-                    .contains("test Retry preparation diagnostic")),
-                "{case}: current diagnostic reaches the plugin cache"
-            );
+            assert_diagnostic();
+            let cached = cache.expect("current diagnostic reaches the plugin cache");
+            assert!(cached.message.contains(expected_message.as_str()), "{case}");
+            if error_retry {
+                assert_eq!(cached.kind, "sandbox_store_linked");
+                let Some(crate::acp::state::StartupCause::SandboxStoreLinked { fix, .. }) =
+                    &expected_cause
+                else {
+                    panic!("expected a typed linked-store cause");
+                };
+                assert_eq!(cached.hint.as_deref(), Some(fix.as_str()));
+            }
         } else {
-            assert_eq!(row.lifecycle_generation, original_generation + 1);
+            if case == "error-linked-replacement" {
+                assert_eq!(row.source_profile, "replacement");
+                assert_eq!(row.lifecycle_generation, original_generation);
+            } else {
+                assert_eq!(row.lifecycle_generation, original_generation + 1);
+            }
             assert_eq!(row.status, Status::Starting, "{case}");
             assert_eq!(errors, 0, "{case}: replacement never receives Error");
             assert!(
@@ -5356,26 +5440,27 @@ mod tests {
             );
             if matches!(
                 case,
-                "delayed-listener" | "summary-replacement" | "notice-replacement"
+                "delayed-listener"
+                    | "summary-replacement"
+                    | "notice-replacement"
+                    | "error-linked-replacement"
             ) {
-                // This diagnostic was legitimately stored for the old
-                // generation, before the replacement; retain it as history.
-                assert_eq!(count_raw, 1, "{case}");
-                assert!(
-                    matches!(messages.as_slice(), [message] if message.contains("test Retry preparation diagnostic"))
-                );
+                // The old row's diagnostic was already stored; retain it as history.
+                assert_diagnostic();
             } else {
                 assert_eq!(count_raw, 0, "{case}: rejected startup must not broadcast");
                 assert!(
-                    messages.is_empty(),
+                    diagnostics.is_empty(),
                     "{case}: rejected startup must not persist"
                 );
             }
         }
-        assert!(
-            !state.retry_starting.lock().unwrap().contains_key(&id),
-            "{case}"
-        );
+        if case != "error-linked-replacement" {
+            assert!(
+                !state.retry_starting.lock().unwrap().contains_key(&id),
+                "{case}"
+            );
+        }
     }
 
     /// A permanent purge that lands while a failed Retry's rollback is between

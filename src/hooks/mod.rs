@@ -29,8 +29,8 @@ pub use command::HOOK_STATUS_BASE_IN_CONTAINER;
 #[cfg(test)]
 pub(crate) use command::{hook_command, hook_command_session_id, status_command_for_event};
 pub(crate) use command::{identity_field_name, identity_publisher_arg};
-pub(crate) use config_io::with_config_lock_policy;
 pub use config_io::SymlinkPolicy;
+pub(crate) use config_io::{install_in_store, with_config_lock_policy};
 pub use dir_guard::{
     ensure_instance_dir_path, hook_base_path, session_id_leaf, unlink_session_id_via_guard,
     unlink_status_via_guard, write_session_id_via_guard,

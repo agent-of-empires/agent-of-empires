@@ -95,7 +95,8 @@ pub struct ConversationCarry {
     /// A failed copy refuses the launch instead of starting a fresh conversation.
     required: bool,
     /// Planned with one shared root and no known binding: at most a reserved id to move, so
-    /// unless `required` it never refuses, even once the outgoing pane's report makes it known.
+    /// unless `required` only a linked sandbox store refuses it, even once the outgoing pane's
+    /// report makes it known.
     reserved_only: bool,
 }
 
@@ -1027,6 +1028,7 @@ impl ConversationCarry {
     }
 
     fn carry_into(&self, instance: &mut Instance) -> Result<bool> {
+        ensure_safe_stores(instance)?;
         // With one shared root the destination only places a reserved id, so it is best effort
         // unless `required`.
         let destination = match self.attested_destination(instance) {
@@ -1194,6 +1196,13 @@ impl ConversationCarry {
     }
 }
 
+fn ensure_safe_stores(instance: &Instance) -> Result<()> {
+    crate::session::store_links::ensure_safe_instance_stores(
+        instance,
+        &resolve_config_or_warn(&instance.effective_profile()),
+    )
+}
+
 /// Copy each known binding's transcript into `destination`'s store and repoint
 /// the binding at it. The caller attests `destination` first, so an alias that
 /// runs another agent or an opaque wrapper never receives the transcript.
@@ -1320,6 +1329,8 @@ pub(crate) fn copy_sandboxed_fork_parent(
     if source == target {
         return Ok(());
     }
+    // Asked of the recorded path: the resolved one hides its links.
+    crate::session::store_links::ensure_safe_path(recorded)?;
     std::fs::create_dir_all(&target).context(ForkCopyRefusal::Failed)?;
     copy_conversation(
         &source,
@@ -1538,6 +1549,8 @@ pub fn copy_fork_conversation(
     child: &Instance,
     session_id: &str,
 ) -> Result<()> {
+    ensure_safe_stores(child)?;
+    crate::session::store_links::ensure_safe_path(source_store)?;
     let (layout, child_store, image) = (|| -> Result<_> {
         let (agent, store) = fork_store(child).context("the fork has no sandbox store")?;
         let layout = agent
@@ -2419,7 +2432,7 @@ esac
     }
 
     fn fork_child() -> (Instance, PathBuf) {
-        let mut child = Instance::new("child", "/tmp");
+        let mut child = Instance::new("child", "/nonexistent/project");
         child.tool = "claude".into();
         child.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
         child.sandbox_info.as_mut().unwrap().image = "aoe-sandbox:test".into();
@@ -2562,6 +2575,22 @@ esac
 
         std::fs::write(&copy, "continued on the host\n").unwrap();
         assert_eq!(fork_reads(true), "continued on the host\n");
+
+        // A link the source's sandbox can redirect is not followed.
+        let mut row = Instance::new("source", project.to_str().unwrap());
+        row.tool = "claude".into();
+        row.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        let sessions = crate::session::get_app_dir().unwrap().join("sessions.json");
+        std::fs::write(sessions, serde_json::to_vec(&[&row]).unwrap()).unwrap();
+        let link = project.join("linked");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let parent = child.resume_binding.as_mut().unwrap();
+        parent.execution.as_mut().unwrap().stores = vec![link];
+        let error = copy_sandboxed_fork_parent(&mut child, "aoe-sandbox:test").unwrap_err();
+        assert!(
+            error.is::<crate::session::SandboxStoreLinked>(),
+            "{error:#}"
+        );
     }
 
     #[test]

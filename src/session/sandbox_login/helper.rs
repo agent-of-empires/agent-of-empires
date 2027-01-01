@@ -424,6 +424,7 @@ impl LoginHelper {
                 if !supports_runtime(runtime.kind) {
                     return Err(crate::session::SandboxLoginUnsupported.into());
                 }
+                crate::session::store_links::ensure_safe_path(&target.credential)?;
                 create_private_root(&target.credential)?;
                 ensure_shared_credential_file(&target.credential)?;
                 // The lock first: a login that finishes meanwhile is seen by the check below

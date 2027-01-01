@@ -147,7 +147,11 @@ async fn publish_park_notice(state: &Arc<AppState>, id: &str, message: String) {
             Some((
                 _,
                 _,
-                Some(StartupCause::SandboxConfigUnreadable { .. } | StartupCause::AuthRequired)
+                Some(
+                    StartupCause::SandboxConfigUnreadable { .. }
+                        | StartupCause::SandboxStoreLinked { .. }
+                        | StartupCause::AuthRequired
+                )
             ))
         ) || supervisor.publish_if_seq(id, &notice, seq)
         {

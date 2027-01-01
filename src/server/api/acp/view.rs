@@ -346,6 +346,8 @@ async fn commit_structured_view(
             .find(|row| row.id == inst_for_transition.id)
             .ok_or(crate::session::SessionGone)?;
         current.ensure_startable()?;
+        // Under the lock, before the source is read or the terminal stops.
+        crate::session::ensure_safe_relaunch(&current)?;
         anyhow::ensure!(
             matches_source(&current),
             crate::session::LifecycleReservationError::Superseded
@@ -419,7 +421,10 @@ async fn commit_structured_view(
     let id = instance.id.clone();
     let (committed, import_terminal) = match transition {
         Ok(Ok(committed)) => committed,
-        Ok(Err(error)) if error.is::<crate::session::config::SandboxRequired>() => {
+        Ok(Err(error))
+            if error.is::<crate::session::config::SandboxRequired>()
+                || error.is::<crate::session::SandboxStoreLinked>() =>
+        {
             return Err(crate::server::api::sandbox_policy_response(&error));
         }
         Ok(Err(error)) => {
@@ -918,10 +923,11 @@ fn terminal_refusal(reason: TerminalSwitchReason, agent: &str) -> Response {
 fn sandbox_preflight_refusal(error: &anyhow::Error) -> Response {
     use crate::session::{
         BeforeStartHookError, LifecycleReservationError, NativeStoreUnavailable,
-        SandboxLoginRequired, SandboxLoginUnsupported, SessionGone,
+        SandboxLoginRequired, SandboxLoginUnsupported, SandboxStoreLinked, SessionGone,
     };
     if error.is::<SandboxLoginRequired>()
         || error.is::<SandboxLoginUnsupported>()
+        || error.is::<SandboxStoreLinked>()
         || error.is::<BeforeStartHookError>()
         || error.is::<SessionGone>()
         || error.is::<LifecycleReservationError>()

@@ -236,31 +236,53 @@ test.describe("Sidebar Switch view (#2252)", () => {
     await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toHaveCount(0);
   });
 
-  test("a failed switch to structured view keeps the terminal available", async ({ page }) => {
-    await installSidebarMocks(page, {
-      sessions: [session("sess-9", "Cannot enable", "terminal", true)],
+  for (const refusal of [
+    { name: "a failed switch", status: 500, message: "Failed to switch to structured view" },
+    {
+      name: "a linked-store refused switch",
+      status: 409,
+      message:
+        "/home/u/.config is a symlink, and this Session can change /work/dotfiles, the folder it points into. " +
+        "Nothing was deleted. Leave /home/u/.config alone.",
+      error: "sandbox_store_linked",
+    },
+  ]) {
+    test(`${refusal.name} to structured view keeps the terminal available`, async ({ page }) => {
+      await installSidebarMocks(page, {
+        sessions: [session("sess-9", "Cannot enable", "terminal", true)],
+      });
+      await page.route("**/api/sessions/sess-9/surfaces", (r) =>
+        r.fulfill({
+          json: {
+            runtime: "pane",
+            terminal: { keys: true, live_send: "single", attachment: "many" },
+            structured: { transcript: "none", prompt: "none", plan: "none", approvals: "none", keys: false },
+          },
+        }),
+      );
+      const enables: string[] = [];
+      await page.route("**/api/sessions/*/acp/enable", (r) => {
+        enables.push(r.request().method());
+        return r.fulfill({
+          status: refusal.status,
+          ...(refusal.error ? { json: { error: refusal.error, message: refusal.message } } : {}),
+        });
+      });
+
+      await openSwitchMenu(page, "Cannot enable");
+      expect(enables).toEqual([]);
+      await page.locator("[data-testid='switch-view-confirm']").click();
+      await expect(page.getByTestId("error-line")).toContainText(refusal.message);
+      expect(enables).toEqual(["POST"]);
+      await expect(page.getByText("Switched to structured view", { exact: true })).toBeHidden();
+      await expect(page.locator("[data-testid='switch-view-dialog']")).toBeHidden();
+
+      await rows(page).filter({ hasText: "Cannot enable" }).first().click({ button: "right" });
+      await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText(
+        "Switch to structured view…",
+      );
     });
-    await page.route("**/api/sessions/sess-9/surfaces", (r) =>
-      r.fulfill({
-        json: {
-          runtime: "pane",
-          terminal: { keys: true, live_send: "single", attachment: "many" },
-          structured: { transcript: "none", prompt: "none", plan: "none", approvals: "none", keys: false },
-        },
-      }),
-    );
-    await page.route("**/api/sessions/*/acp/enable", (r) => r.fulfill({ status: 500 }));
-
-    await openSwitchMenu(page, "Cannot enable");
-    await page.locator("[data-testid='switch-view-confirm']").click();
-    await expect(page.getByTestId("error-line")).toContainText("Failed to switch to structured view");
-    await expect(page.locator("[data-testid='switch-view-dialog']")).toBeHidden();
-
-    await rows(page).filter({ hasText: "Cannot enable" }).first().click({ button: "right" });
-    await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText(
-      "Switch to structured view…",
-    );
-  });
+  }
 
   test("converting a worker to terminal resets a cards device default to follow the runtime", async ({ page }) => {
     await installSidebarMocks(page, {

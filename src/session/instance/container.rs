@@ -523,6 +523,8 @@ impl Instance {
         let launch_config = store.launch_configuration(self.repo_config_path())?;
         let global_config = &launch_config.global;
         let profile_config = &launch_config.profile;
+        // Before anything below runs a hook, or moves or removes something.
+        crate::session::store_links::ensure_safe_instance_stores(self, profile_config)?;
         let checkpoint = || {
             store.check_available()?;
             if cancel.is_cancelled() {
@@ -580,6 +582,8 @@ impl Instance {
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
                 )?;
+                // Again, for the tool the reload brought.
+                crate::session::store_links::ensure_safe_instance_stores(self, profile_config)?;
                 tracing::info!(
                     target: "containers.runtime",
                     session = %self.id,
@@ -1084,6 +1088,7 @@ impl Instance {
         run_hook: &mut impl BeforeStartHook,
     ) -> anyhow::Result<()> {
         let config = store.launch_configuration(Path::new(&self.project_path))?;
+        crate::session::store_links::ensure_safe_instance_stores(self, &config.profile)?;
         self.launch_admission = Some(LaunchAdmission {
             agent: launch_agent.map(str::to_string),
             request_env: request_env.to_vec(),
@@ -1168,6 +1173,7 @@ impl Instance {
     /// `aoe` on the session, so none runs there).
     pub fn ensure_sandbox_launchable_strict(&self, store: &dyn SessionStore) -> anyhow::Result<()> {
         let config = store.launch_configuration(Path::new(&self.project_path))?;
+        crate::session::store_links::ensure_safe_instance_stores(self, &config.profile)?;
         let gate = self.sandbox_login_gate_with(
             &config,
             None,

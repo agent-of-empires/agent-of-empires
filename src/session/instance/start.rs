@@ -2911,6 +2911,24 @@ preassign = true
         assert_eq!(fork.row.resume_binding, Some(fork.source.clone()));
 
         write_transcript(&fork.source_transcript, SOURCE_LINES);
+        let store = &fork.source.execution.as_ref().unwrap().stores[0];
+        let moved = std::path::Path::new(&fork.row.project_path).join("source-store");
+        std::fs::rename(store, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, store).unwrap();
+        let sessions = crate::session::get_app_dir().unwrap().join("sessions.json");
+        std::fs::write(&sessions, serde_json::to_vec(&[&fork.row]).unwrap()).unwrap();
+        let mut linked = fork.row.clone();
+        let launch = linked.prepare_launch_command(linked.conversation_state());
+        let error = launch.err().unwrap();
+        assert!(
+            error.is::<crate::session::SandboxStoreLinked>(),
+            "{error:#}"
+        );
+        assert!(!fork.copied_transcript.exists());
+        std::fs::remove_file(sessions).unwrap();
+        std::fs::remove_file(store).unwrap();
+        std::fs::rename(&moved, store).unwrap();
+
         let mut elsewhere = fork.row.clone();
         let parent = elsewhere.resume_binding.as_mut().unwrap();
         parent.execution.as_mut().unwrap().cwd = "/workspace/other".into();

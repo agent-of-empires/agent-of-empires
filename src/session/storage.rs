@@ -276,8 +276,14 @@ pub(crate) fn replace_file_no_follow_as(
     fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let mut dir: OwnedFd = open(root, dir_flags, Mode::empty())
         .with_context(|| format!("opening {}", root.display()))?;
+    // A file every user may read needs folders they may enter.
+    let dir_mode = if mode.contains(Mode::S_IROTH) {
+        Mode::from_bits_truncate(0o755)
+    } else {
+        Mode::from_bits_truncate(0o700)
+    };
     for name in dirs {
-        match mkdirat(&dir, name, Mode::from_bits_truncate(0o700)) {
+        match mkdirat(&dir, name, dir_mode) {
             Ok(()) | Err(Errno::EEXIST) => {}
             Err(e) => {
                 return Err(anyhow!(e)).with_context(|| {

@@ -99,6 +99,8 @@ pub enum ApiErrorCode {
     StartFailed,
     SandboxLoginRequired,
     SandboxLoginUnsupported,
+    /// A symlink on the way to the sandbox's store is in, or leads to, a folder a sandbox can write.
+    SandboxStoreLinked,
     /// `sandbox.required` is on and the Session would run on the host.
     SandboxRequired,
     /// The global config, which may hold `sandbox.required`, cannot be read, and the Session
@@ -337,6 +339,7 @@ impl ApiErrorCode {
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
             Self::SandboxLoginRequired => "sandbox_login_required",
             Self::SandboxLoginUnsupported => "sandbox_login_unsupported",
+            Self::SandboxStoreLinked => "sandbox_store_linked",
             Self::SandboxRequired => "sandbox_required",
             Self::SandboxConfigUnreadable => "sandbox_config_unreadable",
             Self::BeforeStartHookFailed => "before_start_hook_failed",
@@ -535,6 +538,7 @@ impl ApiErrorCode {
             | Self::SpeechChanged
             | Self::SandboxLoginRequired
             | Self::SandboxLoginUnsupported
+            | Self::SandboxStoreLinked
             | Self::SandboxRequired
             | Self::SandboxConfigUnreadable
             | Self::AttachBranchExists
@@ -754,6 +758,7 @@ impl ApiErrorCode {
             b"start_failed" => Self::StartFailed,
             b"sandbox_login_required" => Self::SandboxLoginRequired,
             b"sandbox_login_unsupported" => Self::SandboxLoginUnsupported,
+            b"sandbox_store_linked" => Self::SandboxStoreLinked,
             b"sandbox_required" => Self::SandboxRequired,
             b"sandbox_config_unreadable" => Self::SandboxConfigUnreadable,
             b"before_start_hook_failed" => Self::BeforeStartHookFailed,
@@ -1351,6 +1356,7 @@ mod tests {
             StartFailed,
             SandboxLoginRequired,
             SandboxLoginUnsupported,
+            SandboxStoreLinked,
             BeforeStartHookFailed,
             SandboxMigrationDeferred,
             SandboxMigrationFailed,

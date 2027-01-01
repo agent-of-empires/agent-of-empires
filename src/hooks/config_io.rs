@@ -62,6 +62,33 @@ impl SymlinkPolicy {
     }
 }
 
+/// Runs a sandbox `install` of `file`, which is below `store`. A sandbox can swap a folder
+/// inside its store at any time, so for a file in one `install` works on a private copy, and
+/// the store is read and written from its root without following a link.
+pub(crate) fn install_in_store<T>(
+    store: &Path,
+    file: &Path,
+    install: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let rel = file.strip_prefix(store)?;
+    if rel.components().count() == 1 {
+        return install(file);
+    }
+    let (_, name) = split_in_bind(file)?;
+    let private = tempfile::tempdir()?;
+    let copy = private.path().join(name);
+    let before = crate::session::read_file_no_follow(store, rel)?;
+    if let Some(content) = &before {
+        std::fs::write(&copy, content)?;
+    }
+    let installed = install(&copy)?;
+    let after = SymlinkPolicy::Never.read(&copy)?;
+    if let Some(content) = after.filter(|after| before.as_ref() != Some(after)) {
+        crate::session::replace_file_no_follow(store, rel, content.as_bytes())?;
+    }
+    Ok(installed)
+}
+
 /// The bind root is the directory AoE owns and the file sits directly in it.
 fn split_in_bind(path: &Path) -> Result<(&Path, &std::ffi::OsStr)> {
     let dir = path

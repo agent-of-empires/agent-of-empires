@@ -743,30 +743,19 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
 ];
 
 fn rewrite_claude_plugin_paths(sandbox_dir: &Path, host_home: &Path) -> Result<()> {
-    let plugins_dir = sandbox_dir.join("plugins");
-    if !plugins_dir.exists() {
-        return Ok(());
-    }
-
     let host_home_str = host_home.to_string_lossy();
     let targets = [
-        plugins_dir.join("known_marketplaces.json"),
-        plugins_dir.join("installed_plugins.json"),
-        plugins_dir
-            .join("marketplaces")
-            .join("known_marketplaces.json"),
-        plugins_dir
-            .join("marketplaces")
-            .join("installed_plugins.json"),
-    ];
+        "plugins/known_marketplaces.json",
+        "plugins/installed_plugins.json",
+        "plugins/marketplaces/known_marketplaces.json",
+        "plugins/marketplaces/installed_plugins.json",
+    ]
+    .map(Path::new);
 
     for path in targets {
-        if !path.exists() {
-            continue;
-        }
-
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
+        let content = match crate::session::read_file_no_follow(sandbox_dir, path) {
+            Ok(Some(c)) => c,
+            Ok(None) => continue,
             Err(e) => {
                 tracing::warn!(target: "session.profile", "Failed to read {}: {}", path.display(), e);
                 continue;
@@ -786,7 +775,9 @@ fn rewrite_claude_plugin_paths(sandbox_dir: &Path, host_home: &Path) -> Result<(
 
         if changed {
             let serialized = serde_json::to_string(&value)?;
-            if let Err(e) = std::fs::write(&path, serialized) {
+            if let Err(e) =
+                crate::session::replace_file_no_follow(sandbox_dir, path, serialized.as_bytes())
+            {
                 tracing::warn!(target: "session.profile", "Failed to write {}: {}", path.display(), e);
             }
         }
@@ -1652,16 +1643,26 @@ pub(crate) fn agent_config_mount_tools() -> Vec<&'static str> {
 /// credential that prior AoE versions migrated there. SQLite state is deliberately
 /// not copied: it is process-local and is the source of the single-instance lock.
 fn seed_legacy_codex_auth(sandbox_dir: &Path, home: &Path) {
-    let auth = sandbox_dir.join("auth.json");
-    let legacy_auth = home.join(".codex").join(SANDBOX_SUBDIR).join("auth.json");
-    if auth.exists() || !legacy_auth.is_file() {
+    let name = Path::new("auth.json");
+    if sandbox_dir.join(name).symlink_metadata().is_ok() {
         return;
     }
-
-    if let Err(e) = std::fs::copy(&legacy_auth, &auth) {
+    let legacy = home.join(".codex");
+    let seeded =
+        crate::session::read_file_no_follow_bytes(&legacy, &Path::new(SANDBOX_SUBDIR).join(name))
+            .and_then(|content| match content {
+                Some(content) => crate::session::replace_file_no_follow_as(
+                    sandbox_dir,
+                    name,
+                    &content,
+                    nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+                ),
+                None => Ok(()),
+            });
+    if let Err(e) = seeded {
         tracing::warn!(target: "session.profile",
-            "Failed to seed isolated Codex auth from {} to {}: {}",
-            legacy_auth.display(), auth.display(), e
+            "Failed to seed isolated Codex auth from {} to {}: {:#}",
+            legacy.display(), sandbox_dir.display(), e
         );
     }
 }
@@ -1750,7 +1751,7 @@ fn seed_sandbox_dir_from(
         // no concurrent writer is expected.
         let preserved_codex_state = if agent_format_is_codex_json(mount.tool_name) {
             let sandbox_config = sandbox_dir.join("config.toml");
-            crate::hooks::snapshot_codex_hooks_state(&sandbox_config)
+            crate::hooks::snapshot_codex_hooks_state(&sandbox_config, SymlinkPolicy::Never)
                 .inspect_err(|e| {
                     tracing::warn!(target: "session.profile",
                         "Failed to snapshot Codex [hooks.state] from {}: {}",
@@ -2007,71 +2008,10 @@ pub(crate) fn compute_volume_paths_with_resolve(
                 .canonicalize()
                 .unwrap_or_else(|_| project_path.to_path_buf());
 
-            // Check if project_path is a worktree (different from the main repo root).
-            // Mount enough of the filesystem so the worktree's relative gitdir reference
-            // resolves correctly inside the container.
             if main_repo_canonical != project_canonical {
-                if project_canonical.starts_with(&main_repo_canonical) {
-                    // Worktree is inside the main repo (bare repo layout) --
-                    // mounting the main repo is sufficient.
-                    let name = main_repo_canonical
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "workspace".to_string());
-                    let container_base = format!("/workspace/{}", name);
-                    let relative_worktree = project_canonical
-                        .strip_prefix(&main_repo_canonical)
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_default();
-                    let working_dir = if relative_worktree.as_os_str().is_empty() {
-                        container_base.clone()
-                    } else {
-                        format!("{}/{}", container_base, relative_worktree.display())
-                    };
-
-                    return Ok((
-                        vec![VolumeMount {
-                            host_path: main_repo_canonical.to_string_lossy().to_string(),
-                            container_path: container_base,
-                            read_only: false,
-                        }],
-                        working_dir,
-                        MountResolve::Resolved,
-                    ));
-                } else {
-                    // Worktree is a sibling of the main repo (non-bare layout).
-                    // Mount each separately under /workspace/, preserving their
-                    // relative path structure from their common ancestor. This
-                    // ensures the worktree's .git file (which contains a relative
-                    // gitdir path) resolves correctly inside the container.
-                    let common = common_ancestor(&main_repo_canonical, &project_canonical);
-                    let repo_rel = main_repo_canonical
-                        .strip_prefix(&common)
-                        .unwrap_or(&main_repo_canonical);
-                    let wt_rel = project_canonical
-                        .strip_prefix(&common)
-                        .unwrap_or(&project_canonical);
-
-                    let repo_container = format!("/workspace/{}", repo_rel.display());
-                    let wt_container = format!("/workspace/{}", wt_rel.display());
-
-                    return Ok((
-                        vec![
-                            VolumeMount {
-                                host_path: main_repo_canonical.to_string_lossy().to_string(),
-                                container_path: repo_container,
-                                read_only: false,
-                            },
-                            VolumeMount {
-                                host_path: project_canonical.to_string_lossy().to_string(),
-                                container_path: wt_container.clone(),
-                                read_only: false,
-                            },
-                        ],
-                        wt_container,
-                        MountResolve::Resolved,
-                    ));
-                }
+                let (volumes, workdir) =
+                    linked_worktree_volume_paths(&main_repo_canonical, &project_canonical);
+                return Ok((volumes, workdir, MountResolve::Resolved));
             }
         }
     }
@@ -2094,6 +2034,32 @@ pub(crate) fn compute_volume_paths_with_resolve(
     ))
 }
 
+fn linked_worktree_volume_paths(main_repo: &Path, project: &Path) -> (Vec<VolumeMount>, String) {
+    // A worktree inside the main repo (bare repo layout) needs only the main repo mounted. A
+    // sibling is mounted too, keeping the layout under the common ancestor so that relative
+    // gitdir paths resolve in the container.
+    let inside = project.starts_with(main_repo);
+    let common = if inside {
+        main_repo.parent().unwrap_or(main_repo).to_path_buf()
+    } else {
+        common_ancestor(main_repo, project)
+    };
+    let container_path = |path: &Path| {
+        let relative = path.strip_prefix(&common).unwrap_or(path);
+        format!("/workspace/{}", relative.display())
+    };
+    let mount = |path: &Path| VolumeMount {
+        host_path: path.to_string_lossy().into_owned(),
+        container_path: container_path(path),
+        read_only: false,
+    };
+    let mut volumes = vec![mount(main_repo)];
+    if !inside {
+        volumes.push(mount(project));
+    }
+    (volumes, container_path(project))
+}
+
 /// Compute volume mounts for a multi-repo workspace.
 ///
 /// The workspace directory contains worktrees that point back to their main repos
@@ -2106,9 +2072,10 @@ pub(crate) fn compute_workspace_volume_paths(
     workspace_path: &Path,
     ws_info: &crate::session::WorkspaceInfo,
 ) -> Result<(Vec<VolumeMount>, String)> {
-    let workspace_canonical = workspace_path
-        .canonicalize()
-        .unwrap_or_else(|_| workspace_path.to_path_buf());
+    // A workspace that is still to be created gets the path it will have.
+    let workspace_canonical =
+        crate::migrations::v033_isolate_sandbox_content::canonical_expected_path(workspace_path)
+            .unwrap_or_else(|_| workspace_path.to_path_buf());
 
     // Collect all unique main repo paths
     let mut main_repo_paths: Vec<PathBuf> = Vec::new();
@@ -3112,6 +3079,223 @@ fn glob_roots(project_volumes: &[VolumeMount]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The mask paths a create uses, without preparing stores or creating mountpoints.
+/// `direct_only` keeps those on a direct child of a base, the only ones the store link check
+/// counts, so that its globs do not walk each tree.
+fn resolved_volume_ignore_paths(
+    project_volumes: &[VolumeMount],
+    roots: &[(String, String)],
+    working_dir: &str,
+    ignores: &[String],
+    extra_volumes: &[String],
+    direct_only: bool,
+    move_paths: Option<(&Path, &Path)>,
+) -> Result<Vec<String>> {
+    let mut bases: Vec<&str> = project_volumes
+        .iter()
+        .map(|volume| volume.container_path.as_str())
+        .collect();
+    if !bases.contains(&working_dir) {
+        bases.push(working_dir);
+    }
+    let mut paths = Vec::new();
+    for ignore in ignores {
+        if let Err(reason) = crate::session::validate_volume_ignore_format(ignore) {
+            tracing::warn!(target: "session.profile",
+                "Ignoring sandbox.volume_ignores entry {ignore:?}: {reason}");
+            continue;
+        }
+        let mut pattern = ignore.as_str();
+        if direct_only {
+            while let Some(rest) = pattern.strip_prefix("**/") {
+                pattern = rest;
+            }
+            if Path::new(pattern).components().count() != 1 {
+                continue;
+            }
+        }
+        // By `ignore`: `**/name` still masks only a directory that exists.
+        if has_glob_metachars(ignore) {
+            if let Some((source, destination)) = move_paths {
+                paths.extend(projected_glob_ignore(pattern, roots, source, destination));
+            } else {
+                paths.extend(expand_glob_ignore(pattern, roots));
+            }
+        } else {
+            paths.extend(bases.iter().map(|base| format!("{base}/{pattern}")));
+        }
+    }
+    if let Some(path) = paths.iter().find(|path| path.contains(':')) {
+        anyhow::bail!(
+            "Cannot mask {path}: a ':' in the path would be read as a bind-mount spec. \
+             Rename the directory or remove the entry from sandbox.volume_ignores"
+        );
+    }
+    let extras: Vec<_> = extra_volumes
+        .iter()
+        .filter_map(|entry| parse_extra_volume(entry))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|path| {
+        seen.insert(path.clone())
+            && !extras.iter().any(|extra| {
+                let extra = Path::new(&extra.container_path);
+                let path = Path::new(path);
+                path.starts_with(extra) || extra.starts_with(path)
+            })
+    });
+    Ok(paths)
+}
+
+/// The project, `~/.ssh` and `extra_volumes` mounts of a create, then its masks, which have an
+/// empty source: they are kept for what they hide.
+pub(crate) fn sandbox_exposure_mounts(
+    project: Vec<VolumeMount>,
+    working_dir: &str,
+    sandbox: &super::SandboxConfig,
+) -> Result<Vec<VolumeMount>> {
+    let roots = glob_roots(&project);
+    exposure_mounts(project, &roots, working_dir, sandbox, None)
+}
+
+/// [`sandbox_exposure_mounts`] for a checkout still at `source` that will move to `destination`.
+/// Its linked-worktree metadata gives the layout; glob masks must survive the move.
+pub(crate) fn sandbox_exposure_mounts_after_move(
+    source: &Path,
+    destination: &Path,
+    sandbox: &super::SandboxConfig,
+) -> Result<Vec<VolumeMount>> {
+    let linked_main = std::fs::read_to_string(source.join(".git"))
+        .ok()
+        .and_then(|gitfile| GitWorktree::gitfile_target(source, &gitfile))
+        .and_then(|admin| GitWorktree::find_main_repo_from_worktree_gitdir(&admin));
+    let (moved, (project, working_dir)) = if let Some(main) = linked_main {
+        let moved =
+            crate::migrations::v033_isolate_sandbox_content::canonical_expected_path(destination)?;
+        let layout = linked_worktree_volume_paths(&main.canonicalize()?, &moved);
+        (moved, layout)
+    } else {
+        let layout = compute_volume_paths(destination, &destination.to_string_lossy())?;
+        (destination.to_path_buf(), layout)
+    };
+    let roots = glob_roots(&project);
+    let source = source.canonicalize()?;
+    exposure_mounts(
+        project,
+        &roots,
+        &working_dir,
+        sandbox,
+        Some((&source, &moved)),
+    )
+}
+
+/// Expand the direct-child globs used by the store-link check against the future layout.
+/// A separately mounted worktree carries its contents with it. An ancestor mount instead
+/// loses the source directory and gains the destination, which may match a different glob.
+fn projected_glob_ignore(
+    pattern: &str,
+    roots: &[(String, String)],
+    source: &Path,
+    destination: &Path,
+) -> Vec<String> {
+    let mut paths = Vec::new();
+    for root_pair in roots {
+        let (host, container) = root_pair;
+        let root = Path::new(host);
+        if root == destination {
+            paths.extend(
+                expand_glob_ignore(
+                    pattern,
+                    &[(source.to_string_lossy().into_owned(), container.clone())],
+                )
+                .into_iter()
+                .filter(|path| {
+                    let Ok(relative) = Path::new(path).strip_prefix(container) else {
+                        return false;
+                    };
+                    // A directory moves with the checkout. A directory symlink need not:
+                    // an absolute target may still name the old checkout. A relative link
+                    // to a direct, real sibling directory does move intact; other link
+                    // chains cannot establish a future match here.
+                    let matched = source.join(relative);
+                    std::fs::symlink_metadata(&matched).is_ok_and(|metadata| {
+                        if !metadata.file_type().is_symlink() {
+                            return true;
+                        }
+                        std::fs::read_link(&matched).is_ok_and(|target| {
+                            let mut components = target.components();
+                            matches!(components.next(), Some(std::path::Component::Normal(_)))
+                                && components.next().is_none()
+                                && std::fs::symlink_metadata(source.join(target))
+                                    .is_ok_and(|metadata| metadata.is_dir())
+                        })
+                    })
+                }),
+            );
+            continue;
+        }
+        paths.extend(
+            expand_glob_ignore(pattern, std::slice::from_ref(root_pair))
+                .into_iter()
+                .filter(|path| {
+                    let Ok(relative) = Path::new(path).strip_prefix(container) else {
+                        return false;
+                    };
+                    let matched = root.join(relative);
+                    // A directory (including a symlink to it) that disappears cannot prove
+                    // a future mask. Failed resolution is uncertainty, not protection.
+                    !matched.starts_with(source)
+                        && matched
+                            .canonicalize()
+                            .is_ok_and(|target| !target.starts_with(source))
+                }),
+        );
+        if destination.parent() == Some(root) {
+            if let Some(name) = destination.file_name() {
+                let name = Path::new(name);
+                if glob::Pattern::new(pattern).is_ok_and(|glob| glob.matches_path(name))
+                    && crate::session::validate_volume_ignore_format(&name.to_string_lossy())
+                        .is_ok()
+                {
+                    paths.push(format!("{container}/{}", name.display()));
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn exposure_mounts(
+    mut project: Vec<VolumeMount>,
+    roots: &[(String, String)],
+    working_dir: &str,
+    sandbox: &super::SandboxConfig,
+    move_paths: Option<(&Path, &Path)>,
+) -> Result<Vec<VolumeMount>> {
+    // Masks a create refuses hide nothing, and must not drop the mounts from the check.
+    let masks = resolved_volume_ignore_paths(
+        &project,
+        roots,
+        working_dir,
+        &sandbox.volume_ignores,
+        &sandbox.extra_volumes,
+        true,
+        move_paths,
+    )
+    .unwrap_or_default();
+    if sandbox.mount_ssh {
+        let home = dirs::home_dir().context("Could not find home directory")?;
+        project.push(ssh_mount(&home));
+    }
+    let mut mounts = with_extra_volumes(project, &sandbox.extra_volumes);
+    mounts.extend(masks.into_iter().map(|container_path| VolumeMount {
+        host_path: String::new(),
+        container_path,
+        read_only: false,
+    }));
+    Ok(mounts)
+}
+
 /// Produce a deterministic Docker volume name for a named volume_ignores mount.
 ///
 /// Uses the full session ID as a prefix so volumes can be enumerated on deletion.
@@ -3501,7 +3685,7 @@ pub(crate) struct SandboxYolo {
 }
 
 /// `host:container[:ro]`, or `None` when malformed.
-fn parse_extra_volume(entry: &str) -> Option<VolumeMount> {
+pub(crate) fn parse_extra_volume(entry: &str) -> Option<VolumeMount> {
     let parts: Vec<&str> = entry.splitn(3, ':').collect();
     (parts.len() >= 2).then(|| VolumeMount {
         host_path: parts[0].to_string(),
@@ -3519,18 +3703,23 @@ pub(crate) fn planned_workspace_mounts(
     extra_volumes: &[String],
 ) -> Result<(Vec<VolumeMount>, String)> {
     let project_path = Path::new(project_path_str);
-    let (mut volumes, working_dir) = if let Some(ws_info) = workspace_info {
+    let (volumes, working_dir) = if let Some(ws_info) = workspace_info {
         compute_workspace_volume_paths(project_path, ws_info)?
     } else {
         let (volumes, path, _) = compute_volume_paths_with_resolve(project_path, project_path_str)?;
         (volumes, path)
     };
+    Ok((with_extra_volumes(volumes, extra_volumes), working_dir))
+}
+
+/// `volumes` after the `extra_volumes` that replace a mount at the same container path. The last
+/// one wins, as in the launch's own deduplication.
+fn with_extra_volumes(mut volumes: Vec<VolumeMount>, extra_volumes: &[String]) -> Vec<VolumeMount> {
     volumes.extend(
         extra_volumes
             .iter()
             .filter_map(|entry| parse_extra_volume(entry)),
     );
-    // Last writer wins, as in the launch's own deduplication.
     let mut seen = std::collections::HashSet::new();
     let mut planned: Vec<VolumeMount> = volumes
         .into_iter()
@@ -3538,7 +3727,16 @@ pub(crate) fn planned_workspace_mounts(
         .filter(|volume| seen.insert(volume.container_path.clone()))
         .collect();
     planned.reverse();
-    Ok((planned, working_dir))
+    planned
+}
+
+/// The mount that shares `~/.ssh` with a sandbox.
+fn ssh_mount(home: &Path) -> VolumeMount {
+    VolumeMount {
+        host_path: home.join(".ssh").to_string_lossy().into_owned(),
+        container_path: format!("{CONTAINER_HOME}/.ssh"),
+        read_only: true,
+    }
 }
 
 fn home_seed_mountable(
@@ -3597,20 +3795,16 @@ pub(crate) fn build_container_config(
         compute_volume_paths_with_resolve(project_path, project_path_str)?
     };
 
-    // Collect all paths that should receive volume_ignores: the workspace_path
-    // (where builds happen) plus every project mount root (which may differ in
-    // bare-repo layouts where workspace_path is a subdirectory of the mount).
-    let mut volume_ignore_bases: Vec<String> = project_volumes
-        .iter()
-        .map(|v| v.container_path.clone())
-        .collect();
-    if !volume_ignore_bases.contains(&workspace_path) {
-        volume_ignore_bases.push(workspace_path.clone());
-    }
-
-    // (host, container) roots for expanding glob volume_ignores against the live
-    // filesystem. Captured before `project_volumes` is moved into `volumes`.
-    let glob_roots = glob_roots(&project_volumes);
+    let sandbox_config = launch_config.sandbox();
+    let expanded_ignore_paths = resolved_volume_ignore_paths(
+        &project_volumes,
+        &glob_roots(&project_volumes),
+        &workspace_path,
+        &sandbox_config.volume_ignores,
+        &sandbox_config.extra_volumes,
+        false,
+        None,
+    )?;
 
     let mut volumes = project_volumes;
     let git_candidates: Vec<PathBuf> = match workspace_info {
@@ -3626,8 +3820,6 @@ pub(crate) fn build_container_config(
     if crate::containers::get_container_runtime().supports_read_only_volumes() {
         volumes.extend(git_exec_surface_overlays(&volumes, &git_candidates)?);
     }
-
-    let sandbox_config = launch_config.sandbox();
 
     let mut environment = collect_environment(sandbox_config, sandbox_info);
     // Pin the home used to place agent hooks. Container images may declare a
@@ -3694,15 +3886,8 @@ pub(crate) fn build_container_config(
         });
     }
 
-    if sandbox_config.mount_ssh {
-        let ssh_dir = home.join(".ssh");
-        if ssh_dir.exists() {
-            volumes.push(VolumeMount {
-                host_path: ssh_dir.to_string_lossy().to_string(),
-                container_path: format!("{}/.ssh", CONTAINER_HOME),
-                read_only: true,
-            });
-        }
+    if sandbox_config.mount_ssh && home.join(".ssh").exists() {
+        volumes.push(ssh_mount(&home));
     }
 
     // Mount GCP credentials at the well-known ADC path for Claude+Vertex.
@@ -3752,6 +3937,19 @@ pub(crate) fn build_container_config(
     let mut identity_publisher_path: Option<(PathBuf, String)> = None;
     let mut identity_output_path: Option<(PathBuf, String)> = None;
     let mut plugin_sidecar_publisher = false;
+    crate::session::store_links::ensure_safe_agent_stores(
+        agent_selection.tool,
+        agent_selection.command,
+        profile_session_config,
+        instance_id,
+        || {
+            crate::session::store_links::planned_mounts(
+                project_path_str,
+                workspace_info,
+                &profile_config.sandbox,
+            )
+        },
+    )?;
     let content_roots = sandbox_content_roots(
         agent_selection.tool,
         agent_selection.command,
@@ -3946,12 +4144,12 @@ pub(crate) fn build_container_config(
                                 })
                                 .or_else(|| Some(sandbox_dir.join(relative)))
                         });
-                if let Some(config_file) = config_file {
-                    match (sidecar.install)(
-                        &config_file,
-                        crate::hooks::HookInstallTarget::Sandbox,
-                        &events,
-                    ) {
+                if let Some((config_file, (_, store))) =
+                    config_file.zip(active_sandbox_config.as_ref())
+                {
+                    match crate::hooks::install_in_store(store, &config_file, |file| {
+                        (sidecar.install)(file, crate::hooks::HookInstallTarget::Sandbox, &events)
+                    }) {
                         Ok(()) => {
                             let publishes_identity =
                                 events.iter().any(|event| event.identity_field.is_some());
@@ -4004,32 +4202,30 @@ pub(crate) fn build_container_config(
                                 .ok()
                                 .map(|relative| sandbox_dir.join(relative))
                         });
-                if let Some(settings_file) = settings_file {
+                if let Some((settings_file, (_, store))) =
+                    settings_file.zip(active_sandbox_config.as_ref())
+                {
                     // `false` means nothing landed (Codex's `hooks` feature is off), so no
                     // publisher may be reported for this launch.
-                    let result = match hook_cfg.format {
-                        crate::agents::HookFormat::CodexJson => {
-                            crate::hooks::install_codex_json_hooks(
-                                &settings_file,
-                                &events,
-                                crate::hooks::HookInstallTarget::Sandbox,
-                            )
-                        }
-                        crate::agents::HookFormat::JsonSettings => crate::hooks::install_hooks(
+                    let target = crate::hooks::HookInstallTarget::Sandbox;
+                    let result =
+                        crate::hooks::install_in_store(
+                            store,
                             &settings_file,
-                            &events,
-                            crate::hooks::HookInstallTarget::Sandbox,
-                        )
-                        .map(|()| true),
-                        crate::agents::HookFormat::JsonNamedGroups => {
-                            crate::hooks::install_named_group_hooks(
-                                &settings_file,
-                                &events,
-                                crate::hooks::HookInstallTarget::Sandbox,
-                            )
-                            .map(|()| true)
-                        }
-                    };
+                            |file| match hook_cfg.format {
+                                crate::agents::HookFormat::CodexJson => {
+                                    crate::hooks::install_codex_json_hooks(file, &events, target)
+                                }
+                                crate::agents::HookFormat::JsonSettings => {
+                                    crate::hooks::install_hooks(file, &events, target)
+                                        .map(|()| true)
+                                }
+                                crate::agents::HookFormat::JsonNamedGroups => {
+                                    crate::hooks::install_named_group_hooks(file, &events, target)
+                                        .map(|()| true)
+                                }
+                            },
+                        );
                     match result {
                         Ok(installed) => {
                             let publishes_identity = installed
@@ -4133,14 +4329,11 @@ pub(crate) fn build_container_config(
         }
     }
 
-    // Add extra_volumes from config (host:container format)
-    // Also collect container paths to filter conflicting volume_ignores later
+    // Add extra_volumes from config (host:container format).
     tracing::debug!(target: "session.profile",
         "extra_volumes from config: {:?}",
         sandbox_config.extra_volumes
     );
-    let mut extra_volume_container_paths: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
     for entry in &sandbox_config.extra_volumes {
         if let Some(volume) = parse_extra_volume(entry) {
             tracing::info!(target: "session.profile",
@@ -4149,62 +4342,11 @@ pub(crate) fn build_container_config(
                 volume.container_path,
                 volume.read_only
             );
-            extra_volume_container_paths.insert(volume.container_path.clone());
             volumes.push(volume);
         } else {
             tracing::warn!(target: "session.profile", "Ignoring malformed extra_volume entry: {}", entry);
         }
     }
-
-    // Resolve volume_ignores into concrete container mount paths. Literal entries
-    // mount unconditionally at every workspace base (the path need not exist yet,
-    // since the anonymous/named volume shadows it once created). Glob entries are
-    // expanded against the host filesystem now (#2045): a point-in-time snapshot,
-    // since Docker needs concrete mount paths when the container starts.
-    let mut resolved_ignore_paths: Vec<String> = Vec::new();
-    for ignore in &sandbox_config.volume_ignores {
-        // Repo TOML is only type-checked; an entry like `../..:/host` would
-        // otherwise become a host bind mount.
-        if let Err(reason) = crate::session::validate_volume_ignore_format(ignore) {
-            tracing::warn!(
-                target: "session.profile",
-                "Ignoring sandbox.volume_ignores entry {ignore:?}: {reason}"
-            );
-            continue;
-        }
-        if has_glob_metachars(ignore) {
-            resolved_ignore_paths.extend(expand_glob_ignore(ignore, &glob_roots));
-        } else {
-            for base_path in &volume_ignore_bases {
-                resolved_ignore_paths.push(format!("{}/{}", base_path, ignore));
-            }
-        }
-    }
-
-    // A ':' (from the project path) would make `-v` read the mask as a bind spec.
-    if let Some(path) = resolved_ignore_paths.iter().find(|p| p.contains(':')) {
-        anyhow::bail!(
-            "Cannot mask {path}: a ':' in the path would be read as a bind-mount spec. \
-             Rename the directory or remove the entry from sandbox.volume_ignores"
-        );
-    }
-
-    // Drop duplicates (a glob can match the same dir under overlapping bases) and
-    // filter conflicts with extra_volumes, which take precedence over
-    // volume_ignores. Conflicts: exact match, ignore is a parent of an extra, or
-    // ignore sits inside an extra.
-    let mut seen_ignore = std::collections::HashSet::new();
-    let expanded_ignore_paths: Vec<String> = resolved_ignore_paths
-        .into_iter()
-        .filter(|path| seen_ignore.insert(path.clone()))
-        .filter(|path| {
-            !extra_volume_container_paths.iter().any(|extra_path| {
-                path == extra_path
-                    || extra_path.starts_with(&format!("{}/", path))
-                    || path.starts_with(&format!("{}/", extra_path))
-            })
-        })
-        .collect();
 
     let named_ignore_volumes_authoritative = mount_resolve == MountResolve::Resolved;
 
@@ -4394,6 +4536,88 @@ mod tests {
         )
     }
 
+    #[test]
+    fn inside_repo_rename_projects_future_matching_glob_masks() -> anyhow::Result<()> {
+        let (root, _repo) = crate::git::test_support::init_repo();
+        let main = root.path().canonicalize()?;
+        let source = main.join("fixed-cache");
+        let destination = main.join("new-cache");
+        let git = GitWorktree::new(main)?;
+        git.create_worktree("old", &source, true, None)?;
+        let sandbox = crate::session::config::SandboxConfig {
+            mount_ssh: false,
+            extra_volumes: Vec::new(),
+            volume_ignores: vec!["*-cache".into()],
+            ..Default::default()
+        };
+        let projected = sandbox_exposure_mounts_after_move(&source, &destination, &sandbox)?;
+        git.move_worktree(&source, &destination)?;
+        let (project, workdir) = compute_volume_paths(&destination, destination.to_str().unwrap())?;
+        let actual = sandbox_exposure_mounts(project, &workdir, &sandbox)?;
+        let mask_paths = |mounts: &[VolumeMount]| {
+            let mut paths: Vec<_> = mounts
+                .iter()
+                .filter(|mount| mount.host_path.is_empty())
+                .map(|mount| mount.container_path.clone())
+                .collect();
+            paths.sort();
+            paths
+        };
+        let actual_masks = mask_paths(&actual);
+        assert!(actual_masks.iter().any(|path| path.ends_with("/new-cache")));
+        assert!(!actual_masks
+            .iter()
+            .any(|path| path.ends_with("/fixed-cache")));
+        assert_eq!(mask_paths(&projected), actual_masks);
+        Ok(())
+    }
+
+    #[test]
+    fn separate_worktree_rename_projects_only_glob_directories_that_survive() -> anyhow::Result<()>
+    {
+        let (main, _repo) = crate::git::test_support::init_repo();
+        let root = tempfile::tempdir()?;
+        let source = root.path().canonicalize()?.join("old");
+        let destination = source.with_file_name("new");
+        let git = GitWorktree::new(main.path().into())?;
+        git.create_worktree("moving", &source, true, None)?;
+        fs::create_dir(source.join("payload"))?;
+        fs::create_dir(source.join("real-cache"))?;
+        std::os::unix::fs::symlink(source.join("payload"), source.join("absolute-cache"))?;
+        std::os::unix::fs::symlink("payload", source.join("relative-cache"))?;
+        let sandbox = crate::session::config::SandboxConfig {
+            mount_ssh: false,
+            extra_volumes: Vec::new(),
+            volume_ignores: vec!["*-cache".into()],
+            ..Default::default()
+        };
+        let projected = sandbox_exposure_mounts_after_move(&source, &destination, &sandbox)?;
+        git.move_worktree(&source, &destination)?;
+        let (project, workdir) = compute_volume_paths(&destination, destination.to_str().unwrap())?;
+        let actual = sandbox_exposure_mounts(project, &workdir, &sandbox)?;
+        let mask_paths = |mounts: &[VolumeMount]| {
+            let mut paths: Vec<_> = mounts
+                .iter()
+                .filter(|mount| mount.host_path.is_empty())
+                .map(|mount| mount.container_path.clone())
+                .collect();
+            paths.sort();
+            paths
+        };
+        let actual_masks = mask_paths(&actual);
+        assert!(actual_masks
+            .iter()
+            .any(|path| path.ends_with("/real-cache")));
+        assert!(actual_masks
+            .iter()
+            .any(|path| path.ends_with("/relative-cache")));
+        assert!(!actual_masks
+            .iter()
+            .any(|path| path.ends_with("/absolute-cache")));
+        assert_eq!(mask_paths(&projected), actual_masks);
+        Ok(())
+    }
+
     struct IsolatedHome {
         _home: crate::session::test_support::HomeGuard,
         _home_dir: TempDir,
@@ -4414,6 +4638,218 @@ mod tests {
                 _base: base,
             }
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_store_symlink_is_refused_only_where_a_sandbox_can_write() {
+        use crate::migrations::v033_isolate_sandbox_content::TRASHED_CONTAINER_RUNS;
+        use crate::session::SandboxStoreLinked;
+        // (link below home, its target, the other sandboxed session's project, whether that
+        // session is trashed and its container still runs, refused)
+        for (link, target, other, trashed, refused) in [
+            (".claude", "outside", "other", None, false),
+            (".claude", "project/claude", "other", None, true),
+            (".claude", "other/claude", "other", None, true),
+            (".claude", "OTHER/claude", "other", None, true),
+            (".claude", "other/claude", "other", Some(false), false),
+            (".claude", "other/claude", "other", Some(true), true),
+            (".claude/sandbox-v2", "outside", "home/.claude", None, true),
+        ] {
+            let isolated = IsolatedHome::new();
+            let root = TempDir::new().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            for dir in ["outside", "project/claude", "other/claude"] {
+                fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            let home = isolated._home_dir.path();
+            std::os::unix::fs::symlink(home, root.join("home")).unwrap();
+            fs::create_dir_all(home.join(link).parent().unwrap()).unwrap();
+            let target = root.join(target);
+            if !target.exists() {
+                continue; // This filesystem tells case apart.
+            }
+            std::os::unix::fs::symlink(&target, home.join(link)).unwrap();
+            let mut row =
+                crate::session::Instance::new("other", root.join(other).to_str().unwrap());
+            row.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+            if trashed.is_some() {
+                row.trash();
+            }
+            let runs = trashed == Some(true);
+            TRASHED_CONTAINER_RUNS.with(|hook| hook.set(runs));
+            fs::write(
+                crate::session::get_app_dir().unwrap().join("sessions.json"),
+                serde_json::to_vec(&[row]).unwrap(),
+            )
+            .unwrap();
+
+            let case = format!("{link} -> {}", target.display());
+            let project = root.join("project");
+            let mut launch = crate::session::Instance::new("launch", project.to_str().unwrap());
+            launch.tool = "claude".into();
+            launch.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+            let built = Build::new("claude").run(&project);
+
+            if refused {
+                let error = built.err().expect(&case);
+                let linked = error.downcast_ref::<SandboxStoreLinked>().expect(&case);
+                let named = (!target.starts_with(&project)).then_some(if runs {
+                    "\"other\" (in the trash)"
+                } else {
+                    "\"other\""
+                });
+                assert_eq!(linked.0.session.as_deref(), named, "{case}");
+                assert_eq!(linked.0.trashed_container.is_some(), runs, "{case}");
+                assert_eq!(linked.0.link_in_folder, other == "home/.claude", "{case}");
+                assert_eq!(linked.0.agent_config_link, link == ".claude", "{case}");
+                if !runs && link == ".claude" {
+                    assert!(linked.0.fix().contains("replace only"), "{case}");
+                    assert!(linked.0.fix().contains("including sandbox-v2"), "{case}");
+                }
+                assert_eq!(fs::read_dir(&target).unwrap().count(), 0, "{case}");
+                // A restart is refused before it stops the agent or discards its container.
+                for refusal in [launch.test_launchable_strict(), launch.test_launchable()] {
+                    assert!(refusal.unwrap_err().is::<SandboxStoreLinked>(), "{case}");
+                }
+            } else {
+                built.expect(&case);
+                assert!(
+                    target.join("sandbox-v2/test-instance-id").is_dir(),
+                    "{case}"
+                );
+            }
+        }
+        TRASHED_CONTAINER_RUNS.with(|hook| hook.set(false));
+    }
+
+    #[test]
+    fn store_writes_stay_in_the_store() {
+        let root = TempDir::new().unwrap();
+        let [home, store, outside] = ["home", "store", "outside"].map(|dir| root.path().join(dir));
+        for dir in [&home.join(".codex/sandbox"), &store, &outside] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let plugins = serde_json::json!({ "installLocation": home.join("plugin") }).to_string();
+        fs::write(outside.join("known_marketplaces.json"), &plugins).unwrap();
+        fs::write(outside.join("config.toml"), "").unwrap();
+        fs::write(home.join(".codex/sandbox/auth.json"), "{}").unwrap();
+        for (target, link) in [
+            ("", "plugins"),
+            ("auth.json", "auth.json"),
+            ("config.toml", "config.toml"),
+        ] {
+            std::os::unix::fs::symlink(outside.join(target), store.join(link)).unwrap();
+        }
+
+        _ = rewrite_claude_plugin_paths(&store, &home);
+        seed_legacy_codex_auth(&store, &home);
+        _ = crate::hooks::restore_codex_hooks_state(
+            &store.join("config.toml"),
+            toml_edit::value(1),
+        );
+
+        let read = |name: &str| fs::read_to_string(outside.join(name)).unwrap();
+        assert_eq!(read("known_marketplaces.json"), plugins);
+        assert_eq!(read("config.toml"), "");
+        assert!(!outside.join("auth.json").exists());
+        let nested = store.join("agents/hooks.json");
+        let install = |swap: bool| {
+            crate::hooks::install_in_store(&store, &nested, |file| {
+                if swap {
+                    fs::remove_dir_all(store.join("agents"))?;
+                    std::os::unix::fs::symlink(&outside, store.join("agents"))?;
+                }
+                Ok(fs::write(file, format!("swap {swap}"))?)
+            })
+        };
+        install(false).unwrap();
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "swap false");
+        assert!(install(true).is_err(), "the folder became a link meanwhile");
+        assert!(!outside.join("hooks.json").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_store_symlink_into_another_sandboxs_own_folders_is_refused() {
+        use crate::session::SandboxStoreLinked;
+        let isolated = IsolatedHome::new();
+        let home = isolated._home_dir.path();
+        let project = TempDir::new().unwrap();
+        let mut row = crate::session::Instance::new("other", "/nonexistent/other");
+        row.tool = "codex".into();
+        row.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        let sessions = crate::session::get_app_dir().unwrap().join("sessions.json");
+        fs::write(sessions, serde_json::to_vec(&[&row]).unwrap()).unwrap();
+        let staged = crate::hooks::declared_sandbox_dir(&row.id).unwrap();
+        let store = home
+            .join(".codex")
+            .join(SANDBOX_PRIVATE_SUBDIR)
+            .join(&row.id);
+        let link = home.join(".claude");
+        for folder in [
+            crate::session::artifacts::artifact_dir_path(&row.id).unwrap(),
+            crate::hooks::hook_status_dir(&row.id).unwrap(),
+            staged.join("config"),
+            store,
+        ] {
+            _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(folder.join("claude"), &link).unwrap();
+            let error = Build::new("claude").run(project.path()).err().unwrap();
+            let linked = error.downcast_ref::<SandboxStoreLinked>().unwrap();
+            assert_eq!(linked.0.session.as_deref(), Some("\"other\""));
+        }
+    }
+
+    #[test]
+    fn a_workspace_plans_the_same_mounts_before_and_after_it_exists() {
+        let root = TempDir::new().unwrap();
+        let real = root.path().join("real");
+        fs::create_dir_all(real.join("main")).unwrap();
+        std::os::unix::fs::symlink(&real, root.path().join("alias")).unwrap();
+        let workspace = root.path().join("alias/ws");
+        let info: crate::session::WorkspaceInfo = serde_json::from_value(serde_json::json!({
+            "branch": "b", "workspace_dir": workspace, "created_at": "2026-01-01T00:00:00Z",
+            "repos": [{
+                "name": "main", "source_path": real.join("main"), "branch": "b",
+                "worktree_path": workspace.join("main"), "main_repo_path": real.join("main"),
+                "managed_by_aoe": true,
+            }],
+        }))
+        .unwrap();
+        let mounts = || {
+            let (mounts, _) = compute_workspace_volume_paths(&workspace, &info).unwrap();
+            mounts
+                .into_iter()
+                .map(|mount| (mount.host_path, mount.container_path))
+                .collect::<Vec<_>>()
+        };
+        let planned = mounts();
+        fs::create_dir(&workspace).unwrap();
+        assert_eq!(planned, mounts());
+    }
+
+    #[test]
+    fn a_replaced_mount_is_not_one_a_sandbox_can_write() {
+        let project = TempDir::new().unwrap();
+        let path = project.path().to_str().unwrap();
+        let mounts = |extra: &[String]| {
+            let sandbox = crate::session::config::SandboxConfig {
+                extra_volumes: extra.to_vec(),
+                ..Default::default()
+            };
+            crate::session::store_links::planned_mounts(path, None, &sandbox).unwrap()
+        };
+        let [mount] = &mounts(&[])[..] else {
+            panic!("one project mount");
+        };
+        assert!(!mount.read_only);
+        let at = &mount.container_path;
+        assert!(mounts(&[format!("{path}:{at}:ro")])[0].read_only);
+        let [named] = &mounts(&[format!("cache:{at}")])[..] else {
+            panic!("the named volume replaces the project mount");
+        };
+        assert_eq!(named.host_path, "cache");
     }
 
     /// `build_container_config` with the arguments these tests rarely vary.
@@ -5435,12 +5871,12 @@ mod tests {
     fn workspace_workdir_uses_the_multi_repo_mount_layout() {
         let workspace = crate::session::WorkspaceInfo {
             branch: "main".into(),
-            workspace_dir: "/home/u/ws".into(),
+            workspace_dir: "/nonexistent/ws".into(),
             repos: vec![crate::session::WorkspaceRepo {
                 name: "repo".into(),
                 source_path: "/mnt/repo".into(),
                 branch: "main".into(),
-                worktree_path: "/home/u/ws/repo".into(),
+                worktree_path: "/nonexistent/ws/repo".into(),
                 main_repo_path: "/mnt/repo".into(),
                 managed_by_aoe: true,
                 branch_preexisting: false,
@@ -5453,11 +5889,11 @@ mod tests {
         };
 
         assert_eq!(
-            container_workdir_for("/home/u/ws", None, Some(&workspace)),
-            "/workspace/home/u/ws"
+            container_workdir_for("/nonexistent/ws", None, Some(&workspace)),
+            "/workspace/nonexistent/ws"
         );
         assert_eq!(
-            container_workdir_for("/home/u/ws", Some("/pinned/workdir"), Some(&workspace)),
+            container_workdir_for("/nonexistent/ws", Some("/pinned/workdir"), Some(&workspace)),
             "/pinned/workdir"
         );
     }

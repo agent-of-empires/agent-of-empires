@@ -22,6 +22,7 @@ function recoveryFailure(message: string, code?: string, conflictCode?: string):
   // Header codes also work when the Daemon's human-readable detail changes.
   if (conflictCode === "spawn_cancelled") return "A stop request cancelled the agent restart.";
   if (conflictCode === "restart_in_progress") return "An agent restart is already in progress. Wait for it to finish.";
+  if (conflictCode === "sandbox_store_linked") return message;
   switch (code) {
     case "restart_recovery_refused":
     case "sandbox_required":
@@ -115,15 +116,16 @@ export function useRespawnSession(
         settle("ok", null);
         return true;
       }
+      const conflictCode = res.status === 409 ? headerCode : undefined;
       const error =
         restart === "recovery"
-          ? recoveryFailure(body, code, res.status === 409 ? headerCode : undefined)
+          ? recoveryFailure(body, code, conflictCode)
           : `Server returned ${res.status}. ${body.slice(0, 200)}`.trim();
       settle("failed", error, body);
       const refusal =
-        res.status === 409 && headerCode === "spawn_cancelled"
-          ? "spawn_cancelled"
-          : code === "spawn_cancelled"
+        conflictCode === "spawn_cancelled" || conflictCode === "sandbox_store_linked"
+          ? conflictCode
+          : code === "spawn_cancelled" || code === "sandbox_store_linked"
             ? undefined
             : code;
       onFailed?.(res.status, error, body || error, refusal);
