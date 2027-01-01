@@ -6734,7 +6734,13 @@ pub(crate) fn terminal_retry_has_clear_input(
     session: &crate::tmux::Session,
     pane: &str,
 ) -> anyhow::Result<bool> {
-    let capture = session.try_capture_pane_in(pane, 0)?;
+    let capture = session.try_capture_pane_in(pane, 0).map_err(|error| {
+        if row.has_input_line_rule() {
+            anyhow::Error::from(TerminalPromptBlocker::InputLineUnreadable)
+        } else {
+            error
+        }
+    })?;
     if row.input_line_of(&capture) != crate::tmux::InputLine::Empty {
         return Ok(false);
     }
@@ -10838,6 +10844,26 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
         let error = pane_accepts_automatic_input(&no_rule, &tmux, &pane_id).unwrap_err();
         assert!(error.downcast_ref::<TerminalPromptBlocker>().is_none());
         assert!(!pane_text(&pane).contains("initial-turn"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_retry_final_capture_failure_is_typed_for_rule_backed_agent() {
+        let mut inst = terminal_turn_instance("sess-retry-read", "term-retry-read", "unused");
+        inst.tool = "claude".into();
+        assert!(inst.has_input_line_rule());
+        let tmux = crate::tmux::Session::from_name("aoe_test_retry_missing_session");
+        let error = terminal_retry_has_clear_input(&inst, &tmux, "%999999").unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<TerminalPromptBlocker>(),
+            Some(&TerminalPromptBlocker::InputLineUnreadable)
+        );
+
+        let mut no_rule = inst.clone();
+        no_rule.tool = "no-input-line-rule".into();
+        assert!(!no_rule.has_input_line_rule());
+        let error = terminal_retry_has_clear_input(&no_rule, &tmux, "%999999").unwrap_err();
+        assert!(error.downcast_ref::<TerminalPromptBlocker>().is_none());
     }
 
     /// Capture and send address the pane that was checked. When it is gone, a
