@@ -322,11 +322,11 @@ fn uninstall_with(
 
     // Only stop the manager job when the recorded definition file still
     // exists, so we never stop a manual job that merely shares the recorded
-    // name. When the definition is already gone, there is nothing to retry
-    // against and we only clean up the record.
-    if identity.file_exists {
-        backend.stop_and_disable(&identity.name)?;
-    }
+    // name. However, when the file has been externally removed we still
+    // attempt to stop the managed job so uninstall does not leave a
+    // running Daemon. If the job cannot be stopped, retain the record
+    // and report the issue.
+    backend.stop_and_disable(&identity.name)?;
     if !matches!(
         classify_unit(backend, &identity.unit_path)?,
         UnitEntry::Absent
@@ -998,16 +998,25 @@ mod tests {
         install_with(
             &backend,
             &paths,
-            "work",
+            "main",
             "main",
             &install_args(),
             DaemonStatus::Absent,
         )
         .unwrap();
-        // Asking for a different profile must not fall through to filename
-        // discovery and claim the other profile's service.
-        let status = status_with(&backend, &paths, "main", "main").unwrap();
+        // Switch the default to "work". The recorded service is for "main",
+        // so asking for "work" must not fall through to discovery or claim
+        // the "main" service.
+        let status = status_with(&backend, &paths, "work", "work").unwrap();
         assert!(!status.installed);
+        assert!(backend.stops.borrow().is_empty());
+        // The recorded identity for "main" survives the default change.
+        let main_status = status_with(&backend, &paths, "main", "work").unwrap();
+        assert!(main_status.installed);
+        // Uninstall for "work" must not touch the "main" record or stop it.
+        let removed = uninstall_with(&backend, &paths, "work", "work", &uninstall_args()).unwrap();
+        assert!(!removed);
+        assert!(main_status.installed);
         assert!(backend.stops.borrow().is_empty());
     }
 
