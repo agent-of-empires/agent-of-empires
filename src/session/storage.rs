@@ -1666,6 +1666,10 @@ pub(super) fn retry_deferred_lifecycle_release(
 pub trait SessionStore: Send + Sync {
     fn storage(&self) -> &Storage;
     fn load(&self) -> Result<Vec<Instance>>;
+    /// Read rows for a failed launch report, not to authorize a new launch.
+    fn load_for_startup_report(&self) -> Result<Vec<Instance>> {
+        self.load()
+    }
     /// Returns `None` when the profile store is locked by a writer.
     fn try_load(&self) -> Result<Option<Vec<Instance>>>;
     fn check_available(&self) -> Result<()>;

@@ -77,6 +77,12 @@ pub(crate) struct NativeSessionStore {
     local_resume_repair: bool,
 }
 
+#[derive(Clone, Copy)]
+enum LaunchTitle {
+    RequireMatch,
+    IgnoreForFailureReport,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("session history advanced before the stop committed")]
 pub(crate) struct StopHistoryAdvanced;
@@ -115,7 +121,7 @@ impl NativeSessionStore {
         .await?
     }
 
-    fn validate_launch_identity(&self, rows: &[Instance]) -> Result<()> {
+    fn validate_launch_identity(&self, rows: &[Instance], title_check: LaunchTitle) -> Result<()> {
         let Some((id, title, generation, provider)) = &self.launch_identity else {
             return Ok(());
         };
@@ -125,7 +131,7 @@ impl NativeSessionStore {
             .ok_or(crate::session::SessionGone)?;
         row.ensure_startable()?;
         anyhow::ensure!(
-            &row.title == title
+            (matches!(title_check, LaunchTitle::IgnoreForFailureReport) || &row.title == title)
                 && row.lifecycle_generation == *generation
                 && &row.agent_provider == provider
                 && row.is_structured()
@@ -136,11 +142,11 @@ impl NativeSessionStore {
         Ok(())
     }
 
-    fn check_source(&self) -> Result<()> {
+    fn check_source(&self, title_check: LaunchTitle) -> Result<()> {
         self.check_physical_source()?;
         if let Some((id, _, _, _)) = &self.launch_identity {
             let rows = self.state.instances.blocking_read();
-            self.validate_launch_identity(&rows)?;
+            self.validate_launch_identity(&rows, title_check)?;
             anyhow::ensure!(
                 rows.iter()
                     .any(|row| &row.id == id && row.source_profile == self.storage.profile()),
@@ -148,6 +154,21 @@ impl NativeSessionStore {
             );
         }
         Ok(())
+    }
+
+    fn load_bound(&self, title_check: LaunchTitle) -> Result<Vec<Instance>> {
+        self.check_source(title_check)?;
+        match self.storage.load_complete_with_groups() {
+            Ok((rows, _)) => {
+                self.validate_launch_identity(&rows, title_check)?;
+                Ok(rows)
+            }
+            Err(error) => {
+                let publication = self.state.publication.blocking_write();
+                mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
+                Err(error.context(NativeStoreUnavailable))
+            }
+        }
     }
 
     fn check_physical_source(&self) -> Result<()> {
@@ -477,7 +498,7 @@ impl NativeSessionStore {
     ) -> Result<()> {
         let validate_launch = scope != CommitScope::Checkpoint;
         if validate_launch {
-            self.check_source()?;
+            self.check_source(LaunchTitle::RequireMatch)?;
         } else {
             self.check_physical_source()?;
         }
@@ -508,7 +529,7 @@ impl NativeSessionStore {
         let mut commit = || {
             transition.update_with_snapshot(&self.storage, |rows, groups| {
                 let result = if validate_launch {
-                    self.validate_launch_identity(rows)
+                    self.validate_launch_identity(rows, LaunchTitle::RequireMatch)
                 } else {
                     Ok(())
                 }
@@ -767,25 +788,18 @@ impl SessionStore for NativeSessionStore {
     }
 
     fn load(&self) -> Result<Vec<Instance>> {
-        self.check_source()?;
-        match self.storage.load_complete_with_groups() {
-            Ok((rows, _)) => {
-                self.validate_launch_identity(&rows)?;
-                Ok(rows)
-            }
-            Err(error) => {
-                let publication = self.state.publication.blocking_write();
-                mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
-                Err(error.context(NativeStoreUnavailable))
-            }
-        }
+        self.load_bound(LaunchTitle::RequireMatch)
+    }
+
+    fn load_for_startup_report(&self) -> Result<Vec<Instance>> {
+        self.load_bound(LaunchTitle::IgnoreForFailureReport)
     }
 
     fn try_load(&self) -> Result<Option<Vec<Instance>>> {
-        self.check_source()?;
+        self.check_source(LaunchTitle::RequireMatch)?;
         match self.storage.try_load_complete_with_groups() {
             Ok(Some((rows, _))) => {
-                self.validate_launch_identity(&rows)?;
+                self.validate_launch_identity(&rows, LaunchTitle::RequireMatch)?;
                 Ok(Some(rows))
             }
             Ok(None) => Ok(None),
@@ -801,7 +815,7 @@ impl SessionStore for NativeSessionStore {
         if self.launch_identity.is_some() {
             self.load().map(|_| ())
         } else {
-            self.check_source()
+            self.check_source(LaunchTitle::RequireMatch)
         }
     }
 

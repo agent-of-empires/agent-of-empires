@@ -4211,7 +4211,14 @@ async fn with_durable_row<T: Send + 'static>(
         } else {
             let locked = storage
                 .acquire_instance_lifecycle_lock(&session_id)
-                .and_then(|lock| Ok((lock, admission.store.load()?)));
+                .and_then(|lock| {
+                    let rows = if reporting {
+                        admission.store.load_for_startup_report()?
+                    } else {
+                        admission.store.load()?
+                    };
+                    Ok((lock, rows))
+                });
             match locked {
                 Ok(locked) => locked,
                 Err(error) => {

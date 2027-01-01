@@ -1106,6 +1106,121 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn retry_renamed_during_starting_persists_one_startup_error() {
+        use crate::acp::state::StartupCause;
+        use crate::acp::supervisor::{test_support::Gate, Launcher};
+        use crate::daemon::RenameSessionBody;
+        use crate::server::{api::sessions::rename_session, test_support as support};
+        use crate::session::{Status, Storage};
+        use std::time::Duration;
+
+        let limit = Duration::from_secs(10);
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let id = "renamed-retry".to_owned();
+        let title = "renamed during Retry";
+        let diagnostic = "test launcher: agent CLI missing";
+        let mut inst = retry_instance(project.path(), &id, Status::Stopped);
+        inst.tool = "codex".into();
+        inst.agent_name = Some("codex".into());
+        support::select_retained_for_test(&mut inst);
+
+        let gate = Gate::default();
+        let entered = Arc::clone(&gate.entered);
+        let open = Arc::clone(&gate.open);
+        let launcher: Launcher = Arc::new(move |_, _| {
+            let entered = Arc::clone(&entered);
+            let open = Arc::clone(&open);
+            Box::pin(async move {
+                entered.notify_one();
+                open.notified().await;
+                Err(AcpError::AgentCliMissing {
+                    agent: "codex".into(),
+                    message: diagnostic.into(),
+                })
+            })
+        });
+        let state = stored_retry_state(inst, launcher).await;
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut launch = Box::pin(spawn_acp(
+            State(state.clone()),
+            Path(id.clone()),
+            retry_request(),
+        ));
+        tokio::select! {
+            response = &mut launch => panic!("Retry ended before the launcher parked: {}", response.into_response().status()),
+            entered = tokio::time::timeout(limit, gate.entered.notified()) => {
+                entered.expect("Retry reaches the launcher");
+            }
+        }
+        assert_eq!(state.instances.read().await[0].status, Status::Starting);
+        let before = storage.load_instances_complete().unwrap();
+        assert!(before[0].lifecycle_reservation.is_none());
+        let generation = before[0].lifecycle_generation;
+        let lease = state
+            .acp_supervisor
+            .current_lease(&id)
+            .expect("Starting lease");
+
+        let rename = tokio::time::timeout(
+            limit,
+            rename_session(
+                State(state.clone()),
+                Path(id.clone()),
+                Default::default(),
+                Ok(Json(RenameSessionBody {
+                    title: Some(title.into()),
+                    group: None,
+                    profile: None,
+                    rename_branch: false,
+                    cli: None,
+                })),
+            ),
+        )
+        .await
+        .expect("title-only rename finishes while the launcher is parked")
+        .into_response();
+        assert_eq!(rename.status(), StatusCode::OK);
+        let renamed = storage.load_instances_complete().unwrap();
+        assert_eq!(renamed[0].title, title);
+        assert_eq!(renamed[0].lifecycle_generation, generation);
+        assert_eq!(
+            state.acp_supervisor.current_lease(&id).as_ref(),
+            Some(&lease)
+        );
+        assert!(!lease.cancellation().is_cancelled());
+        gate.open.notify_one();
+
+        let response = tokio::time::timeout(limit, launch)
+            .await
+            .expect("Retry finishes after the launcher returns")
+            .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(
+            body,
+            format!("spawn failed: acp client error: {diagnostic}")
+        );
+
+        support::drain_runtime_work_for_test(&state).await;
+        let failures = startup_failures(&state, &id);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].0.ends_with(diagnostic), "{failures:?}");
+        assert_eq!(
+            failures[0].1,
+            Some(StartupCause::AgentCliMissing {
+                agent: "codex".into(),
+            })
+        );
+        assert_eq!(storage.load_instances_complete().unwrap()[0].title, title);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_deferred_enable_reports_one_startup_error_with_its_cause() {
         use crate::acp::state::StartupCause;
         use crate::server::test_support as support;
