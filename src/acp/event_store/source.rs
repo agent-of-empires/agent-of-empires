@@ -86,6 +86,7 @@ impl EventStore {
             prompt_observation: None,
             output_uncertainty: None,
             clear_after_seq: None,
+            native_autonomous: None,
         };
         let bytes = match found {
             Some((rowid, seq, created_at, scope, qualification)) => {
@@ -98,6 +99,7 @@ impl EventStore {
                 meta.prompt_observation = metadata.prompt_observation;
                 meta.output_uncertainty = metadata.output_uncertainty;
                 meta.clear_after_seq = metadata.clear_after_seq;
+                meta.native_autonomous = metadata.native_autonomous;
                 meta.seq = Some(u64::try_from(seq)?);
                 meta.recorded_at = crate::time::Timestamp::from_millis(created_at);
                 let blob =

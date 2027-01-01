@@ -195,6 +195,7 @@ fn retained_metadata(meta: &RetainedSourceMeta) -> crate::acp::event_sender::Eve
         prompt_observation: meta.prompt_observation,
         output_uncertainty: meta.output_uncertainty,
         clear_after_seq: meta.clear_after_seq,
+        native_autonomous: meta.native_autonomous.clone(),
         ..EventMetadata::history()
     }
 }

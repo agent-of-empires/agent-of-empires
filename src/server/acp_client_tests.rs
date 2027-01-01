@@ -238,6 +238,90 @@ async fn row_replay_keeps_later_pages_after_retention_gap() {
 }
 
 #[tokio::test]
+async fn retained_snapshot_tolerates_appends_and_stays_inside_the_first_high_water_mark() {
+    use crate::acp::{protocol::ReplayQuery, state::Event};
+    use axum::{
+        extract::{Path, Query, State},
+        routing::get,
+        Router,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let inst = crate::session::Instance::new("append tolerant snapshot", "/tmp");
+    let id = inst.id.clone();
+    let state = test_support::build_test_app_state(vec![inst]);
+    let chunk = |text: String| Event::AgentMessageChunk {
+        text,
+        message_id: None,
+    };
+    for seq in 1..=3 {
+        state
+            .acp_event_store
+            .record(
+                &id,
+                seq,
+                &chunk(format!("retained-{seq}\n\n")),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
+    }
+    let appended = Arc::new(AtomicBool::new(false));
+    let app = Router::new()
+        .route(
+            "/api/sessions/{id}/acp/replay",
+            get({
+                let appended = appended.clone();
+                move |State(state): State<Arc<AppState>>,
+                      Path(id): Path<String>,
+                      Query(q): Query<ReplayQuery>| {
+                    let appended = appended.clone();
+                    async move {
+                        if q.since == 2 && !appended.swap(true, Ordering::SeqCst) {
+                            state
+                                .acp_event_store
+                                .record(
+                                    &id,
+                                    4,
+                                    &chunk("retained-4".into()),
+                                    &crate::acp::event_sender::EventMetadata::history(),
+                                )
+                                .unwrap();
+                        }
+                        acp_replay(State(state), Path(id), Query(q)).await
+                    }
+                }
+            }),
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HttpClient::new(endpoint(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        Some("replay-fixture-token"),
+    ))
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let snapshot = client
+        .replay_retained_snapshot_since(&id, 0, 2)
+        .await
+        .unwrap();
+    assert!(appended.load(Ordering::SeqCst));
+    assert_eq!(snapshot.highest_seq, 3);
+    assert!(!snapshot.incomplete);
+    let text: String = snapshot
+        .transcript
+        .rows
+        .iter()
+        .map(|row| row.text.as_str())
+        .collect();
+    assert!(text.contains("retained-3"), "{text}");
+    assert!(!text.contains("retained-4"), "{text}");
+    server.abort();
+    _ = server.await;
+}
+
+#[tokio::test]
 #[serial_test::serial]
 async fn a_bearer_falls_back_to_a_passphrase_login_on_a_real_router() {
     let mut _env = test_support::RuntimeEnvGuard::read_lock();
