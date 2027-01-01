@@ -9098,15 +9098,33 @@ async fn assert_send_delivers_captured_snippet(peer_committed: bool) {
 #[tokio::test]
 #[serial_test::serial]
 async fn send_refuses_a_draft_without_stamping_input_recency() -> anyhow::Result<()> {
+    check_input_refusal("claude", "❯", false).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn send_refuses_an_unreadable_input_without_stamping_input_recency() -> anyhow::Result<()> {
+    // Antigravity has no dialog callback. Claude has one, but losing its rule-backed
+    // input must still report the capture failure rather than a missing terminal.
+    check_input_refusal("antigravity", ">", true).await?;
+    check_input_refusal("claude", "❯", true).await
+}
+
+#[cfg(unix)]
+async fn check_input_refusal(tool: &str, prompt: &str, unreadable: bool) -> anyhow::Result<()> {
     use crate::tmux::test_helpers::{
         only_pane_id, wait_for_pane_command, TmuxTestSession, INPUT_BOX_SCRIPT,
     };
     if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
     let mut inst = make_test_instance();
     inst.source_profile = "default".into();
+    inst.tool = tool.to_owned();
+    assert!(inst.blocked_markers().is_empty());
     let id = inst.id.clone();
     let before = inst.last_accessed_at;
     let storage = Storage::new_unwatched("default")?;
@@ -9116,22 +9134,16 @@ async fn send_refuses_a_draft_without_stamping_input_recency() -> anyhow::Result
     })?;
     let name = crate::tmux::Session::generate_name(&id, &inst.title);
     let _pane_guard = TmuxTestSession::from_name(&name);
-    let mut args: Vec<_> = [
-        "new-session",
-        "-d",
-        "-s",
-        &name,
-        "sh",
-        "-c",
-        INPUT_BOX_SCRIPT,
-    ]
-    .map(str::to_owned)
-    .into();
+    let script = INPUT_BOX_SCRIPT.replace('❯', prompt);
+    let draft = format!("{prompt} half typed");
+    let mut args: Vec<_> = ["new-session", "-d", "-s", &name, "sh", "-c", &script]
+        .map(str::to_owned)
+        .into();
     crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
     assert!(crate::tmux::tmux_command().args(args).status()?.success());
     let pane = only_pane_id(&name);
     wait_for_pane_command(&pane, "cat");
-    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
     let tmux = crate::tmux::Session::from_name(&name);
     assert!(crate::tmux::tmux_command()
@@ -9139,7 +9151,7 @@ async fn send_refuses_a_draft_without_stamping_input_recency() -> anyhow::Result
         .status()?
         .success());
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    while !tmux.try_capture_pane_in(&pane, 0)?.contains("❯ half typed") {
+    while !tmux.try_capture_pane_in(&pane, 0)?.contains(&draft) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the draft never appeared"
@@ -9156,8 +9168,43 @@ async fn send_refuses_a_draft_without_stamping_input_recency() -> anyhow::Result
             })),
         )
     };
+    assert_eq!(
+        inst.input_line_of(&tmux.try_capture_pane_in(&pane, 0)?),
+        crate::tmux::InputLine::Draft
+    );
+    let failed = unreadable.then(|| crate::tmux::test_helpers::fail_input_captures(&pane));
+    if unreadable {
+        // Expire the very first tmux read while the pane and draft are still live.
+        let expired = crate::tmux::TmuxCommandDeadline::until(std::time::Instant::now());
+        assert_eq!(
+            inst.input_line_in(&tmux, &pane, &expired),
+            crate::tmux::InputLine::Unreadable
+        );
+        let mut no_rule = inst.clone();
+        no_rule.tool = "no-input-line-rule".into();
+        assert!(!no_rule.has_input_line_rule());
+        assert_eq!(
+            no_rule.input_line_in(&tmux, &pane, &expired),
+            crate::tmux::InputLine::Unknown
+        );
+        assert_eq!(
+            no_rule.wait_for_input_line_unless(
+                &tmux,
+                &pane,
+                std::time::Duration::ZERO,
+                None::<fn(&str) -> Option<()>>
+            ),
+            crate::tmux::InputLineWait::Cleared
+        );
+    }
     let response = send().await.into_response();
-    let [(header, value)] = crate::daemon::ApiErrorCode::InputLineBusy.header();
+    drop(failed);
+    let code = if unreadable {
+        crate::daemon::ApiErrorCode::InputLineUnreadable
+    } else {
+        crate::daemon::ApiErrorCode::InputLineBusy
+    };
+    let [(header, value)] = code.header();
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(
         response.headers().get(header).and_then(|v| v.to_str().ok()),
@@ -9167,9 +9214,15 @@ async fn send_refuses_a_draft_without_stamping_input_recency() -> anyhow::Result
         storage.load_instances_complete()?[0].last_accessed_at,
         before
     );
+    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+    let error: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(error["error"], code.as_str());
+    if unreadable {
+        assert_eq!(error["message"], crate::tmux::InputLine::UNREADABLE_MESSAGE);
+    }
     let screen = tmux.try_capture_pane_in(&pane, 0)?;
     assert!(
-        screen.contains("❯ half typed") && !screen.contains("automation"),
+        screen.contains(&draft) && !screen.contains("automation"),
         "{screen}"
     );
 
