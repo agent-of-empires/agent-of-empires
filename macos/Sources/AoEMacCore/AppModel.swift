@@ -33,6 +33,7 @@ public final class AppModel: ObservableObject {
     private var activePairCode: PairCode?
     private var onboardingNeedsRefresh = false
     private var statusGeneration = 0
+    private var lifecycleGeneration = 0
 
     public init(
         controller: DaemonController? = nil,
@@ -113,6 +114,7 @@ public final class AppModel: ObservableObject {
     public func refresh() {
         guard let controller, !busy, !refreshing else { return }
         refreshing = true
+        let generation = lifecycleGeneration
         Task { @MainActor [weak self] in
             let result: Result<(DaemonStatus, String?), Error> = await Task.detached(
                 priority: .utility
@@ -125,10 +127,12 @@ public final class AppModel: ObservableObject {
             }.value
             guard let self else { return }
             self.refreshing = false
+            guard generation == self.lifecycleGeneration else { return }
             switch result {
             case .success(let (status, version)):
+                let changed = self.status != status
                 self.status = status
-                self.statusGeneration += 1
+                if changed { self.statusGeneration += 1 }
                 self.version = version
                 self.probeError = nil
                 self.syncOwnership(status: status, version: version)
@@ -139,8 +143,9 @@ public final class AppModel: ObservableObject {
                 }
                 self.probeError = nil
             case .failure(let error):
+                let changed = self.status != .unknown
                 self.status = .unknown
-                self.statusGeneration += 1
+                if changed { self.statusGeneration += 1 }
                 self.probeError = error.localizedDescription
                 self.daemonOwnedByApp = false
                 self.upgradePending = false
@@ -260,6 +265,7 @@ public final class AppModel: ObservableObject {
         guard let controller, !busy else { return }
         busy = true
         message = nil
+        lifecycleGeneration += 1
         Task { @MainActor [weak self] in
             let result = await Task.detached(priority: .userInitiated) { () -> Result<(DaemonStatus, String?, Bool), Error> in
                 do {
@@ -272,8 +278,10 @@ public final class AppModel: ObservableObject {
             self.busy = false
             switch result {
             case .success(let (status, version, ownedByApp)):
-                self.status = status
-                self.statusGeneration += 1
+                if self.status != status {
+                    self.status = status
+                    self.statusGeneration += 1
+                }
                 if let version { self.version = version }
                 self.daemonOwnedByApp = ownedByApp
                 self.upgradePending = false
