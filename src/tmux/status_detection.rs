@@ -3492,6 +3492,9 @@ enter to select · esc to cancel";
             for suffix in [
                 " · 1 message hidden (/focus to show)",
                 " · 3 messages hidden (/focus to show)",
+                "\n  · 1 message hidden (/focus to show)",
+                " · 3 messages hidden\n  (/focus to show)",
+                " · 3 mes\n  sages hidden (/focus to\n  show)",
             ] {
                 let pane = format!(
                     "{status}{suffix}\n\
@@ -3506,6 +3509,40 @@ enter to select · esc to cancel";
                     Status::Running,
                     "{rule}: {pane}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_claude_wrapped_focus_suffix_does_not_read_old_status() {
+        let assert_idle = |pane: &str| {
+            assert!(
+                !claude_rule_matches("background_agent_wait", pane),
+                "{pane}"
+            );
+            assert!(!claude_rule_matches("background_monitor", pane), "{pane}");
+            assert_eq!(
+                detect_via_manifest("claude", pane, "", hook(Status::Idle, None)),
+                Status::Idle,
+                "{pane}"
+            );
+        };
+        for old in [
+            "✻ Waiting for 1 background agent to finish",
+            "✻ Sautéed for 39s · 1 monitor still running",
+        ] {
+            assert_idle(&format!("{old}\n · 1 message hidden (/focus to show)"));
+            for current in [
+                "✻ Worked for 12s\n · 1 message hidden (/focus to show)",
+                " · 1 message hidden\n\n (/focus to show)",
+                "Unrelated output\n · 1 message hidden (/focus to show)",
+                "\n · 1 message hidden (/focus to show)",
+                "Unrelated output",
+            ] {
+                let pane = format!(
+                    "{old}\n{current}\n──────────────────────────────\n❯ \n──────────────────────────────"
+                );
+                assert_idle(&pane);
             }
         }
     }
