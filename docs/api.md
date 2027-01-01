@@ -1107,6 +1107,10 @@ would never run.
 
 ## GET /api/sessions/{id}/acp/install-info and POST /api/sessions/{id}/acp/install-agent
 
+In CityHall mode, both `install-info` and `GET /api/sessions/{id}/acp-default-model`
+return `403` with `AoE-Error-Code: cityhall_mode` for any ID that does not name a
+structured Session, including an unknown ID.
+
 For a host Session whose adapter is aoe-managed, core-pinned or declared by a
 plugin, `install-agent` never runs npm. It returns `400` with
 `AoE-Error-Code: not_npm_installable`, and `install-info` reports `managed_by`.

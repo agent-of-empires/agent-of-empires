@@ -379,7 +379,7 @@ impl Instance {
     pub fn kill_terminal_if_dead_indexed(&self, index: u32) -> Result<bool> {
         let session = self.terminal_tmux_session_indexed(index)?;
         if session.exists() && session.is_pane_dead() {
-            let _ = session.kill();
+            session.kill()?;
             return Ok(true);
         }
         Ok(false)

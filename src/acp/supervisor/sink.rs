@@ -243,7 +243,7 @@ where
 {
     let (done, completion) = tokio::sync::oneshot::channel();
     let publication = WorkerPublication::new(move || {
-        let _ = done.send(attempt());
+        _ = done.send(attempt());
     });
     #[cfg(any(test, debug_assertions))]
     let publication = publication.with_test_submission(submission);
@@ -264,7 +264,7 @@ where
 {
     let (done, completion) = tokio::sync::oneshot::channel();
     let publication = WorkerPublication::new(move || {
-        let _ = done.send(attempt());
+        drop(done.send(attempt()));
     });
     if sink.publish_from_worker(publication).await.is_some() {
         return None;
@@ -435,7 +435,7 @@ impl ChannelSink {
             }
         };
         if let Some(notify) = notify {
-            let _ = notify.send(());
+            _ = notify.send(());
         }
     }
 
@@ -482,7 +482,9 @@ impl ChannelSink {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (done, wait) = std::sync::mpsc::sync_channel(1);
         self.submit(Job::Flush(done));
-        let _ = blocking_io(|| wait.recv());
+        if blocking_io(|| wait.recv()).is_err() {
+            tracing::warn!(target: "acp.event_store", "event writer closed before flushing");
+        }
     }
 
     fn store(&self) -> &EventStore {
@@ -585,8 +587,8 @@ impl Drop for ChannelSink {
     fn drop(&mut self) {
         drop(self.jobs.take());
         if let Some(writer) = self.writer.take() {
-            if writer.thread().id() != std::thread::current().id() {
-                let _ = writer.join();
+            if writer.thread().id() != std::thread::current().id() && writer.join().is_err() {
+                tracing::warn!(target: "acp.event_store", "event writer panicked before shutting down");
             }
         }
     }
@@ -608,7 +610,7 @@ static FENCE_CONTENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 
 impl BroadcastSink for ChannelSink {
     fn publish(&self, session_id: &str, seq: u64, data: &AcpEventData) {
-        let _ = self.publish_persisted(session_id, seq, data);
+        _ = self.publish_persisted(session_id, seq, data);
     }
 
     async fn publish_from_worker(
@@ -948,7 +950,7 @@ impl Persister {
                     }
                     outcome
                 });
-                let _ = persisted.send(outcome);
+                _ = persisted.send(outcome);
             }
             Job::Worker(publication) => publication.run(),
             Job::Clear(clear) => {
@@ -987,10 +989,10 @@ impl Persister {
                     sequences.remove(&session_id);
                     Ok(())
                 })();
-                let _ = done.send(result);
+                _ = done.send(result);
             }
             Job::Flush(done) => {
-                let _ = done.send(());
+                _ = done.send(());
             }
             Job::Startup {
                 session_id,
@@ -1017,7 +1019,7 @@ impl Persister {
                         .1
                 };
                 drop(retired);
-                let _ = done.send(Some((seq, stored)));
+                _ = done.send(Some((seq, stored)));
             }
             Job::DeleteTopic {
                 session_id,
@@ -1040,7 +1042,7 @@ impl Persister {
                     *entry = (*entry).max(life);
                 }
                 drop(retired);
-                let _ = done.send(deleted);
+                _ = done.send(deleted);
             }
             #[cfg(any(test, debug_assertions))]
             Job::Test(run) => run(),
@@ -1213,7 +1215,7 @@ impl Persister {
             sidebar_status,
         );
         frame.recorded_at = recorded_at;
-        let _ = self.tx.send(frame);
+        _ = self.tx.send(frame);
         if persisted {
             self.checkpoint(session_id, seq);
         }

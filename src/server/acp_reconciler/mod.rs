@@ -1047,8 +1047,8 @@ pub async fn reconcile_acp_workers(
     let gate = { RESUME_DISPATCH_GATE.lock().unwrap().take() };
     #[cfg(test)]
     if let Some((entered, release)) = gate {
-        let _ = entered.send(());
-        let _ = release.await;
+        _ = entered.send(());
+        _ = release.await;
     }
     for (target, charged) in tasks {
         let state = Arc::clone(state);

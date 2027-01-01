@@ -69,7 +69,7 @@ pub(super) fn handle_delete_session_cmd(
             .and_then(|receipt| receipt.session_id())
             != Some(acp_session_id.as_str())
     {
-        let _ = respond_to.send(DeleteSessionOutcome::Failed(
+        _ = respond_to.send(DeleteSessionOutcome::Failed(
             "NotIssued: delete target differs from frozen native scope".into(),
         ));
         return;
@@ -82,7 +82,7 @@ pub(super) fn handle_delete_session_cmd(
     let request = match ordered_native_request(connection, state, context, request) {
         Ok(request) => request,
         Err(error) => {
-            let _ = respond_to.send(DeleteSessionOutcome::Failed(format!("NotIssued: {error}")));
+            _ = respond_to.send(DeleteSessionOutcome::Failed(format!("NotIssued: {error}")));
             return;
         }
     };
@@ -112,7 +112,7 @@ pub(super) fn handle_delete_session_cmd(
             }
             Err(_) => DeleteSessionOutcome::TimedOut,
         };
-        let _ = respond_to.send(outcome);
+        _ = respond_to.send(outcome);
     });
 }
 

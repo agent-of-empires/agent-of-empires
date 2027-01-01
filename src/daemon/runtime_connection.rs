@@ -205,7 +205,7 @@ impl RuntimeConnection {
 
     pub async fn close(mut self) {
         self.connected = false;
-        let _ = tokio::time::timeout(
+        _ = tokio::time::timeout(
             Duration::from_millis(200),
             send(&mut self.socket, Message::Close(None)),
         )
