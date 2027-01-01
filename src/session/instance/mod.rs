@@ -105,7 +105,7 @@ pub use kill::RevivalStateChangedBeforeRemoval;
 pub use last_error::LastError;
 pub use last_error::TmuxAbsence;
 pub use polling::PollerStart;
-pub use ready::{EnsureReadyError, EnsureReadyOutcome, SessionGone};
+pub use ready::{EnsureReadyError, EnsureReadyOutcome, PaneReadiness, SessionGone};
 pub use resume::{
     LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused, PinnedLaunchExited,
     ResumeAttemptPolicy, ResumeLaunchOptions,

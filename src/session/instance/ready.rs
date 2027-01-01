@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneReadiness {
+    Ready,
+    WaitingForIdleScreen,
+    NotReady,
+}
+
 /// Outcome of `Instance::ensure_pane_ready`. Callers surface this so the user
 /// knows what (if anything) happened on their behalf before a send.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,7 +216,15 @@ impl Instance {
         pane: &crate::tmux::PaneMetadata,
         trust_hook_status: bool,
     ) -> Result<bool> {
-        self.pane_is_ready_before(
+        Ok(self.pane_readiness(pane, trust_hook_status)? == PaneReadiness::Ready)
+    }
+
+    pub fn pane_readiness(
+        &self,
+        pane: &crate::tmux::PaneMetadata,
+        trust_hook_status: bool,
+    ) -> Result<PaneReadiness> {
+        self.pane_readiness_before(
             pane,
             trust_hook_status,
             &crate::tmux::TmuxCommandDeadline::new(),
@@ -228,25 +243,16 @@ impl Instance {
         Ok(true)
     }
 
-    /// A sandboxed launch that has not produced its manifest idle screen is not
-    /// ready yet. `None` when this row is not awaiting a sandboxed launch screen.
-    pub fn sandbox_startup_screen_idle(
-        &self,
-        pane: &crate::tmux::PaneMetadata,
-    ) -> Result<Option<bool>> {
-        self.sandbox_startup_screen_idle_before(pane, &crate::tmux::TmuxCommandDeadline::new())
-    }
-
-    fn sandbox_startup_screen_idle_before(
+    fn sandbox_startup_screen_state_before(
         &self,
         pane: &crate::tmux::PaneMetadata,
         deadline: &crate::tmux::TmuxCommandDeadline,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<super::status_update::ScreenIdleState>> {
         if !self.is_sandboxed() || self.sandbox_idle_required_generation.is_none() {
             return Ok(None);
         }
         let session = self.tmux_session()?;
-        Ok(self.screen_reads_idle_before(&session, &pane.pane_id, deadline))
+        Ok(self.screen_idle_state_before(&session, &pane.pane_id, deadline))
     }
 
     fn pane_is_ready_before(
@@ -255,14 +261,29 @@ impl Instance {
         trust_hook_status: bool,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<bool> {
+        Ok(self.pane_readiness_before(pane, trust_hook_status, deadline)? == PaneReadiness::Ready)
+    }
+
+    fn pane_readiness_before(
+        &self,
+        pane: &crate::tmux::PaneMetadata,
+        trust_hook_status: bool,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<PaneReadiness> {
         if !self.pane_is_live(pane)? {
-            return Ok(false);
+            return Ok(PaneReadiness::NotReady);
         }
         if self.expects_shell() || !self.launches_agent_for_terminal_pane() {
-            return Ok(true);
+            return Ok(PaneReadiness::Ready);
         }
-        if self.sandbox_startup_screen_idle_before(pane, deadline)? == Some(false) {
-            return Ok(false);
+        match self.sandbox_startup_screen_state_before(pane, deadline)? {
+            Some(super::status_update::ScreenIdleState::NotIdle) => {
+                return Ok(PaneReadiness::WaitingForIdleScreen);
+            }
+            Some(super::status_update::ScreenIdleState::Unavailable) => {
+                return Ok(PaneReadiness::NotReady);
+            }
+            Some(super::status_update::ScreenIdleState::Idle) | None => {}
         }
         if pane.pane_current_command.as_deref().is_some_and(|command| {
             !crate::tmux::utils::is_pane_running_shell_command(
@@ -270,16 +291,16 @@ impl Instance {
                 pane.pane_start_command_is_protected,
             )
         }) {
-            return Ok(true);
+            return Ok(PaneReadiness::Ready);
         }
         if trust_hook_status && self.current_launch_hook_status(pane, deadline).is_some() {
-            return Ok(true);
+            return Ok(PaneReadiness::Ready);
         }
         anyhow::ensure!(
             pane.pane_current_command.is_some(),
             "Agent pane command is unknown"
         );
-        Ok(false)
+        Ok(PaneReadiness::NotReady)
     }
 
     fn current_launch_hook_status(
@@ -560,6 +581,21 @@ mod tests {
                 cause: LaunchIndeterminateCause::StabilizationExpired,
             }
         );
+        let storage = crate::session::Storage::new_unwatched(&instance.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(instance.clone());
+                Ok(())
+            })
+            .unwrap();
+        let advanced_generation = generation + 1;
+        storage
+            .update(|rows, _| {
+                rows[0].lifecycle_generation = advanced_generation;
+                Ok(())
+            })
+            .unwrap();
+        instance = storage.load().unwrap().remove(0);
         let panes = crate::tmux::batch_pane_metadata().unwrap();
         let (_, pane) = crate::tmux::agent_pane_metadata_in(&panes, &instance.id, &instance.title)
             .unwrap()
@@ -582,7 +618,7 @@ mod tests {
             pid
         );
         assert_eq!(instance.conversation_state(), conversation);
-        assert_eq!(instance.lifecycle_generation, generation);
+        assert_eq!(instance.lifecycle_generation, advanced_generation);
         assert_eq!(
             crate::process::process_birth_identity(pid)
                 .unwrap()
@@ -611,12 +647,41 @@ mod tests {
             pid
         );
         assert_eq!(instance.conversation_state(), conversation);
-        assert_eq!(instance.lifecycle_generation, generation);
+        assert_eq!(instance.lifecycle_generation, advanced_generation);
+        assert_eq!(instance.sandbox_idle_required_generation, None);
         assert_eq!(
             crate::process::process_birth_identity(pid)
                 .unwrap()
                 .as_ref(),
             Some(&birth)
+        );
+    }
+
+    #[test]
+    fn pending_sandbox_idle_hold_does_not_mask_a_dead_pane() {
+        let mut instance = Instance::new("dead-pending-idle", "/tmp/dead-pending-idle");
+        instance.tool = "claude".into();
+        instance.command = "claude".into();
+        instance.status = Status::Starting;
+        instance.sandbox_idle_required_generation = Some(1);
+        let pane = crate::tmux::PaneMetadata {
+            server: None,
+            session_id: "$1".into(),
+            pane_id: "%1".into(),
+            session_kind: None,
+            tool_owner: crate::tmux::ToolPaneOwner::Unmarked,
+            pane_dead: true,
+            pane_current_command: Some("python3".into()),
+            pane_start_command_is_protected: false,
+            pane_pid: None,
+            first_window: true,
+            pane_title: None,
+            window_activity: None,
+            window_size: None,
+        };
+        assert_eq!(
+            instance.pane_readiness(&pane, true).unwrap(),
+            PaneReadiness::NotReady
         );
     }
 

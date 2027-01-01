@@ -197,6 +197,13 @@ fn skip_capture(
         && observation == last_observation
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScreenIdleState {
+    Idle,
+    NotIdle,
+    Unavailable,
+}
+
 impl Instance {
     // Local polling measures from finalization; the Daemon uses persisted pane birth.
     pub const STARTUP_GRACE_SECS: u64 = 3;
@@ -1226,6 +1233,16 @@ impl Instance {
         pane_id: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Option<bool> {
+        self.screen_idle_state_before(session, pane_id, deadline)
+            .map(|state| state == ScreenIdleState::Idle)
+    }
+
+    pub(super) fn screen_idle_state_before(
+        &self,
+        session: &tmux::Session,
+        pane_id: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Option<ScreenIdleState> {
         let profile = &self.source_profile;
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
@@ -1237,13 +1254,18 @@ impl Instance {
         let Some(content) =
             session.capture_pane_at_before(pane_id, plan.capture_policy().scope.lines(), deadline)
         else {
-            return Some(false);
+            return Some(ScreenIdleState::Unavailable);
         };
         let clean = tmux::utils::strip_ansi(&content);
         let detection = plan.detect(&clean, &tmux::Observation::new("", None));
         Some(
-            detection.status == Some(Status::Idle)
-                && detection.rule != tmux::detect::Detection::idle_by_default().rule,
+            if detection.status == Some(Status::Idle)
+                && detection.rule != tmux::detect::Detection::idle_by_default().rule
+            {
+                ScreenIdleState::Idle
+            } else {
+                ScreenIdleState::NotIdle
+            },
         )
     }
 

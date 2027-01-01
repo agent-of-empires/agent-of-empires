@@ -657,11 +657,12 @@ fn agent_pane_in<T>(
     let Some((name, pane)) = observe_agent_pane(instance, expected)? else {
         return Ok(None);
     };
-    if !instance.pane_is_ready(&pane, trust_hook_status)? {
-        if instance.sandbox_startup_screen_idle(&pane)? == Some(false) {
+    match instance.pane_readiness(&pane, trust_hook_status)? {
+        crate::session::PaneReadiness::Ready => {}
+        crate::session::PaneReadiness::WaitingForIdleScreen => {
             return Err(crate::session::LaunchIndeterminateCause::StabilizationExpired.into());
         }
-        return Ok(None);
+        crate::session::PaneReadiness::NotReady => return Ok(None),
     }
     let agent_process_confirmed = !instance.expects_shell()
         && pane.pane_current_command.as_deref().is_some_and(|command| {
