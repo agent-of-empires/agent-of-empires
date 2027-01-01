@@ -1,10 +1,12 @@
 //! `aoe serve` must take `serve.lock` before its startup migrations, so it cannot
 //! write migrations while `aoe migrate` holds the lock.
 
+use std::{path::PathBuf, time::Duration};
+
 use fs2::FileExt;
 use serial_test::parallel;
 
-use crate::harness::{app_dir_in, TuiTestHarness};
+use crate::harness::{app_dir_in, pick_free_port, pid_alive, wait_for_port, TuiTestHarness};
 
 const VERSION_FILE: &str = ".schema_version";
 
@@ -332,4 +334,119 @@ fn pending_schema_startup_gates_cli_tui_and_explicit_migrate_before_daemon_write
         agent_of_empires::migrations::current_schema_version().to_string()
     );
     h.run_cli_ok(&["serve", "--stop"]);
+}
+
+fn install_tailnet_fixture(h: &mut TuiTestHarness) -> PathBuf {
+    let bin = h.home_path().join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    crate::harness::write_executable(
+        &bin.join("tailscale"),
+        r#"#!/bin/sh
+route() { printf '{"TCP":{"443":{"HTTPS":true}},"Web":{"fixture.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"%s"}}}}}' "$1"; }
+case "$*" in
+  "status --json") echo '{"Self":{"DNSName":"fixture.tailnet.ts.net."}}' ;;
+  "serve status --json") cat "$AOE_TEST_SERVE_STATE" 2>/dev/null || echo '{}' ;;
+  "serve --bg "*) route "$4" > "$AOE_TEST_SERVE_STATE" ;;
+  "serve --https=443 off") echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
+esac
+"#,
+    );
+    h.add_path_dir(&bin);
+    let state = h.home_path().join("serve.json");
+    h.set_env("AOE_TEST_SERVE_STATE", &state);
+    state
+}
+
+fn seed_tailnet_rollback(h: &TuiTestHarness, port: u16) -> Vec<(PathBuf, String)> {
+    let path = app_dir_in(h.home_path()).join("serve.launch");
+    let mut launch: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    launch["port"] = port.into();
+    assert_eq!(launch["has_passphrase"], false);
+    let credential = serde_json::json!({
+        "pid": launch["pid"], "instance_id": launch["instance_id"], "passphrase": null,
+    });
+    let pair = vec![
+        (
+            path.with_file_name("serve.rollback.launch"),
+            launch.to_string(),
+        ),
+        (
+            path.with_file_name("serve.rollback.passphrase"),
+            credential.to_string(),
+        ),
+    ];
+    for (file, content) in &pair {
+        std::fs::write(file, content).unwrap();
+    }
+    pair
+}
+
+/// #8035: both replacements refuse a foreign route without touching the old Daemon.
+#[test]
+#[parallel]
+fn cli_tailnet_promotion_and_rollback_refuse_a_foreign_route() {
+    for rollback in [false, true] {
+        let mut h = TuiTestHarness::new(&format!("serve_tailnet_replacement_{rollback}"));
+        h.stop_daemon_on_drop();
+        h.remove_env("AOE_SERVE_PASSPHRASE");
+        let state = install_tailnet_fixture(&mut h);
+        let port = pick_free_port();
+        let port_text = port.to_string();
+        let (args, retained) = if rollback {
+            // The retained launch and its running predecessor must be distinct routes.
+            let running_port = loop {
+                let candidate = pick_free_port();
+                if candidate != port {
+                    break candidate.to_string();
+                }
+            };
+            h.run_cli_ok(&["serve", "--tailnet", "--port", &running_port]);
+            (vec!["serve", "--rollback"], seed_tailnet_rollback(&h, port))
+        } else {
+            h.run_cli_ok(&["serve", "--core-only"]);
+            (vec!["serve", "--tailnet", "--port", &port_text], Vec::new())
+        };
+        let pid = || {
+            std::fs::read_to_string(app_dir_in(h.home_path()).join("serve.pid"))
+                .ok()
+                .and_then(|value| value.trim().parse::<i32>().ok())
+        };
+        let before = pid().expect("serve.pid missing");
+        let our_route = if rollback {
+            std::fs::read_to_string(&state).expect("running tailnet route")
+        } else {
+            assert!(!state.exists(), "core-only started a tailnet route");
+            "{}".to_owned()
+        };
+        let rollback_files = ["serve.rollback.launch", "serve.rollback.passphrase"]
+            .map(|name| app_dir_in(h.home_path()).join(name));
+        if !rollback {
+            assert!(rollback_files.iter().all(|file| !file.exists()));
+        }
+        let foreign = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"fixture.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9"}}}}}"#;
+        std::fs::write(&state, foreign).unwrap();
+
+        let stderr = h.run_cli_err(&args);
+        assert!(stderr.contains("left untouched"), "{rollback}: {stderr}");
+        assert_eq!(pid(), Some(before));
+        assert!(pid_alive(before), "{rollback}: predecessor stopped");
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), foreign);
+        for (file, content) in &retained {
+            assert_eq!(&std::fs::read_to_string(file).unwrap(), content);
+        }
+        if !rollback {
+            assert!(
+                rollback_files.iter().all(|file| !file.exists()),
+                "refused promotion must not retain a rollback pair"
+            );
+        }
+        h.run_cli_ok(&["--no-autostart", "profile", "list"]);
+
+        // The same request succeeds once :443 is free, or our own route can be replaced.
+        std::fs::write(&state, our_route).unwrap();
+        h.run_cli_ok(&args);
+        assert_ne!(pid().expect("replacement PID missing"), before);
+        assert!(wait_for_port(port, Duration::from_secs(10)));
+    }
 }

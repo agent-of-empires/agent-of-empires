@@ -1,5 +1,5 @@
 {
-  "current_version": 93,
+  "current_version": 94,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -399,6 +399,9 @@
       "updates": {
         "auto_update_plugins": "boolean",
         "update_check_mode": "string"
+      },
+      "voice": {
+        "enabled": "boolean"
       },
       "web": {
         "auto_open_diff_pane": "boolean",
@@ -1552,6 +1555,7 @@
         "launch_required": "boolean",
         "launch_started": "boolean",
         "outcome": "string",
+        "preserve_native_history": "boolean",
         "profile": "string",
         "profile_identity": [
           "number"
