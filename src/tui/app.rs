@@ -2824,6 +2824,14 @@ impl App {
                 );
                 return;
             }
+            HttpError::Server { ref body, .. } if body == "input_line_unreadable" => {
+                self.home.keep_operation_retry_draft(
+                    intent.session_id,
+                    intent.text,
+                    crate::tmux::InputLine::UNREADABLE_MESSAGE,
+                );
+                return;
+            }
             HttpError::SessionNotFound(_) => (
                 "Session Unavailable",
                 "This session is no longer available. Input (read-only copy):",
@@ -4519,6 +4527,21 @@ mod tests {
         let message = app.home.info_dialog.as_ref().unwrap().message();
         assert!(message.starts_with("This session is no longer available."));
         assert!(!message.contains("private-session-id"));
+
+        app.report_operation_retry_error(
+            intent("unreadable input box"),
+            HttpError::Server {
+                status: reqwest::StatusCode::CONFLICT,
+                body: "input_line_unreadable".into(),
+            },
+        );
+        assert_eq!(
+            app.home.operation_retry_drafts.remove(&id).as_deref(),
+            Some("unreadable input box"),
+        );
+        let message = app.home.info_dialog.as_ref().unwrap().message();
+        assert!(message.contains(crate::tmux::InputLine::UNREADABLE_MESSAGE));
+        assert!(!message.contains("unconfirmed delivery"));
     }
 
     /// Paste or dictation typed while a mount was connecting must reach the
