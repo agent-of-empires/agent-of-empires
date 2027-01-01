@@ -1049,6 +1049,12 @@ pub struct Instance {
     /// Target of the last container this row built or adopted; absent on older rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_pin: Option<SandboxPin>,
+    /// The containers that starts on another endpoint left behind, one per endpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_sandbox_pins: Vec<SandboxPin>,
+    /// How many times a start left a container behind, so that each one is told once.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub left_container_count: u64,
     /// The agent or provider switch whose container is not saved yet, written before that
     /// container is created with this as its label. Without a container that carries it, it
     /// means nothing. Additive: absent in older rows, no migration.

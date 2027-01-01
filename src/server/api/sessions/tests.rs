@@ -3839,8 +3839,14 @@ async fn purge_receipt_publishes_removal_and_committed_peer_rows() -> anyhow::Re
     let mut row = Instance::new("purge receipt", "/tmp/purge-receipt");
     row.source_profile = "receipt".into();
     row.status = Status::Stopped;
+    row.left_container_count = 1;
     row.trash();
     let id = row.id.clone();
+    let dismissal = format!("left-container:{id}");
+    crate::session::update_app_state(|app| {
+        app.left_containers_shown.insert(id.clone(), 1);
+        app.web_ui_state.insert(dismissal, "1".into());
+    })?;
     let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
     let storage = Storage::new("receipt", state.file_watch.clone())?;
     storage.update(|rows, _| {
@@ -3880,6 +3886,8 @@ async fn purge_receipt_publishes_removal_and_committed_peer_rows() -> anyhow::Re
         .sessions
         .iter()
         .any(|row| row.id == peer_id));
+    let app = crate::session::Config::load()?.app_state;
+    assert!(app.left_containers_shown.is_empty() && app.web_ui_state.is_empty());
     Ok(())
 }
 
@@ -14458,6 +14466,58 @@ async fn create_refuses_a_structured_session_without_its_adapter() {
     }
 }
 
+/// One stopped guest with a normal name and a distinct ID. Recreate can remove it, but not
+/// launch its replacement, so tests can observe the removal boundary directly.
+fn install_recreate_discard_fixture(
+    bin: &std::path::Path,
+) -> anyhow::Result<crate::session::test_support::EnvGuard> {
+    use std::os::unix::fs::PermissionsExt;
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let calls = bin.join("runtime-calls");
+    let slot = bin.join("usual-name");
+    let script = bin.join("docker");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{calls}'
+for target do :; done
+case "$1:$2" in
+    ps:*) if [ -f '{slot}' ]; then cat '{slot}'; fi; exit 0;;
+    image:inspect|inspect:--format|stop:*) exit 0;;
+    rm:*)
+        [ "$target" = recreate-old-id ] || exit 64
+        rm '{slot}'
+        exit;;
+    container:inspect)
+        if [ -f '{slot}' ] && {{ [ "$target" = recreate-old-id ] || [ "$target" = "$(cat '{slot}')" ]; }}; then
+            case "${{4-}}" in
+                '{{{{.Id}}}}') echo recreate-old-id;;
+                *'com.agent-of-empires.switch'*) echo 'recreate-old-id|null';;
+                '{{{{.State.Running}}}}') echo false;;
+                '') echo '[{{"Id":"recreate-old-id","State":{{"Running":false}},"Mounts":[]}}]';;
+                *) exit 64;;
+            esac
+            exit
+        fi
+        echo 'Error: No such container' >&2
+        exit 1;;
+esac
+echo 'permission denied' >&2
+exit 1
+"#,
+            calls = calls.display(),
+            slot = slot.display(),
+        ),
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    Ok(crate::session::test_support::path_prepended(bin)
+        .and_set("DOCKER_HOST", "fake://recreate")
+        .and_unset(&["DOCKER_CONTEXT"]))
+}
+
 /// Recreate goes through the restart: the container is removed under the launch reservation,
 /// then the relaunch, tmux or the structured Worker's respawn, creates a new one from the local
 /// image. Only a sandboxed, free, writable session gets that far.
@@ -14465,30 +14525,14 @@ async fn create_refuses_a_structured_session_without_its_adapter() {
 #[serial_test::serial]
 async fn recreate_container_removes_the_container_before_the_agent_restarts() -> anyhow::Result<()>
 {
-    use std::os::unix::fs::PermissionsExt;
     let _home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|state| {
         state.has_acknowledged_agent_hooks = true;
     })?;
     let bin = tempfile::tempdir()?;
+    let _runtime = install_recreate_discard_fixture(bin.path())?;
     let calls = bin.path().join("runtime-calls");
-    // Removal succeeds, the image is local and a container reads as gone, so a relaunch stops
-    // at creating the new container.
-    for binary in ["docker", "podman", "container"] {
-        let script = bin.path().join(binary);
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 case \"$1\" in rm|ps) exit 0;; esac\n\
-                 case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
-                 echo 'permission denied' >&2\nexit 1\n",
-                calls.display()
-            ),
-        )?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let _path = crate::session::test_support::path_prepended(bin.path());
+    let slot = bin.path().join("usual-name");
     let project = tempfile::tempdir()?;
 
     // (case, structured, sandboxed, read_only, busy, refusal); no refusal means recreated.
@@ -14548,6 +14592,7 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
         }
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let container = crate::containers::DockerContainer::from_session_id(&row.id).name;
+        std::fs::write(&slot, &container)?;
         let state = crate::server::test_support::build_test_app_state_impl(
             vec![row.clone()],
             Vec::new(),
@@ -14566,7 +14611,7 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
         let log = std::fs::read_to_string(&calls).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
         let removals: Vec<usize> = (0..lines.len())
-            .filter(|&i| lines[i].starts_with("rm ") && lines[i].ends_with(&container))
+            .filter(|&i| lines[i].starts_with("rm "))
             .collect();
         let created = lines
             .iter()
@@ -14580,12 +14625,1289 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
                 // The fake runtime fails the create, so the relaunch itself fails.
                 assert!(!code.is_success(), "{case}: {code} {body}");
                 assert_eq!(removals.len(), 1, "{case}: {log}");
+                assert!(lines[removals[0]].ends_with(" recreate-old-id"), "{log}");
+                assert!(!slot.exists(), "{case}: {log}");
                 assert!(
                     created.is_some_and(|at| at > removals[0]),
                     "{case}: no container was created after the removal:\n{log}"
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn returned_guest_instance(
+    root: &std::path::Path,
+    structured: bool,
+    running: bool,
+    previous_agent: bool,
+) -> anyhow::Result<(Instance, crate::session::SandboxPin)> {
+    use crate::server::acp_sandbox::test_support::seed_running_resource;
+    let project = root.join("project");
+    std::fs::create_dir_all(&project)?;
+    let mut row = Instance::new("returned guest", project.to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.status = Status::Stopped;
+    row.sandbox_store_generation =
+        crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+    if structured {
+        row.view = crate::session::View::Structured;
+        row.agent_name = Some("claude".into());
+        row.mark_idle_dormant();
+    }
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    let runtime = crate::containers::RuntimeExecutionSnapshot::capture(
+        &crate::containers::get_container_runtime(),
+    )?;
+    let apple = runtime.kind == crate::session::ContainerRuntimeName::AppleContainer;
+    let id = if apple { name.as_str() } else { "returned" };
+    seed_running_resource(root, id, &name);
+    let guest = root.join("resources").join(id);
+    std::fs::write(guest.join("outside-mount.txt"), "files to recover")?;
+    std::fs::write(guest.join("running"), running.to_string())?;
+    std::fs::write(
+        guest.join("agent"),
+        if previous_agent {
+            "previous-agent".into()
+        } else {
+            row.container_agent_identity()?
+        },
+    )?;
+    std::fs::write(guest.join("providers"), r#"["RETURNED_PROVIDER"]"#)?;
+    std::fs::write(guest.join("env"), "RETURNED_PROVIDER=old\n")?;
+    // These guests already use Claude's current shared credential bind. Provider or hook
+    // changes below, not an omitted legacy-mount label, decide whether they are compatible.
+    std::fs::write(guest.join("shared"), "/root/.claude/.credentials.json")?;
+    let (mut returned, _) = crate::session::test_support::fake_sandbox_pin(root, id, 0, "");
+    returned.runtime = runtime;
+    let mut elsewhere = returned.clone();
+    elsewhere.container_id = "elsewhere".into();
+    elsewhere.runtime.kind = crate::session::ContainerRuntimeName::Docker;
+    elsewhere.runtime.endpoint = "fake://elsewhere".into();
+    row.sandbox_pin = Some(elsewhere);
+    row.left_sandbox_pins = vec![returned.clone()];
+    row.left_container_count = 1;
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "alpine:latest", "container_name": name,
+        "container_id": "elsewhere",
+    }))?);
+    Ok((row, returned))
+}
+
+#[cfg(unix)]
+async fn returned_guest_state(row: &Instance) -> Arc<AppState> {
+    returned_guest_state_with_launcher(row, crate::server::test_support::succeeding_launcher())
+        .await
+}
+
+#[cfg(unix)]
+async fn returned_guest_state_with_launcher(
+    row: &Instance,
+    launcher: crate::acp::supervisor::Launcher,
+) -> Arc<AppState> {
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state_with_launcher(
+        vec![row.clone()],
+        launcher,
+    );
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    state
+}
+
+#[cfg(unix)]
+fn returned_guest_configuration(
+    runtime: crate::session::ContainerRuntimeName,
+) -> anyhow::Result<()> {
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = runtime;
+        config.sandbox.environment = vec!["RETURNED_PROVIDER=new".into()];
+        // This fixture proves guest custody, not native transcript resumption: its Terminal
+        // adapter stays alive but creates no attested transcript. Select the documented
+        // fresh-conversation policy before the first launch, while retaining every real
+        // public Start/Recreate operation and the unchanged native admission guards.
+        config.session.auto_resume_on_restart = false;
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn returned_guest_terminal_runtime(
+    root: &std::path::Path,
+    home: &std::path::Path,
+) -> anyhow::Result<crate::session::test_support::EnvGuard> {
+    use std::os::unix::fs::PermissionsExt;
+    let terminal = root.join("terminal-adapter");
+    std::fs::write(
+        &terminal,
+        "#!/bin/sh\nshift\ncase \"$*\" in *claude*) exec cat;; *) exit 0;; esac\n",
+    )?;
+    std::fs::set_permissions(&terminal, std::fs::Permissions::from_mode(0o755))?;
+    let docker = std::fs::read_to_string(root.join("bin/docker"))?;
+    Ok(crate::session::test_support::install_login_shell_path_command(home, "docker", &docker))
+}
+
+/// The public operation must keep a returned same-agent guest even though only the later
+/// provider comparison decides to replace it. Exercise both actual settlement paths.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+#[serial_test::serial(hook_base)]
+async fn recreate_keeps_returned_same_agent_provider_guests_through_settlement(
+) -> anyhow::Result<()> {
+    use crate::server::acp_sandbox::test_support::{construction_runtime, ConstructionHookCleanup};
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    for (structured, running, cause) in [
+        (false, false, "provider"),
+        (false, true, "provider"),
+        (true, false, "provider"),
+        (true, true, "provider"),
+        (true, true, "agent"),
+        (true, false, "hook"),
+        (true, false, "store"),
+    ] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        returned_guest_configuration(crate::session::ContainerRuntimeName::Docker)?;
+        let (root, _path) = construction_runtime();
+        let _route = crate::session::test_support::EnvGuard::set(&[
+            ("DOCKER_HOST", "fake://here"),
+            ("DOCKER_CONTEXT", ""),
+        ]);
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        let _login = returned_guest_terminal_runtime(root.path(), _home.path())?;
+        if cause == "hook" {
+            crate::session::config::update_config(|config| {
+                config.sandbox.environment.clear();
+                config.host_hooks.before_start = vec!["echo RETURNED_PROVIDER=new".into()];
+            })?;
+        }
+        let (row, returned) =
+            returned_guest_instance(root.path(), structured, running, cause == "agent")?;
+        if cause == "store" {
+            let guest = root.path().join("resources/returned");
+            std::fs::write(guest.join("generation"), "0")?;
+            std::fs::write(guest.join("env"), "RETURNED_PROVIDER=new\n")?;
+        }
+        let _hooks = ConstructionHookCleanup(row.id.clone());
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
+            crate::tmux::Session::generate_name(&row.id, &row.title),
+        );
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_by_launcher = observed.clone();
+        let working = crate::server::test_support::succeeding_launcher();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+            let observed = observed_by_launcher.clone();
+            let working = working.clone();
+            Box::pin(async move {
+                let before_ready = Storage::open_unwatched("default")
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    .remove(0);
+                observed.lock().unwrap().push((
+                    before_ready
+                        .sandbox_info
+                        .and_then(|sandbox| sandbox.container_id),
+                    before_ready.sandbox_pin.map(|pin| pin.container_id),
+                ));
+                working(config, id).await
+            })
+        });
+        let state = returned_guest_state_with_launcher(&row, launcher).await;
+        let response = recreate_container(State(state.clone()), Path(row.id.clone())).await;
+        assert_response_status(response, StatusCode::OK, "returned provider guest").await;
+        if structured {
+            assert_eq!(
+                *observed.lock().unwrap(),
+                [(Some("elsewhere".into()), Some("elsewhere".into()))],
+                "the pre-ready write must not mix a new sandbox ID with the old pin"
+            );
+        }
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert!(stored.left_sandbox_pins.contains(&returned));
+        assert_eq!(
+            stored.sandbox_pin.as_ref().unwrap().container_id,
+            "built-original"
+        );
+        let guest = root.path().join("resources/returned");
+        assert_eq!(
+            std::fs::read_to_string(guest.join("outside-mount.txt"))?,
+            "files to recover"
+        );
+        let parked = std::fs::read_to_string(guest.join("name"))?;
+        assert_ne!(parked, row.sandbox_info.as_ref().unwrap().container_name);
+        assert!(stored
+            .left_container_warning()
+            .unwrap()
+            .contains(&format!("\"{parked}\"")));
+
+        let response = stop_session(
+            State(state.clone()),
+            Path(row.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .into_response();
+        assert_response_status(response, StatusCode::OK, "stop before reload").await;
+        let reloaded = Storage::open_unwatched("default")?.load()?.remove(0);
+        let state = returned_guest_state(&reloaded).await;
+        let response = start_session(
+            State(state.clone()),
+            Path(row.id.clone()),
+            HeaderMap::new(),
+            None,
+            Ok(None),
+        )
+        .await
+        .into_response();
+        assert_response_status(response, StatusCode::OK, "start after reload").await;
+        if structured {
+            // Start wakes reconciliation; drive its actual sandbox publication without a timer.
+            let current = state.instances.read().await[0].clone();
+            let exclusion =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &row.id, false)
+                    .await?;
+            let (store, exclusion) =
+                crate::server::session_store::NativeSessionStore::open_for_launch(
+                    state.clone(),
+                    &current,
+                    exclusion,
+                )
+                .await?;
+            crate::server::acp_sandbox::ensure_container_for_session(store, current, exclusion)
+                .await?;
+        }
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert!(stored.left_sandbox_pins.contains(&returned));
+        assert_eq!(
+            std::fs::read_to_string(guest.join("outside-mount.txt"))?,
+            "files to recover"
+        );
+        let response = stop_session(State(state), Path(row.id.clone()), axum::body::Bytes::new())
+            .await
+            .into_response();
+        assert_response_status(response, StatusCode::OK, "cleanup returned guest launch").await;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+#[serial_test::serial(hook_base)]
+async fn ordinary_structured_create_publishes_the_staged_guest_pin_with_readiness(
+) -> anyhow::Result<()> {
+    use crate::server::acp_sandbox::test_support::construction_runtime;
+    let _home = crate::session::test_support::isolate_app_dir();
+    returned_guest_configuration(crate::session::ContainerRuntimeName::Docker)?;
+    let (root, _path) = construction_runtime();
+    let _route = crate::session::test_support::EnvGuard::set(&[
+        ("DOCKER_HOST", "fake://here"),
+        ("DOCKER_CONTEXT", ""),
+    ]);
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project)?;
+    Storage::new_unwatched("default")?;
+    let state = crate::server::test_support::build_test_app_state_with_launcher(
+        Vec::new(),
+        crate::server::test_support::succeeding_launcher(),
+    );
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let (status, response) = post_create(&state, serde_json::json!({
+        "title": "ordinary staged sandbox", "path": project, "tool": "claude", "view": "structured",
+        "sandbox": true, "sandbox_image": "alpine:latest", "profile": "default",
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{response}");
+    let id = response["id"].as_str().unwrap().to_owned();
+    let _hooks = crate::server::acp_sandbox::test_support::ConstructionHookCleanup(id.clone());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        state.runtime.work.drain(),
+    )
+    .await?;
+    let ready = Storage::open_unwatched("default")?
+        .load()?
+        .into_iter()
+        .find(|row| row.id == id)
+        .ok_or_else(|| anyhow::anyhow!("created row disappeared"))?;
+    assert_eq!(
+        ready.status,
+        Status::Idle,
+        "creation did not reach readiness: {:?}",
+        ready.last_error
+    );
+    assert_eq!(
+        ready.sandbox_info.as_ref().unwrap().container_id.as_deref(),
+        Some("built-original")
+    );
+    assert_eq!(
+        ready.sandbox_pin.as_ref().unwrap().container_id,
+        "built-original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("resources/built-original/name"))?,
+        ready.sandbox_info.as_ref().unwrap().container_name
+    );
+    let response = stop_session(State(state), Path(id), axum::body::Bytes::new())
+        .await
+        .into_response();
+    assert_response_status(response, StatusCode::OK, "cleanup ordinary staged create").await;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn returned_guest_resources(
+    root: &std::path::Path,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    std::fs::read_dir(root.join("resources"))?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((
+                entry.file_name().to_string_lossy().into_owned(),
+                std::fs::read_to_string(entry.path().join("name"))?,
+            ))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+#[serial_test::serial(hook_base)]
+async fn recreate_failure_and_reload_do_not_consume_returned_guest_protection() -> anyhow::Result<()>
+{
+    use crate::server::acp_sandbox::test_support::{construction_runtime, ConstructionHookCleanup};
+    use std::sync::atomic::Ordering;
+    for fault in ["create", "worker", "reuse-worker"] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        returned_guest_configuration(crate::session::ContainerRuntimeName::Docker)?;
+        let (root, _path) = construction_runtime();
+        let _route = crate::session::test_support::EnvGuard::set(&[
+            ("DOCKER_HOST", "fake://here"),
+            ("DOCKER_CONTEXT", ""),
+        ]);
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        let (row, returned) = returned_guest_instance(root.path(), true, false, false)?;
+        let _hooks = ConstructionHookCleanup(row.id.clone());
+        let name = row.sandbox_info.as_ref().unwrap().container_name.clone();
+        let parked = format!("old-{name}");
+        if fault == "create" {
+            std::fs::write(root.path().join("run-fails"), "create")?;
+        } else if fault == "reuse-worker" {
+            std::fs::write(
+                root.path().join("resources/returned/env"),
+                "RETURNED_PROVIDER=new\n",
+            )?;
+        }
+        let mut current = row.clone();
+        for attempt in 0..2 {
+            let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+            let state = returned_guest_state_with_launcher(&current, launcher).await;
+            let before_generation = current.lifecycle_generation;
+            let response = recreate_container(State(state), Path(row.id.clone())).await;
+            assert!(!response.status().is_success());
+            let body = axum::body::to_bytes(response.into_body(), 16_384).await?;
+            let body = String::from_utf8_lossy(&body);
+            let refused_two = fault == "worker" && attempt == 1;
+            assert_eq!(
+                body.contains("two sandbox containers"),
+                refused_two,
+                "{fault}/{attempt}: {body}"
+            );
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                usize::from(fault != "create" && !refused_two),
+                "{fault}/{attempt}: {body}"
+            );
+            let calls = std::fs::read_to_string(root.path().join("calls"))?;
+            let runs = calls
+                .lines()
+                .filter(|line| line.starts_with("run "))
+                .count();
+            assert_eq!(
+                runs,
+                match fault {
+                    "create" => attempt + 1,
+                    "worker" => 1,
+                    _ => 0,
+                },
+                "{fault}/{attempt}: {calls}"
+            );
+            current = Storage::open_unwatched("default")?.load()?.remove(0);
+            if refused_two {
+                assert_eq!(
+                    current.lifecycle_generation, before_generation,
+                    "two-guest refusal must precede launch reservation"
+                );
+            }
+            assert_eq!(
+                current
+                    .sandbox_info
+                    .as_ref()
+                    .unwrap()
+                    .container_id
+                    .as_deref(),
+                Some("elsewhere")
+            );
+            assert_eq!(
+                current.sandbox_pin.as_ref().unwrap().container_id,
+                "elsewhere"
+            );
+            assert!(current.left_sandbox_pins.contains(&returned));
+            let expected = if fault == "worker" {
+                std::collections::BTreeMap::from([
+                    ("returned".into(), parked.clone()),
+                    ("built-original".into(), name.clone()),
+                ])
+            } else {
+                std::collections::BTreeMap::from([("returned".into(), name.clone())])
+            };
+            assert_eq!(
+                returned_guest_resources(root.path())?,
+                expected,
+                "{fault}/{attempt}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("resources/returned/outside-mount.txt"))?,
+                "files to recover"
+            );
+            assert!(
+                !calls.lines().any(|line| line.starts_with("rm ")),
+                "failed Structured launch must preserve both guests: {calls}"
+            );
+        }
+        if fault == "create" {
+            std::fs::remove_file(root.path().join("run-fails"))?;
+        }
+        let successful_launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = successful_launches.clone();
+        let working = crate::server::test_support::succeeding_launcher();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            working(config, id)
+        });
+        let state = returned_guest_state_with_launcher(&current, launcher).await;
+        let response = if fault == "worker" {
+            // With both guests present, Recreate deliberately refuses. A non-destructive
+            // Restart can adopt the new guest without deleting the returned one.
+            restart_session(
+                State(state.clone()),
+                Path(row.id.clone()),
+                HeaderMap::new(),
+                Ok(None),
+            )
+            .await
+        } else {
+            recreate_container(State(state.clone()), Path(row.id.clone())).await
+        };
+        let retry_calls = std::fs::read_to_string(root.path().join("calls"))?;
+        let retry_error = state.instances.read().await[0].last_error.clone();
+        let retry_context = format!(
+            "successful {fault} retry after the proved failure; launcher calls={}; sanitized runtime error={retry_error:?}; runtime calls={retry_calls}",
+            successful_launches.load(Ordering::SeqCst),
+        );
+        assert_response_status(response, StatusCode::OK, &retry_context).await;
+        assert_eq!(successful_launches.load(Ordering::SeqCst), 1, "{fault}");
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert_eq!(
+            stored.left_sandbox_pins.contains(&returned),
+            fault != "reuse-worker"
+        );
+        let active = if fault == "reuse-worker" {
+            "returned"
+        } else {
+            "built-original"
+        };
+        assert_eq!(stored.sandbox_pin.as_ref().unwrap().container_id, active);
+        assert_eq!(
+            stored
+                .sandbox_info
+                .as_ref()
+                .unwrap()
+                .container_id
+                .as_deref(),
+            Some(active)
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("resources/returned/outside-mount.txt"))?,
+            "files to recover"
+        );
+        let response = stop_session(State(state), Path(row.id), axum::body::Bytes::new())
+            .await
+            .into_response();
+        assert_response_status(response, StatusCode::OK, "cleanup retry").await;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+#[serial_test::serial(hook_base)]
+async fn terminal_recreate_failure_reloads_and_rolls_back_only_the_created_id() -> anyhow::Result<()>
+{
+    use crate::server::acp_sandbox::test_support::{construction_runtime, ConstructionHookCleanup};
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let tmux = which::which("tmux")?;
+    let _home = crate::session::test_support::isolate_app_dir();
+    returned_guest_configuration(crate::session::ContainerRuntimeName::Docker)?;
+    let (root, _path) = construction_runtime();
+    let _route = crate::session::test_support::EnvGuard::set(&[
+        ("DOCKER_HOST", "fake://here"),
+        ("DOCKER_CONTEXT", ""),
+    ]);
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let _login = returned_guest_terminal_runtime(root.path(), _home.path())?;
+    let (row, returned) = returned_guest_instance(root.path(), false, false, false)?;
+    let pane = crate::tmux::Session::generate_name(&row.id, &row.title);
+    let deny = root.path().join("deny-terminal-pane");
+    let failures = root.path().join("terminal-pane-failures");
+    std::fs::write(&deny, "")?;
+    let script = format!(
+        "#!/bin/sh\nif [ -e {} ]; then\ncase \" $* \" in *new-session*) case \" $* \" in *{}*) printf '%s\\n' rejected >> {}; echo 'fixture pane create refused' >&2; exit 1;; esac;; esac\nfi\nexec {} \"$@\"\n",
+        shell_words::quote(&deny.to_string_lossy()), shell_words::quote(&pane), shell_words::quote(&failures.to_string_lossy()), shell_words::quote(&tmux.to_string_lossy()),
+    );
+    let _tmux = crate::session::test_support::install_login_shell_path_command(
+        _home.path(),
+        "tmux",
+        &script,
+    );
+    let _hooks = ConstructionHookCleanup(row.id.clone());
+    let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(pane);
+    let name = row.sandbox_info.as_ref().unwrap().container_name.clone();
+    let mut current = row.clone();
+    for attempt in 0..2 {
+        let id = format!("failed-{attempt}");
+        std::fs::write(root.path().join("next-id"), &id)?;
+        let state = returned_guest_state(&current).await;
+        let response = recreate_container(State(state), Path(row.id.clone())).await;
+        assert!(!response.status().is_success());
+        assert_eq!(
+            std::fs::read_to_string(&failures)?.lines().count(),
+            attempt + 1,
+            "the failure must reach actual pane creation"
+        );
+        let calls = std::fs::read_to_string(root.path().join("calls"))?;
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("run "))
+                .count(),
+            attempt + 1
+        );
+        let removals = calls.lines().filter(|line| line.starts_with("rm "));
+        assert_eq!(removals.clone().count(), attempt + 1, "{calls}");
+        assert!(
+            removals.clone().next_back().unwrap().ends_with(&id),
+            "rollback must target the exact newly created ID: {calls}"
+        );
+        assert!(
+            !removals
+                .clone()
+                .any(|line| line.ends_with(&name) || line.ends_with("returned")),
+            "{calls}"
+        );
+        assert_eq!(
+            returned_guest_resources(root.path())?,
+            std::collections::BTreeMap::from([("returned".into(), name.clone())])
+        );
+        current = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert!(current.left_sandbox_pins.contains(&returned));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("resources/returned/outside-mount.txt"))?,
+            "files to recover"
+        );
+    }
+    std::fs::remove_file(deny)?;
+    std::fs::write(root.path().join("next-id"), "built-original")?;
+    let state = returned_guest_state(&current).await;
+    let response = recreate_container(State(state.clone()), Path(row.id.clone())).await;
+    assert_response_status(
+        response,
+        StatusCode::OK,
+        "Terminal public Recreate retry after rollback",
+    )
+    .await;
+    let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+    assert_eq!(
+        stored.sandbox_pin.as_ref().unwrap().container_id,
+        "built-original"
+    );
+    assert!(stored.left_sandbox_pins.contains(&returned));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("resources/returned/outside-mount.txt"))?,
+        "files to recover"
+    );
+    let response = stop_session(State(state), Path(row.id), axum::body::Bytes::new())
+        .await
+        .into_response();
+    assert_response_status(response, StatusCode::OK, "cleanup Terminal retry").await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+#[serial_test::serial(hook_base)]
+async fn recreate_reuses_compatible_returned_guest_before_allowing_ordinary_discard(
+) -> anyhow::Result<()> {
+    use crate::server::acp_sandbox::test_support::{construction_runtime, ConstructionHookCleanup};
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    for (runtime, structured) in [
+        (crate::session::ContainerRuntimeName::Docker, false),
+        (crate::session::ContainerRuntimeName::Docker, true),
+        (crate::session::ContainerRuntimeName::AppleContainer, true),
+    ] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        returned_guest_configuration(runtime)?;
+        let (root, _path) = construction_runtime();
+        let _route = crate::session::test_support::EnvGuard::set(&[
+            ("DOCKER_HOST", "fake://here"),
+            ("DOCKER_CONTEXT", ""),
+        ]);
+        let bin = root.path().join("bin");
+        std::os::unix::fs::symlink(bin.join("docker"), bin.join("container"))?;
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        let _login = (!structured)
+            .then(|| returned_guest_terminal_runtime(root.path(), _home.path()))
+            .transpose()?;
+        let (mut row, returned) = returned_guest_instance(root.path(), structured, false, false)?;
+        // A current generation label alone is not a current private store: prepare and
+        // certify the actual isolated content roots through the normal fresh-store helper.
+        crate::session::test_support::admit_sandbox_store(&row);
+        assert!(
+            !row.sandbox_store_move_pending(),
+            "compatible guest requires a genuinely current private store"
+        );
+        if !structured {
+            row.sandbox_info.as_mut().unwrap().container_workdir = Some("/stale/workdir".into());
+            std::fs::write(
+                root.path().join("resources/returned/workdir"),
+                "/live/recovered",
+            )?;
+        }
+        let _hooks = ConstructionHookCleanup(row.id.clone());
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
+            crate::tmux::Session::generate_name(&row.id, &row.title),
+        );
+        let guest = root.path().join("resources").join(&returned.container_id);
+        std::fs::write(guest.join("env"), "RETURNED_PROVIDER=new\n")?;
+        let state = returned_guest_state(&row).await;
+        let response = recreate_container(State(state.clone()), Path(row.id.clone())).await;
+        let compatibility_context =
+            format!("compatible returned guest runtime={runtime:?}, structured={structured}");
+        assert_response_status(response, StatusCode::OK, &compatibility_context).await;
+        let calls = std::fs::read_to_string(root.path().join("calls"))?;
+        assert!(
+            !calls.lines().any(|line| line.starts_with("run ")),
+            "compatible Recreate must reuse the exact returned guest: {calls}"
+        );
+        if !structured {
+            assert!(
+                calls
+                    .lines()
+                    .filter(|line| line.starts_with("exec "))
+                    .any(|line| {
+                        if line.contains("cd '/live/recovered' || exit 1") {
+                            return true;
+                        }
+                        let mut args = line.split_whitespace();
+                        while let Some(arg) = args.next() {
+                            if arg == "-w" {
+                                return args.next() == Some("/live/recovered");
+                            }
+                        }
+                        false
+                    }),
+                "the Terminal command did not use the returned guest's live workdir: {calls}"
+            );
+        }
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert!(!stored.left_sandbox_pins.contains(&returned));
+        assert_eq!(
+            stored.sandbox_pin.as_ref().unwrap().container_id,
+            returned.container_id
+        );
+        assert_eq!(
+            std::fs::read_to_string(guest.join("outside-mount.txt"))?,
+            "files to recover"
+        );
+        let response = recreate_container(State(state.clone()), Path(row.id.clone())).await;
+        assert_response_status(response, StatusCode::OK, "ordinary recreate after reuse").await;
+        assert!(!guest.join("outside-mount.txt").exists());
+        let response = stop_session(State(state), Path(row.id), axum::body::Bytes::new())
+            .await
+            .into_response();
+        assert_response_status(response, StatusCode::OK, "cleanup compatible reuse").await;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+#[serial_test::serial(hook_base)]
+async fn apple_recreate_preserves_returned_guest_until_explicit_named_recovery(
+) -> anyhow::Result<()> {
+    use crate::server::acp_sandbox::test_support::{construction_runtime, ConstructionHookCleanup};
+    for cause in ["provider", "agent", "hook", "store"] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        returned_guest_configuration(crate::session::ContainerRuntimeName::AppleContainer)?;
+        if cause == "hook" {
+            crate::session::config::update_config(|config| {
+                config.sandbox.environment.clear();
+                config.host_hooks.before_start = vec!["echo RETURNED_PROVIDER=new".into()];
+            })?;
+        }
+        let (root, _path) = construction_runtime();
+        let bin = root.path().join("bin");
+        std::os::unix::fs::symlink(bin.join("docker"), bin.join("container"))?;
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        let (row, returned) = returned_guest_instance(root.path(), true, false, cause == "agent")?;
+        let _hooks = ConstructionHookCleanup(row.id.clone());
+        let guest = root.path().join("resources").join(&returned.container_id);
+        if cause == "store" {
+            std::fs::write(guest.join("generation"), "0")?;
+            std::fs::write(guest.join("env"), "RETURNED_PROVIDER=new\n")?;
+        }
+        let mut current = row.clone();
+        for _ in 0..2 {
+            let state = returned_guest_state(&current).await;
+            let response = recreate_container(State(state), Path(row.id.clone())).await;
+            assert!(!response.status().is_success());
+            let bytes = axum::body::to_bytes(response.into_body(), 16_384).await?;
+            let text = String::from_utf8_lossy(&bytes);
+            for action in [
+                "Back up",
+                "outside its mounted folders",
+                "container stop",
+                "container delete",
+                &returned.container_id,
+            ] {
+                assert!(text.contains(action), "{text}");
+            }
+            assert!(!text.contains("Recreate container"), "{text}");
+            current = Storage::open_unwatched("default")?.load()?.remove(0);
+            assert!(current.left_sandbox_pins.contains(&returned));
+            assert_eq!(
+                std::fs::read_to_string(guest.join("outside-mount.txt"))?,
+                "files to recover"
+            );
+        }
+        // Follow the stated recovery: copy outside-mount files, then remove the exact named
+        // Apple guest explicitly. The next public Recreate is allowed to create the new one.
+        let recovered = root.path().join("recovered.txt");
+        std::fs::copy(guest.join("outside-mount.txt"), &recovered)?;
+        for operation in ["stop", "delete"] {
+            assert!(std::process::Command::new(bin.join("container"))
+                .args([operation, &returned.container_id])
+                .status()?
+                .success());
+        }
+        let state = returned_guest_state(&current).await;
+        let response = recreate_container(State(state.clone()), Path(row.id.clone())).await;
+        assert_response_status(
+            response,
+            StatusCode::OK,
+            "Apple recovery after explicit removal",
+        )
+        .await;
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert!(!stored.left_sandbox_pins.contains(&returned));
+        assert_eq!(std::fs::read_to_string(recovered)?, "files to recover");
+        assert_eq!(
+            stored.sandbox_pin.as_ref().unwrap().container_id,
+            returned.container_id
+        );
+        assert_eq!(
+            stored
+                .sandbox_info
+                .as_ref()
+                .unwrap()
+                .container_id
+                .as_deref(),
+            Some(returned.container_id.as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(guest.join("name"))?,
+            returned.container_id
+        );
+        assert_eq!(std::fs::read_to_string(guest.join("running"))?, "true");
+        assert!(!guest.join("outside-mount.txt").exists());
+        let response = stop_session(State(state), Path(row.id), axum::body::Bytes::new())
+            .await
+            .into_response();
+        assert_response_status(response, StatusCode::OK, "cleanup Apple recovery").await;
+    }
+    Ok(())
+}
+
+/// A matching local Podman ID is not enough to decide that Recreate may remove it.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+#[serial_test::serial(hook_base)]
+async fn recreate_refuses_unverified_returned_podman_store_before_effects() -> anyhow::Result<()> {
+    use crate::server::acp_sandbox::test_support::{
+        construction_runtime, seed_running_resource, ConstructionHookCleanup,
+    };
+    use crate::session::ContainerRuntimeName::Podman;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (structured, running, saved_store, live_store, distinct_after_retry) in [
+        (false, true, true, false, false),
+        (false, false, false, true, false),
+        (true, false, false, true, false),
+        (true, true, true, false, false),
+        (true, false, true, false, true),
+    ] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        returned_guest_configuration(Podman)?;
+        let (root, path) = construction_runtime();
+        let _path = path.and_unset(&[
+            "CONTAINER_HOST",
+            "CONTAINER_CONNECTION",
+            "CONTAINERS_CONF",
+            "CONTAINERS_STORAGE_CONF",
+        ]);
+        let bin = root.path().join("bin");
+        std::fs::copy(bin.join("docker"), bin.join("podman"))?;
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        let (mut row, mut left) = returned_guest_instance(root.path(), structured, running, false)?;
+        let _hooks = ConstructionHookCleanup(row.id.clone());
+        crate::session::test_support::admit_sandbox_store(&row);
+        let other_store = root.path().join("other-store");
+        let store_root = if distinct_after_retry {
+            std::fs::create_dir_all(other_store.join("resources"))?;
+            seed_running_resource(
+                &other_store,
+                &left.container_id,
+                &row.sandbox_info.as_ref().unwrap().container_name,
+            );
+            std::fs::write(
+                other_store.join("resources/returned/outside-mount.txt"),
+                "other store's files",
+            )?;
+            &other_store
+        } else {
+            root.path()
+        };
+        if saved_store {
+            left.store = Some(serde_json::from_value(serde_json::json!({
+                "graph_root": store_root.join("resources"),
+                "run_root": root.path().join("runroot"),
+                "driver": "overlay",
+            }))?);
+        }
+        row.left_sandbox_pins = vec![left.clone()];
+        let guest = root.path().join("resources/returned");
+        std::fs::write(guest.join("env"), "RETURNED_PROVIDER=new\n")?;
+        let unavailable = root.path().join("podman-store-unavailable");
+        if !live_store {
+            std::fs::write(&unavailable, "")?;
+        }
+
+        let launches = Arc::new(AtomicUsize::new(0));
+        let count = launches.clone();
+        let working = crate::server::test_support::succeeding_launcher();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+            count.fetch_add(1, Ordering::SeqCst);
+            working(config, id)
+        });
+        let mut current = row.clone();
+        for _ in 0..2 {
+            let state = returned_guest_state_with_launcher(&current, launcher.clone()).await;
+            let response = Box::pin(recreate_container(State(state), Path(row.id.clone()))).await;
+            assert!(!response.status().is_success());
+            let body = axum::body::to_bytes(response.into_body(), 16_384).await?;
+            let text = String::from_utf8_lossy(&body);
+            for reason in ["could not verify the local Podman store", "ID returned"] {
+                assert!(text.contains(reason), "structured={structured}: {text}");
+            }
+            current = Storage::open_unwatched("default")?.load()?.remove(0);
+            assert_eq!(current.lifecycle_generation, row.lifecycle_generation);
+            assert_eq!(current.sandbox_pin, row.sandbox_pin);
+            assert_eq!(current.left_sandbox_pins, std::slice::from_ref(&left));
+            assert_eq!(
+                std::fs::read_to_string(guest.join("running"))?,
+                running.to_string()
+            );
+            assert_eq!(
+                std::fs::read_to_string(guest.join("outside-mount.txt"))?,
+                "files to recover"
+            );
+            let calls = std::fs::read_to_string(root.path().join("calls"))?;
+            assert_no_guest_mutations(&calls);
+            assert_eq!(launches.load(Ordering::SeqCst), 0);
+        }
+
+        if structured && !live_store {
+            // Restoring Podman's store answer proves either that this is the protected guest
+            // (which must be reused) or that the identical ID belongs to another store.
+            std::fs::remove_file(unavailable)?;
+            let state = returned_guest_state_with_launcher(&current, launcher).await;
+            let response = Box::pin(recreate_container(
+                State(state.clone()),
+                Path(row.id.clone()),
+            ))
+            .await;
+            assert_response_status(
+                response,
+                StatusCode::OK,
+                "Recreate with verifiable Podman store",
+            )
+            .await;
+            let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+            let active = stored.sandbox_pin.unwrap().container_id;
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+            if distinct_after_retry {
+                assert_eq!(active, "built-original");
+                assert!(stored.left_sandbox_pins.contains(&left));
+                assert!(!guest.exists());
+                assert_eq!(
+                    std::fs::read_to_string(
+                        other_store.join("resources/returned/outside-mount.txt")
+                    )?,
+                    "other store's files"
+                );
+            } else {
+                assert_eq!(active, left.container_id);
+                assert!(!stored.left_sandbox_pins.contains(&left));
+                assert_eq!(
+                    std::fs::read_to_string(guest.join("outside-mount.txt"))?,
+                    "files to recover"
+                );
+                assert_no_guest_mutations(&std::fs::read_to_string(root.path().join("calls"))?);
+            }
+            let response = Box::pin(stop_session(
+                State(state),
+                Path(row.id),
+                axum::body::Bytes::new(),
+            ))
+            .await
+            .into_response();
+            assert_response_status(response, StatusCode::OK, "cleanup Podman retry").await;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_no_guest_mutations(calls: &str) {
+    for line in calls.lines() {
+        assert!(
+            !["stop ", "rm ", "delete ", "start ", "rename "]
+                .iter()
+                .any(|command| line.starts_with(*command))
+                && (!line.starts_with("run ") || line == "run --help"),
+            "unexpected mutation: {line}\n{calls}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+#[serial_test::serial(hook_base)]
+async fn recreate_renamed_structured_returned_guest_requires_exact_manual_recovery(
+) -> anyhow::Result<()> {
+    use crate::server::acp_sandbox::test_support::{construction_runtime, ConstructionHookCleanup};
+    use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+    for (runtime, running) in [(Docker, false), (Docker, true), (AppleContainer, false)] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        returned_guest_configuration(runtime)?;
+        let (root, _path) = construction_runtime();
+        let _route = crate::session::test_support::EnvGuard::set(&[
+            ("DOCKER_HOST", "fake://original-engine"),
+            ("DOCKER_CONTEXT", ""),
+        ]);
+        let bin = root.path().join("bin");
+        std::os::unix::fs::symlink(bin.join("docker"), bin.join("container"))?;
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        let (mut row, left) = returned_guest_instance(root.path(), true, running, false)?;
+        let _hooks = ConstructionHookCleanup(row.id.clone());
+        let original = root.path().join("project");
+        let renamed = root.path().join("renamed-project");
+        std::fs::write(original.join("project-file"), "host file")?;
+        std::fs::rename(&original, &renamed)?;
+        // The row is what rename on the other address persisted. The guest on the first
+        // address still has its original effective bind and otherwise matches this launch.
+        row.project_path = renamed.to_string_lossy().into_owned();
+        row.sandbox_info.as_mut().unwrap().container_workdir =
+            Some("/workspace/renamed-project".into());
+        crate::session::test_support::admit_sandbox_store(&row);
+        let guest = root.path().join("resources").join(&left.container_id);
+        std::fs::write(guest.join("env"), "RETURNED_PROVIDER=new\n")?;
+        let mount = if runtime == AppleContainer {
+            serde_json::json!({"type": {"virtiofs": {}}, "source": original,
+                "destination": "/workspace/project", "options": []})
+        } else {
+            serde_json::json!({"Type": "bind", "Source": original,
+                "Destination": "/workspace/project", "RW": true})
+        };
+        std::fs::write(guest.join("mounts"), serde_json::to_vec(&[mount])?)?;
+
+        let mut current = row.clone();
+        for _ in 0..2 {
+            let state = returned_guest_state(&current).await;
+            let response = Box::pin(recreate_container(State(state), Path(row.id.clone()))).await;
+            assert!(!response.status().is_success());
+            let body = axum::body::to_bytes(response.into_body(), 16_384).await?;
+            let text = String::from_utf8_lossy(&body);
+            for reason in [
+                "kept the returned sandbox container",
+                "Back up files saved outside its mounted folders",
+                "stop and remove that exact container",
+                left.container_id.as_str(),
+                original.to_str().unwrap(),
+                renamed.to_str().unwrap(),
+            ] {
+                assert!(text.contains(reason), "{runtime:?}: {text}");
+            }
+            if runtime == Docker {
+                assert!(text.contains("fake://original-engine"), "{text}");
+            }
+            assert!(!text.contains("Recreate container"), "{text}");
+            current = Storage::open_unwatched("default")?.load()?.remove(0);
+            assert_eq!(current.lifecycle_generation, row.lifecycle_generation);
+            assert_eq!(current.sandbox_pin, row.sandbox_pin);
+            assert_eq!(current.left_sandbox_pins, std::slice::from_ref(&left));
+            assert_eq!(
+                std::fs::read_to_string(guest.join("running"))?,
+                running.to_string()
+            );
+            assert_eq!(
+                std::fs::read_to_string(guest.join("outside-mount.txt"))?,
+                "files to recover"
+            );
+            assert_no_guest_mutations(&std::fs::read_to_string(root.path().join("calls"))?);
+        }
+
+        let backup = root.path().join("backup.txt");
+        std::fs::copy(guest.join("outside-mount.txt"), &backup)?;
+        let (cli, remove, successor) = if runtime == AppleContainer {
+            ("container", "delete", left.container_id.as_str())
+        } else {
+            ("docker", "rm", "built-original")
+        };
+        for operation in ["stop", remove] {
+            assert!(std::process::Command::new(bin.join(cli))
+                .args([operation, &left.container_id])
+                .status()?
+                .success());
+        }
+        assert!(!guest.exists());
+        let state = returned_guest_state(&current).await;
+        let response = Box::pin(recreate_container(
+            State(state.clone()),
+            Path(row.id.clone()),
+        ))
+        .await;
+        assert_response_status(
+            response,
+            StatusCode::OK,
+            "renamed workspace after manual recovery",
+        )
+        .await;
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert_eq!(stored.sandbox_pin.unwrap().container_id, successor);
+        assert!(!stored.left_sandbox_pins.contains(&left));
+        assert_eq!(std::fs::read_to_string(&backup)?, "files to recover");
+        assert!(!root
+            .path()
+            .join("resources")
+            .join(successor)
+            .join("outside-mount.txt")
+            .exists());
+        assert!(!original.exists());
+        assert_eq!(
+            std::fs::read_to_string(renamed.join("project-file"))?,
+            "host file"
+        );
+        let calls = std::fs::read_to_string(root.path().join("calls"))?;
+        let binds = [renamed.clone(), renamed.canonicalize()?]
+            .map(|path| format!("{}:/workspace/renamed-project", path.display()));
+        assert!(
+            calls.lines().any(|line| line.starts_with("run ")
+                && binds.iter().any(|bind| line.contains(bind.as_str()))),
+            "{calls}"
+        );
+        let response = Box::pin(stop_session(
+            State(state),
+            Path(row.id),
+            axum::body::Bytes::new(),
+        ))
+        .await
+        .into_response();
+        assert_response_status(
+            response,
+            StatusCode::OK,
+            "cleanup renamed workspace recovery",
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// The public Structured path must carry its pre-retirement selection through shutdown.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+#[serial_test::serial(hook_base)]
+async fn recreate_custody_refuses_route_or_name_drift_after_retirement() -> anyhow::Result<()> {
+    use crate::server::acp_sandbox::test_support::{
+        construction_runtime, seed_running_resource, ConstructionHookCleanup,
+    };
+    use crate::session::test_support::EnvGuard;
+    use lifecycle::launch_hook_gate::{arm, Stage};
+
+    for change_route in [false, true] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        returned_guest_configuration(crate::session::ContainerRuntimeName::Docker)?;
+        let (original, _path) = construction_runtime();
+        let _route = EnvGuard::set(&[
+            ("DOCKER_HOST", "fake://before-retirement"),
+            ("DOCKER_CONTEXT", ""),
+        ]);
+        let (mut row, active) = returned_guest_instance(original.path(), true, false, false)?;
+        let _hooks = ConstructionHookCleanup(row.id.clone());
+        crate::session::test_support::admit_sandbox_store(&row);
+        row.left_sandbox_pins.clear();
+        row.sandbox_pin = Some(active.clone());
+        let sandbox = row.sandbox_info.as_mut().unwrap();
+        sandbox.container_id = Some(active.container_id.clone());
+        let name = sandbox.container_name.clone();
+        let original_guest = original.path().join("resources").join(&active.container_id);
+        let state = returned_guest_state(&row).await;
+        let (entered, release) = arm(&row.id, Stage::AfterTeardown);
+        let id = row.id.clone();
+        let mut recreate = Box::pin(recreate_container(State(state), Path(id)));
+        tokio::select! {
+            reached = tokio::time::timeout(std::time::Duration::from_secs(10), entered) => reached??,
+            response = &mut recreate => anyhow::bail!("Recreate answered before retirement gate: {}", response.status()),
+        }
+
+        let replacement = if change_route {
+            let (other, path) = construction_runtime();
+            // Change the client and endpoint together. The same displayed ID on the new
+            // route must not be used as evidence that the retired target still owns the slot.
+            Some((
+                other,
+                path.and_set("DOCKER_HOST", "fake://after-retirement"),
+            ))
+        } else {
+            std::fs::write(original_guest.join("name"), "not-a-session-slot")?;
+            None
+        };
+        let replacement_root = replacement
+            .as_ref()
+            .map_or(original.path(), |(root, _)| root.path());
+        let replacement_id = if change_route {
+            active.container_id.as_str()
+        } else {
+            "new-occupant"
+        };
+        seed_running_resource(replacement_root, replacement_id, &name);
+        let occupant = replacement_root.join("resources").join(replacement_id);
+        std::fs::write(occupant.join("outside-mount.txt"), "different guest")?;
+        release
+            .send(())
+            .expect("Recreate still waits at the retirement boundary");
+        let response = recreate.await;
+        assert!(!response.status().is_success());
+        let body = axum::body::to_bytes(response.into_body(), 16_384).await?;
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("runtime route or container identity changed"),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(original_guest.join("outside-mount.txt"))?,
+            "files to recover"
+        );
+        assert_eq!(
+            std::fs::read_to_string(occupant.join("outside-mount.txt"))?,
+            "different guest"
+        );
+        for root in [original.path(), replacement_root] {
+            let calls = std::fs::read_to_string(root.join("calls")).unwrap_or_default();
+            assert!(
+                !calls
+                    .lines()
+                    .any(|line| line.starts_with("rm ") || line.starts_with("run ")),
+                "{calls}"
+            );
+        }
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert_eq!(stored.sandbox_pin, Some(active));
+    }
+    Ok(())
+}
+
+/// With a left container set aside next to the session's, Recreate container refuses before it
+/// reserves the launch, so nothing of a running session is stopped or removed.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn recreate_next_to_a_set_aside_container_stops_nothing() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let root = tempfile::tempdir()?;
+    let (_path, containers) =
+        crate::session::test_support::container_files_runtime(root.path(), ":");
+    let _route = crate::session::test_support::EnvGuard::set(&[("DOCKER_HOST", "fake://parked")])
+        .and_unset(&["DOCKER_CONTEXT"]);
+    for structured in [false, true] {
+        let mut row = Instance::new("two", root.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.tool = "codex".into();
+        row.status = Status::Running;
+        if structured {
+            row.view = crate::session::View::Structured;
+            row.agent_name = Some("codex".into());
+        }
+        let name = crate::containers::DockerContainer::from_session_id(&row.id).name;
+        let aside = format!("old-{name}");
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "i", "container_name": name,
+        }))?);
+        let (left, _) = crate::session::test_support::fake_sandbox_pin(root.path(), &aside, 0, "");
+        row.left_sandbox_pins = vec![left];
+        std::fs::write(containers.join(&name), "true")?;
+        std::fs::write(containers.join(&aside), "false")?;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let response = recreate_container(State(state), Path(row.id.clone())).await;
+        let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("two sandbox containers"),
+            "{structured}: {body}"
+        );
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert_eq!(stored.lifecycle_generation, row.lifecycle_generation);
+        assert_eq!(std::fs::read_to_string(containers.join(&name))?, "true");
+        assert_eq!(std::fs::read_to_string(containers.join(&aside))?, "false");
     }
     Ok(())
 }
@@ -14652,6 +15974,19 @@ async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Res
         if fault == "one aside" {
             std::fs::write(containers.join(format!("old-{name}")), "false")?;
         }
+        let _endpoint = crate::session::test_support::EnvGuard::set(&[
+            ("DOCKER_CONTEXT", ""),
+            ("DOCKER_HOST", "unix:///var/run/docker.sock"),
+        ]);
+        let protects_left = runtime == Docker && fault == "no image";
+        if protects_left {
+            let (mut pin, _) =
+                crate::session::test_support::fake_sandbox_pin(root.path(), &name, 0, "");
+            pin.runtime = crate::containers::RuntimeExecutionSnapshot::capture(
+                &crate::containers::get_container_runtime(),
+            )?;
+            row.left_sandbox_pins = vec![pin];
+        }
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
@@ -14697,8 +16032,50 @@ async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Res
         assert_eq!(untouched, runtime == AppleContainer, "{case}: refused late");
         let container = containers.join(&name);
         assert!(container.exists(), "{case}: the container is gone");
-        let state = std::fs::read_to_string(container).ok();
+        let state = std::fs::read_to_string(&container).ok();
         assert_eq!(state.as_deref(), left, "{case}: the container");
+        if protects_left {
+            assert_eq!(stored.left_sandbox_pins, row.left_sandbox_pins, "{case}");
+            // Recreate checks the returned guest's actual mount inventory as well as its ID.
+            let docker = root.path().join("runtime-bin/docker");
+            let script = std::fs::read_to_string(&docker)?.replace(
+                "case \"$*\" in ",
+                r#"case "$*" in
+                'container inspect '"$target")
+                    running=$(cat "$target") || exit 1
+                    printf '[{"Id":"%s","State":{"Running":%s},"Mounts":[]}]\n' "$target" "$running";;
+                *'{{json .Config.Labels}}'*) echo null;;
+                *Config.Labels*) ;;
+                "#,
+            );
+            std::fs::write(&docker, script)?;
+            let saved = stored.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut saved = saved;
+                let storage = Storage::open_unwatched("default").unwrap();
+                let generation = saved.lifecycle_generation;
+                saved
+                    .clear_reserved_restart_container(
+                        &storage,
+                        generation,
+                        crate::session::OldContainer::Discard,
+                    )
+                    .unwrap();
+            })
+            .await?;
+            assert!(
+                container.exists(),
+                "{case}: first Recreate removed the protected guest"
+            );
+            assert_eq!(
+                Storage::open_unwatched("default")?
+                    .load()?
+                    .remove(0)
+                    .left_sandbox_pins,
+                stored.left_sandbox_pins,
+                "Recreate alone is not successful reuse"
+            );
+        }
     }
     Ok(())
 }
@@ -15780,7 +17157,6 @@ async fn cli_refused_parent_leaves_no_worktree_branch_or_session() {
 #[serial_test::serial]
 async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
 ) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|state| {
         state.has_acknowledged_agent_hooks = true;
@@ -15799,22 +17175,9 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
     std::fs::create_dir_all(&root)?;
     std::fs::write(root.join(".credentials.json"), "{}")?;
     let bin = tempfile::tempdir()?;
+    let _runtime = install_recreate_discard_fixture(bin.path())?;
     let calls = bin.path().join("runtime-calls");
-    for binary in ["docker", "podman", "container"] {
-        let script = bin.path().join(binary);
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 case \"$1\" in rm|ps) exit 0;; esac\n\
-                 case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
-                 echo 'permission denied' >&2\nexit 1\n",
-                calls.display()
-            ),
-        )?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let _path = crate::session::test_support::path_prepended(bin.path());
+    let slot = bin.path().join("usual-name");
     let project = tempfile::tempdir()?;
     let message = crate::session::test_support::login_required("claude").to_string();
 
@@ -15862,6 +17225,10 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
                 container_workdir: None,
                 workspace_root_identity: None,
             });
+            std::fs::write(
+                &slot,
+                crate::containers::DockerContainer::generate_name(&row.id),
+            )?;
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
                 vec![row.clone()],
@@ -15916,7 +17283,10 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
                     } else {
                         assert_eq!(body["message"], "the before_start hook failed", "{case}");
                     }
-                    assert!(!removed, "{case}: the container was discarded:\n{log}");
+                    assert!(
+                        !removed && slot.exists(),
+                        "{case}: the container was discarded:\n{log}"
+                    );
                     let stored = crate::session::Storage::open_unwatched("default")?.load()?;
                     assert_eq!(stored[0].status, Status::Stopped, "{case}");
                     assert!(
@@ -15929,7 +17299,7 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
                     // only after the old container was removed.
                     assert!(!status.is_success(), "{case}: {status} {body}");
                     assert_ne!(body["error"], "sandbox_login_required", "{case}");
-                    assert!(removed, "{case}: no removal:\n{log}");
+                    assert!(removed && !slot.exists(), "{case}: no removal:\n{log}");
                 }
             }
         }

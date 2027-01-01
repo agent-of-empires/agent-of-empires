@@ -383,6 +383,7 @@ impl Instance {
                 }
             };
         }
+        let restoring_switch = before.tool != admitted.tool && self.tool == admitted.tool;
         restore_group!(
             tool,
             account_pinned,
@@ -408,6 +409,9 @@ impl Instance {
             fork_pending,
             agent_name,
         );
+        if restoring_switch && self.tool == before.tool {
+            self.restore_sandbox_pins(before);
+        }
         restore_group!(command);
         restore_group!(extra_args);
         restore_group!(last_accessed_at);
@@ -438,8 +442,16 @@ impl Instance {
             self.resume_probe_failed_sid
                 .clone_from(&before.resume_probe_failed_sid);
             self.acp_load_session_capable = before.acp_load_session_capable;
+            self.restore_sandbox_pins(before);
         }
         true
+    }
+
+    fn restore_sandbox_pins(&mut self, before: &Instance) {
+        if before.is_sandboxed() {
+            self.sandbox_pin.clone_from(&before.sandbox_pin);
+            self.left_sandbox_pins.clone_from(&before.left_sandbox_pins);
+        }
     }
 
     pub(super) fn apply_indeterminate_launch(
@@ -507,7 +519,21 @@ impl Instance {
             stored.status = status;
             stored.set_idle_entry(self.idle_entered_at.filter(|_| idle));
             stored.last_accessed_at = self.last_accessed_at;
-            stored.sandbox_info = self.sandbox_info.clone();
+            if let Some(staged) = self.unsettled_container.as_ref() {
+                // A failed handshake must not publish the guest that never became ready or
+                // retire the returned guest's protection. Success publishes the staged pair
+                // atomically with readiness, including ordinary Structured creation.
+                if idle {
+                    anyhow::ensure!(
+                        staged.generation == generation,
+                        LifecycleReservationError::Superseded
+                    );
+                    stored.sandbox_info.clone_from(&staged.sandbox);
+                    stored.record_sandbox_pin(staged.pin.clone());
+                }
+            } else {
+                stored.sandbox_info.clone_from(&self.sandbox_info);
+            }
             stored.capture_started_at = self.capture_started_at;
             stored.active_execution = self.active_execution.clone();
             stored.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
@@ -520,6 +546,14 @@ impl Instance {
             storage.commit(&mut mutation)?;
         }
         anyhow::ensure!(committed, LifecycleReservationError::Superseded);
+        if idle {
+            if let Some(staged) = self.unsettled_container.as_ref() {
+                let sandbox = staged.sandbox.clone();
+                let pin = staged.pin.clone();
+                self.sandbox_info = sandbox;
+                self.record_sandbox_pin(pin);
+            }
+        }
         self.lifecycle_reservation = None;
         self.status = status;
         self.set_idle_entry(self.idle_entered_at.filter(|_| idle));
@@ -744,6 +778,7 @@ impl Instance {
             return Err(error);
         }
         self.ensure_reservation_current_or_fail(storage, generation)?;
+        self.restore_staged_sandbox(generation)?;
         // Without an owner the reservation only expires, so this never fails a launch.
         if let Err(error) = crate::process::reservation_owner(std::process::id())
             .and_then(|owner| self.set_launch_owner(storage, generation, Some(owner)))
@@ -1035,7 +1070,22 @@ mod tests {
         assert_eq!(row.unwritten_pin, before.unwritten_pin);
         assert_eq!(row.launch_declaration, before.launch_declaration);
 
-        // A failed copy gets its account back although a capture holds the group.
+        // A failed copy gets its account and sandbox pins back although a capture holds the group.
+        before.sandbox_info = Some(SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "img".into(),
+            container_name: "guest".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        let pin = crate::session::test_support::fake_sandbox_pin(Path::new("/tmp"), "old", 0, "");
+        before.left_sandbox_pins = vec![pin.0];
         let mut admitted = admitted;
         admitted.tool = "b".into();
         let mut row = admitted.clone();
@@ -1043,6 +1093,7 @@ mod tests {
         assert!(row.restore_failed_carry_fields(&before, &admitted));
         assert_eq!(row.tool, before.tool);
         assert_eq!(row.agent_session_id.as_deref(), Some("captured"));
+        assert_eq!(row.left_sandbox_pins, before.left_sandbox_pins);
     }
 
     #[test]

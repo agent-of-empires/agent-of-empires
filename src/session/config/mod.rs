@@ -901,6 +901,14 @@ impl AppStateConfig {
             web_plugin_sort: None,
         }
     }
+
+    /// Drops which container warnings of a deleted session the TUI showed and the dashboard
+    /// dismissed (`dismissalKey` in `LeftContainerBanner.tsx`).
+    pub fn forget_left_containers(&mut self, session_id: &str) {
+        self.left_containers_shown.remove(session_id);
+        self.web_ui_state
+            .remove(&format!("left-container:{session_id}"));
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1051,6 +1059,10 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tips_seen: Vec<String>,
 
+    /// The `left_container_count` whose warning a TUI last showed, by session id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub left_containers_shown: std::collections::BTreeMap<String, u64>,
+
     /// Successful session creations across all profiles, independent of telemetry.
     #[serde(default)]
     pub sessions_created: u64,
@@ -1100,7 +1112,8 @@ pub struct AppStateConfig {
     /// last-used tool, welcome-seen, etc.) live here so they follow the user
     /// across browsers and devices instead of being trapped in per-browser
     /// localStorage. The server never interprets the values; the web owns the
-    /// shape. See `GET`/`PATCH /api/app-state/web-ui-state`.
+    /// shape. `left-container:<session id>` has no localStorage copy, and goes with
+    /// its session. See `GET`/`PATCH /api/app-state/web-ui-state`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub web_ui_state: std::collections::BTreeMap<String, String>,
 

@@ -20,6 +20,9 @@
       "home_split_terminal": "boolean",
       "last_browse_dir": "string",
       "last_seen_version": "string",
+      "left_containers_shown": {
+        "s": "number"
+      },
       "new_session_last_path": "string",
       "new_session_last_tool": "string",
       "new_session_more_options": "boolean",
@@ -586,6 +589,27 @@
           "string"
         ]
       },
+      "left_container_count": "number",
+      "left_sandbox_pins": [
+        {
+          "container_id": "string",
+          "runtime": {
+            "cwd": "string",
+            "endpoint": "string",
+            "global_arguments": [
+              "string"
+            ],
+            "kind": "string",
+            "local_mounts": "boolean",
+            "program": "string",
+            "routing": [
+              [
+                "string"
+              ]
+            ]
+          }
+        }
+      ],
       "lifecycle_generation": "number",
       "lifecycle_reservation": {
         "at": "string",
@@ -1177,6 +1201,12 @@
       },
       "sandbox_pin": {
         "container_id": "string",
+        "parked_for_warning": [
+          {
+            "id": "string",
+            "name": "string"
+          }
+        ],
         "runtime": {
           "cwd": "string",
           "endpoint": "string",

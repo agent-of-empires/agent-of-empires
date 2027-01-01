@@ -1278,6 +1278,7 @@ mod tests {
         let mut container = InspectedContainer {
             id: "container".into(),
             running: true,
+            working_dir: None,
             runtime_handler: None,
             bind_mounts: vec![VolumeMount {
                 host_path: roots[0].to_string_lossy().into_owned(),

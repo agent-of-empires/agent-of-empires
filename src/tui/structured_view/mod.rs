@@ -2294,6 +2294,8 @@ async fn send_prompt_now(
             crate::daemon::PromptOrigin::Tui,
         )
         .await
+        // The Session view owns persistent container notices and their acknowledgement.
+        .outcome
     {
         Ok(dispatch) => {
             state.accepted_submits += 1;

@@ -8,6 +8,26 @@ use crate::{SessionScope, View};
 /// Current `AgentProfileWire` shape version. Bump when a field is renamed, removed or retyped.
 pub const WIRE_VERSION: u32 = 3;
 
+/// Warning acknowledgements remain independent between the terminal and browser UIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftContainerSurface {
+    Tui,
+    Web,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeftContainerAcknowledgementRequest {
+    pub surface: LeftContainerSurface,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftContainerAcknowledgement {
+    pub count: u64,
+}
+
 /// `SpecialTitles` as sent to clients.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpecialTitlesWire {
@@ -2593,6 +2613,13 @@ pub struct SessionResponse {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_evidence: Option<crate::OperationErrorEvidence>,
+    /// Set while a sandbox container of this session is left on a runtime address it was moved
+    /// away from: where that is and how to go back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_container: Option<String>,
+    /// How many times a start left a container behind: a new number is a new `left_container`.
+    #[serde(default)]
+    pub left_container_count: u64,
     /// Why the initial prompt was not typed into a terminal session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error: Option<String>,

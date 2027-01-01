@@ -215,11 +215,13 @@ mod managed_switch {
                     RuntimeExecutionSnapshot::capture(&ContainerRuntime::docker()).unwrap();
                 assert_eq!(runtime.program, binary_dir.join("docker"));
                 assert_eq!(runtime.endpoint, endpoint);
-                row.sandbox_pin = Some(agent_of_empires::session::SandboxPin {
-                    runtime,
-                    container_id: "built-original".into(),
-                    store: None,
-                });
+                row.sandbox_pin = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "runtime": runtime,
+                        "container_id": "built-original",
+                    }))
+                    .unwrap(),
+                );
             }
             let session = row.id.clone();
             agent_of_empires::server::test_support::seed_instances_on_disk_for_test(

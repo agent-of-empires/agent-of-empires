@@ -75,7 +75,7 @@ fn selected_row_style(style: Style, theme: &Theme) -> Style {
     }
 }
 
-pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHomeState) {
+pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, state: &mut RemoteHomeState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -87,6 +87,9 @@ pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHomeSt
     render_header(frame, chunks[0], theme);
     render_list(frame, chunks[1], theme, state);
     render_footer(frame, chunks[2], theme, state);
+    if let Some((_, dialog)) = state.info_dialog.as_mut() {
+        dialog.render(frame, area, theme);
+    }
 }
 
 fn render_header(frame: &mut Frame, area: Rect, theme: &Theme) {

@@ -651,6 +651,184 @@ for line in sys.stdin:
     assert_eq!(output.stderr, b"local note");
 }
 
+/// The selected Daemon refuses warning-only runtime/snapshot reads. Both prompt
+/// commands must use only the receipt, never local rows or a warning preflight.
+#[tokio::test]
+#[parallel]
+async fn prompt_cli_uses_only_transient_operation_notices() {
+    use axum::{
+        extract::Path,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+    let fixture = Fixture::new();
+    let runtime_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let snapshot_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let allow_resolution = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app = Router::new()
+        .route("/api/runtime", get({
+            let reads = runtime_reads.clone();
+            let allow = allow_resolution.clone();
+            move || {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let allowed = allow.load(std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if !allowed {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Json(json!({
+                        "protocol_version": agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION,
+                        "epoch": "selected-epoch", "namespace": "selected", "local_owner": false,
+                        "profiles": ["main"], "read_only": false, "cityhall_mode": false,
+                        "health": {"state": "healthy"},
+                        "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                    })).into_response()
+                }
+            }
+        }))
+        .route("/api/runtime/snapshot", get({
+            let reads = snapshot_reads.clone();
+            move || {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { StatusCode::SERVICE_UNAVAILABLE }
+            }
+        }))
+        .route("/api/sessions", get(|| async { Json(json!({"sessions": [{
+            "id": "selected", "title": "Selected guest", "profile": "main", "view": "structured",
+            "left_container_count": 999, "left_container": "stale snapshot warning must not print",
+        }]})) }))
+        .route("/api/sessions/{id}/acp/prompt", post({
+            let sent = sent.clone();
+            move |Path(id): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
+                assert_eq!(id, "selected");
+                assert_eq!(headers["authorization"], "Bearer prompt-token");
+                assert_eq!(headers["x-aoe-prompt-origin"], "cli");
+                let text = body["text"].as_str().unwrap().to_owned();
+                sent.lock().unwrap().push(text.clone());
+                async move {
+                    let mut response = match text.as_str() {
+                        "queued" => json!({"disposition": "queued", "reason": "turn_active", "queued_id": "q"}),
+                        "replayed-queued" => json!({"disposition": "replayed", "outcome": "queued", "queued_id": "q"}),
+                        "replayed-delivered" => json!({"disposition": "replayed", "outcome": "delivered"}),
+                        "steered" => json!({"disposition": "steered"}),
+                        "error" => json!({"message": "worker_not_ready: the new worker failed after start\u{001b}\u{202e}\u{0007}"}),
+                        _ => json!({"disposition": "sent"}),
+                    };
+                    if matches!(text.as_str(), "sent-1" | "sent-2" | "steered" | "error") {
+                        response["left_container_notice"] = json!({
+                            "session_id": "selected", "title": "Returned\u{001b}[2J guest\u{202e}",
+                            "count": if text == "sent-2" { 8 } else { 7 },
+                            "text": "same warning: recover files from old guest\u{0007}\u{202e}",
+                        });
+                    }
+                    if text == "error" {
+                        return (StatusCode::SERVICE_UNAVAILABLE,
+                            agent_of_empires::daemon::ApiErrorCode::WorkerNotReady.header(),
+                            Json(response)).into_response();
+                    }
+                    (StatusCode::ACCEPTED, Json(response)).into_response()
+                }
+            }
+        }));
+    let (url, server) = plugin_http_fixture(app).await;
+    let cases = [
+        "queued",
+        "replayed-queued",
+        "replayed-delivered",
+        "sent-1",
+        "sent-2",
+        "steered",
+        "unchanged",
+        "error",
+    ];
+    for send in [false, true] {
+        allow_resolution.store(send, std::sync::atomic::Ordering::SeqCst);
+        for text in cases {
+            let before = runtime_reads.load(std::sync::atomic::Ordering::SeqCst);
+            let args = if send {
+                vec!["-p", "main", "send", "selected", text]
+            } else {
+                vec!["acp", "prompt", "selected", text]
+            };
+            let mut command = fixture.command(&args);
+            command
+                .env("AOE_DAEMON_URL", &url)
+                .env("AOE_DAEMON_TOKEN", "prompt-token");
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                tokio::process::Command::from(command).output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(if text == "error" { 1 } else { 0 }),
+                "{send} {text}: {output:?}"
+            );
+            let notice = matches!(text, "sent-1" | "sent-2" | "steered" | "error");
+            assert_eq!(
+                stderr.contains("Warning:"),
+                notice,
+                "{send} {text}: {stderr}"
+            );
+            assert!(!stderr.contains("stale snapshot"), "{stderr}");
+            assert!(
+                !stderr.contains('\u{001b}')
+                    && !stderr.contains('\u{0007}')
+                    && !stderr.contains('\u{202e}'),
+                "{stderr:?}"
+            );
+            if notice {
+                assert!(
+                    stderr.contains("same warning: recover files from old guest"),
+                    "{stderr}"
+                );
+            }
+            if text == "error" {
+                assert!(stderr.contains("worker_not_ready"), "{stderr}");
+                assert!(
+                    stderr.contains("the new worker failed after start"),
+                    "{stderr}"
+                );
+                assert!(output.stdout.is_empty());
+            } else if send {
+                let verb = match text {
+                    "queued" => "Queued",
+                    "replayed-queued" | "replayed-delivered" => "Already accepted",
+                    "steered" => "Steered into",
+                    _ => "Sent",
+                };
+                assert!(
+                    String::from_utf8_lossy(&output.stdout).starts_with(verb),
+                    "{output:?}"
+                );
+            } else {
+                assert!(
+                    String::from_utf8_lossy(&output.stdout).starts_with("prompt accepted"),
+                    "{output:?}"
+                );
+            }
+            assert_eq!(
+                runtime_reads.load(std::sync::atomic::Ordering::SeqCst) - before,
+                usize::from(send),
+                "extra notice preflight: {send} {text}"
+            );
+            assert_eq!(snapshot_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+    assert_eq!(*sent.lock().unwrap(), cases.repeat(2));
+    fixture.assert_not_started();
+    server.abort();
+    let _ = server.await;
+}
+
 fn assert_refused(output: &Output, code: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "unexpected success: {output:?}");

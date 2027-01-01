@@ -1,6 +1,7 @@
 //! Restart and resume: attest targets before teardown, probe resumed panes,
 //! and start fresh on the next attempt after a failed resume.
 
+use super::container::LeftContainerCheck;
 use super::*;
 use crate::containers::aside::{plainly, Aside, NOT_STOPPED};
 
@@ -204,6 +205,19 @@ pub enum OldContainer {
     },
     /// The user asked for a new one, which gives up what the old one holds.
     Discard,
+    /// A discard admitted before retirement. Never substitute a later slot or route.
+    DiscardObserved(Box<RecreateContainerCustody>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecreateContainerCustody {
+    pub(super) name: String,
+    pub(super) route: containers::RuntimeExecutionSnapshot,
+    pub(super) executable: containers::aside::SlotExecutable,
+    pub(super) store: Option<containers::PodmanStore>,
+    pub(super) slots: containers::aside::ContainerSlots,
+    pub(super) spared: bool,
+    pub(super) active: Option<crate::session::SandboxPin>,
 }
 
 pub struct ResumeLaunchOptions {
@@ -211,6 +225,164 @@ pub struct ResumeLaunchOptions {
     pub restart: bool,
     pub old_container: OldContainer,
     pub conversation_carry: Option<ConversationCarry>,
+}
+
+#[cfg(all(test, unix))]
+mod recreate_custody_tests {
+    use super::*;
+    use crate::session::test_support::{fake_sandbox_pin, isolate_app_dir, path_prepended};
+    use crate::session::Storage;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    #[serial_test::serial]
+    fn recreate_custody_apple_does_not_infer_identity_from_a_name_on_another_client() -> Result<()>
+    {
+        let _app = isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::AppleContainer;
+        })?;
+        let root = tempfile::tempdir()?;
+        let mut row = Instance::new("apple discard", root.path().to_str().unwrap());
+        let name = DockerContainer::generate_name(&row.id);
+        let programs = [root.path().join("one"), root.path().join("two")];
+        for path in &programs {
+            std::fs::create_dir(path)?;
+            let script = path.join("container");
+            std::fs::write(
+                &script,
+                r#"#!/bin/sh
+case "$1" in
+inspect) printf '[{"id":"%s","status":"stopped"}]\n' "$2" ;;
+logs) exit 0 ;;
+delete) echo removed > "$(dirname "$0")/removed" ;;
+*) exit 1 ;;
+esac
+"#,
+            )?;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let _first = path_prepended(&programs[0]);
+        let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 0, "");
+        pin.runtime =
+            containers::RuntimeExecutionSnapshot::capture(&containers::get_container_runtime())?;
+        row.sandbox_pin = Some(pin.clone());
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "container_id": name, "image": "i", "container_name": name,
+        }))?);
+        let store = Storage::new_unwatched("default")?;
+        store.update(|rows, _| {
+            rows.push(row.clone());
+            Ok(())
+        })?;
+        let prior = row.prepare_recreate_container()?;
+        let _second = path_prepended(&programs[1]);
+        let before = row.prepare_recreate_container().unwrap_err();
+        assert!(before
+            .to_string()
+            .contains("Apple Container's current route"));
+        let after = row.clear_old_sandbox_container(&store, prior).unwrap_err();
+        assert!(after
+            .to_string()
+            .contains("Apple Container's current route"));
+        assert_eq!(store.load()?.remove(0).sandbox_pin, Some(pin));
+        assert!(programs.iter().all(|path| !path.join("removed").exists()));
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn recreate_custody_removes_exact_ids_even_when_an_aside_name_is_rebound() -> Result<()> {
+        for outcome in ["rebound", "aside-failure", "contradictory-absence"] {
+            let _app = isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })?;
+            let root = tempfile::tempdir()?;
+            let base = root.path();
+            let executable = base.join("docker");
+            let mut row = Instance::new("exact discard", base.to_str().unwrap());
+            let usual = DockerContainer::generate_name(&row.id);
+            let aside = format!("old-{usual}");
+            for (id, name) in [("main-id", usual.as_str()), ("aside-id", aside.as_str())] {
+                std::fs::write(base.join(id), name)?;
+            }
+            std::fs::write(base.join("mode"), outcome)?;
+            let script = r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+for target do :; done
+case "$1" in
+ps) cat aside-id 2>/dev/null || true; echo; exit 0 ;;
+rm)
+    printf '%s\n' "$target" >> removed
+    if [ "$target" = main-id ]; then
+        case "$(cat mode)" in
+        rebound) cp aside-id unrelated; printf parked-elsewhere > aside-id ;;
+        contradictory-absence) : > reported-success; exit 0 ;;
+        esac
+    fi
+    if [ "$target" = aside-id ] && [ "$(cat mode)" = aside-failure ]; then
+        echo 'fixture removal refused' >&2; exit 1
+    fi ;;
+esac
+for id in main-id aside-id unrelated; do
+    [ -f "$id" ] || continue
+    if [ "$target" = "$id" ] || [ "$target" = "$(cat "$id")" ]; then
+        case "$1:$#" in
+        rm:*) rm "$id"; exit ;;
+        container:5)
+            if [ "$target" = main-id ] && [ -f reported-success ]; then break; fi
+            printf '%s\n' "$id"; exit ;;
+        container:3) printf '[]\n'; exit ;;
+        esac
+    fi
+done
+echo 'No such container' >&2
+exit 1
+"#;
+            std::fs::write(&executable, script)?;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))?;
+            let _path = path_prepended(base)
+                .and_set("DOCKER_HOST", "fake://the-pinned-engine")
+                .and_unset(&["DOCKER_CONTEXT"]);
+            let (mut pin, _) = fake_sandbox_pin(base, "main-id", 0, "");
+            pin.runtime = containers::RuntimeExecutionSnapshot::capture(
+                &containers::get_container_runtime(),
+            )?;
+            row.sandbox_pin = Some(pin.clone());
+            row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+                "enabled": true, "container_id": "main-id", "image": "i", "container_name": usual,
+            }))?);
+            let store = Storage::new_unwatched("default")?;
+            store.update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })?;
+
+            let observed = row.prepare_recreate_container()?;
+            let outcome_result = row.clear_old_sandbox_container(&store, observed);
+            let saved = store.load()?.remove(0);
+            let removed = std::fs::read_to_string(base.join("removed"))?;
+            if outcome == "contradictory-absence" {
+                assert!(outcome_result.is_err());
+                assert_eq!(removed, "main-id\n");
+                assert_eq!(saved.sandbox_pin, Some(pin));
+                assert_eq!(row.sandbox_pin, saved.sandbox_pin);
+                assert!(base.join("main-id").exists());
+            } else {
+                assert_eq!(outcome_result.is_ok(), outcome == "rebound");
+                assert_eq!(removed, "main-id\naside-id\n");
+                assert!(saved.sandbox_pin.is_none() && row.sandbox_pin.is_none());
+                assert!(!base.join("main-id").exists());
+                assert_eq!(base.join("aside-id").exists(), outcome == "aside-failure");
+                if outcome == "rebound" {
+                    assert_eq!(std::fs::read_to_string(base.join("unrelated"))?, aside);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 const RESUME_PROBE_MAX: std::time::Duration = std::time::Duration::from_millis(3000);
@@ -1217,18 +1389,29 @@ impl Instance {
             pin,
         } = *unsettled;
         let Some(error) = error.filter(|_| !self.launch_created_pane) else {
-            container.settle_aside();
-            if matches!(container.is_running(), Ok(true)) {
-                self.sandbox_info = sandbox;
-                self.sandbox_pin = pin;
-                if let Err(error) = self.save_built_container(storage, None) {
-                    tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
-                        "could not record the replacement container");
+            let settled = (|| -> Result<()> {
+                let _lifecycle = storage
+                    .storage()
+                    .acquire_instance_lifecycle_lock(&self.id)?;
+                if !matches!(container.is_running(), Ok(true)) {
+                    return Ok(());
                 }
+                self.sandbox_info = sandbox;
+                self.record_sandbox_pin(pin);
+                self.save_built_container(storage, None)?;
+                // Publication must succeed before the old container can be removed, under
+                // the same exclusion that fences a newer launch or purge.
+                container.settle_aside();
+                Ok(())
+            })();
+            if let Err(error) = settled {
+                tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
+                    "could not record the replacement container");
             }
             return;
         };
-        if switched || !created || error.is::<LaunchIndeterminateCause>() {
+        if switched || !created || !container.has_aside() || error.is::<LaunchIndeterminateCause>()
+        {
             return;
         }
         let taken_back = (|| {
@@ -1241,7 +1424,11 @@ impl Instance {
                     && row.lifecycle_reservation.is_none()
             });
             anyhow::ensure!(owned, LifecycleReservationError::Superseded);
-            Ok(container.undo_switch(&self.container_agent_identity()?)?)
+            let id = sandbox
+                .as_ref()
+                .and_then(|sandbox| sandbox.container_id.as_deref())
+                .context("the launch did not record its created container ID")?;
+            Ok(container.undo_created_over_aside(id)?)
         })();
         // A paired terminal may have recorded the one it removed.
         if let Some(id) = sandbox.and_then(|sandbox| sandbox.container_id) {
@@ -1558,6 +1745,25 @@ impl Instance {
         self.maybe_start_poller_since_in(CaptureStorage::Scoped(storage))
     }
 
+    /// Admit the exact sandbox inventory before retiring a pane or worker. The caller must
+    /// carry this witness through retirement, never admit a fresh target on the far side.
+    pub fn prepare_recreate_container(&self) -> Result<OldContainer> {
+        if self.is_sandboxed() {
+            Ok(OldContainer::DiscardObserved(Box::new(
+                self.observe_recreate_slots()?,
+            )))
+        } else {
+            Ok(OldContainer::Discard)
+        }
+    }
+
+    pub fn recheck_recreate_container(&self, old: &OldContainer) -> Result<()> {
+        if let OldContainer::DiscardObserved(before) = old {
+            self.verify_recreate_slots(before)?;
+        }
+        Ok(())
+    }
+
     fn retire_terminal_sandbox(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -1568,6 +1774,12 @@ impl Instance {
             DockerContainer::from_session_id(&self.id)
                 .yields_to_agent(&self.container_agent_identity()?)?;
         }
+        let old_container = if old_container == OldContainer::Discard {
+            self.prepare_recreate_container()?
+        } else {
+            self.recheck_recreate_container(&old_container)?;
+            old_container
+        };
         let publication = self.prime_root_publication(true);
         self.kill_for_revival_locked(revival)?;
         let set_aside = self.clear_old_sandbox_container(storage, old_container)?;
@@ -1582,63 +1794,60 @@ impl Instance {
         storage: &dyn crate::session::SessionStore,
         old_container: OldContainer,
     ) -> Result<bool> {
-        if !self.is_sandboxed() || old_container == OldContainer::Keep {
+        self.recheck_recreate_container(&old_container)?;
+        if !self.is_sandboxed() {
             return Ok(false);
         }
-        let mut container = DockerContainer::from_session_id(&self.id);
-        if let OldContainer::Replace { built_for } = old_container {
-            let recorded = self
-                .sandbox_info
-                .as_ref()
-                .and_then(|sandbox| sandbox.container_id.as_deref());
-            if self.is_structured() {
-                // The restart stopped the worker.
-                container.undo_unsaved(recorded, self.unsaved_container.as_deref())?;
-            }
-            container.recover_aside(recorded)?;
-            // One already built for this agent stays: an earlier switch away from it failed.
-            if !container.yields_to_agent(&self.container_agent_identity()?)? {
-                return Ok(!container.exists()?);
-            }
-            // The launch tells a labelled container's tool itself. It takes an unlabelled one for
-            // the session's, so that one comes back only for the tool it was built for.
-            let aside = match (container.agent_tool()?, built_for) {
-                (Some(_), _) => Aside::Replaced,
-                (None, Some(identity)) => Aside::BuiltFor(identity),
-                (None, None) => Aside::Retired,
-            };
-            if container.is_running()? {
-                container.stop().map_err(plainly(NOT_STOPPED))?;
-            }
-            container.set_aside(&aside)?;
-            return Ok(true);
-        }
-        let outcome = container.discard();
-        // Forgotten now, since the launch that follows can fail.
-        let failed = matches!(outcome, crate::containers::Teardown::Failed(_));
-        let pin = self.sandbox_pin.as_ref().filter(|pin| !pin.is_elsewhere());
-        if let Some(id) = pin.map(|pin| pin.container_id.clone()) {
-            if !failed || crate::session::worktree_edit::confirmed_gone(&container, &id) {
-                crate::session::worktree_edit::forget_deleted_pin(storage, &self.id, &id);
-                self.forget_sandbox_pin();
-            }
-        }
-        match outcome {
-            crate::containers::Teardown::Removed => {
-                tracing::info!(
-                    target: "containers.runtime",
-                    session = %self.id,
-                    "removed sandbox container; it will be recreated on start"
-                );
+        match old_container {
+            OldContainer::Keep => Ok(false),
+            OldContainer::Discard => {
+                let observed = self.observe_recreate_slots()?;
+                self.discard_recreate_slots(storage, &observed)?;
                 Ok(false)
             }
-            crate::containers::Teardown::AlreadyGone => Ok(false),
-            crate::containers::Teardown::Failed(e) => anyhow::bail!(
-                "failed to remove sandbox container {}; remove it before restarting, or the \
-                 restart reuses it: {e}",
-                container.name
-            ),
+            OldContainer::DiscardObserved(observed) => {
+                self.discard_recreate_slots(storage, &observed)?;
+                Ok(false)
+            }
+            OldContainer::Replace { built_for } => {
+                self.set_aside_before_restart(storage, built_for)
+            }
         }
+    }
+
+    fn set_aside_before_restart(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        built_for: Option<String>,
+    ) -> Result<bool> {
+        let mut container = DockerContainer::from_session_id(&self.id);
+        container.keep = self.left_container_ids()?;
+        self.forget_left_container_here(storage, &container, LeftContainerCheck::Replace)?;
+        let recorded = self
+            .sandbox_info
+            .as_ref()
+            .and_then(|sandbox| sandbox.container_id.as_deref());
+        if self.is_structured() {
+            // The restart stopped the worker.
+            container.undo_unsaved(recorded, self.unsaved_container.as_deref())?;
+        }
+        container.recover_aside(recorded)?;
+        // One already built for this agent stays: an earlier switch away from it failed.
+        if !container.yields_to_agent(&self.container_agent_identity()?)? {
+            return Ok(!container.exists()?);
+        }
+        // The launch tells a labelled container's tool itself. It takes an unlabelled one for
+        // the session's, so that one comes back only for the tool it was built for.
+        let aside = match (container.agent_tool()?, built_for) {
+            (Some(_), _) => Aside::Replaced,
+            (None, Some(identity)) => Aside::BuiltFor(identity),
+            (None, None) => Aside::Retired,
+        };
+        if container.is_running()? {
+            container.stop().map_err(plainly(NOT_STOPPED))?;
+        }
+        container.set_aside(&aside)?;
+        Ok(true)
     }
 
     fn apply_resume_policy(&mut self, resume_policy: ResumeAttemptPolicy) -> Option<String> {
@@ -3704,6 +3913,7 @@ command = "prime-agent"
         assert_eq!(storage.load().unwrap()[0].sandbox_pin, None);
     }
 
+    #[cfg(unix)]
     #[test]
     #[serial]
     fn sandbox_restart_does_not_discard_when_the_pane_teardown_is_refused() {
@@ -3711,26 +3921,40 @@ command = "prime-agent"
         let root = tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
         let _env = isolate_resume_environment(root.path());
-        let (_runtime, calls) =
-            crate::session::test_support::existing_container_runtime(root.path(), "claude", true);
         let mut instance = Instance::new("discard-refused", root.path().to_str().unwrap());
+        let name = DockerContainer::generate_name(&instance.id);
+        let id = "discard-refused-guest-id";
+        let (_runtime, calls, guest) =
+            crate::session::restart::tests::stopped_restart_guest(root.path(), &name, id);
         crate::session::test_support::sandbox_needing_login(root.path(), &mut instance);
+        let sandbox = instance.sandbox_info.as_mut().unwrap();
+        sandbox.container_name = name.clone();
+        sandbox.container_id = Some(id.to_owned());
         let (_pane, observation) = observed_dead_resume_fixture(&instance);
         let target = instance.capture_revival_target().unwrap().unwrap();
         let (peer, pid, birth) = add_live_probe_peer(&observation.identity.pane_id);
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
-        let result =
-            instance.retire_terminal_sandbox(&storage, Some(&target), OldContainer::Discard);
-        assert!(matches!(result, Err(error) if error.is::<LaunchIndeterminateCause>()));
+        match instance.retire_terminal_sandbox(&storage, Some(&target), OldContainer::Discard) {
+            Err(error) => assert_eq!(
+                error.downcast_ref::<LaunchIndeterminateCause>(),
+                Some(&LaunchIndeterminateCause::NonExclusivePane),
+                "{error:#}"
+            ),
+            Ok(_) => panic!("retirement must refuse the split pane"),
+        }
         assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
         assert_eq!(
             crate::tmux::test_helpers::pane_field(&peer, "#{pane_dead}"),
             "0"
         );
-        assert!(!std::fs::read_to_string(calls)
-            .unwrap_or_default()
-            .lines()
-            .any(|line| line.starts_with("rm ")));
+        let calls = std::fs::read_to_string(calls).unwrap();
+        let inspect = format!("container inspect -f {{{{.Id}}}} {name}");
+        assert!(calls.lines().any(|line| line == inspect.as_str()));
+        assert!(!calls.lines().any(|line| line.starts_with("rm ")));
+        assert_eq!(
+            std::fs::read_to_string(guest).unwrap(),
+            format!("{name} {id}\n")
+        );
     }
 
     #[test]

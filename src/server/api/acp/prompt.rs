@@ -37,6 +37,58 @@ pub struct PromptDispatchResponse {
     /// The prompt's event seq, when it was sent and recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_container_notice: Option<LeftContainerNotice>,
+}
+
+/// An occurrence created by this submission, never a durable prompt receipt.
+#[derive(Debug, serde::Serialize)]
+struct LeftContainerNotice {
+    session_id: String,
+    title: String,
+    count: u64,
+    text: String,
+}
+
+async fn new_left_container_notice(
+    state: &AppState,
+    id: &str,
+    before: u64,
+) -> Option<LeftContainerNotice> {
+    let rows = state.instances.read().await;
+    let row = rows.iter().find(|row| row.id == id)?;
+    if row.left_container_count <= before {
+        return None;
+    }
+    Some(LeftContainerNotice {
+        session_id: row.id.clone(),
+        title: row.title.clone(),
+        count: row.left_container_count,
+        text: row.left_container_warning()?,
+    })
+}
+
+/// Keep the prompt's status, refusal header and semantic body while adding its notice.
+async fn with_prompt_notice(response: Response, notice: Option<LeftContainerNotice>) -> Response {
+    let Some(notice) = notice else {
+        return response;
+    };
+    let (mut parts, body) = response.into_parts();
+    // These are our own finite String/Json responses, not an upstream stream.
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .expect("prompt response body is buffered");
+    let mut body = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(serde_json::Value::Object(fields)) => serde_json::Value::Object(fields),
+        _ => serde_json::json!({"message": String::from_utf8_lossy(&bytes)}),
+    };
+    body["left_container_notice"] = serde_json::to_value(notice).expect("notice is serializable");
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    parts.headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, Json(body).into_response().into_body())
 }
 
 /// 503 for a worker that could not be resumed; the client retries.
@@ -171,15 +223,35 @@ pub async fn acp_prompt(
         refuse_if_ignored: false,
         origin: super::super::prompt_origin(&headers),
     };
-    match submit_prompt_locked(
+    let guard = Arc::new(guard);
+    let before = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id)
+        .map_or(0, |row| row.left_container_count);
+    let result = submit_prompt_locked(
         &state,
         &SessionCaller::User,
         &id,
         submission,
-        Arc::new(guard),
+        Arc::clone(&guard),
     )
-    .await
-    {
+    .await;
+    // Queued and replayed submissions must not perform a notice-only after-read.
+    let mut notice = if matches!(
+        &result,
+        Ok(PromptSubmitted::Accepted {
+            dispatch: PromptDispatch::Sent | PromptDispatch::Steered,
+            ..
+        }) | Err(_)
+    ) {
+        new_left_container_notice(&state, &id, before).await
+    } else {
+        None
+    };
+    let response = match result {
         Ok(PromptSubmitted::Accepted {
             dispatch,
             queued_id,
@@ -190,6 +262,7 @@ pub async fn acp_prompt(
                 dispatch,
                 queued_id,
                 seq,
+                left_container_notice: notice.take(),
             }),
         )
             .into_response(),
@@ -256,7 +329,8 @@ pub async fn acp_prompt(
             }
             SendTurnError::Send(e) => supervisor_error_response("prompt failed", &e),
         },
-    }
+    };
+    with_prompt_notice(response, notice).await
 }
 
 /// A prompt for a structured session, from any surface that submits on the user's

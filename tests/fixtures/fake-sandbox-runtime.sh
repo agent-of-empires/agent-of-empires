@@ -34,6 +34,20 @@ list_env() {
     done
     printf ']'
 }
+# Explicit local store selection must address this fixture's store, not just the same names.
+case "$0:${1-}" in
+    */podman:--remote=false)
+        shift
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --root) [ "$2" = "$root/resources" ] || exit 64; shift 2 ;;
+                --runroot) [ "$2" = "$root/runroot" ] || exit 64; shift 2 ;;
+                --storage-driver) [ "$2" = overlay ] || exit 64; shift 2 ;;
+                --storage-opt) shift 2 ;;
+                *) break ;;
+            esac
+        done ;;
+esac
 printf '%s\n' "$*" >> "$root/calls"
 case "$0:$1" in
     */container:system) exit 0 ;;
@@ -57,7 +71,9 @@ case "$0:$1" in
         fi
         printf '"com.agent-of-empires.agent-tool":"%s"},' "$(cat "$resource/agent")"
         if [ ! -e "$resource/env" ]; then echo OTHER=1 > "$resource/env"; fi
-        printf '"initProcess":{"environment":%s},"mounts":[]}}]\n' "$(list_env < "$resource/env")"
+        mounts=$(cat "$resource/mounts" 2>/dev/null || echo '[]')
+        printf '"initProcess":{"environment":%s,"workingDirectory":"%s"},"mounts":%s}}]\n' \
+            "$(list_env < "$resource/env")" "$(cat "$resource/workdir")" "$mounts"
         exit ;;
     */container:image)
         printf '[{"variants":[{"platform":{"os":"linux","architecture":"arm64"},"config":{"config":{}}}]}]\n'
@@ -75,7 +91,6 @@ case "$1" in
             if [ -e "$candidate" ]; then cat "$candidate"; echo; fi
         done ;;
     exec)
-        [ -x "$root/provider-adapter" ] || exit 1
         shift
         while [ "$#" -gt 0 ]; do
             case "$1" in
@@ -87,18 +102,31 @@ case "$1" in
         find_resource "$1" || exit 1
         shift
         case "$1" in
-            claude-agent-acp|*/claude-agent-acp) shift; exec "$root/provider-adapter" "$resource" "$@" ;;
+            claude-agent-acp|*/claude-agent-acp)
+                [ -x "$root/provider-adapter" ] || exit 1
+                shift; exec "$root/provider-adapter" "$resource" "$@" ;;
             sh|bash|/bin/sh|/bin/bash)
                 case "$*" in
                     *version*|*"command -v"*) printf '%s\n' '99.0.0'; exit 0 ;;
                 esac ;;
         esac
+        if [ -x "$root/terminal-adapter" ]; then
+            exec "$root/terminal-adapter" "$resource" "$@"
+        fi
         exit 1 ;;
     --version) echo 'Docker version 29.0.0' ;;
-    info|version) exit 0 ;;
+    info)
+        case "$0:$*" in
+            */podman:*ServiceIsRemote*) echo false ;;
+            */podman:*GraphRoot*)
+                [ ! -e "$root/podman-store-unavailable" ] || exit 1
+                printf '%s\n' "$root/resources" "$root/runroot" overlay '{}' ;;
+        esac ;;
+    version) exit 0 ;;
     run)
+        if [ "${2-}" = --help ]; then exit 0; fi
         shift
-        name= workdir= generation= agent= fingerprint= providers= switch=
+        name= workdir= generation= agent= fingerprint= providers= shared= switch=
         : > "$root/run-env"
         : > "$root/run-args"
         # What `containers.conf` adds, which no argument asks for.
@@ -118,6 +146,7 @@ case "$1" in
                         com.agent-of-empires.sandbox-store-generation=*) generation=${2#*=} ;;
                         com.agent-of-empires.agent-tool=*) agent=${2#*=} ;;
                         com.agent-of-empires.mount-fingerprint=*) fingerprint=${2#*=} ;;
+                        com.agent-of-empires.shared-credential-mounts=*) shared=${2#*=} ;;
                         com.agent-of-empires.provider-inputs=*) providers=${2#*=} ;;
                         com.agent-of-empires.workspace-root=*) wsroot=${2#*=} ;;
                         com.agent-of-empires.switch=*) switch=${2#*=} ;;
@@ -135,7 +164,10 @@ case "$1" in
         fi
         fails=$(cat "$root/run-fails" 2>/dev/null || true)
         if [ "$fails" = create ]; then echo 'invalid argument' >&2; exit 125; fi
-        id=$(cat "$root/next-id")
+        case "$0" in
+            */container) id=$name ;;
+            *) id=$(cat "$root/next-id") ;;
+        esac
         resource="$root/resources/$id"
         mkdir "$resource"
         printf '%s' "$name" > "$resource/name"
@@ -144,6 +176,7 @@ case "$1" in
         printf '%s' "$agent" > "$resource/agent"
         printf '%s' "$fingerprint" > "$resource/fingerprint"
         printf '%s' "$providers" > "$resource/providers"
+        if [ -n "$shared" ]; then printf '%s' "$shared" > "$resource/shared"; fi
         if [ -n "$switch" ]; then printf '%s' "$switch" > "$resource/switch"; fi
         mv "$root/run-env" "$resource/env"
         if [ -e "$root/unseen-mounts" ]; then cp "$root/unseen-mounts" "$resource/mounts"; fi
@@ -169,7 +202,15 @@ case "$1" in
         else
             case "$4" in
                 '{{.Id}}') printf '%s\n' "$id" ;;
-                '{{.State.Running}}') cat "$resource/running" ;;
+                '{{.State.Running}}')
+                    if [ -e "$resource/first-running-result" ]; then
+                        first=$(cat "$resource/first-running-result")
+                        rm "$resource/first-running-result"
+                        if [ "$first" = error ]; then echo 'fixture inspect unavailable' >&2; exit 1; fi
+                        printf '%s' "$first"
+                    else
+                        cat "$resource/running"
+                    fi ;;
                 '{{.State.StartedAt}}')
                     if [ -e "$resource/never-started" ]; then
                         echo 0001-01-01T00:00:00Z

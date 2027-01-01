@@ -936,7 +936,6 @@ pub(crate) async fn spawn_structured_session(
                         .ok_or(crate::session::LifecycleReservationError::Superseded)?;
                     anyhow::ensure!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
                         crate::session::LifecycleReservationError::Superseded);
-                    row.sandbox_info = instance.sandbox_info.clone();
                     row.status = Status::Starting;
                     row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
                     Ok(())
@@ -1355,15 +1354,21 @@ pub(crate) async fn finish_structured_launch(
             generation,
             outcome,
         );
-        if ownership.is_err() {
-            native.adopt_runtime_fields(&instance)?;
-            return ownership.map(|_| ());
-        }
+        let _ownership = match ownership {
+            Ok(ownership) => ownership,
+            Err(error) => {
+                native.adopt_runtime_fields(&instance)?;
+                return Err(error);
+            }
+        };
         let result = instance.commit_created_launch(
             native.as_ref(),
             generation,
             crate::session::Status::Idle,
         );
+        if result.is_ok() {
+            instance.settle_published_sandbox();
+        }
         native.adopt_runtime_fields(&instance)?;
         result
     })

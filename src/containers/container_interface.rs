@@ -28,6 +28,7 @@ pub struct InspectedMount {
 pub struct InspectedContainer {
     pub id: String,
     pub running: bool,
+    pub working_dir: Option<String>,
     pub bind_mounts: Vec<VolumeMount>,
     pub ordinary_mounts: Vec<InspectedMount>,
     pub opaque_mounts: Vec<InspectedMount>,

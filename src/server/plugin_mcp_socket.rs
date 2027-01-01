@@ -1398,6 +1398,7 @@ mod linux {
                 |host: &Path, container: &str, handler: Option<&str>| InspectedContainer {
                     id: "c".into(),
                     running: true,
+                    working_dir: None,
                     bind_mounts: vec![VolumeMount {
                         host_path: host.to_string_lossy().into_owned(),
                         container_path: container.into(),

@@ -79,58 +79,104 @@ pub fn perform_restart(request: RestartRequest) -> RestartResult {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, unix))]
+pub(super) mod tests {
     use super::*;
+    use crate::session::test_support::{path_prepended, EnvGuard};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
 
-    fn test_instance() -> Instance {
-        Instance::new("Test Session", "/tmp/test-project")
+    /// One stopped guest at the usual name, with an ID distinct from that name.
+    /// Nothing can be created, so the restart control won't reach pane creation.
+    pub(in crate::session) fn stopped_restart_guest(
+        root: &Path,
+        name: &str,
+        id: &str,
+    ) -> (EnvGuard, PathBuf, PathBuf) {
+        let bin = root.join("runtime-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let docker = bin.join("docker");
+        let calls = bin.join("calls");
+        let guest = bin.join("guest");
+        std::fs::write(&calls, "").unwrap();
+        std::fs::write(&guest, format!("{name} {id}\n")).unwrap();
+        std::fs::write(
+            &docker,
+            r#"#!/bin/sh
+set -eu
+[ "$1" != --version ] || { echo 'Docker version 27.0.0'; exit 0; }
+cd "${0%/*}"
+printf '%s\n' "$*" >> calls
+case "$1" in ps) exit 0 ;; esac
+for target do :; done
+case "$*" in
+    'container inspect '*|rm\ *)
+        if ! [ -f guest ] || ! read -r name id < guest ||
+            { [ "$target" != "$name" ] && [ "$target" != "$id" ]; }; then
+            echo "No such container: $target" >&2
+            exit 1
+        fi
+        case "$*" in
+            'container inspect -f {{.Id}} '*) printf '%s\n' "$id"; exit 0 ;;
+            'container inspect -f {{.State.Running}} '*) echo false; exit 0 ;;
+            'container inspect -f '*) ;; # Other formatted probes are not modeled.
+            'container inspect '*)
+                printf '[{"Id":"%s","State":{"Running":false},"Mounts":[]}]\n' "$id"
+                exit 0 ;;
+            rm\ *) [ "$target" != "$id" ] || exec /bin/rm guest ;;
+        esac ;;
+esac
+echo 'permission denied' >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = path_prepended(&bin)
+            .and_set(
+                "DOCKER_HOST",
+                format!("unix://{}", root.join(".docker/run/docker.sock").display()),
+            )
+            .and_set("DOCKER_CONFIG", root.join(".docker"))
+            .and_unset(&["DOCKER_CONTEXT"]);
+        // Invoke by absolute path so an unexecutable fixture cannot fall through to PATH.
+        assert!(std::process::Command::new(&docker)
+            .arg("--version")
+            .output()
+            .unwrap()
+            .status
+            .success());
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        (env, calls, guest)
     }
 
     /// A tool-swap restart must not remove a container whose session a peer
     /// lifecycle operation still owns (#3972).
-    #[cfg(unix)]
     #[test]
     #[serial_test::serial]
     fn tool_swap_restart_removes_container_only_after_owning_launch_reservation() {
         use crate::session::{LifecycleOperation, LifecycleReservation, SandboxInfo};
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let bin = temp.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let calls = temp.path().join("runtime-calls");
-        // Record every runtime call; only removal succeeds, so an owned
-        // relaunch stops at container creation instead of reaching tmux.
-        for binary in ["docker", "podman", "container"] {
-            let script = bin.join(binary);
-            std::fs::write(
-                &script,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                     case \"$1\" in rm|ps) exit 0;; esac\n\
-                     echo 'permission denied' >&2\nexit 1\n",
-                    calls.display()
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let _path = crate::session::test_support::path_prepended(&bin);
 
         let profile = "restart-discard-reservation";
-        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        for (peer_reserved, expected_removals) in [(true, 0), (false, 1)] {
-            let mut instance = test_instance();
+        for peer_reserved in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let mut instance = Instance::new("Test Session", temp.path().to_str().unwrap());
+            let name = crate::containers::DockerContainer::generate_name(&instance.id);
+            let id = "tool-swap-predecessor-id";
+            let (_runtime, calls, guest) = stopped_restart_guest(temp.path(), &name, id);
+            let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
             instance.source_profile = profile.to_string();
             instance.tool = "codex".to_string();
             instance.sandbox_info = Some(SandboxInfo {
                 provider: None,
                 enabled: true,
-                container_id: None,
+                container_id: Some(id.to_owned()),
                 image: "ubuntu:latest".to_string(),
-                container_name: "test-container".to_string(),
+                container_name: name,
                 extra_env: None,
                 custom_instruction: None,
                 before_start_env: Vec::new(),
@@ -153,7 +199,6 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            let container = crate::containers::DockerContainer::from_session_id(&instance.id).name;
 
             let result = perform_restart(RestartRequest {
                 session_id: instance.id.clone(),
@@ -169,15 +214,19 @@ mod tests {
                 .outcome
                 .expect_err("the fake runtime fails every launch");
             assert_eq!(error.contains("busy"), peer_reserved, "{error}");
-            let removals = std::fs::read_to_string(&calls)
-                .unwrap_or_default()
+            let calls = std::fs::read_to_string(calls).unwrap();
+            let removal_targets: Vec<_> = calls
                 .lines()
-                .filter(|line| line.starts_with("rm ") && line.ends_with(&container))
-                .count();
+                .filter(|line| line.starts_with("rm "))
+                .map(|line| line.split_whitespace().last().unwrap())
+                .collect();
+            let expected: &[&str] = if peer_reserved { &[] } else { &[id] };
             assert_eq!(
-                removals, expected_removals,
+                removal_targets.as_slice(),
+                expected,
                 "peer_reserved={peer_reserved}: {error}"
             );
+            assert_eq!(guest.exists(), peer_reserved);
         }
     }
 }

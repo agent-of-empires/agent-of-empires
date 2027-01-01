@@ -527,36 +527,38 @@ impl ContainerRuntime {
 
     /// Read actual runtime configuration, not desired create arguments.
     pub(crate) fn inspect_container(&self, name_or_id: &str) -> Result<Option<InspectedContainer>> {
-        let args = ["container", "inspect", name_or_id];
-        let value = self.inspect_json(match self.kind {
-            RuntimeKind::Docker | RuntimeKind::Podman => &args,
-            RuntimeKind::AppleContainer => &args[1..],
-        })?;
+        self.inspect_container_using(name_or_id, || self.base.command())
+    }
+
+    pub(super) fn inspect_container_using(
+        &self,
+        name_or_id: &str,
+        command: impl Fn() -> std::process::Command,
+    ) -> Result<Option<InspectedContainer>> {
+        let mut inspect = command();
+        if self.kind != RuntimeKind::AppleContainer {
+            inspect.arg("container");
+        }
+        inspect.args(["inspect", name_or_id]);
+        let value = self.inspect_command_json(&mut inspect)?;
         let mut inspected = match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => Self::parse_inspected_container(&value)?,
             RuntimeKind::AppleContainer => Self::parse_apple_inspected_container(&value)?,
         };
         if matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
             Self::resolve_docker_volume_mounts(&mut inspected, |name| {
-                let mut command = self.base.command();
-                command.args(["volume", "inspect", name]);
-                let output = self.base.probe_output(&mut command)?;
-                if !output.status.success() {
-                    return Err(DockerError::InspectFailed(
-                        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-                    ));
-                }
-                serde_json::from_slice(&output.stdout)
-                    .map_err(|error| DockerError::InspectFailed(error.to_string()))
+                self.inspect_command_json(command().args(["volume", "inspect", name]))
             })?;
         }
         Ok(Some(inspected))
     }
 
     fn inspect_json(&self, args: &[&str]) -> Result<Value> {
-        let mut command = self.base.command();
-        command.args(args);
-        let output = self.base.probe_output(&mut command)?;
+        self.inspect_command_json(self.base.command().args(args))
+    }
+
+    fn inspect_command_json(&self, command: &mut std::process::Command) -> Result<Value> {
+        let output = self.base.probe_output(command)?;
         if !output.status.success() {
             return Err(DockerError::InspectFailed(
                 String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -640,6 +642,11 @@ impl ContainerRuntime {
         Ok(InspectedContainer {
             id,
             running,
+            working_dir: container
+                .pointer("/Config/WorkingDir")
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned),
             bind_mounts,
             ordinary_mounts: Vec::new(),
             opaque_mounts,
@@ -786,6 +793,12 @@ impl ContainerRuntime {
         Ok(InspectedContainer {
             id,
             running,
+            working_dir: configuration
+                .get("initProcess")
+                .and_then(|process| process.get("workingDirectory"))
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned),
             bind_mounts,
             ordinary_mounts: Vec::new(),
             opaque_mounts,
@@ -830,12 +843,19 @@ impl ContainerRuntime {
     }
 
     pub fn container_working_dir(&self, name: &str) -> Option<String> {
+        self.container_working_dir_using(name, &mut self.base.command())
+    }
+
+    pub(super) fn container_working_dir_using(
+        &self,
+        name: &str,
+        command: &mut std::process::Command,
+    ) -> Option<String> {
         if !matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
             return None;
         }
-        let mut cmd = self.base.command();
-        cmd.args(["container", "inspect", "-f", "{{.Config.WorkingDir}}", name]);
-        let output = self.base.probe_output(&mut cmd).ok()?;
+        command.args(["container", "inspect", "-f", "{{.Config.WorkingDir}}", name]);
+        let output = self.base.probe_output(command).ok()?;
         if !output.status.success() {
             return None;
         }

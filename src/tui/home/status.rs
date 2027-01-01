@@ -194,6 +194,7 @@ impl HomeView {
         self.set_sidebar_source(crate::tui::session_feed::SidebarSource::Connecting, None);
         self.session_feed
             .connect_prepared(self.active_profile.clone().unwrap_or_default(), prepared);
+        self.reconnect_left_container_acknowledgements();
     }
 
     /// The Daemon state the footer's R entry and the Connections hub surface. None while
@@ -961,6 +962,8 @@ impl HomeView {
 
         let pending_before =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
+        let acknowledgements_changed =
+            self.apply_left_container_seed() | self.apply_left_container_ack();
         let mut snapshot_applied = false;
         let diagnostics_changed = if let Some(diagnostics) = self.session_feed.take_diagnostics() {
             self.runtime_diagnostics = diagnostics;
@@ -972,111 +975,123 @@ impl HomeView {
             false
         };
         let updated = match self.session_feed.try_recv() {
-            Ok(result) => match result {
-                SessionFeedResult::Snapshot(snapshot) => {
-                    self.record_runtime_diagnostics(&snapshot.contents.health);
-                    if self
-                        .session_feed_reload_retry_at
-                        .is_some_and(|retry_at| std::time::Instant::now() < retry_at)
-                        && self.session_feed_failed_cursor.as_ref() == Some(&snapshot.cursor)
-                    {
-                        false
-                    } else {
-                        self.bind_in_flight_creation(&snapshot.contents.sessions);
-                        let unknown_row = snapshot.contents.sessions.iter().any(|row| {
-                            self.active_profile
-                                .as_ref()
-                                .is_none_or(|active| *active == row.profile)
-                                && !self.instances.contains_key(&row.id)
-                                && self.in_flight_creation_id() != Some(row.id.as_str())
-                                && !self.pending_creation.as_ref().is_some_and(|pending| {
-                                    pending.confirmation.is_none()
-                                        && row.idempotency_key.as_deref()
-                                            == Some(pending.request_key.as_str())
-                                })
-                        });
-                        let refresh_metadata = self.session_feed_reload_retry_at.is_some()
-                            || unknown_row
-                            || self.snapshot_requires_storage_reload(&snapshot);
-                        let mut metadata_changed = false;
-                        match self.apply_canonical_projection(&snapshot, refresh_metadata) {
-                            Err(error) => {
-                                self.record_canonical_projection_failure(&snapshot.cursor, &error);
-                            }
-                            Ok(()) => {
-                                metadata_changed = true;
-                                for row in &snapshot.contents.sessions {
-                                    self.apply_daemon_status_update(row);
-                                    self.announce_prompt_failure(row);
-                                    if !row.unread
-                                        && self.manual_unread_hold.as_deref() == Some(&row.id)
-                                    {
-                                        self.manual_unread_hold = None;
-                                    }
-                                }
-                                self.prompt_failures_seeded = true;
-                                let ids: std::collections::HashSet<_> =
-                                    self.instances.keys().map(String::as_str).collect();
-                                self.structured_pending_approvals
-                                    .retain(|id, _| ids.contains(id.as_str()));
-                                self.structured_subagents
-                                    .retain(|id, _| ids.contains(id.as_str()));
-                                // Every profile's rows, not just the shown ones: a draft
-                                // goes only with its row.
-                                let live: std::collections::HashSet<_> = snapshot
-                                    .contents
-                                    .sessions
-                                    .iter()
-                                    .filter(|row| row.trashed_at.is_none())
-                                    .map(|row| row.id.as_str())
-                                    .collect();
-                                self.send_drafts
-                                    .retain(|(id, _), _| live.contains(id.as_str()));
-                                // Nor does a refusal reopen its text once the row is gone.
-                                if self
-                                    .refused_send
+            Ok(result) => {
+                match result {
+                    SessionFeedResult::Snapshot(snapshot) => {
+                        self.record_runtime_diagnostics(&snapshot.contents.health);
+                        if self
+                            .session_feed_reload_retry_at
+                            .is_some_and(|retry_at| std::time::Instant::now() < retry_at)
+                            && self.session_feed_failed_cursor.as_ref() == Some(&snapshot.cursor)
+                        {
+                            false
+                        } else {
+                            self.bind_in_flight_creation(&snapshot.contents.sessions);
+                            let unknown_row = snapshot.contents.sessions.iter().any(|row| {
+                                self.active_profile
                                     .as_ref()
-                                    .is_some_and(|(id, ..)| !live.contains(id.as_str()))
-                                {
-                                    self.refused_send = None;
+                                    .is_none_or(|active| *active == row.profile)
+                                    && !self.instances.contains_key(&row.id)
+                                    && self.in_flight_creation_id() != Some(row.id.as_str())
+                                    && !self.pending_creation.as_ref().is_some_and(|pending| {
+                                        pending.confirmation.is_none()
+                                            && row.idempotency_key.as_deref()
+                                                == Some(pending.request_key.as_str())
+                                    })
+                            });
+                            let refresh_metadata = self.session_feed_reload_retry_at.is_some()
+                                || unknown_row
+                                || self.snapshot_requires_storage_reload(&snapshot);
+                            let mut metadata_changed = false;
+                            match self.apply_canonical_projection(&snapshot, refresh_metadata) {
+                                Err(error) => {
+                                    self.record_canonical_projection_failure(
+                                        &snapshot.cursor,
+                                        &error,
+                                    );
                                 }
-                                self.repository_order
-                                    .clone_from(&snapshot.contents.repository_order);
-                                self.refresh_projection_presentation();
-                                self.session_feed_reload_retry_at = None;
-                                self.session_feed_failed_cursor = None;
-                                self.canonical_metadata_lag = None;
-                                self.reload_failure_state.record_canonical(&Ok(()));
-                                self.adopt_sidebar_view(snapshot.contents.sidebar_view.clone());
-                                let profile_was_missing = self.active_profile_missing();
-                                metadata_changed |=
-                                    self.session_feed.mark_snapshot_applied(snapshot);
-                                if !profile_was_missing && self.active_profile_missing() {
-                                    self.flash_status("The active profile is no longer available. Choose another profile.");
+                                Ok(()) => {
+                                    metadata_changed = true;
+                                    self.left_container_queue.retain(|(id, _, _)| {
+                                        snapshot.contents.sessions.iter().any(|row| {
+                                            row.id == *id && row.left_container.is_some()
+                                        })
+                                    });
+                                    for row in &snapshot.contents.sessions {
+                                        self.apply_daemon_status_update(row);
+                                        self.announce_prompt_failure(row);
+                                        self.announce_left_container(row);
+                                        if !row.unread
+                                            && self.manual_unread_hold.as_deref() == Some(&row.id)
+                                        {
+                                            self.manual_unread_hold = None;
+                                        }
+                                    }
+                                    self.prompt_failures_seeded = true;
+                                    let ids: std::collections::HashSet<_> =
+                                        self.instances.keys().map(String::as_str).collect();
+                                    self.structured_pending_approvals
+                                        .retain(|id, _| ids.contains(id.as_str()));
+                                    self.structured_subagents
+                                        .retain(|id, _| ids.contains(id.as_str()));
+                                    // Every profile's rows, not just the shown ones: a draft
+                                    // goes only with its row.
+                                    let live: std::collections::HashSet<_> = snapshot
+                                        .contents
+                                        .sessions
+                                        .iter()
+                                        .filter(|row| row.trashed_at.is_none())
+                                        .map(|row| row.id.as_str())
+                                        .collect();
+                                    self.send_drafts
+                                        .retain(|(id, _), _| live.contains(id.as_str()));
+                                    // Nor does a refusal reopen its text once the row is gone.
+                                    if self
+                                        .refused_send
+                                        .as_ref()
+                                        .is_some_and(|(id, ..)| !live.contains(id.as_str()))
+                                    {
+                                        self.refused_send = None;
+                                    }
+                                    self.repository_order
+                                        .clone_from(&snapshot.contents.repository_order);
+                                    self.refresh_projection_presentation();
+                                    self.session_feed_reload_retry_at = None;
+                                    self.session_feed_failed_cursor = None;
+                                    self.canonical_metadata_lag = None;
+                                    self.reload_failure_state.record_canonical(&Ok(()));
+                                    self.adopt_sidebar_view(snapshot.contents.sidebar_view.clone());
+                                    let profile_was_missing = self.active_profile_missing();
+                                    metadata_changed |=
+                                        self.session_feed.mark_snapshot_applied(snapshot);
+                                    if !profile_was_missing && self.active_profile_missing() {
+                                        self.flash_status("The active profile is no longer available. Choose another profile.");
+                                    }
+                                    snapshot_applied = true;
+                                    self.enforce_trash_read_only();
                                 }
-                                snapshot_applied = true;
-                                self.enforce_trash_read_only();
                             }
+                            metadata_changed |=
+                                self.set_sidebar_source(SidebarSource::Daemon, None);
+                            metadata_changed
                         }
-                        metadata_changed |= self.set_sidebar_source(SidebarSource::Daemon, None);
-                        metadata_changed
+                    }
+                    SessionFeedResult::Unavailable(reason) => {
+                        self.session_feed_reload_retry_at = None;
+                        self.session_feed_failed_cursor = None;
+                        self.canonical_metadata_lag = None;
+                        self.pending_created_attach = None;
+                        self.set_sidebar_source(SidebarSource::Disconnected, Some(&reason))
+                    }
+                    SessionFeedResult::Mismatched { attention, summary } => {
+                        self.session_feed_reload_retry_at = None;
+                        self.session_feed_failed_cursor = None;
+                        self.canonical_metadata_lag = None;
+                        self.pending_created_attach = None;
+                        self.set_offline_attention(attention, Some(&summary))
                     }
                 }
-                SessionFeedResult::Unavailable(reason) => {
-                    self.session_feed_reload_retry_at = None;
-                    self.session_feed_failed_cursor = None;
-                    self.canonical_metadata_lag = None;
-                    self.pending_created_attach = None;
-                    self.set_sidebar_source(SidebarSource::Disconnected, Some(&reason))
-                }
-                SessionFeedResult::Mismatched { attention, summary } => {
-                    self.session_feed_reload_retry_at = None;
-                    self.session_feed_failed_cursor = None;
-                    self.canonical_metadata_lag = None;
-                    self.pending_created_attach = None;
-                    self.set_offline_attention(attention, Some(&summary))
-                }
-            },
+            }
             Err(TryRecvError::Empty) => false,
             Err(TryRecvError::Disconnected) => false,
         };
@@ -1117,12 +1132,14 @@ impl HomeView {
                 self.clear_unread_on_view(&id);
             }
         }
+        self.ensure_left_container_seed();
         let outcomes_changed = self.apply_runtime_outcomes(promote_dialogs)
             | (promote_dialogs
                 && (self.promote_prompt_failure() || self.promote_container_removal()));
         let pending_after =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
         updated
+            || acknowledgements_changed
             || diagnostics_changed
             || command_error
             || diff_changed

@@ -35,6 +35,17 @@ pub struct InfoDialog {
 }
 
 impl InfoDialog {
+    const LEFT_CONTAINER_TITLE: &str = "Sandbox Container Left Behind";
+
+    pub(in crate::tui) fn left_container_fits(area: Rect) -> bool {
+        // Leave room for the title, borders, a message row and the OK button.
+        area.width as usize >= Self::LEFT_CONTAINER_TITLE.len() + 4 && area.height >= 7
+    }
+
+    pub(in crate::tui) fn left_container(title: &str, warning: &str) -> Self {
+        Self::sized_to_fit(Self::LEFT_CONTAINER_TITLE, &format!("{title}: {warning}"))
+    }
+
     pub fn new(title: &str, message: &str) -> Self {
         Self {
             title: title.to_string(),

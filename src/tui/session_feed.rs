@@ -1254,6 +1254,15 @@ impl SessionFeed {
         }
     }
 
+    /// The client admitted by this feed's successful connection. Consumers must not race
+    /// discovery against the feed's autostart and handshake.
+    pub(crate) fn connected_client(&self) -> Option<crate::daemon::DaemonClient> {
+        self.quit_control
+            .borrow()
+            .as_ref()
+            .map(|connection| connection.client.clone())
+    }
+
     pub(crate) fn suspend_for_dashboard(&mut self) {
         set_grant(&self.grant, false);
         set_grant(&self.native_grant, false);

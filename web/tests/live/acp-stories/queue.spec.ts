@@ -43,6 +43,47 @@ async function startHeldTurn(
   return { serve, sessionId, queue };
 }
 
+test("a typed worker-not-ready warning queues the original prompt once", async ({ page, request, spawnServe }) => {
+  const title = "story-worker-not-ready-warning";
+  const { serve, sessionId, queue } = await startHeldTurn(page, spawnServe, title);
+  const session = `${serve.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`;
+  const promptUrl = `${session}/acp/prompt`;
+  const queueUrl = `${session}/queue`;
+  const text = "Keep this prompt exactly: café & code";
+  const submissions: Request[] = [];
+  const enqueues: Request[] = [];
+  await page.route(promptUrl, (route) => {
+    const post = route.request();
+    if (post.method() !== "POST" || post.postDataJSON().text !== text) return route.continue();
+    submissions.push(post);
+    return route.fulfill({
+      status: 503,
+      headers: { "AoE-Error-Code": "worker_not_ready" },
+      json: {
+        message: "worker_not_ready: start failed after leaving the old guest",
+        left_container_notice: { session_id: sessionId, title, count: 1, text: "Left the previous container." },
+      },
+    });
+  });
+  page.on("request", (post) => {
+    if (post.url() === queueUrl && post.method() === "POST") enqueues.push(post);
+  });
+
+  const saved = page.waitForResponse(
+    (response) => response.url() === queueUrl && response.request().method() === "POST",
+  );
+  await queue(text);
+  expect((await saved).ok()).toBe(true);
+  await expect(page.getByTestId("queued-strip").getByRole("button", { name: text, exact: true })).toBeVisible();
+  expect(submissions).toHaveLength(1);
+  const { prompt_id } = submissions[0]!.postDataJSON();
+  expect(prompt_id).toBeTruthy();
+  expect(enqueues.map((post) => post.postDataJSON())).toMatchObject([{ id: prompt_id, text }]);
+  const persisted = await request.get(queueUrl);
+  expect(persisted.ok()).toBe(true);
+  expect(await persisted.json()).toMatchObject([{ id: prompt_id, text }]);
+});
+
 async function leaveForSettings(page: Page, serve: ServeHandle) {
   await page.goto(`${serve.baseUrl}/settings`);
   await expect(page).toHaveURL(/\/settings/, { timeout: 10_000 });

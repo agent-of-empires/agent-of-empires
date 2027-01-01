@@ -108,6 +108,15 @@ pub struct SandboxPin {
     /// Absent for other runtimes, and in a pin from before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<crate::containers::PodmanStore>,
+    /// Protected container IDs and names observed on this active container's engine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) parked_for_warning: Vec<ParkedSandboxContainer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ParkedSandboxContainer {
+    pub(super) id: String,
+    pub(super) name: String,
 }
 
 /// A directory's device and inode, so a path later pointing at another directory is detectable.

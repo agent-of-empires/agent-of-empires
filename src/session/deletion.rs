@@ -1314,7 +1314,7 @@ pub fn cleanup_abandoned_session(instance: Instance, keep_container: bool) {
     {
         // It logs what it could not remove.
         // The row is gone, so there is no pin to forget.
-        crate::session::worktree_edit::purge_pinned_sandbox_container(&instance, true, &mut false);
+        crate::session::worktree_edit::purge_pinned_sandbox_containers(&instance, true, &mut false);
         let container = DockerContainer::from_session_id(&instance.id);
         if let crate::containers::Teardown::Failed(error) = container.teardown(&instance.id) {
             tracing::warn!(target: "session.delete", session_id = %instance.id, %error,
@@ -1834,7 +1834,7 @@ fn stage_teardown_worktrees(
     if worktrees_removed_early {
         // Stopped before the folder it mounts is removed; deleted below, with the other one.
         messages.extend(
-            crate::session::worktree_edit::purge_pinned_sandbox_container(
+            crate::session::worktree_edit::purge_pinned_sandbox_containers(
                 &request.instance,
                 false,
                 pin_removed,
@@ -1864,7 +1864,7 @@ fn stage_teardown_worktrees(
     if request.delete_sandbox && is_sandboxed {
         tracing::debug!(target: "session.delete", session_id = %request.session_id, stage = "container_remove", "perform_deletion: stage");
         messages.extend(
-            crate::session::worktree_edit::purge_pinned_sandbox_container(
+            crate::session::worktree_edit::purge_pinned_sandbox_containers(
                 &request.instance,
                 true,
                 pin_removed,

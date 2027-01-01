@@ -6,7 +6,53 @@
 
 use super::container_interface::RECREATE;
 use super::error::{sanitize_stderr, DockerError, Result};
-use super::{ContainerConfig, ContainerRuntime, DockerContainer, Teardown};
+use super::{
+    ContainerConfig, ContainerRuntime, DockerContainer, RuntimeExecutionSnapshot, Teardown,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContainerSlots {
+    pub usual: Option<String>,
+    pub asides: Vec<(String, String)>,
+}
+
+impl ContainerSlots {
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.usual
+            .iter()
+            .chain(self.asides.iter().map(|(_, id)| id))
+            .map(String::as_str)
+    }
+}
+
+/// A transient guard for a resolved client path, including a symlink or binary replaced
+/// between observations. Commands still use the original invocation path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlotExecutable {
+    path: std::path::PathBuf,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    file: (u64, u64),
+}
+
+impl SlotExecutable {
+    pub(crate) fn read(route: &RuntimeExecutionSnapshot) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        let path = route.program.canonicalize()?;
+        let metadata = path.metadata()?;
+        Ok(Self {
+            path,
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            file: (metadata.dev(), metadata.ino()),
+        })
+    }
+
+    pub(crate) fn matches(&self, route: &RuntimeExecutionSnapshot) -> bool {
+        Self::read(route).ok().as_ref() == Some(self)
+    }
+}
 
 pub(crate) enum Aside {
     /// Replaced by a launch. Without a new container, the next launch takes it back.
@@ -151,6 +197,25 @@ impl DockerContainer {
         list(&self.runtime, &mut self.runtime.base.command(), &self.name)
     }
 
+    /// The ID of the container under the usual name, and the name and ID of each one set aside.
+    pub(crate) fn every_container(&self) -> Result<ContainerSlots> {
+        let id = |name: &str| match self.runtime.inspect_container_id(name) {
+            Ok(id) => Ok(Some(id)),
+            Err(DockerError::ContainerNotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let mut asides = Vec::new();
+        for name in self.asides()? {
+            if let Some(id) = id(&name)? {
+                asides.push((name, id));
+            }
+        }
+        Ok(ContainerSlots {
+            usual: id(&self.name)?,
+            asides,
+        })
+    }
+
     /// Whether the session has a container under any of its names.
     pub fn exists_under_any_name(&self) -> Result<bool> {
         Ok(self.exists()? || !self.asides()?.is_empty())
@@ -166,12 +231,27 @@ impl DockerContainer {
             }
             return Err(two_containers(&self.name, &asides));
         }
+        if !self.keep.is_empty() && self.keep.contains(&self.id()?) {
+            return Err(self.returned_container_recovery());
+        }
         Err(DockerError::CannotReplace(format!(
             "This session needs a new sandbox container. {} cannot keep the old one until the \
              new one works, so AoE kept the old one and did not start the session. To go on, \
              {RECREATE}. That deletes the files the session wrote outside its mounts",
             self.runtime.base.name
         )))
+    }
+
+    /// Apple Container cannot park a returned guest next to its replacement. Repeated starts
+    /// must not turn preservation into destructive consent.
+    fn returned_container_recovery(&self) -> DockerError {
+        DockerError::CannotReplace(format!(
+            "AoE kept the returned sandbox container named {} and its files. {} cannot set it \
+             aside for a replacement. Back up any files saved outside its mounted folders, \
+             then explicitly stop and remove that exact container (`container stop {}` then \
+             `container delete {}`), and retry the session. Removing it deletes those files",
+            self.name, self.runtime.base.name, self.name, self.name
+        ))
     }
 
     /// Whether a switch to the agent that `identity` names has to set the container aside: not
@@ -191,6 +271,9 @@ impl DockerContainer {
     pub fn ensure_switch_can_replace(&self, what: &str) -> Result<()> {
         if self.runtime.supports_rename() {
             return Ok(());
+        }
+        if !self.keep.is_empty() && self.keep.contains(&self.id()?) {
+            return Err(self.returned_container_recovery());
         }
         Err(DockerError::CannotReplace(format!(
             "The session stays on its current {what}. The switch needs a new sandbox \
@@ -349,6 +432,20 @@ impl DockerContainer {
         self.restore_aside()
     }
 
+    /// Rolls back this launch's new guest only while it still owns the usual name. An agent
+    /// label is not sufficient: the returned guest may use the very same agent.
+    pub(crate) fn undo_created_over_aside(&self, id: &str) -> Result<()> {
+        if self.exists()? {
+            if self.id()? != id {
+                return Err(DockerError::ContainerKept(
+                    "The sandbox container changed meanwhile, so AoE kept both containers".into(),
+                ));
+            }
+            self.remove_created(id).map_err(plainly(NOT_NAMED_BACK))?;
+        }
+        self.restore_aside()
+    }
+
     /// Undoes a structured switch that was cut off before it was saved: removes the container
     /// it created, which ran only its agent, and takes the replaced one back. The session's row
     /// still names the replaced one (`recorded`), or the switch (`switch`). The caller knows
@@ -456,6 +553,9 @@ impl DockerContainer {
     pub(crate) fn retire(&mut self) -> Result<()> {
         if self.exists()? {
             if !self.runtime.supports_rename() {
+                if self.keep.contains(&self.id()?) {
+                    return Err(self.returned_container_recovery());
+                }
                 return Err(DockerError::CannotReplace(format!(
                     "The session needs a new sandbox container. {} cannot keep the old one until \
                      the new one works, so AoE left the old one in place. To go on, {RECREATE}. \
@@ -511,18 +611,21 @@ impl DockerContainer {
         if !self.aside {
             return;
         }
-        let running = self.is_running();
-        if !matches!(running, Ok(true)) {
-            tracing::warn!(target: "containers.runtime", name = %self.name, ?running,
-                "keeping the replaced container: the new one is not seen running");
-            return;
+        if self.keep.is_empty() || !self.runtime.supports_rename() {
+            let running = self.is_running();
+            if !matches!(running, Ok(true)) {
+                tracing::warn!(target: "containers.runtime", name = %self.name, ?running,
+                    "keeping the replaced container: the new one is not seen running");
+                return;
+            }
         }
-        if let Err(error) = self.remove_asides(true, &mut false) {
-            tracing::warn!(target: "containers.runtime", name = %self.name, %error,
-                "could not remove the replaced container; the next launch tries again");
-            return;
+        match self.remove_asides(true, &self.keep, &mut false) {
+            // A kept one may still hold the volumes.
+            Ok(true) => {}
+            Ok(false) => self.reclaim_stranded_volumes(),
+            Err(error) => tracing::warn!(target: "containers.runtime", name = %self.name, %error,
+                "could not remove the replaced container; the next launch tries again"),
         }
-        self.reclaim_stranded_volumes();
     }
 
     /// Does nothing while a replaced container still holds the volumes.
@@ -539,12 +642,42 @@ impl DockerContainer {
             return Ok(());
         }
         if session_gone {
-            return self.remove_asides(true, &mut false);
+            return self.remove_asides(true, &[], &mut false).map(|_| ());
         }
         self.restore_aside()
     }
 
-    fn remove_asides(&self, force: bool, removed: &mut bool) -> Result<()> {
+    /// Record removals even on error. On success, report whether any kept guest remains.
+    fn remove_asides(&self, force: bool, keep: &[String], removed: &mut bool) -> Result<bool> {
+        if !keep.is_empty() && self.runtime.supports_rename() {
+            // Settlement must not check one ID for protection and then remove whatever
+            // holds its name. Pin the route for both the check and the removal as well.
+            let (route, _) = RuntimeExecutionSnapshot::capture(&self.runtime)
+                .and_then(RuntimeExecutionSnapshot::for_slot_mutation)
+                .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
+            let executable = SlotExecutable::read(&route)?;
+            let slots = route.container_slots(&self.name)?;
+            let Some(running) = slots.usual else {
+                return Ok(true); // No replacement ready; do not reclaim volumes either.
+            };
+            if !route.is_running(&running)? {
+                return Ok(true);
+            }
+            let mut kept = false;
+            for (_, id) in slots.asides {
+                if keep.contains(&id) {
+                    kept = true;
+                    continue;
+                }
+                if !executable.matches(&route) {
+                    return Err(DockerError::InspectFailed(
+                        "sandbox runtime client changed during settlement".into(),
+                    ));
+                }
+                *removed |= route.remove_slot(&id, force)?;
+            }
+            return Ok(kept);
+        }
         for aside in self.asides()? {
             match self.runtime.remove(&aside, force) {
                 Ok(()) => *removed = true,
@@ -552,7 +685,7 @@ impl DockerContainer {
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Removes the container and any it replaced.
@@ -566,11 +699,11 @@ impl DockerContainer {
             Teardown::AlreadyGone => false,
             failure @ Teardown::Failed(_) => return failure,
         };
-        let cleanup = self.remove_asides(force, &mut removed_here);
+        let cleanup = self.remove_asides(force, &[], &mut removed_here);
         *removed |= removed_here;
         match cleanup {
-            Ok(()) if removed_here => Teardown::Removed,
-            Ok(()) => Teardown::AlreadyGone,
+            Ok(_) if removed_here => Teardown::Removed,
+            Ok(_) => Teardown::AlreadyGone,
             Err(error) => Teardown::Failed(error),
         }
     }

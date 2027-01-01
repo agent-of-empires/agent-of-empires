@@ -912,6 +912,39 @@ impl DaemonClient {
         .await
     }
 
+    /// Read the selected Daemon's live Session warning acknowledgements.
+    pub async fn left_container_acknowledgements(
+        &self,
+        surface: LeftContainerSurface,
+    ) -> Result<std::collections::HashMap<String, u64>, DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("app-state/left-container-acknowledgements")
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json(self.http.get(url).query(&[("surface", surface)]))
+            .await
+    }
+
+    /// Acknowledge one observed occurrence, preserving any newer acknowledgement.
+    pub async fn acknowledge_left_container(
+        &self,
+        id: &str,
+        surface: LeftContainerSurface,
+        count: u64,
+    ) -> Result<LeftContainerAcknowledgement, DaemonClientError> {
+        let url = format!(
+            "{}/{}/left-container-acknowledgement",
+            self.sessions_url,
+            transport::path_segment(id)?
+        );
+        self.request_json(
+            self.http
+                .post(url)
+                .json(&LeftContainerAcknowledgementRequest { surface, count }),
+        )
+        .await
+    }
+
     pub async fn set_pin_by_selector(
         &self,
         body: &UpdatePinBody,
@@ -2344,6 +2377,93 @@ struct ProfileRow {
 
 fn default_of(rows: Vec<ProfileRow>) -> Option<String> {
     rows.into_iter().find(|r| r.is_default).map(|r| r.name)
+}
+
+#[cfg(test)]
+mod left_container_client_tests {
+    use super::*;
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::{Request, Response};
+
+    async fn endpoint(
+        method: &'static str,
+        path: &'static str,
+        body: serde_json::Value,
+        response: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                let body = body.clone();
+                async move {
+                    assert_eq!(request.method(), method);
+                    assert_eq!(request.uri().to_string(), path);
+                    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                    if body.is_null() {
+                        assert!(bytes.is_empty());
+                    } else {
+                        assert_eq!(
+                            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                            body
+                        );
+                    }
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from_static(
+                        response.as_bytes(),
+                    ))))
+                }
+            });
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        });
+        (base, server)
+    }
+
+    #[tokio::test]
+    async fn left_container_client_uses_surface_query_and_session_scoped_post_body() {
+        use serde_json::json;
+        for (surface, query) in [
+            (LeftContainerSurface::Tui, "tui"),
+            (LeftContainerSurface::Web, "web"),
+        ] {
+            let path = match surface {
+                LeftContainerSurface::Tui => {
+                    "/api/app-state/left-container-acknowledgements?surface=tui"
+                }
+                LeftContainerSurface::Web => {
+                    "/api/app-state/left-container-acknowledgements?surface=web"
+                }
+            };
+            let (base, server) =
+                endpoint("GET", path, serde_json::Value::Null, r#"{"session one":3}"#).await;
+            let read = DaemonClient::new(&base, None)
+                .unwrap()
+                .left_container_acknowledgements(surface)
+                .await
+                .unwrap();
+            assert_eq!(read.get("session one"), Some(&3));
+            server.await.unwrap();
+            let (base, server) = endpoint(
+                "POST",
+                "/api/sessions/session%20one/left-container-acknowledgement",
+                json!({"surface":query,"count":2}),
+                r#"{"count":3}"#,
+            )
+            .await;
+            let saved = DaemonClient::new(&base, None)
+                .unwrap()
+                .acknowledge_left_container("session one", surface, 2)
+                .await
+                .unwrap();
+            assert_eq!(saved.count, 3);
+            server.await.unwrap();
+        }
+    }
 }
 
 #[cfg(test)]

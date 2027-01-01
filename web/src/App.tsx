@@ -422,6 +422,7 @@ import type { CommandAction } from "./components/command-palette/types";
 import { useConversationSearch } from "./hooks/useConversationSearch";
 import { usePluginSearch } from "./hooks/usePluginSearch";
 import { BannerStack } from "./components/BannerStack";
+import { LeftContainerBanner } from "./components/LeftContainerBanner";
 import { useAboutWatch } from "./hooks/useAboutWatch";
 import { SandboxImageProvider } from "./components/SandboxImageProvider";
 import { ContainerRemovalPrompt } from "./components/ContainerRemovalPrompt";
@@ -3729,13 +3730,16 @@ function AppContent({
   const phonePagesHostBanners = phoneDrawer || (singlePane && (showSettings || pluginPageMatch !== null));
 
   const bannerStack = (
-    <BannerStack
-      about={aboutWatch}
-      onRetryServerSettings={serverAbout ? undefined : () => void recoverServerAbout()}
-      onRetryConnection={retryConnection}
-      askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}
-      covered={drawerPushed}
-    />
+    <>
+      <BannerStack
+        about={aboutWatch}
+        onRetryServerSettings={serverAbout ? undefined : () => void recoverServerAbout()}
+        onRetryConnection={retryConnection}
+        askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}
+        covered={drawerPushed}
+      />
+      <LeftContainerBanner session={activeSession} />
+    </>
   );
   const pluginPageTitle = pluginPageMatch ? (openPluginPage?.title ?? pluginPageMatch.params.pageId ?? "") : null;
   let headerPage: { title: string; onBack: () => void } | undefined;

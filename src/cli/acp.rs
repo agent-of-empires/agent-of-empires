@@ -1357,7 +1357,13 @@ async fn restart(session: &str) -> Result<()> {
     let client = HttpClient::new(require_daemon().await?)?;
     eprintln!("Restarting agent worker for {session}…");
     use crate::daemon::DaemonClientError;
-    match client.restart_acp(session).await {
+    match super::session::with_left_container_warning(
+        None,
+        Some(session),
+        client.restart_acp(session),
+    )
+    .await
+    {
         Err(
             err @ HttpError::Daemon(
                 DaemonClientError::InvalidMutationReceipt
@@ -1476,15 +1482,8 @@ async fn prompt(session: &str, text: &str) -> Result<()> {
     let body = read_text_arg(text)?;
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    client
-        .prompt(
-            session,
-            &body,
-            None,
-            false,
-            crate::daemon::PromptOrigin::Cli,
-        )
-        .await
+    let origin = crate::daemon::PromptOrigin::Cli;
+    super::session::prompt_outcome(client.prompt(session, &body, None, false, origin).await)
         .map_err(map_http)?;
     println!("prompt accepted ({} bytes)", body.len());
     Ok(())
@@ -1555,10 +1554,13 @@ the worker is restarted automatically and the transcript is preserved. If the se
 async fn switch_agent(session: &str, target: &str, model: Option<&str>) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
-    let resp = client
-        .switch_agent(session, target, model, Some("manual"))
-        .await
-        .map_err(map_http)?;
+    let resp = super::session::with_left_container_warning(
+        None,
+        Some(session),
+        client.switch_agent(session, target, model, Some("manual")),
+    )
+    .await
+    .map_err(map_http)?;
     println!("switched agent for {session} -> {}", resp.agent);
     Ok(())
 }
@@ -1569,14 +1571,18 @@ async fn switch_account(session: &str, tool: &str) -> Result<()> {
         require_account_carry: true,
         ..Default::default()
     };
-    let row = super::session::restart_through_daemon(None, session, body, |row| {
-        anyhow::ensure!(
-            row.view == crate::session::View::Structured,
-            "'{}' is not a structured session; use `aoe session restart --tool {tool}`",
-            row.title
-        );
-        Ok(())
-    })
+    let row = super::session::with_left_container_warning(
+        None,
+        Some(session),
+        super::session::restart_through_daemon(None, session, body, |row| {
+            anyhow::ensure!(
+                row.view == crate::session::View::Structured,
+                "'{}' is not a structured session; use `aoe session restart --tool {tool}`",
+                row.title
+            );
+            Ok(())
+        }),
+    )
     .await?;
     let (_, _, now) = super::session::daemon_row(None, |rows| {
         rows.iter()
@@ -1597,29 +1603,42 @@ async fn switch_account(session: &str, tool: &str) -> Result<()> {
 async fn switch_provider(session: &str, provider: &str, no_follow: bool, json: bool) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint.clone())?;
-    submit_provider_switch(&endpoint, &client, session, provider, no_follow, json).await
+    let switch_id = uuid::Uuid::new_v4().to_string();
+    // Around the POST alone: following its outcome can wait for a message for hours.
+    let submission = super::session::with_left_container_warning(
+        None,
+        Some(session),
+        client.switch_provider_with_id(session, provider, Some(&switch_id)),
+    );
+    submit_provider_switch(
+        &endpoint,
+        &client,
+        (session, &switch_id),
+        submission,
+        no_follow,
+        json,
+    )
+    .await
 }
 
 async fn submit_provider_switch(
     endpoint: &crate::daemon::DaemonEndpoint,
     client: &HttpClient,
-    session: &str,
-    provider: &str,
+    (session, switch_id): (&str, &str),
+    submission: impl Future<
+        Output = std::result::Result<crate::acp::protocol::SwitchProviderResponse, HttpError>,
+    >,
     no_follow: bool,
     json: bool,
 ) -> Result<()> {
-    let switch_id = uuid::Uuid::new_v4().to_string();
-    provider_switch_resume(session, &switch_id);
-    let response = client
-        .switch_provider_with_id(session, provider, Some(&switch_id))
-        .await;
-    let resp = match response {
+    provider_switch_resume(session, switch_id);
+    let resp = match submission.await {
         Ok(response) => response,
         Err(error) if switch_submission_uncertain(&error) => {
             eprintln!(
                 "switch submission response was lost; reading the same operation, not resubmitting"
             );
-            let outcome = client.provider_switch_outcome(session, &switch_id).await
+            let outcome = client.provider_switch_outcome(session, switch_id).await
                 .map_err(|repair| anyhow::anyhow!("switch outcome is unknown ({error}); status repair failed: {repair}. Do not submit a replacement switch; use the printed inspection command."))?;
             if no_follow && !outcome.committed && !outcome.state.is_terminal() {
                 print_provider_switch_outcome(&outcome, json)?;
@@ -1961,7 +1980,9 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = HttpClient::new(endpoint.clone()).unwrap();
-        submit_provider_switch(&endpoint, &client, "s", "vertex", false, true)
+        let id = uuid::Uuid::new_v4().to_string();
+        let submission = client.switch_provider_with_id("s", "vertex", Some(&id));
+        submit_provider_switch(&endpoint, &client, ("s", &id), submission, false, true)
             .await
             .unwrap();
         server.abort();

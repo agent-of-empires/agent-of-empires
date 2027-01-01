@@ -619,6 +619,14 @@ impl App {
     /// Draw inside a synchronized update. The cursor is hidden first so an IME
     /// candidate window isn't dragged by transient cursor moves.
     fn draw(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+        self.draw_with_notices(terminal, false)
+    }
+
+    fn draw_with_notices(
+        &mut self,
+        terminal: &mut Terminal<TuiBackend>,
+        allow_notice: bool,
+    ) -> Result<()> {
         super::draw_rate::note_draw();
         // A visible caret (active embedded view, or live-send without an
         // overlay) strobes if hidden before every redraw.
@@ -638,23 +646,46 @@ impl App {
             terminal.backend_mut(),
             crossterm::terminal::BeginSynchronizedUpdate
         )?;
-        let draw_result = (|| -> Result<()> {
+        let draw_result = (|| -> Result<Option<(String, u64)>> {
             if !skip_hide {
                 crossterm::queue!(terminal.backend_mut(), crossterm::cursor::Hide)?;
             }
-            terminal.draw(|f| self.render(f))?;
-            Ok(())
+            Ok(self.draw_home_frame(terminal, allow_notice)?)
         })();
         let end_result = crossterm::execute!(
             terminal.backend_mut(),
             crossterm::terminal::EndSynchronizedUpdate
         );
-        draw_result?;
+        let presented = draw_result?;
         end_result?;
+        if let Some((id, count)) = presented {
+            self.home.acknowledge_presented_left_container(id, count);
+        }
         self.sync_host_title(terminal)?;
         #[cfg(debug_assertions)]
         e2e_report_runtime(self.home.runtime_settled());
         Ok(())
+    }
+
+    fn wants_structured_activation(&self) -> bool {
+        self.structured_mount_activate
+            .as_deref()
+            .is_some_and(|id| self.home.selected_structured_session().as_deref() == Some(id))
+    }
+
+    fn draw_home_frame<B: ratatui::backend::Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        allow_notice: bool,
+    ) -> std::result::Result<Option<(String, u64)>, B::Error> {
+        let mut presented = None;
+        terminal.draw(|frame| {
+            if allow_notice && !self.wants_structured_activation() {
+                presented = self.home.promote_left_container(frame.area());
+            }
+            self.render(frame);
+        })?;
+        Ok(presented)
     }
 
     /// Leave TUI mode, run `f`, and restore it. The event stream is dropped so
@@ -1700,6 +1731,14 @@ impl App {
                 needs_full_refresh |= view.tick() || deadline_elapsed;
             }
 
+            if self.should_quit {
+                break;
+            }
+            needs_full_refresh |= !self.wants_structured_activation()
+                && self
+                    .home
+                    .has_left_container_to_present(terminal.get_frame().area());
+
             // Live-send refreshes on every tick; preview wakes carry changed content.
             refresh_needed |= needs_full_refresh
                 || self.home.live_send.is_some()
@@ -1717,12 +1756,8 @@ impl App {
             }
 
             if refresh_needed {
-                self.draw(terminal)?;
+                self.draw_with_notices(terminal, true)?;
                 last_refresh_at = Some(std::time::Instant::now());
-            }
-
-            if self.should_quit {
-                break;
             }
         }
 
@@ -4181,6 +4216,308 @@ mod tests {
             "fixture must select a previewable structured row"
         );
         (app, guard, ids)
+    }
+
+    fn draw_with_left_container(app: &mut App) -> String {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        if let Some((id, count)) = app.draw_home_frame(&mut terminal, true).unwrap() {
+            app.home.acknowledge_presented_left_container(id, count);
+        }
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn left_container_exit_before_render_preserves_warning_for_reopen() {
+        use crate::tui::home::tests::suggested_group::LeftContainerDaemon;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let mut daemon = LeftContainerDaemon::start().await;
+        daemon.connect(&mut app.home);
+        LeftContainerDaemon::announce(&mut app.home, &id, 1, "recover files at A");
+        app.home.apply_session_feed();
+
+        // Another completion takes the dialog slot after feed application but before drawing.
+        app.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
+            "Competing dialog",
+            "A different completion owns the screen",
+        ));
+        let screen = draw_with_left_container(&mut app);
+        assert!(screen.contains("Competing dialog"), "{screen}");
+        assert!(
+            !screen.contains("Sandbox Container Left Behind"),
+            "{screen}"
+        );
+        daemon.no_more_writes(&app.home);
+        drop(app);
+
+        let (mut reopened, mut terminal) = key_app();
+        daemon.connect(&mut reopened.home);
+        LeftContainerDaemon::announce(&mut reopened.home, &id, 1, "recover files at A");
+        // A passive preview mount isn't an input owner and cannot delay a notice.
+        reopened.home.selected_session = Some(id.clone());
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        reopened.structured_mount = Some((id.clone(), rx));
+        reopened.home.structured_preview_pending = true;
+        let screen = draw_with_left_container(&mut reopened);
+        assert!(screen.contains("Sandbox Container Left Behind"), "{screen}");
+        assert!(screen.contains("recover files at A"), "{screen}");
+        let request = daemon.next_ack().await;
+        assert_eq!((&request.id, request.count), (&id, 1));
+        request.saved(1);
+        LeftContainerDaemon::wait_ack(&mut reopened.home);
+        reopened.home.apply_session_feed();
+        reopened
+            .handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut terminal,
+            )
+            .await
+            .unwrap();
+        assert!(!draw_with_left_container(&mut reopened).contains("Sandbox Container Left Behind"));
+    }
+
+    /// A warning arriving before Enter must wait through both an active composer and an
+    /// explicitly requested mount, preserving the draft and eventual notice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn left_container_notice_defers_for_active_and_requested_structured_input() {
+        use crate::tui::home::tests::suggested_group::LeftContainerDaemon;
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        for mounting in [false, true] {
+            let (mut app, _guard, id) = app_on_a_structured_row();
+            let (_, mut terminal) = key_app();
+            let mut daemon = LeftContainerDaemon::start().await;
+            daemon.connect(&mut app.home);
+            LeftContainerDaemon::announce(&mut app.home, &id, 1, "recover files at A");
+            app.home.apply_session_feed_before_input();
+            let mount = if mounting {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                app.structured_mount = Some((id.clone(), rx));
+                Some(tx)
+            } else {
+                let mut view = EmbeddedView::for_test(&id);
+                view.paste_text_with_file_load("keep this draft").await;
+                app.home.structured_preview = Some(view);
+                None
+            };
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut terminal,
+            )
+            .await
+            .unwrap();
+            let screen = draw_with_left_container(&mut app);
+            assert!(
+                !screen.contains("Sandbox Container Left Behind"),
+                "{screen}"
+            );
+            daemon.no_more_writes(&app.home);
+            if let Some(tx) = mount {
+                let mut view = EmbeddedView::for_test(&id);
+                view.paste_text_with_file_load("keep this draft").await;
+                assert!(tx.send(Ok(view)).is_ok());
+                assert!(app.poll_structured_mount());
+                let screen = draw_with_left_container(&mut app);
+                assert!(
+                    !screen.contains("Sandbox Container Left Behind"),
+                    "{screen}"
+                );
+            }
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                &mut terminal,
+            )
+            .await
+            .unwrap();
+            let view = app.home.structured_preview.as_ref().unwrap();
+            assert!(view.is_active());
+            assert!(view.composer_text().contains("keep this draft"));
+            assert!(view.composer_text().contains('x'));
+            assert!(
+                view.submitted_prompts().is_empty(),
+                "the notice path must not submit a draft"
+            );
+            let text = draw_with_left_container(&mut app);
+            assert!(!text.contains("Sandbox Container Left Behind"), "{text}");
+            app.release_structured_input();
+            let text = draw_with_left_container(&mut app);
+            assert!(text.contains("Sandbox Container Left Behind"), "{text}");
+            assert!(text.contains("recover files at A"), "{text}");
+            let held = daemon.next_ack().await;
+            assert_eq!((&held.id, held.count), (&id, 1));
+            held.saved(1);
+            LeftContainerDaemon::wait_ack(&mut app.home);
+            app.home.apply_session_feed();
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut terminal,
+            )
+            .await
+            .unwrap();
+            assert!(app.home.info_dialog.is_none());
+            assert!(app
+                .home
+                .structured_preview
+                .as_ref()
+                .unwrap()
+                .submitted_prompts()
+                .is_empty());
+            daemon.no_more_writes(&app.home);
+        }
+    }
+
+    /// Both an unanswered pane preparation and a receipt already ready for consumption own
+    /// the send continuation. A warning must wait rather than turning Enter into an unsent
+    /// draft; the actual text still reaches the isolated terminal when its receipt settles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn left_container_notice_does_not_interrupt_ready_or_pending_native_send() {
+        use crate::tmux::test_helpers::{
+            only_pane_id, wait_for_pane_command, wait_for_pane_text, TmuxTestSession,
+        };
+        use crate::tui::home::panes::PaneIntent;
+        use crate::tui::home::tests::{fixture_snapshot, suggested_group::LeftContainerDaemon};
+        use crate::tui::home::{LiveSendTarget, ViewMode};
+        use crate::tui::session_feed::SessionFeedResult;
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        const MESSAGE: &str = "NOTICE_SEND_REACHED_PANE";
+        for receipt_ready in [false, true] {
+            let (mut app, _guard, id) = app_on_a_structured_row();
+            let (_, mut terminal) = key_app();
+            let pane = TmuxTestSession::new("aoe_test_notice_send");
+            assert!(crate::tmux::tmux_command()
+                .args([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    pane.name(),
+                    "stty -echo && printf 'NOTICE_PANE_READY\\n' && exec cat",
+                ])
+                .status()
+                .unwrap()
+                .success());
+            let pane_id = only_pane_id(pane.name());
+            // Wait for echo to be disabled so the message must come from cat, not the tty.
+            wait_for_pane_text(&pane_id, "NOTICE_PANE_READY");
+            wait_for_pane_command(&pane_id, "cat");
+            app.home.mutate_instance(&id, |row| {
+                row.status = crate::session::Status::Idle;
+                row.auxiliary = vec![crate::session::AuxiliaryObservation {
+                    target: crate::session::AuxiliaryTarget::Host { index: 0 },
+                    pane: crate::session::PaneObservation {
+                        state: crate::session::PanePresence::Alive,
+                        tmux_session: Some(pane.name().into()),
+                        legacy_tool: None,
+                    },
+                }];
+            });
+            let row = crate::server::api::sessions::session_response_from_instance(
+                app.home.get_instance(&id).unwrap(),
+            );
+            let snapshot = std::sync::Arc::new(fixture_snapshot(vec![row], "test", "test", 10));
+            app.home
+                .session_feed
+                .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
+            app.home.apply_session_feed();
+            app.home.selected_session = Some(id.clone());
+            let mut native = app.home.session_feed.capture_request_driver_for_test();
+            let mut daemon = LeftContainerDaemon::start().await;
+            daemon.connect(&mut app.home);
+            let toggle_view = if app.home.strict_hotkeys { 'T' } else { 't' };
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char(toggle_view), KeyModifiers::NONE),
+                &mut terminal,
+            )
+            .await
+            .unwrap();
+            assert_eq!(app.home.view_mode, ViewMode::Terminal);
+            app.route_pasted_text(MESSAGE).await;
+            assert!(app.home.send_message_dialog.is_some());
+            LeftContainerDaemon::announce(&mut app.home, &id, 1, "recover files at A");
+            app.home.apply_session_feed_before_input();
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut terminal,
+            )
+            .await
+            .unwrap();
+            let request = native().expect("Enter admitted the terminal send");
+            assert_eq!(request.id, id);
+            let target = crate::daemon::TerminalTarget {
+                tmux_session: pane.name().into(),
+                status: crate::daemon::TerminalTargetStatus::Alive,
+                agent_process_confirmed: false,
+                agent_pane_id: None,
+                agent_pane_identity: None,
+                input_pane: None,
+                lifecycle_generation: 0,
+                profile: "test".into(),
+            };
+            let mut answer = Some((request, target));
+            if receipt_ready {
+                let (request, target) = answer.take().unwrap();
+                request.prepared(snapshot.cursor.clone(), target);
+            }
+            // `prepared` replies to the feed command, not the Home continuation. Drain
+            // the feed just as the loop does; drawing alone cannot make the receipt ready.
+            app.home.apply_session_feed();
+            assert_eq!(app.home.session_feed.has_pending(&id), !receipt_ready);
+            let text = draw_with_left_container(&mut app);
+            assert!(!text.contains("Sandbox Container Left Behind"), "{text}");
+            daemon.no_more_writes(&app.home);
+            if !receipt_ready {
+                assert!(app.home.take_native_attachment().is_none());
+                assert!(app.home.send_drafts.is_empty());
+                let (request, target) = answer.take().unwrap();
+                request.prepared(snapshot.cursor.clone(), target);
+                app.home.apply_session_feed();
+                assert!(!app.home.session_feed.has_pending(&id));
+                let text = draw_with_left_container(&mut app);
+                assert!(!text.contains("Sandbox Container Left Behind"), "{text}");
+                daemon.no_more_writes(&app.home);
+            }
+            let ready = app
+                .home
+                .take_native_attachment()
+                .expect("valid send still has its receipt");
+            let PaneIntent::Send { message, target } = ready.intent else {
+                panic!("send continuation was lost")
+            };
+            assert_eq!(ready.id, id);
+            assert_eq!(target, LiveSendTarget::Terminal);
+            assert_eq!(message, MESSAGE);
+            app.home.finish_send(
+                &ready.id,
+                &ready.tmux_name,
+                target,
+                &message,
+                &ready.lease,
+                ready.recovery.as_ref(),
+            );
+            wait_for_pane_text(&pane_id, MESSAGE);
+            assert!(app.home.send_drafts.is_empty());
+            assert!(app.home.send_message_dialog.is_none());
+            assert!(
+                app.home.info_dialog.is_none(),
+                "no SEND_INTERRUPTED refusal"
+            );
+            assert!(draw_with_left_container(&mut app).contains("recover files at A"));
+            let held = daemon.next_ack().await;
+            assert_eq!((&held.id, held.count), (&id, 1));
+            held.saved(1);
+            LeftContainerDaemon::wait_ack(&mut app.home);
+            app.home.apply_session_feed();
+            daemon.no_more_writes(&app.home);
+        }
     }
 
     /// Seeking through the list must not wait on the preview: the connect runs

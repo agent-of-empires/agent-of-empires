@@ -81,6 +81,10 @@ export interface SessionResponse {
   last_idle_at?: string | null;
   last_error: string | null;
   last_error_evidence?: OperationErrorEvidence | null;
+  /** Set while an old sandbox container is left on another address: where it is and how to go back to it. */
+  left_container?: string | null;
+  /** How many times a start left a container behind: a new number is a new `left_container`. */
+  left_container_count?: number;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
   /** `agent_folder_not_trusted`, `agent_folder_trust_refused`, `agent_bypass_not_accepted`, or absent for other

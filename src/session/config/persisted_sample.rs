@@ -127,6 +127,7 @@ pub(crate) fn app_state() -> Value {
         "hidden_section_collapsed": true,
         "project_group_collapsed": ["p"],
         "tips_seen": ["t"],
+        "left_containers_shown": {"s": 1},
         "new_session_more_options": true,
         "projects_more_options": true,
         "new_session_last_tool": "t",

@@ -176,6 +176,8 @@ pub struct DockerContainer {
     runtime: ContainerRuntime,
     /// Whether a replaced container is still kept, see [`aside`].
     aside: bool,
+    /// IDs that [`Self::settle_aside`] never removes: containers the session left elsewhere.
+    pub(crate) keep: Vec<String>,
     /// The session id and the volumes to reclaim once no replaced container holds them.
     pub(crate) stranded_volumes: Option<(String, Vec<String>)>,
 }
@@ -187,6 +189,7 @@ impl DockerContainer {
             image: image.to_string(),
             runtime,
             aside: false,
+            keep: Vec::new(),
             stranded_volumes: None,
         }
     }
@@ -494,11 +497,13 @@ fn reconcile_pin(
         runtime,
         container_id: id.to_owned(),
         store,
+        parked_for_warning: current
+            .filter(|pin| pin.container_id == id)
+            .map(|pin| pin.parked_for_warning.clone())
+            .unwrap_or_default(),
     };
     match (current.filter(|pin| pin.container_id == id), fresh) {
-        (Some(pin), Some((runtime, store)))
-            if runtime.kind == pin.runtime.kind && runtime.endpoint == pin.runtime.endpoint =>
-        {
+        (Some(pin), Some((runtime, store))) if runtime.same_endpoint(&pin.runtime) => {
             Some(build((runtime, store.or_else(|| pin.store.clone()))))
         }
         (Some(pin), _) => Some(pin.clone()),

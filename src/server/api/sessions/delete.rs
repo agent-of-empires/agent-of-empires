@@ -26,6 +26,7 @@ pub(crate) async fn purge_session_artifacts(
     additional_protection: Option<crate::session::path_identity::CleanupProtection>,
     selection: Option<crate::session::deletion::PurgeSelection>,
 ) -> anyhow::Result<PurgeOutcome> {
+    let left_containers = instance.left_container_count > 0;
     let outcome = purge_session_artifacts_inner(
         state,
         id,
@@ -39,6 +40,16 @@ pub(crate) async fn purge_session_artifacts(
     )
     .await?;
     if let PurgeOutcome::Deleted { cleanup_errors, .. } = &outcome {
+        if left_containers {
+            let id = id.to_owned();
+            let forgotten = tokio::task::spawn_blocking(move || {
+                crate::session::update_app_state(|app| app.forget_left_containers(&id))
+            })
+            .await;
+            if !matches!(forgotten, Ok(Ok(()))) {
+                tracing::warn!(target: "session.delete", ?forgotten, "could not forget which container warnings were seen");
+            }
+        }
         tracing::info!(target: "session.delete", session = %id, cleanup_errors = cleanup_errors.len(), "session purged");
     }
     Ok(outcome)
@@ -937,7 +948,23 @@ pub async fn delete_session(
             return crate::server::api::session_not_found();
         };
         let lock = state.instance_lock(&id).await;
+        #[cfg(not(test))]
         let guard = lock.lock().await;
+        #[cfg(test)]
+        let guard = {
+            let acquire = lock.lock();
+            tokio::pin!(acquire);
+            match futures_util::poll!(&mut acquire) {
+                std::task::Poll::Ready(guard) => guard,
+                std::task::Poll::Pending => {
+                    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+                        "{id}#purge-instance-contended"
+                    ))
+                    .await;
+                    acquire.await
+                }
+            }
+        };
         let profile = state
             .instances
             .read()

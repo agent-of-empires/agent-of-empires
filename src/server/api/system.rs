@@ -2055,12 +2055,218 @@ pub async fn get_web_ui_state(State(_state): State<Arc<AppState>>) -> impl IntoR
     }
 }
 
+#[derive(Deserialize)]
+pub struct LeftContainerAcknowledgementsQuery {
+    surface: aoe_daemon_client::LeftContainerSurface,
+}
+
+/// The Daemon owns both surfaces' independent warning acknowledgement stores.
+/// Never return orphaned keys left by an interrupted purge or an older client.
+pub async fn get_left_container_acknowledgements(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<LeftContainerAcknowledgementsQuery>,
+) -> axum::response::Response {
+    let namespace = state.profile_namespace.clone().read_owned().await;
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<HashMap<String, u64>> {
+        let _namespace = namespace;
+        use crate::session::SessionStore;
+        let config = crate::session::Config::load()?;
+        let profiles = {
+            let rows = state.instances.blocking_read();
+            // Stores are keyed only by ID, so no surface may acknowledge one of
+            // several Sessions with the same ID, even across profiles.
+            let mut unique = HashMap::new();
+            for row in rows.iter() {
+                unique
+                    .entry(row.id.as_str())
+                    .and_modify(|row| *row = None)
+                    .or_insert(Some(row));
+            }
+            let mut profiles = HashMap::<String, std::collections::HashSet<String>>::new();
+            for row in unique.values().flatten().filter(|row| {
+                row.status != crate::session::Status::Deleting
+                    && (!state.cityhall_mode || row.is_structured())
+            }) {
+                profiles
+                    .entry(row.source_profile.clone())
+                    .or_default()
+                    .insert(row.id.clone());
+            }
+            profiles
+        };
+        let mut acknowledgements = HashMap::new();
+        // One authoritative read per source profile, not one read per Session.
+        for (profile, ids) in profiles {
+            let store = crate::server::session_store::NativeSessionStore::open(
+                state.clone(),
+                &profile,
+                None,
+            )?;
+            let rows = store.load()?;
+            let mut unique = HashMap::new();
+            for row in rows.iter().filter(|row| ids.contains(&row.id)) {
+                unique
+                    .entry(row.id.as_str())
+                    .and_modify(|row| *row = None)
+                    .or_insert(Some(row));
+            }
+            for row in unique.values().flatten().filter(|row| {
+                row.status != crate::session::Status::Deleting
+                    && (!state.cityhall_mode || row.is_structured())
+            }) {
+                if let Some(count) =
+                    left_container_acknowledged(&config.app_state, &row.id, query.surface)
+                        .filter(|count| *count > 0 && *count <= row.left_container_count)
+                {
+                    acknowledgements.insert(row.id.clone(), count);
+                }
+            }
+        }
+        Ok(acknowledgements)
+    })
+    .await;
+    match result {
+        Ok(Ok(map)) => Json(map).into_response(),
+        Ok(Err(error)) => {
+            tracing::warn!(target: "http.api.system", %error, "Reading container warning acknowledgements failed");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "load_failed",
+                "Failed to read warning acknowledgements",
+            )
+        }
+        Err(error) => {
+            tracing::error!(target: "http.api.system", %error, "Reading container warning acknowledgements panicked");
+            internal_error()
+        }
+    }
+}
+
+fn left_container_acknowledged(
+    app: &crate::session::config::AppStateConfig,
+    id: &str,
+    surface: aoe_daemon_client::LeftContainerSurface,
+) -> Option<u64> {
+    match surface {
+        aoe_daemon_client::LeftContainerSurface::Tui => app.left_containers_shown.get(id).copied(),
+        aoe_daemon_client::LeftContainerSurface::Web => app
+            .web_ui_state
+            .get(&format!("left-container:{id}"))
+            .and_then(|value| value.parse().ok()),
+    }
+}
+
+/// A Session-scoped preference write, not a settings capability. Namespace then
+/// instance exclusion matches purge, and travels onto the blocking worker so a
+/// cancelled request cannot release it before the serialized state write lands.
+pub async fn acknowledge_left_container(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Result<
+        Json<aoe_daemon_client::LeftContainerAcknowledgementRequest>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> axum::response::Response {
+    use aoe_daemon_client::{ApiErrorCode, LeftContainerAcknowledgement, LeftContainerSurface};
+    if state.read_only {
+        return super::read_only_response();
+    }
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+    #[cfg(test)]
+    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+        "{id}#left-container-before-lock"
+    ))
+    .await;
+    let namespace = state.profile_namespace.clone().read_owned().await;
+    let instance = state.instance_lock(&id).await.lock_owned().await;
+    if let Some(response) = super::sessions::cityhall_block_non_structured(&state, &id).await {
+        return response;
+    }
+    let profile = {
+        let rows = state.instances.read().await;
+        let mut matches = rows.iter().filter(|row| row.id == id);
+        let row = matches.next();
+        if matches.next().is_some() {
+            return super::api_error_with_code_header(ApiErrorCode::StaleTarget,
+                "The same session ID appears in more than one profile. Its warning acknowledgement is ambiguous.");
+        }
+        let Some(row) = row.filter(|row| row.status != crate::session::Status::Deleting) else {
+            return super::session_not_found();
+        };
+        row.source_profile.clone()
+    };
+    let cityhall_mode = state.cityhall_mode;
+    let result = tokio::task::spawn_blocking(move || {
+        use crate::session::SessionStore;
+        let _guards = (namespace, instance);
+        let store = crate::server::session_store::NativeSessionStore::open(state, &profile, Some(id.clone()))
+            .map_err(|error| {
+                tracing::warn!(target: "http.api.system", %error, "Opening warning acknowledgement Session failed");
+                internal_error()
+            })?;
+        let rows = store.load().map_err(|error| {
+            tracing::warn!(target: "http.api.system", %error, "Reading warning acknowledgement Session failed");
+            internal_error()
+        })?;
+        let mut matches = rows.iter().filter(|row| row.id == id);
+        let row = matches.next();
+        if matches.next().is_some() {
+            return Err(super::api_error_with_code_header(ApiErrorCode::StaleTarget,
+                "The same session ID appears more than once. Its warning acknowledgement is ambiguous."));
+        }
+        if cityhall_mode && !row.is_some_and(|row| row.is_structured()) {
+            return Err(super::cityhall_response());
+        }
+        let Some(row) = row.filter(|row| row.status != crate::session::Status::Deleting) else {
+            return Err(super::session_not_found());
+        };
+        if body.count == 0 || body.count > row.left_container_count {
+            return Err(super::api_error_with_code_header(
+                ApiErrorCode::InvalidLeftContainerCount,
+                "Acknowledge an observed container warning occurrence",
+            ));
+        }
+        #[cfg(test)]
+        crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!("{id}#left-container-persist"));
+        #[cfg(test)]
+        let completed = format!("{id}#left-container-worker-complete");
+        let result = crate::session::update_app_state(|app| {
+            let count = left_container_acknowledged(app, &id, body.surface)
+                .filter(|count| *count > 0 && *count <= row.left_container_count)
+                .unwrap_or(0).max(body.count);
+            match body.surface {
+                LeftContainerSurface::Tui => { app.left_containers_shown.insert(id, count); }
+                LeftContainerSurface::Web => { app.web_ui_state.insert(format!("left-container:{id}"), count.to_string()); }
+            }
+            LeftContainerAcknowledgement { count }
+        }).map_err(|error| {
+            tracing::warn!(target: "http.api.system", %error, "Persisting container warning acknowledgement failed");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "save_failed", "Failed to persist warning acknowledgement")
+        });
+        drop(_guards);
+        #[cfg(test)]
+        crate::server::acp_events::retry_test_gate::BlockingGate::wait(&completed);
+        result
+    }).await;
+    match result {
+        Ok(Ok(acknowledgement)) => Json(acknowledgement).into_response(),
+        Ok(Err(response)) => response,
+        Err(error) => {
+            tracing::error!(target: "http.api.system", %error, "Persisting container warning acknowledgement panicked");
+            internal_error()
+        }
+    }
+}
+
 /// Merge a partial update into `app_state.web_ui_state`. The body is a flat JSON
 /// object keyed by the frontend's localStorage keys: a string value sets the
 /// key, `null` deletes it. Mirrors [`mark_volume_ignores_globs_acknowledged`]'s
 /// exemptions (off the elevation wall, still blocked by `read_only`), and uses
-/// `Config::load()` to avoid clobbering a corrupt config. Non-string, non-null
-/// values are ignored since localStorage values are always strings.
+/// `Config::load()` to avoid clobbering a corrupt config. Reserved container
+/// warning keys and non-string, non-null values reject the whole patch.
 pub async fn patch_web_ui_state(
     State(state): State<Arc<AppState>>,
     body: Result<
@@ -2075,6 +2281,14 @@ pub async fn patch_web_ui_state(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
+
+    if patch.keys().any(|key| key.starts_with("left-container:")) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "reserved_ui_state_key",
+            "Container warning acknowledgements require the Session-scoped acknowledgement operation",
+        );
+    }
 
     // Reject anything that is not a string (set) or null (delete), so a client
     // regression surfaces instead of silently dropping part of the sync.
@@ -3806,6 +4020,527 @@ pub async fn set_agent_default_model(
             tracing::error!(target: "http.api.system", error = %e, "Agent default model update panicked");
             internal_error()
         }
+    }
+}
+
+#[cfg(test)]
+mod left_container_ack_tests {
+    use super::*;
+    use aoe_daemon_client::{LeftContainerAcknowledgementRequest, LeftContainerSurface};
+    use axum::extract::{ConnectInfo, Path, Query};
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    const SURFACES: [LeftContainerSurface; 2] =
+        [LeftContainerSurface::Tui, LeftContainerSurface::Web];
+
+    fn warning_row() -> crate::session::Instance {
+        let mut row =
+            crate::session::Instance::new("left container warning", "/tmp/left-container-ack");
+        row.source_profile = "default".into();
+        row.status = crate::session::Status::Stopped;
+        row.left_container_count = 3;
+        row
+    }
+
+    async fn ack(
+        state: Arc<AppState>,
+        id: String,
+        surface: LeftContainerSurface,
+        count: u64,
+    ) -> axum::response::Response {
+        acknowledge_left_container(
+            State(state),
+            Path(id),
+            Ok(Json(LeftContainerAcknowledgementRequest { surface, count })),
+        )
+        .await
+    }
+
+    async fn json_body(response: axum::response::Response) -> serde_json::Value {
+        serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    async fn request(
+        app: axum::Router,
+        method: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> axum::response::Response {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(
+                crate::server::peer::ConnectionPeer::UnixOwner {
+                    uid: nix::unistd::geteuid().as_raw(),
+                },
+            ))
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        app.oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn left_container_acknowledgements_are_monotonic_independent_and_session_scoped(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let row = warning_row();
+        let id = row.id.clone();
+        let other = warning_row();
+        let other_id = other.id.clone();
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![row, other]).await;
+        crate::session::update_app_state(|app| {
+            app.left_containers_shown.insert(other_id.clone(), 2);
+            app.web_ui_state
+                .insert(format!("left-container:{other_id}"), "2".into());
+            app.web_ui_state.insert("sidebar".into(), "keep".into());
+            app.left_containers_shown.insert("purged".into(), 9);
+            app.web_ui_state
+                .insert("left-container:purged".into(), "9".into());
+        })?;
+        for surface in SURFACES {
+            let (gate, entered) = crate::server::acp_events::retry_test_gate::RevertGate::arm(
+                &format!("{id}#left-container-before-lock"),
+            );
+            let older = tokio::spawn(ack(state.clone(), id.clone(), surface, 2));
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered).await??;
+            let response = ack(state.clone(), id.clone(), surface, 3).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_body(response).await, json!({"count": 3}));
+            gate.release();
+            let response = older.await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_body(response).await, json!({"count": 3}));
+            for count in [1, 3] {
+                let response = ack(state.clone(), id.clone(), surface, count).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(json_body(response).await, json!({"count": 3}));
+            }
+            for count in [0, 4] {
+                let response = ack(state.clone(), id.clone(), surface, count).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    response.headers()[aoe_daemon_client::ERROR_CODE_HEADER],
+                    "invalid_left_container_count"
+                );
+            }
+            let response = get_left_container_acknowledgements(
+                State(state.clone()),
+                Query(LeftContainerAcknowledgementsQuery { surface }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json_body(response).await,
+                json!({(id.clone()): 3, (other_id.clone()): 2})
+            );
+            assert_eq!(
+                ack(state.clone(), "missing".into(), surface, 1)
+                    .await
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            if surface == LeftContainerSurface::Tui {
+                assert_eq!(
+                    left_container_acknowledged(
+                        &crate::session::Config::load()?.app_state,
+                        &id,
+                        LeftContainerSurface::Web
+                    ),
+                    None
+                );
+            }
+        }
+        let app = crate::session::Config::load()?.app_state;
+        assert_eq!(app.web_ui_state["sidebar"], "keep");
+        assert!(!app.left_containers_shown.contains_key("missing"));
+        assert!(!app.web_ui_state.contains_key("left-container:missing"));
+        // A stale memory row cannot revive state after the durable Session disappeared.
+        crate::session::Storage::open_unwatched("default")?.update(|rows, _| {
+            rows.clear();
+            Ok(())
+        })?;
+        for surface in SURFACES {
+            let response = get_left_container_acknowledgements(
+                State(state.clone()),
+                Query(LeftContainerAcknowledgementsQuery { surface }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_body(response).await, json!({}));
+            assert_eq!(
+                ack(state.clone(), id.clone(), surface, 3).await.status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                left_container_acknowledged(
+                    &crate::session::Config::load()?.app_state,
+                    &id,
+                    surface
+                ),
+                Some(3)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn left_container_acknowledgements_ignore_invalid_legacy_counts_before_read_and_max(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let row = warning_row();
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        for invalid in [0, 99] {
+            crate::session::update_app_state(|app| {
+                app.left_containers_shown.insert(id.clone(), invalid);
+                app.web_ui_state
+                    .insert(format!("left-container:{id}"), invalid.to_string());
+            })?;
+            for surface in SURFACES {
+                let response = get_left_container_acknowledgements(
+                    State(state.clone()),
+                    Query(LeftContainerAcknowledgementsQuery { surface }),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(json_body(response).await, json!({}));
+            }
+            for surface in SURFACES {
+                let response = ack(state.clone(), id.clone(), surface, 2).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(json_body(response).await, json!({"count":2}));
+                assert_eq!(
+                    left_container_acknowledged(
+                        &crate::session::Config::load()?.app_state,
+                        &id,
+                        surface
+                    ),
+                    Some(2)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn left_container_acknowledgements_refuse_cross_profile_id_ambiguity(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let row = warning_row();
+        let id = row.id.clone();
+        let mut duplicate = row.clone();
+        duplicate.source_profile = "other".into();
+        duplicate.left_container_count = 1;
+        for rows in [
+            vec![row.clone(), duplicate.clone()],
+            vec![duplicate.clone(), row.clone()],
+        ] {
+            let state = crate::server::test_support::build_native_test_app_state(rows).await;
+            crate::session::update_app_state(|app| {
+                app.left_containers_shown.insert(id.clone(), 2);
+                app.web_ui_state
+                    .insert(format!("left-container:{id}"), "2".into());
+            })?;
+            let app = crate::server::test_support::build_router_for_test(state);
+            for surface in ["tui", "web"] {
+                let response = request(
+                    app.clone(),
+                    "GET",
+                    &format!("/api/app-state/left-container-acknowledgements?surface={surface}"),
+                    serde_json::Value::Null,
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(json_body(response).await, json!({}));
+                let response = request(
+                    app.clone(),
+                    "POST",
+                    &format!("/api/sessions/{id}/left-container-acknowledgement"),
+                    json!({"surface":surface,"count":1}),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                assert_eq!(
+                    response.headers()[aoe_daemon_client::ERROR_CODE_HEADER],
+                    "stale_target"
+                );
+            }
+            let stored = crate::session::Config::load()?.app_state;
+            assert_eq!(stored.left_containers_shown[&id], 2);
+            assert_eq!(stored.web_ui_state[&format!("left-container:{id}")], "2");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn left_container_acknowledgements_cityhall_only_expose_and_mutate_durable_structured_targets(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut structured = warning_row();
+        structured.view = crate::session::View::Structured;
+        let mut terminal = warning_row();
+        terminal.view = crate::session::View::Terminal;
+        let mut stale = warning_row();
+        stale.view = crate::session::View::Structured;
+        let state = crate::server::test_support::build_test_app_state_cityhall(vec![
+            structured.clone(),
+            terminal.clone(),
+            stale.clone(),
+        ]);
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+        crate::session::Storage::open_unwatched("default")?.update(|rows, _| {
+            rows.iter_mut().find(|row| row.id == stale.id).unwrap().view =
+                crate::session::View::Terminal;
+            Ok(())
+        })?;
+        crate::session::update_app_state(|app| {
+            for id in [&structured.id, &terminal.id, &stale.id] {
+                app.left_containers_shown.insert(id.clone(), 3);
+                app.web_ui_state
+                    .insert(format!("left-container:{id}"), "3".into());
+            }
+        })?;
+        let app = crate::server::test_support::build_router_for_test(state);
+        for surface in ["tui", "web"] {
+            let response = request(
+                app.clone(),
+                "GET",
+                &format!("/api/app-state/left-container-acknowledgements?surface={surface}"),
+                serde_json::Value::Null,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json_body(response).await,
+                json!({(structured.id.clone()):3})
+            );
+            let response = request(
+                app.clone(),
+                "POST",
+                &format!(
+                    "/api/sessions/{}/left-container-acknowledgement",
+                    structured.id
+                ),
+                json!({"surface":surface,"count":2}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_body(response).await, json!({"count":3}));
+            for id in [terminal.id.as_str(), stale.id.as_str(), "missing"] {
+                let response = request(
+                    app.clone(),
+                    "POST",
+                    &format!("/api/sessions/{id}/left-container-acknowledgement"),
+                    json!({"surface":surface,"count":2}),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                assert_eq!(json_body(response).await["error"], "cityhall_mode");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn left_container_reserved_web_patch_is_atomic_and_unrelated_preferences_survive(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let row = warning_row();
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let app = crate::server::test_support::build_router_for_test(state);
+        let response = request(
+            app.clone(),
+            "POST",
+            &format!("/api/sessions/{id}/left-container-acknowledgement"),
+            json!({"surface":"web","count":3}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        crate::session::update_app_state(|state| {
+            state
+                .web_ui_state
+                .insert("sidebar".into(), "original".into());
+        })?;
+        for (target, value) in [
+            (id.as_str(), json!("1")),
+            (id.as_str(), serde_json::Value::Null),
+            ("purged", json!("1")),
+        ] {
+            let response = request(app.clone(), "PATCH", "/api/app-state/web-ui-state", json!({(format!("left-container:{target}")):value, "sidebar":"changed", "new-key":"must not land"})).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let stored = crate::session::Config::load()?.app_state.web_ui_state;
+            assert_eq!(stored[&format!("left-container:{id}")], "3");
+            assert_eq!(stored["sidebar"], "original");
+            assert!(!stored.contains_key("new-key"));
+            assert!(!stored.contains_key("left-container:purged"));
+        }
+        let response = request(
+            app.clone(),
+            "PATCH",
+            "/api/app-state/web-ui-state",
+            json!({"sidebar":"changed", "new-key":"saved"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored = crate::session::Config::load()?.app_state.web_ui_state;
+        assert_eq!(stored[&format!("left-container:{id}")], "3");
+        assert_eq!(stored["sidebar"], "changed");
+        assert_eq!(stored["new-key"], "saved");
+        let response = request(
+            app,
+            "GET",
+            "/api/app-state/left-container-acknowledgements?surface=web",
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await, json!({id:3}));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn left_container_acknowledgement_delayed_before_lock_cannot_recreate_purged_state(
+    ) -> anyhow::Result<()> {
+        use crate::server::acp_events::retry_test_gate::RevertGate;
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+        for surface in SURFACES {
+            let mut row = warning_row();
+            row.trash();
+            let id = row.id.clone();
+            let survivor = warning_row();
+            let survivor_id = survivor.id.clone();
+            let state =
+                crate::server::test_support::build_native_test_app_state(vec![row, survivor]).await;
+            assert_eq!(
+                ack(state.clone(), survivor_id.clone(), surface, 3)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            crate::session::update_app_state(|app| {
+                app.web_ui_state
+                    .insert("sidebar".into(), "kept through purge".into());
+            })?;
+            let (gate, entered) = RevertGate::arm(&format!("{id}#left-container-before-lock"));
+            let pending = tokio::spawn(ack(state.clone(), id.clone(), surface, 2));
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered).await??;
+            let deleted = super::super::sessions::delete_session(
+                State(state.clone()),
+                Path(id.clone()),
+                None,
+            )
+            .await
+            .into_response();
+            assert_eq!(deleted.status(), StatusCode::OK);
+            gate.release();
+            assert_eq!(pending.await?.status(), StatusCode::NOT_FOUND);
+            let app = crate::session::Config::load()?.app_state;
+            assert_eq!(left_container_acknowledged(&app, &id, surface), None);
+            assert_eq!(
+                left_container_acknowledged(&app, &survivor_id, surface),
+                Some(3)
+            );
+            assert_eq!(app.web_ui_state["sidebar"], "kept through purge");
+            assert!(crate::session::Storage::open_unwatched("default")?
+                .load()?
+                .iter()
+                .all(|row| row.id != id));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn left_container_acknowledgement_holds_purge_exclusion_through_persistence(
+    ) -> anyhow::Result<()> {
+        use crate::server::acp_events::retry_test_gate::{BlockingGate, RevertGate};
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+        for (surface, cancelled) in [
+            (LeftContainerSurface::Tui, false),
+            (LeftContainerSurface::Web, false),
+            (LeftContainerSurface::Tui, true),
+            (LeftContainerSurface::Web, true),
+        ] {
+            let mut row = warning_row();
+            row.trash();
+            let id = row.id.clone();
+            let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+            let (gate, entered) = BlockingGate::arm(&format!("{id}#left-container-persist"));
+            let (completed_gate, completed) =
+                BlockingGate::arm(&format!("{id}#left-container-worker-complete"));
+            let mut pending = Some(tokio::spawn(ack(state.clone(), id.clone(), surface, 2)));
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered).await??;
+            if cancelled {
+                let pending = pending.take().unwrap();
+                pending.abort();
+                assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
+            }
+            // No purge has started: only the detached acknowledgement worker
+            // can own these exclusions after cancellation has completed.
+            assert!(state.instance_lock(&id).await.try_lock_owned().is_err());
+            assert!(state.profile_namespace.try_write().is_err());
+            let (contended_gate, contended) =
+                RevertGate::arm(&format!("{id}#purge-instance-contended"));
+            let purge = tokio::spawn({
+                let state = state.clone();
+                let id = id.clone();
+                async move {
+                    super::super::sessions::delete_session(State(state), Path(id), None)
+                        .await
+                        .into_response()
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), contended).await??;
+            contended_gate.release();
+            gate.release();
+            // This signal comes from the blocking worker after both its write
+            // and guard release, independently of the cancelled request task.
+            tokio::time::timeout(std::time::Duration::from_secs(10), completed).await??;
+            completed_gate.release();
+            if let Some(pending) = pending {
+                assert_eq!(pending.await?.status(), StatusCode::OK);
+            }
+            assert_eq!(purge.await?.status(), StatusCode::OK);
+            assert!(crate::session::Storage::open_unwatched("default")?
+                .load()?
+                .iter()
+                .all(|row| row.id != id));
+            let app = crate::session::Config::load()?.app_state;
+            for surface in SURFACES {
+                assert_eq!(left_container_acknowledged(&app, &id, surface), None);
+            }
+            assert_eq!(
+                ack(state.clone(), id.clone(), surface, 2).await.status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                left_container_acknowledged(
+                    &crate::session::Config::load()?.app_state,
+                    &id,
+                    surface
+                ),
+                None
+            );
+        }
+        Ok(())
     }
 }
 

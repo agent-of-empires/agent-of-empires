@@ -2192,6 +2192,7 @@ pub(crate) async fn stop_structured_with_commit(
 /// A stop the restart reservation consumes, so any refusal before it keeps the stop.
 struct PendingResume {
     observed_stop: Option<crate::process::worker_registry::StopIntent>,
+    recreate: Option<crate::session::OldContainer>,
 }
 
 /// Explicit resume consumes only the stop observed before original retirement.
@@ -2227,7 +2228,8 @@ impl ResumeRefused {
                 "teardown_pending",
                 "The original structured worker is still stopping",
             ),
-            Self::Failed(error) => structured_lifecycle_error(state, error),
+            Self::Failed(error) => crate::server::api::container_kept_response(&error)
+                .unwrap_or_else(|| structured_lifecycle_error(state, error)),
         }
     }
 }
@@ -2248,7 +2250,7 @@ async fn begin_structured_resume(
     let probe_id = expected.id.clone();
     let probe_restart = restart.clone();
     let expected_generation = expected.lifecycle_generation;
-    let (native, observed_stop) = tokio::task::spawn_blocking(move || {
+    let (native, observed_stop, recreate) = tokio::task::spawn_blocking(move || {
         let native = crate::server::session_store::NativeSessionStore::open(
             probe_state,
             &probe_profile,
@@ -2281,8 +2283,13 @@ async fn begin_structured_resume(
             row.lifecycle_generation == expected_generation,
             crate::session::LifecycleReservationError::Superseded
         );
+        let recreate = probe_restart
+            .as_ref()
+            .filter(|body| body.discard_sandbox_container)
+            .map(|_| row.prepare_recreate_container())
+            .transpose()?;
         let observed_stop = worker_registry::stop_intent(&probe_id)?;
-        Ok::<_, anyhow::Error>((native, observed_stop))
+        Ok::<_, anyhow::Error>((native, observed_stop, recreate))
     })
     .await
     .map_err(anyhow::Error::from)
@@ -2304,7 +2311,13 @@ async fn begin_structured_resume(
     #[cfg(test)]
     launch_hook_gate::pause(&expected.id, launch_hook_gate::Stage::AfterResumeRetirement).await;
     if restart.is_some() {
-        return Ok((expected, Some(PendingResume { observed_stop })));
+        return Ok((
+            expected,
+            Some(PendingResume {
+                observed_stop,
+                recreate,
+            }),
+        ));
     }
     tokio::task::spawn_blocking(move || {
         let _title = crate::session::acquire_session_title_lock(&expected.id)?;
@@ -4042,7 +4055,11 @@ fn reserve_structured_restart(
     body: &crate::daemon::RestartSessionBody,
     restart_origin: RestartOrigin,
     pending: Option<PendingResume>,
-) -> anyhow::Result<(crate::server::session_store::NativeSessionStore, Instance)> {
+) -> anyhow::Result<(
+    crate::server::session_store::NativeSessionStore,
+    Instance,
+    Option<crate::session::OldContainer>,
+)> {
     use crate::session::SessionStore;
     let native = crate::server::session_store::NativeSessionStore::open(
         state.clone(),
@@ -4100,6 +4117,7 @@ fn reserve_structured_restart(
         body.command_override.as_deref(),
     );
     admit_restart(&mut probe, body, account_swap, launched, false)?;
+    let mut recreate = None;
     if probe.is_sandboxed() {
         // Strictly, under the locks, before the caller stops the worker; the target
         // profile's store when the restart moves the session.
@@ -4126,6 +4144,20 @@ fn reserve_structured_restart(
         )?;
         if switches_agent(instance, body) {
             gated.ensure_agent_can_change()?;
+        }
+        if body.discard_sandbox_container {
+            recreate = Some(
+                match pending
+                    .as_ref()
+                    .and_then(|pending| pending.recreate.as_ref())
+                {
+                    Some(before) => {
+                        gated.recheck_recreate_container(before)?;
+                        before.clone()
+                    }
+                    None => gated.prepare_recreate_container()?,
+                },
+            );
         }
     }
     if let Some(target) = body
@@ -4186,7 +4218,7 @@ fn reserve_structured_restart(
         row.status = Status::Starting;
         Ok(row.clone())
     })?;
-    Ok((native, reserved))
+    Ok((native, reserved, recreate))
 }
 
 struct StructuredRestartLaunch {
@@ -4377,7 +4409,6 @@ async fn finish_structured_restart(
             None
         };
         let (started, native, reservation) = tokio::task::spawn_blocking(move || {
-            let sandbox_info = started.sandbox_info.take();
             let ownership =
                 match started.reacquire_launch_locks_after_hooks(&native, generation, hooks) {
                     Ok(ownership) => ownership,
@@ -4386,7 +4417,6 @@ async fn finish_structured_restart(
                         return Err(error);
                     }
                 };
-            started.sandbox_info = sandbox_info;
             let prepared = (|| {
                 let reservation =
                     match tokio::runtime::Handle::current().block_on(supervisor.begin_resume(
@@ -4414,7 +4444,6 @@ async fn finish_structured_restart(
                         row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
                         crate::session::LifecycleReservationError::Superseded
                     );
-                    row.sandbox_info.clone_from(&started.sandbox_info);
                     row.agent_session_binding
                         .clone_from(&started.agent_session_binding);
                     row.resume_binding.clone_from(&started.resume_binding);
@@ -5310,6 +5339,7 @@ async fn prepare_agent_session_inner(
             };
     }
     let structured = instance.is_structured();
+    let mut recreate = None;
     if structured && restart.is_some() {
         let worker_state = state.clone();
         let candidate = instance.clone();
@@ -5327,7 +5357,7 @@ async fn prepare_agent_session_inner(
             )
         })
         .await;
-        let (native, reserved) = match reserved {
+        let (native, reserved, observed_recreate) = match reserved {
             Ok(Ok(reserved)) => reserved,
             Ok(Err(error)) => {
                 return launch_rejection(&state, &error, false)
@@ -5341,6 +5371,7 @@ async fn prepare_agent_session_inner(
                 std::sync::atomic::Ordering::Release,
             );
         }
+        recreate = observed_recreate;
         let deadline = std::time::Duration::from_secs(5);
         let stopped = if crate::server::api::acp::rate_limit_resume_probe(&state, &id)
             .await
@@ -5467,6 +5498,13 @@ async fn prepare_agent_session_inner(
             None
         };
         if let Some(body) = &worker_restart {
+            anyhow::ensure!(
+                !outgoing.is_structured()
+                    || !outgoing.is_sandboxed()
+                    || !body.discard_sandbox_container
+                    || recreate.is_some(),
+                crate::session::LifecycleReservationError::Superseded,
+            );
             account_swap_precondition(&outgoing, body)
                 .map_err(LifecycleTargetError::AccountSwapRefused)?;
             // The launch runs under the target profile.
@@ -5606,6 +5644,9 @@ async fn prepare_agent_session_inner(
                 )?;
                 if switches_agent(&instance, body) {
                     probe.ensure_agent_can_change()?;
+                }
+                if body.discard_sandbox_container {
+                    recreate = Some(probe.prepare_recreate_container()?);
                 }
             }
             if let Some(target_native) = &target_native {
@@ -5884,7 +5925,7 @@ async fn prepare_agent_session_inner(
         // same restart still owes it.
         use crate::session::OldContainer;
         let old_container = match worker_restart.as_ref() {
-            Some(body) if body.discard_sandbox_container => OldContainer::Discard,
+            Some(body) if body.discard_sandbox_container => recreate.unwrap_or(OldContainer::Keep),
             Some(body) if switches_agent(&instance, body) => OldContainer::Replace {
                 built_for: instance.container_agent_identity().ok(),
             },

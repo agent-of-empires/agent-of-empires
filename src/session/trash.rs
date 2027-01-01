@@ -1886,6 +1886,9 @@ mod tests {
             );
             inst.sandbox_pin = Some(pin.clone());
             inst.source_profile = "default".into();
+            let mut left = pin.clone();
+            left.container_id = "left-guest".into();
+            inst.left_sandbox_pins = vec![left.clone()];
             let storage = crate::session::Storage::new_unwatched("default").unwrap();
             storage
                 .update(|rows, _| {
@@ -1894,16 +1897,19 @@ mod tests {
                 })
                 .unwrap();
 
-            if startup {
-                assert_eq!(reconcile_trashed_profile("default").unwrap().len(), 1);
+            let returned = if startup {
+                reconcile_trashed_profile("default").unwrap().remove(0)
             } else {
                 assert!(reconcile_trashed_transition(&storage, &mut inst).unwrap());
-                assert_eq!(inst.sandbox_pin.as_ref(), Some(&pin));
-            }
+                inst
+            };
 
             let row = storage.load().unwrap().remove(0);
             assert_eq!(PathBuf::from(&row.project_path), holding);
-            assert_eq!(row.sandbox_pin, Some(pin), "startup={startup}");
+            for row in [returned, row] {
+                assert_eq!(row.sandbox_pin.as_ref(), Some(&pin), "startup={startup}");
+                assert_eq!(row.left_sandbox_pins, std::slice::from_ref(&left));
+            }
         }
     }
 

@@ -54,8 +54,14 @@ pub struct PodmanStore {
 }
 
 impl PodmanStore {
+    pub(crate) fn has_identity(&self) -> bool {
+        [&self.graph_root, &self.run_root, &self.driver]
+            .into_iter()
+            .all(|field| !field.trim().is_empty())
+    }
+
     /// Options say how a store is mounted, not which one it is.
-    fn is_same(&self, other: &Self) -> bool {
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
         (&self.graph_root, &self.run_root, &self.driver)
             == (&other.graph_root, &other.run_root, &other.driver)
     }
@@ -245,12 +251,16 @@ impl RuntimeExecutionSnapshot {
         entry.1 = value;
     }
 
+    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.endpoint == other.endpoint
+    }
+
     /// Whether the configured runtime does not reach this endpoint.
     pub fn is_elsewhere(&self) -> bool {
         let Ok(ambient) = Self::capture(&super::get_container_runtime()) else {
             return true;
         };
-        if ambient.kind != self.kind || ambient.endpoint != self.endpoint {
+        if !ambient.same_endpoint(self) {
             return true;
         }
         // `local://podman` names no store: the environment picks it.
@@ -292,6 +302,97 @@ impl RuntimeExecutionSnapshot {
             options: storage_options(&serde_json::from_str(&lines.next()?).ok()?),
         };
         output.status.success().then_some(store)
+    }
+
+    /// Freeze the local Podman store as well as transport. Its config can change without
+    /// changing the endpoint string or the runtime environment.
+    pub(crate) fn for_slot_mutation(mut self) -> anyhow::Result<(Self, Option<PodmanStore>)> {
+        use anyhow::Context as _;
+        if self.endpoint != "local://podman" {
+            return Ok((self, None));
+        }
+        self.global_arguments.push("--remote=false".into());
+        let store = self
+            .podman_store()
+            .filter(PodmanStore::has_identity)
+            .context("could not verify the local Podman store")?;
+        self.global_arguments.extend(store.arguments());
+        Ok((self, Some(store)))
+    }
+
+    /// Inventory on one resolved execution route. A listing that disagrees with inspect is
+    /// not consent to remove the listed name or prune its saved identity.
+    pub(crate) fn container_slots(
+        &self,
+        name: &str,
+    ) -> super::error::Result<super::aside::ContainerSlots> {
+        use super::error::DockerError;
+        let runtime = self.asking();
+        let mut asides = super::aside::list(&runtime, &mut self.command(&[]), name)?
+            .into_iter()
+            .map(|aside| {
+                let id =
+                    runtime.inspect_container_id_with_command(&aside, &mut self.command(&[]))?;
+                Ok((aside, id))
+            })
+            .collect::<super::error::Result<Vec<_>>>()?;
+        asides.sort_unstable();
+        asides.dedup();
+        let usual = self.slot_id(name)?;
+        if asides.iter().enumerate().any(|(i, (_, id))| {
+            usual.as_ref() == Some(id) || asides[..i].iter().any(|(_, seen)| seen == id)
+        }) {
+            return Err(DockerError::InspectFailed(
+                "sandbox slot changed during inspection".into(),
+            ));
+        }
+        Ok(super::aside::ContainerSlots { usual, asides })
+    }
+
+    pub(crate) fn slot_id(&self, name: &str) -> super::error::Result<Option<String>> {
+        use super::error::DockerError;
+        let runtime = self.asking();
+        let id = runtime.inspect_container_id_with_command(name, &mut self.command(&[]));
+        let exists = || runtime.does_container_exist_with_command(name, &mut self.command(&[]));
+        match id {
+            Ok(id) if runtime.kind != RuntimeKind::AppleContainer => Ok(Some(id)),
+            Ok(id) if id == name && exists()? => Ok(Some(id)),
+            Err(DockerError::ContainerNotFound(_)) if !exists()? => Ok(None),
+            Ok(_) | Err(DockerError::ContainerNotFound(_)) => Err(DockerError::InspectFailed(
+                "sandbox identity and existence probes disagreed".into(),
+            )),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn inspect_slot(
+        &self,
+        id: &str,
+    ) -> super::error::Result<Option<super::InspectedContainer>> {
+        self.asking()
+            .inspect_container_using(id, || self.command(&[]))
+    }
+
+    pub(crate) fn slot_workdir(&self, id: &str) -> Option<String> {
+        self.asking()
+            .container_working_dir_using(id, &mut self.command(&[]))
+    }
+
+    /// Removes the selected ID, never a later occupant of its Docker/Podman name. Apple
+    /// speaks only in names; callers must have rechecked its route and name first.
+    pub(crate) fn remove_slot(&self, id: &str, force: bool) -> super::error::Result<bool> {
+        use super::error::DockerError;
+        match self
+            .runtime()
+            .base
+            .remove_with_command(id, force, &mut self.command(&[]))
+        {
+            Ok(()) => Ok(true),
+            Err(DockerError::ContainerNotFound(_)) if matches!(self.slot_id(id), Ok(None)) => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn is_running(&self, name: &str) -> super::error::Result<bool> {
@@ -404,6 +505,32 @@ impl RuntimeExecutionSnapshot {
     ) -> anyhow::Result<bool> {
         self.runtime()
             .stop_using(id, Some(deadline), |args| self.command(args))
+    }
+
+    /// Deletes exactly the stopped container `id`, whatever holds the session's names. `false`
+    /// when it is not there.
+    pub fn remove_stopped_container(&self, id: &str) -> anyhow::Result<bool> {
+        use super::error::DockerError;
+        let asking = self.asking();
+        let exists = || asking.does_container_exist_with_command(id, &mut self.command(&[]));
+        if !exists()? {
+            return Ok(false);
+        }
+        // Without force, so the runtime refuses one that is running.
+        match self
+            .runtime()
+            .base
+            .remove_with_command(id, false, &mut self.command(&[]))
+        {
+            Ok(()) | Err(DockerError::ContainerNotFound(_)) => Ok(true),
+            // The engine can remove it and the command still fail.
+            Err(error) if matches!(exists(), Ok(false)) => {
+                tracing::warn!(target: "containers.runtime", %error, container = %id,
+                    "removed the pinned sandbox container despite an error");
+                Ok(true)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Checks that the recorded container is stopped, and with `release` deletes it: its folder

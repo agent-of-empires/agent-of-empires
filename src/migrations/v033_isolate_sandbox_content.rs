@@ -2948,6 +2948,7 @@ mod tests {
         let inspected = |running: bool, handler: Option<&str>| InspectedContainer {
             id: "c".into(),
             running,
+            working_dir: None,
             bind_mounts: Vec::new(),
             ordinary_mounts: Vec::new(),
             opaque_mounts: Vec::new(),
@@ -3097,6 +3098,7 @@ mod tests {
         let mut inspected = InspectedContainer {
             id: "c".into(),
             running: true,
+            working_dir: None,
             bind_mounts: vec![VolumeMount {
                 host_path: "/host/source".into(),
                 container_path: "/workspace".into(),
