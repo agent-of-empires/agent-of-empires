@@ -580,9 +580,8 @@ fn resolve_host_creation(
             .custom_agents
             .get(command.trim())
             .is_some_and(|configured| !configured.trim().is_empty())
+            || configured_agent_name(&config, command.trim())
         {
-            body.tool = command.trim().to_owned();
-        } else if configured_agent_name(&config, command.trim()) {
             body.tool = command.trim().to_owned();
         } else if is_retired_agent_command(command) {
             body.tool = match plugin_tool(command) {
