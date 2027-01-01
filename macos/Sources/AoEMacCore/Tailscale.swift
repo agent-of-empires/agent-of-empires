@@ -2,6 +2,10 @@ import Foundation
 
 /// Finds the Tailscale command the Daemon uses for `--tailnet`.
 public enum Tailscale {
+    /// How long the `tailscale status` probe may take before the client
+    /// counts as unusable.
+    public static let probeDeadline: TimeInterval = 5
+
     /// Tailscale's `tailscale` command on the PATH the child `aoe` process gets.
     public static func cliPath(
         pathEnvironment: String? = ProcessInfo.processInfo.environment["PATH"],
@@ -61,7 +65,8 @@ public enum Tailscale {
                 executable: cli,
                 arguments: ["status", "--json"],
                 stdin: nil,
-                environment: environment
+                environment: environment,
+                deadline: probeDeadline
             ),
             result.exitCode == 0,
             let data = result.stdout.data(using: .utf8),

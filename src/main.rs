@@ -371,7 +371,12 @@ async fn run(
                 TmuxCommands::Status(args) => cli::tmux::run_status(args),
             });
         }
-        Some(Commands::Agents(args)) => return exit_zero(cli::agents::run(args)),
+        Some(Commands::Agents(args)) => {
+            return exit_zero(cli::agents::run(
+                args,
+                cli.profile.as_deref().unwrap_or_default(),
+            ))
+        }
         Some(Commands::Logs(args)) => return exit_zero(cli::logs::run(args).await),
         Some(Commands::LogLevel(args)) => return exit_zero(cli::log_level::run(args).await),
         Some(Commands::Sounds { command }) => return exit_zero(cli::sounds::run(command).await),

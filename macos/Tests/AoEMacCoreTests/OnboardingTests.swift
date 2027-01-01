@@ -166,6 +166,57 @@ final class OnboardingTests: XCTestCase {
         XCTAssertEqual(none.action, .openURL("https://docs.claude.com/en/docs/claude-code/setup"))
     }
 
+    func testAgentDetectionAndSignInHonorTheDeclaredPaths() {
+        let acme = AgentCandidate(
+            id: "acme",
+            displayName: "Acme",
+            command: "PATH=/opt/agents/bin acmebot --flag",
+            executable: "acmebot",
+            signInCommand: "PATH=/opt/agents/auth acme-auth login",
+            signInArgv: ["PATH=/opt/agents/auth", "acme-auth", "login"],
+            credentialPaths: [".acme/auth.json"]
+        )
+        let declared = ["/opt/agents/bin/acmebot", "/opt/agents/auth/acme-auth"]
+        let installed = OnboardingProbe(
+            bundleURL: bundle,
+            homeDirectory: home,
+            pathEnvironment: "/usr/bin",
+            fileExists: { declared.contains($0) },
+            isExecutable: { declared.contains($0) },
+            fileContents: { _ in Data("{}".utf8) },
+            keychainHas: { _ in false },
+            declaredAgents: [acme]
+        ).inspect().agent
+        XCTAssertEqual(installed.status, .needsSetup)
+        XCTAssertEqual(
+            installed.action,
+            .openAgentSignIn(
+                agent: "Acme",
+                command: "PATH='/opt/agents/auth' '/opt/agents/auth/acme-auth' login"
+            )
+        )
+
+        // A missing sign-in helper keeps its declared name and never runs the Agent.
+        let missingHelper = AgentCandidate(
+            id: "acme",
+            displayName: "Acme",
+            command: "acmebot",
+            executable: "acmebot",
+            signInCommand: "acme-auth login",
+            signInArgv: ["acme-auth", "login"],
+            credentialPaths: []
+        )
+        let missing = makeProbe(
+            files: ["/opt/homebrew/bin/acmebot"],
+            declaredAgents: [missingHelper]
+        ).inspect().agent
+        XCTAssertEqual(missing.status, .unknown)
+        XCTAssertEqual(
+            missing.action,
+            .openAgentSignIn(agent: "Acme", command: "'acme-auth' login")
+        )
+    }
+
     func testAgentListComesFromAoeAgentsJson() {
         let aoe = bundle.appendingPathComponent("Contents/Resources/bin/aoe").path
         let claude = "/opt/homebrew/bin/claude"
@@ -239,5 +290,33 @@ final class OnboardingTests: XCTestCase {
         let unavailable = makeProbe(files: [cli], runner: failingRunner).inspect().tailscale
         XCTAssertEqual(unavailable.status, .unknown)
         XCTAssertEqual(unavailable.action, .retry)
+    }
+
+    func testWithdrawnTailnetRouteOffersTheRestartAction() {
+        let cli = "/opt/homebrew/bin/tailscale"
+        let runner = FakeRunner()
+        runner.handler = { _ in
+            CommandResult(
+                stdout: #"{"BackendState":"Running","Self":{"DNSName":"mac.example.ts.net."}}"#,
+                stderr: "",
+                exitCode: 0
+            )
+        }
+        // The route warning comes without a tailnet URL and in local mode.
+        let status = DaemonStatus(
+            running: true,
+            known: true,
+            mode: "local",
+            warnings: [
+                "Tailscale Serve no longer routes to this dashboard. It is reachable from this machine only. Restart Remote Access to publish the tailnet link again."
+            ]
+        )
+        let item = makeProbe(files: [cli], runner: runner)
+            .inspect(daemonStatus: status)
+            .tailscale
+        XCTAssertEqual(item.status, .needsSetup)
+        XCTAssertEqual(item.actionTitle, "Restart")
+        XCTAssertEqual(item.action, .restartDaemon)
+        XCTAssertTrue(item.detail.contains("no longer routes"))
     }
 }

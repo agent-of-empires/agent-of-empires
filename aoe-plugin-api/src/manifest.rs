@@ -3282,6 +3282,16 @@ impl PluginManifest {
                         "agent_integrations[{i}].profile.startup_banner requires api_version >= 75"
                     ),
                 );
+                check(
+                    self.api_version >= 76
+                        || profile
+                            .sign_in
+                            .as_ref()
+                            .is_none_or(|sign_in| sign_in.auth_state.is_none()),
+                    format!(
+                        "agent_integrations[{i}].profile.sign_in.auth_state requires api_version >= 76"
+                    ),
+                );
                 if profile.declares_execution() {
                     check(
                         self.api_version >= 57,
