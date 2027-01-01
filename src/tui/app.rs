@@ -2747,7 +2747,7 @@ impl App {
         to_structured: bool,
         terminal_request: Option<crate::acp::protocol::TerminalSwitchRequest>,
         terminal: &mut Terminal<HyperlinkBackend<W>>,
-    ) {
+    ) -> Result<()> {
         use crate::acp::client::{locate_daemon, HttpClient};
 
         let Some(inst) = self.home.get_instance(session_id) else {
@@ -3922,6 +3922,7 @@ impl App {
                 context: check.context,
                 reason: check.reason,
             }),
+            preserve_native_history: false,
         };
         self.home.pending_switch_view_session = Some(crate::tui::home::PendingViewSwitch {
             session_id: session_id.to_string(),
@@ -3946,7 +3947,7 @@ impl App {
         if let Some((session_id, to_structured, terminal_request)) = self.pending_view_switch.take()
         {
             self.perform_view_switch(&session_id, to_structured, terminal_request, terminal)
-                .await;
+                .await?;
         }
         Ok(())
     }
