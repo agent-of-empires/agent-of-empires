@@ -277,7 +277,7 @@ pub(crate) fn assert_select_options<T: serde::de::DeserializeOwned>(
     };
     let mut variants = None;
     // The probe captures the enum domain before intentionally refusing a value.
-    let _ = T::deserialize(EnumVariantsProbe {
+    _ = T::deserialize(EnumVariantsProbe {
         variants: &mut variants,
     });
     let mut expected: Vec<String> = if let Some(variants) = variants {
