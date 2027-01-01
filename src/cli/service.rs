@@ -174,6 +174,10 @@ pub async fn run(profile: &str, command: ServiceCommands) -> Result<()> {
             )
         }
         ServiceCommands::Uninstall(args) => {
+            // Hold the lifecycle lock across identity resolution, manager
+            // removal and cleanup, so a reinstall cannot take over the service
+            // between the stop and the delete.
+            let _reservation = crate::daemon::lifecycle::Transaction::acquire().await?;
             uninstall_with(&*backend, &paths, &target_profile, &default_profile, &args).map(|_| ())
         }
         ServiceCommands::Status(args) => {
@@ -291,7 +295,6 @@ fn install_with_reserved(
     };
     backend.check_job_origin(&name, &unit_path, args.adopt)?;
     let rendered = backend.render(&definition);
-    write_atomic(&unit_path, rendered.as_bytes())?;
     let record = ServiceRecord {
         schema: RECORD_SCHEMA,
         platform: backend.platform_name().to_string(),
@@ -307,7 +310,10 @@ fn install_with_reserved(
             true
         },
     };
+    // Persist the ownership reservation before the definition exists, so a
+    // failed record write never leaves a RunAtLoad job that no record covers.
     write_record(&record_path, &record)?;
+    write_atomic(&unit_path, rendered.as_bytes())?;
     drop(reservation);
     println!(
         "Installed the {} service {} at {}",
