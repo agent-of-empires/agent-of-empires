@@ -138,6 +138,7 @@ interface RowOptions {
   idleDecayWindowMs?: number;
   onStop?: (sessionId: string) => void;
   onStart?: (sessionId: string) => void;
+  onRestart?: (sessionId: string) => void;
   onSwitchView?: (sessionId: string, toStructured: boolean, deviceLocal?: boolean) => void;
   onActivate?: RowActivate;
   activeSessionId?: string | null;
@@ -153,6 +154,7 @@ function Row({
   onCreateSession,
   onStop,
   onStart,
+  onRestart,
   onSwitchView,
   onActivate = () => {},
   activeSessionId = null,
@@ -196,6 +198,7 @@ function Row({
         onCreateSession={onCreateSession}
         onStop={onStop}
         onStart={onStart}
+        onRestart={onRestart}
         onSwitchView={onSwitchView}
         readOnly={readOnly}
         optimistic={triage.optimisticFor(ws)}

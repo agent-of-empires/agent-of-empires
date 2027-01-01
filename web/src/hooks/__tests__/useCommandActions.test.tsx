@@ -154,6 +154,30 @@ describe("useCommandActions: active-session triage toggles", () => {
   it("omits the toggles in read-only mode", () => {
     expect(stateIds({}, { readOnly: true })).toEqual([]);
   });
+
+  it("offers Restart or Start for the current session, given a callback and write access", () => {
+    const onStartSession = vi.fn();
+    const onRestartSession = vi.fn();
+    const commands = (status: SessionResponse["status"], args: Partial<Args> = {}) =>
+      actionsFor({ activeSession: active({ status }), onStartSession, onRestartSession, ...args }).filter((a) =>
+        ["action:start-session", "action:restart-session"].includes(a.id),
+      );
+    const shared = { group: "Actions", subtitle: "current session" };
+
+    const running = commands("Running");
+    expect(running).toMatchObject([{ id: "action:restart-session", title: "Restart Alpha", ...shared }]);
+    running[0]!.perform();
+    expect(onRestartSession).toHaveBeenCalledWith("act");
+    const stopped = commands("Stopped");
+    expect(stopped).toMatchObject([{ id: "action:start-session", title: "Start Alpha", ...shared }]);
+    stopped[0]!.perform();
+    expect(onStartSession).toHaveBeenCalledWith("act");
+
+    expect(commands("Running", { onRestartSession: undefined })).toEqual([]);
+    expect(commands("Stopped", { onStartSession: undefined })).toEqual([]);
+    expect(commands("Running", { readOnly: true })).toEqual([]);
+    expect(commands("Stopped", { readOnly: true })).toEqual([]);
+  });
 });
 
 describe("useCommandActions Take control", () => {
