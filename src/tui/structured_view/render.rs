@@ -1986,18 +1986,24 @@ fn badge_text(text: &str, max_cells: Option<usize>) -> String {
     flat
 }
 
-fn task_badge(tasks: &[crate::acp::state::BackgroundTaskRecord], cells: usize) -> Option<String> {
+fn task_badge(
+    tasks: &[crate::acp::state::BackgroundTaskRecord],
+    cells: usize,
+    plugin_cells: usize,
+) -> Option<String> {
     let count = match tasks {
         [] => return None,
         [task] => {
             const PREFIX: &str = "1 task: ";
-            if cells > PREFIX.len() {
+            // The description may grow only into cells unused by plugin indicators.
+            let label_cells = cells.saturating_sub(plugin_cells);
+            if label_cells > PREFIX.len() {
                 let label = task
                     .label
                     .as_deref()
                     .filter(|label| !label.trim().is_empty())
                     .unwrap_or(&task.task_id);
-                let text = badge_text(label, Some(cells - PREFIX.len()));
+                let text = badge_text(label, Some(label_cells - PREFIX.len()));
                 if !text.is_empty() && text != "…" {
                     return Some(format!("{PREFIX}{text}"));
                 }
@@ -2268,13 +2274,13 @@ fn render_status(
         );
     }
     if !state.transcript.background_tasks.is_empty() {
-        // Reserve the existing indicators in the actual status slice, not the terminal width.
-        let occupied = spans[..lifecycle_end]
-            .iter()
-            .map(|span| painted_cells(&span.content))
-            .sum::<usize>();
+        let width_of = |slice: &[Span]| -> usize {
+            slice.iter().map(|span| painted_cells(&span.content)).sum()
+        };
+        let occupied = width_of(&spans[..lifecycle_end]);
         let cells = usize::from(left_area.width).saturating_sub(occupied + painted_cells("·  "));
-        if let Some(badge) = task_badge(&state.transcript.background_tasks, cells) {
+        let plugin_cells = width_of(&spans[lifecycle_end..]);
+        if let Some(badge) = task_badge(&state.transcript.background_tasks, cells, plugin_cells) {
             spans.insert(task_slot, badge_span(badge));
         }
     }
@@ -3659,6 +3665,50 @@ mod tests {
             if task.is_empty() {
                 assert!(!row.contains("1 task"), "{width}: {row}");
             }
+        }
+    }
+
+    #[test]
+    fn narrow_task_badges_preserve_visible_plugin_indicators() {
+        use serde_json::json;
+
+        let mut state = test_state();
+        state.transcript.pending_wakeup = Some(crate::acp::state::PendingWakeup {
+            at: crate::time::Timestamp::now() + crate::time::Duration::minutes(10),
+            reason: None,
+        });
+        state.transcript.armed_monitor = Some(serde_json::from_value(json!({})).unwrap());
+        state.transcript.background_tasks = vec![serde_json::from_value(json!({
+            "task_id": "task-1", "command": "", "status": "running",
+            "label": "界面界面界面界面界面界面界面界面"
+        }))
+        .unwrap()];
+        state.plugin_ui = serde_json::from_value(json!({"entries": [
+            {"plugin_id": "p", "slot": "header-start", "id": "head", "payload": {"text": "頭"}},
+            {"plugin_id": "p", "slot": "status-bar", "id": "status", "payload": {"text": "状"}},
+            {"plugin_id": "p", "slot": "detail-badge", "id": "detail", "session_id": "s-1", "payload": {"text": "詳"}},
+            {"plugin_id": "p", "slot": "detail-badge", "id": "other", "session_id": "s-2", "payload": {"text": "hidden"}}
+        ], "notifications": []}))
+        .unwrap();
+
+        // Three padded two-cell badges and the passive view's right-hand hint.
+        let offset = 12 + " Enter view · wheel history ".chars().count() as u16;
+        for (columns, task, detail_visible) in [
+            (64, "1 task: 界 面 …", true),
+            (57, "1 task ·", true),
+            (53, "1 task ·", false),
+        ] {
+            let rows = render_rows(&state, columns + offset, 20, false);
+            let row = rows
+                .iter()
+                .find(|row| row.contains("wakeup in 10m · monitor"))
+                .unwrap_or_else(|| panic!("missing lifecycle badges: {rows:?}"));
+            assert!(
+                row.contains(task) && row.contains('頭') && row.contains('状'),
+                "{row}"
+            );
+            assert_eq!(row.contains('詳'), detail_visible, "{row}");
+            assert!(!row.contains("hidden"), "{row}");
         }
     }
 
