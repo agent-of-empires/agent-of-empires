@@ -3284,8 +3284,11 @@ fn declared_container_dir(
 }
 
 /// Whether binding at `target` would shadow, or be shadowed by, a bound mount.
-fn overlaps_bound_mount(target: &str, bound: &[VolumeMount]) -> bool {
-    bound.iter().any(|volume| {
+fn overlaps_bound_mount<'a>(
+    target: &str,
+    bound: impl IntoIterator<Item = &'a VolumeMount>,
+) -> bool {
+    bound.into_iter().any(|volume| {
         let (target, other) = (Path::new(target), Path::new(&volume.container_path));
         target.starts_with(other) || other.starts_with(target)
     })
@@ -3395,8 +3398,6 @@ fn stage_declared_sandbox(
             settings.parent().unwrap_or_else(|| Path::new("")),
         ).context("The agent's sandbox hooks path is unsafe. Correct its plugin declaration before starting the Session.")
     }).transpose()?;
-    let trust = declared_trust_mount(entry, instance_id, yolo)?
-        .filter(|volume| !extra_targets.contains(&volume.container_path));
     let validate_overlap = |overlap: bool| -> Result<()> {
         anyhow::ensure!(
             !overlap,
@@ -3404,9 +3405,23 @@ fn stage_declared_sandbox(
         );
         Ok(())
     };
-    if let Some(trust) = &trust {
-        validate_overlap(overlaps_bound_mount(&trust.container_path, bound))?;
-    }
+    let trust = declared_trust_mount(entry, instance_id, yolo)?
+        .filter(|volume| !extra_targets.contains(&volume.container_path));
+    let trust = if let Some(trust) = trust {
+        let target = Path::new(&trust.container_path);
+        // A covering extra replaces an automatic parent only at the same mount
+        // destination. A broader extra does not remove a nested automatic bind.
+        validate_overlap(overlaps_bound_mount(
+            &trust.container_path,
+            bound.iter().filter(|volume| {
+                !target.starts_with(&volume.container_path)
+                    || !extra_targets.contains(&volume.container_path)
+            }),
+        ))?;
+        (!extra_targets.iter().any(|extra| target.starts_with(extra))).then_some(trust)
+    } else {
+        None
+    };
     // An installer failure must not cost an independent trust mount.
     if let Some((hooks, container_dir)) = entry
         .hooks
@@ -7671,16 +7686,47 @@ pointer = "/projects/{path}/hasTrustDialogAccepted"
 value = true
 sandbox = "always"
 "#;
-        for (case, declarations, hooks_enabled, overlaps) in [
-            ("hooks-and-trust", format!("{hooks}{trust}"), true, true),
-            ("trust-only", trust.to_string(), false, true),
-            ("status-disabled", hooks.to_string(), false, false),
-            ("status-enabled", hooks.to_string(), true, true),
-            ("status-disabled-retry", hooks.to_string(), false, false),
+        let explicit = project.path().join("explicit-config");
+        fs::create_dir(&explicit).unwrap();
+        let explicit_trust = explicit.join(".claude.json");
+        fs::write(&explicit_trust, r#"{"user":true}"#).unwrap();
+        for (case, declarations, hooks_enabled, extra, overlaps) in [
+            (
+                "hooks-and-trust",
+                format!("{hooks}{trust}"),
+                true,
+                None,
+                true,
+            ),
+            ("trust-only", trust.to_string(), false, None, true),
+            (
+                "explicit-directory",
+                trust.to_string(),
+                false,
+                Some("/root/.claude"),
+                false,
+            ),
+            (
+                "broader-directory",
+                trust.to_string(),
+                false,
+                Some("/root"),
+                true,
+            ),
+            ("status-disabled", hooks.to_string(), false, None, false),
+            ("status-enabled", hooks.to_string(), true, None, true),
+            (
+                "status-disabled-retry",
+                hooks.to_string(),
+                false,
+                None,
+                false,
+            ),
             (
                 "identity-active",
                 hooks.replace("status = \"idle\"", "identity_field = \"session_id\""),
                 false,
+                None,
                 true,
             ),
         ] {
@@ -7702,6 +7748,10 @@ CLAUDE_CONFIG_DIR = "/root/.claude"
             let mut launch =
                 crate::session::storage::local_launch_configuration("", project.path());
             launch.profile.session.agent_hooks = hooks_enabled;
+            if let Some(extra) = extra {
+                launch.profile.sandbox.extra_volumes =
+                    vec![format!("{}:{extra}:ro", explicit.display())];
+            }
             let instance = if case == "status-disabled-retry" {
                 "status-enabled"
             } else {
@@ -7711,11 +7761,13 @@ CLAUDE_CONFIG_DIR = "/root/.claude"
             if case == "status-disabled-retry" {
                 assert!(stage.join("config/settings.json").is_file());
             }
+            let agent = ContainerAgentSelection::new("claude", Some("claude-next"));
+            let yolo = SandboxYolo::default();
             let plan = super::build_container_config(
                 project.path().to_str().unwrap(),
                 &build_minimal_sandbox_info(),
-                ContainerAgentSelection::new("claude", Some("claude-next")),
-                SandboxYolo::default(),
+                agent,
+                yolo,
                 instance,
                 None,
                 &launch,
@@ -7729,11 +7781,30 @@ CLAUDE_CONFIG_DIR = "/root/.claude"
                     "{case}: {error:#}"
                 );
             } else {
-                let plan = plan.expect("disabled status hooks do not install a mount");
+                let plan = plan.unwrap_or_else(|error| panic!("{case} must launch: {error:#}"));
                 assert!(!plan
                     .volumes
                     .iter()
                     .any(|v| Path::new(&v.host_path).starts_with(&stage)));
+                if extra.is_some() {
+                    assert!(plan.path_is_mounted(
+                        &explicit_trust,
+                        Path::new("/root/.claude/.claude.json"),
+                        false,
+                    ));
+                    prepare_new_container_trust(
+                        agent,
+                        &launch.profile.session,
+                        instance,
+                        yolo,
+                        &plan,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        fs::read_to_string(&explicit_trust).unwrap(),
+                        r#"{"user":true}"#
+                    );
+                }
             }
             assert!(!Path::new(&staged_trust_mount(instance, ".claude.json").host_path).exists());
         }
