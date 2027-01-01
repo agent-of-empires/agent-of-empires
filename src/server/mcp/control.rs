@@ -1254,7 +1254,7 @@ fn readiness_in(
         TerminalPromptBlocker::declared(&instance.blocked_markers(), screen).is_some()
     });
     let readiness = match detected {
-        Some(detected) => readiness_of(Some(detected), input_line, declared),
+        Some(detected) => readiness_of(Some(detected), input_line, declared, screen.is_some()),
         None => readiness_without_detector(instance, screen.as_deref(), input_line, declared),
     };
     #[cfg(test)]
@@ -1273,9 +1273,6 @@ fn readiness_without_detector(
     if declared_block {
         return PaneReadiness::DeclaredBlock;
     }
-    if input_line == crate::tmux::InputLine::Unreadable {
-        return PaneReadiness::InputUnreadable;
-    }
     let matched_waiting_rule = screen.and_then(|screen| {
         let rules_tool = crate::tmux::status_rules::detection_tool(
             &instance.source_profile,
@@ -1284,13 +1281,18 @@ fn readiness_without_detector(
         );
         crate::tmux::status_rules::matched_rule(&instance.source_profile, &rules_tool, screen)
     }) == Some(crate::session::Status::Waiting);
+    if matched_waiting_rule {
+        return PaneReadiness::Waiting;
+    }
+    if input_line == crate::tmux::InputLine::Unreadable {
+        return PaneReadiness::InputUnreadable;
+    }
     match crate::tmux::no_detector_verdict(
         &instance.source_profile,
         &instance.tool,
         &instance.detect_as,
         screen,
     ) {
-        crate::tmux::NoDetectorVerdict::Waiting if matched_waiting_rule => PaneReadiness::Waiting,
         crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::OmpUnreadable,
         crate::tmux::NoDetectorVerdict::Allowed if input_line == crate::tmux::InputLine::Draft => {
             PaneReadiness::Drafted
@@ -1326,11 +1328,15 @@ fn readiness_of(
     detected: Option<(Option<Status>, &str)>,
     input_line: crate::tmux::InputLine,
     declared_block: bool,
+    screen_read: bool,
 ) -> PaneReadiness {
     if declared_block {
         return PaneReadiness::DeclaredBlock;
     }
-    if input_line == crate::tmux::InputLine::Unreadable {
+    // A readable retry can prove a dialog even if it cannot prove an empty box.
+    if input_line == crate::tmux::InputLine::Unreadable
+        && !(screen_read && matches!(detected, Some((Some(Status::Waiting), _))))
+    {
         return PaneReadiness::InputUnreadable;
     }
     match detected {
@@ -1957,6 +1963,13 @@ blocked_markers = ["reached the concurrent session limit"]
                 PaneReadiness::InputUnreadable,
             ),
             (
+                "no-rules-first-fails",
+                "no-manifest-agent",
+                1,
+                false,
+                PaneReadiness::NoPromptRule,
+            ),
+            (
                 "no-rules-both-fail",
                 "no-manifest-agent",
                 2,
@@ -2052,6 +2065,16 @@ blocked_markers = ["reached the concurrent session limit"]
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
     async fn create_wait_does_not_accept_an_unknown_prompt_after_a_failed_read() {
+        check_create_wait_after_failed_read(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn create_wait_needs_an_empty_prompt_after_one_failed_capture() {
+        check_create_wait_after_failed_read(true).await;
+    }
+
+    async fn check_create_wait_after_failed_read(recover_to_empty: bool) {
         use crate::tmux::test_helpers::{
             fail_screen_captures, on_screen_captured, only_pane_id, TmuxTestSession,
             INPUT_BOX_SCRIPT,
@@ -2104,6 +2127,48 @@ blocked_markers = ["reached the concurrent session limit"]
         );
         assert_eq!(pane_readiness(&instance).0, PaneReadiness::AtPrompt);
 
+        if recover_to_empty {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let read_empty = std::sync::Arc::new(AtomicBool::new(false));
+            let observed = read_empty.clone();
+            let target = pane.clone();
+            let name = session.name().to_owned();
+            let ready_instance = instance.clone();
+            // Only the first capture fails. Its immediate retry reads the ambiguous box.
+            // Replace that screen with an empty box after the retry has captured it.
+            fail_screen_captures(&pane, 1);
+            on_screen_captured(&pane, move || {
+                assert!(crate::tmux::tmux_command()
+                    .args(["respawn-pane", "-k", "-t", &target, INPUT_BOX_SCRIPT])
+                    .status()
+                    .unwrap()
+                    .success());
+                let session = crate::tmux::Session::from_name(&name);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let empty = || {
+                    session.try_capture_pane_in(&target, 0).is_ok_and(|screen| {
+                        ready_instance.input_line_of(&screen) == crate::tmux::InputLine::Empty
+                    })
+                };
+                while !empty() {
+                    assert!(std::time::Instant::now() < deadline, "the empty box shows");
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                on_screen_captured(&target, move || observed.store(true, Ordering::SeqCst));
+            });
+            let (ready, checked) = wait_for_input_prompt(&state, &instance.id).await;
+            assert_eq!(ready, PaneReadiness::AtPrompt);
+            assert!(
+                read_empty.load(Ordering::SeqCst),
+                "accepted the ambiguous retry"
+            );
+            assert_eq!(
+                checked.as_ref().map(CheckedSendPane::pane_id),
+                Some(pane.as_str())
+            );
+            return;
+        }
+
         // Both attempts in the first poll fail. The next poll captures the ambiguous box.
         // Type only after that capture: the following poll must see the person's draft.
         fail_screen_captures(&pane, 2);
@@ -2138,6 +2203,7 @@ blocked_markers = ["reached the concurrent session limit"]
             Some((Some(Status::Idle), "live_prompt_box")),
             InputLine::Unknown,
             false,
+            true,
         );
         assert_eq!(unknown, AtPrompt);
         let mut wait = PromptWait::default();
@@ -2254,9 +2320,17 @@ blocked_markers = ["reached the concurrent session limit"]
                 true,
             ),
         ];
+        let dialog = Some((Some(Status::Waiting), "trust_dialog"));
+        let unreadable = crate::tmux::InputLine::Unreadable;
+        assert_eq!(readiness_of(dialog, unreadable, false, true), Waiting);
+        assert_eq!(
+            readiness_of(dialog, unreadable, false, false),
+            InputUnreadable
+        );
+        assert_eq!(readiness_of(dialog, unreadable, true, true), DeclaredBlock);
         for (detected, input_line, want, refused) in cases {
             assert_eq!(
-                readiness_of(detected, input_line, false),
+                readiness_of(detected, input_line, false, true),
                 want,
                 "{detected:?} {input_line:?}"
             );
@@ -2297,6 +2371,24 @@ blocked_markers = ["reached the concurrent session limit"]
             ("working", PaneReadiness::NotYet),
             ("plain output", PaneReadiness::NoPromptRule),
         ];
+        assert_eq!(
+            readiness_without_detector(
+                &instance,
+                Some("confirm?"),
+                crate::tmux::InputLine::Unreadable,
+                false
+            ),
+            PaneReadiness::Waiting
+        );
+        assert_eq!(
+            readiness_without_detector(
+                &instance,
+                Some("composer ready"),
+                crate::tmux::InputLine::Unreadable,
+                false
+            ),
+            PaneReadiness::InputUnreadable
+        );
         for (screen, want) in cases {
             assert_eq!(
                 readiness_without_detector(&instance, Some(screen), Empty, false),

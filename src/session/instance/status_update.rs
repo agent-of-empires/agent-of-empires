@@ -1228,7 +1228,8 @@ impl Instance {
     /// [`Self::detect_pane_now`] of `pane` and what its input box holds, both from one capture,
     /// so a frame change can't pair one screen's status with another's box, plus that capture's
     /// text so a caller can match it for anything else. A failed capture is retried once, and all
-    /// three are read from the one that succeeds. The box is read from the capture's visible
+    /// three are read from the one that succeeds. An ambiguous retry does not erase the first
+    /// failure for an input-line rule. The box is read from the capture's visible
     /// rows, as [`Self::input_line_in`] reads it: one left in the scrollback is no box.
     pub fn detect_pane_and_input_line_now(
         &self,
@@ -1247,7 +1248,9 @@ impl Instance {
         let lines = plan
             .as_ref()
             .map_or(0, |plan| plan.capture_policy().scope.lines());
-        let Some(capture) = (0..2).find_map(|_| readiness_capture(session, pane, lines)) else {
+        let first = readiness_capture(session, pane, lines);
+        let retried = first.is_none();
+        let Some(capture) = first.or_else(|| readiness_capture(session, pane, lines)) else {
             // Without a manifest, or with an integration owning it, the status never reads the
             // screen, so it is decided as usual; any other status is unreadable.
             let needs_no_screen = plan.is_none()
@@ -1283,7 +1286,14 @@ impl Instance {
         let input = if !tmux::detect::has_input_line(&self.input_line_tool()) {
             tmux::InputLine::Unknown
         } else {
-            visible.map_or(tmux::InputLine::Unreadable, |rows| self.input_line_of(rows))
+            let input =
+                visible.map_or(tmux::InputLine::Unreadable, |rows| self.input_line_of(rows));
+            // A retry can prove a draft or an empty box, but ambiguity cannot undo a failed read.
+            if retried && input == tmux::InputLine::Unknown {
+                tmux::InputLine::Unreadable
+            } else {
+                input
+            }
         };
         let dead = tmux::utils::is_pane_dead_at(pane);
         let status = self.owned_frame_status(dead).or_else(|| {
