@@ -799,6 +799,70 @@ describe("a restart of a start in progress", () => {
     expect([state.workerStopped, state.restartInFlight]).toEqual([workerStopped, restartInFlight]);
   });
 
+  it("respects a pending Native constructor until the current receipt retires it", () => {
+    const retry = run(empty(), { kind: "restart_started", epoch: 0, retriedError: "boom" });
+    const pending = currentControlSnapshot(retry, { ready: false, wakeEligible: true }, 2);
+    pending.state.establishment_revision = Array<number>(32).fill(1);
+    const stopRetry: Action = { kind: "retry_stopped", epoch: 0 };
+    const live = reducer(retry, pending);
+    expect(reducer(live, stopRetry)).toBe(live);
+    expect(reducer(reducer(retry, stopRetry), pending).workerStopped).toBe(false);
+    const retired = currentControlSnapshot(live, { ready: false, wakeEligible: false }, 3);
+    retired.state.establishment_revision = null;
+    const stopped = reducer(reducer(live, retired), stopRetry);
+    expect([stopped.workerStopped, stopped.restartInFlight]).toEqual([true, false]);
+  });
+
+  it("restores Retry from a current pending receipt while keeping stale acknowledgement epochs fenced", () => {
+    const retry = run(empty(), { kind: "restart_started", epoch: 0, retriedError: "boom" });
+    const stopped = reducer(retry, { kind: "retry_stopped", epoch: 0 });
+    const restore: Action = { kind: "retry_pending_restore", epoch: 1, retriedError: "boom" };
+    expect(reducer(stopped, restore)).toBe(stopped);
+    const pending = currentControlSnapshot(stopped, { ready: false, wakeEligible: true }, 2);
+    pending.state.establishment_revision = Array<number>(32).fill(1);
+    const live = reducer(stopped, pending);
+    const restored = reducer(live, restore);
+    expect([restored.restartInFlight, restored.retriedError, restored.restartEpoch, restored.workerStopped]).toEqual([
+      true,
+      "boom",
+      1,
+      false,
+    ]);
+    expect(reducer(restored, restarted)).toBe(restored);
+    expect(reducer(restored, { kind: "restart_failed", epoch: 0, message: "late" })).toBe(restored);
+    expect(reducer(restored, { kind: "retry_stopped", epoch: 1 })).toBe(restored);
+    const available = reducer(restored, ready(3));
+    expect(reducer(available, restore)).toBe(available);
+  });
+
+  it("retires a durable startup Retry and ignores stale acknowledgements", () => {
+    const retry = run(empty(), { kind: "restart_started", epoch: 0, retriedError: "boom" }, stop(1));
+    expect(reducer(retry, { kind: "retry_stopped", epoch: 1 })).toBe(retry);
+    const stopped = reducer(retry, { kind: "retry_stopped", epoch: 0 });
+    expect([stopped.workerStopped, stopped.restartInFlight, stopped.retriedError, stopped.restartEpoch]).toEqual([
+      true,
+      false,
+      null,
+      1,
+    ]);
+    // The durable row retires local Retry, never creates a native write or wake receipt.
+    expect(stopped.nativeSnapshotSeq).toBe(retry.nativeSnapshotSeq);
+    expect(stopped.promptWakeEligible).toBe(retry.promptWakeEligible);
+    expect(stopped.establishmentRevision).toBe(retry.establishmentRevision);
+    expect(reducer(stopped, restarted)).toBe(stopped);
+    expect(reducer(stopped, { kind: "restart_failed", epoch: 0, message: "late" })).toBe(stopped);
+    const laterError = reducer(stopped, frame(2, { AgentStartupError: { message: "new failure" } }));
+    expect(reducer(laterError, { kind: "restart_failed", epoch: 0, message: "late" })).toBe(laterError);
+    const next = reducer(stopped, { kind: "restart_started", epoch: 1, retriedError: "new failure" });
+    expect(reducer(next, { kind: "retry_stopped", epoch: 0 })).toBe(next);
+    expect(reducer(next, { kind: "restart_failed", epoch: 0, message: "late" })).toBe(next);
+    const live = reducer(next, ready(2));
+    expect(reducer(live, { kind: "retry_stopped", epoch: 1 })).toBe(live);
+    expect([live.workerStopped, live.restartInFlight]).toEqual([false, false]);
+    const ordinary = reducer(empty(), restarted);
+    expect(reducer(ordinary, { kind: "retry_stopped", epoch: 0 })).toBe(ordinary);
+  });
+
   const failed: Action = { kind: "restart_failed", epoch: 0, message: "Server returned 500." };
   it.each<[string, Action[], string | null, boolean]>([
     ["a failure after its stop keeps the stop and names the reason", [stop(1), failed], "Server returned 500.", true],

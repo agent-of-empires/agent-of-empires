@@ -14,6 +14,11 @@ vi.mock("./logger", async (importOriginal) => ({
 
 const fetchSpy = vi.fn<typeof fetch>();
 
+it("keeps a lost Stop response uncertain", async () => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
+  expect(await api.stopSessionWithReceipt("s1")).toBeNull();
+});
+
 beforeEach(() => {
   fetchSpy.mockReset();
   vi.mocked(reportError).mockClear();
@@ -593,6 +598,47 @@ const requestCases: RequestCase[] = [
     { respond: runtimeJson(session), result: { session, cursor } },
   ],
   ["POST /api/sessions/s1/stop", () => api.stopSession("s1"), { respond: json(session), result: session }],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: runtimeJson(session), result: { session, mutation: { session, cursor } } },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: json(session), result: { session, mutation: null } },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: runtimeJson({ id: "another-session" }), result: null },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    {
+      respond: new Response("unrelated body", { status: 409, headers: { "AoE-Error-Code": "lifecycle_locked" } }),
+      result: { refused: true },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: json({ error: "lifecycle_locked" }, 409), result: null },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    {
+      respond: new Response("lifecycle_locked", { status: 500, headers: { "AoE-Error-Code": "lifecycle_locked" } }),
+      result: null,
+    },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: new Response("invalid JSON", { status: 200 }), result: null },
+  ],
   [
     "POST /api/sessions/s1/start",
     () => api.startSession("s1"),
@@ -2332,4 +2378,18 @@ it("counts a delete without an answer as done while a word the Daemon keeps apar
   fetchSpy.mockRejectedValueOnce(new TypeError("network error"));
   fetchSpy.mockResolvedValueOnce(json({ words: [speechWord("ΟΔΟΣ")], hinted: 1 }));
   expect((await api.deleteSpeechWord("οδος")).ok).toBe(true);
+});
+
+describe("explicit shared recovery", () => {
+  it("uses only the server safe refusal, never raw response bodies", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response("PRIVATE_PROVIDER_BODY", { status: 500 }));
+    expect(await api.recoverSession("original", "same", "opaque")).toEqual({ ok: false, message: undefined });
+    fetchSpy.mockResolvedValueOnce(json({ message: "The recovery selection changed." }, 409));
+    expect(await api.recoverSession("original", "fresh", "opaque")).toEqual({
+      ok: false,
+      message: "The recovery selection changed.",
+    });
+    offline();
+    expect(await api.recoverSession("original", "same", "opaque")).toEqual({ ok: false });
+  });
 });

@@ -1939,8 +1939,8 @@ impl NativeResourceAuthority {
     fn original_guard(
         &self,
     ) -> anyhow::Result<(
-        crate::process::worker_registry::RegistryGuard<'_>,
         crate::session::StorageFlock,
+        crate::process::worker_registry::RegistryGuard<'_>,
     )> {
         let witness = self
             .witness
@@ -1987,9 +1987,7 @@ impl NativeResourceAuthority {
                     == owner.birth_fingerprint,
             EstablishmentRefusal::Superseded
         );
-        // Tuple fields drop in order. Keep lifecycle locked until the
-        // registry is free so a waiting reader cannot spuriously see it busy.
-        Ok((registry, native))
+        Ok((native, registry))
     }
 
     /// Guard actual tracking-state insertion too, without pretending IO began.
@@ -2002,8 +2000,7 @@ impl NativeResourceAuthority {
             NativeResourceSource::Current(start)
                 if !self.started.load(std::sync::atomic::Ordering::Acquire) =>
             {
-                let (native, registry) = start.context.try_effect_guard()?;
-                (registry, native)
+                start.context.try_effect_guard()?
             }
             _ => self.original_guard()?,
         };
@@ -2023,7 +2020,7 @@ impl NativeResourceAuthority {
             match &self.source {
                 NativeResourceSource::Original(_) => self.original_guard()?,
                 NativeResourceSource::Current(start) => match start.context.effect_guard() {
-                    Ok((native, registry)) => (registry, native),
+                    Ok(guard) => guard,
                     Err(_) if self.started.load(std::sync::atomic::Ordering::Acquire) => {
                         self.original_guard()?
                     }
@@ -2866,6 +2863,63 @@ impl Instance {
             .ok_or(EstablishmentRefusal::NoSelection)
     }
 
+    fn same_recovery_target(
+        &self,
+        storage: &Storage,
+    ) -> anyhow::Result<Option<&EstablishmentTarget>> {
+        let Some(attempt) = self
+            .acp_establishment
+            .as_ref()
+            .and_then(AcpEstablishment::attempt)
+        else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            attempt.profile == storage.profile()
+                && attempt.session_id == self.id
+                && attempt.created_at == self.created_at
+                && attempt.generation == self.lifecycle_generation
+                && attempt.context == NativeEventContext::capture(self, storage)?
+                && attempt.destination.selection_matches(self),
+            EstablishmentRefusal::Superseded
+        );
+        Ok(Some(&attempt.target))
+    }
+
+    fn same_recovery_is_unissued_new(&self) -> bool {
+        self.acp_establishment
+            .as_ref()
+            .and_then(AcpEstablishment::attempt)
+            .is_some_and(|attempt| {
+                attempt.target == EstablishmentTarget::New
+                    && (attempt.producer.is_none()
+                        || matches!(
+                            self.acp_establishment,
+                            Some(AcpEstablishment::Blocked {
+                                reason: EstablishmentBlockReason::NotIssued,
+                                ..
+                            })
+                        ))
+            })
+    }
+
+    /// The existing Same admission predicate, without arming or allocating a new attempt.
+    pub(crate) fn check_acp_recovery_same(&self, storage: &Storage) -> anyhow::Result<()> {
+        match self.same_recovery_target(storage)? {
+            Some(EstablishmentTarget::New) => {
+                anyhow::ensure!(
+                    self.same_recovery_is_unissued_new(),
+                    EstablishmentRefusal::Unresolved
+                );
+            }
+            Some(_) => {}
+            None => {
+                self.selected_acp_target()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Caller owns the native CAS. Only the absent-row factory passes `creation`.
     /// A missing legacy selection never becomes permission to create a conversation.
     pub fn arm_acp_establishment(
@@ -2943,43 +2997,14 @@ impl Instance {
         }
         let original_target =
             if recovery.is_some_and(|r| r.action == EstablishmentRecoveryAction::Same) {
-                self.acp_establishment
-                    .as_ref()
-                    .and_then(AcpEstablishment::attempt)
-                    .map(|attempt| {
-                        anyhow::ensure!(
-                            attempt.profile == storage.profile()
-                                && attempt.session_id == self.id
-                                && attempt.created_at == self.created_at
-                                && attempt.generation == self.lifecycle_generation
-                                && attempt.context == NativeEventContext::capture(self, storage)?
-                                && attempt.destination.selection_matches(self),
-                            EstablishmentRefusal::Superseded
-                        );
-                        Ok::<_, anyhow::Error>(attempt.target.clone())
-                    })
-                    .transpose()?
+                self.same_recovery_target(storage)?.cloned()
             } else {
                 None
             };
         let preimage = NativeBindingState::capture(self);
         let unissued_new = recovery.is_some_and(|recovery| {
             recovery.action == EstablishmentRecoveryAction::Same
-                && self
-                    .acp_establishment
-                    .as_ref()
-                    .and_then(AcpEstablishment::attempt)
-                    .is_some_and(|attempt| {
-                        attempt.target == EstablishmentTarget::New
-                            && (attempt.producer.is_none()
-                                || matches!(
-                                    self.acp_establishment,
-                                    Some(AcpEstablishment::Blocked {
-                                        reason: EstablishmentBlockReason::NotIssued,
-                                        ..
-                                    })
-                                ))
-                    })
+                && self.same_recovery_is_unissued_new()
         });
         let creation_new = creation
             && self.acp_session_id.is_none()

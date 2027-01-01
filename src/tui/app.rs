@@ -229,6 +229,7 @@ pub struct App {
     mosh_active: bool,
     // Actions that need the async loop, picked up after `execute_action`.
     pending_structured_view_open: Option<String>,
+    pending_operation_retry: Option<OperationRetryIntent>,
     pending_view_switch: Option<String>,
 
     pending_smart_rename: Option<String>,
@@ -533,6 +534,7 @@ impl App {
             pending_presentation: None,
             mosh_active,
             pending_structured_view_open: None,
+            pending_operation_retry: None,
             preview_mount_pending: None,
             structured_mount: None,
             structured_mount_failed: None,
@@ -1353,11 +1355,7 @@ impl App {
                             ) {
                                 let _ = self.home.clear_preview_selection();
                                 self.execute_action(action, terminal)?;
-                                if let Some(session_id) =
-                                    self.pending_structured_view_open.take()
-                                {
-                                    self.open_structured_view(&session_id).await?;
-                                }
+                                self.drain_pending_session_actions().await?;
                                 if self.should_quit {
                                     break;
                                 }
@@ -1534,13 +1532,12 @@ impl App {
                             }
                             if let Some(action) = click_action {
                                 self.execute_action(action, terminal)?;
-                                if let Some(session_id) = self.pending_structured_view_open.take() {
-                                    self.open_structured_view(&session_id).await?;
-                                }
+                                self.drain_pending_session_actions().await?;
                             }
                             // Actions stashed by dialog button clicks.
                             if let Some(action) = self.home.pending_dialog_click_action.take() {
                                 self.execute_action(action, terminal)?;
+                                self.drain_pending_session_actions().await?;
                                 if let Some(session_id) = self.pending_structured_view_open.take() {
                                     self.open_structured_view(&session_id).await?;
                                 }
@@ -1759,9 +1756,7 @@ impl App {
                 .or_else(|| self.home.take_created_attach());
             if let Some(session_id) = created_attach {
                 self.dispatch_new_session_attach(&session_id, terminal)?;
-                if let Some(sid) = self.pending_structured_view_open.take() {
-                    self.open_structured_view(&sid).await?;
-                }
+                self.drain_pending_session_actions().await?;
                 needs_full_refresh = true;
             }
 
@@ -2700,6 +2695,11 @@ impl App {
             let _ = self.home.handle_key(key, self.update_info.as_ref());
             return Ok(());
         }
+        // Hold input for a connecting mount or one still waiting for Fresh.
+        if !ctrl_c && !self.home.has_dialog() && self.hold_key_for_pending_structured_view(&key) {
+            self.pull.other_key(done_drawn);
+            return Ok(());
+        }
         // An ACTIVE embedded view owns the keyboard; a mere preview does not.
         if self
             .home
@@ -2709,12 +2709,6 @@ impl App {
         {
             self.pull.other_key(done_drawn);
             self.route_structured_event(Event::Key(key)).await;
-            return Ok(());
-        }
-        // Enter returned while the mount it asked for connects: Home would read
-        // the next keys as commands (`q` quits), so hold them for that composer.
-        if !ctrl_c && !self.home.has_dialog() && self.hold_key_for_pending_structured_view(&key) {
-            self.pull.other_key(done_drawn);
             return Ok(());
         }
         let cancels_pull = bindings::is_bound(
@@ -2818,9 +2812,7 @@ impl App {
             self.perform_view_switch(&session_id, terminal).await?;
         }
 
-        if let Some(session_id) = self.pending_structured_view_open.take() {
-            self.open_structured_view(&session_id).await?;
-        }
+        self.drain_pending_session_actions().await?;
 
         if let Some(session_id) = self.pending_smart_rename.take() {
             self.perform_smart_rename(&session_id);
@@ -2891,6 +2883,109 @@ impl App {
             Ok(()) => format!("\"{title}\" switched to the terminal view"),
             Err(e) => format!("view switch failed: {e}"),
         });
+        Ok(())
+    }
+
+    async fn submit_operation_retry(&mut self, intent: OperationRetryIntent) {
+        use crate::acp::client::{locate_daemon, HttpClient, HttpError};
+
+        let id = &intent.session_id;
+        let Some(instance) = self.home.get_instance(id) else {
+            let error = HttpError::SessionNotFound(id.clone());
+            self.report_operation_retry_error(intent, error);
+            return;
+        };
+        let structured = instance.is_structured();
+        if self.home.operation_retry_expected(id) != Some(intent.expected.as_str()) {
+            self.report_operation_retry_error(intent, HttpError::RecoveryRetryRefused);
+            return;
+        }
+
+        let client: Result<HttpClient> =
+            async { Ok(HttpClient::new(locate_daemon().await?)?) }.await;
+        let client = match client {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(?error, "Could not connect for operation Retry");
+                self.home.keep_operation_retry_draft(
+                    intent.session_id,
+                    intent.text,
+                    "Could not connect to the runtime.",
+                );
+                return;
+            }
+        };
+        let result = if structured {
+            client
+                .prompt_with_recovery(
+                    id,
+                    &intent.text,
+                    None,
+                    true,
+                    crate::daemon::PromptOrigin::Tui,
+                    Some(&intent.expected),
+                )
+                .await
+                .map(|_| ())
+        } else {
+            client
+                .send_terminal_existing(id, &intent.text, &intent.expected)
+                .await
+        };
+        match result {
+            Ok(()) => self.set_status("Explicit input submitted without revival"),
+            Err(error) => self.report_operation_retry_error(intent, error),
+        }
+    }
+
+    fn report_operation_retry_error(
+        &mut self,
+        intent: OperationRetryIntent,
+        error: crate::acp::client::HttpError,
+    ) {
+        use crate::acp::client::HttpError;
+        use crate::tui::dialogs::{InfoDialog, ScrollMode};
+
+        tracing::warn!(?error, "Operation Retry failed");
+        let (title, message) = match error {
+            HttpError::RecoveryRetryRefused => {
+                self.home.keep_operation_retry_draft(
+                    intent.session_id,
+                    intent.text,
+                    "The current recovery no longer allows Retry.",
+                );
+                return;
+            }
+            HttpError::Server { ref body, .. } if body == "input_line_unreadable" => {
+                self.home.keep_operation_retry_draft(
+                    intent.session_id,
+                    intent.text,
+                    crate::tmux::InputLine::UNREADABLE_MESSAGE,
+                );
+                return;
+            }
+            HttpError::SessionNotFound(_) => (
+                "Session Unavailable",
+                "This session is no longer available. Input (read-only copy):",
+            ),
+            _ => (
+                "Operation Retry Not Confirmed",
+                "Delivery could not be confirmed. Inspect the session before sending more input.\n\nInput with unconfirmed delivery (read-only copy):",
+            ),
+        };
+        self.home.info_dialog = Some(
+            InfoDialog::sized_to_fit(title, &format!("{message}\n\n{}", intent.text))
+                .with_scroll_mode(ScrollMode::Top),
+        );
+    }
+
+    async fn drain_pending_session_actions(&mut self) -> Result<()> {
+        if let Some(intent) = self.pending_operation_retry.take() {
+            self.submit_operation_retry(intent).await;
+        }
+        if let Some(id) = self.pending_structured_view_open.take() {
+            self.open_structured_view(&id).await?;
+        }
         Ok(())
     }
 
@@ -2973,10 +3068,18 @@ impl App {
         }
     }
 
-    /// Where pasted text goes: the active view, else the row Enter is still
-    /// connecting, else Home. Every paste path (bracketed paste and a Mosh-stripped
+    /// Where pasted text goes: the row Enter is waiting for, else the active
+    /// view, else Home. Every paste path (bracketed paste and a Mosh-stripped
     /// burst replayed as keys) routes through here.
     async fn route_pasted_text(&mut self, text: &str) {
+        if let Some(target) = self.pending_structured_owner() {
+            self.home
+                .pending_paste_for_structured_view
+                .entry(target)
+                .or_default()
+                .push_str(text);
+            return;
+        }
         if let Some(view) = self
             .home
             .structured_preview
@@ -2987,14 +3090,6 @@ impl App {
                 self.close_embedded_structured();
                 self.update_status = Some(UpdateStatus::transient(format!("structured view: {e}")));
             }
-            return;
-        }
-        if let Some(target) = self.pending_structured_owner() {
-            self.home
-                .pending_paste_for_structured_view
-                .entry(target)
-                .or_default()
-                .push_str(text);
             return;
         }
         if !self.home.hold_paste(text) {
@@ -3025,6 +3120,7 @@ impl App {
     /// view is opened again.
     fn release_structured_input(&mut self) {
         self.structured_mount_activate = None;
+        self.structured_paste_drain = None;
         if let Some(view) = self.home.structured_preview.as_mut() {
             view.deactivate();
         }
@@ -3046,11 +3142,15 @@ impl App {
         Ok(())
     }
 
-    /// The row Enter is still connecting, while it is still the selected one.
-    /// A click moves the selection before the mount is reconciled, and input
-    /// must not then be buffered for the row the user has left.
+    /// The row Enter is still connecting or waiting for Fresh, while it is
+    /// still selected. A click may move selection before reconciliation.
     fn pending_structured_owner(&mut self) -> Option<String> {
-        let target = self.structured_mount_activate.clone()?;
+        let target = self.structured_mount_activate.clone().or_else(|| {
+            self.structured_paste_drain
+                .as_ref()
+                .filter(|id| self.home.fresh_restart_in_flight.contains_key(*id))
+                .cloned()
+        })?;
         if self.home.selected_structured_session().as_deref() == Some(target.as_str()) {
             return Some(target);
         }
@@ -3058,9 +3158,8 @@ impl App {
         None
     }
 
-    /// Hold keys typed while the mount Enter asked for is still connecting, so
-    /// they reach that row's composer instead of Home's shortcuts. Returns true
-    /// when the key was consumed.
+    /// Hold keys while the mount is connecting or waiting for Fresh. Returns
+    /// true when the key was consumed.
     fn hold_key_for_pending_structured_view(&mut self, key: &KeyEvent) -> bool {
         let Some(target) = self.pending_structured_owner() else {
             return false;
@@ -3092,7 +3191,7 @@ impl App {
             // connect settles. The text stays this row's unsent draft: Home's
             // paste buffer belongs to whichever row is selected next.
             (KeyCode::Esc, _) => {
-                self.structured_mount_activate = None;
+                self.release_structured_input();
                 return false;
             }
             _ => {}
@@ -3106,9 +3205,20 @@ impl App {
         let Some(sid) = self.structured_paste_drain.as_deref() else {
             return;
         };
+        if self.home.fresh_restart_in_flight.contains_key(sid) {
+            return;
+        }
         match self.home.structured_preview.as_ref() {
-            Some(view) if view.session_id() == sid && !view.can_submit_prompt_intent() => {}
             Some(view) if view.session_id() == sid => {
+                if !view.can_submit_prompt_intent()
+                    && self
+                        .home
+                        .pending_paste_for_structured_view
+                        .get(sid)
+                        .is_some_and(|pending| !pending.has_draft())
+                {
+                    return;
+                }
                 if let Some(sid) = self.structured_paste_drain.take() {
                     self.drain_pending_paste_for_structured_view(&sid).await;
                 }
@@ -3119,30 +3229,41 @@ impl App {
 
     /// Consume the requested session's pending input only if that session mounted.
     async fn drain_pending_paste_for_structured_view(&mut self, session_id: &str) {
-        let Some(pending) = self
-            .home
-            .pending_paste_for_structured_view
-            .remove(session_id)
-        else {
-            return;
-        };
-        if self
-            .home
-            .structured_preview
-            .as_ref()
-            .is_none_or(|view| view.session_id() != session_id)
-        {
-            self.home
-                .pending_paste_for_structured_view
-                .insert(session_id.to_owned(), pending);
+        if self.home.fresh_restart_in_flight.contains_key(session_id) {
+            self.structured_paste_drain = Some(session_id.to_owned());
             return;
         }
-        let (mut unsent, mut draft) = pending.into_parts();
-        let view = self
+        let Some(view) = self
             .home
             .structured_preview
             .as_mut()
-            .expect("checked above");
+            .filter(|view| view.session_id() == session_id)
+        else {
+            return;
+        };
+        let pending_inputs = &mut self.home.pending_paste_for_structured_view;
+        if !view.can_submit_prompt_intent() {
+            let Some(pending) = pending_inputs.get_mut(session_id) else {
+                return;
+            };
+            let draft = pending.take_draft();
+            if pending.has_completed() {
+                self.structured_paste_drain = Some(session_id.to_owned());
+            } else {
+                pending_inputs.remove(session_id);
+            }
+            // Readiness gates replay, not visibility of the unsent draft.
+            if !draft.text.is_empty() {
+                let mut held = view.take_held_draft();
+                held.append(draft, "\n");
+                view.paste_draft(held).await;
+            }
+            return;
+        }
+        let Some(pending) = pending_inputs.remove(session_id) else {
+            return;
+        };
+        let (mut unsent, mut draft) = pending.into_parts();
 
         // A restored submit owns its original Enter. The later draft waits for replay.
         if view.last_submit_rejected() {
@@ -3838,6 +3959,9 @@ impl App {
                 }
                 self.start_pull(image);
             }
+            Action::RetryOperation(intent) => {
+                self.pending_operation_retry = Some(intent);
+            }
             Action::SendMessage(id, message) => {
                 let target = self.home.take_send_target();
                 if let Some(feedback) = self.home.input_preparation_feedback(&id, &target) {
@@ -4335,6 +4459,7 @@ pub enum Action {
     SpawnImagePull(String),
     /// Deferred so the loop can show "Reviving..." before `ensure_pane_ready`.
     SendMessage(String, String),
+    RetryOperation(OperationRetryIntent),
     EnterLiveSend(String),
     /// (session id, tool name indexing `Config.tools`).
     AttachToolSession(String, String),
@@ -4345,6 +4470,13 @@ pub enum Action {
     SwitchSessionView(String),
 
     SmartRenameNow(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationRetryIntent {
+    pub session_id: String,
+    pub text: String,
+    pub expected: String,
 }
 
 #[cfg(test)]
@@ -5178,6 +5310,56 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn operation_retry_preserves_refused_input_but_does_not_restore_uncertain_delivery() {
+        use crate::acp::client::HttpError;
+
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let intent = |text: &str| OperationRetryIntent {
+            session_id: id.clone(),
+            text: text.into(),
+            expected: "exact-target".into(),
+        };
+        app.report_operation_retry_error(intent("unsent"), HttpError::RecoveryRetryRefused);
+        assert!(app.home.pending_paste.is_none());
+        assert!(app.home.send_message_dialog.is_none());
+        assert_eq!(
+            app.home.operation_retry_drafts.remove(&id).as_deref(),
+            Some("unsent"),
+        );
+
+        app.report_operation_retry_error(intent("maybe sent"), HttpError::Transport);
+        assert!(!app.home.operation_retry_drafts.contains_key(&id));
+        assert!(app.home.send_message_dialog.is_none());
+        let message = app.home.info_dialog.as_ref().unwrap().message();
+        assert!(message.contains("unconfirmed delivery (read-only copy)"));
+        assert!(message.ends_with("maybe sent"));
+
+        app.report_operation_retry_error(
+            intent("session disappeared"),
+            HttpError::SessionNotFound("private-session-id".into()),
+        );
+        let message = app.home.info_dialog.as_ref().unwrap().message();
+        assert!(message.starts_with("This session is no longer available."));
+        assert!(!message.contains("private-session-id"));
+
+        app.report_operation_retry_error(
+            intent("unreadable input box"),
+            HttpError::Server {
+                status: reqwest::StatusCode::CONFLICT,
+                body: "input_line_unreadable".into(),
+            },
+        );
+        assert_eq!(
+            app.home.operation_retry_drafts.remove(&id).as_deref(),
+            Some("unreadable input box"),
+        );
+        let message = app.home.info_dialog.as_ref().unwrap().message();
+        assert!(message.contains(crate::tmux::InputLine::UNREADABLE_MESSAGE));
+        assert!(!message.contains("unconfirmed delivery"));
+    }
+
     /// Paste or dictation typed while a mount was connecting must reach the
     /// composer once that mount hands the screen over.
     #[tokio::test]
@@ -5213,6 +5395,100 @@ mod tests {
             "the buffered paste reaches the view Enter opened"
         );
         assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fresh_settlement_shows_new_draft_before_prompt_channel_is_ready() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
+        app.home.fresh_restart_in_flight.insert(
+            id.clone(),
+            (
+                receipt_rx,
+                Some(PendingStructuredInput::from_parts(
+                    Vec::new(),
+                    "old draft".into(),
+                )),
+            ),
+        );
+        let (mount_tx, mount_rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), mount_rx));
+        app.open_structured_view(&id).await.unwrap();
+        app.route_pasted_text("new submission").await;
+        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::from(KeyCode::Enter)));
+        app.route_pasted_text("new draft").await;
+        assert!(mount_tx
+            .send(Ok(EmbeddedView::offline_for_test(&id, None)))
+            .is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .unwrap()
+                .composer_text(),
+            ""
+        );
+
+        drop(receipt_tx);
+        app.home.apply_restart_results();
+        app.drain_structured_paste().await;
+
+        let view = app.home.structured_preview.as_ref().unwrap();
+        assert!(!view.can_submit_prompt_intent());
+        assert_eq!(view.composer_text(), "new draft");
+        assert!(view.submitted_prompts().is_empty());
+        assert_eq!(
+            app.home.pending_paste_for_structured_view[&id].text(),
+            "new submission",
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fresh_reply_loss_replays_only_post_request_input() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
+        app.home.fresh_restart_in_flight.insert(
+            id.clone(),
+            (
+                receipt_rx,
+                Some(PendingStructuredInput::from_parts(
+                    vec!["old submission".into()],
+                    "old draft".into(),
+                )),
+            ),
+        );
+        let (mount_tx, mount_rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), mount_rx));
+        app.open_structured_view(&id).await.unwrap();
+        app.route_pasted_text("new submission").await;
+        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::from(KeyCode::Enter)));
+
+        assert!(mount_tx.send(Ok(EmbeddedView::for_test(&id, None))).is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+        app.route_pasted_text("new draft").await;
+        assert!(app
+            .home
+            .structured_preview
+            .as_ref()
+            .unwrap()
+            .submitted_prompts()
+            .is_empty());
+
+        drop(receipt_tx);
+        app.home.apply_restart_results();
+        app.drain_structured_paste().await;
+
+        let view = app.home.structured_preview.as_ref().unwrap();
+        assert_eq!(view.submitted_prompts(), ["new submission"]);
+        // The fake daemon refuses the new submit and leaves it with the later draft.
+        assert_eq!(view.composer_text(), "new submission\nnew draft");
     }
 
     /// A click on the row, or a double-click on its pane, goes live without a pane click.

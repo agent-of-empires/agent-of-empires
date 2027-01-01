@@ -1393,7 +1393,9 @@ impl ProjectionState {
             {
                 let emissions = self.emissions.lock().expect("SDK projection lock");
                 match emissions.window.as_ref() {
-                    Some(window) if window.wire_closed => return !window.lost,
+                    Some(window) if window.wire_closed && window.wire_forwarded => {
+                        return !window.lost
+                    }
                     Some(window)
                         if !window.lost
                             && window
@@ -2396,8 +2398,7 @@ mod metadata_tests {
     use super::*;
     use crate::acp::state::BackgroundAgentStatus;
 
-    #[tokio::test]
-    async fn proxy_fallback_seals_only_an_unissued_unverified_original_attempt() {
+    fn projection_attempt(producer: uuid::Uuid) -> Arc<EstablishmentAttempt> {
         use crate::acp::establishment::{EstablishmentOrigin, EstablishmentTarget};
         use crate::acp::state::{NativeBindingState, NativeEventContext};
 
@@ -2405,8 +2406,7 @@ mod metadata_tests {
         let binding = NativeBindingState::capture(&row);
         let context: NativeEventContext =
             serde_json::from_value(serde_json::to_value([0_u8; 32]).unwrap()).unwrap();
-        let producer = uuid::Uuid::new_v4();
-        let attempt = Arc::new(EstablishmentAttempt {
+        Arc::new(EstablishmentAttempt {
             id: uuid::Uuid::new_v4().to_string().parse().unwrap(),
             profile: "default".into(),
             session_id: row.id.clone(),
@@ -2420,7 +2420,52 @@ mod metadata_tests {
             origin: EstablishmentOrigin::Fresh,
             producer: Some(producer),
             switch_source: None,
-        });
+        })
+    }
+
+    #[tokio::test]
+    async fn replay_wait_requires_forwarded_marker_after_sdk_closure() {
+        use crate::acp::establishment::NativeEstablishmentOutcome;
+        use crate::acp::runner_lifecycle::RunnerIdentity;
+
+        let attempt = projection_attempt(uuid::Uuid::new_v4());
+        let projection = ProjectionState::new(Some(Arc::clone(&attempt)));
+        let closure = NativeReplayClosure {
+            notifications: 0,
+            closed: true,
+            lost: false,
+        };
+        let marker = super::super::control_protocol::SessionReplayed {
+            attempt_id: attempt.id,
+            closure,
+            delivery: NativeReplayDelivery::original(closure),
+        };
+        assert!(projection.receipt(
+            Arc::new(NativeEstablishmentReceipt {
+                attempt,
+                owner: RunnerIdentity::unattested(1, 1),
+                outcome: NativeEstablishmentOutcome::Succeeded {
+                    session_id: "original-native".into(),
+                },
+                store: None,
+                transcript_shared_with_cli: None,
+                replay: closure,
+            }),
+            true,
+            marker.delivery,
+        ));
+        projection.close_wire(marker.attempt_id, marker.closure, marker.delivery);
+        let wait = projection.wait_wire();
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        projection.wire_forwarded(&marker);
+        assert!(wait.await);
+    }
+
+    #[tokio::test]
+    async fn proxy_fallback_seals_only_an_unissued_unverified_original_attempt() {
+        let producer = uuid::Uuid::new_v4();
+        let attempt = projection_attempt(producer);
 
         let unissued = ProjectionState::new(Some(Arc::clone(&attempt)));
         assert!(unissued.seal_unissued_proxy_failure());

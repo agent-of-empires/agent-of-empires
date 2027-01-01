@@ -21,6 +21,7 @@ import {
   type ConfigOptionDescriptor,
   type ReducedState,
   type ToolCall,
+  type SessionRecovery,
 } from "./acpTypes";
 
 const runningIds = (state: AcpState) =>
@@ -856,5 +857,106 @@ describe("current native snapshot authority", () => {
     expect(state.turnActive).toBe(false);
     expect(state.pendingApprovals).toEqual([]);
     expect(state.pendingElicitations).toEqual([]);
+  });
+});
+
+describe("current shared recovery projection", () => {
+  const recovery: SessionRecovery = {
+    reason: "operation_failed",
+    diagnostic: "Safe original failure",
+    evidence: null,
+    runtime: "acp_transport_ready",
+    work_in_progress: false,
+    uncertainty: "Delivery may be ambiguous.",
+    guidance: "Observe the same retained conversation.",
+    actions: { attach: true, retry_operation: false, restart_same: false, stop: true, fresh: false },
+    expected: "opaque-selection",
+    observe_expected: null,
+  };
+  const snapshot = (state: AcpState, seq: number, projection: Partial<ReducedState>) =>
+    applyReducedState(state, reducedState({ connection_ready: true, ...projection }), [], seq);
+
+  it("restores a cold-open diagnostic from the server, not replay or session opening", () => {
+    let state = snapshot(emptyAcpState(), 10, { recovery });
+    expect(state.recovery).toEqual(recovery);
+    expect(state.lastError).toBe(recovery.diagnostic);
+    state = ev(state, 5, { AcpSessionAssigned: { acp_session_id: "same-native-history" } });
+    expect(state.recovery).toEqual(recovery);
+    expect(state.lastError).toBe(recovery.diagnostic);
+    state = reducer(state, { kind: "user_prompt", id: "explicit-new", text: "New composition" });
+    expect(state.lastError).toBe(recovery.diagnostic);
+    expect(state.recoveryNotice?.diagnostic).toBe(recovery.diagnostic);
+  });
+
+  it("revokes missing, disconnected and newer-uncovered permissions without erasing the failure", () => {
+    const live = snapshot(emptyAcpState(), 10, { recovery });
+    for (const state of [revokeNativeAuthority(live), snapshot(live, 10, {}), ev(live, 11, "ThinkingStarted")]) {
+      expect(state.recovery).toBeNull();
+      expect(state.recoveryNotice?.diagnostic).toBe(recovery.diagnostic);
+      expect(state.lastError).toBe(recovery.diagnostic);
+    }
+    const stale = snapshot(live, 9, { recovery: { ...recovery, expected: "old" } });
+    expect(stale.recovery?.expected).toBe(recovery.expected);
+  });
+
+  it("does not let history-only recovery grant current actions or disturb Original custody", () => {
+    const historical = applyReducedState(emptyAcpState(), reducedState({ recovery }));
+    expect(historical.recovery).toBeNull();
+    expect(historical.recoveryNotice?.diagnostic).toBe(recovery.diagnostic);
+    const current = snapshot(emptyAcpState(), 10, {
+      recovery,
+      connection_ready: false,
+      original_decision_nonces: ["original-exact-nonce"],
+    });
+    expect(current.originalDecisionNonces).toEqual(["original-exact-nonce"]);
+    expect(nativeInputAvailable(current)).toBe(false);
+    expect(current.recovery?.actions.stop).toBe(true);
+  });
+
+  it("preserves current channel-loss evidence across a covered clear and retains it after disconnect", () => {
+    const loss = { source: "native", cause: "stdout_eof", phase: "established" } as const;
+    const lost: SessionRecovery = {
+      ...recovery,
+      reason: "channel_unavailable",
+      runtime: "acp_transport_closed",
+      evidence: {
+        source: "runner_completion",
+        operation: "prompt",
+        runtime: "acp_transport_closed",
+        origin: "acp_transport",
+        blocking_scope: "runtime",
+        observed_at_ms: 10,
+      },
+    };
+    let state = snapshot(emptyAcpState(), 10, {
+      connection_unavailable: loss,
+      operation_error: lost.evidence,
+      recovery: lost,
+      lifecycle_runs: [{ run_id: "current-workflow" }],
+    });
+    state = ev(state, 9, "SessionCleared");
+    expect(state.connectionUnavailable).toEqual(loss);
+    expect(state.lastErrorEvidence).toEqual(lost.evidence);
+    expect(state.recovery).toEqual(lost);
+    expect(state.lifecycleRuns.map((run) => run.runId)).toEqual(["current-workflow"]);
+    expect(nativeInputAvailable(state)).toBe(false);
+    expect(state.workerStopped).toBe(false);
+
+    state = revokeNativeAuthority(state);
+    expect(state.connectionUnavailable).toBeNull();
+    expect(state.connectionUnavailableNotice).toEqual(loss);
+    expect(state.recovery).toBeNull();
+    expect(state.recoveryNotice).toEqual(lost);
+  });
+
+  it("retires the failure only when a current superseding projection arrives, never from stale replay", () => {
+    let state = snapshot(emptyAcpState(), 10, { recovery });
+    state = snapshot(state, 11, { recovery: null });
+    expect(state.recovery).toBeNull();
+    expect(state.recoveryNotice).toBeNull();
+    expect(state.lastError).toBeNull();
+    state = ev(state, 9, { PromptRuntimeError: { message: "older failure" } });
+    expect(state.lastError).toBeNull();
+    expect(state.recoveryNotice).toBeNull();
   });
 });

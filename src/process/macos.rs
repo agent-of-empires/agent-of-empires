@@ -590,7 +590,7 @@ impl Drop for StagingVolume {
         let mut detach = Command::new("/usr/bin/hdiutil");
         detach.args(["detach", "-force"]).arg(&self.root);
         if staging_tool(&mut detach).is_ok() {
-            let _ = std::fs::remove_file(&self.image);
+            _ = std::fs::remove_file(&self.image);
         }
     }
 }
@@ -1094,7 +1094,7 @@ fn staging_tool_before(
         if matches!(child.try_wait(), Ok(Some(_))) {
             return Err(error);
         }
-        let _ = child.kill();
+        _ = child.kill();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             match child.try_wait() {
@@ -3145,8 +3145,8 @@ impl super::SleepInhibit for CaffeinateInhibitor {
 
     fn release(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            _ = child.kill();
+            _ = child.wait();
         }
     }
 
@@ -3172,7 +3172,7 @@ mod tests {
             fn drop(&mut self) {
                 // SAFETY: the unreaped leader still owns its group id.
                 unsafe { libc::killpg(self.0.id() as i32, libc::SIGKILL) };
-                let _ = self.0.wait();
+                _ = self.0.wait();
             }
         }
         let script = "sh -c 'echo $$; sleep 300 & echo $!; wait' & exec sleep 300";
@@ -3260,7 +3260,7 @@ mod tests {
             fn drop(&mut self) {
                 // SAFETY: the unreaped leader still owns its group id.
                 unsafe { libc::killpg(self.0.id() as i32, libc::SIGKILL) };
-                let _ = self.0.wait();
+                _ = self.0.wait();
             }
         }
         assert!(
@@ -3281,7 +3281,7 @@ mod tests {
         let (pid_tx, pid_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let line = std::io::BufReader::new(stdout).lines().next();
-            let _ = pid_tx.send(line);
+            _ = pid_tx.send(line);
         });
         let child = pid_rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -3409,7 +3409,7 @@ mod tests {
         impl Drop for Foreign {
             fn drop(&mut self) {
                 self.0.stdin.take();
-                let _ = self.0.wait();
+                _ = self.0.wait();
             }
         }
         for own_group in [false, true] {
@@ -3467,8 +3467,8 @@ mod tests {
                 struct Auxiliary(std::process::Child);
                 impl Drop for Auxiliary {
                     fn drop(&mut self) {
-                        let _ = self.0.kill();
-                        let _ = self.0.wait();
+                        _ = self.0.kill();
+                        _ = self.0.wait();
                     }
                 }
                 let auxiliary_identity = super::super::PrimeProcessIdentity {
@@ -3515,7 +3515,7 @@ mod tests {
             fn drop(&mut self) {
                 if let Some(handle) = self.1.take() {
                     let deadline = Instant::now() + Duration::from_secs(3);
-                    let _ = handle.signal_owned(libc::SIGKILL, deadline);
+                    _ = handle.signal_owned(libc::SIGKILL, deadline);
                     while handle.physically_exited().is_ok_and(|exited| !exited)
                         && Instant::now() < deadline
                     {
@@ -3523,8 +3523,8 @@ mod tests {
                     }
                 }
                 if let Some(mut group) = self.0.take() {
-                    let _ = group.settle(Duration::ZERO);
-                    let _ = group.reap();
+                    _ = group.settle(Duration::ZERO);
+                    _ = group.reap();
                 }
             }
         }
