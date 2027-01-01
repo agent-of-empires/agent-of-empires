@@ -465,8 +465,12 @@ mod tests {
         );
         let latest = r#"{"message":{"id":"msg_2","content":[{"type":"text","text":"c"}]}}"#;
         let in_text = &latest[..latest.len() - 6];
-        let after_text = latest.strip_suffix("]}}").unwrap();
         let last_brace = latest.strip_suffix('}').unwrap();
+        let whole = format!("{thinking}\n{latest}\n");
+        let rest_cut_off = format!("{whole}{last_brace}");
+        let rest_missing = format!("{whole}{thinking}");
+        let quoted =
+            r#"{"message":{"id":"msg_9","content":[{"type":"text","of":{"id":"msg_2"}}]}}"#;
         for (case, written, exec_fails, saved) in [
             ("missing", None, false, false),
             ("empty", Some(("sid", "")), false, false),
@@ -479,9 +483,11 @@ mod tests {
             ("without the reply", Some(("sid", earlier)), false, false),
             ("only its thinking", Some(("sid", thinking)), false, false),
             ("cut off in the text", Some(("sid", in_text)), false, false),
-            ("cut off after it", Some(("sid", after_text)), false, false),
             ("no last brace", Some(("sid", last_brace)), false, false),
-            ("saved", Some(("sid", latest)), false, true),
+            ("rest cut off", Some(("sid", &rest_cut_off)), false, false),
+            ("rest missing", Some(("sid", &rest_missing)), false, false),
+            ("another reply", Some(("sid", quoted)), false, false),
+            ("saved", Some(("sid", &whole)), false, true),
             ("exec fails", Some(("sid", latest)), true, false),
         ] {
             _ = std::fs::remove_dir_all(&config_dir);
