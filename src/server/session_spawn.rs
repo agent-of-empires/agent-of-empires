@@ -202,8 +202,10 @@ fn as_fork_of(instance: &Instance, parent: &Instance, own_workspace: bool) -> In
 }
 
 /// Gives the stored `row` what `fork` inherits from its source, keeping the MCP toggles and diff
-/// bases changed since `planned`. A diff base it replaces moves the row's own generation on.
+/// bases changed since `planned`. A diff base it replaces moves the row's own generation on, and so
+/// does a new target for a diff base update that names no repo.
 fn move_to_source(row: &mut Instance, planned: &Instance, fork: &Instance) {
+    let (before, unnamed) = (unnamed_diff_base(planned), unnamed_diff_base(row));
     let mut toggles = fork.mcp_toggles.clone();
     for key in row.mcp_toggles.keys().chain(planned.mcp_toggles.keys()) {
         let current = row.mcp_toggles.get(key);
@@ -232,6 +234,43 @@ fn move_to_source(row: &mut Instance, planned: &Instance, fork: &Instance) {
     }
     row.mcp_toggles = toggles;
     row.workspace_info = workspace;
+    let (Some(old), Some(new)) = (unnamed, unnamed_diff_base(row)) else {
+        return;
+    };
+    if old.0 == new.0 {
+        return;
+    }
+    let edited = before.as_ref() != Some(&old);
+    let (_, base, generation) = old;
+    let repo = row.workspace_info.as_mut();
+    let (slot, counter) = match repo.and_then(|info| info.repos.first_mut()) {
+        Some(repo) => (
+            &mut repo.base_branch_override,
+            &mut repo.diff_base_generation,
+        ),
+        None => (&mut row.base_branch_override, &mut row.diff_base_generation),
+    };
+    if edited {
+        *slot = base;
+    }
+    *counter = generation.saturating_add(1);
+}
+
+/// The repo, diff base and generation an update that names no repo changes, if it is accepted.
+fn unnamed_diff_base(side: &Instance) -> Option<(Option<String>, Option<String>, u64)> {
+    match side.all_repos() {
+        [] => Some((
+            None,
+            side.base_branch_override.clone(),
+            side.diff_base_generation,
+        )),
+        [repo] => Some((
+            Some(repo.name.clone()),
+            repo.base_branch_override.clone(),
+            repo.diff_base_generation,
+        )),
+        _ => None,
+    }
 }
 
 /// A CLI Terminal create with no `on_create` to run needs only an installed runtime; a pull needs it running.
@@ -959,6 +998,8 @@ pub(crate) async fn spawn_structured_session(
                             move_to_source(row, planned, &fork);
                             instance.mcp_toggles = row.mcp_toggles.clone();
                             instance.workspace_info = row.workspace_info.clone();
+                            instance.base_branch_override = row.base_branch_override.clone();
+                            instance.diff_base_generation = row.diff_base_generation;
                             Ok(())
                         })?;
                     }
@@ -1704,6 +1745,46 @@ mod tests {
         let bases = row.all_repos().iter();
         let bases = bases.map(|r| (r.base_branch_override.as_deref(), r.diff_base_generation));
         assert!(bases.eq([(Some("new"), 2), (Some("old"), 2)]));
+    }
+
+    #[test]
+    fn a_fork_that_changes_source_refuses_tokens_for_its_old_unnamed_diff_base() {
+        use crate::session::diff_base::{apply_diff_base_update, DiffBaseUpdateError};
+        let side = |repo: Option<&str>, base: Option<&str>, generation| {
+            let mut side = Instance::new("fork", "/ws");
+            let base = base.map(str::to_string);
+            if let Some(name) = repo {
+                let dir = std::path::Path::new("/ws");
+                let mut info =
+                    crate::acp::mcp_rewrite::test_support::workspace_info(dir, &[(name, dir)]);
+                info.repos[0].base_branch_override = base;
+                info.repos[0].diff_base_generation = generation;
+                side.workspace_info = Some(info);
+            } else {
+                (side.base_branch_override, side.diff_base_generation) = (base, generation);
+            }
+            side
+        };
+        for (old, new) in [
+            (None, Some("api")),
+            (Some("api"), None),
+            (Some("api"), Some("web")),
+        ] {
+            let planned = side(old, None, 0);
+            let source = new.map(|_| "release");
+            for (edit, generation, want) in [(Some("main"), 1, Some("main")), (None, 0, source)] {
+                let mut row = side(old, edit, generation);
+                move_to_source(&mut row, &planned, &side(new, source, 1));
+
+                let id = row.id.clone();
+                let (_, base, actual) = unnamed_diff_base(&row).unwrap();
+                assert_eq!(base.as_deref(), want, "{old:?} to {new:?}");
+                let stale = apply_diff_base_update(&mut [row], &id, None, None, Some(generation));
+                let expected = generation;
+                let refused = DiffBaseUpdateError::GenerationMismatch { expected, actual };
+                assert_eq!(stale, Err(refused), "{old:?} to {new:?}");
+            }
+        }
     }
 
     #[tokio::test]
