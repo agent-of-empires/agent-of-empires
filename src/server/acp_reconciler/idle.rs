@@ -950,11 +950,20 @@ mod tests {
     async fn terminal_repair_publishes_only_for_known_finished_work() {
         use crate::server::managed::with_managed;
         with_managed(|scope| Box::pin(async move {
-            for case in ["known", "late-handoff", "unknown", "fresh", "waiting", "sql"] {
+            for case in ["known", "late-handoff", "unknown", "fresh", "waiting", "sql", "no-cost", "unfinished-tool"] {
                 let mut live = managed_idle_session(scope, case).await;
                 let id = live.id().to_owned();
-                send_maintenance_usage(&live).await;
+                send_maintenance_usage(&live, case != "no-cost").await;
                 await_maintenance_usage(&mut live).await;
+                if case == "unfinished-tool" {
+                    live.native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId": live.sid, "update": {"sessionUpdate":"tool_call","toolCallId":"held","title":"Running","status":"in_progress"}
+                    }})).await;
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while !matches!(live.client.next_event().await.unwrap(), Event::ToolCallStarted { .. }) {}
+                        live.state.acp_supervisor.flush_session_events(&id).await.unwrap();
+                    }).await.unwrap();
+                }
                 if case != "fresh" { live.make_quota_due(); }
                 live.state.instances.write().await.iter_mut().find(|row| row.id == id).unwrap().status =
                     if case == "waiting" { crate::session::Status::Waiting } else { crate::session::Status::Running };
@@ -1010,7 +1019,7 @@ mod tests {
                 if repair {
                     crate::session::config::update_config(|config| config.acp.auto_stop_idle_secs = 0).unwrap();
                     for live in [&mut busy, &mut free] {
-                        send_maintenance_usage(live).await;
+                        send_maintenance_usage(live, true).await;
                         await_maintenance_usage(live).await;
                         live.make_quota_due();
                         state.instances.write().await.iter_mut().find(|row| row.id == live.id()).unwrap().status =
@@ -1020,7 +1029,7 @@ mod tests {
                 let id = busy.id().to_owned();
                 let before = state.acp_event_store.highest_seq(&id).unwrap();
                 let (gate, entered) = RevertGate::arm(&format!("{id}#sdk-usage"));
-                send_maintenance_usage(&busy).await;
+                send_maintenance_usage(&busy, true).await;
                 tokio::time::timeout(Duration::from_secs(5), entered).await.unwrap().unwrap();
 
                 tokio::time::timeout(Duration::from_secs(5), tick.run_with_rate_limit_pass_due(&state))
@@ -1046,7 +1055,7 @@ mod tests {
                         () = &mut pass => panic!("the repair did not reach writer admission"),
                     }
                     let (sdk, entered) = RevertGate::arm(&format!("{id}#sdk-usage"));
-                    send_maintenance_usage(&busy).await;
+                    send_maintenance_usage(&busy, true).await;
                     tokio::time::timeout(Duration::from_secs(5), entered).await.unwrap().unwrap();
                     probe.release();
                     tokio::time::timeout(Duration::from_secs(5), pass).await.unwrap();
@@ -1064,10 +1073,14 @@ mod tests {
         })).await;
     }
 
-    async fn send_maintenance_usage(live: &crate::server::test_support::ManagedControlSession) {
+    async fn send_maintenance_usage(
+        live: &crate::server::test_support::ManagedControlSession,
+        with_cost: bool,
+    ) {
+        let cost = with_cost.then(|| serde_json::json!({"amount":0.1,"currency":"USD"}));
         live.native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
             "sessionId":live.sid,"update":{"sessionUpdate":"usage_update","used":10,"size":100,
-                "cost":{"amount":0.1,"currency":"USD"}}
+                "cost":cost}
         }})).await;
     }
 

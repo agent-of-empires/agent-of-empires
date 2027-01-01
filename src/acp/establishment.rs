@@ -5,6 +5,11 @@ use crate::session::{Instance, Storage};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod sandbox_switch;
+pub use sandbox_switch::{
+    SandboxSwitchPhase, StagedSandboxLaunch, StagedSandboxSwitch, StagedSandboxTarget,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AttemptId(Uuid);
@@ -2550,7 +2555,7 @@ impl EstablishmentAttempt {
             }
     }
 
-    pub(super) fn is_provider_switch(&self) -> bool {
+    pub fn is_provider_switch(&self) -> bool {
         self.origin == EstablishmentOrigin::Selection
             && self.switch_source.as_ref().is_some_and(|source| {
                 source.binding.agent_provider != self.destination.agent_provider
@@ -2659,11 +2664,23 @@ impl EstablishmentAttempt {
         storage: &Storage,
         owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
     ) -> anyhow::Result<()> {
+        let staged = storage
+            .load_instances_complete()?
+            .into_iter()
+            .find(|row| row.id == self.session_id)
+            .ok_or(crate::session::SessionGone)?;
+        if let Some(stage) = &staged.staged_sandbox_switch {
+            stage.check_dispatch(&staged, storage, self, owner)?;
+        }
         storage.update_complete(|rows, _| {
             let row = rows
                 .iter_mut()
                 .find(|row| row.id == self.session_id)
                 .ok_or(crate::session::SessionGone)?;
+            anyhow::ensure!(
+                row.staged_sandbox_switch == staged.staged_sandbox_switch,
+                EstablishmentRefusal::Superseded
+            );
             row.claim_acp_dispatch(storage, self, owner)
         })
     }
@@ -2756,6 +2773,13 @@ impl Instance {
     pub fn require_resolved_acp_selection(&self) -> Result<(), EstablishmentRefusal> {
         if !self.is_structured() {
             return Ok(());
+        }
+        if self
+            .staged_sandbox_switch
+            .as_ref()
+            .is_some_and(|stage| stage.blocks_lifecycle())
+        {
+            return Err(EstablishmentRefusal::Unresolved);
         }
         if self.ready_acp_creation() {
             return Ok(());
@@ -2911,6 +2935,10 @@ impl Instance {
         recovery: Option<&EstablishmentRecovery>,
         retain_terminal_conversation: bool,
     ) -> anyhow::Result<EstablishmentAttempt> {
+        anyhow::ensure!(
+            self.staged_sandbox_switch.is_none(),
+            EstablishmentRefusal::Unresolved
+        );
         if let Some(recovery) = recovery {
             anyhow::ensure!(
                 recovery.expected.matches(self, storage)?,
@@ -3029,10 +3057,12 @@ impl Instance {
         self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
         Ok(attempt)
     }
+    /// Arm a switch to `provider` with the model its agent declares for one.
     pub fn arm_acp_provider_switch(
         &mut self,
         storage: &Storage,
         provider: &str,
+        model: Option<&str>,
     ) -> anyhow::Result<EstablishmentAttempt> {
         anyhow::ensure!(
             self.agent_provider.as_deref() != Some(provider),
@@ -3045,10 +3075,14 @@ impl Instance {
             effort: self.acp_effort.clone(),
             load_capable: self.acp_load_session_capable,
             terminal_rebind_pending: self.terminal_rebind_pending,
-            destination: None,
+            destination: Some(AgentSwitchSettings {
+                model: model.map(str::to_owned),
+                mode: self.acp_mode_id.clone(),
+                terminal_rebind_pending: self.terminal_rebind_pending,
+            }),
         });
         self.agent_provider = Some(provider.to_owned());
-        self.agent_model = Some(Self::ACP_PROVIDER_DEFAULT_MODEL.to_owned());
+        self.agent_model = model.map(str::to_owned);
         let mut attempt = self.arm_acp_establishment(storage, None)?;
         attempt.switch_source = Some(source);
         self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
@@ -3072,11 +3106,25 @@ impl Instance {
         storage: &Storage,
         expected: &EstablishmentAttempt,
     ) -> anyhow::Result<bool> {
-        if self.unissued_acp_switch() != Some(expected) {
+        let Some(current) = self.unissued_acp_switch() else {
+            return Ok(false);
+        };
+        if !current.same_source(expected)
+            || current.producer != expected.producer
+            || current.destination != expected.destination
+            || current.generation < expected.generation
+            || !current.matches_pending(self, storage)?
+        {
             return Ok(false);
         }
+        let current = current.clone();
+        let expected = &current;
         if expected.is_provider_switch() {
-            return self.restore_unissued_acp_provider_switch(storage, expected);
+            let restored = self.restore_unissued_acp_provider_switch(storage, expected)?;
+            if restored {
+                self.restore_staged_sandbox(expected, false);
+            }
+            return Ok(restored);
         }
         if !expected.matches_pending(self, storage)?
             || !expected
@@ -3087,7 +3135,11 @@ impl Instance {
         {
             return Ok(false);
         }
-        self.restore_acp_establishment_preimage(storage, expected)
+        let restored = self.restore_acp_establishment_preimage(storage, expected)?;
+        if restored {
+            self.restore_staged_sandbox(expected, false);
+        }
+        Ok(restored)
     }
 
     fn restore_unissued_acp_provider_switch(
@@ -3095,16 +3147,31 @@ impl Instance {
         storage: &Storage,
         expected: &EstablishmentAttempt,
     ) -> anyhow::Result<bool> {
-        if self.unissued_acp_switch() != Some(expected)
-            || !expected.matches_pending(self, storage)?
-            || self.agent_model.as_deref() != Some(Self::ACP_PROVIDER_DEFAULT_MODEL)
-        {
+        if self.unissued_acp_switch() != Some(expected) {
             return Ok(false);
         }
+        self.restore_acp_provider_switch(storage, expected)
+    }
+
+    /// Go back to the source provider. The caller proves the new one opened nothing.
+    fn restore_acp_provider_switch(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+    ) -> anyhow::Result<bool> {
         let source = expected
             .switch_source
             .as_ref()
             .expect("provider switch source");
+        let armed_model = source
+            .destination
+            .as_ref()
+            .map_or(Some(Self::ACP_PROVIDER_DEFAULT_MODEL), |armed| {
+                armed.model.as_deref()
+            });
+        if !expected.matches_pending(self, storage)? || self.agent_model.as_deref() != armed_model {
+            return Ok(false);
+        }
         let previous = &source.binding;
         anyhow::ensure!(
             previous
@@ -3114,6 +3181,7 @@ impl Instance {
         );
         self.agent_provider.clone_from(&previous.agent_provider);
         self.agent_model.clone_from(&source.model);
+        self.acp_load_session_capable = source.load_capable;
         self.acp_establishment = previous
             .authority
             .map(|key| AcpEstablishment::Applied { attempt_id: key.id });
@@ -3204,7 +3272,7 @@ impl Instance {
     ) -> anyhow::Result<()> {
         if expected.is_provider_switch() {
             return self
-                .restore_unissued_acp_provider_switch(storage, expected)
+                .restore_unissued_acp_switch(storage, expected)
                 .map(|_| ());
         }
         let unissued = match self.acp_establishment.as_ref() {
@@ -3402,10 +3470,8 @@ impl Instance {
         Ok(())
     }
 
-    pub(super) fn matches_restored_acp_establishment(
-        &self,
-        attempt: &EstablishmentAttempt,
-    ) -> bool {
+    /// Confirms that the exact source restored by a failed switch is still selected.
+    pub fn matches_restored_acp_establishment(&self, attempt: &EstablishmentAttempt) -> bool {
         if let Some(source) = &attempt.switch_source {
             source.binding.matches(self)
                 && self.agent_model == source.model
@@ -3418,23 +3484,34 @@ impl Instance {
         }
     }
 
+    /// The caller proved the establishment definitely failed, so a switch and a live Fresh
+    /// go back to their source. An unknown outcome must never reach this.
     pub(super) fn restore_failed_acp_establishment(
         &mut self,
         storage: &Storage,
         expected: &EstablishmentAttempt,
-        reason: EstablishmentBlockReason,
     ) -> anyhow::Result<bool> {
-        // Provider switches require the durable Unissued marker, not a later rejection.
-        if expected.is_provider_switch()
-            || (expected.is_agent_switch()
-                && !matches!(
-                    reason,
-                    EstablishmentBlockReason::Rejected | EstablishmentBlockReason::Unsupported
-                ))
-        {
-            return self.restore_unissued_acp_switch(storage, expected);
+        if expected.is_provider_switch() {
+            return self.restore_acp_provider_switch(storage, expected);
         }
         self.restore_acp_establishment_preimage(storage, expected)
+    }
+
+    pub(super) fn restore_staged_sandbox(&mut self, exact: &EstablishmentAttempt, refused: bool) {
+        if let Some(stage) = self.staged_sandbox_switch.as_mut().filter(|stage| {
+            stage.attempt.same_source(exact)
+                && stage.attempt.destination == exact.destination
+                && matches!(
+                    stage.phase,
+                    SandboxSwitchPhase::Preparing | SandboxSwitchPhase::Staged
+                )
+        }) {
+            stage.phase = if refused && stage.provider_switch_id.is_some() {
+                SandboxSwitchPhase::Refused
+            } else {
+                SandboxSwitchPhase::Restored
+            };
+        }
     }
 
     fn restore_acp_establishment_preimage(
@@ -3626,6 +3703,14 @@ impl Instance {
         {
             let postimage = receipt.postimage(destination)?;
             anyhow::ensure!(
+                self.unsaved_container.is_none()
+                    && self.staged_sandbox_switch.as_ref().is_none_or(|stage| {
+                        stage.attempt.as_ref() == receipt.attempt.as_ref()
+                            && stage.matches_saved_pair(self)
+                    }),
+                EstablishmentRefusal::Unconfirmed
+            );
+            anyhow::ensure!(
                 postimage.matches(self, storage)?,
                 EstablishmentRefusal::Superseded
             );
@@ -3645,6 +3730,28 @@ impl Instance {
             EstablishmentRefusal::Superseded
         );
         let postimage = receipt.postimage(destination)?;
+        if self.is_sandboxed() && (expected.is_provider_switch() || expected.is_agent_switch()) {
+            let stage = self
+                .staged_sandbox_switch
+                .as_ref()
+                .ok_or(EstablishmentRefusal::Unconfirmed)?;
+            stage.ready_for_receipt(self, storage, receipt)?;
+            let target = stage.target()?;
+            self.sandbox_info = Some(target.info.clone());
+            self.sandbox_pin = Some(target.pin.clone());
+            self.unsaved_container = None;
+            if stage.has_replaced_guest() {
+                self.staged_sandbox_switch
+                    .as_mut()
+                    .expect("checked stage")
+                    .phase = SandboxSwitchPhase::Committed;
+            } else {
+                self.staged_sandbox_switch = None;
+            }
+        }
+        if expected.is_agent_switch() {
+            self.acp_model_config.clear();
+        }
         let choice = &postimage.choice.choice;
         self.acp_session_id = postimage.choice.acp_session_id.clone();
         self.fork_pending = None;
@@ -3806,8 +3913,16 @@ mod tests {
             .release_unissued_acp_agent_switch(&storage, &bound, producer)
             .unwrap();
         assert!(!issued
-            .restore_failed_acp_establishment(&storage, &bound, EstablishmentBlockReason::NotIssued)
+            .restore_unissued_acp_switch(&storage, &bound)
             .unwrap());
+        let mut refused = issued.clone();
+        assert!(refused
+            .restore_failed_acp_establishment(&storage, &bound)
+            .unwrap());
+        assert!(expected.matches(&refused, &storage).unwrap());
+        issued
+            .block_acp_establishment(&storage, &bound, EstablishmentBlockReason::OutcomeUnknown)
+            .unwrap();
         assert_eq!(issued.agent_name.as_deref(), Some("codex"));
         assert!(issued.require_resolved_acp_selection().is_err());
 
@@ -3816,6 +3931,53 @@ mod tests {
         assert!(expected.matches(&row, &storage).unwrap());
         assert_eq!(row.agent_model.as_deref(), Some("source-model"));
         assert_eq!(row.acp_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn provider_switch_restores_a_definite_refusal_but_blocks_an_unknown_outcome() {
+        use super::*;
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut row = Instance::new("provider-switch-source", home.path().to_str().unwrap());
+        row.runtime = crate::session::View::Structured;
+        row.status = crate::session::Status::Idle;
+        row.agent_name = Some("claude".into());
+        row.agent_provider = Some("vertex".into());
+        row.agent_model = Some("source-model".into());
+        row.acp_load_session_capable = Some(true);
+        row.acp_session_id = Some("source-session".into());
+        row.resume_intent = crate::session::ResumeIntent::Use("source-session".into());
+        row.acp_establishment = Some(AcpEstablishment::Applied {
+            attempt_id: AttemptId(Uuid::new_v4()),
+        });
+        let source = row.clone();
+        let expected = EstablishmentExpected::capture(&row, &storage).unwrap();
+        let attempt = row
+            .arm_acp_provider_switch(&storage, "api", Some("destination-model"))
+            .unwrap();
+        let bound = row
+            .bind_acp_producer(&storage, &attempt, Uuid::new_v4())
+            .unwrap();
+        row.claim_acp_dispatch(&storage, &bound, None).unwrap();
+        assert!(!row
+            .restore_unissued_acp_provider_switch(&storage, &bound)
+            .unwrap());
+        let mut refused = row.clone();
+        assert!(refused
+            .restore_failed_acp_establishment(&storage, &bound)
+            .unwrap());
+        assert!(expected.matches(&refused, &storage).unwrap());
+        assert_eq!(refused.agent_model, source.agent_model);
+        assert_eq!(
+            refused.acp_load_session_capable,
+            source.acp_load_session_capable
+        );
+        row.block_acp_establishment(&storage, &bound, EstablishmentBlockReason::OutcomeUnknown)
+            .unwrap();
+        assert_eq!(row.agent_provider.as_deref(), Some("api"));
+        assert_eq!(row.agent_model.as_deref(), Some("destination-model"));
+        assert!(row.require_resolved_acp_selection().is_err());
     }
 
     #[test]
@@ -3859,20 +4021,12 @@ mod tests {
         let mut superseded = row.clone();
         superseded.lifecycle_generation += 1;
         assert!(superseded
-            .restore_failed_acp_establishment(
-                &storage,
-                &attempt,
-                EstablishmentBlockReason::Rejected
-            )
+            .restore_failed_acp_establishment(&storage, &attempt)
             .is_err());
         assert!(superseded.acp_session_id.is_none());
 
         assert!(row
-            .restore_failed_acp_establishment(
-                &storage,
-                &attempt,
-                EstablishmentBlockReason::Rejected
-            )
+            .restore_failed_acp_establishment(&storage, &attempt)
             .unwrap());
         assert!(expected.matches(&row, &storage).unwrap());
     }

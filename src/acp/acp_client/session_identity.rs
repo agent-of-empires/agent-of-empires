@@ -82,6 +82,9 @@ pub(super) struct IngressAuth {
 // transcript, within the adapter's trust domain.
 pub(super) const ADAPTER_FRAMES_SHED_METHOD: &str = "_aoe/adapter_frames_shed";
 
+/// Private SDK transport marker; never accepted from the adapter control lane.
+pub(super) const PROMPT_STARTED_METHOD: &str = "_aoe/provider_prompt_started";
+
 /// Every agent-side notification the connection admits, on one handler.
 ///
 /// The SDK renders its whole handler chain per inbound message
@@ -97,6 +100,7 @@ pub(super) enum SessionIngressNotification {
     Replayed(SessionReplayed),
     /// Daemon-minted barrier committing a local or adopted prompt outcome.
     PromptCompleted(PromptCompletedMarker),
+    PromptStarted(crate::acp::provider_switch::PromptCandidate),
     NativeLost(NativeChannelLostMarker),
     Autonomous(
         crate::acp::control_protocol::NativeAutonomousPhase,
@@ -128,6 +132,7 @@ impl JsonRpcMessage for SessionIngressNotification {
             || crate::acp::control_protocol::NativeAutonomousPhase::from_method(method).is_some()
             || method == crate::acp::control_protocol::NATIVE_AUTONOMOUS_SNAPSHOT_METHOD
             || method == ADAPTER_FRAMES_SHED_METHOD
+            || method == PROMPT_STARTED_METHOD
     }
 
     fn method(&self) -> &str {
@@ -135,6 +140,7 @@ impl JsonRpcMessage for SessionIngressNotification {
             Self::Update(_) => "session/update",
             Self::Replayed(marker) => marker.method(),
             Self::PromptCompleted(marker) => marker.method(),
+            Self::PromptStarted(_) => PROMPT_STARTED_METHOD,
             Self::NativeLost(marker) => marker.method(),
             Self::AuthStatus(_) => AUTH_STATUS_UPDATE_METHOD,
             Self::Autonomous(phase, _) => phase.method(),
@@ -150,6 +156,7 @@ impl JsonRpcMessage for SessionIngressNotification {
             Self::Update(params) => UntypedMessage::new(self.method(), params),
             Self::Replayed(marker) => marker.to_untyped_message(),
             Self::PromptCompleted(marker) => marker.to_untyped_message(),
+            Self::PromptStarted(candidate) => UntypedMessage::new(self.method(), candidate),
             Self::NativeLost(marker) => marker.to_untyped_message(),
             Self::AuthStatus(params) => UntypedMessage::new(self.method(), params),
             Self::Autonomous(_, params) => UntypedMessage::new(self.method(), params),
@@ -173,6 +180,9 @@ impl JsonRpcMessage for SessionIngressNotification {
             return Ok(Self::PromptCompleted(PromptCompletedMarker::parse_message(
                 method, params,
             )?));
+        }
+        if method == PROMPT_STARTED_METHOD {
+            return Ok(Self::PromptStarted(serde_json::from_value(params.clone())?));
         }
         if NativeChannelLostMarker::matches_method(method) {
             return Ok(Self::NativeLost(NativeChannelLostMarker::parse_message(
@@ -1181,6 +1191,7 @@ impl SessionIngress {
             }
             crate::acp::control_protocol::NativeAutonomousPhase::Ended => {
                 crate::acp::state::Event::Stopped {
+                    prompt_response: None,
                     initiator: None,
                     reason: match notification.stop_reason.as_deref() {
                         Some("end_turn") => "agent_idle".into(),

@@ -67,7 +67,7 @@ pub(crate) struct NativeRuntime {
 const PROJECTION_SAFETY_NET: Duration = Duration::from_secs(30);
 
 /// What `project_sessions` reads that changes without waking the publisher.
-/// The rest (disk config, wall-clock expiry) is covered by [`PROJECTION_SAFETY_NET`].
+/// Watcher failures and wall-clock expiry are covered by [`PROJECTION_SAFETY_NET`].
 #[derive(Clone, PartialEq)]
 struct ProjectionInputs {
     generation: u64,
@@ -586,6 +586,14 @@ impl NativeRuntime {
         self.wake.notify_one();
     }
 
+    /// Whether a publish was requested since the last call, consuming the request.
+    #[cfg(test)]
+    pub(crate) async fn take_publish_request(&self) -> bool {
+        tokio::time::timeout(Duration::ZERO, self.wake.notified())
+            .await
+            .is_ok()
+    }
+
     pub(super) async fn wait_for_terminal_subscriber(&self) {
         self.terminal_wake.notified().await;
     }
@@ -991,7 +999,18 @@ async fn follow_runtime(mut socket: WebSocket, state: Arc<AppState>, local: Opti
 }
 
 pub(crate) async fn publish_loop(state: Arc<AppState>) {
+    // Keep ownership here: shutdown drops subscriptions and aborts their receivers.
+    let (config_changes, mut changed_configs) = tokio::sync::mpsc::channel(1);
+    let mut config_receivers = tokio::task::JoinSet::new();
+    let mut config_watches = HashMap::new();
     loop {
+        reconcile_config_watches(
+            &state,
+            &config_changes,
+            &mut config_receivers,
+            &mut config_watches,
+        )
+        .await;
         let period = if state.runtime.has_subscribers() {
             Duration::from_millis(500)
         } else {
@@ -1001,6 +1020,7 @@ pub(crate) async fn publish_loop(state: Arc<AppState>) {
             _ = state.shutdown.cancelled() => break,
             _ = tokio::time::sleep(period) => false,
             _ = state.runtime.wake.notified() => true,
+            Some(()) = changed_configs.recv() => true,
         };
         let since = if woken {
             let requested = state
@@ -1023,6 +1043,101 @@ pub(crate) async fn publish_loop(state: Arc<AppState>) {
         };
         if let Err(error) = state.runtime.publish_after(&state, since).await {
             tracing::error!(target: "server.runtime", %error, "runtime publication failed");
+        }
+    }
+}
+
+/// Watch the resolver's actual sources, not session paths (linked worktrees
+/// share the main repository). Parent watches notice config-directory creation
+/// and replacement; child watches notice file edits and atomic renames.
+async fn reconcile_config_watches(
+    state: &AppState,
+    changes: &tokio::sync::mpsc::Sender<()>,
+    receivers: &mut tokio::task::JoinSet<()>,
+    watches: &mut HashMap<
+        std::path::PathBuf,
+        (
+            crate::file_watch::WatchIdentity,
+            crate::file_watch::SubscriptionHandle,
+            tokio::task::AbortHandle,
+        ),
+    >,
+) {
+    use crate::file_watch::{capture_watch_identity, FileMatcher, WatchSpec};
+    let projects: std::collections::HashSet<_> = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .map(|instance| instance.project_path.clone())
+        .collect();
+    let sources: std::collections::HashSet<_> = state
+        .session_cfg_store
+        .lock()
+        .await
+        .watch_sources
+        .iter()
+        .filter(|(project, _)| projects.contains(*project))
+        .map(|(_, source)| source.clone())
+        .collect();
+    let mut desired = HashMap::new();
+    for project in projects.iter().filter(|project| !project.is_empty()) {
+        let project = std::fs::canonicalize(project).unwrap_or_else(|_| project.as_str().into());
+        desired.insert(project.clone(), vec![project.join(".git")]);
+    }
+    for source in sources {
+        let source = std::fs::canonicalize(&source).unwrap_or(source);
+        desired.insert(
+            source.clone(),
+            vec![
+                source.join(".agent-of-empires"),
+                source.join(".aoe"),
+                source.join(".git"),
+            ],
+        );
+        for name in [".agent-of-empires", ".aoe"] {
+            let dir = source.join(name);
+            desired.insert(dir.clone(), vec![dir.join("config.toml")]);
+        }
+    }
+    watches.retain(|dir, (identity, _, receiver)| {
+        let retain = desired.contains_key(dir)
+            && capture_watch_identity(dir).is_ok_and(|current| current == *identity);
+        if !retain {
+            receiver.abort();
+        }
+        retain
+    });
+    // Reap completed receivers without waiting on active subscriptions.
+    while receivers.try_join_next().is_some() {}
+    for (dir, paths) in desired {
+        if watches.contains_key(&dir) {
+            continue;
+        }
+        let Ok(identity) = capture_watch_identity(&dir) else {
+            continue;
+        };
+        let spec = WatchSpec {
+            dir: dir.clone(),
+            matcher: FileMatcher::AnyOf(paths),
+            debounce: None,
+        };
+        match state.file_watch.subscribe_channel_deferred(spec, 1) {
+            Ok((mut events, subscription)) => {
+                let changes = changes.clone();
+                let receiver = receivers.spawn(async move {
+                    while events.recv().await.is_some() {
+                        // Full means another event already scheduled a projection.
+                        _ = changes.try_send(());
+                    }
+                });
+                watches.insert(dir, (identity, subscription, receiver));
+                // Close the read/install gap, including a new config directory.
+                state.runtime.request_publish();
+            }
+            Err(error) => {
+                tracing::warn!(target: "server.runtime", %error, "repository config watch unavailable; using projection safety net");
+            }
         }
     }
 }
@@ -1064,6 +1179,136 @@ mod tests {
                 return serde_json::from_str(&text).unwrap();
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn repository_config_events_republish_provider_rows() -> anyhow::Result<()> {
+        use crate::file_watch::test_support::{
+            dispatch_barrier, manual_filewatch_dispatching, notify_local_change,
+        };
+        let _home = crate::session::test_support::isolate_app_dir();
+        // Canonical metadata refuses an empty profile catalogue.
+        crate::session::get_profile_dir("default")?;
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("wrapper".into(), "work-wrapper".into());
+            config
+                .session
+                .agent_acp_cmd
+                .insert("wrapper".into(), " ".into());
+        })?;
+        let repo = tempfile::tempdir()?;
+        // The removed directory cannot be canonicalized at dispatch time.
+        let repo_root = repo.path().canonicalize()?;
+        let config_dir = repo_root.join(".agent-of-empires");
+        let legacy_dir = repo_root.join(".aoe");
+        std::fs::create_dir(&legacy_dir)?;
+        std::fs::write(
+            legacy_dir.join("config.toml"),
+            "[session.agent_detect_as]\nwrapper = \"claude\"\n",
+        )?;
+        let mut row = crate::session::Instance::new("routed", repo_root.to_str().unwrap());
+        row.source_profile = "default".into();
+        row.tool = "wrapper".into();
+        row.runtime = crate::session::View::Structured;
+        let linked = tempfile::tempdir()?;
+        let linked_root = linked.path().canonicalize()?;
+        let gitdir = repo_root.join(".git/worktrees/linked");
+        let gitfile = linked_root.join(".git");
+        std::fs::create_dir_all(&gitdir)?;
+        std::fs::write(&gitfile, format!("gitdir: {}\n", gitdir.display()))?;
+        // The worktree admin directory must vouch for the linked checkout.
+        std::fs::write(gitdir.join("gitdir"), format!("{}\n", gitfile.display()))?;
+        let mut linked_row = row.clone();
+        linked_row.id = uuid::Uuid::new_v4().to_string();
+        linked_row.project_path = linked_root.to_str().unwrap().into();
+        let (filewatch, backend) = manual_filewatch_dispatching();
+        let state = crate::server::test_support::build_test_app_state_configured(
+            vec![row, linked_row],
+            |state| crate::server::test_support::replace_file_watch(state, filewatch.clone()),
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let initial = state.runtime.publish(&state).await?;
+        let [main, linked] = initial.value.contents.sessions.as_slice() else {
+            panic!("expected a row for both checkouts");
+        };
+        let inherited = main.acp_providers.clone();
+        assert!(!inherited.is_empty());
+        assert_eq!(linked.acp_providers, inherited);
+        let mut snapshots = state.runtime.subscribe_snapshots();
+        let _shutdown = state.shutdown.clone().drop_guard();
+        let publisher = tokio::spawn(publish_loop(state.clone()));
+        // Source, linked-worktree metadata, and the legacy directory are live
+        // before any mutation; no kernel delivery timing is involved.
+        let installed: std::collections::HashSet<_> =
+            (0..3).map(|_| backend.complete_watch(Ok(()))).collect();
+        assert_eq!(
+            installed,
+            std::collections::HashSet::from([repo_root, linked_root, legacy_dir.clone()])
+        );
+        for (case, expected) in [("create", false), ("replace", true), ("remove", false)] {
+            match case {
+                "create" => {
+                    std::fs::create_dir(&config_dir)?;
+                    std::fs::write(
+                        config_dir.join("config.toml"),
+                        "[session.agent_detect_as]\nwrapper = \"codex\"\n",
+                    )?;
+                    notify_local_change(&filewatch, &config_dir);
+                }
+                "replace" => {
+                    let replacement = config_dir.join("replacement");
+                    std::fs::write(
+                        &replacement,
+                        "[session.agent_detect_as]\nwrapper = \"claude\"\n",
+                    )?;
+                    std::fs::rename(replacement, config_dir.join("config.toml"))?;
+                    notify_local_change(&filewatch, &config_dir.join("config.toml"));
+                }
+                _ => {
+                    std::fs::write(
+                        legacy_dir.join("config.toml"),
+                        "[session.agent_detect_as]\nwrapper = \"codex\"\n",
+                    )?;
+                    std::fs::remove_dir_all(&config_dir)?;
+                    notify_local_change(&filewatch, &config_dir);
+                }
+            }
+            dispatch_barrier(&filewatch).await;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let matches = snapshots
+                        .borrow_and_update()
+                        .as_ref()
+                        .is_some_and(|snapshot| {
+                            let rows = &snapshot.value.contents.sessions;
+                            rows.len() == 2
+                                && rows.iter().all(|row| {
+                                    if expected {
+                                        row.acp_providers == inherited
+                                    } else {
+                                        row.acp_providers.is_empty()
+                                    }
+                                })
+                        });
+                    if matches {
+                        break;
+                    }
+                    snapshots.changed().await.unwrap();
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("no updated provider rows after config {case}"))?;
+            if case == "create" {
+                assert_eq!(backend.complete_watch(Ok(())), config_dir);
+            }
+        }
+        state.shutdown.cancel();
+        publisher.await?;
+        Ok(())
     }
 
     #[tokio::test]

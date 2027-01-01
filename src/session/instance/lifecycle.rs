@@ -94,7 +94,8 @@ impl Instance {
                     .is_some_and(crate::process::reservation_owner_is_gone))
     }
 
-    fn next_available_lifecycle_generation(
+    /// The generation an operation would take, or why none may start now.
+    pub fn next_available_lifecycle_generation(
         &self,
         ttl: crate::time::Duration,
         now: Timestamp,
@@ -129,6 +130,9 @@ impl Instance {
         ttl: crate::time::Duration,
         now: Timestamp,
     ) -> Result<u64, LifecycleReservationError> {
+        if operation != LifecycleOperation::Stop && self.staged_sandbox_switch.is_some() {
+            return Err(LifecycleReservationError::Busy(LifecycleOperation::Launch));
+        }
         if operation == LifecycleOperation::Capture && self.has_unresolved_acp_establishment() {
             return Err(LifecycleReservationError::Superseded);
         }

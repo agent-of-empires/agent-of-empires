@@ -160,6 +160,17 @@ pub(crate) fn instance() -> Value {
         "suggestion": {"provider_id": "p", "id": "i", "profile": "default", "source_url": "https://github.com/o/r/pull/42"},
     });
     row["launched_startup_turns"] = json!({"command": ["a"], "extra_args": ["b"]});
+    let sandbox_info = json!({
+        "enabled": true,
+        "container_id": "cid",
+        "image": "ubuntu",
+        "container_name": "aoe-c",
+        "extra_env": ["A=1"],
+        "custom_instruction": "careful",
+        "container_workdir": "/w",
+        "before_start_hook_env": ["B"],
+        "provider": "docker",
+    });
     let rest = json!({
         "created_from": "dashboard",
         "unused_reset_at": when,
@@ -222,18 +233,9 @@ pub(crate) fn instance() -> Value {
             "created_at": when,
             "cleanup_on_delete": false,
         },
-        "sandbox_info": {
-            "enabled": true,
-            "container_id": "cid",
-            "image": "ubuntu",
-            "container_name": "aoe-c",
-            "extra_env": ["A=1"],
-            "custom_instruction": "careful",
-            "container_workdir": "/w",
-            "before_start_hook_env": ["B"],
-            "provider": "docker",
-        },
+        "sandbox_info": sandbox_info,
         "sandbox_pin": {"runtime": crate::containers::persisted_sample(), "container_id": "cid"},
+        "unsaved_container": "s",
         "sandbox_store_generation": 200_u8,
         "sandbox_store_transition_paths": [{"source": "/a", "destination": "/b"}],
         "sandbox_content_policy": 200_u8,
@@ -287,6 +289,54 @@ pub(crate) fn instance() -> Value {
         "resume_probe_failed_sid": "sid",
         "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
     });
+    let switch_choice = json!({
+        "choice": state,
+        "acp_session_id": "acp",
+        "fork_pending": "parent",
+        "import_pending": true,
+        "project_path": "/work",
+        "agent_name": "claude",
+        "agent_provider": "vertex",
+        "authority": {"id": "00000000-0000-4000-8000-000000000001", "phase": "pending"},
+        "sandboxed": true,
+    });
+    let switch_runtime = crate::containers::persisted_sample();
+    let switch_proof = json!({"Docker": {"id": "engine"}});
+    let switch_guest = json!({
+        "name": "aoe-c", "id": "a".repeat(64), "switch_label": "s",
+        "engine": switch_proof, "apple_route": null, "incarnation": null,
+    });
+    row.as_object_mut().unwrap().insert("staged_sandbox_switch".into(), json!({
+        "attempt": {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "profile": "default", "session_id": "s", "created_at": when,
+            "source_context": vec![0_u8; 32], "context": vec![0_u8; 32],
+            "generation": 5_000_000_000_u64,
+            "preimage": switch_choice, "destination": switch_choice,
+            "target": {"operation": "load", "session_id": "acp", "import": false},
+            "origin": {"kind": "selection"},
+            "producer": "00000000-0000-4000-8000-000000000002",
+            "switch_source": {
+                "binding": switch_choice, "model": "opus", "mode": "mode", "effort": "high",
+                "load_capable": true, "terminal_rebind_pending": false,
+                "destination": {"model": "opus", "mode": "mode", "terminal_rebind_pending": false},
+            },
+        },
+        "label": "s",
+        "runtime": {"snapshot": switch_runtime, "proof": switch_proof},
+        "prior_pin": {"runtime": switch_runtime, "container_id": "cid"},
+        "predecessor": switch_guest,
+        "target": {
+            "guest": switch_guest, "info": sandbox_info,
+            "pin": {"runtime": switch_runtime, "container_id": "cid"},
+            "launch": {"owner": {
+                "pid": 42, "generation": 5_000_000_000_u64,
+                "birth_fingerprint": {"boot": vec![0_u8; 32], "process": vec![0_u8; 32]},
+            }, "store": binding, "scope": {"state": "unscoped"}, "prime": {"state": "not_prime"}},
+        },
+        "provider_switch_id": "00000000-0000-4000-8000-000000000003",
+        "phase": "staged",
+    }));
     let rest3 = json!({
         "mcp_links": ["peer"],
         "notify_on_waiting": true,

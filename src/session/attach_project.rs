@@ -444,6 +444,10 @@ pub fn plan(
     on_existing: ExistingBranch,
 ) -> Result<AttachPlan> {
     anyhow::ensure!(
+        instance.staged_sandbox_switch.is_none(),
+        super::LifecycleReservationError::Busy(super::LifecycleOperation::Launch)
+    );
+    anyhow::ensure!(
         instance.pending_attach_move.is_none(),
         "the previous project attachment is awaiting checkout recovery"
     );
@@ -2225,7 +2229,7 @@ pub fn resume_after_conversion(
                         super::ResumeLaunchOptions {
                             resume_policy: super::ResumeAttemptPolicy::Automatic,
                             restart: true,
-                            discard_sandbox_container: false,
+                            old_container: crate::session::OldContainer::Keep,
                             conversation_carry: None,
                         },
                     )

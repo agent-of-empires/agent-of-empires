@@ -391,7 +391,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 .map_err(|_| crate::acp::establishment::EstablishmentRefusal::Unconfirmed)?;
             let applied = match settled {
                 EstablishmentResolution::Applied(postimage) => postimage,
-                EstablishmentResolution::Blocked => {
+                EstablishmentResolution::Blocked | EstablishmentResolution::Restored => {
                     if lease.defers_rate_limit_rejection() {
                         if let Some(rejection) = client.original_establishment_rejection(attempt_id)
                         {
@@ -467,8 +467,22 @@ impl<S: BroadcastSink> Supervisor<S> {
         original: &str,
         attachments: &[AttachmentBlob],
     ) -> Result<(), SupervisorError> {
+        self.send_prompt_observing(session_id, text, original, attachments, None)
+            .await
+    }
+
+    pub async fn send_prompt_observing(
+        &self,
+        session_id: &str,
+        text: &str,
+        original: &str,
+        attachments: &[AttachmentBlob],
+        validation_origin: Option<crate::acp::provider_switch::PromptValidationOrigin>,
+    ) -> Result<(), SupervisorError> {
         let client = self.ready_client(session_id).await?;
-        client.send_prompt_as(text, original, attachments).await?;
+        client
+            .send_prompt_observing(text, original, attachments, validation_origin)
+            .await?;
         Ok(())
     }
 
@@ -811,6 +825,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             crate::acp::event_sender::AcpEventData::from_host(Event::Stopped {
                 reason: "user_stopped".into(),
                 initiator: None,
+                prompt_response: None,
             }),
         )
         .1
@@ -876,6 +891,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             Event::Stopped {
                 reason: "user_forced".into(),
                 initiator: None,
+                prompt_response: None,
             },
         );
     }

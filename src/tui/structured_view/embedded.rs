@@ -1651,6 +1651,7 @@ mod retained_tests {
                     &Event::Stopped {
                         reason: "teardown complete".into(),
                         initiator: None,
+                        prompt_response: None,
                     },
                     crate::time::Timestamp::now().as_millis(),
                 )
@@ -1906,6 +1907,7 @@ mod retained_tests {
                         &Event::Stopped {
                             reason: "done".into(),
                             initiator: None,
+                            prompt_response: None,
                         },
                         &crate::acp::event_sender::EventMetadata::history(),
                     )

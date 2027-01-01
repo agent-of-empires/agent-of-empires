@@ -148,6 +148,79 @@ describe("StructuredView feed-only surface", () => {
   });
 });
 
+it("shows provider confirmation and unconfirmed status without blocking the composer or duplicating the reset warning", () => {
+  const pending = {
+    version: 1,
+    switch_id: "switch-1",
+    session_id: "s1",
+    provider: "vertex",
+    revision: 3,
+    state: "pending",
+    committed: true,
+    context_reset: null,
+    reason: "awaiting_prompt",
+    validation: null,
+    successor_switch_id: null,
+  } as const;
+  const props = { ...baseProps, acpWorkerState: "running" as const, startedBefore: true };
+  onTestFinished(() => {
+    cleanup();
+    sessionState = undefined;
+    localStorage.removeItem("acp:draft:s1");
+  });
+  sendPrompt.mockClear();
+  sessionState = { ...emptyAcpState(), sessionAssigned: true, providerSwitchOutcome: pending };
+  const view = render(<StructuredView {...props} />);
+  const input = view.container.querySelector<HTMLTextAreaElement>('textarea[name="input"]')!;
+  input.focus();
+  fireEvent.change(input, { target: { value: "A draft" } });
+  expect(screen.getByText(/Waiting for a message to confirm conversation access/)).toBeTruthy();
+  expect(input.disabled).toBe(false);
+  expect(document.activeElement).toBe(input);
+  expect(sendPrompt).not.toHaveBeenCalled();
+
+  sessionState = {
+    ...sessionState,
+    providerSwitchOutcome: { ...pending, revision: 4, state: "interrupted", reason: "session_stopped" },
+  };
+  view.rerender(<StructuredView {...props} />);
+  expect(screen.getByText(/Conversation access is unconfirmed/)).toBeTruthy();
+  expect(screen.queryByText(/Agent lost its prior model context/)).toBeNull();
+
+  sessionState = {
+    ...sessionState,
+    providerSwitchOutcome: { ...pending, revision: 4, state: "refused", reason: "resumed_session_refused" },
+  };
+  view.rerender(<StructuredView {...props} />);
+  expect(screen.getByTestId("provider-switch-status").textContent).toMatch(/refused.*Switch back/);
+
+  sessionState = {
+    ...sessionState,
+    providerSwitchOutcome: {
+      ...pending,
+      revision: 5,
+      state: "reset",
+      reason: "resumed_session_refused",
+      context_reset: true,
+    },
+    contextPrimerAvailable: { resetSeq: 80, reason: "resumed session refused" },
+    activity: [
+      {
+        id: "reset-80",
+        kind: "context_reset",
+        text: "Previous conversation could not be resumed",
+        at: "2026-01-01T00:00:00Z",
+      },
+    ],
+  };
+  view.rerender(<StructuredView {...props} />);
+  expect(screen.getAllByText(/Agent lost its prior model context/)).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Resume with prior context" })).toBeTruthy();
+  expect(screen.getByTestId("provider-switch-status").textContent).toBe("");
+  expect(input.value).toBe("A draft");
+  expect(document.activeElement).toBe(input);
+});
+
 it("prefills the replacement composer after a rate-limit handoff without sending", async () => {
   const agent = (name: string) => ({
     name,

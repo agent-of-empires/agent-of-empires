@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::container_interface::{
-    ContainerConfig, InspectedContainer, InspectedMount, VolumeMount,
+    ContainerConfig, CreatedFor, ImageOf, InspectedContainer, InspectedMount, ProviderSources,
+    VolumeMount, RECREATE,
 };
 use super::error::{DockerError, Result};
+use super::fresh_inputs::{self, FreshImage, HostFiles, MountSource, Mounted};
 use super::image_pull;
 use super::image_update::LocalDigest;
 use super::runtime_base::{RuntimeBase, PULL_TIMEOUT};
@@ -21,6 +23,7 @@ pub enum RuntimeKind {
     Podman,
 }
 
+#[derive(Clone, Debug)]
 pub struct ContainerRuntime {
     pub(crate) base: RuntimeBase,
     pub kind: RuntimeKind,
@@ -524,23 +527,11 @@ impl ContainerRuntime {
 
     /// Read actual runtime configuration, not desired create arguments.
     pub(crate) fn inspect_container(&self, name_or_id: &str) -> Result<Option<InspectedContainer>> {
-        let mut command = self.base.command();
-        match self.kind {
-            RuntimeKind::Docker | RuntimeKind::Podman => {
-                command.args(["container", "inspect", name_or_id]);
-            }
-            RuntimeKind::AppleContainer => {
-                command.args(["inspect", name_or_id]);
-            }
-        }
-        let output = self.base.probe_output(&mut command)?;
-        if !output.status.success() {
-            return Err(DockerError::InspectFailed(
-                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            ));
-        }
-        let value: Value = serde_json::from_slice(&output.stdout)
-            .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
+        let args = ["container", "inspect", name_or_id];
+        let value = self.inspect_json(match self.kind {
+            RuntimeKind::Docker | RuntimeKind::Podman => &args,
+            RuntimeKind::AppleContainer => &args[1..],
+        })?;
         let mut inspected = match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => Self::parse_inspected_container(&value)?,
             RuntimeKind::AppleContainer => Self::parse_apple_inspected_container(&value)?,
@@ -560,6 +551,19 @@ impl ContainerRuntime {
             })?;
         }
         Ok(Some(inspected))
+    }
+
+    fn inspect_json(&self, args: &[&str]) -> Result<Value> {
+        let mut command = self.base.command();
+        command.args(args);
+        let output = self.base.probe_output(&mut command)?;
+        if !output.status.success() {
+            return Err(DockerError::InspectFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|error| DockerError::InspectFailed(error.to_string()))
     }
 
     fn parse_inspected_container(value: &Value) -> Result<InspectedContainer> {
@@ -760,7 +764,11 @@ impl ContainerRuntime {
             } else {
                 opaque_mounts.push(InspectedMount {
                     kind: kind.keys().next().expect("one mount kind").clone(),
-                    name: None,
+                    name: kind
+                        .get("volume")
+                        .and_then(|volume| volume.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     source: mount
                         .get("source")
                         .and_then(Value::as_str)
@@ -782,6 +790,42 @@ impl ContainerRuntime {
             ordinary_mounts: Vec::new(),
             opaque_mounts,
             runtime_handler: Some(runtime_handler.to_owned()),
+        })
+    }
+
+    /// The `KEY=value` environment `container inspect` reports, the image's included.
+    fn apple_container_env(container: &Value) -> Result<Vec<String>> {
+        Self::apple_env(container.pointer("/0/configuration/initProcess/environment"))
+    }
+
+    /// The environment `container image inspect` reports for the variant `container` runs.
+    /// An image that sets none leaves `Env` out.
+    fn apple_image_env(container: &Value, image: &Value) -> Result<Vec<String>> {
+        let platform = container.pointer("/0/configuration/platform");
+        let same = |variant: &&Value| {
+            ["os", "architecture"].iter().all(|field| {
+                let wanted = platform.and_then(|platform| platform.get(field));
+                wanted.is_some() && variant.pointer(&format!("/platform/{field}")) == wanted
+            })
+        };
+        let variants = image.pointer("/0/variants").and_then(Value::as_array);
+        let Some(variant) = variants.and_then(|variants| variants.iter().find(same)) else {
+            return Self::apple_env(None);
+        };
+        match variant.pointer("/config/config/Env") {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            env => Self::apple_env(env),
+        }
+    }
+
+    /// Never puts a value in the error.
+    fn apple_env(env: Option<&Value>) -> Result<Vec<String>> {
+        let entries = env.and_then(Value::as_array).and_then(|env| {
+            let entries = env.iter().map(|entry| entry.as_str().map(str::to_owned));
+            entries.collect()
+        });
+        entries.ok_or_else(|| {
+            DockerError::InspectFailed("Apple inspect returned a malformed environment".into())
         })
     }
 
@@ -843,6 +887,306 @@ impl ContainerRuntime {
             crate::containers::container_interface::AGENT_TOOL_LABEL,
             |value| value.is_none_or(|value| value == identity),
         )
+    }
+
+    pub(super) fn agent_tool(&self, name: &str) -> Result<Option<String>> {
+        if !self.base.supports_labels {
+            return Ok(None);
+        }
+        let key = crate::containers::container_interface::AGENT_TOOL_LABEL;
+        self.inspect_container_label(name, key)
+    }
+
+    /// The switch that created the container, `None` when none did.
+    pub(super) fn switch(&self, name: &str) -> Result<Option<String>> {
+        if !self.base.supports_labels {
+            return Ok(None);
+        }
+        self.inspect_container_label(name, crate::containers::container_interface::SWITCH_LABEL)
+    }
+
+    /// `ContainerConfig::provider_inputs_match` for the container `name`, whose replacement
+    /// would be created from `image`. A container without the label predates it: it is
+    /// compared on what the bundled agent it was created for declares, if anything.
+    pub fn provider_inputs_match(
+        &self,
+        name: &str,
+        image: &str,
+        config: &ContainerConfig,
+    ) -> Result<bool> {
+        let label = self.inspect_container_label(
+            name,
+            crate::containers::container_interface::PROVIDER_INPUTS_LABEL,
+        )?;
+        let created_for = match label {
+            Some(label) => serde_json::from_str(&label).map_err(|_| {
+                DockerError::InspectFailed(format!(
+                    "the provider-inputs label of {name} is malformed; {RECREATE}"
+                ))
+            })?,
+            None => {
+                let tool = self.inspect_container_label(
+                    name,
+                    crate::containers::container_interface::AGENT_TOOL_LABEL,
+                )?;
+                // Older still without that label too, and then taken for the session's tool.
+                CreatedFor::Names(
+                    crate::session::config::container_config::bundled_provider_inputs(
+                        tool.as_deref().unwrap_or(&config.agent_tool),
+                    ),
+                )
+            }
+        };
+        config.provider_inputs_match(
+            self.kind,
+            created_for,
+            || self.container_env(name),
+            |of| match of {
+                ImageOf::Replacement => self.fresh_image(name, image),
+                ImageOf::Container => self.created_from(name),
+            },
+            |other| match other {
+                None => self.mounted(name, true),
+                // `--volumes-from` leaves the other container's `--tmpfs` out.
+                Some(other) => self.mounted(other, false),
+            },
+            |asked| self.podman_forwards_proxies(asked),
+            || self.host_files(),
+            |volume| self.is_anonymous_volume(volume),
+        )
+    }
+
+    fn host_files(&self) -> HostFiles {
+        let Ok(engine) = super::execution::RuntimeExecutionSnapshot::capture(self) else {
+            return HostFiles::Unseen;
+        };
+        match self.kind {
+            RuntimeKind::Docker => {
+                let home = dirs::home_dir().unwrap_or_default();
+                docker_host_files(&engine.endpoint, &home, engine.local_mounts)
+            }
+            _ if engine.local_mounts => HostFiles::Same,
+            _ => {
+                let args = ["system", "connection", "list", "--format", "json"];
+                let connections = self.inspect_json(&args).unwrap_or_default();
+                let machine = connections.as_array().is_some_and(|connections| {
+                    connections.iter().any(|connection| {
+                        connection["URI"] == engine.endpoint.as_str()
+                            && connection["IsMachine"] == true
+                    })
+                });
+                if machine {
+                    HostFiles::Shared
+                } else {
+                    HostFiles::Unseen
+                }
+            }
+        }
+    }
+
+    /// Whether the runtime made the volume `name` for a container that asked for an unnamed
+    /// one. Only Podman says so.
+    fn is_anonymous_volume(&self, name: &str) -> bool {
+        let volume = self.inspect_json(&["volume", "inspect", name]);
+        volume.is_ok_and(|volume| volume[0]["Anonymous"] == true)
+    }
+
+    /// `ContainerConfig::sources_at_create` for this runtime.
+    pub(crate) fn sources_at_create(&self, config: &ContainerConfig) -> Option<ProviderSources> {
+        config.sources_at_create(
+            self.kind,
+            |other| self.mounted(other, false),
+            |asked| self.podman_forwards_proxies(asked),
+        )
+    }
+
+    /// Whether a Podman `run` copies the proxies of AoE's environment, by default unless
+    /// `asked`; `None` when a remote service would copy its own, or Podman does not say.
+    fn podman_forwards_proxies(&self, asked: bool) -> Option<bool> {
+        let read = |args: &[&str]| {
+            let output = self
+                .base
+                .probe_output(self.base.command().args(args))
+                .ok()?;
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            output.status.success().then_some(text)
+        };
+        let remote = read(&["info", "--format", "{{.Host.ServiceIsRemote}}"])?;
+        if remote.trim() != "false" {
+            return None;
+        }
+        if asked {
+            return Some(true);
+        }
+        // `containers.conf` can change the default, which the help prints when it is true.
+        let help = read(&["run", "--help"])?;
+        let mut flags = help.lines().map(str::trim);
+        let flag = flags.find(|line| line.starts_with("--http-proxy "))?;
+        Some(flag.ends_with("(default true)"))
+    }
+
+    /// What the container `name` has mounted, volumes by name whatever their driver binds,
+    /// since that is how a plan names them. With `own`, as its own arguments made them: its
+    /// `--tmpfs` too, which Docker and Podman leave out of `Mounts`, and an unnamed volume by
+    /// the options that fill it.
+    fn mounted(&self, name: &str, own: bool) -> Result<Vec<Mounted>> {
+        let docker = self.kind != RuntimeKind::AppleContainer;
+        let args = ["container", "inspect", name];
+        let value = self.inspect_json(if docker { &args } else { &args[1..] })?;
+        Self::reported_mounts(&value, docker, own)
+    }
+
+    fn reported_mounts(value: &Value, docker: bool, own: bool) -> Result<Vec<Mounted>> {
+        let inspected = if docker {
+            Self::parse_inspected_container(value)?
+        } else {
+            Self::parse_apple_inspected_container(value)?
+        };
+        let binds = inspected.bind_mounts.into_iter().map(|bind| {
+            let source = MountSource::Host(bind.host_path);
+            Mounted::new(&bind.container_path, source, bind.read_only)
+        });
+        let others = inspected.opaque_mounts.into_iter().map(|mount| {
+            let source = match (mount.kind.as_str(), mount.name) {
+                ("tmpfs", _) => MountSource::Empty,
+                ("volume", None) => MountSource::Empty,
+                ("volume", Some(name)) => MountSource::Named(name),
+                (kind, _) => {
+                    let source = mount.source.unwrap_or_default();
+                    MountSource::Named(format!("{kind}:{source}"))
+                }
+            };
+            let path = mount.container_path.to_string_lossy();
+            Mounted::new(&path, source, mount.read_only)
+        });
+        let tmpfs = value
+            .pointer("/0/HostConfig/Tmpfs")
+            .and_then(Value::as_object)
+            .filter(|_| own);
+        let tmpfs = tmpfs.into_iter().flat_map(serde_json::Map::keys);
+        let tmpfs = tmpfs.map(|path| Mounted::new(path, MountSource::Empty, false));
+        let mut mounts: Vec<_> = binds.chain(others).chain(tmpfs).collect();
+        // Podman tells which part of a source is mounted beside each mount, Docker in the
+        // `--mount` it was asked for.
+        for (list, target) in [
+            ("/0/Mounts", "Destination"),
+            ("/0/HostConfig/Mounts", "Target"),
+        ] {
+            let entries = value.pointer(list).and_then(Value::as_array);
+            for entry in entries.into_iter().flatten() {
+                let Some(path) = entry.get(target).and_then(Value::as_str) else {
+                    continue;
+                };
+                let path = Mounted::new(path, MountSource::Empty, false).path;
+                let Some(mount) = mounts.iter_mut().find(|mount| mount.path == path) else {
+                    continue;
+                };
+                let subpath = entry.get("SubPath");
+                let subpath = subpath.or_else(|| entry.pointer("/VolumeOptions/Subpath"));
+                if let Some(subpath) = subpath.and_then(Value::as_str) {
+                    mount.within = fresh_inputs::subpath(subpath);
+                }
+                let options = entry.get("Options").and_then(Value::as_array);
+                let shallow = options.is_some_and(|options| options.iter().any(|o| o == "bind"))
+                    || entry.pointer("/BindOptions/NonRecursive") == Some(&Value::Bool(true));
+                if let (true, MountSource::Host(host)) = (shallow, &mount.source) {
+                    mount.source = MountSource::Shallow(host.clone());
+                }
+                let source = entry.get("Source").and_then(Value::as_str);
+                let driver = entry.pointer("/VolumeOptions/DriverConfig");
+                if let (true, "", Some(driver)) = (own, source.unwrap_or_default(), driver) {
+                    let name = driver.get("Name").and_then(Value::as_str);
+                    let options = driver.get("Options").cloned().unwrap_or_default();
+                    let options = serde_json::from_value::<Option<_>>(options).map_err(|_| {
+                        DockerError::InspectFailed(
+                            "container inspect returned malformed volume options".into(),
+                        )
+                    })?;
+                    let driven = fresh_inputs::driven_volume(
+                        name.unwrap_or_default(),
+                        &options.unwrap_or_default(),
+                    );
+                    if let Some(driven) = driven {
+                        mount.source = driven;
+                    }
+                }
+            }
+        }
+        Ok(mounts)
+    }
+
+    fn container_env(&self, name: &str) -> Result<Vec<String>> {
+        match self.kind {
+            RuntimeKind::Docker | RuntimeKind::Podman => self.inspect_env(name),
+            RuntimeKind::AppleContainer => {
+                Self::apple_container_env(&self.inspect_json(&["inspect", name])?)
+            }
+        }
+    }
+
+    /// What `image` brings, which a replacement of the container `name` would be
+    /// created from. Fails when it is not present: what a pull would bring is unknown.
+    fn fresh_image(&self, name: &str, image: &str) -> Result<FreshImage> {
+        match self.kind {
+            RuntimeKind::Docker | RuntimeKind::Podman => {
+                let format = "[{{json .Config.Env}},{{json .Config.Volumes}}]";
+                let output = self.inspect_format("image", format, image)?;
+                type Volumes = serde_json::Map<String, Value>;
+                let (env, volumes) =
+                    serde_json::from_slice::<(Option<Vec<String>>, Option<Volumes>)>(&output)
+                        .map_err(|_| {
+                            DockerError::InspectFailed(
+                                "image inspect returned a malformed configuration".into(),
+                            )
+                        })?;
+                Ok(FreshImage {
+                    env: env.unwrap_or_default(),
+                    volumes: volumes.unwrap_or_default().keys().cloned().collect(),
+                })
+            }
+            RuntimeKind::AppleContainer => {
+                let container = self.inspect_json(&["inspect", name])?;
+                let image = self.inspect_json(&["image", "inspect", image])?;
+                // Apple Container does not mount the volumes an image declares.
+                Ok(FreshImage {
+                    env: Self::apple_image_env(&container, &image)?,
+                    volumes: Vec::new(),
+                })
+            }
+        }
+    }
+
+    /// What the image the Docker or Podman container `name` was created from brought.
+    fn created_from(&self, name: &str) -> Result<FreshImage> {
+        let id = self.inspect_format("container", "{{.Image}}", name)?;
+        self.fresh_image(name, String::from_utf8_lossy(&id).trim())
+    }
+
+    /// The `KEY=value` environment of a container. Errors never carry a value.
+    fn inspect_env(&self, name: &str) -> Result<Vec<String>> {
+        let output = self.inspect_format("container", "{{json .Config.Env}}", name)?;
+        serde_json::from_slice::<Option<Vec<String>>>(&output)
+            .map(Option::unwrap_or_default)
+            .map_err(|_| {
+                DockerError::InspectFailed(
+                    "container inspect returned a malformed environment".into(),
+                )
+            })
+    }
+
+    fn inspect_format(&self, object: &str, format: &str, name: &str) -> Result<Vec<u8>> {
+        let mut cmd = self.base.command();
+        cmd.args([object, "inspect", "-f", format, name]);
+        let output = self
+            .base
+            .probe_output(&mut cmd)
+            .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
+        if !output.status.success() {
+            return Err(DockerError::InspectFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        Ok(output.stdout)
     }
 
     pub fn shared_credential_mounts_match(
@@ -920,6 +1264,27 @@ impl ContainerRuntime {
             },
             result => result,
         }
+    }
+
+    pub(super) fn supports_rename(&self) -> bool {
+        self.base.rename_subcommand.is_some()
+    }
+
+    pub(super) fn rename(&self, from: &str, to: &str) -> Result<()> {
+        match self.base.rename(from, to) {
+            Err(error) if is_runtime_timeout(&error) => match self.does_container_exist(to) {
+                Ok(true) => Ok(()),
+                _ => Err(error),
+            },
+            result => result,
+        }
+    }
+
+    /// Whether the container was created but no process of it ever ran, as after a failed
+    /// start. Docker and Podman print Go's zero time for that.
+    pub(super) fn never_started(&self, name: &str) -> Result<bool> {
+        let started = self.inspect_format("container", "{{.State.StartedAt}}", name)?;
+        Ok(started.starts_with(b"0001-01-01"))
     }
 
     pub fn remove(&self, name: &str, force: bool) -> Result<()> {
@@ -1069,6 +1434,27 @@ impl ContainerState {
             Self::Created | Self::Exited | Self::Dead => Some(false),
             Self::Other => None,
         }
+    }
+}
+
+/// What a Docker engine at `endpoint` reads of this machine's files. `local` is for a socket at
+/// one of Docker's own places. Docker Desktop, OrbStack, Rancher Desktop and Colima run it in a
+/// VM on this machine, each behind a socket of its own under `home`; Colima's shares only the
+/// home directory unless configured otherwise.
+fn docker_host_files(endpoint: &str, home: &std::path::Path, local: bool) -> HostFiles {
+    let socket = endpoint.strip_prefix("unix://").unwrap_or_default();
+    let below = std::path::Path::new(socket).strip_prefix(home);
+    let below = below.ok().and_then(|below| below.to_str());
+    match below.unwrap_or_default().split('/').collect::<Vec<_>>()[..] {
+        [".colima", "docker.sock"]
+        | [".colima", _, "docker.sock"]
+        | [".config", "colima", _, "docker.sock"] => HostFiles::SharedHome,
+        [".docker", "run" | "desktop", "docker.sock"]
+        | [".orbstack", "run", "docker.sock"]
+        | [".rd", "docker.sock"] => HostFiles::Shared,
+        _ if local && cfg!(target_os = "macos") => HostFiles::Shared,
+        _ if local => HostFiles::Same,
+        _ => HostFiles::Unseen,
     }
 }
 
@@ -1382,6 +1768,141 @@ mod tests {
     }
 
     #[test]
+    fn a_docker_vm_on_this_machine_shares_its_files() {
+        let shared = [
+            ".docker/run/docker.sock",
+            ".docker/desktop/docker.sock",
+            ".orbstack/run/docker.sock",
+            ".rd/docker.sock",
+        ];
+        let home_only = [
+            ".colima/docker.sock",
+            ".colima/work/docker.sock",
+            ".config/colima/default/docker.sock",
+        ];
+        let shared = shared.map(|socket| (format!("unix:///home/me/{socket}"), HostFiles::Shared));
+        let unseen = [
+            "tcp://127.0.0.1:2375",
+            "ssh://me@host",
+            "unix:///home/me/forwarded.sock",
+            "unix:///home/other/.rd/docker.sock",
+        ];
+        let unseen = unseen.map(|endpoint| (endpoint.to_string(), HostFiles::Unseen));
+        let home_only =
+            home_only.map(|socket| (format!("unix:///home/me/{socket}"), HostFiles::SharedHome));
+        for (endpoint, files) in shared.into_iter().chain(home_only).chain(unseen) {
+            let home = std::path::Path::new("/home/me");
+            assert_eq!(
+                docker_host_files(&endpoint, home, false),
+                files,
+                "{endpoint}"
+            );
+        }
+    }
+
+    /// Each runtime reports the part of a source it mounted in its own place, and a plan from
+    /// the same `--mount` is the same delivery, one from another `--mount` is not.
+    #[test]
+    fn an_unchanged_mount_matches_what_the_runtime_reports() {
+        use crate::containers::fresh_inputs::{delivered, FreshInputs};
+        use serde_json::json;
+        use RuntimeKind::{Docker, Podman};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("key"), "").unwrap();
+        let source = dir.path().to_string_lossy().into_owned();
+        let volume =
+            json!({"Type": "volume", "Name": "gcloud", "Destination": "/root", "RW": true});
+        let bind = json!({"Type": "bind", "Source": source, "Destination": "/root", "RW": true});
+        let with = |mount: &Value, key: &str, value: Value| {
+            let mut mount = mount.clone();
+            mount[key] = value;
+            mount
+        };
+        let unnamed = with(&volume, "Name", json!("f".repeat(64)));
+        let asked = |options: Value| json!([with(&options, "Target", json!("/root/"))]);
+        let options = json!({"DriverConfig": {"Options": {"o": "addr=1,ro", "type": "nfs"}}});
+        // (runtime, the mount in `Mounts`, `HostConfig.Mounts`, the `--mount` it comes from
+        // without its target, another one). e6bc56225b refused all but the plain ones.
+        let rows = [
+            (
+                Docker,
+                volume.clone(),
+                Value::Null,
+                "src=gcloud",
+                "src=other",
+            ),
+            (
+                Docker,
+                volume.clone(),
+                asked(json!({"Source": "gcloud", "VolumeOptions": {"Subpath": "sub/dir"}})),
+                "src=gcloud,volume-subpath=sub/dir",
+                "src=gcloud,volume-subpath=sub",
+            ),
+            (
+                Podman,
+                with(&volume, "SubPath", json!("/sub")),
+                Value::Null,
+                "src=gcloud,subpath=/sub",
+                "src=gcloud",
+            ),
+            (
+                Podman,
+                with(&bind, "Options", json!(["rbind"])),
+                Value::Null,
+                "type=bind,src=@",
+                "type=bind,src=@,bind-nonrecursive",
+            ),
+            (
+                Podman,
+                with(&bind, "Options", json!(["bind"])),
+                Value::Null,
+                "type=bind,src=@,bind-nonrecursive",
+                "type=bind,src=@",
+            ),
+            (
+                Docker,
+                bind.clone(),
+                asked(json!({"Source": "@", "BindOptions": {"NonRecursive": true}})),
+                "type=bind,src=@,bind-recursive=disabled",
+                "type=bind,src=@",
+            ),
+            (
+                Docker,
+                unnamed,
+                asked(json!({"VolumeOptions": options})),
+                "volume-opt=type=nfs,\"volume-opt=o=addr=1,ro\"",
+                "volume-opt=type=nfs,\"volume-opt=o=addr=2,ro\"",
+            ),
+        ];
+        for (kind, mount, asked, arg, other) in rows {
+            let inspected = json!([{
+                "Id": "id",
+                "State": {"Running": true},
+                "Mounts": [mount],
+                "HostConfig": {"Mounts": asked},
+            }]);
+            let held = ContainerRuntime::reported_mounts(&inspected, true, true).unwrap();
+            let held = delivered(&held, "/root/key").unwrap();
+            assert!(held.is_some(), "{inspected}");
+            let planned = |arg: &str| {
+                let kind_of = if arg.starts_with("type=") {
+                    ""
+                } else {
+                    "type=volume,"
+                };
+                let mount = format!("{kind_of}{},dst=/root", arg.replace('@', &source));
+                let mut config = ContainerConfig::default();
+                config.run_policy.extra_run_args = vec!["--mount".into(), mount];
+                let fresh = FreshInputs::new(&config, kind).unwrap();
+                let mounts = fresh.mounts(&config, |_| Ok(Vec::new())).unwrap();
+                delivered(&mounts, "/root/key").unwrap()
+            };
+            assert_eq!(planned(arg), held, "{arg} {inspected}");
+            assert_ne!(planned(other), held, "{other} {inspected}");
+        }
+    }
+
+    #[test]
     fn test_apple_container_inspect_shapes() {
         use serde_json::json;
         let cases = [
@@ -1446,6 +1967,46 @@ mod tests {
                 None
             );
         }
+        let container = json!([{"configuration": {
+            "platform": {"os": "linux", "architecture": "arm64"},
+            "initProcess": {"environment": ["KEY=a=b", "PATH=/bin"]},
+        }}]);
+        assert_eq!(
+            ContainerRuntime::apple_container_env(&container).unwrap(),
+            ["KEY=a=b", "PATH=/bin"]
+        );
+        let variant = |arch: &str, config: Value| {
+            json!({
+                "platform": {"os": "linux", "architecture": arch, "variant": "v8"},
+                "config": {"config": config},
+            })
+        };
+        let amd = variant("amd64", json!({"Env": ["KEY=amd"]}));
+        for (arm, expected) in [
+            (json!({"Env": ["KEY=arm"]}), vec!["KEY=arm"]),
+            (json!({}), vec![]),
+        ] {
+            let image = json!([{"variants": [amd, variant("arm64", arm)]}]);
+            assert_eq!(
+                ContainerRuntime::apple_image_env(&container, &image).unwrap(),
+                expected
+            );
+        }
+        assert!(
+            ContainerRuntime::apple_image_env(&container, &json!([{"variants": [amd]}])).is_err()
+        );
+        for init in [
+            json!({}),
+            json!({"environment": null}),
+            json!({"environment": ["s3cret", 3]}),
+        ] {
+            let error = ContainerRuntime::apple_container_env(
+                &json!([{"configuration": {"initProcess": init}}]),
+            )
+            .unwrap_err();
+            assert!(!error.to_string().contains("s3cret"));
+        }
+
         for payload in [
             json!([{"configuration": {"labels": []}}]),
             json!([{"configuration": {"labels": {(key): 3}}}]),

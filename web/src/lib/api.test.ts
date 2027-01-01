@@ -256,12 +256,12 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sessions/s-1/acp/switch-agent",
     () => api.switchAcpAgent("s-1", "codex", "opus-4.7"),
-    { body: { target: "codex", model: "opus-4.7" } },
+    { body: { target: "codex", model: "opus-4.7" }, respond: json(switched), result: switched },
   ],
   [
     "POST /api/sessions/s-1/acp/switch-agent",
     () => api.switchAcpAgent("s-1", "claude", null, "manual"),
-    { body: { target: "claude", reason: "manual" } },
+    { body: { target: "claude", reason: "manual" }, respond: json(switched), result: switched },
   ],
   [
     "POST /api/sessions/s-1/acp/enable",
@@ -909,6 +909,57 @@ const requestCases: RequestCase[] = [
 ];
 
 describe("request shapes", () => {
+  it("reads a provider switch snapshot independently and treats a missing id as unknown", async () => {
+    const outcome = {
+      version: 1,
+      switch_id: "op/1",
+      session_id: "s 1",
+      provider: "vertex",
+      revision: 3,
+      state: "pending",
+      committed: true,
+      context_reset: null,
+      reason: "awaiting_prompt",
+      validation: null,
+      successor_switch_id: null,
+    };
+    fetchSpy.mockResolvedValueOnce(json(outcome));
+    expect(await api.fetchProviderSwitchOutcome("s 1", "op/1")).toEqual(outcome);
+    expect(lastCall().url).toBe("/api/sessions/s%201/acp/provider-switches/op%2F1");
+    fetchSpy.mockResolvedValueOnce(json({ error: "ProviderSwitchOutcomeNotFound" }, 404));
+    expect(await api.fetchProviderSwitchOutcome("s 1")).toBeNull();
+    expect(lastCall().url).toBe("/api/sessions/s%201/acp/provider-switches/latest");
+    fetchSpy.mockResolvedValueOnce(json({ ...outcome, session_id: "other" }));
+    await expect(api.fetchProviderSwitchOutcome("s 1")).rejects.toThrow("unavailable");
+  });
+
+  it("keeps legacy provider startup responses optional and sends a pre-minted operation id", async () => {
+    const startup = { session_id: "s-1", provider: "vertex", status: "running", model_cleared: false };
+    fetchSpy.mockResolvedValueOnce(json(startup));
+    expect(await api.switchAcpProvider("s-1", "vertex", "op-1")).toEqual(startup);
+    expect(bodyOf(lastCall().init)).toEqual({ provider: "vertex", switch_id: "op-1" });
+  });
+
+  it.each([
+    ["switch-agent", () => api.switchAcpAgent("s-1", "codex")],
+    ["switch-provider", () => api.switchAcpProvider("s-1", "vertex")],
+  ])("a refused %s throws the server's whole reason", async (_action, call) => {
+    const message = `The session stays on what it has. ${"x".repeat(300)}`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => json({ error: "start_failed", message }, 500)),
+    );
+    await expect(call()).rejects.toThrow(message);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("<html>Bad gateway</html>", { status: 502 })),
+    );
+    await expect(call()).rejects.toThrow("did not say what became of the switch (HTTP 502)");
+    offline();
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(call()).rejects.toThrow("may or may not have happened");
+  });
+
   it.each(requestCases)("%s", async (route, call, { body, respond, result } = {}) => {
     fetchSpy.mockResolvedValueOnce(respond ?? empty());
     const out = await call();

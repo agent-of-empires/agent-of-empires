@@ -1,8 +1,10 @@
 //! Integration tests for the migration pipeline: execution, versioning, and idempotency.
 
 use agent_of_empires::acp::event_store::EventStore;
+use agent_of_empires::migrations;
+use agent_of_empires::session::{self, Instance};
 use anyhow::Result;
-use serde_json::json;
+use serde_json::{json, Value};
 use serial_test::serial;
 use std::fs;
 use std::path::Path;
@@ -78,6 +80,198 @@ fn post_v029_migrations_run_together_before_version_advances() -> Result<()> {
         fs::read_to_string(app.join(".schema_version"))?.parse::<u32>()?,
         agent_of_empires::migrations::current_schema_version()
     );
+    Ok(())
+}
+
+fn handoff_row(decision: Option<bool>) -> Result<Value> {
+    let instance = Instance::new("pending", "/tmp/repo");
+    let mut handoff = json!({
+        "id": "67e55044-10b1-426f-9247-bb680e5fe0c8",
+        "profile": "work",
+        "profile_identity": [1, 2],
+        "generation": 1,
+        "target_generation": 1,
+        "stage": "retirement_pending",
+        "context": {"mode": "discard"},
+        "source_event_seq": 0,
+        "source_conversation": instance.conversation_state(),
+        "runner": {"state": "unresolved", "error": "retained original authority"},
+        "outcome": "fresh",
+        "launch_required": true,
+        "launch_started": false,
+    });
+    if let Some(decision) = decision {
+        handoff["preserve_native_history"] = json!(decision);
+    }
+    let mut row = serde_json::to_value(instance)?;
+    row["terminal_handoff"] = handoff;
+    row["acp_session_id"] = json!("failed");
+    row["resume_probe_failed_sid"] = json!("failed");
+    Ok(row)
+}
+
+fn purge_snapshot(row: &str) -> String {
+    format!(r#"{{"version":3,"owners":[{{"request":{{"instance":{row}}}}}]}}"#)
+}
+
+#[test]
+#[serial]
+fn shipped_handoff_upgrade_runs_before_provider_outcomes() -> Result<()> {
+    let _home = hermetic_home();
+    let app = session::get_app_dir()?;
+    let sessions = session::get_profile_dir("work")?.join("sessions.json");
+    let journal = app.join(session::purge_owners::FILE_NAME);
+    let marker = app.join(".schema_version");
+    let db = app.join("acp_events.db");
+    drop(EventStore::open(&db, 500, Default::default())?);
+    let conn = rusqlite::Connection::open(db)?;
+    conn.execute_batch("DROP TABLE acp_provider_switch_outcomes")?;
+
+    let mut expected = handoff_row(None)?;
+    let fields = expected.as_object_mut().unwrap();
+    _ = fields.remove("runtime");
+    _ = fields.insert("view".into(), json!("structured"));
+    fs::write(&sessions, serde_json::to_vec(&[&expected])?)?;
+    fs::write(&journal, purge_snapshot(&serde_json::to_string(&expected)?))?;
+    fs::write(&marker, "92")?;
+
+    migrations::run_migrations()?;
+
+    _ = expected.as_object_mut().unwrap().remove("view");
+    expected["runtime"] = json!("structured");
+    expected["terminal_handoff"]["preserve_native_history"] = json!(true);
+    let rows = fs::read(&sessions)?;
+    let frozen = fs::read(&journal)?;
+    assert_eq!(serde_json::from_slice::<Value>(&rows)?, json!([expected]));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&frozen)?["owners"][0]["request"]["instance"],
+        expected
+    );
+    assert_eq!(fs::read_to_string(&marker)?, "95");
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM acp_provider_switch_outcomes",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        count, 0,
+        "historical data must not acquire provider-switch outcomes"
+    );
+
+    migrations::run_migrations()?;
+    assert_eq!(fs::read(&sessions)?, rows);
+    assert_eq!(fs::read(&journal)?, frozen);
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn version_94_with_explicit_handoff_decisions_upgrades_with_or_without_preview_ledger() -> Result<()>
+{
+    for preview in [false, true] {
+        let _home = hermetic_home();
+        let app = session::get_app_dir()?;
+        let db = app.join("acp_events.db");
+        drop(EventStore::open(&db, 500, Default::default())?);
+        let conn = rusqlite::Connection::open(db)?;
+        if !preview {
+            conn.execute_batch("DROP TABLE acp_provider_switch_outcomes")?;
+        }
+        let sessions = session::get_profile_dir("work")?.join("sessions.json");
+        let journal = app.join(session::purge_owners::FILE_NAME);
+        let marker = app.join(".schema_version");
+        let live = serde_json::to_vec_pretty(&[handoff_row(Some(false))?])?;
+        let frozen = purge_snapshot(&serde_json::to_string(&handoff_row(Some(true))?)?);
+        fs::write(&sessions, &live)?;
+        fs::write(&journal, &frozen)?;
+        fs::write(&marker, "94")?;
+
+        for _ in 0..2 {
+            migrations::run_migrations()?;
+            assert_eq!(fs::read_to_string(&marker)?, "95");
+            assert_eq!(fs::read(&sessions)?, live);
+            assert_eq!(fs::read_to_string(&journal)?, frozen);
+            let count: i64 = conn.query_row(
+                "SELECT count(*) FROM acp_provider_switch_outcomes",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn version_94_refuses_ambiguous_live_or_frozen_handoff_before_any_rewrite() -> Result<()> {
+    for in_journal in [false, true] {
+        let _home = hermetic_home();
+        let app = session::get_app_dir()?;
+        let db = app.join("acp_events.db");
+        drop(EventStore::open(&db, 500, Default::default())?);
+        let sessions = session::get_profile_dir("work")?.join("sessions.json");
+        let journal = app.join(session::purge_owners::FILE_NAME);
+        let marker = app.join(".schema_version");
+        let mut valid = handoff_row(Some(true))?;
+        // If a recovery writer ran first, this leftover legacy key would be renamed.
+        valid["view"] = json!("structured");
+        let mut bad_generation = valid.clone();
+        bad_generation["terminal_handoff"]["target_generation"] = json!(2);
+        let bad_generation = serde_json::to_string(&bad_generation)?;
+        let valid = serde_json::to_string(&valid)?;
+        let missing = serde_json::to_string(&handoff_row(None)?)?;
+        let malformed = valid.replace(
+            r#""preserve_native_history":true"#,
+            r#""preserve_native_history":null"#,
+        );
+        let duplicate = valid.replace(
+            r#""preserve_native_history":true"#,
+            r#""preserve_native_history":true,"preserve_native_histor\u0079":false"#,
+        );
+        for (invalid, cause) in [
+            (&missing, "valid explicit preserve_native_history decision"),
+            (
+                &malformed,
+                "valid explicit preserve_native_history decision",
+            ),
+            (&duplicate, "duplicate object key"),
+            (
+                &bad_generation,
+                "target generation exceeds ownership generation",
+            ),
+        ] {
+            let (live, frozen) = if in_journal {
+                (&valid, invalid)
+            } else {
+                (invalid, &valid)
+            };
+            let live = format!("[{live}]");
+            let frozen = purge_snapshot(frozen);
+            fs::write(&sessions, &live)?;
+            fs::write(&journal, &frozen)?;
+            fs::write(&marker, "94\n")?;
+            let db_before = fs::read(&db)?;
+
+            for announce in [false, true] {
+                let result = if announce {
+                    migrations::run_migrations_announced(None)
+                } else {
+                    migrations::run_migrations()
+                };
+                let error = format!("{:#}", result.unwrap_err());
+                let path = if in_journal { &journal } else { &sessions };
+                assert!(
+                    error.contains(cause) && error.contains(path.to_str().unwrap()),
+                    "{error}"
+                );
+                assert_eq!(fs::read_to_string(&marker)?, "94\n");
+                assert_eq!(fs::read_to_string(&sessions)?, live);
+                assert_eq!(fs::read_to_string(&journal)?, frozen);
+                assert_eq!(fs::read(&db)?, db_before);
+            }
+        }
+    }
     Ok(())
 }
 

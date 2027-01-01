@@ -900,6 +900,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::switch_acp_provider).layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/{id}/acp/provider-switches/latest",
+            get(api::latest_provider_switch_outcome),
+        )
+        .route(
+            "/api/sessions/{id}/acp/provider-switches/{switch_id}",
+            get(api::provider_switch_outcome),
+        )
+        .route(
             "/api/sessions/{id}/acp/prompt",
             // Prompt bodies carry inline base64 attachments, which blow past the global 1
             // MiB cap.

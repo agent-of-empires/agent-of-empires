@@ -16,6 +16,113 @@ use super::protocol::{
 };
 use super::state::{AcpConnectionUnavailability, Event, NativeEventOrigin, NativeEventSubject};
 
+#[cfg(any(test, debug_assertions))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SandboxSwitchCrashPhase {
+    SealBeforeSave,
+    SavedBeforePublication,
+}
+
+#[cfg(any(test, debug_assertions))]
+struct SandboxSwitchCrashWait {
+    id: String,
+    phase: SandboxSwitchCrashPhase,
+    arrived: oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(any(test, debug_assertions))]
+static SANDBOX_SWITCH_CRASH_GATES: Mutex<Vec<SandboxSwitchCrashWait>> = Mutex::new(Vec::new());
+
+#[cfg(any(test, debug_assertions))]
+static SANDBOX_SWITCH_CRASH_FAULTS: Mutex<Vec<(String, SandboxSwitchCrashPhase)>> =
+    Mutex::new(Vec::new());
+
+#[cfg(any(test, debug_assertions))]
+pub struct SandboxSwitchCrashGate {
+    id: String,
+    phase: SandboxSwitchCrashPhase,
+    pub arrived: oneshot::Receiver<()>,
+    pub release: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(any(test, debug_assertions))]
+impl Drop for SandboxSwitchCrashGate {
+    fn drop(&mut self) {
+        SANDBOX_SWITCH_CRASH_GATES
+            .lock()
+            .unwrap()
+            .retain(|gate| gate.id != self.id || gate.phase != self.phase);
+        SANDBOX_SWITCH_CRASH_FAULTS
+            .lock()
+            .unwrap()
+            .retain(|(id, phase)| id != &self.id || phase != &self.phase);
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+pub fn install_sandbox_switch_crash_gate_for_test(
+    id: &str,
+    phase: &'static str,
+) -> SandboxSwitchCrashGate {
+    assert!(crate::test_mode::on());
+    let phase = match phase {
+        "sealed" => SandboxSwitchCrashPhase::SealBeforeSave,
+        "saved" => SandboxSwitchCrashPhase::SavedBeforePublication,
+        _ => panic!("unknown sandbox switch crash phase"),
+    };
+    let (arrived, receiver) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let mut gates = SANDBOX_SWITCH_CRASH_GATES.lock().unwrap();
+    assert!(!gates
+        .iter()
+        .any(|gate| gate.id == id && gate.phase == phase));
+    gates.push(SandboxSwitchCrashWait {
+        id: id.into(),
+        phase,
+        arrived,
+        release: wait,
+    });
+    SandboxSwitchCrashGate {
+        id: id.into(),
+        phase,
+        arrived: receiver,
+        release,
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+fn sandbox_switch_crash_cut_for_test(
+    id: &str,
+    phase: SandboxSwitchCrashPhase,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !SANDBOX_SWITCH_CRASH_FAULTS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(active, cut)| active == id && *cut == phase),
+        "sandbox switch checkpoint remains interrupted"
+    );
+    let gate = {
+        let mut gates = SANDBOX_SWITCH_CRASH_GATES.lock().unwrap();
+        gates
+            .iter()
+            .position(|gate| gate.id == id && gate.phase == phase)
+            .map(|index| gates.remove(index))
+    };
+    if let Some(gate) = gate {
+        SANDBOX_SWITCH_CRASH_FAULTS
+            .lock()
+            .unwrap()
+            .push((id.into(), phase));
+        _ = gate.arrived.send(());
+        _ = gate.release.recv();
+        anyhow::bail!("injected sandbox switch checkpoint interruption");
+    }
+    Ok(())
+}
+
 /// The fourth value is private persisted provenance, never a public grant.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(i64)]
@@ -626,6 +733,20 @@ pub struct AcpEventData {
     pub constructor_scope: Option<Arc<crate::acp::establishment::NativeConstructorObservation>>,
     pub journal_publication: Option<oneshot::Sender<bool>>,
     pub pending_request: Option<Arc<super::acp_client::pending::PendingRequestPublication>>,
+    /// Set by the owning drain when this append can move a provider-switch outcome.
+    pub provider_fence: Option<Arc<super::provider_switch::ProviderSwitchFence>>,
+}
+
+/// Ordered worker observations for the provider-switch ledger. The drain consumes
+/// them, so they take no projection ordinal and no sequence.
+pub(crate) fn is_provider_observation(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::ProviderPromptStarted { .. }
+            | Event::ProviderPromptCompleted { .. }
+            | Event::ProviderPromptInvalidated { .. }
+            | Event::ProviderPromptRefused { .. }
+    )
 }
 
 impl AcpEventData {
@@ -638,6 +759,7 @@ impl AcpEventData {
             constructor_scope: None,
             journal_publication: None,
             pending_request: None,
+            provider_fence: None,
         }
     }
 
@@ -649,6 +771,7 @@ impl AcpEventData {
             constructor_scope: None,
             journal_publication: None,
             pending_request: None,
+            provider_fence: None,
         }
     }
 }
@@ -688,6 +811,8 @@ pub enum EstablishmentResolution {
     Applied(Arc<EstablishmentPostimage>),
     Retiring,
     Blocked,
+    /// A definitive failure restored the exact source selection, without making it ready.
+    Restored,
     Superseded,
     Unconfirmed,
 }
@@ -728,6 +853,18 @@ impl EstablishmentDelivery {
             ),
             None => self.sealed_unissued,
         }
+    }
+
+    /// Whether the agent answered the establishment request with a refusal.
+    pub(crate) fn refused(&self) -> bool {
+        use super::establishment::NativeEstablishmentOutcome;
+
+        matches!(
+            self.receipt.as_deref().map(|receipt| &receipt.outcome),
+            Some(NativeEstablishmentOutcome::Failed {
+                reason: EstablishmentBlockReason::Rejected | EstablishmentBlockReason::Unsupported,
+            })
+        )
     }
 
     pub(in crate::acp) fn unissued_live_fresh(&self) -> bool {
@@ -1043,7 +1180,7 @@ impl ProjectionState {
                 && failed.complete
                 && matches!(
                     &*failed.resolution.borrow(),
-                    EstablishmentResolution::Blocked
+                    EstablishmentResolution::Restored
                 )
                 && if failed.unissued_live_fresh() {
                     window.sealed && !window.rpc_possible && window.receipt.is_none()
@@ -1599,6 +1736,23 @@ impl ProjectionState {
         };
         let delivery = self.delivery().ok_or(EstablishmentRefusal::Unconfirmed)?;
         let id = &delivery.attempt.session_id;
+        let reason = delivery
+            .failure
+            .or_else(|| match &delivery.receipt.as_deref()?.outcome {
+                NativeEstablishmentOutcome::Failed { reason } => Some(*reason),
+                NativeEstablishmentOutcome::Succeeded { .. } => None,
+            });
+        let receipt = delivery.receipt.as_deref();
+        let staged = store
+            .storage()
+            .load_instances_complete()?
+            .into_iter()
+            .find(|row| row.id == *id)
+            .ok_or(crate::session::SessionGone)?
+            .staged_sandbox_switch;
+        if let Some(stage) = staged.as_ref().filter(|_| reason.is_none()) {
+            stage.verify_target()?;
+        }
         let mut replay = self.take_replay().unwrap_or_else(|| {
             crate::acp::event_store::ReplayCommit::new(
                 Arc::clone(&delivery.attempt),
@@ -1608,15 +1762,19 @@ impl ProjectionState {
         if !delivery.complete {
             replay.reject();
         }
-        let reason = delivery
-            .failure
-            .or_else(|| match &delivery.receipt.as_deref()?.outcome {
-                NativeEstablishmentOutcome::Failed { reason } => Some(*reason),
-                NativeEstablishmentOutcome::Succeeded { .. } => None,
-            });
-        let receipt = delivery.receipt.as_deref();
-        let definitely_failed = delivery.definitive_failure();
-        let blocked_reason = reason.unwrap_or(EstablishmentBlockReason::ReplayUnconfirmed);
+        // A switch's dispatched refusal can restore its source only with the
+        // original replay boundary. Unknown outcomes never supply that proof.
+        let unconfirmed_switch_refusal = delivery.attempt.switch_source.is_some()
+            && delivery.refused()
+            && !(delivery.original && delivery.complete && replay.covers(&delivery));
+        let definitely_failed = delivery.definitive_failure() && !unconfirmed_switch_refusal;
+        let blocked_reason = if unconfirmed_switch_refusal {
+            EstablishmentBlockReason::ReplayUnconfirmed
+        } else {
+            reason.unwrap_or(EstablishmentBlockReason::ReplayUnconfirmed)
+        };
+        #[cfg(any(test, debug_assertions))]
+        let crash_staged = staged.is_some();
         let mut resolved = None;
         let mut certified_clear_after_seq = None;
         let mut apply = |rows: &mut Vec<crate::session::Instance>,
@@ -1631,6 +1789,10 @@ impl ProjectionState {
                     && delivery
                         .attempt
                         .matches_physical_source(row, store.storage())?,
+                EstablishmentRefusal::Superseded
+            );
+            anyhow::ensure!(
+                row.staged_sandbox_switch == staged,
                 EstablishmentRefusal::Superseded
             );
             let already_applied = receipt.is_some_and(|receipt| {
@@ -1668,6 +1830,16 @@ impl ProjectionState {
                         && destination.choice.as_deref() == Some(&delivery.attempt.preimage)),
                 EstablishmentRefusal::Superseded
             );
+            if already_applied {
+                anyhow::ensure!(
+                    row.unsaved_container.is_none()
+                        && row
+                            .staged_sandbox_switch
+                            .as_ref()
+                            .is_none_or(|stage| stage.matches_saved_pair(row)),
+                    EstablishmentRefusal::Unconfirmed
+                );
+            }
             if retiring && already_applied {
                 let postimage = receipt
                     .ok_or(EstablishmentRefusal::Unconfirmed)?
@@ -1712,6 +1884,10 @@ impl ProjectionState {
                 EstablishmentRefusal::Unconfirmed
             );
             certified_clear_after_seq = seal.as_ref().and_then(|seal| seal.clear_after_seq().ok());
+            #[cfg(any(test, debug_assertions))]
+            if crash_staged && seal.is_some() {
+                sandbox_switch_crash_cut_for_test(id, SandboxSwitchCrashPhase::SealBeforeSave)?;
+            }
             let resolution = if let (Some(receipt), Some(seal)) = (receipt, seal.as_ref()) {
                 let postimage = row.commit_acp_establishment(
                     store.storage(),
@@ -1720,7 +1896,9 @@ impl ProjectionState {
                     destination.context,
                 )?;
                 EstablishmentResolution::Applied(Arc::new(postimage))
-            } else if already_blocked || already_restored {
+            } else if already_restored {
+                EstablishmentResolution::Restored
+            } else if already_blocked {
                 EstablishmentResolution::Blocked
             } else {
                 let current = match &row.acp_establishment {
@@ -1731,16 +1909,15 @@ impl ProjectionState {
                     }
                     _ => anyhow::bail!(EstablishmentRefusal::Superseded),
                 };
-                if !definitely_failed
-                    || !row.restore_failed_acp_establishment(
-                        store.storage(),
-                        &current,
-                        blocked_reason,
-                    )?
+                if definitely_failed
+                    && row.restore_failed_acp_establishment(store.storage(), &current)?
                 {
+                    row.restore_staged_sandbox(&current, delivery.refused());
+                    EstablishmentResolution::Restored
+                } else {
                     row.block_acp_establishment(store.storage(), &current, blocked_reason)?;
+                    EstablishmentResolution::Blocked
                 }
-                EstablishmentResolution::Blocked
             };
             if retiring
                 && definitely_failed
@@ -1757,6 +1934,13 @@ impl ProjectionState {
         self.retain_replay(Some(replay));
         match committed {
             Ok(()) => {
+                #[cfg(any(test, debug_assertions))]
+                if crash_staged {
+                    sandbox_switch_crash_cut_for_test(
+                        id,
+                        SandboxSwitchCrashPhase::SavedBeforePublication,
+                    )?;
+                }
                 let resolved = resolved.ok_or(EstablishmentRefusal::Unconfirmed)?;
                 if matches!(&resolved.0, EstablishmentResolution::Applied(_)) {
                     let mut emissions = self.emissions.lock().expect("SDK projection lock");
@@ -2291,6 +2475,7 @@ impl EventPermit<'_> {
             constructor_scope: self.constructor_scope.cloned(),
             journal_publication,
             pending_request: None,
+            provider_fence: None,
         };
         Self::send_frame(self.permit, self.projection, data);
     }
@@ -2306,6 +2491,7 @@ impl EventPermit<'_> {
             constructor_scope: None,
             journal_publication: None,
             pending_request: Some(publication),
+            provider_fence: None,
         };
         Self::send_frame(self.permit, self.projection, data);
     }
@@ -2315,6 +2501,7 @@ impl EventPermit<'_> {
         projection: Option<&ProjectionState>,
         data: AcpEventData,
     ) {
+        let projection = projection.filter(|_| !is_provider_observation(&data.event));
         let data = SdkEvent::Data(data);
         if let Some(state) = projection {
             let mut emissions = state.emissions.lock().expect("SDK projection lock");

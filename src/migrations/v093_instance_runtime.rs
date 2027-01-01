@@ -63,8 +63,13 @@ fn rename_purge_journal_view_to_runtime(app: &Path) -> Result<()> {
             return Ok(());
         }
     };
-    let mut document: Value = match serde_json::from_str(&raw) {
+    let mut document = match super::v094_handoff_native_history::read_unique_component(
+        raw.as_bytes(),
+        &path,
+    ) {
         Ok(document) => document,
+        // A rename must not erase duplicate keys from an otherwise readable journal.
+        Err(error) if serde_json::from_str::<Value>(&raw).is_ok() => return Err(error),
         Err(error) => {
             warn!(target: "migrations.v093", path = %path.display(), %error, "Preserved purge journal that does not parse; repair it and run aoe migrate");
             return Ok(());
@@ -142,6 +147,20 @@ mod tests {
         let error = rename_instance_view_to_runtime(&path).unwrap_err();
         assert!(format!("{error:#}").contains("duplicate object key \"extra\""));
         assert_eq!(fs::read(&path)?, bytes.as_bytes());
+        assert!(crate::session::migration_backups(&path)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_purge_snapshot_rename_cannot_erase_duplicate_keys_before_v094() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(crate::session::purge_owners::FILE_NAME);
+        let bytes = br#"{"version":3,"owners":[{"runner":null,"r\u0075nner":{},"request":{"instance":{"view":"structured"}}}]}"#;
+        fs::write(&path, bytes)?;
+
+        let error = rename_purge_journal_view_to_runtime(dir.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("duplicate object key \"runner\""));
+        assert_eq!(fs::read(&path)?, bytes);
         assert!(crate::session::migration_backups(&path)?.is_empty());
         Ok(())
     }

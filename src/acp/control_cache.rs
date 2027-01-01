@@ -2234,6 +2234,7 @@ mod scoped_tests {
         let stopped = Event::Stopped {
             reason: "end_turn".into(),
             initiator: None,
+            prompt_response: None,
         };
         assert_eq!(
             cache.apply_if_cached("s-1", 3, &stopped, &operation(foreign)),
@@ -2274,6 +2275,7 @@ mod scoped_tests {
                 &Event::Stopped {
                     reason: "end_turn".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
                 &operation(current),
             );

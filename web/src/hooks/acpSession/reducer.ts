@@ -21,6 +21,7 @@ import {
   summarizeAnswers,
   transcriptRowToActivity,
   webRendersServerRow,
+  type ProviderSwitchOutcome,
   type AcpAttachment,
   type AcpFrame,
   type FailedHandoff,
@@ -37,6 +38,8 @@ import {
 import type { ServerQueuedPrompt } from "../../lib/api";
 
 export type Action =
+  | { kind: "provider_switch_outcome"; outcome: ProviderSwitchOutcome }
+  | { kind: "provider_switch_unavailable"; switchId?: string; temporary?: boolean }
   | { kind: "frame"; frame: AcpFrame }
   | {
       kind: "reduced_state";
@@ -372,6 +375,36 @@ export function canRetireRetry(state: AcpState): boolean {
 
 export function reducer(state: AcpState, action: Action): AcpState {
   switch (action.kind) {
+    case "provider_switch_outcome": {
+      const outcome = action.outcome;
+      if (outcome.version !== 1) return state;
+      const previous = state.providerSwitchOutcome;
+      const retired = state.retiredProviderSwitchIds ?? [];
+      if (retired.includes(outcome.switch_id)) return state;
+      if (previous?.switch_id === outcome.switch_id) {
+        if (previous.revision > outcome.revision) return state;
+        if (previous.revision === outcome.revision)
+          return state.providerSwitchUnavailable ? { ...state, providerSwitchUnavailable: null } : state;
+      }
+      return {
+        ...state,
+        providerSwitchOutcome: outcome,
+        providerSwitchUnavailable: null,
+        retiredProviderSwitchIds:
+          previous && previous.switch_id !== outcome.switch_id ? [...retired, previous.switch_id] : retired,
+      };
+    }
+    case "provider_switch_unavailable":
+      if (action.switchId && state.providerSwitchOutcome?.switch_id !== action.switchId) return state;
+      if (action.temporary) return { ...state, providerSwitchUnavailable: true };
+      return {
+        ...state,
+        providerSwitchOutcome: null,
+        retiredProviderSwitchIds: state.providerSwitchOutcome
+          ? [...(state.retiredProviderSwitchIds ?? []), state.providerSwitchOutcome.switch_id]
+          : state.retiredProviderSwitchIds,
+        providerSwitchUnavailable: !!action.switchId,
+      };
     case "frame": {
       const failed = failedHandoffsIn([action.frame]);
       const next = applyEvent(state, action.frame);
@@ -400,6 +433,10 @@ export function reducer(state: AcpState, action: Action): AcpState {
       // A new history: a Not sent, Not confirmed or pending queue row may be the only copy of its prompt, so it stays.
       return {
         ...emptyAcpState(),
+        // Transcript retention is not the lifetime of the independent outcome ledger.
+        providerSwitchOutcome: state.providerSwitchOutcome,
+        retiredProviderSwitchIds: state.retiredProviderSwitchIds,
+        providerSwitchUnavailable: state.providerSwitchUnavailable,
         optimisticRows: state.optimisticRows.filter((r) => r.notSent || r.unconfirmed),
         dismissedLabels: state.dismissedLabels,
         queuedPrompts: state.queuedPrompts.filter((q) => q.pending),

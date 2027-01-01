@@ -563,6 +563,25 @@ pub mod test_support {
         (service, backend)
     }
 
+    /// Manual native installation with the real local-event dispatcher, for
+    /// causal publication tests that also use `dispatch_barrier`.
+    pub fn manual_filewatch_dispatching() -> (Arc<FileWatchService>, ManualBackend) {
+        let (tx, requests) = std::sync::mpsc::channel();
+        let (dispatch, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let service = FileWatchService::build(Some(tx), dispatch);
+        tokio::spawn(super::dispatcher_loop(
+            Arc::downgrade(&service),
+            receiver,
+            std::panic::Location::caller(),
+            service.shutdown.clone(),
+        ));
+        let backend = ManualBackend {
+            service: Arc::downgrade(&service),
+            requests,
+        };
+        (service, backend)
+    }
+
     #[cfg(any(test, debug_assertions))]
     impl ManualBackend {
         pub fn complete_watch(&self, result: notify::Result<()>) -> std::path::PathBuf {

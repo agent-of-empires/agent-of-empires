@@ -1995,7 +1995,12 @@ mod tests {
                 "start" => instance.start_with_size_opts(None, true).map(|_| ()),
                 "restart" => instance.restart_with_size_opts(None, true).map(|_| ()),
                 _ => instance
-                    .restart_discarding_sandbox_container(None, true, true, None)
+                    .restart_replacing_sandbox_container(
+                        None,
+                        true,
+                        crate::session::OldContainer::Discard,
+                        None,
+                    )
                     .map(|_| ()),
             };
             let live_pane = session.exists() && !session.is_pane_dead();

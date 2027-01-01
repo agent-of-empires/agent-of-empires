@@ -27,6 +27,7 @@ pub use establishment::{EstablishmentSeal, ReplayCommit};
 #[cfg(test)]
 mod corpus;
 pub mod identity;
+pub(crate) mod provider_switches;
 mod prune;
 mod rate_limit;
 pub mod read_stats;
@@ -53,6 +54,7 @@ use crate::events;
 pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
 pub use checkpoint::{CheckpointHead, CheckpointWrite, StoredCheckpoint};
+pub use provider_switches::{ProviderSwitchIdConflict, ProviderSwitchInProgress};
 pub use prune::{store_bytes, PrunePlan};
 pub(crate) use rate_limit::LEGACY_QUOTA_RESTART_STOP;
 pub use rate_limit::{RateLimitPark, ResetProvenance, LEGACY_REPLAY_SKIPPED_NOTICE};
@@ -239,6 +241,13 @@ pub enum RecordDisposition {
     Inserted,
     Existing { seq: u64 },
 }
+
+/// An append, its stored time and the provider outcome it moved.
+pub(crate) type ObservedRecord = (
+    RecordDisposition,
+    crate::time::Timestamp,
+    Option<super::provider_switch::ProviderSwitchOutcome>,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventTableShape {
@@ -535,6 +544,7 @@ impl EventStore {
         transcript_checkpoint::ensure_schema(&conn)
             .context("create transcript checkpoint table")?;
         ensure_provider_turns(&conn)?;
+        provider_switches::ensure_schema(&conn)?;
         wakeups::ensure_waits(&conn).context("create waits table")?;
         let private_database: bool = conn.query_row(
             "SELECT file = '' FROM pragma_database_list WHERE name = 'main'",
@@ -725,10 +735,16 @@ impl EventStore {
     #[cfg(any(test, debug_assertions))]
     pub fn test_set_writes_failing(&self, failing: bool) {
         let sql = if failing {
-            "CREATE TRIGGER fail_writes BEFORE INSERT ON acp_events \
+            "CREATE TRIGGER fail_writes BEFORE INSERT ON acp_events
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;
+             CREATE TRIGGER fail_switch_inserts BEFORE INSERT ON acp_provider_switch_outcomes
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;
+             CREATE TRIGGER fail_switch_updates BEFORE UPDATE ON acp_provider_switch_outcomes
              BEGIN SELECT RAISE(ABORT, 'injected'); END"
         } else {
-            "DROP TRIGGER fail_writes"
+            "DROP TRIGGER fail_writes;
+             DROP TRIGGER fail_switch_inserts;
+             DROP TRIGGER fail_switch_updates"
         };
         self.conn().execute_batch(sql).unwrap();
     }
@@ -971,6 +987,54 @@ impl EventStore {
             .map(|(disposition, _)| disposition)
     }
 
+    /// Append the event and its outcome transition in the same transaction.
+    pub(crate) fn record_with_provider_context(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        metadata: &EventMetadata,
+        fence: &super::provider_switch::ProviderSwitchFence,
+    ) -> Result<ObservedRecord> {
+        let json = Self::encode_event(event)
+            .with_context(|| format!("serialise event for {session_id}@{seq}"))?;
+        self.record_json_with_provider_context(
+            session_id,
+            seq,
+            event,
+            metadata,
+            crate::time::Timestamp::now().as_millis(),
+            json,
+            Some(fence),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one append's stamps and its ledger fence"
+    )]
+    pub(crate) fn record_rate_limit_with_provider_context(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        metadata: &EventMetadata,
+        inherited: Option<(i64, &str)>,
+        account: Option<&str>,
+        fence: &super::provider_switch::ProviderSwitchFence,
+    ) -> Result<ObservedRecord> {
+        let json = rate_limit_json(session_id, seq, event, inherited, account)?;
+        self.record_json_with_provider_context(
+            session_id,
+            seq,
+            event,
+            metadata,
+            crate::time::Timestamp::now().as_millis(),
+            json,
+            Some(fence),
+        )
+    }
+
     fn record_json(
         &self,
         session_id: &str,
@@ -980,27 +1044,53 @@ impl EventStore {
         now_ms: i64,
         json: String,
     ) -> Result<(RecordDisposition, crate::time::Timestamp)> {
+        self.record_json_with_provider_context(session_id, seq, event, metadata, now_ms, json, None)
+            .map(|(disposition, recorded_at, _)| (disposition, recorded_at))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one append's stamps and its ledger fence"
+    )]
+    fn record_json_with_provider_context(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        metadata: &EventMetadata,
+        now_ms: i64,
+        json: String,
+        fence: Option<&super::provider_switch::ProviderSwitchFence>,
+    ) -> Result<ObservedRecord> {
         metadata.validate_for_event(event)?;
         anyhow::ensure!(
             metadata.clear_after_seq.is_none_or(|cut| cut < seq),
             "conversation display cut must precede its clear"
         );
-        let recorded = self.append_controlled(session_id, seq, event, metadata, now_ms, |tx| {
-            if let Some(recorded) =
-                Self::record_autonomous_result(tx, session_id, seq, &json, now_ms, metadata)?
-            {
-                return Ok(recorded);
-            }
-            match Self::record_prompt_result(tx, session_id, seq, event, &json, now_ms, metadata)? {
-                Some(recorded) => Ok(recorded),
-                None => Ok(
+        let mut provider_outcome = None;
+        let (disposition, recorded_at) =
+            self.append_controlled(session_id, seq, event, metadata, now_ms, |tx| {
+                let recorded = if let Some(recorded) =
+                    Self::record_autonomous_result(tx, session_id, seq, &json, now_ms, metadata)?
+                {
+                    recorded
+                } else if let Some(recorded) =
+                    Self::record_prompt_result(tx, session_id, seq, event, &json, now_ms, metadata)?
+                {
+                    recorded
+                } else {
                     match Self::insert_scoped_event(tx, session_id, seq, &json, now_ms, metadata)? {
                         0 => RecordDisposition::Existing { seq },
                         _ => RecordDisposition::Inserted,
-                    },
-                ),
-            }
-        })?;
+                    }
+                };
+                // A duplicate cannot add evidence to the ledger.
+                if let Some(fence) = fence.filter(|_| recorded == RecordDisposition::Inserted) {
+                    provider_outcome =
+                        provider_switches::observe(tx, session_id, seq, event, fence)?;
+                }
+                Ok(recorded)
+            })?;
         trace!(
             target: "acp.event_store",
             session = %session_id,
@@ -1009,7 +1099,7 @@ impl EventStore {
             bytes = json.len(),
             "recorded event"
         );
-        Ok(recorded)
+        Ok((disposition, recorded_at, provider_outcome))
     }
 
     /// Record with an explicit `created_at` (ms epoch) for recency-sensitive tests.
@@ -1163,6 +1253,7 @@ impl EventStore {
                     transcript_checkpoint::TABLE,
                     PROVIDER_TURN_TABLE,
                     wakeups::WAITS_TABLE,
+                    provider_switches::TABLE,
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE session_id = ?1"),
@@ -2154,6 +2245,7 @@ mod tests {
                 &Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
                 &EventMetadata::history(),
             )
@@ -2167,6 +2259,7 @@ mod tests {
                 Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ]
         };
@@ -2240,6 +2333,7 @@ mod tests {
                 Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ]
         };

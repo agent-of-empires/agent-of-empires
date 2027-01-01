@@ -320,6 +320,7 @@ fn set_resume_target_in(
         .find(|row| row.id == id)
         .ok_or(crate::session::SessionGone)?;
     check_selection(&inst, &body)?;
+    super::lifecycle::ensure_sandbox_switch_clear(&inst)?;
     let pending_recovery =
         verify_pending(&inst, storage).map_err(|error| error.context(ResumeRefused))?;
     let expected_handoff = serde_json::to_value(&inst.terminal_handoff)?;
@@ -365,6 +366,7 @@ fn set_resume_target_in(
                 .find(|row| row.id == id)
                 .ok_or(crate::session::SessionGone)?;
             check_selection(inst, &body)?;
+            super::lifecycle::ensure_sandbox_switch_clear(inst)?;
             anyhow::ensure!(
                 inst.created_at == snapshot.created_at
                     && inst.lifecycle_generation == snapshot.lifecycle_generation

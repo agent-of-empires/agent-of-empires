@@ -126,6 +126,7 @@ fn edit_identity_matches(row: &Instance, expected: &Instance) -> bool {
 }
 
 fn ensure_acp_move_allowed(row: &Instance, changes_context: bool) -> anyhow::Result<()> {
+    super::lifecycle::ensure_sandbox_switch_clear(row)?;
     anyhow::ensure!(
         !changes_context || !row.has_unresolved_acp_establishment(),
         EstablishmentRefusal::Unresolved
@@ -739,6 +740,7 @@ async fn edit_session(
             .find(|row| row.id == live.id)
             .cloned()
             .ok_or(crate::session::SessionGone)?;
+        super::lifecycle::ensure_sandbox_switch_clear(&before)?;
         before.source_profile.clone_from(&live.source_profile);
         before.merge_runtime_from_reload(&live);
         anyhow::ensure!(
@@ -1005,6 +1007,7 @@ async fn edit_session(
             edit_identity_matches(&current, &before),
             crate::session::LifecycleReservationError::Superseded
         );
+        super::lifecycle::ensure_sandbox_switch_clear(&current)?;
         let mut after = after;
         after.acp_session_id = current.acp_session_id.clone();
         after.acp_establishment = current.acp_establishment.clone();
@@ -1282,6 +1285,9 @@ fn session_edit_error(
             message.to_owned()
         }
     };
+    if error.is::<super::lifecycle::SandboxSwitchPending>() {
+        return api_error_with_code_header(ApiErrorCode::LifecycleLocked, error.to_string());
+    }
     if error.is::<BranchOwnershipUnavailable>() {
         return rename_not_applied();
     }
@@ -1521,6 +1527,12 @@ pub async fn attach_session_project(
     let namespace = state.profile_namespace.clone().read_owned().await;
     let profile = match state.instances.read().await.iter().find(|row| row.id == id) {
         Some(row) => {
+            if let Err(error) = super::lifecycle::ensure_sandbox_switch_clear(row) {
+                return api_error_with_code_header(
+                    ApiErrorCode::LifecycleLocked,
+                    error.to_string(),
+                );
+            }
             if body
                 .expected_profile
                 .as_ref()

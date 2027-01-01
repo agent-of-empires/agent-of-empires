@@ -145,6 +145,21 @@ impl Instance {
         skip_on_launch: bool,
         storage: &dyn crate::session::SessionStore,
         require_tracked_row: bool,
+        handoff: Option<(TerminalHandoffKey, bool, ResumeAttemptPolicy)>,
+    ) -> Result<LaunchSidOutcome> {
+        self.launch_created_pane = false;
+        let started =
+            self.start_reserved(size, skip_on_launch, storage, require_tracked_row, handoff);
+        self.settle_launch_container(storage, started.as_ref().err(), false);
+        started
+    }
+
+    fn start_reserved(
+        &mut self,
+        size: Option<(u16, u16)>,
+        skip_on_launch: bool,
+        storage: &dyn crate::session::SessionStore,
+        require_tracked_row: bool,
         mut handoff: Option<(TerminalHandoffKey, bool, ResumeAttemptPolicy)>,
     ) -> Result<LaunchSidOutcome> {
         storage.check_available()?;

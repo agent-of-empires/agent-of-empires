@@ -67,13 +67,102 @@ async fn settle_deferred_release<F>(
     }
 }
 
+/// Stops a session again that was `stopped` until a failed operation resumed it at
+/// `generation`, unless something else has the session since. Retried until it is stored.
+pub(crate) async fn put_stop_back(
+    state: &Arc<AppState>,
+    stopped: Instance,
+    generation: u64,
+    intent: Option<crate::process::worker_registry::StopIntent>,
+) {
+    let id = stopped.id.clone();
+    let attempt = {
+        let (state, stopped) = (state.clone(), Arc::new(stopped));
+        move || {
+            let (state, stopped, intent) = (state.clone(), stopped.clone(), intent.clone());
+            async move {
+                use crate::daemon::AcpWorkerState::{Resuming, Running};
+                let exclusion = match super::acp_sandbox::LaunchExclusion::acquire(
+                    state.clone(),
+                    &stopped.id,
+                    true,
+                )
+                .await
+                {
+                    Ok(exclusion) => exclusion,
+                    // Deleted meanwhile.
+                    Err(_) => return Ok(Ok(())),
+                };
+                let worker = state.acp_supervisor.worker_state(&stopped.id).await;
+                if matches!(worker, Running | Resuming) {
+                    return Ok(Ok(()));
+                }
+                if let Some(row) = state
+                    .instances
+                    .write()
+                    .await
+                    .iter_mut()
+                    .find(|row| row.id == stopped.id)
+                {
+                    // Holds the reconciler off even when the write below fails.
+                    stop_again(row, &stopped, generation);
+                }
+                tokio::task::spawn_blocking(move || {
+                    let _exclusion = exclusion;
+                    let storage = Storage::open(&stopped.source_profile, state.file_watch.clone())?;
+                    NativeSessionStore::with_storage(state, storage, None).settle_lifecycle_row(
+                        &stopped.id,
+                        None,
+                        |row| {
+                            if !stop_again(row, &stopped, generation) {
+                                tracing::warn!(target: "session.lifecycle", session = %stopped.id, "the session changed meanwhile, its stop is not put back");
+                            } else if let Some(intent) = &intent {
+                                crate::process::worker_registry::restore_stop(&stopped.id, intent)?;
+                            }
+                            Ok(false)
+                        },
+                    )
+                })
+                .await
+            }
+        }
+    };
+    if matches!(attempt().await, Ok(Ok(()))) {
+        return;
+    }
+    tracing::warn!(target: "session.lifecycle", session = %id, "could not store the stop of a session again, retrying");
+    let work = state.runtime.work.clone();
+    let shutdown = work.shutdown.clone();
+    work.spawn("session stop", async move {
+        settle_deferred_release(true, &shutdown, attempt).await;
+    });
+}
+
+fn stop_again(row: &mut Instance, stopped: &Instance, generation: u64) -> bool {
+    let unchanged = row.lifecycle_generation == generation
+        && row.created_at == stopped.created_at
+        && row.is_structured()
+        && row.ensure_startable().is_ok()
+        && row.agent_name == stopped.agent_name
+        && row.agent_provider == stopped.agent_provider
+        && row.require_resolved_acp_selection().is_ok()
+        && row.lifecycle_reservation.is_none()
+        && row.terminal_handoff.is_none();
+    if unchanged {
+        row.status = stopped.status;
+        row.idle_dormant_since = stopped.idle_dormant_since;
+        row.set_idle_entry(stopped.idle_entered_at);
+    }
+    unchanged
+}
+
 // The caller retains namespace and operation exclusion on a blocking worker.
 pub(crate) struct NativeSessionStore {
     storage: Storage,
     state: Arc<AppState>,
     runtime: tokio::runtime::Handle,
     status_id: Option<String>,
-    launch_identity: Option<(String, String, u64, Option<String>)>,
+    launch_identity: Option<(String, String, u64, Vec<Option<String>>)>,
     local_resume_repair: bool,
 }
 
@@ -109,14 +198,25 @@ impl NativeSessionStore {
                     && row.launch_is_finalized(),
                 crate::session::LifecycleReservationError::Superseded
             );
-            store.launch_identity = Some((id, title, generation, provider));
+            store.launch_identity = Some((id, title, generation, vec![provider]));
             Ok((Arc::new(store), exclusion))
         })
         .await?
     }
 
+    /// The store of a launch that switches to `provider`. The row names it once the switch is
+    /// saved, and a restart after a crash still uses this store then.
+    pub(crate) fn switching_to(self: Arc<Self>, provider: &str) -> Arc<Self> {
+        let mut store = self;
+        let fresh = Arc::get_mut(&mut store).expect("a store just opened for this switch");
+        if let Some((.., providers)) = &mut fresh.launch_identity {
+            providers.push(Some(provider.to_owned()));
+        }
+        store
+    }
+
     fn validate_launch_identity(&self, rows: &[Instance]) -> Result<()> {
-        let Some((id, title, generation, provider)) = &self.launch_identity else {
+        let Some((id, title, generation, providers)) = &self.launch_identity else {
             return Ok(());
         };
         let row = rows
@@ -127,7 +227,7 @@ impl NativeSessionStore {
         anyhow::ensure!(
             &row.title == title
                 && row.lifecycle_generation == *generation
-                && &row.agent_provider == provider
+                && providers.contains(&row.agent_provider)
                 && row.is_structured()
                 && row.terminal_handoff.is_none()
                 && row.launch_is_finalized(),
@@ -1147,7 +1247,7 @@ fn mark_profile_failure(
     error: &anyhow::Error,
     _publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
 ) {
-    tracing::warn!(target: "server.session_store", profile, %error, "session store unavailable");
+    tracing::warn!(target: "server.session_store", profile, error = %format_args!("{error:#}"), "session store unavailable");
     *state.canonical_health.blocking_write() = crate::daemon::RuntimeHealth::Degraded {
         code: crate::daemon::ReloadFailureCode::ProfileData,
         profiles: vec![profile.to_owned()],
@@ -1164,7 +1264,7 @@ fn mark_checkpoint_failure(
     if let Some(failure) = error
         .downcast_ref::<crate::migrations::v027_isolate_sandbox_stores::SandboxCheckpointFailure>(
     ) {
-        tracing::warn!(target: "server.session_store", %error, "sandbox registry unavailable");
+        tracing::warn!(target: "server.session_store", error = %format_args!("{error:#}"), "sandbox registry unavailable");
         *state.canonical_health.blocking_write() = crate::daemon::RuntimeHealth::Degraded {
             code: if failure.profile.is_some() {
                 crate::daemon::ReloadFailureCode::ProfileData

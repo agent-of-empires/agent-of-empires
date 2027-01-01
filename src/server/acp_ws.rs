@@ -79,6 +79,11 @@ pub struct AcpWsQuery {
     /// The runtime protocol version the client speaks; required from every client.
     #[serde(default)]
     pub protocol: Option<u16>,
+    /// Observe this durable operation rather than inferring it from transcript events.
+    #[serde(default)]
+    pub provider_switch: Option<String>,
+    #[serde(default)]
+    pub outcome_only: Option<u8>,
 }
 
 /// Public route handler for the structured view WebSocket.
@@ -105,6 +110,13 @@ pub async fn acp_ws(
             format!(
                 "Daemon speaks runtime protocol {RUNTIME_PROTOCOL_VERSION}; match aoe versions"
             ),
+        );
+    }
+    if q.outcome_only == Some(1) && q.provider_switch.is_none() {
+        return crate::server::api::api_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "outcome_only requires provider_switch",
         );
     }
     // Logged at DEBUG so we can prove the route was reached even when the upgrade fails.
@@ -149,6 +161,15 @@ async fn handle(
 }
 
 async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>, q: AcpWsQuery) {
+    if let Some(selected) = q
+        .provider_switch
+        .as_deref()
+        .filter(|_| q.outcome_only == Some(1))
+    {
+        serve_provider_switch(socket, &session_id, &state, selected).await;
+        _ = socket.send(Message::Close(None)).await;
+        return;
+    }
     let preview = q.preview == Some(1);
     let view = (!preview).then(|| crate::server::unused::open_view(&state, &session_id));
 
@@ -212,6 +233,12 @@ async fn serve_outgoing(
     // Subscribe BEFORE the replay snapshot so events published in the window between
     // snapshot and live-loop entry land in `rx`.
     let mut rx = state.acp_events_tx.subscribe();
+    // Subscribe before reading the durable snapshot. A commit between this read and the
+    // live loop stays queued, and full snapshots let us discard duplicate revisions.
+    let mut outcomes = ProviderSwitchProjection::new(state, session_id, q.provider_switch);
+    if !outcomes.refresh(socket, state, session_id).await {
+        return;
+    }
     let mut runtime_snapshots = state.runtime.subscribe_snapshots();
 
     // Agent and model seed identity until an event changes it; the drain
@@ -299,6 +326,13 @@ async fn serve_outgoing(
                     debug!(target: "acp.ws", session = %session_id, "ws Ping send failed, peer gone");
                     break;
                 }
+                // A history purge may remove the tracked row without a new revision to send.
+                if outcomes.last.is_some() && !outcomes.refresh(socket, state, session_id).await { break; }
+            }
+            outcome = outcomes.changed() => {
+                if outcome.is_err() || !outcomes.refresh(socket, state, session_id).await {
+                    break;
+                }
             }
             changed = runtime_snapshots.changed() => {
                 if changed.is_err() { break; }
@@ -367,7 +401,9 @@ async fn serve_outgoing(
                             "kind": "lagged",
                             "skipped": skipped,
                         });
-                        if socket.send(Message::Text(gap.to_string().into())).await.is_err() {
+                        if socket.send(Message::Text(gap.to_string().into())).await.is_err()
+                            || !outcomes.refresh(socket, state, session_id).await
+                        {
                             break;
                         }
                         // Rebuild both folds before a later Stop reaches missed terminals.
@@ -446,6 +482,170 @@ async fn serve_outgoing(
     debug!(target: "acp.ws", session = %session_id, "agent ws disconnected");
     let close_frame = replay_incomplete.then(replay_incomplete_close);
     _ = socket.send(Message::Close(close_frame)).await;
+}
+
+/// A projection has no transcript cursor: subscribe first, then read the authoritative row.
+struct ProviderSwitchProjection {
+    rx: Option<
+        tokio::sync::broadcast::Receiver<crate::acp::provider_switch::ProviderSwitchOutcome>,
+    >,
+    invalidations: Option<tokio::sync::broadcast::Receiver<String>>,
+    selected: Option<String>,
+    session_id: String,
+    last: Option<(String, u64)>,
+}
+
+impl ProviderSwitchProjection {
+    fn new(state: &AppState, session_id: &str, selected: Option<String>) -> Self {
+        Self {
+            rx: state.acp_supervisor.subscribe_provider_switches(),
+            invalidations: state
+                .acp_supervisor
+                .subscribe_provider_switch_invalidations(),
+            selected,
+            session_id: session_id.to_owned(),
+            last: None,
+        }
+    }
+
+    async fn changed(&mut self) -> Result<(), ()> {
+        let Some(rx) = &mut self.rx else {
+            return std::future::pending().await;
+        };
+        loop {
+            tokio::select! {
+                outcome = rx.recv() => match outcome {
+                    Ok(outcome) if outcome.session_id == self.session_id
+                        && self.selected.as_ref().is_none_or(|id| id == &outcome.switch_id) => return Ok(()),
+                    Ok(_) => {},
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return Ok(()),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Err(()),
+                },
+                invalidation = async {
+                    match &mut self.invalidations {
+                        Some(invalidations) => invalidations.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => match invalidation {
+                    Ok(id) if id == self.session_id => return Ok(()),
+                    Ok(_) => {},
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return Ok(()),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Err(()),
+                },
+            }
+        }
+    }
+
+    async fn snapshot(
+        &self,
+        state: &AppState,
+        session: &str,
+    ) -> anyhow::Result<Option<crate::acp::provider_switch::ProviderSwitchOutcome>> {
+        match &self.selected {
+            Some(id) => {
+                state
+                    .acp_supervisor
+                    .provider_switch_outcome(session, id)
+                    .await
+            }
+            None => {
+                state
+                    .acp_supervisor
+                    .latest_provider_switch_outcome(session)
+                    .await
+            }
+        }
+    }
+
+    async fn refresh(
+        &mut self,
+        socket: &mut (impl Sink<Message, Error = axum::Error> + Unpin),
+        state: &AppState,
+        session: &str,
+    ) -> bool {
+        let read = self.snapshot(state, session).await;
+        let outcome = match read {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) if self.selected.is_none() && self.last.is_none() => return true,
+            missing => {
+                let reason = if missing.is_ok() {
+                    "not_recorded"
+                } else {
+                    "storage_error"
+                };
+                let selected = self.selected.as_deref();
+                let Some(id) = selected.or_else(|| self.last.as_ref().map(|(id, _)| id.as_str()))
+                else {
+                    // A legacy transcript socket with no known operation can still read history.
+                    return true;
+                };
+                let payload = serde_json::json!({"kind": "provider_switch_unavailable", "switch_id": id, "reason": reason});
+                let sent = socket
+                    .send(Message::Text(payload.to_string().into()))
+                    .await
+                    .is_ok();
+                self.last = None;
+                return sent && selected.is_none();
+            }
+        };
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|(id, revision)| id == &outcome.switch_id && *revision >= outcome.revision)
+        {
+            return true;
+        }
+        let payload = serde_json::json!({ "kind": "provider_switch_outcome", "outcome": &outcome });
+        if socket
+            .send(Message::Text(payload.to_string().into()))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        self.last = Some((outcome.switch_id, outcome.revision));
+        true
+    }
+}
+
+async fn serve_provider_switch(
+    socket: &mut WebSocket,
+    session: &str,
+    state: &AppState,
+    selected: &str,
+) {
+    let mut outcomes = ProviderSwitchProjection::new(state, session, Some(selected.to_owned()));
+    if socket
+        .send(Message::Text(protocol_frame().into()))
+        .await
+        .is_err()
+        || !outcomes.refresh(socket, state, session).await
+    {
+        return;
+    }
+    let mut ticks = tokio::time::interval(PING_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticks.tick().await;
+    let mut last_pong = Instant::now();
+    loop {
+        select! {
+            change = outcomes.changed() => {
+                if change.is_err() || !outcomes.refresh(socket, state, session).await { break; }
+            }
+            message = socket.recv() => match message {
+                Some(Ok(Message::Pong(_))) => last_pong = Instant::now(),
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                _ => {}
+            },
+            _ = ticks.tick() => {
+                if last_pong.elapsed() > PONG_IDLE_TIMEOUT
+                    || socket.send(Message::Text(heartbeat_frame().into())).await.is_err()
+                    || socket.send(Message::Ping(Vec::new().into())).await.is_err()
+                    || !outcomes.refresh(socket, state, session).await
+                { break; }
+            }
+        }
+    }
 }
 
 /// Close frame telling the client to reconnect and replay again.
@@ -2357,6 +2557,7 @@ mod tests {
                 Event::Stopped {
                     initiator: None,
                     reason: "rate_limit_exhausted_retries".into(),
+                    prompt_response: None,
                 },
                 false,
                 "none",
@@ -2366,6 +2567,7 @@ mod tests {
                 Event::Stopped {
                     initiator: None,
                     reason: "rate_limited".into(),
+                    prompt_response: None,
                 },
                 false,
                 "none",
@@ -2375,6 +2577,7 @@ mod tests {
                 Event::Stopped {
                     initiator: None,
                     reason: "rate_limit_exhausted_retries".into(),
+                    prompt_response: None,
                 },
                 true,
                 "exhausted",
@@ -2384,6 +2587,7 @@ mod tests {
                 Event::Stopped {
                     initiator: None,
                     reason: "rate_limited".into(),
+                    prompt_response: None,
                 },
                 false,
                 "exhausted",
@@ -3533,6 +3737,7 @@ mod tests {
                 Event::Stopped {
                     initiator: None,
                     reason: "prompt_failed".into(),
+                    prompt_response: None,
                 },
                 EventMetadata {
                     operation: Some(AcpOperationMetadata {
@@ -3751,6 +3956,7 @@ mod tests {
             Event::Stopped {
                 reason: "cancelled".into(),
                 initiator: None,
+                prompt_response: None,
             },
         );
         let folded = state
@@ -3891,6 +4097,79 @@ mod tests {
         .await
         .unwrap();
         (socket, server)
+    }
+
+    #[tokio::test]
+    async fn provider_switch_subscription_covers_the_snapshot_to_live_window() {
+        use crate::acp::provider_switch::{
+            ProviderSwitchAdmission, ProviderSwitchCommand, ProviderSwitchOutcomeState,
+        };
+        let state =
+            state_with_store(crate::acp::event_store::EventStore::temporary_for_test(1).unwrap());
+        let switch_id = uuid::Uuid::new_v4().to_string();
+        state
+            .acp_supervisor
+            .provider_switch_command(ProviderSwitchCommand::Admit(ProviderSwitchAdmission {
+                switch_id: switch_id.clone(),
+                session_id: "s-1".into(),
+                source_profile: "default".into(),
+                target_agent: "claude".into(),
+                target_provider: "vertex".into(),
+                previous_native_session_id: Some("loaded".into()),
+                authorized_session_lifecycle_generation: 1,
+            }))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut projection = ProviderSwitchProjection::new(&state, "s-1", Some(switch_id.clone()));
+        let initial = projection.snapshot(&state, "s-1").await.unwrap().unwrap();
+        assert_eq!(initial.state, ProviderSwitchOutcomeState::Switching);
+        // Commit after the first read but before entering the live receive. No prompt or
+        // transcript event wakes the observer; only its already-owned ledger subscription can.
+        state
+            .acp_supervisor
+            .provider_switch_command(ProviderSwitchCommand::Fail {
+                session_id: "s-1".into(),
+                switch_id: switch_id.clone(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), projection.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let terminal = projection.snapshot(&state, "s-1").await.unwrap().unwrap();
+        assert_eq!(terminal.state, ProviderSwitchOutcomeState::Failed);
+        assert!(terminal.revision > initial.revision);
+        let (mut socket, server) = connect_test_socket_query(
+            state,
+            &format!("provider_switch={switch_id}&outcome_only=1"),
+        )
+        .await;
+        let hello = next_text_frame(&mut socket).await;
+        assert_eq!(hello["kind"], "protocol");
+        let projected = next_text_frame(&mut socket).await;
+        assert_eq!(projected["kind"], "provider_switch_outcome");
+        assert_eq!(projected["outcome"]["state"], "failed");
+        assert_eq!(projected["outcome"]["revision"], terminal.revision);
+        drop(socket);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn missing_provider_switch_is_unavailable_not_a_transcript_success() {
+        let state =
+            state_with_store(crate::acp::event_store::EventStore::temporary_for_test(1).unwrap());
+        let id = uuid::Uuid::new_v4().to_string();
+        let (mut socket, server) =
+            connect_test_socket_query(state, &format!("provider_switch={id}&outcome_only=1")).await;
+        assert_eq!(next_text_frame(&mut socket).await["kind"], "protocol");
+        let unavailable = next_text_frame(&mut socket).await;
+        assert_eq!(unavailable["kind"], "provider_switch_unavailable");
+        assert_eq!(unavailable["reason"], "not_recorded");
+        assert_eq!(unavailable["switch_id"], id);
+        drop(socket);
+        server.abort();
     }
 
     async fn receive_kind(socket: &mut TestSocket, kind: &str) -> serde_json::Value {
@@ -4271,6 +4550,7 @@ mod tests {
                     Event::Stopped {
                         reason: "done".into(),
                         initiator: None,
+                        prompt_response: None,
                     }
                 } else {
                     Event::ThinkingEnded
@@ -4398,6 +4678,7 @@ mod tests {
                 Event::Stopped {
                     reason: "cancelled".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ),
             (20, Event::ThinkingEnded),

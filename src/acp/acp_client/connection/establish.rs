@@ -452,7 +452,11 @@ fn spawn_resume_idle_watchdog(shared: Arc<Shared>, connection: &ConnectionTo<Age
                         info!(target: "acp.protocol", session = %shared.session_label, idle_ms,
                             "resume-idle watchdog: synthesizing Stopped for orphaned in-flight turn");
                         clear_captured_rejections(&shared.rate_limit_rejections);
-                        permit.send(Event::Stopped {reason:"reattach_idle".into() ,initiator:None});
+                        permit.send(Event::Stopped {
+                            reason: "reattach_idle".into(),
+                            initiator: None,
+                            prompt_response: None,
+                        });
                     },
                 ));
                 return Ok(());
@@ -470,6 +474,10 @@ impl Session {
         let control = self.control.as_ref().ok_or_else(|| {
             acp_internal_error("native adoption requires the owned control protocol".into())
         })?;
+        self.shared
+            .state
+            .loaded_from_storage
+            .store(true, Ordering::Relaxed);
         let result = match resume_by {
             Some(deadline) => tokio::time::timeout_at(deadline, control.resume_session())
                 .await
@@ -539,6 +547,11 @@ impl Session {
                 self.shared
                     .suppress_history_replay
                     .store(!import, Ordering::Relaxed);
+                // Only reporting reads this: a late refusal of a loaded conversation.
+                self.shared
+                    .state
+                    .loaded_from_storage
+                    .store(true, Ordering::Relaxed);
                 // The original load's known identity admits reverse callbacks
                 // without waiting for the result those callbacks may complete.
                 self.shared

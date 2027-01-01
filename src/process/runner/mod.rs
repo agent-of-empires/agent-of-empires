@@ -136,6 +136,9 @@ pub struct AcpRunnerArgs {
     /// JSON `Execution` the daemon pinned for this runner.
     #[arg(long)]
     pub execution: Option<String>,
+    /// JSON `SwitchedFrom` of the switch that starts this runner.
+    #[arg(long)]
+    pub switched_from: Option<String>,
     /// Launch config the daemon wrote for the proxy; the runner removes it at exit.
     #[arg(long)]
     pub proxy_launch_config: Option<PathBuf>,
@@ -284,6 +287,12 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         .map(serde_json::from_str)
         .transpose()
         .context("parsing execution")?;
+    record.switched_from = args
+        .switched_from
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .context("parsing the switch")?;
     let shutdown_signal = wait_for_shutdown();
     tokio::pin!(shutdown_signal);
     let spawned = register_and_spawn_agent(&args, &record, shutdown_signal.as_mut()).await;
@@ -920,6 +929,7 @@ mod tests {
             proxy: None,
             degraded: None,
             adapter_compat: None,
+            switched_from: None,
             execution: None,
             proxy_launch_config: None,
             adapter_version_dir: None,

@@ -1307,6 +1307,15 @@ pub(crate) async fn start_server(
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
     });
     state.session_service.bind_native_state(&state);
+    // Recover exact sandbox custody before ordinary attachment is admitted.
+    // Busy Refused debt remains on the row and is excluded from generic ledger
+    // recovery until its durable source restoration has been acknowledged.
+    super::acp_reconciler::recover_startup_sandbox_switches(&state).await;
+    let provider_recovery_rows = state.instances.read().await.clone();
+    state
+        .acp_supervisor
+        .recover_provider_switches(&provider_recovery_rows)
+        .await?;
     if let Some(host) = &plugin_host {
         host.set_suggestions_rpc(Arc::new(api::SuggestionRpc::new(Arc::downgrade(&state))));
     }

@@ -125,10 +125,29 @@ pub struct WorkerRecord {
     /// records and a daemon that died before writing it leave it unset.
     #[serde(default)]
     pub execution: Option<crate::acp::agent_profiles::Execution>,
+    /// What the session had before the switch that started this runner.
+    #[serde(default)]
+    pub switched_from: Option<SwitchedFrom>,
     pub scope: ScopeOwnership,
     pub started_at: u64,
     pub last_attached_at: Option<u64>,
     pub detached_at: Option<u64>,
+}
+
+/// The agent and provider a session's row names until a switch is saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchedFrom {
+    agent: Option<String>,
+    provider: Option<String>,
+}
+
+impl SwitchedFrom {
+    pub fn of(row: &crate::session::Instance) -> Self {
+        Self {
+            agent: row.agent_name.clone(),
+            provider: row.agent_provider.clone(),
+        }
+    }
 }
 
 /// Non-destructive admission refusal, independent of native process liveness.
@@ -286,7 +305,6 @@ pub fn refusal_still_applies(session_id: &str, refusal: &ControlAdmissionRefusal
         Ok(None) | Err(_) => true,
     }
 }
-
 impl WorkerRecord {
     #[expect(
         clippy::too_many_arguments,
@@ -327,6 +345,7 @@ impl WorkerRecord {
             degraded: None,
             adapter_compat: None,
             execution: None,
+            switched_from: None,
             scope: ScopeOwnership::Unscoped,
             started_at: now_secs(),
             last_attached_at: None,
@@ -381,6 +400,7 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
             "yolo_mode_id": "bypass",
             "legacy_mode_fallback": false,
         },
+        "switched_from": {"agent": "claude", "provider": "vertex"},
         "degraded": "Proxy",
         "scope": {"state": "owned", "unit": "u"},
         "started_at": 5_000_000_000_u64,
@@ -665,6 +685,16 @@ pub fn admit_resume(
     try_registry_lock(session_id)?
         .ok_or(RegistryBusy)?
         .admit_resume(authority, observed)
+}
+
+/// Puts back a stop that [`admit_resume`] consumed, unless there is a newer one.
+pub fn restore_stop(session_id: &str, consumed: &StopIntent) -> Result<()> {
+    with_registry_lock(session_id, || {
+        if stop_intent(session_id)?.is_some() {
+            return Ok(());
+        }
+        crate::session::atomic_write(&stop_path(session_id)?, &serde_json::to_vec(consumed)?)
+    })
 }
 
 pub fn retire_selected(selected: &WorkerRecord) -> Result<()> {

@@ -58,6 +58,9 @@ pub enum AcpError {
     Transport(String),
     #[error("runner attach handshake timed out")]
     AttachTimedOut,
+    /// The agent answered `initialize`, but did not open its session in time.
+    #[error("agent did not open a session in time")]
+    SessionTimedOut,
     #[error("runner attach handshake was interrupted")]
     AttachInterrupted,
     #[error("The session is busy. Try again in a moment.")]

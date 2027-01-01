@@ -222,9 +222,9 @@ fn probe_exists_with(
     runtime: crate::containers::ContainerRuntime,
     id: &str,
 ) -> Result<(bool, bool)> {
-    let name = crate::containers::DockerContainer::generate_name(id);
-    match runtime.does_container_exist(&name) {
-        Ok(running) => Ok((running, false)),
+    // One a launch set aside counts: a later launch may take it back.
+    match crate::containers::DockerContainer::new(id, "", runtime).exists_under_any_name() {
+        Ok(exists) => Ok((exists, false)),
         Err(crate::containers::error::DockerError::NotInstalled) => Ok((false, false)),
         Err(error) if v027::runtime_cannot_answer(&error) => {
             tracing::warn!("sandbox reclaim keeping {id}: container runtime unavailable ({error})");

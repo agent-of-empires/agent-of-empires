@@ -47,8 +47,31 @@ pub enum DockerError {
     #[error("Failed to remove container: {0}")]
     RemoveFailed(String),
 
+    #[error("Failed to rename container: {0}")]
+    RenameFailed(String),
+
     #[error("Failed to inspect container: {0}")]
     InspectFailed(String),
+
+    /// `reason` names the source and the way out, never a value, a host path or the runtime's
+    /// own output: remote clients read it.
+    #[error("AoE kept the sandbox container, because it cannot tell what a new one would get for {name}: {reason}")]
+    ProviderInputUnknown { name: String, reason: String },
+
+    /// The old container stays. The text says why and the way out, in plain words.
+    #[error("{0}")]
+    ContainerKept(String),
+
+    /// [`Self::ContainerKept`] because the runtime cannot keep it next to the new one the
+    /// launch needs, whatever the launch needs that for.
+    #[error("{0}")]
+    CannotReplace(String),
+
+    /// There is no guest to reuse, and the runtime cannot roll back a switch-created guest.
+    #[error(
+        "The Apple Container sandbox is missing, and AoE cannot safely roll back a new one during a switch. Use Docker or Podman, or create a new Session with the desired agent or provider"
+    )]
+    CannotCreateSwitchSandbox,
 
     #[error("Cancelled: {0}")]
     Cancelled(String),

@@ -1,6 +1,7 @@
 //! The watchdog cancels a managed Native prompt without inventing its completion.
 
 use crate::acp::protocol::{AcpOriginalRequestResult, AcpPromptObservation};
+use crate::acp::provider_switch::{PromptValidationKind, PromptValidationOrigin};
 use crate::acp::state::Event;
 use crate::acp::supervisor::test_support::runner_config;
 use crate::server::managed::{shim_node, shim_path, with_managed, ManagedClient, ManagedScope};
@@ -87,7 +88,15 @@ async fn parked_turn(scope: &mut ManagedScope, prompt: &str) -> (ManagedClient, 
         .acp_event_store
         .highest_seq(&client.id)
         .unwrap();
-    client.send_prompt(prompt, &[]).await.unwrap();
+    // A real user prompt: the candidate a provider switch would validate against.
+    let origin = PromptValidationOrigin {
+        seq: 42,
+        kind: PromptValidationKind::User,
+    };
+    client
+        .send_prompt_observing(prompt, prompt, &[], Some(origin))
+        .await
+        .unwrap();
     (client, before)
 }
 
@@ -116,6 +125,16 @@ async fn managed_silent_prompt_needs_its_original_result() {
             let [terminal] = stops.as_slice() else {
                 panic!("expected exactly one native terminal, got {}", stops.len());
             };
+            assert!(
+                matches!(
+                    terminal.event.as_ref(),
+                    Event::Stopped {
+                        prompt_response: None,
+                        ..
+                    }
+                ),
+                "a watchdog-ended turn is not provider acceptance"
+            );
             assert!(terminal.metadata.native_prompt_id.is_some());
             assert!(terminal.metadata.native_origin.is_some());
             assert!(matches!(

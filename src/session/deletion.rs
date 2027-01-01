@@ -141,6 +141,10 @@ pub fn drop_failed_purge(
             .ok_or(crate::session::SessionGone)?;
         let row = &rows[index];
         anyhow::ensure!(
+            row.staged_sandbox_switch.is_none(),
+            LifecycleReservationError::Busy(LifecycleOperation::Launch)
+        );
+        anyhow::ensure!(
             consent.matches(row),
             crate::session::LifecycleReservationError::Superseded
         );
@@ -406,6 +410,10 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         let mut busy_holder = None;
         store.update(|instances, _groups| {
             if let Some(stored) = instances.iter().find(|instance| instance.id == id) {
+                anyhow::ensure!(
+                    stored.staged_sandbox_switch.is_none(),
+                    LifecycleReservationError::Busy(LifecycleOperation::Launch)
+                );
                 if let Some(consent) = &consent {
                     if !consent.matches(stored) {
                         rejected = Some((

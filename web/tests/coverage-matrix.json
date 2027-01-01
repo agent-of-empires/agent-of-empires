@@ -2,6 +2,26 @@
   "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
+      "id": "acp.provider-switch-outcome",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/components/acp/__tests__/useProviderSwitch.test.tsx",
+        "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx",
+        "src/hooks/useAcpSession.test.ts",
+        "src/hooks/acpSession/reducer.test.ts",
+        "src/hooks/acpSession/stateCache.test.ts",
+        "src/lib/api.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/useProviderSwitch.ts",
+        "web/src/components/acp/ProviderSwitchNotice.tsx",
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/hooks/acpSession/useAcpConnection.ts"
+      ],
+      "notes": "Authoritative operation snapshots are independent of transcript retention. The POST spinner ends while confirmation stays pending, an actual send remains usable, remount rehydrates latest status, stale per-id revisions and late retired switches cannot reopen confirmation, and an in-flight status GET cannot overwrite a newer socket snapshot. Reset uses the existing transcript row and recap warning without synthesizing either from outcome state. A refused outcome warns that the new provider refused the conversation and says how to recover. Interrupted and superseded outcomes remain unconfirmed, never inferred context loss. These deterministic hook/component tests do not establish the live daemon/runner or browser layout; remote live Web and TUI proof is required separately."
+    },
+    {
       "id": "acp.current-native-authority",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -5008,7 +5028,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/lib/acpTypes.ts"
       ],
-      "notes": "Provider requests remain single-flight across keyed session-view remounts and keep controls locked until settlement. Canonical changes observed during a pending request invalidate its late echo, including a return to the previous provider. Open model menus close when turn or provider locks arrive. Model search filters case-insensitively by display name and provider/model id with whitespace-separated terms. Unit tests cover empty results, pending choices, confirmed values, and reset on reopen; the mocked browser spec covers a switch that posts and waits for the adapter. Desktop and short viewports center the current model on open, reopen, and search clearing without moving the page or taking search focus. Before searching, Enter preserves the current model and arrows navigate from it; reopening after a switch reveals the newly confirmed model. Keyboard selection from the search field or from a result returns focus to the chip while pointer clicks are left alone, Escape during IME composition cancels the candidate without closing the menu, and an advertised list with no options reads as unavailable rather than as a failed search. Fast mode and Ultracode arrive as model_config selects with exactly on and off choices and render as switches beside the model and effort pickers: a click sends the opposite value, the switch shows the confirmed value and disables while its request is pending, other model_config options and categories render nothing, and a switch disappears when the adapter stops advertising its option (SessionConfigControls.test.tsx). Persistence, respawn and reset re-apply are covered by the Rust integration tests in tests/integration/acp_model_respawn.rs, and the TUI picker and status line by unit tests in src/tui/structured_view."
+      "notes": "Provider requests remain single-flight across keyed session-view remounts and keep controls locked until settlement. Canonical changes observed during a pending request invalidate its late echo, including a return to the previous provider. Open model menus close when turn or provider locks arrive. Model search filters case-insensitively by display name and provider/model id with whitespace-separated terms. Unit tests cover empty results, pending choices, confirmed values, and reset on reopen; the mocked browser spec covers a switch that posts and waits for the adapter. The provider choices come from the Session row, which the Daemon republishes after a plugin toggle, install, update or uninstall, so an idle dashboard drops a provider no plugin declares any more (a_successful_plugin_job_republishes_session_rows in src/server/api/plugins.rs). Desktop and short viewports center the current model on open, reopen, and search clearing without moving the page or taking search focus. Before searching, Enter preserves the current model and arrows navigate from it; reopening after a switch reveals the newly confirmed model. Keyboard selection from the search field or from a result returns focus to the chip while pointer clicks are left alone, Escape during IME composition cancels the candidate without closing the menu, and an advertised list with no options reads as unavailable rather than as a failed search. Fast mode and Ultracode arrive as model_config selects with exactly on and off choices and render as switches beside the model and effort pickers: a click sends the opposite value, the switch shows the confirmed value and disables while its request is pending, other model_config options and categories render nothing, and a switch disappears when the adapter stops advertising its option (SessionConfigControls.test.tsx). Persistence, respawn and reset re-apply are covered by the Rust integration tests in tests/integration/acp_model_respawn.rs, and the TUI picker and status line by unit tests in src/tui/structured_view."
     },
     {
       "id": "acp.mobile-composer-options",

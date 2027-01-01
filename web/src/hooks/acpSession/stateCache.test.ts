@@ -12,6 +12,7 @@ import {
   type AcpState,
   type ActivityRow,
   type BackgroundAgent,
+  type ProviderSwitchOutcome,
 } from "../../lib/acpTypes";
 import {
   PENDING_DONE_KEY_PREFIX,
@@ -48,6 +49,29 @@ beforeEach(() => localStorage.clear());
 afterEach(() => vi.restoreAllMocks());
 
 describe("loadPersistedState", () => {
+  it("keeps provider outcomes in memory but never restores them as authoritative browser data", () => {
+    const outcome: ProviderSwitchOutcome = {
+      version: 1,
+      switch_id: "switch",
+      session_id: "s-1",
+      provider: "vertex",
+      revision: 3,
+      state: "pending",
+      committed: true,
+      context_reset: null,
+      reason: "awaiting_prompt",
+      validation: null,
+      successor_switch_id: null,
+    };
+    const state = { ...emptyAcpState(), providerSwitchOutcome: outcome, retiredProviderSwitchIds: ["older"] };
+    cacheSet("s-1", state);
+    expect(cacheGet("s-1")?.providerSwitchOutcome).toBe(outcome);
+    persistState("s-1", state);
+    expect(loadPersistedState("s-1")?.providerSwitchOutcome).toBeNull();
+    expect(loadPersistedState("s-1")?.retiredProviderSwitchIds).toBeUndefined();
+    clearAcpCache();
+  });
+
   it.each([
     "pendingElicitations",
     "oldestSeq",

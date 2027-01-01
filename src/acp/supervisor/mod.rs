@@ -4,6 +4,8 @@
 mod agents;
 pub mod drain;
 pub mod launch;
+mod provider_launches;
+mod provider_outcomes;
 mod publish;
 pub use publish::{NoticeFence, UserPrompt};
 mod requests;
@@ -483,6 +485,9 @@ pub struct Supervisor<S: BroadcastSink> {
     pub worker_notify: Arc<tokio::sync::Notify>,
     #[cfg(not(any(test, debug_assertions)))]
     worker_notify: Arc<tokio::sync::Notify>,
+    provider_switch_launches:
+        Arc<std::sync::Mutex<HashMap<String, provider_launches::ProviderSwitchLaunch>>>,
+    provider_switch_daemon_id: Arc<str>,
     #[cfg(any(test, debug_assertions))]
     worker_waits: tokio::sync::broadcast::Sender<String>,
     #[cfg(any(test, debug_assertions))]
@@ -898,8 +903,8 @@ pub struct SpawnRequest {
     pub config_path: PathBuf,
     pub additional_dirs: Vec<PathBuf>,
     pub provider_env: Vec<(String, String)>,
-    /// LLM backend pinned on the session row, one of
-    /// `session::environment::AGENT_PROVIDERS`; `None` defers to the host.
+    /// LLM backend pinned on the session row; `None`, or an id the agent does
+    /// not declare, defers to the host.
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -992,6 +997,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             warmed_up_agents: Arc::default(),
             agent_warmup_locks: Arc::default(),
             worker_notify: Arc::default(),
+            provider_switch_launches: Arc::default(),
+            provider_switch_daemon_id: uuid::Uuid::new_v4().to_string().into(),
             #[cfg(any(test, debug_assertions))]
             worker_waits: tokio::sync::broadcast::channel(64).0,
             #[cfg(any(test, debug_assertions))]
@@ -1319,6 +1326,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.explicit_retries).remove(session_id);
         lock_recover(&self.respawned_in_place).remove(session_id);
         lock_recover(&self.retired_through).remove(session_id);
+        lock_recover(&self.provider_switch_launches).remove(session_id);
         lock_recover(&self.orphan_stops).remove(session_id);
         Ok(())
     }
@@ -1467,6 +1475,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.lifecycle).slot_epoch(session_id)
     }
 
+    /// The session's lease and worker phase, read together, so a caller that gave its launch
+    /// guards up can tell whether another launch took the worker meanwhile.
+    pub fn worker_owner(&self, session_id: &str) -> (Option<Lease>, WorkerPhase) {
+        let lifecycle = lock_recover(&self.lifecycle);
+        (
+            lifecycle.current_lease(session_id),
+            lifecycle.phase(session_id),
+        )
+    }
+
     /// The exact pending launch may hold queue entries, not deliver Native input.
     pub fn pending_queue_start_phase(
         &self,
@@ -1513,6 +1531,15 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await
             .get(id)
             .is_some_and(|worker| worker.lease.epoch() == generation)
+    }
+
+    /// Marks a launch as a switch of `row`; see [`LifecycleTable::note_switch`].
+    pub fn note_switch(
+        &self,
+        lease: &Lease,
+        row: &crate::session::Instance,
+    ) -> tokio::sync::oneshot::Receiver<crate::acp::runner_lifecycle::SwitchStart> {
+        lock_recover(&self.lifecycle).note_switch(lease, row)
     }
 
     /// Automatic respawns retain the originating launch; a new launch supersedes it.
@@ -1607,6 +1634,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id: session_id.to_string(),
             requests: Arc::clone(&self.spawn_requests),
         })
+    }
+
+    /// Whether a switch of this session is under way, which decides what runs next.
+    pub fn is_switching(&self, session_id: &str) -> bool {
+        lock_recover(&self.spawn_requests)
+            .switches
+            .contains_key(session_id)
     }
 
     pub fn try_begin_switch_recovery(&self, session_id: &str) -> Option<SwitchRequestGuard> {

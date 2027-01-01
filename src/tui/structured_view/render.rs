@@ -386,14 +386,23 @@ pub(super) fn compute_layout(area: Rect, state: &StructuredViewState) -> ViewLay
     let queue_height = queued_strip_height(state);
     // A tall shelf on a short terminal would crowd out the transcript behind it.
     let approval_height = approval_shelf_height(state, area.width).min(area.height / 2);
+    let composer_height = composer_height(state);
+    let existing_notice_height = notices_strip_height(state, area.width);
+    // This observational notice only takes spare rows: existing warnings, the
+    // transcript minimum and the composer retain their space on short terminals.
+    let provider_notice_height = (provider_switch_lines(state, area.width, Style::default()).len()
+        as u16)
+        .min(area.height.saturating_sub(
+            5 + approval_height + existing_notice_height + queue_height + composer_height + 1,
+        ));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(5), // transcript
             Constraint::Length(approval_height),
-            Constraint::Length(notices_strip_height(state, area.width)), // 0 when none
+            Constraint::Length(existing_notice_height + provider_notice_height),
             Constraint::Length(queue_height), // queued prompts strip (0 when empty)
-            Constraint::Length(composer_height(state)),
+            Constraint::Length(composer_height),
             Constraint::Length(1), // status line
         ])
         .split(area);
@@ -551,6 +560,36 @@ fn integration_lost_lines(
     lines
 }
 
+/// Keep long status text from obscuring the transcript or message box on narrow panes.
+fn provider_switch_lines(
+    state: &StructuredViewState,
+    width: u16,
+    style: Style,
+) -> Vec<Line<'static>> {
+    let Some(text) = state.transcript.provider_switch_notice() else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    wrap_line_into(
+        Line::from(Span::styled(format!(" {text}"), style)),
+        width,
+        &mut lines,
+    );
+    if lines.len() > INTEGRATION_LOST_MAX_ROWS {
+        let last: String = lines[INTEGRATION_LOST_MAX_ROWS - 1]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        lines.truncate(INTEGRATION_LOST_MAX_ROWS);
+        lines[INTEGRATION_LOST_MAX_ROWS - 1] = Line::from(Span::styled(
+            truncate_to_width(&format!("{last}\u{2026}"), width as usize),
+            style,
+        ));
+    }
+    lines
+}
+
 /// The wrapped lost-integration rows, then one line per undismissed advisory.
 /// Advisories are capped daemon-side, so this never starves the transcript.
 fn notices_strip_height(state: &StructuredViewState, width: u16) -> u16 {
@@ -635,6 +674,14 @@ fn render_notices(
             );
             buttons.push((close, Intent::DismissNotice(Some(notice.id.clone()))));
         }
+    }
+    let y = area
+        .y
+        .saturating_add((first_notice_row + state.visible_notices().count()) as u16);
+    let height = area.bottom().saturating_sub(y);
+    if height > 0 {
+        let lines = provider_switch_lines(state, area.width, Style::default().fg(theme.hint));
+        frame.render_widget(Paragraph::new(lines), Rect { y, height, ..area });
     }
     buttons
 }
@@ -3608,6 +3655,37 @@ mod tests {
                 state.transcript.rows()[if cut.is_some() { 2 } else { 1 }].id,
                 prefix_id
             );
+        }
+    }
+
+    #[test]
+    fn provider_switch_pending_notice_wraps_without_obscuring_the_composer() {
+        use crate::acp::provider_switch::{ProviderSwitchOutcome, ProviderSwitchOutcomeState};
+        let mut state = test_state();
+        state
+            .transcript
+            .apply_provider_switch_outcome(ProviderSwitchOutcome {
+                version: 1,
+                switch_id: "switch".into(),
+                session_id: "s-1".into(),
+                provider: "vertex".into(),
+                revision: 3,
+                state: ProviderSwitchOutcomeState::Pending,
+                committed: true,
+                context_reset: None,
+                reason: None,
+                validation: None,
+                successor_switch_id: None,
+            });
+        state.composer.insert_str("Draft stays editable");
+        for width in [40, 100] {
+            let rows = render_rows(&state, width, 24, true);
+            let painted = rows.join("\n");
+            assert!(painted.contains("Waiting for a message"));
+            assert!(painted.contains("Draft stays editable"));
+            let layout = compute_layout(Rect::new(0, 0, width, 24), &state);
+            assert!(layout.composer.height > 0);
+            assert!(layout.notices.height <= 3);
         }
     }
 

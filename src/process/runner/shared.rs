@@ -376,27 +376,39 @@ fn stamp_received_at(params: &mut serde_json::Value) {
     meta[aoe_meta::RECEIVED_AT_META] = crate::time::Timestamp::now().as_millis().into();
 }
 
-/// At most one entry per rate-limit window, plus one for the turn error.
+/// Bound on retained windows plus the turn error; a window also keeps its latest rejection witness.
 const MAX_KEPT_TURN_SIGNALS: usize = 8;
 
 struct TurnSignals {
     window_id: crate::acp::protocol::AcpPromptWindowId,
     turn_error: bool,
-    rate_limit: Option<(String, bool)>,
+    /// The window, and for a rejection whether it names a reset.
+    rate_limit: Option<(String, Option<bool>)>,
     wire: Arc<[u8]>,
 }
 
 impl TurnSignals {
+    /// A report replaces older state for its window, except that a later recovery must retain
+    /// a rejection witness for prompt validation. An undated rejection replaces only an undated
+    /// one: the daemon chooses quota state by receipt order.
     fn supersedes(&self, older: &Self) -> bool {
         self.window_id == older.window_id
             && (!older.turn_error || self.turn_error)
-            && older.rate_limit.as_ref().is_none_or(|(window, undated)| {
-                self.rate_limit
-                    .as_ref()
-                    .is_some_and(|(new_window, new_undated)| {
-                        new_window == window && (!new_undated || *undated)
-                    })
-            })
+            && older
+                .rate_limit
+                .as_ref()
+                .is_none_or(|(window, older_rejection)| {
+                    self.rate_limit
+                        .as_ref()
+                        .is_some_and(|(new_window, rejection)| {
+                            new_window == window
+                                && match rejection {
+                                    None => older_rejection.is_none(),
+                                    Some(false) => *older_rejection == Some(false),
+                                    Some(true) => true,
+                                }
+                        })
+                })
     }
 
     async fn from_notification(
@@ -415,10 +427,8 @@ impl TurnSignals {
         let limit = &aoe["rate_limit"];
         let rate_limit = (!limit.is_null()).then(|| {
             let window = limit["window"].as_str().unwrap_or_default().to_owned();
-            let undated = limit["status"] == "rejected"
-                && limit["overage"] != "allowed"
-                && limit["resets_at"].is_null();
-            (window, undated)
+            let rejected = limit["status"] == "rejected" && limit["overage"] != "allowed";
+            (window, rejected.then(|| !limit["resets_at"].is_null()))
         });
         if !turn_error && rate_limit.is_none() {
             return None;
@@ -798,8 +808,10 @@ impl ControlChannel {
 
         let mut windows = Vec::new();
         let mut error = None;
+        let mut rejection = None;
         for entry in &self.kept_turn_signals {
-            let window = entry.signals.rate_limit.as_ref().map(|(window, _)| window);
+            let limit = entry.signals.rate_limit.as_ref();
+            let window = limit.map(|(window, _)| window);
             if let Some(window) = window {
                 windows.retain(|kept| *kept != window);
                 windows.push(window);
@@ -807,12 +819,15 @@ impl ControlChannel {
             if entry.signals.turn_error {
                 error = Some(window);
             }
+            if limit.is_some_and(|(_, rejected)| rejected.is_some()) {
+                rejection = window;
+            }
         }
         if windows.len() + usize::from(error.is_some()) > MAX_KEPT_TURN_SIGNALS {
             let stale = windows
                 .into_iter()
-                .find(|&window| Some(window) != error.flatten())
-                .expect("at least two rate-limit windows above the retention bound")
+                .find(|&window| Some(window) != error.flatten() && Some(window) != rejection)
+                .expect("an unprotected rate-limit window above the retention bound")
                 .clone();
             self.kept_turn_signals.retain(|entry| {
                 if entry
@@ -5514,6 +5529,114 @@ mod tests {
             })
             .collect();
         assert_eq!(times, [1000, 3000]);
+    }
+
+    /// A failed daemon write cannot turn a rate-limited attempt into validation after
+    /// reattach, even when quota recovery and many other windows follow the refusal.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retained_turn_keeps_a_rejection_ahead_of_completion_under_window_pressure() {
+        use crate::acp::establishment::NativeRequestScope;
+        use crate::acp::protocol::{AcpPromptObservation, AcpPromptWindowId};
+        use serde_json::json;
+
+        for recovered in [false, true] {
+            let fixture = super::super::test_support::OwnedNativeFixture::load("s");
+            let shared = &fixture.shared;
+            let ControlBody::SessionReady { receipt, .. } = ready_frame(&fixture) else {
+                unreachable!()
+            };
+            let window_id = AcpPromptWindowId::new();
+            let evidence = control_protocol::NativeNotifyEvidence {
+                physical_source: crate::acp::state::NativePhysicalSource::from_receipt(&receipt),
+                prompt_observation: Some(AcpPromptObservation::Written { window_id }),
+                ..Default::default()
+            };
+            let attachment = shared.begin_attachment().await;
+            {
+                let mut channel = shared.control.lock().await;
+                channel.session_announced = true;
+                channel.prompt_head = Some(control_protocol::NativePromptHead {
+                    prompt_req_id: 1,
+                    scope: NativeRequestScope::Observation,
+                    window_id,
+                });
+            }
+            let mut reports = vec![json!({"status": "rejected", "window": "limited"})];
+            if recovered {
+                reports.push(json!({"status": "allowed", "window": "limited"}));
+            }
+            reports.extend(
+                (0..MAX_KEPT_TURN_SIGNALS + 2)
+                    .map(|n| json!({"status": "allowed", "window": format!("other-{n}")})),
+            );
+            for limit in reports {
+                let params = json!({"sessionId": "s", "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": ""},
+                    "_meta": {"aoe": {"v": 4, "rate_limit": limit}}
+                }});
+                assert!(
+                    shared
+                        .enqueue_native(
+                            DeliveryScope::Persistent,
+                            QueuedKind::Notify,
+                            ControlBody::Notify {
+                                method: "session/update".into(),
+                                params,
+                                replay: None,
+                                evidence,
+                            },
+                            NativePublication::Dispatch,
+                        )
+                        .await
+                );
+                let (entry, _) = shared.next_outbound(attachment).await.unwrap();
+                shared.commit_outbound(attachment, entry).await;
+            }
+            let completion = ControlBody::PromptCompleted {
+                prompt_req_id: 1,
+                outcome: PromptOutcome::Completed {
+                    stop_reason: Some("end_turn".into()),
+                },
+                evidence: None,
+            };
+            assert!(
+                shared
+                    .enqueue(
+                        DeliveryScope::Persistent,
+                        QueuedKind::PromptCompleted(1),
+                        completion.clone(),
+                    )
+                    .await
+            );
+            let (entry, _) = shared.next_outbound(attachment).await.unwrap();
+            shared.commit_outbound(attachment, entry).await;
+            shared
+                .disconnect_control(attachment, &fixture.stdin, "s")
+                .await;
+            shared.begin_attachment().await;
+
+            let frames = queued(shared).await;
+            let limited = |status: &str| {
+                frames.iter().position(|frame| {
+                    matches!(frame, ControlBody::Notify { params, .. }
+                        if params["update"]["_meta"]["aoe"]["rate_limit"]["window"] == "limited"
+                            && params["update"]["_meta"]["aoe"]["rate_limit"]["status"] == status)
+                })
+            };
+            let done = frames
+                .iter()
+                .position(|frame| *frame == completion)
+                .unwrap();
+            let rejected = limited("rejected").expect("the rejection witness is replayed");
+            assert!(rejected < done);
+            assert!(done <= MAX_KEPT_TURN_SIGNALS + usize::from(recovered));
+            if recovered {
+                let allowed = limited("allowed").expect("the latest state is replayed");
+                assert!(rejected < allowed && allowed < done);
+            }
+        }
     }
 
     #[tokio::test]

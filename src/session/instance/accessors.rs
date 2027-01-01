@@ -120,6 +120,8 @@ impl Instance {
             workspace_info: None,
             sandbox_info: None,
             sandbox_pin: None,
+            unsaved_container: None,
+            staged_sandbox_switch: None,
             sandbox_store_generation:
                 crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION,
             sandbox_store_transition_paths: Vec::new(),
@@ -144,6 +146,7 @@ impl Instance {
             command_delivered_turns: None,
             replaced_command: None,
             launch_created_pane: false,
+            unsettled_container: None,
             recovered_fork_child: None,
             source_profile: String::new(),
             notify_on_waiting: None,

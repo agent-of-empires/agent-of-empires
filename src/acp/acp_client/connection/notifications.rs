@@ -15,8 +15,9 @@ use crate::acp::acp_client::lifecycle::{
 };
 use crate::acp::acp_client::rate_limit::{
     captured_rate_limit_reset, classify_rate_limit_error, clear_captured_rejections,
-    primitive_rate_limit_update, record_primitive_rate_limit, record_rate_limit_report,
-    take_rate_limit_from_captured_rejection, turn_error_limit, AgentTurnText, CapturedWindows,
+    primitive_rate_limit_update, rate_limit_rejection_from_meta, record_primitive_rate_limit,
+    record_rate_limit_report, take_rate_limit_from_captured_rejection, turn_error_limit,
+    AgentTurnText, CapturedWindows,
 };
 use crate::acp::acp_client::session_identity::{IngressUpdate, PendingIngress, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
@@ -44,6 +45,7 @@ use crate::acp::establishment::{
 };
 use crate::acp::event_sender::{EventMetadata, EventScope, EventSender, LegacyIdleQuota};
 use crate::acp::protocol::AcpPromptObservation;
+use crate::acp::provider_switch::PromptResponseEvidence;
 use crate::acp::state::{
     BackgroundTaskLaunch, Event, MonitorTask, NativeEventOrigin, RateLimitInfo, SubagentRecord,
     TurnIdentity,
@@ -651,6 +653,78 @@ impl Shared {
             .observe(event);
     }
 
+    /// Only a canonical raw completion can witness access to the loaded conversation.
+    /// The caller has checked that the runner reported a raw `end_turn` for `request_id`.
+    pub(super) fn prompt_response_evidence(
+        &self,
+        request_id: i64,
+        cancelled: bool,
+    ) -> Option<PromptResponseEvidence> {
+        if cancelled
+            || self
+                .state
+                .prompt_candidate_invalidated
+                .load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let candidate = self
+            .state
+            .prompt_candidate
+            .lock()
+            .expect("prompt candidate mutex poisoned");
+        let candidate = candidate.as_ref()?;
+        if candidate.request_id != request_id
+            || !self
+                .ingress
+                .current()
+                .is_some_and(|id| id.0.as_ref() == candidate.native_session_id.as_str())
+        {
+            return None;
+        }
+        Some(PromptResponseEvidence {
+            request_id,
+            native_session_id: candidate.native_session_id.clone(),
+            original_turn_identity: candidate.turn,
+            raw_stop_reason: "end_turn".into(),
+            origin: candidate.origin,
+        })
+    }
+
+    /// Ordered ahead of the reply: the completion itself, and for a loaded conversation the
+    /// agent no longer knows, a report for the switch ledger. Nothing is reset.
+    pub(super) async fn report_prompt_completion(
+        &self,
+        request_id: i64,
+        unsupported_session: bool,
+    ) {
+        if unsupported_session && self.state.loaded_from_storage.load(Ordering::Relaxed) {
+            self.emit(Event::ProviderPromptRefused { request_id }).await;
+        }
+        self.emit(Event::ProviderPromptCompleted { request_id })
+            .await;
+    }
+
+    async fn invalidate_prompt_candidate(&self) {
+        let request_id = self
+            .state
+            .prompt_candidate
+            .lock()
+            .expect("prompt candidate mutex poisoned")
+            .as_ref()
+            .map(|candidate| candidate.request_id);
+        if let Some(request_id) = request_id {
+            if !self
+                .state
+                .prompt_candidate_invalidated
+                .swap(true, Ordering::AcqRel)
+            {
+                self.emit(Event::ProviderPromptInvalidated { request_id })
+                    .await;
+            }
+        }
+    }
+
     /// A claimed terminal must reach the drain even if SDK teardown cancels its caller.
     /// `turn` is the terminal epoch, read before a newer turn could begin.
     pub(super) async fn publish_terminal(
@@ -658,7 +732,7 @@ impl Shared {
         turn: u64,
         original: (EventSender, Option<NativeRequestContext>),
         stop_scope: Option<NativeRequestContext>,
-        reason: String,
+        (reason, prompt_response): (String, Option<PromptResponseEvidence>),
         preceding: Vec<Event>,
         result_observed: bool,
     ) -> bool {
@@ -702,6 +776,7 @@ impl Shared {
             let event = Event::Stopped {
                 reason,
                 initiator: None,
+                prompt_response,
             };
             shared.observe_turn_text(&event);
             let published = match scope.as_ref() {
@@ -805,6 +880,12 @@ impl Shared {
                 if let Some(control) = self.control.as_ref() {
                     let control = Arc::clone(control);
                     let events = self.event_tx.clone();
+                    let mut adopted = adopted;
+                    if adopted.end_turn && adopted.turn.is_some() && adopted.evidence.is_some() {
+                        let cancelled = self.cancel_deadline.lock().unwrap().is_some();
+                        adopted.prompt_response =
+                            self.prompt_response_evidence(adopted.prompt_req_id, cancelled);
+                    }
                     let in_flight = Arc::clone(&self.prompt_in_flight);
                     let state = Arc::clone(&self.state);
                     let ingress = Arc::clone(&self.ingress);
@@ -949,10 +1030,17 @@ impl Shared {
             else {
                 return;
             };
-            if !self.aoe.handles(Primitive::RateLimit)
-                && !self.ingress.capture_original_rate_limit(&update)
-            {
-                return;
+            if !self.aoe.handles(Primitive::RateLimit) {
+                if !self.ingress.capture_original_rate_limit(&update) {
+                    return;
+                }
+                if update.child_route.is_none()
+                    && !update.suppress_replay
+                    && matches!(&update.notification.update, SessionUpdate::UsageUpdate(usage)
+                        if rate_limit_rejection_from_meta(&usage.meta).is_some())
+                {
+                    self.invalidate_prompt_candidate().await;
+                }
             }
             let local_prompt_signals =
                 local_prompt_signals && update.evidence.physical_source.is_some();
@@ -1703,6 +1791,19 @@ impl Shared {
                         frame.received_ms,
                     ) {
                         continue;
+                    }
+                    // A later recovery does not erase the attempt's negative evidence.
+                    if frame.notification.child_route.is_none()
+                        && frame.epoch == self.prompt_epoch.load(Ordering::Relaxed)
+                        && ((envelope.turn_error.is_some()
+                            && self.aoe.handles(Primitive::TurnError))
+                            || envelope.rate_limit.as_ref().is_some_and(|report| {
+                                report.status == RateLimitStatus::Rejected
+                                    && report.overage != Some(OverageStatus::Allowed)
+                                    && self.aoe.handles(Primitive::RateLimit)
+                            }))
+                    {
+                        self.invalidate_prompt_candidate().await;
                     }
                     if let Some(error) = envelope
                         .turn_error
@@ -2540,6 +2641,96 @@ mod tests {
     use super::*;
     use crate::acp::aoe_meta::Handled;
     use agent_client_protocol::v1::schema::{ContentChunk, TextContent};
+
+    #[test]
+    fn only_the_live_candidate_request_yields_validation_evidence() {
+        use crate::acp::provider_switch::{
+            PromptCandidate, PromptValidationKind, PromptValidationOrigin,
+        };
+        let (shared, _events) = echo_shared(true);
+        *shared.state.prompt_candidate.lock().unwrap() = Some(PromptCandidate {
+            request_id: 7,
+            origin: PromptValidationOrigin {
+                seq: 42,
+                kind: PromptValidationKind::User,
+            },
+            native_session_id: "native".into(),
+            turn: TurnIdentity {
+                generation: 3,
+                ordinal: 1,
+            },
+        });
+        assert!(
+            shared.prompt_response_evidence(8, false).is_none(),
+            "foreign canonical request"
+        );
+        assert!(
+            shared.prompt_response_evidence(7, true).is_none(),
+            "cancelled prompt"
+        );
+        assert!(shared.prompt_response_evidence(7, false).is_some());
+        // Only the runner's literal `end_turn` reaches this lookup.
+        use crate::acp::control_protocol::PromptOutcome;
+        let completed = |stop: Option<&str>| PromptOutcome::Completed {
+            stop_reason: stop.map(str::to_string),
+        };
+        for outcome in [
+            completed(None),
+            completed(Some("cancelled")),
+            completed(Some("max_tokens")),
+            completed(Some("not_a_stop_reason")),
+            PromptOutcome::Aborted,
+            PromptOutcome::Error {
+                code: -32603,
+                message: "rejected".into(),
+                data: None,
+            },
+        ] {
+            assert!(!crate::acp::acp_client::control::is_raw_end_turn(&outcome));
+        }
+        assert!(crate::acp::acp_client::control::is_raw_end_turn(
+            &completed(Some("end_turn"))
+        ));
+        shared
+            .state
+            .prompt_candidate_invalidated
+            .store(true, Ordering::Release);
+        assert!(
+            shared.prompt_response_evidence(7, false).is_none(),
+            "disqualified turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_reported_only_for_a_loaded_conversation() {
+        for (loaded, unsupported, refused) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
+            let (shared, mut events) = echo_shared(true);
+            shared
+                .state
+                .loaded_from_storage
+                .store(loaded, Ordering::Relaxed);
+            shared.report_prompt_completion(7, unsupported).await;
+            let mut emitted = Vec::new();
+            while let Ok(crate::acp::event_sender::SdkEvent::Data(data)) = events.try_recv() {
+                emitted.push((*data.event).clone());
+            }
+            assert_eq!(
+                matches!(
+                    emitted.as_slice(),
+                    [
+                        Event::ProviderPromptRefused { request_id: 7 },
+                        Event::ProviderPromptCompleted { request_id: 7 }
+                    ]
+                ),
+                refused
+            );
+            assert_eq!(emitted.len(), if refused { 2 } else { 1 });
+        }
+    }
 
     fn decoded(notification: SessionNotification) -> IngressUpdate {
         crate::acp::acp_client::session_identity::SessionIngressNotification::decode_update(

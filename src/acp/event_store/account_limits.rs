@@ -445,6 +445,7 @@ mod tests {
                 &crate::acp::state::Event::Stopped {
                     reason: "end_turn".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
                 &crate::acp::event_sender::EventMetadata::history(),
             )

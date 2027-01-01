@@ -332,13 +332,13 @@ impl AgentRegistry {
                 .iter()
                 .filter_map(|id| self.agents.get(id))
                 .min_by_key(|builtin| (builtin.id != *tool, builtin.id.as_str()))
-                .map(|builtin| builtin.spec.clone());
+                .cloned();
             let mut agent = match ResolvedAcpAgent::from_plugin(
                 plugin.id(),
                 plugin.dir.as_deref(),
                 tool,
                 acp,
-                bundled.as_ref(),
+                bundled.as_ref().map(|builtin| &builtin.spec),
             ) {
                 Ok(agent) => agent,
                 Err(error) => {
@@ -368,6 +368,14 @@ impl AgentRegistry {
                 adapter.granted_digest = plugins
                     .granted_adapter_digest(plugin.id(), &acp.id)
                     .map(str::to_string);
+            }
+            // Shipped API 75 approvals did not authorize a plugin-selected switch model.
+            if plugin.manifest.api_version >= 76 {
+                agent.provider_switch_model = acp.provider_switch_model.clone();
+            }
+            if acp.adapter.is_none() && agent.provider_switch_model.is_none() {
+                agent.provider_switch_model =
+                    bundled.and_then(|builtin| builtin.provider_switch_model);
             }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
@@ -488,13 +496,35 @@ impl AgentRegistry {
         if let Some(agent) = self.builtin_row(name) {
             return Some(agent);
         }
-        if session.agent_acp_cmd.contains_key(name) {
+        if acp_cmd_override(session, name).is_some() {
             return None;
         }
-        if let Some(base) = self.inherited_base(name, &session.agent_detect_as) {
-            return self.resolved(&base);
+        self.row_or_base(name, &session.agent_detect_as)
+    }
+
+    /// The model a provider switch stores for `name`, as the adapter its launch runs declares.
+    /// `None` clears the session's pick, so the adapter's own default or a pin decides.
+    pub fn provider_switch_model(
+        &self,
+        name: &str,
+        session: &crate::session::config::SessionConfig,
+    ) -> Option<String> {
+        self.launched_row(name, session)?
+            .provider_switch_model
+            .clone()
+    }
+
+    /// The row a spawn of `name` without its own command runs: its `agent_detect_as`
+    /// base's when it inherits one, else its own.
+    pub fn row_or_base(
+        &self,
+        name: &str,
+        agent_detect_as: &HashMap<String, String>,
+    ) -> Option<&ResolvedAcpAgent> {
+        match self.inherited_base(name, agent_detect_as) {
+            Some(base) => self.resolved(&base),
+            None => self.resolved(name),
         }
-        self.resolved(name)
     }
 
     /// What a spawn of `name` runs. A built-in row wins, then the user's `agent_acp_cmd` and
@@ -513,7 +543,7 @@ impl AgentRegistry {
         if let Some(agent) = self.builtin_row(name) {
             return Ok(Some(from_registry(&agent.spec, None)));
         }
-        if let Some(cmd) = session.agent_acp_cmd.get(name) {
+        if let Some(cmd) = acp_cmd_override(session, name) {
             return AgentSpec::from_acp_cmd(name, cmd).map(|spec| {
                 Some(SpawnSpec {
                     spec,
@@ -553,6 +583,16 @@ impl AgentRegistry {
         entries.sort_by_key(|(n, _)| n.as_str());
         entries
     }
+}
+
+/// The user's `agent_acp_cmd` entry for `name`, blank included: unless a built-in row owns
+/// `name`, a launch runs it, or fails on one [`AgentSpec::from_acp_cmd`] rejects, instead of
+/// any registry row.
+pub fn acp_cmd_override<'a>(
+    session: &'a crate::session::config::SessionConfig,
+    name: &str,
+) -> Option<&'a str> {
+    session.agent_acp_cmd.get(name).map(String::as_str)
 }
 
 /// The built-in base `tool` inherits via `agent_detect_as`, when that base has an ACP adapter.
@@ -612,7 +652,7 @@ pub fn pick_acp_agent_name(
     )
 }
 
-pub(crate) fn pick_acp_agent_name_with_default(
+pub fn pick_acp_agent_name_with_default(
     registry: &AgentRegistry,
     session: &crate::session::config::SessionConfig,
     default_agent: &str,
@@ -664,6 +704,26 @@ pub(crate) fn pick_own_acp_agent_name(
             .inherited_base(&agent.id, &session.agent_detect_as)
             .is_some();
     Some(if diverted { tool } else { &agent.id }.to_string())
+}
+
+/// The agent whose provider grants (forwarded variables, mounts) a launch of `agent` for a
+/// session of `tool` takes: `agent`, unless it is the one `merged` derives from `tool`; then
+/// the one the profile's `profile` alone derives, none for the default agent. A repository's
+/// `agent_detect_as` or `agent_acp_cmd` can route a launch but never choose its grants. A
+/// stored or requested name that the repository also derives counts as derived, since a
+/// client can echo the derived agent back.
+pub(crate) fn granting_acp_agent_name(
+    registry: &AgentRegistry,
+    merged: &crate::session::config::SessionConfig,
+    default_agent: &str,
+    profile: &crate::session::config::SessionConfig,
+    tool: &str,
+    agent: &str,
+) -> Option<String> {
+    if agent != pick_acp_agent_name_with_default(registry, merged, default_agent, tool, None) {
+        return Some(agent.to_string());
+    }
+    pick_own_acp_agent_name(registry, profile, tool, None)
 }
 
 /// The model pinned for the agent `tool` spawns as, if any.
@@ -901,6 +961,56 @@ mod tests {
             (spec.command.as_str(), spec.args.as_slice()),
             ("zzargs", &["agent".to_string(), "stdio".to_string()][..])
         );
+    }
+
+    /// A row has the model its own adapter declares. Only a takeover that keeps the bundled
+    /// adapter inherits that one's, whatever arguments it adds.
+    #[test]
+    fn a_provider_switch_picks_the_model_the_adapter_declares() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        let own = || {
+            Some(aoe_plugin_api::agent_integration::AcpAdapter {
+                upstream_package: "@agentclientprotocol/claude-agent-acp".into(),
+                upstream_pin: "2.1.0".into(),
+                package_dir: "adapter".into(),
+                binary: None,
+                agent_cli: None,
+            })
+        };
+        for (api, tool, adapter, args, declared, expected) in [
+            (76, "claude", None, vec![], None, Some("default")),
+            (
+                76,
+                "claude",
+                None,
+                vec!["--v2".into()],
+                None,
+                Some("default"),
+            ),
+            (76, "claude", None, vec![], Some("auto"), Some("auto")),
+            (76, "claude", own(), vec![], None, None),
+            (76, "claude", own(), vec![], Some("auto"), Some("auto")),
+            (76, "zzhelper", None, vec![], None, None),
+            (76, "zzhelper", own(), vec![], Some("auto"), Some("auto")),
+            (75, "claude", None, vec![], Some("auto"), Some("default")),
+            (75, "claude", own(), vec![], Some("auto"), None),
+            (75, "zzhelper", own(), vec![], Some("auto"), None),
+        ] {
+            let case = format!("{api} {tool} {adapter:?} {args:?} {declared:?}");
+            let mut plugin = acp_plugin("aoe.takeover", tool, tool, &[], &dir);
+            plugin.manifest.api_version = api;
+            let acp = plugin.manifest.agent_integrations[0].acp.as_mut().unwrap();
+            (acp.adapter, acp.adapter_args) = (adapter, args);
+            acp.provider_switch_model = declared.map(str::to_owned);
+            let mut session = crate::session::config::SessionConfig::default();
+            (session.agent_detect_as).insert("wrapper".into(), tool.into());
+            let registry = registry_of(vec![plugin]);
+            for agent in [tool, "wrapper"] {
+                let model = registry.provider_switch_model(agent, &session);
+                assert_eq!(model.as_deref(), expected, "{agent}: {case}");
+            }
+        }
     }
 
     #[test]

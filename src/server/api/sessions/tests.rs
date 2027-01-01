@@ -312,6 +312,7 @@ async fn committed_purge_preserves_a_reused_rows_structured_projection() -> anyh
         let sentinel = crate::acp::Event::Stopped {
             reason: "replacement transcript sentinel".into(),
             initiator: None,
+            prompt_response: None,
         };
         state.acp_event_store.record(
             &row.id,
@@ -4284,6 +4285,7 @@ async fn permanent_purge_removes_a_pane_sessions_provided_turn() -> anyhow::Resu
         crate::acp::state::Event::Stopped {
             reason: "prompt_complete".into(),
             initiator: None,
+            prompt_response: None,
         },
     ];
     assert!(
@@ -4341,6 +4343,7 @@ async fn a_failed_pane_purge_keeps_the_provided_turn_of_the_surviving_session() 
         crate::acp::state::Event::Stopped {
             reason: "prompt_complete".into(),
             initiator: None,
+            prompt_response: None,
         },
     ];
     assert!(
@@ -14001,7 +14004,7 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
             &script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 if [ \"$1\" = rm ]; then exit 0; fi\n\
+                 case \"$1\" in rm|ps) exit 0;; esac\n\
                  case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
                  echo 'permission denied' >&2\nexit 1\n",
                 calls.display()
@@ -14112,6 +14115,119 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// A switch that fails before the new agent runs leaves the session on its agent and keeps its
+/// container, in both views, and tells the user so without the runtime's own output.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Result<()> {
+    use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+    // (runtime, what goes wrong, what the user reads, the container's state after it).
+    let rows = [
+        (AppleContainer, "cannot keep", "", Some("true")),
+        (Docker, "one aside", "more than one sandbox", Some("true")),
+        (Docker, "check", "could not start the new agent", None),
+        (Docker, "no image", "couldn't pull image", Some("false")),
+    ];
+    let views = [false, true];
+    for ((runtime, fault, says, left), structured) in rows
+        .into_iter()
+        .flat_map(|row| views.map(|structured| (row, structured)))
+    {
+        let case = format!("{runtime:?} {fault} structured={structured}");
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })?;
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = runtime;
+        })?;
+        let root = tempfile::tempdir()?;
+        let (_path, containers) =
+            crate::session::test_support::container_files_runtime(root.path(), ":");
+        let mut row = Instance::new("switch", root.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.tool = "codex".into();
+        row.status = Status::Stopped;
+        if structured {
+            row.runtime = crate::session::View::Structured;
+            row.agent_name = Some("codex".into());
+            row.mark_idle_dormant();
+        }
+        let name = crate::containers::DockerContainer::from_session_id(&row.id).name;
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "ubuntu:latest".to_string(),
+            container_name: name.clone(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        if fault == "check" {
+            // The fake runtime cannot read a directory, so every inspect of it fails.
+            std::fs::create_dir(containers.join(&name))?;
+        } else {
+            std::fs::write(containers.join(&name), "true")?;
+        }
+        if fault == "one aside" {
+            std::fs::write(containers.join(format!("old-{name}")), "false")?;
+        }
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let body = crate::daemon::RestartSessionBody {
+            tool: Some("claude".into()),
+            ..Default::default()
+        };
+        let response = restart_session(
+            State(state.clone()),
+            Path(row.id.clone()),
+            HeaderMap::new(),
+            Ok(Some(Json(body))),
+        )
+        .await
+        .into_response();
+        let answer = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.contains(says), "{case}: {answer}");
+        let shown = state.instances.read().await[0].last_error.clone();
+        let shown = shown.as_deref().unwrap_or_default();
+        for text in [&*answer, shown] {
+            assert!(!text.contains("irectory"), "{case}: {text}");
+            assert!(!text.contains("container not found"), "{case}: {text}");
+            assert!(!text.contains("start the session"), "{case}: {text}");
+        }
+        assert!(
+            answer.contains("stays on its current agent"),
+            "{case}: {answer}"
+        );
+        let way_out = answer.contains("switch again") || answer.contains("log");
+        assert!(way_out, "{case}: {answer}");
+        // Apple Container refuses before the switch does anything, so no launch failed.
+        if runtime != AppleContainer {
+            assert!(
+                answer.contains(shown) && !shown.is_empty(),
+                "{case}: {shown}"
+            );
+        }
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert_eq!(stored.tool, "codex", "{case}");
+        let untouched = stored.lifecycle_generation == row.lifecycle_generation;
+        assert_eq!(untouched, runtime == AppleContainer, "{case}: refused late");
+        let container = containers.join(&name);
+        assert!(container.exists(), "{case}: the container is gone");
+        let state = std::fs::read_to_string(container).ok();
+        assert_eq!(state.as_deref(), left, "{case}: the container");
     }
     Ok(())
 }
@@ -15231,7 +15347,7 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
             &script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 if [ \"$1\" = rm ]; then exit 0; fi\n\
+                 case \"$1\" in rm|ps) exit 0;; esac\n\
                  case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
                  echo 'permission denied' >&2\nexit 1\n",
                 calls.display()
@@ -17445,6 +17561,60 @@ async fn check_failover_with_no_stop_in_between_launches() {
 
 /// A rate-limit park drops its worker handle but leaves the runner alive. Retiring that runner
 /// during the swap must not end the park before the interrupted prompt is continued.
+/// In a sandbox the failed copy gives back the old container together with the account.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_failed_sandbox_carry_gives_the_account_and_its_container_back() {
+    let (mut row, _a, _b, _c) =
+        carry_ready_row("claude", crate::session::View::Structured, false, true);
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (_path, containers) =
+        crate::session::test_support::container_files_runtime(root.path(), ":");
+    let name = crate::containers::DockerContainer::from_session_id(&row.id).name;
+    let mut sandbox = crate::session::test_support::sandbox_fixture();
+    sandbox.container_name.clone_from(&name);
+    row.sandbox_info = Some(sandbox);
+    crate::server::test_support::select_retained_for_test(&mut row);
+    // Only a row whose private store is ready plans a copy.
+    crate::session::test_support::admit_sandbox_store(&row);
+    let mut swapped = row.clone();
+    swapped.tool = "b".into();
+    // The runtime also creates the new account's container, and each names its agent.
+    let docker = root.path().join("runtime-bin/docker");
+    let files = std::fs::read_to_string(&docker).unwrap();
+    let create = format!(
+        "#!/bin/sh\ncd '{}'\nfor last do :; done\ncase \"$*\" in\n\
+         image*) exit;;\n\
+         run*) printf true > '{name}'; echo '{name}'; exit;;\n\
+         *com.agent-of-empires.agent-tool*) grep -q true \"$last\" && echo '{}' || echo '{}'; exit;;\nesac\n",
+        containers.display(),
+        swapped.container_agent_identity().unwrap(),
+        row.container_agent_identity().unwrap(),
+    );
+    std::fs::write(&docker, files.replacen("#!/bin/sh\n", &create, 1)).unwrap();
+    std::fs::write(containers.join(&name), "false").unwrap();
+    let rows = vec![row.clone()];
+    crate::server::test_support::seed_instances_on_disk_for_test(&row.source_profile, rows);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let mut body = account_swap_body(Some("b"));
+    body.require_account_carry = false;
+    let response = lifecycle::explicit_restart(state.clone(), row.id.clone(), body, None).await;
+    let answer = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    let answer = String::from_utf8_lossy(&answer.unwrap()).into_owned();
+    let live = state.instances.read().await[0].clone();
+    let shown = live.last_error.as_deref().unwrap_or_default();
+    assert!(shown.contains("again to retry"), "{shown} {answer}");
+    assert!(answer.contains(shown), "{answer}");
+    assert_eq!(live.tool, "a");
+    let left = crate::session::test_support::container_file_names(&containers);
+    assert_eq!(left, std::slice::from_ref(&name));
+    let old = std::fs::read_to_string(containers.join(&name)).unwrap();
+    assert_eq!(old, "false", "the new account's container stayed");
+}
+
 #[test]
 #[serial_test::serial]
 fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
@@ -17484,6 +17654,7 @@ async fn check_failover_over_a_leftover_runner_continues_the_interrupted_prompt(
                 Event::Stopped {
                     reason: "rate_limited".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ];
             let first = state.acp_event_store.highest_seq(&row.id).unwrap() + 1;
@@ -19035,6 +19206,7 @@ async fn stop_session_if_highest_seq_and_initiator() {
             &crate::acp::Event::Stopped {
                 reason: "prompt_complete".into(),
                 initiator: None,
+                prompt_response: None,
             },
             &EventMetadata::history(),
         )
@@ -19124,7 +19296,7 @@ async fn stop_session_if_highest_seq_and_initiator() {
     let events = state.acp_event_store.replay_from(&id, 3).unwrap();
     assert!(
         events.iter().any(|stored| {
-            matches!(stored.event.as_ref(), crate::acp::Event::Stopped { reason, initiator }
+            matches!(stored.event.as_ref(), crate::acp::Event::Stopped { reason, initiator, .. }
             if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper"))
         }),
         "{events:?}"
@@ -19196,4 +19368,64 @@ async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result
         assert_eq!(published, (hidden, group), "{case}");
     }
     Ok(())
+}
+
+/// #7717: a row lists the providers its agent declares under the session's repository config,
+/// as the provider switch resolves them, not the profile's alone. The agent catalog lists the
+/// same for that project, also when the spawn's pick leaves the tool's own unlaunchable
+/// adapter for the base it inherits.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_structured_row_lists_the_providers_its_repository_config_routes() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|c| {
+        c.session
+            .custom_agents
+            .insert("wrapper".into(), "work-wrapper".into());
+        c.session.agent_acp_cmd.insert("wrapper".into(), " ".into());
+    })
+    .unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo.path().join(".agent-of-empires")).unwrap();
+    std::fs::write(
+        repo.path().join(".agent-of-empires/config.toml"),
+        "[session.agent_detect_as]\nwrapper = \"claude\"\n",
+    )
+    .unwrap();
+    let mut inst = Instance::new("routed", repo.path().to_str().unwrap());
+    inst.source_profile = "default".into();
+    inst.tool = "wrapper".into();
+    inst.runtime = crate::session::View::Structured;
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let listed: Vec<String> = project_current(&state).await.unwrap()[0]
+        .acp_providers
+        .iter()
+        .map(|provider| provider.id.clone())
+        .collect();
+    let query = serde_json::from_value(serde_json::json!({
+        "profile": "default",
+        "path": repo.path().to_str().unwrap(),
+    }))
+    .unwrap();
+    let Ok(axum::Json(agents)) = crate::server::api::system::list_agents(
+        axum::extract::State(state.clone()),
+        axum::extract::Query(query),
+    )
+    .await
+    else {
+        panic!("list_agents failed");
+    };
+    let catalog: Vec<String> = agents
+        .iter()
+        .find(|agent| agent.name == "wrapper")
+        .unwrap()
+        .providers
+        .iter()
+        .map(|provider| provider.id.clone())
+        .collect();
+    assert_eq!(listed, ["api", "bedrock", "vertex"]);
+    assert_eq!(listed, catalog);
 }

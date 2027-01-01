@@ -17,12 +17,12 @@ struct ManagedControlFixture {
 
 impl ManagedControlFixture {
     async fn new(scope: &mut crate::server::managed::ManagedScope) -> Self {
-        Self::with_proxy_quota(scope, false).await
+        Self::with_proxy(scope, &[]).await
     }
 
-    async fn with_proxy_quota(
+    async fn with_proxy(
         scope: &mut crate::server::managed::ManagedScope,
-        proxy_quota: bool,
+        handles: &'static [&'static str],
     ) -> Self {
         let directory = scope.tempdir();
         let session_id = format!("control-native-{}", uuid::Uuid::new_v4());
@@ -34,10 +34,10 @@ impl ManagedControlFixture {
                     "initialize" => {
                         let mut result =
                             serde_json::json!({"protocolVersion":1,"agentCapabilities":{}});
-                        if proxy_quota {
+                        if !handles.is_empty() {
                             result["_meta"] = serde_json::json!({"aoe":{"proxy":{
                                 "plugin_id":"managed-quota-test","protocol_version":2,
-                                "primitive_schema_version":4,"handles":["rate_limit"]
+                                "primitive_schema_version":4,"handles":handles
                             }}});
                         }
                         Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
@@ -551,6 +551,169 @@ impl RealAdoptedOutcome {
 }
 #[tokio::test]
 #[serial_test::serial]
+async fn only_a_raw_end_turn_carries_prompt_validation_evidence() {
+    use crate::acp::provider_switch::{
+        PromptCandidate, PromptValidationKind, PromptValidationOrigin,
+    };
+    use crate::acp::state::TurnIdentity;
+    use crate::server::managed::with_managed;
+
+    #[derive(Debug)]
+    enum Signal {
+        None,
+        TurnError(&'static str),
+        Windows(&'static [&'static str]),
+        Cancel,
+    }
+
+    with_managed(|scope| {
+        Box::pin(async move {
+            let user = PromptValidationKind::User;
+            for adopted in [false, true] {
+                for (kind, stop_reason, signal, valid) in [
+                    (user, Some("end_turn"), Signal::None, true),
+                    (
+                        PromptValidationKind::DiffComments,
+                        Some("end_turn"),
+                        Signal::None,
+                        true,
+                    ),
+                    (user, None, Signal::None, false),
+                    (user, Some("cancelled"), Signal::None, false),
+                    (user, Some("max_tokens"), Signal::None, false),
+                    (user, Some("refusal"), Signal::None, false),
+                    (
+                        user,
+                        Some("end_turn"),
+                        Signal::TurnError("rate_limit"),
+                        false,
+                    ),
+                    (
+                        user,
+                        Some("end_turn"),
+                        Signal::TurnError("auth_required"),
+                        false,
+                    ),
+                    (
+                        user,
+                        Some("end_turn"),
+                        Signal::Windows(&["rejected"]),
+                        false,
+                    ),
+                    // A later `allowed` report must not erase the rejected window.
+                    (
+                        user,
+                        Some("end_turn"),
+                        Signal::Windows(&["rejected", "allowed"]),
+                        false,
+                    ),
+                    (user, Some("end_turn"), Signal::Cancel, false),
+                ] {
+                    let case = format!("adopted={adopted} {kind:?} {stop_reason:?} {signal:?}");
+                    let origin = PromptValidationOrigin { seq: 42, kind };
+                    let mut fixture =
+                        ManagedControlFixture::with_proxy(scope, &["rate_limit", "turn_error"])
+                            .await;
+                    fixture
+                        .client
+                        .send_prompt_observing(
+                            "validate",
+                            "validate",
+                            &[],
+                            (!adopted).then_some(origin),
+                        )
+                        .await
+                        .unwrap();
+                    let request =
+                        tokio::time::timeout(Duration::from_secs(10), fixture.prompts.recv())
+                            .await
+                            .expect("actual Native prompt received")
+                            .expect("Native peer remains live");
+                    let request_id = request["id"].as_i64().unwrap();
+                    let restored_turn = TurnIdentity {
+                        generation: 19,
+                        ordinal: 3,
+                    };
+                    if adopted {
+                        fixture = fixture.adopt_in_flight(scope).await;
+                        fixture.client.seed_prompt_candidate(PromptCandidate {
+                            request_id,
+                            origin,
+                            native_session_id: request["params"]["sessionId"]
+                                .as_str()
+                                .unwrap()
+                                .into(),
+                            turn: restored_turn,
+                        });
+                    }
+                    let details: Vec<serde_json::Value> = match signal {
+                        Signal::None => Vec::new(),
+                        Signal::TurnError(kind) => vec![serde_json::json!({
+                            "v":4,"key":kind,"turn_error":{"kind":kind}
+                        })],
+                        Signal::Windows(statuses) => statuses
+                            .iter()
+                            .map(|status| {
+                                serde_json::json!({
+                                    "v":4,"key":status,"rate_limit":{"status":status}
+                                })
+                            })
+                            .collect(),
+                        Signal::Cancel => {
+                            fixture.client.cancel_prompt(None).await.unwrap();
+                            Vec::new()
+                        }
+                    };
+                    for detail in details {
+                        fixture
+                            .native
+                            .send(serde_json::json!({
+                                "jsonrpc":"2.0","method":"session/update","params":{
+                                    "sessionId":request["params"]["sessionId"],
+                                    "update":{"sessionUpdate":"agent_message_chunk",
+                                        "content":{"type":"text","text":""},
+                                        "_meta":{"aoe":detail}}
+                                }
+                            }))
+                            .await;
+                    }
+                    match stop_reason {
+                        Some(reason) => fixture.complete(&request, reason).await,
+                        None => {
+                            fixture
+                                .native
+                                .send(serde_json::json!({
+                                    "jsonrpc":"2.0","id":request["id"],"result":{}
+                                }))
+                                .await
+                        }
+                    }
+                    let evidence = loop {
+                        if let Event::Stopped {
+                            prompt_response, ..
+                        } = fixture.next_event().await
+                        {
+                            break prompt_response;
+                        }
+                    };
+                    assert_eq!(evidence.is_some(), valid, "{case}");
+                    if let Some(evidence) = evidence {
+                        assert_eq!(evidence.request_id, request_id, "{case}");
+                        assert_eq!(evidence.origin, origin, "{case}");
+                        assert_eq!(evidence.raw_stop_reason, "end_turn", "{case}");
+                        if adopted {
+                            assert_eq!(evidence.original_turn_identity, restored_turn, "{case}");
+                        }
+                    }
+                    fixture.client.shutdown().await.unwrap();
+                }
+            }
+        })
+    })
+    .await;
+}
+#[tokio::test]
+#[serial_test::serial]
 async fn managed_adopted_original_outcomes_preserve_the_next_explicit_input() {
     use crate::server::managed::with_managed;
     with_managed(|scope| {
@@ -770,7 +933,7 @@ async fn managed_duplicate_local_prompt_preserves_the_real_first_waiter() {
             let control = actual.test_control();
             let (pending_scope, window) = real_pending_scope(&control, &request).await;
             let duplicate = control
-                .prompt(request["params"].clone(), pending_scope.clone())
+                .prompt(request["params"].clone(), pending_scope.clone(), None)
                 .await;
             assert!(matches!(duplicate, Err(AcpError::Protocol(_))));
             let (still_pending, still_window) = real_pending_scope(&control, &request).await;
@@ -808,7 +971,7 @@ async fn managed_duplicate_local_prompt_preserves_the_real_first_waiter() {
             let mut oversized = request["params"].clone();
             oversized["prompt"] = serde_json::json!([{ "type": "text" }]);
             oversized["prompt"][0]["text"] = serde_json::Value::String(text);
-            let refused = control.prompt(oversized, pending_scope).await;
+            let refused = control.prompt(oversized, pending_scope, None).await;
             assert!(matches!(
                 refused,
                 Err(AcpError::Protocol(message)) if message == "prompt exceeds runner control capacity"
@@ -964,7 +1127,7 @@ async fn run_managed_prompt_relay(name: &'static str, timing: RealRelayTiming) {
                 assert!(matches!(control.cancel(pending_scope.clone()).await,
                     Err(AcpError::ConnectionUnavailable(observation)) if observation == loss));
                 let refused = control
-                    .prompt(request["params"].clone(), pending_scope.clone())
+                    .prompt(request["params"].clone(), pending_scope.clone(), None)
                     .await;
                 assert!(matches!(refused,
                     Err(AcpError::ConnectionUnavailable(observation)) if observation == loss));
@@ -2111,7 +2274,7 @@ async fn adopted_original_failure_keeps_one_terminal_across_commit_and_eof() {
                                 "prompt":[{"type":"text","text":"must be refused after observed EOF"}]
                             })).unwrap();
                         phase.store(14, AtomicOrdering::Relaxed);
-                        let error = match control.prompt(serde_json::to_value(request).unwrap(), operation_scope).await {
+                        let error = match control.prompt(serde_json::to_value(request).unwrap(), operation_scope, None).await {
                             Err(error) => error,
                             Ok(_) => panic!("known Control EOF admitted a native prompt"),
                         };
@@ -2565,7 +2728,7 @@ async fn managed_proxy_quota_parks_a_successful_written_result_without_leaking_t
 
     with_managed(|scope| {
         Box::pin(async move {
-            let mut fixture = ManagedControlFixture::with_proxy_quota(scope, true).await;
+            let mut fixture = ManagedControlFixture::with_proxy(scope, &["rate_limit"]).await;
             let control = fixture.client.actual().test_control();
             let after = fixture.store.highest_seq(&fixture.client.id).unwrap();
             let prompt = fixture.start_prompt("bounded by proxy quota").await;

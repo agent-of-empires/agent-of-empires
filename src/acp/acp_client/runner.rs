@@ -358,10 +358,26 @@ async fn poll_runner_spawn(
     // resolution is skipped: the container's own PATH resolves the binary.
     let sandbox_argv = match (&config.sandbox_info, session_sandbox) {
         (Some(sandbox), Some(handle)) => {
+            let admission = config
+                .launch_lease
+                .as_ref()
+                .and_then(|lease| lease.admission());
+            let observed_sandbox = sandbox.clone();
+            let workdir = handle.container_workdir.clone();
+            let staged_runtime = tokio::task::spawn_blocking(move || {
+                super::session_sandbox::staged_sandbox_runtime(
+                    admission,
+                    &observed_sandbox,
+                    workdir.to_string_lossy().as_ref(),
+                )
+            })
+            .await
+            .map_err(|error| AcpError::Spawn(format!("sandbox launch check failed: {error}")))??;
             let argv = build_sandbox_docker_argv(
                 config,
                 sandbox,
                 handle.container_workdir.to_string_lossy().as_ref(),
+                staged_runtime,
             )?;
             info!(
                 target: "acp.protocol.spawn",
@@ -407,6 +423,12 @@ async fn poll_runner_spawn(
     // its child, because HOME, PATH or XDG_CONFIG_HOME set on the runner itself
     // would move its worker registry (#1383) or change which binary it loads.
     let mut host_environment = carrier_environment(config, sandbox_argv.is_some());
+    if let Some(snapshot) = sandbox_argv
+        .as_ref()
+        .and_then(|argv| argv.staged_runtime.as_ref())
+    {
+        host_environment.retain(|(key, _)| !snapshot.routing.iter().any(|(route, _)| route == key));
+    }
     refuse_unresolved_adapter(
         config,
         resolution.as_ref().and_then(|r| r.as_ref().err()),
@@ -516,6 +538,15 @@ async fn poll_runner_spawn(
             .arg(attempt.id.to_string())
             .arg("--establishment-producer")
             .arg(producer.to_string());
+    }
+    if let Some(from) = config
+        .launch_lease
+        .as_ref()
+        .and_then(|lease| lease.switched_from())
+    {
+        let encoded = serde_json::to_string(&from)
+            .map_err(|e| AcpError::Spawn(format!("encode the switch: {e}")))?;
+        cmd.arg("--switched-from").arg(encoded);
     }
     if let crate::process::worker_registry::ScopeOwnership::Owned { unit } = &scope {
         cmd.arg("--systemd-scope").arg(unit);
@@ -656,6 +687,22 @@ async fn poll_runner_spawn(
         cmd.env("PATH", prepend_path_dirs(&current, &extra_path_dirs));
     }
 
+    if let Some(snapshot) = sandbox_argv
+        .as_ref()
+        .and_then(|argv| argv.staged_runtime.as_ref())
+    {
+        cmd.current_dir(&snapshot.cwd);
+        for (key, value) in &snapshot.routing {
+            match value {
+                Some(value) => {
+                    cmd.env(key, value);
+                }
+                None => {
+                    cmd.env_remove(key);
+                }
+            }
+        }
+    }
     // Reads the runner env, so it runs before the scope wrapper adds its own.
     let native_store = super::spawn::native_store_snapshot(config, cmd.as_std(), &host_environment);
     // Darwin audit tokens identify an execution, not an exec-stable birth.
@@ -726,6 +773,12 @@ async fn poll_runner_spawn(
     let lease = config.launch_lease.clone();
     let admission = lease.as_ref().and_then(|lease| lease.admission());
     let generation = config.generation;
+    let staged_admission = admission.clone();
+    let staged_store = native_store.clone();
+    let staged_scope = scope.clone();
+    let staged_prime = lease
+        .as_ref()
+        .map_or_else(Default::default, |lease| lease.prime());
     let identity = crate::acp::supervisor::with_durable_launch(admission, session_id, move || {
         let mut birth = lease.as_ref().map(|lease| lease.lock_birth());
         if lease
@@ -769,6 +822,49 @@ async fn poll_runner_spawn(
                 );
                 _ = exited_tx.send(Some(status));
             });
+        }
+        if let Some(admission) = staged_admission {
+            let storage = admission.store.storage();
+            if let Some(exact) = admission.establishment.as_ref() {
+                let mut row = admission
+                    .store
+                    .load()
+                    .map_err(|error| AcpError::Spawn(error.to_string()))?
+                    .into_iter()
+                    .find(|row| row.id == exact.session_id)
+                    .ok_or_else(|| {
+                        AcpError::Spawn("session removed during sandbox launch".into())
+                    })?;
+                if row.staged_sandbox_switch.is_some() {
+                    let before = row.staged_sandbox_switch.clone();
+                    crate::acp::establishment::StagedSandboxSwitch::bind_launch(
+                        &mut row,
+                        storage,
+                        exact,
+                        identity,
+                        staged_store,
+                        staged_scope,
+                        staged_prime,
+                    )
+                    .map_err(|error| AcpError::Spawn(error.to_string()))?;
+                    admission
+                        .store
+                        .commit_metadata_checkpoint(&mut |rows, _| {
+                            let current = rows
+                                .iter_mut()
+                                .find(|row| row.id == exact.session_id)
+                                .ok_or(crate::session::SessionGone)?;
+                            anyhow::ensure!(
+                                exact.matches_pending(current, storage)?
+                                    && current.staged_sandbox_switch == before,
+                                crate::acp::establishment::EstablishmentRefusal::Superseded
+                            );
+                            current.staged_sandbox_switch = row.staged_sandbox_switch.clone();
+                            Ok(())
+                        })
+                        .map_err(|error| AcpError::Spawn(error.to_string()))?;
+                }
+            }
         }
         Ok(identity)
     })

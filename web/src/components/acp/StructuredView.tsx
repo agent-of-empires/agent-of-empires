@@ -32,6 +32,7 @@ import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
 import type {
   AccessRequest,
+  AgentProviderInfo,
   McpAccessChoice,
   PendingApprovalSummary,
   PluginPrompt,
@@ -69,6 +70,7 @@ import { AdapterCard } from "./AdapterCard";
 import { adapterFix } from "./adapterProtocol";
 import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
+import { ProviderSwitchNotice } from "./ProviderSwitchNotice";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
@@ -133,6 +135,7 @@ interface Props {
   sessionRuntimeEpoch?: string | null;
   sessionStopAttempt?: SessionStopAttempt;
   acpProvider: string | null;
+  acpProviders?: AgentProviderInfo[];
   /** Start this Session, for a queued row's "Start and send". */
   onStartSession?: () => void;
   archivedAt: string | null;
@@ -745,7 +748,7 @@ function ComposerDock({
   workerStarting: boolean;
   onQueueEmptiedWithFocus: () => void;
 }) {
-  const { sessionId, acpWorkerState, acpAgent, acpProvider } = view;
+  const { sessionId, acpWorkerState, acpAgent, acpProvider, acpProviders } = view;
   const { state, status } = ctx;
   const connecting =
     acpWorkerState === "running" && status !== "open" && !state.workerStopped && !state.workerRestarting;
@@ -783,7 +786,7 @@ function ComposerDock({
     <>
       {/* A wide window has no line above the message box, so its distance to a notice comes from here. A dialog in
           here covers the page and takes no room. */}
-      <div className="md:has-[>:not([role=dialog])]:pb-3">
+      <div className="md:has-[>:not([role=dialog]):not(:empty)]:pb-3">
         <UsageLimitSection
           sessionId={sessionId}
           sessionTitle={view.sessionTitle?.(sessionId)}
@@ -848,6 +851,12 @@ function ComposerDock({
           disabled={!canSubmit || clearPaused || Boolean(state.integrationLost)}
         />
 
+        <ProviderSwitchNotice
+          outcome={state.providerSwitchOutcome}
+          unavailable={state.providerSwitchUnavailable}
+          resetShown={!!state.contextPrimerAvailable || state.activity.some((row) => row.kind === "context_reset")}
+        />
+
         <SessionNoticesStrip notices={visibleSessionNotices(state)} onDismiss={ctx.dismissSessionNotice} />
 
         <ModeSwitchFailedNotice failure={state.modeSwitchFailed} onDismiss={ctx.dismissModeSwitchFailed} />
@@ -904,6 +913,7 @@ function ComposerDock({
           sessionId={sessionId}
           currentAgent={state.agent ?? acpAgent}
           currentProvider={acpProvider}
+          providers={acpProviders}
           waitingFor={startingAgent}
           blockedReason={blockedReason}
           sendReason={reason && !reason.blocking ? reason.text : null}

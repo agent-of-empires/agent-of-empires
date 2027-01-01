@@ -1444,6 +1444,7 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
     events.push(Event::Stopped {
         reason: "prompt_complete".to_string(),
         initiator: None,
+        prompt_response: None,
     });
     events
 }
@@ -4244,6 +4245,7 @@ exit 1
         let stopped = |reason: &str| Event::Stopped {
             reason: reason.into(),
             initiator: None,
+            prompt_response: None,
         };
         record_events(
             &deps,

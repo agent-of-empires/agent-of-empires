@@ -1099,6 +1099,7 @@ mod tests {
                 let stopped = Event::Stopped {
                     reason: "prompt_failed".into(),
                     initiator: None,
+                    prompt_response: None,
                 };
                 store
                     .record("s", 1, &Event::ThinkingStarted, &qualified(first))
@@ -1349,6 +1350,7 @@ mod tests {
         let stop = Event::Stopped {
             reason: "explicit_stop".into(),
             initiator: None,
+            prompt_response: None,
         };
         assert!(store
             .record("s", 2, &stop, &EventMetadata::host(&stop))

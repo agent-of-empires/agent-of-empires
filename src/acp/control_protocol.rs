@@ -433,6 +433,9 @@ pub struct PromptCompletedMarker {
     pub prompt_req_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub correlation: Option<crate::acp::establishment::NativeOperationCorrelation>,
+    /// The agent answered that it does not know the session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsupported_session: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -440,6 +443,12 @@ pub struct AdoptedPromptCompletion {
     pub turn: Option<u64>,
     pub prompt_req_id: i64,
     pub outcome_kind: AdoptedPromptOutcomeKind,
+    /// The raw runner response said `end_turn`.
+    #[serde(default)]
+    pub end_turn: bool,
+    /// Attached by the daemon at delivery; never read off the wire.
+    #[serde(skip)]
+    pub prompt_response: Option<crate::acp::provider_switch::PromptResponseEvidence>,
     pub diagnostic: Option<AdoptedPromptDiagnostic>,
     pub reason: String,
     pub evidence: Option<Box<NativePromptCompletionEvidence>>,

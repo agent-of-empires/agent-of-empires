@@ -896,8 +896,8 @@ for (stop_reason, resets_at, overage, parks) in [
         matches!(e, Event::RateLimit { info } if info.resets_at.map(|t| t.as_unix_secs()) == Some(resets_at))
     });
     let stopped_reason = match seen.last() {
-        Some(Event::Stopped {reason,..}) => reason.as_str(),
-        other => panic!("expected a terminal Stopped: {other:?}"),
+        Some(Event::Stopped {reason, prompt_response: None, ..}) => reason.as_str(),
+        other => panic!("expected a terminal Stopped without evidence: {other:?}"),
     };
     if parks {
         assert!(

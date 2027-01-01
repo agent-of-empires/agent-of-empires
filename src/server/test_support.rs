@@ -774,6 +774,7 @@ pub(crate) fn succeeding_launcher_with_senders() -> (crate::acp::supervisor::Lau
     });
     (launcher, launched)
 }
+
 /// Fail writes to this profile's sessions file while retaining readable rows.
 #[cfg(test)]
 pub(crate) fn fail_session_writes_for_test(profile: &str) -> impl Drop {

@@ -28,10 +28,19 @@ async fn carried_prompts_stay_ordered_and_owned_until_dispatch() {
     };
     for adopted in [false, true] {
         let old = PreAssignment::new(false);
-        old.register(text("first"));
+        let origin = crate::acp::provider_switch::PromptValidationOrigin {
+            seq: 42,
+            kind: crate::acp::provider_switch::PromptValidationKind::User,
+        };
+        let mut first = text("first");
+        first.validation_origin = Some(origin);
+        old.register(first);
         old.register(text("second"));
         let carried = CarriedPrompts::default();
         carried.extend(old.take_for_handoff().0);
+        let held = carried.take();
+        assert_eq!(held[0].validation_origin, Some(origin));
+        carried.extend(held);
         let replacement = Arc::new(PreAssignment::new(false));
         let dropped = replacement.register(text("dropped"));
         replacement.discard_unassigned();

@@ -29,6 +29,8 @@ mod frozen_environment;
 mod acp_doctor_profile;
 mod acp_lint_stream;
 mod acp_meta_schema;
+#[cfg(all(unix, debug_assertions))]
+mod acp_provider_switch;
 mod agent_lifecycle_cli;
 mod agents_detect;
 mod build_version_rerun;

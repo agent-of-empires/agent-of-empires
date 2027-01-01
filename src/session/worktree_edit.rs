@@ -257,8 +257,10 @@ pub fn stop_sandbox_container(session_id: &str, is_sandboxed: bool) -> anyhow::R
     }
 }
 
-/// Stop, but retain, the container this row pinned. Unpinned or replaced containers are
-/// left running rather than guessed from the current runtime configuration.
+/// Stop, but retain, the container this row pinned, and one under the session's name that the
+/// row does not name or that an unsaved agent or provider switch created. A recorded
+/// container without a pin is left running rather than guessed from the current runtime
+/// configuration.
 pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()> {
     if !row.is_sandboxed() {
         return Ok(());
@@ -267,6 +269,19 @@ pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()
         .sandbox_info
         .as_ref()
         .and_then(|s| s.container_id.as_deref());
+    let unsaved = crate::containers::DockerContainer::from_session_id(&row.id);
+    let left = unsaved.is_unrecorded(recorded).and_then(|unrecorded| {
+        Ok(unrecorded || unsaved.is_unsaved(row.unsaved_container.as_deref())?)
+    });
+    match left {
+        Ok(true) => {
+            // Logs its own failure. The next start removes it.
+            _ = unsaved.stop();
+        }
+        Ok(false) => {}
+        Err(error) => tracing::warn!(target: "containers.runtime", session = %row.id, %error,
+            "could not check for the sandbox container of an unsaved switch"),
+    }
     match &row.sandbox_pin {
         Some(pin) if recorded == Some(pin.container_id.as_str()) => {
             pin.runtime.stop_container(&pin.container_id)

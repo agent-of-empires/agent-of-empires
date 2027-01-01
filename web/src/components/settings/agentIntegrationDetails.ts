@@ -234,6 +234,22 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       }; new stores are also seeded from the bundled ${displayAgentText(agent.tool)} defaults`,
     );
   }
+  for (const provider of agent.providers ?? []) {
+    const parts: string[] = [];
+    const env = Object.entries(provider.env ?? {});
+    if (env.length > 0) parts.push(`sets ${env.map(([key, value]) => `${key}=${displayEnvValue(value)}`).join(", ")}`);
+    if (provider.forward?.length) parts.push(`forwards host ${provider.forward.join(", ")} into the sandbox`);
+    for (const mount of provider.mounts ?? []) {
+      const source = [
+        mount.host_path_env !== undefined ? `$${mount.host_path_env}` : null,
+        mount.host_path !== undefined ? `~/${mount.host_path}` : null,
+      ].filter((part) => part !== null);
+      parts.push(
+        `mounts ${source.join(", else ")} at /root/${mount.container_path} (read-only; writable on a runtime that cannot enforce read-only, such as Apple Container)`,
+      );
+    }
+    details.push(`provider ${provider.id} (${provider.label})${parts.length ? `: ${parts.join("; ")}` : ""}`);
+  }
   const acp = agent.acp;
   if (acp) {
     details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);
@@ -242,6 +258,9 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     }
     if (acp.aliases?.length) details.push(`ACP aliases: ${acp.aliases.join(", ")}`);
     if (acp.adapter_args?.length) details.push(`ACP adapter arguments: ${acp.adapter_args.map(displayArg).join(" ")}`);
+    if (acp.provider_switch_model) {
+      details.push(`ACP model after a provider switch: ${acp.provider_switch_model}`);
+    }
     if (acp.adapter) {
       details.push(`ACP adapter: ${acp.adapter.upstream_package}@${acp.adapter.upstream_pin}`);
       details.push(

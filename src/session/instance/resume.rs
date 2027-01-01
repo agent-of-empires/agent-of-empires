@@ -1,6 +1,7 @@
 //! Attest terminal recovery before teardown and retain failed targets for explicit recovery.
 
 use super::*;
+use crate::containers::aside::{plainly, Aside, NOT_STOPPED};
 
 pub use aoe_daemon_client::ManagedResumeCause;
 
@@ -76,6 +77,8 @@ pub struct PreparedLaunchReservation {
     pub generation: u64,
     pub(super) revival: Option<RevivalTarget>,
     retired: Option<Option<PrimeRootPublication>>,
+    /// Whether the session's container was set aside for one of another agent, or it had none.
+    pub set_aside: bool,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -195,10 +198,24 @@ pub(super) struct LaunchSandboxSnapshot {
     pub(super) workdir: Option<String>,
 }
 
+/// What a restart does with the session's sandbox container before it relaunches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OldContainer {
+    Keep,
+    /// The session's tool changed. The container stays until a new one is up. The launch alone
+    /// would not replace one created before containers were labelled with their tool (#3959).
+    Replace {
+        /// [`Instance::container_agent_identity`] before the change, when it resolves.
+        built_for: Option<String>,
+    },
+    /// The user asked for a new one, which gives up what the old one holds.
+    Discard,
+}
+
 pub struct ResumeLaunchOptions {
     pub resume_policy: ResumeAttemptPolicy,
     pub restart: bool,
-    pub discard_sandbox_container: bool,
+    pub old_container: OldContainer,
     pub conversation_carry: Option<ConversationCarry>,
 }
 
@@ -263,23 +280,22 @@ impl Instance {
             ResumeLaunchOptions {
                 resume_policy,
                 restart: true,
-                discard_sandbox_container: false,
+                old_container: OldContainer::Keep,
                 conversation_carry: None,
             },
             on_retry,
         )
     }
 
-    /// Restart, first removing the sandbox container when `discard_sandbox_container`
-    /// is set so the launch recreates it with the current tool's mounts (#3959),
+    /// Restart, first doing with the sandbox container what `old_container` says,
     /// and carrying the conversation into the incoming account's config root
     /// when the swap changed only the account (#4030).
-    /// Removal happens only once this restart owns the Launch reservation.
-    pub fn restart_discarding_sandbox_container(
+    /// The container is touched only once this restart owns the Launch reservation.
+    pub fn restart_replacing_sandbox_container(
         &mut self,
         size: Option<(u16, u16)>,
         skip_on_launch: bool,
-        discard_sandbox_container: bool,
+        old_container: OldContainer,
         conversation_carry: Option<ConversationCarry>,
     ) -> Result<StartOutcome> {
         self.orchestrate_resume_launch(
@@ -288,7 +304,7 @@ impl Instance {
             ResumeLaunchOptions {
                 resume_policy: ResumeAttemptPolicy::HonorAutoResumeSetting,
                 restart: true,
-                discard_sandbox_container,
+                old_container,
                 conversation_carry,
             },
             || {},
@@ -483,7 +499,7 @@ impl Instance {
             ResumeLaunchOptions {
                 resume_policy,
                 restart: false,
-                discard_sandbox_container: false,
+                old_container: OldContainer::Keep,
                 conversation_carry: None,
             },
             || {},
@@ -680,7 +696,7 @@ impl Instance {
         let reservation = match self.prepare_reserved_launch_hooks(
             storage,
             options.restart,
-            options.discard_sandbox_container,
+            options.old_container.clone(),
             reservation,
         ) {
             Ok(reservation) => reservation,
@@ -836,28 +852,28 @@ impl Instance {
         }
     }
 
-    pub fn discard_reserved_restart_container(
+    /// Whether the container was set aside for one of another agent.
+    pub fn clear_reserved_restart_container(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
-    ) -> Result<()> {
+        old_container: OldContainer,
+    ) -> Result<bool> {
         let planned = if self.is_structured() && self.sandbox_info.is_some() {
             self.ensure_workspace_mount_is_project(storage, true)
         } else {
             Ok(())
         };
-        if let Err(error) = planned.and_then(|()| self.discard_stale_sandbox_container()) {
-            self.fail_reserved_launch(storage, generation, &error, None, None);
-            return Err(error);
-        }
-        Ok(())
+        planned
+            .and_then(|()| self.clear_old_sandbox_container(old_container))
+            .inspect_err(|error| self.fail_reserved_launch(storage, generation, error, None, None))
     }
 
     pub fn prepare_reserved_launch_hooks(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         restart: bool,
-        discard_sandbox_container: bool,
+        old_container: OldContainer,
         reservation: LaunchReservation,
     ) -> Result<PreparedLaunchReservation> {
         let LaunchReservation {
@@ -873,10 +889,17 @@ impl Instance {
             }
         }
 
-        let retired = if discard_sandbox_container && self.is_sandboxed() && !self.is_structured() {
-            let result = self.retire_and_discard_terminal_sandbox(revival.as_ref());
+        let mut set_aside = false;
+        let retired = if old_container != OldContainer::Keep
+            && self.is_sandboxed()
+            && !self.is_structured()
+        {
+            let result = self.retire_terminal_sandbox(revival.as_ref(), old_container);
             match result {
-                Ok(publication) => Some(publication),
+                Ok((publication, aside)) => {
+                    set_aside = aside;
+                    Some(publication)
+                }
                 Err(error) => {
                     if error.is::<LaunchIndeterminateCause>() {
                         let expected = self.conversation_state();
@@ -896,6 +919,7 @@ impl Instance {
             generation,
             revival,
             retired,
+            set_aside,
         })
     }
 
@@ -1154,10 +1178,81 @@ impl Instance {
         prior_session_id: Option<&mut Option<String>>,
         check_admission: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<(StartOutcome, Option<std::sync::Arc<LegacyToolObservation>>)> {
+        let switched = reservation.set_aside;
+        let finished = self.create_reserved_pane(
+            storage,
+            size,
+            options,
+            reservation,
+            hook_result,
+            prior_session_id,
+            check_admission,
+        );
+        self.settle_launch_container(storage, finished.as_ref().err(), switched);
+        finished
+    }
+
+    /// Removes the container a launch replaced, or takes it back when the launch failed without
+    /// a pane. The caller of a launch that `switched` the agent takes it back with the row. A
+    /// launch that did not create the new one, lost its row or cannot tell its pane leaves both
+    /// to the next one.
+    pub(super) fn settle_launch_container(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        error: Option<&anyhow::Error>,
+        switched: bool,
+    ) {
+        let Some(unsettled) = self.unsettled_container.take() else {
+            return;
+        };
+        let super::UnsettledContainer {
+            container,
+            created,
+            generation,
+        } = *unsettled;
+        let Some(error) = error.filter(|_| !self.launch_created_pane) else {
+            return container.settle_aside();
+        };
+        if switched || !created || error.is::<LaunchIndeterminateCause>() {
+            return;
+        }
+        let taken_back = (|| {
+            let _lifecycle = storage
+                .storage()
+                .acquire_instance_lifecycle_lock(&self.id)?;
+            let owned = storage.load()?.iter().any(|row| {
+                row.id == self.id
+                    && row.lifecycle_generation == generation
+                    && row.lifecycle_reservation.is_none()
+            });
+            anyhow::ensure!(owned, LifecycleReservationError::Superseded);
+            Ok(container.undo_switch(&self.container_agent_identity()?)?)
+        })();
+        if let Err(error) = taken_back {
+            tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
+                "kept both sandbox containers of a failed launch for the next one");
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the restart carries independent launch and sandbox custody inputs"
+    )]
+    fn create_reserved_pane(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        size: Option<(u16, u16)>,
+        options: ResumeLaunchOptions,
+        reservation: PreparedLaunchReservation,
+        hook_result: Result<()>,
+        prior_session_id: Option<&mut Option<String>>,
+        check_admission: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<(StartOutcome, Option<std::sync::Arc<LegacyToolObservation>>)> {
         let PreparedLaunchReservation {
             generation,
             revival,
             retired,
+            set_aside: _,
         } = reservation;
         self.launch_created_pane = false;
         let (_title_lock, _lifecycle_lock) =
@@ -1168,7 +1263,7 @@ impl Instance {
         let ResumeLaunchOptions {
             resume_policy,
             restart,
-            discard_sandbox_container: _,
+            old_container: _,
             conversation_carry,
         } = options;
         // Capture may refresh memory, but publication must compare against durable prior state.
@@ -1438,23 +1533,56 @@ impl Instance {
         self.maybe_start_poller_since_in(CaptureStorage::Scoped(storage))
     }
 
-    fn retire_and_discard_terminal_sandbox(
+    fn retire_terminal_sandbox(
         &self,
         revival: Option<&RevivalTarget>,
-    ) -> Result<Option<PrimeRootPublication>> {
+        old_container: OldContainer,
+    ) -> Result<(Option<PrimeRootPublication>, bool)> {
+        if matches!(old_container, OldContainer::Replace { .. }) {
+            DockerContainer::from_session_id(&self.id)
+                .yields_to_agent(&self.container_agent_identity()?)?;
+        }
         let publication = self.prime_root_publication(true);
         self.kill_for_revival_locked(revival)?;
-        self.discard_stale_sandbox_container()?;
-        Ok(publication)
+        let set_aside = self.clear_old_sandbox_container(old_container)?;
+        Ok((publication, set_aside))
     }
 
     /// A failure fails the restart: relaunching into the old container would run the new tool
-    /// against the previous tool's config store.
-    fn discard_stale_sandbox_container(&self) -> Result<()> {
-        if !self.is_sandboxed() {
-            return Ok(());
+    /// against the previous tool's config store. Whether the launch has to create one for the
+    /// new tool, which a failed switch removes again.
+    fn clear_old_sandbox_container(&self, old_container: OldContainer) -> Result<bool> {
+        if !self.is_sandboxed() || old_container == OldContainer::Keep {
+            return Ok(false);
         }
-        let container = DockerContainer::from_session_id(&self.id);
+        let mut container = DockerContainer::from_session_id(&self.id);
+        if let OldContainer::Replace { built_for } = old_container {
+            let recorded = self
+                .sandbox_info
+                .as_ref()
+                .and_then(|sandbox| sandbox.container_id.as_deref());
+            if self.is_structured() {
+                // The restart stopped the worker.
+                container.undo_unsaved(recorded, self.unsaved_container.as_deref())?;
+            }
+            container.recover_aside(recorded)?;
+            // One already built for this agent stays: an earlier switch away from it failed.
+            if !container.yields_to_agent(&self.container_agent_identity()?)? {
+                return Ok(!container.exists()?);
+            }
+            // The launch tells a labelled container's tool itself. It takes an unlabelled one for
+            // the session's, so that one comes back only for the tool it was built for.
+            let aside = match (container.agent_tool()?, built_for) {
+                (Some(_), _) => Aside::Replaced,
+                (None, Some(identity)) => Aside::BuiltFor(identity),
+                (None, None) => Aside::Retired,
+            };
+            if container.is_running()? {
+                container.stop().map_err(plainly(NOT_STOPPED))?;
+            }
+            container.set_aside(&aside)?;
+            return Ok(true);
+        }
         match container.discard() {
             crate::containers::Teardown::Removed => {
                 tracing::info!(
@@ -1462,9 +1590,9 @@ impl Instance {
                     session = %self.id,
                     "removed sandbox container; it will be recreated on start"
                 );
-                Ok(())
+                Ok(false)
             }
-            crate::containers::Teardown::AlreadyGone => Ok(()),
+            crate::containers::Teardown::AlreadyGone => Ok(false),
             crate::containers::Teardown::Failed(e) => anyhow::bail!(
                 "failed to remove sandbox container {}; remove it before restarting, or the \
                  restart reuses it: {e}",
@@ -2513,7 +2641,8 @@ command = "prime-agent"
                 Ok(())
             })
             .unwrap();
-        let outcome = instance.restart_discarding_sandbox_container(None, true, false, carry);
+        let outcome =
+            instance.restart_replacing_sandbox_container(None, true, OldContainer::Keep, carry);
         instance.stop_and_flush_poller();
         instance.kill_clean_in(&storage).unwrap();
         assert!(outcome.is_ok(), "{outcome:?}");
@@ -2619,7 +2748,12 @@ command = "prime-agent"
                 Ok(())
             })
             .unwrap();
-        let outcome = instance.restart_discarding_sandbox_container(None, true, false, Some(carry));
+        let outcome = instance.restart_replacing_sandbox_container(
+            None,
+            true,
+            OldContainer::Keep,
+            Some(carry),
+        );
         instance.stop_and_flush_poller();
         let observed = std::fs::read_to_string(&record).unwrap();
         instance.kill_clean_in(&storage).unwrap();
@@ -3870,7 +4004,7 @@ command = "prime-agent"
         let (_pane, observation) = observed_dead_resume_fixture(&instance);
         let target = instance.capture_revival_target().unwrap().unwrap();
         let (peer, pid, birth) = add_live_probe_peer(&observation.identity.pane_id);
-        let result = instance.retire_and_discard_terminal_sandbox(Some(&target));
+        let result = instance.retire_terminal_sandbox(Some(&target), OldContainer::Discard);
         assert!(matches!(result, Err(error) if error.is::<LaunchIndeterminateCause>()));
         assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
         assert_eq!(
@@ -4081,10 +4215,10 @@ command = "prime-agent"
                 .unwrap();
             started.inherit_process_runtime(inst);
             inst = started;
-            inst.prepare_reserved_launch_hooks(&storage, false, false, reservation)
+            inst.prepare_reserved_launch_hooks(&storage, false, OldContainer::Keep, reservation)
                 .unwrap();
         } else {
-            inst.prepare_reserved_launch_hooks(&storage, true, false, reservation)
+            inst.prepare_reserved_launch_hooks(&storage, true, OldContainer::Keep, reservation)
                 .unwrap();
         }
         inst.reconcile_from_store(&storage).unwrap();

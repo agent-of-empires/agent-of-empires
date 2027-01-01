@@ -509,7 +509,7 @@ pub(super) fn registry_error(error: anyhow::Error) -> SupervisorError {
     if error.is::<worker_registry::RegistryBusy>() {
         SupervisorError::RegistryBusy
     } else {
-        SupervisorError::Acp(AcpError::Spawn(error.to_string()))
+        SupervisorError::Acp(AcpError::Spawn(format!("{error:#}")))
     }
 }
 
@@ -1316,9 +1316,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         match setup {
             AdapterSetup::Ready => {}
             AdapterSetup::Failed(error) => {
-                publish_rejection(&error, |event| {
-                    self.publish_next(session_id, event);
-                });
+                self.publish_launch_rejection(&lease, &error);
                 return Err(SupervisorError::Acp(error));
             }
             AdapterSetup::Cancelled => {
@@ -1508,15 +1506,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                 if blames_adapter_binary(&err) {
                     self.mark_incompatible_binary(session_id, &config.spec.command);
                 }
-                let deferred =
-                    matches!(err, AcpError::RateLimited(_)) && lease.defers_rate_limit_rejection();
-                if !deferred {
-                    publish_rejection(&err, |event| {
-                        self.publish_next(session_id, event);
-                    });
-                }
+                let published = self.publish_launch_rejection(&lease, &err);
                 self.reap_failed_launch(&lease).await;
-                if matches!(err, AcpError::RateLimited(_)) && !deferred {
+                if matches!(err, AcpError::RateLimited(_)) && published {
                     self.rate_limit_wake.notify_one();
                 }
                 return Err(SupervisorError::Acp(err));
@@ -1618,13 +1610,22 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return SupervisorError::spawn_cancelled_at(session_id, site);
             }
             if let SupervisorError::Acp(err) = &error {
-                publish_rejection(err, |event| {
-                    self.publish_next(session_id, event);
-                });
+                self.publish_launch_rejection(lease, err);
             }
             self.reap_failed_launch(lease).await;
             error
         }
+    }
+
+    /// Publishes why a launch was rejected, unless its caller reports that itself: a switch goes
+    /// back to an agent that does not have this error. Whether something was published.
+    fn publish_launch_rejection(&self, lease: &Lease, err: &AcpError) -> bool {
+        let deferred = lease.switch_awaits_start()
+            || matches!(err, AcpError::RateLimited(_)) && lease.defers_rate_limit_rejection();
+        !deferred
+            && publish_rejection(err, |event| {
+                self.publish_next(lease.session_id(), event);
+            })
     }
 
     /// Serializes an agent's spawns until its first one finishes.
@@ -1877,6 +1878,25 @@ impl<S: BroadcastSink> Supervisor<S> {
                 )
             };
 
+        let profile = req.source_profile.clone().unwrap_or_default();
+        let profile_session = tokio::task::spawn_blocking(move || {
+            crate::session::config::profile_config::resolve_config_or_warn(&profile).session
+        })
+        .await
+        .map_err(|e| {
+            SupervisorError::InvalidAgentCommand(format!("config load task failed: {e}"))
+        })?;
+        let agent_providers = crate::plugin::agent_integration::acp_launch_providers(
+            &self.registry_snapshot().await,
+            &req.agent,
+            &req.tool,
+            &resolved_cfg,
+            &profile_session,
+        );
+        let provider_routing = crate::session::environment::provider_routing(
+            &agent_providers,
+            req.provider.as_deref(),
+        );
         Ok((
             SpawnConfig {
                 launch_lease: None,
@@ -1917,11 +1937,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 wrapper_substitution,
                 generation,
                 claude_store_pin,
-                provider_routing: req
-                    .provider
-                    .as_deref()
-                    .and_then(crate::session::environment::provider_override_env)
-                    .unwrap_or_default(),
+                provider_routing,
+                agent_providers,
             },
             context_reset,
             mcp_notices,
@@ -1998,6 +2015,17 @@ impl<S: BroadcastSink> Supervisor<S> {
                 ),
                 _ => unreachable!("connection phase completed before installation"),
             };
+        // The drain reads this launch's fence, so bind before it can start.
+        if let Err(error) = self.bind_provider_launch(&lease, identity).await {
+            // A borrowed attach only drops its channel; the runner stays.
+            if !lease.is_borrowed_attach() {
+                reservation.yield_to_retirement();
+                self.retire_deferred_clients(&lease).await;
+                self.retire_refused_install(&lease, InstallError::Stale)
+                    .await;
+            }
+            return Err(error);
+        }
         let mut recovery = None;
         let mut workers = loop {
             let workers = tokio::time::timeout_at(deadline, self.workers.lock())
@@ -2597,14 +2625,15 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Reattach to a runner left by a previous daemon by dialing its socket.
-    /// `sandbox` pairs the session's sandbox with its repo config path (`SpawnRequest::config_path`).
+    /// `sandbox` holds the session's sandbox, its repo config path (`SpawnRequest::config_path`)
+    /// and its tool.
     pub async fn attach(
         &self,
         session_id: String,
         cwd: PathBuf,
         additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
-        sandbox: Option<(SandboxInfo, PathBuf)>,
+        sandbox: Option<(SandboxInfo, PathBuf, String)>,
     ) -> Result<(), SupervisorError> {
         match self
             .begin_resume(
@@ -2629,7 +2658,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         cwd: PathBuf,
         additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
-        sandbox: Option<(SandboxInfo, PathBuf)>,
+        sandbox: Option<(SandboxInfo, PathBuf, String)>,
         mut reservation: ResumeReservation,
     ) -> Result<(), SupervisorError> {
         let _original_constructor = reservation.constructor.as_ref().map(|work| work.fork());
@@ -2710,17 +2739,28 @@ impl<S: BroadcastSink> Supervisor<S> {
             None => record.stored_acp_session_id.clone().unwrap_or_default(),
         };
         let sandbox_resources = match sandbox.as_ref() {
-            Some((info, config_path)) => {
-                let (info, config_path) = (info.clone(), config_path.clone());
+            Some((info, config_path, tool)) => {
+                let (info, config_path, tool) = (info.clone(), config_path.clone(), tool.clone());
                 let cwd = cwd.clone();
                 let profile = record.source_profile.clone();
+                let agent = agent_key.clone();
                 Some(
                     tokio::task::spawn_blocking(move || {
+                        let name = profile.as_deref().unwrap_or_default();
+                        let providers = crate::plugin::agent_integration::acp_launch_providers(
+                            &crate::acp::AgentRegistry::with_defaults(),
+                            &agent,
+                            &tool,
+                            &resolve_config_with_repo_or_warn(name, &config_path),
+                            &crate::session::config::profile_config::resolve_config_or_warn(name)
+                                .session,
+                        );
                         crate::acp::acp_client::SessionSandbox::from_info(
                             &info,
                             cwd.as_path(),
                             &config_path,
                             profile,
+                            providers,
                         )
                     })
                     .await
@@ -2731,7 +2771,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
             None => None,
         };
-        let context_reset = if sandbox.as_ref().is_some_and(|(info, _)| info.enabled) {
+        let context_reset = if sandbox.as_ref().is_some_and(|(info, ..)| info.enabled) {
             let profile = record.source_profile.clone().unwrap_or_default();
             let id = session_id.clone();
             let native_agent = if record.prime_runtime.is_some() {
@@ -2772,6 +2812,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         revalidate_attach_record(&record, reservation.registry_deadline).await?;
         self.consume_resume_stop(&mut reservation).await?;
 
+        let prompt_candidate = self
+            .recover_provider_attachment(
+                reservation.lease(),
+                identity,
+                &stored_acp_session_id,
+                in_flight_turn,
+            )
+            .await?;
         let sink = Arc::clone(&self.sink);
         let outcome_id = session_id.clone();
         let unsuccessful_main =
@@ -2804,6 +2852,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 record.degraded.is_some(),
                 record.adapter_compat.clone(),
                 Some(&pinned.execution),
+                prompt_candidate,
             ),
         )
         .await;
@@ -2842,7 +2891,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let mut finish =
             super::ConstructionFinish::new(WorkerKind::Attached, context_reset, None, false);
         finish.attached = Some((
-            enabled_container(sandbox.as_ref().map(|(info, _)| info)),
+            enabled_container(sandbox.as_ref().map(|(info, ..)| info)),
             pinned,
         ));
         self.install_worker(
@@ -3432,6 +3481,7 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             publish(Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             });
         }
         _ => return false,
@@ -3562,6 +3612,7 @@ fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
     {
         SupervisorError::Establishment(*refusal)
     } else if error.is::<crate::session::NativeStoreUnavailable>() {
+        warn!(target: "acp.supervisor", session = %session_id, error = %format_args!("{error:#}"), "session store unavailable for a launch");
         SupervisorError::NativeStoreUnavailable
     } else {
         SupervisorError::Acp(AcpError::Spawn(format!("launch admission: {error:#}")))
@@ -4056,6 +4107,28 @@ async fn with_durable_row<T: Send + 'static>(
             Some(row) => {
                 row.ensure_startable().map_err(SupervisorError::Blocked)?;
                 use crate::acp::establishment::{AcpEstablishment, EstablishmentRefusal};
+                if let Some(stage) = &row.staged_sandbox_switch {
+                    let allowed = if !matches!(mode, DurableRowAdmission::Attach) {
+                        admission.establishment.as_deref() == Some(stage.attempt.as_ref())
+                            && stage.phase == crate::acp::establishment::SandboxSwitchPhase::Staged
+                    } else {
+                        stage.phase == crate::acp::establishment::SandboxSwitchPhase::Committed
+                            && stage
+                                .target
+                                .as_ref()
+                                .is_some_and(|target| row.sandbox_pin.as_ref() == Some(&target.pin))
+                    };
+                    if !allowed {
+                        return Err(EstablishmentRefusal::Unresolved.into());
+                    }
+                } else if row.unsaved_container.is_some()
+                    && matches!(
+                        row.acp_establishment,
+                        Some(AcpEstablishment::Applied { .. })
+                    )
+                {
+                    return Err(EstablishmentRefusal::Unconfirmed.into());
+                }
                 match (&row.acp_establishment, &admission.establishment) {
                     (Some(AcpEstablishment::Pending { attempt, .. }), Some(expected))
                         if attempt.as_ref() == expected.as_ref() => {}

@@ -3194,6 +3194,7 @@ function AppContent({
                           sessionRuntimeEpoch={runtimeEpoch}
                           sessionStopAttempt={stopAttemptsById[session.id]}
                           acpProvider={session.acp_provider ?? null}
+                          acpProviders={session.acp_providers}
                           agentProfile={session.agent_profile}
                           onStartSession={() => void handleStartSession(session.id)}
                           archivedAt={session.archived_at ?? null}

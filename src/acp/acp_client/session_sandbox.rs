@@ -29,6 +29,8 @@ pub struct SessionSandbox {
     /// Where `resolved_sandbox_config` reads repo-local overrides; see
     /// `SpawnRequest::config_path`.
     pub config_path: PathBuf,
+    /// The providers the session's agent declares.
+    pub providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
 }
 
 impl SessionSandbox {
@@ -40,6 +42,7 @@ impl SessionSandbox {
         project_path: &Path,
         config_path: &Path,
         source_profile: Option<String>,
+        providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
     ) -> Result<(Self, SandboxPathMap), AcpError> {
         let layout = SandboxLayout::resolve(sandbox, project_path, None)?;
         let mounts: Vec<(PathBuf, PathBuf)> = layout
@@ -54,6 +57,7 @@ impl SessionSandbox {
                 sandbox_info: sandbox.clone(),
                 source_profile,
                 config_path: config_path.to_path_buf(),
+                providers,
             },
             SandboxPathMap::new(mounts),
         ))
@@ -78,7 +82,11 @@ impl SessionSandbox {
         };
         let sandbox_config =
             crate::session::environment::resolved_sandbox_config(profile, &self.config_path);
-        crate::session::environment::collect_environment(&sandbox_config, &self.sandbox_info)
+        crate::session::environment::collect_environment(
+            &sandbox_config,
+            &self.sandbox_info,
+            &self.providers,
+        )
     }
 }
 
@@ -139,6 +147,7 @@ pub(super) struct SandboxArgv {
     pub(super) docker_args: Vec<String>,
     pub(super) exec_prefix_len: usize,
     pub(super) inherit_env: Vec<(String, String)>,
+    pub(super) staged_runtime: Option<crate::containers::RuntimeExecutionSnapshot>,
     /// Attach to whatever launches `docker_args`, which name it as an env-file.
     pub(super) target_env: Option<crate::containers::container_interface::TargetEnvFile>,
 }
@@ -147,21 +156,69 @@ pub(super) struct SandboxArgv {
 /// tmux view's env handling so the same `sandbox.environment` and `extra_env`
 /// entries take effect. `container_workdir` comes pre-computed from
 /// `SessionSandbox::from_info`.
+pub(super) fn staged_sandbox_runtime(
+    admission: Option<crate::acp::supervisor::LaunchAdmission>,
+    sandbox: &SandboxInfo,
+    container_workdir: &str,
+) -> Result<Option<crate::containers::RuntimeExecutionSnapshot>, AcpError> {
+    admission
+        .map(|admission| -> anyhow::Result<_> {
+            let storage = admission.store.storage();
+            let Some(attempt) = admission.establishment.as_ref() else {
+                return Ok(None);
+            };
+            let exact = attempt.session_id.as_str();
+            let _lifecycle = storage.acquire_instance_lifecycle_lock(exact)?;
+            let row = admission
+                .store
+                .load()?
+                .into_iter()
+                .find(|row| row.id == exact)
+                .ok_or(crate::session::SessionGone)?;
+            let Some(stage) = row.staged_sandbox_switch else {
+                return Ok(None);
+            };
+            anyhow::ensure!(
+                admission.establishment.as_deref() == Some(stage.attempt.as_ref()),
+                crate::acp::establishment::EstablishmentRefusal::Superseded
+            );
+            let target = stage.target()?;
+            let mut persistent = sandbox.clone();
+            persistent.before_start_env.clear();
+            anyhow::ensure!(
+                target.info == persistent
+                    && target.info.container_workdir.as_deref() == Some(container_workdir),
+                crate::acp::establishment::EstablishmentRefusal::Superseded
+            );
+            stage.verify_target()?;
+            Ok(Some(stage.runtime.snapshot.clone()))
+        })
+        .transpose()
+        .map(Option::flatten)
+        .map_err(|error| AcpError::Spawn(error.to_string()))
+}
+
 pub(super) fn build_sandbox_docker_argv(
     config: &SpawnConfig,
     sandbox: &SandboxInfo,
     container_workdir: &str,
+    staged_runtime: Option<crate::containers::RuntimeExecutionSnapshot>,
 ) -> Result<SandboxArgv, AcpError> {
     use crate::containers::container_interface::{docker_env_args, TargetEnvFile};
 
     let runtime = crate::containers::get_container_runtime();
-    let docker_binary = runtime.base.binary.to_string();
-
+    let docker_binary = staged_runtime.as_ref().map_or_else(
+        || runtime.base.binary.to_string(),
+        |snapshot| snapshot.program.to_string_lossy().into_owned(),
+    );
     let profile_for_env = config.source_profile.as_deref().unwrap_or("");
     let sandbox_config =
         crate::session::environment::resolved_sandbox_config(profile_for_env, &config.config_path);
-    let mut env_entries =
-        crate::session::environment::collect_environment(&sandbox_config, sandbox);
+    let mut env_entries = crate::session::environment::collect_environment(
+        &sandbox_config,
+        sandbox,
+        &config.agent_providers,
+    );
     // Bind-mounted at the fixed container path by build_container_config;
     // export it so the agent writes viewable artifacts there (#2587).
     env_entries.push(crate::containers::EnvEntry::Literal {
@@ -169,12 +226,16 @@ pub(super) fn build_sandbox_docker_argv(
         value: crate::session::artifacts::CONTAINER_ARTIFACT_DIR.to_string(),
     });
 
-    let mut docker_args: Vec<String> = vec![
+    let mut docker_args: Vec<String> = staged_runtime
+        .as_ref()
+        .map(|snapshot| snapshot.global_arguments.clone())
+        .unwrap_or_default();
+    docker_args.extend([
         "exec".into(),
         "-i".into(),
         "-w".into(),
         container_workdir.to_string(),
-    ];
+    ]);
     // First claim wins, so the sandbox config below outranks both auth sources.
     let mut seen_keys: std::collections::HashSet<String> =
         env_entries.iter().map(|e| e.key().to_string()).collect();
@@ -243,6 +304,7 @@ pub(super) fn build_sandbox_docker_argv(
         docker_args,
         exec_prefix_len,
         inherit_env,
+        staged_runtime,
         target_env,
     })
 }
@@ -377,7 +439,7 @@ mod tests {
         );
 
         let (resources, _map) =
-            SessionSandbox::from_info(&info, &worktree, &worktree, None).unwrap();
+            SessionSandbox::from_info(&info, &worktree, &worktree, None, Vec::new()).unwrap();
         assert_eq!(
             resources.container_workdir,
             PathBuf::from("/workspace/repo-worktrees/feature"),
@@ -412,7 +474,8 @@ mod tests {
         let info = sandbox("aoe-sandbox-abc12345", None);
         let mut config = sandbox_config(tmp.path(), &info);
         config.spec.args = vec!["a b".into(), "it's \"x\"".into()];
-        let sandbox_argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+        let sandbox_argv =
+            build_sandbox_docker_argv(&config, &info, "/workspace/proj", None).unwrap();
         let proxy = crate::acp::acp_client::ProxySpec {
             plugin_id: "p".into(),
             command: "/opt/proxy".into(),
@@ -448,7 +511,7 @@ mod tests {
         let mut config = sandbox_config(tmp.path(), &info);
         config.spec.args = vec!["--stdio".into()];
 
-        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj", None).unwrap();
 
         assert!(
             argv.docker_binary == "docker" || argv.docker_binary == "podman",
@@ -553,7 +616,7 @@ mod tests {
         ]
         .into();
 
-        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj", None).unwrap();
 
         for (key, value) in &config.mcp_credentials {
             assert_named_without_value(&argv, key, value);
@@ -602,7 +665,7 @@ mod tests {
         allowlist.extend(["OPENAI_API_KEY".into(), "LD_PRELOAD".into()]);
         config.spec.env_allowlist = Some(allowlist);
 
-        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj", None).unwrap();
 
         // The value-typed allowlist entry crosses, so the assertions below
         // cannot pass on a function that forwards nothing at all.
@@ -635,7 +698,7 @@ mod tests {
             defaults: [("ZZ_REGION".to_string(), "eu".to_string())].into(),
         });
 
-        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj", None).unwrap();
 
         assert_named_without_value(&argv, "ZZ_TOKEN", "tok");
         assert_named_without_value(&argv, "ZZ_REGION", "eu");
@@ -667,7 +730,7 @@ mod tests {
         config.spec = reg.get("claude").expect("claude default").clone();
         config.provider_env = vec![("ANTHROPIC_API_KEY".into(), "sk-session-request".into())];
 
-        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj", None).unwrap();
 
         let values: Vec<&str> = argv
             .inherit_env
@@ -695,7 +758,7 @@ mod tests {
             ("ANTHROPIC_API_KEY".into(), "sk-request".into()),
         ];
 
-        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj", None).unwrap();
 
         assert_absent(&argv, "CODEX_HOME");
         assert_absent(&argv, "AWS_CONFIG_FILE");
