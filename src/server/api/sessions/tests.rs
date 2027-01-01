@@ -3670,7 +3670,7 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
     row.resume_intent = crate::session::ResumeIntent::Use("retained-lifecycle-receipt".into());
     let id = row.id.clone();
     let launcher = {
-        let runtime = tempfile::TempDir::new_in("/tmp")?;
+        let runtime = tempfile::tempdir()?;
         let (_runtime, calls) =
             crate::session::test_support::failing_container_runtime(runtime.path());
         let status = std::process::Command::new(runtime.path().join("runtime-bin/docker"))
