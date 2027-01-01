@@ -163,6 +163,8 @@ pub struct AcpClient {
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
+    /// The last (conversation id, activity sequence) the sandbox confirmed as saved.
+    sandbox_save: Arc<std::sync::Mutex<Option<(String, u64)>>>,
     turns: Arc<TurnTracker>,
     claims: Arc<aoe_ingress::Claims>,
     /// Prompts accepted before the session exists.
@@ -618,6 +620,7 @@ impl Launch {
             _prime_runtime: None,
             control_loss: None,
             reattach: None,
+            sandbox_save: Arc::default(),
             turns: self.state.turns.clone(),
             claims: self.state.claims.clone(),
             pre_assignment,
@@ -862,6 +865,7 @@ impl AcpClient {
             _prime_runtime: None,
             control_loss: None,
             reattach: None,
+            sandbox_save: Arc::default(),
             turns: Arc::default(),
             claims: Arc::default(),
             pre_assignment: Arc::new(PreAssignment::new(true)),
@@ -1683,23 +1687,55 @@ impl AcpClient {
             .map_or(true, |pending| !pending.is_empty())
     }
 
-    pub fn sandbox_saved(&self, _activity_seq: u64) -> bool {
-        false
-    }
-
-    pub(crate) fn has_native_save_evidence(&self) -> bool {
-        use crate::session::capture::store;
-        let Some(projection) = self.establishment_projection() else {
-            return false;
-        };
-        let Some(receipt) = projection.receipt_snapshot().filter(|receipt| {
+    fn applied_receipt(
+        &self,
+    ) -> Option<Arc<crate::acp::establishment::NativeEstablishmentReceipt>> {
+        let projection = self.establishment_projection()?;
+        projection.receipt_snapshot().filter(|receipt| {
             receipt.owner.birth_fingerprint.is_some()
                 && Some(receipt.owner) == self.connected_runner
                 && projection.applied().is_some_and(|applied| {
                     applied.attempt_id == receipt.attempt.id
                         && applied.choice.acp_session_id.as_deref() == receipt.session_id()
                 })
-        }) else {
+        })
+    }
+
+    pub fn sandbox_saved(&self, activity_seq: u64) -> bool {
+        let Some(receipt) = self.applied_receipt() else {
+            return false;
+        };
+        let saved = self.sandbox_save.lock().expect("sandbox save lock");
+        saved
+            .as_ref()
+            .is_some_and(|(id, seq)| receipt.session_id() == Some(id) && *seq == activity_seq)
+    }
+
+    pub(crate) fn check_sandbox_save(&self, activity_seq: u64) {
+        let Some(spec) = self.reattach.as_ref() else {
+            return;
+        };
+        let Some((sandbox, _)) = spec.sandbox.clone() else {
+            return;
+        };
+        let Some(id) = self
+            .applied_receipt()
+            .and_then(|receipt| receipt.session_id().map(str::to_owned))
+        else {
+            return;
+        };
+        let agent_key = spec.agent_key.clone();
+        let saved = Arc::clone(&self.sandbox_save);
+        tokio::task::spawn_blocking(move || {
+            if sandbox.has_saved(&agent_key, &id) {
+                *saved.lock().expect("sandbox save lock") = Some((id, activity_seq));
+            }
+        });
+    }
+
+    pub(crate) fn has_native_save_evidence(&self) -> bool {
+        use crate::session::capture::store;
+        let Some(receipt) = self.applied_receipt() else {
             return false;
         };
         let saved = || -> Option<bool> {

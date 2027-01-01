@@ -340,7 +340,11 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         {
             continue;
         }
-        if !state.acp_supervisor.has_native_save_evidence(&lease).await {
+        if !state
+            .acp_supervisor
+            .has_idle_save_evidence(&lease, activity_seq)
+            .await
+        {
             continue;
         }
         let receipt = match state.session_service.mark_idle_dormant(&id, scope).await {

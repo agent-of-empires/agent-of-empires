@@ -3,7 +3,9 @@
 
 use crate::acp::fs_handler::SandboxPathMap;
 use crate::containers::container_interface::VolumeMount;
+use crate::containers::RuntimeExecutionSnapshot;
 use crate::session::{SandboxInfo, WorkspaceInfo};
+use anyhow::Context as _;
 use std::path::{Path, PathBuf};
 
 use super::errors::AcpError;
@@ -11,6 +13,16 @@ use super::spawn::{
     adapter_default_env_pairs, allowlisted_env_pairs, allowlisted_env_pairs_for,
     is_host_only_path_env, request_env_denyreason, SpawnConfig,
 };
+
+const SAVE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+const SAVED_SCRIPT: &str = r#"c=$(printenv "$1")
+[ -n "$c" ] || c=$HOME/$2
+for f in "$c/$3"/*/"$4"; do
+  [ -f "$f" ] && [ -s "$f" ] && exit 0
+done
+exit 1
+"#;
 
 /// Sandbox handles a connection task needs to route ACP fs/* and
 /// terminal/* requests across the container boundary.
@@ -59,8 +71,51 @@ impl SessionSandbox {
         ))
     }
 
-    pub fn has_saved(&self, _agent_key: &str, _conversation_id: &str) -> bool {
-        false
+    /// Blocking. A failure to tell counts as not saved.
+    pub fn has_saved(&self, agent_key: &str, conversation_id: &str) -> bool {
+        use crate::session::capture::store;
+        let container = self
+            .sandbox_info
+            .container_id
+            .as_ref()
+            .unwrap_or(&self.container_name);
+        let check = || -> anyhow::Result<()> {
+            let declared =
+                store::declared_store(agent_key).context("the agent declares no store")?;
+            let layout = declared
+                .transcript_layout()
+                .context("the agent declares no transcript")?;
+            let args = [
+                "/bin/sh",
+                "-c",
+                SAVED_SCRIPT,
+                "sh",
+                &declared.config_dir_env,
+                &declared.default_dir,
+                layout.directory,
+                &store::transcript_name(layout, conversation_id)?,
+            ]
+            .map(String::from);
+            let runtime = crate::containers::get_container_runtime();
+            let output = RuntimeExecutionSnapshot::capture(&runtime)?.exec_output(
+                container,
+                &args,
+                SAVE_CHECK_TIMEOUT,
+            )?;
+            anyhow::ensure!(
+                output.status.success(),
+                "no saved transcript, {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            Ok(())
+        };
+        check()
+            .inspect_err(|error| {
+                tracing::debug!(target: "acp.supervisor", %container, %error,
+                    "sandbox conversation not confirmed saved");
+            })
+            .is_ok()
     }
 
     /// Re-resolved on every `terminal/create` so rotated host values reach the
