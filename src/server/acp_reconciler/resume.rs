@@ -2211,15 +2211,24 @@ while True:
                         let paused = SuspendedOwnedRunner(guard);
                         drop(registry);
                         let mut tick = Tick::default();
-                        tokio::time::timeout(Duration::from_secs(10), tick.run(&state))
-                            .await
-                            .expect("actual attach handshake returns its bounded timeout");
-                        assert!(!tick.attempted.contains(&id));
-                        assert!(matches!(
-                            tick.resume_deferred.get(&id).map(|entry| &entry.entry),
-                            Some(DeferredResume::InterruptedAttach { attempts: 1, refusal, .. })
-                                if *refusal == expected_refusal
-                        ));
+                        // A tick can defer on contention before it reaches the socket.
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            loop {
+                                tick.run(&state).await;
+                                assert!(!tick.attempted.contains(&id));
+                                match tick.resume_deferred.get(&id).map(|entry| &entry.entry) {
+                                    Some(DeferredResume::InterruptedAttach {
+                                        attempts: 1,
+                                        refusal,
+                                        ..
+                                    }) if *refusal == expected_refusal => break,
+                                    None => tokio::time::sleep(Duration::from_millis(20)).await,
+                                    other => panic!("unexpected first attach deferral: {other:?}"),
+                                }
+                            }
+                        })
+                        .await
+                        .expect("actual attach handshake returns its bounded timeout");
                         assert_eq!(
                             state.acp_event_store.has_in_flight_turn(&id).unwrap(),
                             Known(true)
@@ -2240,22 +2249,72 @@ while True:
                                 | Event::AcpConnectionUnavailable { .. }
                         )));
                         if exhaust {
-                            for _ in 1..RETAINED_ATTACH_ATTEMPTS {
-                                tokio::time::timeout(Duration::from_secs(10), tick.run(&state))
-                                    .await
-                                    .expect("each attachment is independently bounded");
+                            for previous in 1..RETAINED_ATTACH_ATTEMPTS {
+                                let next = previous + 1;
+                                tokio::time::timeout(Duration::from_secs(10), async {
+                                    loop {
+                                        tick.run(&state).await;
+                                        assert!(!tick.attempted.contains(&id));
+                                        match tick.resume_deferred.get(&id).map(|entry| &entry.entry)
+                                        {
+                                            Some(DeferredResume::InterruptedAttach {
+                                                attempts,
+                                                refusal,
+                                                ..
+                                            }) if *refusal == expected_refusal => {
+                                                if *attempts == next {
+                                                    break;
+                                                }
+                                                assert_eq!(*attempts, previous);
+                                            }
+                                            Some(DeferredResume::Unavailable { refusal, .. })
+                                                if next == RETAINED_ATTACH_ATTEMPTS
+                                                    && *refusal == expected_refusal =>
+                                            {
+                                                break;
+                                            }
+                                            other => panic!("unexpected retry deferral: {other:?}"),
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(20)).await;
+                                    }
+                                })
+                                .await
+                                .expect("each attachment is independently bounded");
                             }
                         }
                         assert!(!tick.respawn_history.contains_key(&id));
                         drop(paused);
                         if exhaust {
-                            // Even a responsive original is not redialed once parked.
-                            tick.run(&state).await;
-                            assert!(state
-                                .acp_supervisor
-                                .current_native_availability(&id)
-                                .await
-                                .is_none());
+                            // Publication can also defer on contention. Even a responsive
+                            // original must not be redialed while the refusal is pending.
+                            tokio::time::timeout(Duration::from_secs(10), async {
+                                loop {
+                                    tick.run(&state).await;
+                                    assert!(state
+                                        .acp_supervisor
+                                        .current_native_availability(&id)
+                                        .await
+                                        .is_none());
+                                    match tick.resume_deferred.get(&id).map(|entry| &entry.entry) {
+                                        Some(DeferredResume::Unavailable { refusal, reported, .. })
+                                            if *refusal == expected_refusal =>
+                                        {
+                                            if *reported {
+                                                break;
+                                            }
+                                        }
+                                        Some(DeferredResume::InterruptedAttach {
+                                            attempts: RETAINED_ATTACH_ATTEMPTS,
+                                            refusal,
+                                            ..
+                                        }) if *refusal == expected_refusal => {}
+                                        other => panic!("unexpected exhausted deferral: {other:?}"),
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
+                            })
+                            .await
+                            .expect("retry exhaustion publishes its retained refusal");
                             let events = state.acp_event_store.replay_from(&id, 0).unwrap();
                             assert_eq!(
                                 events

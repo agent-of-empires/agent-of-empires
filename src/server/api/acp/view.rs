@@ -1709,7 +1709,7 @@ fn record_retired_handoff_in(
     native: &crate::server::session_store::NativeSessionStore,
     session_id: &str,
     key: HandoffKey,
-    completed_runner: crate::session::purge_owners::RunnerCapture,
+    completed_runner: &crate::session::purge_owners::RunnerCapture,
     final_event_seq: u64,
 ) -> anyhow::Result<()> {
     use crate::session::{
@@ -1732,6 +1732,7 @@ fn record_retired_handoff_in(
                 && intent.source_conversation.matches_checkpoint(row),
             LifecycleReservationError::Superseded
         );
+        intent.ensure_original_stopped(session_id)?;
         let terminal = match &intent.context {
             TerminalHandoffContext::Keep { native_store } => {
                 match row.terminal_keep_context_state(Some(native_store)) {
@@ -1759,14 +1760,13 @@ fn record_retired_handoff_in(
                 })
             }
         };
-        intent.ensure_original_stopped(session_id)?;
         row.status = Status::Stopped;
         let source = row.conversation_state();
         let source_acp_session_id = row.acp_session_id.clone();
         let intent = row.terminal_handoff.as_mut().expect("validated handoff");
         intent.source_conversation = source;
         intent.source_acp_session_id = source_acp_session_id;
-        intent.runner = completed_runner;
+        intent.runner = completed_runner.clone();
         intent.set_terminal(terminal);
         intent.final_event_seq = Some(final_event_seq);
         intent.stage = TerminalHandoffStage::TerminalCommitOwed;
@@ -2252,12 +2252,25 @@ struct HandoffTarget {
 static HANDOFF_REGISTRY_WAIT_OBSERVED: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> =
     std::sync::Mutex::new(None);
 
+fn handoff_registry_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(3)
+}
+
+async fn wait_handoff_registry(id: &str, deadline: tokio::time::Instant) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if let Some(entered) = HANDOFF_REGISTRY_WAIT_OBSERVED.lock().unwrap().take() {
+        let _ = entered.send(());
+    }
+    drop(crate::process::worker_registry::registry_lock_until(id, deadline).await?);
+    Ok(())
+}
+
 async fn observe_handoff_registry<T>(
     id: &str,
     mut capture: impl FnMut() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    // Only observation may repeat; callers enter title/lifecycle locks after this wait.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    // Only observation may repeat; callers must release title/lifecycle locks before waiting.
+    let deadline = handoff_registry_deadline();
     loop {
         match capture() {
             Err(error)
@@ -2266,11 +2279,7 @@ async fn observe_handoff_registry<T>(
                         .downcast_ref::<crate::acp::supervisor::SupervisorError>()
                         .is_some_and(|error| error.is_registry_busy()) =>
             {
-                #[cfg(test)]
-                if let Some(entered) = HANDOFF_REGISTRY_WAIT_OBSERVED.lock().unwrap().take() {
-                    let _ = entered.send(());
-                }
-                drop(crate::process::worker_registry::registry_lock_until(id, deadline).await?);
+                wait_handoff_registry(id, deadline).await?;
             }
             result => return result,
         }
@@ -2467,25 +2476,45 @@ fn drive_terminal_handoff(
                     let retired_target = target.clone();
                     owner = Some(
                         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                            let _title = crate::session::acquire_session_title_lock(&save_id)?;
-                            let _lifecycle = held
-                                .store()
-                                .storage()
-                                .acquire_instance_lifecycle_lock(&save_id)?;
-                            checkpoint_handoff_binding_in(
-                                held.store(),
-                                &save_state,
-                                &save_id,
-                                key,
-                                &retired_target,
-                            )?;
-                            record_retired_handoff_in(
-                                held.store(),
-                                &save_id,
-                                key,
-                                completed,
-                                final_seq,
-                            )?;
+                            use crate::process::worker_registry::RegistryBusy;
+                            let runtime = tokio::runtime::Handle::current();
+                            let deadline = handoff_registry_deadline();
+                            let mut checkpointed = false;
+                            loop {
+                                {
+                                    let _title =
+                                        crate::session::acquire_session_title_lock(&save_id)?;
+                                    let _lifecycle = held
+                                        .store()
+                                        .storage()
+                                        .acquire_instance_lifecycle_lock(&save_id)?;
+                                    if !checkpointed {
+                                        checkpoint_handoff_binding_in(
+                                            held.store(),
+                                            &save_state,
+                                            &save_id,
+                                            key,
+                                            &retired_target,
+                                        )?;
+                                        checkpointed = true;
+                                    }
+                                    // A busy registry aborts the row update before persistence.
+                                    match record_retired_handoff_in(
+                                        held.store(),
+                                        &save_id,
+                                        key,
+                                        &completed,
+                                        final_seq,
+                                    ) {
+                                        Err(error) if error.is::<RegistryBusy>() => {}
+                                        result => {
+                                            result?;
+                                            break;
+                                        }
+                                    }
+                                }
+                                runtime.block_on(wait_handoff_registry(&save_id, deadline))?;
+                            }
                             Ok(held)
                         })
                         .await??,
@@ -2500,7 +2529,7 @@ fn drive_terminal_handoff(
                     );
                     let mut target = capture_handoff_retirement(&state, &id).await?;
                     intent.ensure_retirement_target(&id, &mut target)?;
-                    intent.ensure_original_stopped(&id)?;
+                    observe_handoff_registry(&id, || intent.ensure_original_stopped(&id)).await?;
                     let save_id = id.clone();
                     let save_state = state.clone();
                     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -4449,6 +4478,18 @@ mod tests {
             .signals()
             .iter()
             .all(|(signalled, _)| *signalled == pid));
+        let registry = crate::process::worker_registry::try_registry_lock(&row.id)?
+            .expect("hold the retired runner's registry");
+        let (waiting, observed) = tokio::sync::oneshot::channel();
+        *HANDOFF_REGISTRY_WAIT_OBSERVED.lock().unwrap() = Some(waiting);
+        let stopped = observe_handoff_registry(&row.id, || intent.ensure_original_stopped(&row.id));
+        tokio::pin!(stopped);
+        tokio::select! {
+            result = &mut stopped => panic!("contended registry did not wait for retirement proof: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), observed) => result??,
+        }
+        drop(registry);
+        stopped.await?;
         let completed = intent.completed_runner(&row.id, &target)?;
         let final_seq = state.acp_event_store.highest_seq(&row.id)?;
         let save_id = row.id.clone();
@@ -4458,7 +4499,7 @@ mod tests {
                 .store()
                 .storage()
                 .acquire_instance_lifecycle_lock(&save_id)?;
-            record_retired_handoff_in(owner.store(), &save_id, key, completed, final_seq)?;
+            record_retired_handoff_in(owner.store(), &save_id, key, &completed, final_seq)?;
             commit_terminal_in(owner.store(), &save_id, key)?;
             // Release exclusion before the owner's tracked exact-generation cleanup.
             drop(_lifecycle);

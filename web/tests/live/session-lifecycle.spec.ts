@@ -143,7 +143,8 @@ test("enabling structured view reaps owned panes and preserves an unverified too
     })}\n`,
   );
   const disableRes = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp/disable`, { method: "POST" });
-  expect(disableRes.ok).toBe(true);
+  const disableBody = await disableRes.text();
+  expect(disableRes.ok, `POST /acp/disable returned ${disableRes.status}: ${disableBody}`).toBe(true);
   await waitForView(serve.baseUrl, sessionId, "terminal");
 
   const id8 = sessionId.slice(0, 8);
