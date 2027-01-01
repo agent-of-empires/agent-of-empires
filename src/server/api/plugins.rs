@@ -1897,7 +1897,7 @@ impl PluginJobRegistry {
         self.jobs.lock().unwrap().retain(|_, job| {
             let stale = job.job.finished_at.is_some_and(|t| t < cutoff);
             if stale {
-                let _ = std::fs::remove_file(&job.log_path);
+                _ = std::fs::remove_file(&job.log_path);
             }
             !stale
         });
@@ -1985,7 +1985,7 @@ fn spawn_bundle_job(
         "cityhall bundle".into(),
         move |log| async move {
             if let Some(rx) = auto_update_complete {
-                let _ = rx.await;
+                _ = rx.await;
             }
             let mut report = match base {
                 Some(bundle) => match tokio::task::spawn_blocking({
@@ -2001,14 +2001,14 @@ fn spawn_bundle_job(
                     Ok(Err(error)) => {
                         let message = format!("{error:#}");
                         if let Some(finished) = finished {
-                            let _ = finished.send(Err(error));
+                            _ = finished.send(Err(error));
                         }
                         return Err(anyhow::anyhow!("{message}"));
                     }
                     Err(error) => {
                         let error = anyhow::anyhow!("bundle apply task failed: {error}");
                         if let Some(finished) = finished {
-                            let _ = finished.send(Err(anyhow::anyhow!("bundle apply task failed")));
+                            _ = finished.send(Err(anyhow::anyhow!("bundle apply task failed")));
                         }
                         return Err(error);
                     }
@@ -2022,7 +2022,7 @@ fn spawn_bundle_job(
             }
             let failures = report.failures.clone();
             if let Some(finished) = finished {
-                let _ = finished.send(Ok(report));
+                _ = finished.send(Ok(report));
             }
             if failures.is_empty() {
                 Ok(())

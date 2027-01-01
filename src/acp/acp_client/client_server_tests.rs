@@ -133,7 +133,9 @@ mod config_options {
                         let result = actual
                             .reset_session("clear", proposal, deadline, deadline)
                             .await;
-                        let _ = reset_completed.send(result);
+                        reset_completed
+                            .send(result)
+                            .expect("reset result receiver must remain live");
                     });
                     // This signal comes from the actual writer's first Pending poll.
                     // The peer still owns the unanswered setter on this same runner.
@@ -1183,7 +1185,7 @@ mod spawn {
             event,
             Event::SessionContextReset { .. } | Event::AgentStartupError { .. }
         )));
-        let _ = client.shutdown().await;
+        client.shutdown().await.expect("shut down the fixture client");
 
         // #3514: a limit hit at `session/new` parks the session instead of
         // failing startup and burning the restart budget.
@@ -1580,7 +1582,7 @@ done
                         "old Native SID cannot block new conversation"
                     );
                 }
-                let _ = client.shutdown().await;
+                client.shutdown().await.expect("shut down the fixture client");
             })
         })
         .await;
@@ -1643,7 +1645,10 @@ done
                     wire.contains("Be terse.\\n\\n/compact"),
                     "the agent still receives the instructions;\nwire capture:\n{wire}"
                 );
-                let _ = client.shutdown().await;
+                client
+                    .shutdown()
+                    .await
+                    .expect("shut down the fixture client");
             })
         })
         .await;
@@ -1866,7 +1871,7 @@ done
                         assert_eq!(requests(&capture, "session/prompt"), 0);
                     }
                     assert_eq!(requests(&capture, "session/new"), 2);
-                    let _ = client.shutdown().await;
+                    client.shutdown().await.expect("shut down the fixture client");
                     scope.finish_conversation_case().await;
                 }
             })
@@ -2753,7 +2758,7 @@ done
                 identity_texts(&identity_events_until_stop(&mut client).await),
                 ["live"]
             );
-            let _ = client.shutdown().await;
+            client.shutdown().await.expect("shut down the fixture client");
         } else {
             assert!(failed && !assigned && texts.is_empty(),
                 "overflow must not publish incomplete replay: {texts:?}");
@@ -3138,7 +3143,10 @@ done
                     matches!(valid, ResetSessionOutcome::Reset { .. }),
                     "{valid:?}"
                 );
-                let _ = client.shutdown().await;
+                client
+                    .shutdown()
+                    .await
+                    .expect("shut down the fixture client");
             })
         })
         .await;
@@ -3256,7 +3264,7 @@ done
             Some(Event::PromptRejected { reason, text, .. }) if reason == "agent_busy" && text == "/new"
         ));
         assert_eq!(peer.requests().iter().filter(|method| method.as_str() == "session/new").count(), 1);
-        let _ = client.shutdown().await;
+        client.shutdown().await.expect("shut down the fixture client");
     } })).await;
     }
 
@@ -3358,7 +3366,7 @@ done
                 identity_events_until_stop(&mut client).await;
                 assert_eq!(requests(&capture, "session/new"), 3);
                 assert_eq!(requests(&capture, "session/prompt"), 1);
-                let _ = client.shutdown().await;
+                client.shutdown().await.expect("shut down the fixture client");
             })
         }).await;
     }
@@ -3426,7 +3434,7 @@ done
             "caller timeout cannot cancel original establishment: {wire}");
         let prompt = requests.iter().find(|request| request["method"] == "session/prompt").unwrap();
         assert_eq!(prompt["params"]["sessionId"], client.selected_native_session());
-        let _ = client.shutdown().await;
+        client.shutdown().await.expect("shut down the fixture client");
         scope.finish_conversation_case().await;
     } })).await;
     }
@@ -3467,7 +3475,7 @@ done
     assert!(wire.contains("\"sessionId\":\"sid-2\""), "{wire}");
     assert_eq!(requests(&capture, "session/set_config_option"), 2, "{wire}");
     assert_eq!(wire.matches("\"value\":\"high\"").count(), 2, "{wire}");
-    let _ = client.shutdown().await; })).await;
+    client.shutdown().await.expect("shut down the fixture client"); })).await;
     }
 
     /// #2979: resetting under an in-flight turn would orphan it, so it is
@@ -3507,7 +3515,7 @@ done
         .chain(&rest)
         .any(|e| matches!(e, Event::SessionCleared)));
     assert_eq!(requests(&capture, "session/new"), 1);
-    let _ = client.shutdown().await; })).await;
+    client.shutdown().await.expect("shut down the fixture client"); })).await;
     }
 }
 mod test_helpers {

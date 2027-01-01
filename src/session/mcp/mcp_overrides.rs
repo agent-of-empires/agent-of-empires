@@ -688,7 +688,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let target = path.parent().unwrap().join("elsewhere.json");
         for servers in [vec![http("a", "https://a", &[])], vec![]] {
-            let _ = std::fs::remove_file(&path);
+            crate::session::test_support::remove_fixture_file_if_present(&path);
             std::fs::write(&target, r#"{ "mcpServers": {} }"#).unwrap();
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
             std::os::unix::fs::symlink(&target, &path).unwrap();

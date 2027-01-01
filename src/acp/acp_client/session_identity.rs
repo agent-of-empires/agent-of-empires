@@ -1645,7 +1645,7 @@ impl SessionIngress {
                             receipt.store.as_ref(),
                         )
                 }) {
-                    let _ = history.result_session_id.set(id);
+                    _ = history.result_session_id.set(id);
                 }
             }
         }
@@ -2380,7 +2380,7 @@ impl Drop for CancelOrderedRequest {
             control.cancel_forward(&self.id, *call_id);
         }
         if !self.completion.settled.swap(true, Ordering::AcqRel) {
-            let _ = self.connection.send_cancel_request(self.id.clone());
+            _ = self.connection.send_cancel_request(self.id.clone());
         }
     }
 }
@@ -2490,7 +2490,7 @@ where
             completion.correlated();
             OrderedRequestResult::Correlated(result)
         };
-        let _ = sender.send(result);
+        _ = sender.send(result);
         std::future::ready(Ok(()))
     });
     Ok(OrderedRequest {
@@ -2544,7 +2544,7 @@ where
             {
                 let gate = cancellation.test_callback.lock().unwrap().take();
                 if let Some((entered, release)) = gate {
-                    let _ = entered.send(());
+                    _ = entered.send(());
                     tokio::select! {
                         biased;
                         _ = cancellation.wait_callback_end() => return Ok(()),

@@ -274,7 +274,7 @@ impl SessionState {
     /// An empty table is a record from before headers were pinned; the profile's applies.
     fn pin_presentations(&self, execution: Option<&agent_profiles::Execution>) {
         if let Some(execution) = execution.filter(|e| !e.tool_presentations.is_empty()) {
-            let _ = self
+            _ = self
                 .tool_presentations
                 .set(Arc::new(execution.tool_presentations.clone()));
         }
@@ -490,13 +490,13 @@ impl Launch {
         )));
         let connected_runner = runner.as_ref().map(|runner| runner.control.peer_identity());
         let projection = self.projection;
-        let _ = connection_state.projection.set(Arc::clone(&projection));
+        _ = connection_state.projection.set(Arc::clone(&projection));
         let event_tx = EventSender::tracked(event_tx, Arc::clone(&projection), connected_runner);
         #[cfg(any(test, debug_assertions))]
         {
-            let _ = connection_state.test_queue.set(event_tx.downgrade());
+            _ = connection_state.test_queue.set(event_tx.downgrade());
             if let Some(observer) = test_options.queue.take() {
-                let _ = observer.send(event_tx.downgrade());
+                _ = observer.send(event_tx.downgrade());
             }
             *connection_state.test_callback.lock().unwrap() = test_options.callback.take();
             *connection_state.test_reverse_send.lock().unwrap() = test_options.reverse_send.take();
@@ -586,9 +586,9 @@ impl Launch {
                     let ingress =
                         test_ingress.expect("bootstrap fence requires an actual runner connection");
                     let guard = ingress.fence.write().await;
-                    let _ = entered.send(());
+                    _ = entered.send(());
                     tokio::join!(run, async move {
-                        let _ = release.await;
+                        _ = release.await;
                         drop(guard);
                     });
                     return;
@@ -897,7 +897,7 @@ impl AcpClient {
         let (client, _) = Self::fake_with_consumer(session_id, move |cmd| match cmd {
             ClientCmd::CloseSession(response) => {
                 if let Some(entered) = entered.take() {
-                    let _ = entered.send(response);
+                    _ = entered.send(response);
                 }
             }
             ClientCmd::DeleteSession {
@@ -905,9 +905,9 @@ impl AcpClient {
                 respond_to,
             } => {
                 if let Some(deleted) = deleted.take() {
-                    let _ = deleted.send(acp_session_id);
+                    _ = deleted.send(acp_session_id);
                 }
-                let _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
+                _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
             }
             _ => {}
         });
@@ -1024,7 +1024,7 @@ impl AcpClient {
     ) -> (Self, crate::acp::event_sender::EventSender) {
         Self::fake_with_consumer(session_id, |cmd| {
             if let ClientCmd::Cancel { respond_to, .. } = cmd {
-                let _ = respond_to.send(Err(AcpError::NotRunning));
+                _ = respond_to.send(Err(AcpError::NotRunning));
             }
         })
     }
@@ -1040,7 +1040,7 @@ impl AcpClient {
         let (client, event_tx) = Self::fake_with_consumer(session_id, move |cmd| {
             if let ClientCmd::DeleteSession { respond_to, .. } = cmd {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
+                _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
             }
         });
         (client, event_tx, saw_delete)
@@ -1075,17 +1075,17 @@ impl AcpClient {
                 ClientCmd::InitialPromptIntent(_) => "initial_prompt_intent",
                 ClientCmd::CancelInitialPrompt { .. } => "cancel_initial_prompt",
                 ClientCmd::Cancel { respond_to, .. } => {
-                    let _ = respond_to.send(Ok(CancelOutcome::Requested));
+                    _ = respond_to.send(Ok(CancelOutcome::Requested));
                     "cancel"
                 }
                 ClientCmd::CancelChild { .. } => "cancel_child",
                 ClientCmd::ForceStop { respond_to, .. } => {
-                    let _ = respond_to.send(Ok(ForceStopOutcome::Idle));
+                    _ = respond_to.send(Ok(ForceStopOutcome::Idle));
                     "force_stop"
                 }
                 ClientCmd::SetMode { mode_id, confirmed } => {
                     if let Some(confirmed) = confirmed {
-                        let _ = confirmed.send(if mode_id == "refused" {
+                        _ = confirmed.send(if mode_id == "refused" {
                             Err(ModeFailure::Refused("refused".into()))
                         } else {
                             Ok(())
@@ -1097,21 +1097,21 @@ impl AcpClient {
                 ClientCmd::ResumeBackgroundTailing(_) => "resume_background_tailing",
                 ClientCmd::ResumeTaskTailing(_) => "resume_task_tailing",
                 ClientCmd::DeleteSession { respond_to, .. } => {
-                    let _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
+                    _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
                     "delete_session"
                 }
                 ClientCmd::ResetSession { respond_to, .. } => {
-                    let _ = respond_to.send(ResetSessionOutcome::Reset {
+                    _ = respond_to.send(ResetSessionOutcome::Reset {
                         new_acp_session_id: "fresh-id".into(),
                     });
                     "reset_session"
                 }
                 ClientCmd::FlushForTest(done) => {
-                    let _ = done.send(());
+                    _ = done.send(());
                     return;
                 }
                 ClientCmd::CloseSession(respond_to) => {
-                    let _ = respond_to.send(CloseSessionOutcome::Unsupported);
+                    _ = respond_to.send(CloseSessionOutcome::Unsupported);
                     "close_session"
                 }
                 ClientCmd::Shutdown => "shutdown",
@@ -1129,10 +1129,10 @@ impl AcpClient {
     ) -> (Self, EventSender) {
         Self::fake_with_consumer(session_id, move |cmd| match cmd {
             ClientCmd::ResetSession { respond_to, .. } => {
-                let _ = respond_to.send(outcome.clone());
+                _ = respond_to.send(outcome.clone());
             }
             ClientCmd::DeleteSession { respond_to, .. } => {
-                let _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
+                _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
             }
             _ => {}
         })
@@ -1314,8 +1314,8 @@ impl AcpClient {
             let gate = { OWNED_REGISTRATION_GATE.lock().unwrap().take() };
             #[cfg(any(test, debug_assertions))]
             if let Some((entered, release)) = gate {
-                let _ = entered.send(runner_identity);
-                let _ = release.await;
+                _ = entered.send(runner_identity);
+                _ = release.await;
             }
             let launch = launch(sandbox, &native_store);
             let reattach = ReattachSpec {
@@ -1363,7 +1363,7 @@ impl AcpClient {
                     }
                 }
                 if let Some(client) = pending.client.as_ref() {
-                    let _ = client.shutdown().await;
+                    _ = client.shutdown().await;
                 }
                 return Err(error);
             }
@@ -1405,7 +1405,7 @@ impl AcpClient {
                 && (client.connection_unavailable().is_none()
                     || client.connection_state.driver_finished())
             {
-                let _ = client.shutdown().await;
+                _ = client.shutdown().await;
                 return Err(error);
             }
         }
@@ -1456,7 +1456,7 @@ impl AcpClient {
         )?;
         if let Err(error) = pending.advance(deadline).await {
             if let Some(client) = pending.client.as_ref() {
-                let _ = client.shutdown().await;
+                _ = client.shutdown().await;
             }
             return Err(error);
         }
@@ -2472,7 +2472,7 @@ impl AcpClient {
                 }) => Some((decision, option_id)),
                 _ => None,
             };
-            let _ = answer_tx.send(answer);
+            _ = answer_tx.send(answer);
         });
         answer_rx
     }
@@ -2625,7 +2625,7 @@ impl AcpClient {
             .as_ref()
             .and_then(|guard| guard.0.as_ref());
         if native.is_some() {
-            let _ = self.close_session().await;
+            _ = self.close_session().await;
         }
         self.connection_state.mark_stopping();
         self.connection_shutdown.cancel();
@@ -2660,7 +2660,7 @@ impl AcpClient {
             }
         } else {
             if let Some(cmd_tx) = &self.cmd_tx {
-                let _ = tokio::time::timeout(
+                _ = tokio::time::timeout(
                     CONNECTION_SHUTDOWN_GRACE,
                     cmd_tx.send(QueuedClientCmd {
                         command: ClientCmd::Shutdown,

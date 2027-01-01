@@ -759,9 +759,9 @@ pub(crate) enum PauseStop {
 #[cfg(test)]
 impl ServedProfilePause {
     fn stop(&self, at: PauseStop) {
-        let _ = self.stops.send(at);
+        _ = self.stops.send(at);
         // A disconnected resume is a failing test's cleanup releasing the work.
-        let _ = self.resume.recv_timeout(std::time::Duration::from_secs(10));
+        _ = self.resume.recv_timeout(std::time::Duration::from_secs(10));
     }
 }
 

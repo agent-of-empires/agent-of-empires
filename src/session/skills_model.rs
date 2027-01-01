@@ -391,7 +391,7 @@ pub fn create_skill(
         rename_staging(&staging, &final_path, directory)
     })();
     if result.is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
+        _ = std::fs::remove_dir_all(&staging);
     }
     result
 }
@@ -479,7 +479,7 @@ pub fn adopt_skill(
             rename_staging(&staging, &final_path, dest_name)
         });
     if result.is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
+        _ = std::fs::remove_dir_all(&staging);
     }
     result?;
     Ok(dest_name.to_string())
@@ -593,7 +593,7 @@ fn package_digest(dir: &Path) -> Result<String, SkillError> {
     out.push_str("sha256:");
     for byte in digest {
         use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
+        _ = write!(out, "{byte:02x}");
     }
     Ok(out)
 }
@@ -828,7 +828,7 @@ fn install(
         Ok(())
     })();
     if let Err(e) = build {
-        let _ = std::fs::remove_dir_all(&staging);
+        _ = std::fs::remove_dir_all(&staging);
         return Err(e);
     }
 
@@ -837,19 +837,19 @@ fn install(
         .then(|| target_dir.join(format!("{BACKUP_PREFIX}{}.{directory}", Uuid::new_v4())));
     if let Some(backup) = &backup {
         if let Err(e) = std::fs::rename(dest, backup) {
-            let _ = std::fs::remove_dir_all(&staging);
+            _ = std::fs::remove_dir_all(&staging);
             return Err(e.into());
         }
     }
     match std::fs::rename(&staging, dest) {
         Ok(()) => {
             if let Some(backup) = &backup {
-                let _ = std::fs::remove_dir_all(backup);
+                _ = std::fs::remove_dir_all(backup);
             }
             Ok(())
         }
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&staging);
+            _ = std::fs::remove_dir_all(&staging);
             if let Some(backup) = &backup {
                 // Put the user's directory back before surfacing the failure.
                 if let Err(error) = std::fs::rename(backup, dest) {
@@ -1117,7 +1117,7 @@ fn recover_abandoned(target_dir: &Path, abandoned_after: std::time::Duration) {
             continue;
         }
         if is_stage {
-            let _ = std::fs::remove_dir_all(entry.path());
+            _ = std::fs::remove_dir_all(entry.path());
             continue;
         }
         // `.tmp-backup-<uuid>.<directory>`: recover the name it was moved from.
@@ -1131,7 +1131,7 @@ fn recover_abandoned(target_dir: &Path, abandoned_after: std::time::Duration) {
         let dest = target_dir.join(directory);
         if dest.exists() {
             // The swap landed and only the cleanup was lost.
-            let _ = std::fs::remove_dir_all(entry.path());
+            _ = std::fs::remove_dir_all(entry.path());
         } else if std::fs::rename(entry.path(), &dest).is_ok() {
             warn!(
                 target: "session.skills",
@@ -1234,7 +1234,7 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), SkillError> {
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            _ = std::fs::remove_file(&tmp);
             Err(e.into())
         }
     }

@@ -33,22 +33,21 @@ pub(super) fn save_passphrase_to_disk(pp: &str) {
         return;
     };
     #[cfg(unix)]
-    {
+    let saved = {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
             .open(path)
-        {
-            let _ = file.write_all(pp.as_bytes());
-        }
-    }
+            .and_then(|mut file| file.write_all(pp.as_bytes()))
+    };
     #[cfg(not(unix))]
-    {
-        let _ = std::fs::write(path, pp);
+    let saved = std::fs::write(path, pp);
+    if let Err(error) = saved {
+        tracing::warn!(target: "tui.serve", %error, "could not save dashboard passphrase");
     }
 }
 
@@ -124,7 +123,9 @@ pub(super) fn read_last_mode() -> Option<ServeMode> {
 
 pub(super) fn remember_last_mode(mode: ServeMode) {
     if let Some(path) = app_file("serve.last_mode") {
-        let _ = std::fs::write(path, mode.file_token());
+        if let Err(error) = std::fs::write(path, mode.file_token()) {
+            tracing::warn!(target: "tui.serve", %error, "could not remember dashboard mode");
+        }
     }
 }
 

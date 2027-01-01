@@ -84,6 +84,10 @@ pub enum ApiErrorCode {
     /// A native client did not name the Daemon's runtime protocol version.
     ProtocolMismatch,
     RuntimeEpochMismatch,
+    /// A stop or superseding launch cancelled a structured worker start.
+    SpawnCancelled,
+    /// Another caller already owns this structured worker restart.
+    RestartInProgress,
     ResumeFailed,
     ResumeTargetRefused,
     ImportRefused,
@@ -155,6 +159,8 @@ pub enum ApiErrorCode {
     RenameBranchNotTied,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
+    /// A declared input-line rule could not read the terminal agent's input box.
+    InputLineUnreadable,
     /// The terminal agent is showing a dialog of its own instead of accepting input.
     AgentBlocked,
     /// Claude Code is asking whether to trust the Session's folder.
@@ -326,6 +332,8 @@ impl ApiErrorCode {
             Self::TlsRequired => "tls_required",
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
+            Self::SpawnCancelled => "spawn_cancelled",
+            Self::RestartInProgress => "restart_in_progress",
             Self::ResumeFailed => "resume_failed",
             Self::ResumeTargetRefused => "resume_target_refused",
             Self::ImportRefused => "import_refused",
@@ -381,6 +389,7 @@ impl ApiErrorCode {
             Self::RenameBranchNotManaged => "rename_branch_not_managed",
             Self::RenameBranchNotTied => "rename_branch_not_tied",
             Self::InputLineBusy => "input_line_busy",
+            Self::InputLineUnreadable => "input_line_unreadable",
             Self::AgentBlocked => "agent_blocked",
             Self::AgentFolderNotTrusted => "agent_folder_not_trusted",
             Self::AgentFolderTrustRefused => "agent_folder_trust_refused",
@@ -481,6 +490,8 @@ impl ApiErrorCode {
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
+            | Self::SpawnCancelled
+            | Self::RestartInProgress
             | Self::ResumeFailed
             | Self::AcpConnectionUnavailable
             | Self::LaunchIndeterminate
@@ -509,6 +520,7 @@ impl ApiErrorCode {
             | Self::RenameBranchShared
             | Self::RenameBranchProtected
             | Self::InputLineBusy
+            | Self::InputLineUnreadable
             | Self::AgentBlocked
             | Self::AgentFolderNotTrusted
             | Self::AgentFolderTrustRefused
@@ -741,6 +753,8 @@ impl ApiErrorCode {
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
             b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
+            b"spawn_cancelled" => Self::SpawnCancelled,
+            b"restart_in_progress" => Self::RestartInProgress,
             b"resume_failed" => Self::ResumeFailed,
             b"resume_target_refused" => Self::ResumeTargetRefused,
             b"import_refused" => Self::ImportRefused,
@@ -789,6 +803,7 @@ impl ApiErrorCode {
             b"rename_branch_not_managed" => Self::RenameBranchNotManaged,
             b"rename_branch_not_tied" => Self::RenameBranchNotTied,
             b"input_line_busy" => Self::InputLineBusy,
+            b"input_line_unreadable" => Self::InputLineUnreadable,
             b"agent_blocked" => Self::AgentBlocked,
             b"agent_folder_not_trusted" => Self::AgentFolderNotTrusted,
             b"agent_folder_trust_refused" => Self::AgentFolderTrustRefused,
@@ -1363,6 +1378,8 @@ mod tests {
             TlsRequired,
             ProtocolMismatch,
             RuntimeEpochMismatch,
+            SpawnCancelled,
+            RestartInProgress,
             ResumeFailed,
             ResumeTargetRefused,
             ImportRefused,
@@ -1402,6 +1419,7 @@ mod tests {
             GroupSessionsRequired,
             SessionNotRunning,
             InputLineBusy,
+            InputLineUnreadable,
             AgentBlocked,
             AgentFolderNotTrusted,
             AgentFolderTrustRefused,

@@ -134,7 +134,7 @@ async fn emit_permission_denied(
             .expect("tool context cache mutex poisoned")
             .remove(tool_call_id);
     }
-    let _ = event_tx
+    _ = event_tx
         .historical()
         .send(Event::ToolCallCompleted {
             tool_call_id: tool_call_id.to_string(),
@@ -157,7 +157,7 @@ async fn cancel_approval(
     nonce: &Nonce,
     tool_call_id: &str,
 ) {
-    let _ = event_tx
+    _ = event_tx
         .send(Event::ApprovalResolved {
             nonce: nonce.clone(),
             decision: ApprovalDecision::Cancelled,
@@ -269,7 +269,7 @@ pub(super) async fn handle_permission_request(
         })
     };
     if let Some(event) = start_event {
-        let _ = event_tx.historical().send(event).await;
+        _ = event_tx.historical().send(event).await;
     }
     let offered = approval_options(&request.options, &request.meta);
     // A choice list (N same-kind options) must never be answered by kind: a
@@ -391,7 +391,7 @@ pub(super) async fn handle_permission_request(
                     }
                     None => decision,
                 };
-                let _ = event_tx
+                _ = event_tx
                     .send(Event::ApprovalResolved {
                         nonce: nonce.clone(),
                         decision,
@@ -476,7 +476,7 @@ pub(super) async fn handle_elicitation_request(
                 // Cancel, not Decline: the question was never shown, so "user
                 // skipped" would misrepresent it.
                 warn!(target: "acp.protocol", "unsupported elicitation, cancelling: {e}");
-                let _ = event_tx
+                _ = event_tx
                     .send(Event::SessionNotice {
                         severity: "warning".to_string(),
                         title: "The agent's request was cancelled".to_string(),
@@ -567,7 +567,7 @@ pub(super) async fn handle_elicitation_request(
         },
     };
 
-    let _ = event_tx
+    _ = event_tx
         .send(Event::ElicitationResolved {
             nonce: nonce.clone(),
             outcome,
