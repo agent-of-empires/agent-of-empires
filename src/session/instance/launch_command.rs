@@ -1245,7 +1245,6 @@ impl Instance {
         };
         let expected_prior_omp_generation = self.omp_capture_generation.clone();
         let prior_probe_failed_sid = self.resume_probe_failed_sid.clone();
-        let selects_fresh = self.resume_intent == ResumeIntent::Cleared;
         let preparation = (|| -> Result<_> {
             if matches!(self.resume_intent, ResumeIntent::Default) {
                 if let Some(observation) = self.capture_freshest_conversation_in(stores) {
