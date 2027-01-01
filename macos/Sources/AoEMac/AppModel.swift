@@ -180,11 +180,45 @@ final class AppModel: ObservableObject {
         onboardingRefreshing = true
         let probe = self.probe
         Task { @MainActor [weak self] in
-            let state = await Task.detached(priority: .utility) {
+            let daemonRunning: Bool
+            if let controller = self?.controller {
+                daemonRunning = (try? controller.status())?.running ?? false
+            } else {
+                daemonRunning = false
+            }
+            let probeState = await Task.detached(priority: .utility) {
                 probe.inspect()
             }.value
             guard let self else { return }
-            self.onboarding = state
+            // Readiness should only be reported after the Daemon can use the
+            // dependency (tmux, Agent CLI, Tailscale). If the Daemon is not
+            // running, no item can be considered ready.
+            let adjustedState: OnboardingState
+            if daemonRunning {
+                adjustedState = probeState
+            } else {
+                adjustedState = OnboardingState(
+                    tmux: OnboardingItem(
+                        id: "tmux",
+                        title: "tmux",
+                        detail: "Daemon not running; tmux status pending.",
+                        status: .needsSetup
+                    ),
+                    agent: OnboardingItem(
+                        id: "agent",
+                        title: "Agent CLI",
+                        detail: "Daemon not running; Agent status pending.",
+                        status: .needsSetup
+                    ),
+                    tailscale: OnboardingItem(
+                        id: "tailscale",
+                        title: "Tailscale",
+                        detail: "Daemon not running; Tailscale status pending.",
+                        status: .needsSetup
+                    )
+                )
+            }
+            self.onboarding = adjustedState
             self.onboardingRefreshing = false
         }
     }
