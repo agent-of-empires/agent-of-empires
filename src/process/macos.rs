@@ -350,6 +350,12 @@ pub mod service {
                 JobState::Absent => false,
             })
         }
+
+        fn scheduled_at_login(&self, _name: &str, unit_path: &Path) -> Result<bool> {
+            Ok(std::fs::read_to_string(unit_path)
+                .map(|text| text.contains("<key>RunAtLoad</key>"))
+                .unwrap_or(false))
+        }
     }
 
     #[cfg(test)]

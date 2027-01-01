@@ -174,10 +174,6 @@ pub async fn run(profile: &str, command: ServiceCommands) -> Result<()> {
             )
         }
         ServiceCommands::Uninstall(args) => {
-            // Hold the lifecycle lock across identity resolution, manager
-            // removal and cleanup, so a reinstall cannot take over the service
-            // between the stop and the delete.
-            let _reservation = crate::daemon::lifecycle::Transaction::acquire().await?;
             uninstall_with(&*backend, &paths, &target_profile, &default_profile, &args).map(|_| ())
         }
         ServiceCommands::Status(args) => {
@@ -198,6 +194,36 @@ fn install_with(
     install_with_reserved(backend, paths, profile, default_profile, args, daemon, None)
 }
 
+/// Serializes install and uninstall from identity resolution through manager
+/// calls and cleanup, without holding the Daemon lifecycle lock while the
+/// manager starts its child.
+struct ServiceOperationLock(std::fs::File);
+
+impl ServiceOperationLock {
+    fn acquire(paths: &ServicePaths) -> Result<Self> {
+        use fs2::FileExt as _;
+        std::fs::create_dir_all(&paths.app_dir)
+            .with_context(|| format!("creating {}", paths.app_dir.display()))?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(paths.app_dir.join("service.lock"))
+            .with_context(|| format!("opening {}", paths.app_dir.join("service.lock").display()))?;
+        file.lock_exclusive()
+            .context("locking the service operation")?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ServiceOperationLock {
+    fn drop(&mut self) {
+        use fs2::FileExt as _;
+        let _ = self.0.unlock();
+    }
+}
+
 fn install_with_reserved(
     backend: &dyn ServiceBackend,
     paths: &ServicePaths,
@@ -207,6 +233,7 @@ fn install_with_reserved(
     daemon: DaemonStatus,
     reservation: Option<crate::daemon::lifecycle::Transaction>,
 ) -> Result<()> {
+    let _operation = ServiceOperationLock::acquire(paths)?;
     ensure_install_profile(&paths.app_dir, profile)?;
     let namespace = paths.namespace;
     let record_path = paths.record_path();
@@ -313,7 +340,12 @@ fn install_with_reserved(
     // Persist the ownership reservation before the definition exists, so a
     // failed record write never leaves a RunAtLoad job that no record covers.
     write_record(&record_path, &record)?;
-    write_atomic(&unit_path, rendered.as_bytes())?;
+    if let Err(error) = write_atomic(&unit_path, rendered.as_bytes()) {
+        if existing_record.is_none() {
+            let _ = std::fs::remove_file(&record_path);
+        }
+        return Err(error);
+    }
     drop(reservation);
     println!(
         "Installed the {} service {} at {}",
@@ -328,7 +360,18 @@ fn install_with_reserved(
     // Keep the definition and supervision for a retry or uninstall: the
     // manager may already start the service at login, and a concurrent retry
     // may now own the same identity.
-    backend.load(&name, &unit_path, args.adopt)?;
+    if let Err(error) = backend.load(&name, &unit_path, args.adopt) {
+        if existing_record.is_none()
+            && !backend
+                .scheduled_at_login(&name, &unit_path)
+                .unwrap_or(true)
+        {
+            let _ = std::fs::remove_file(&unit_path);
+            let _ = std::fs::remove_file(&record_path);
+            let _ = backend.reload();
+        }
+        return Err(error);
+    }
     println!("Started the aoe daemon as a login service. Check it with `aoe service status`.");
     Ok(())
 }
@@ -340,6 +383,7 @@ fn uninstall_with(
     default_profile: &str,
     args: &UninstallArgs,
 ) -> Result<bool> {
+    let _operation = ServiceOperationLock::acquire(paths)?;
     let resolved = resolve_service(backend, paths, profile, default_profile)?;
     let identity = match resolved {
         ResolvedService::None => {
@@ -692,6 +736,7 @@ mod tests {
         load_fails: Cell<bool>,
         stop_fails: Cell<bool>,
         origin_fails: Cell<bool>,
+        scheduled_at_login: Cell<bool>,
         loads: RefCell<Vec<String>>,
         stops: RefCell<Vec<String>>,
         reloads: Cell<usize>,
@@ -705,6 +750,7 @@ mod tests {
                 load_fails: Cell::new(false),
                 stop_fails: Cell::new(false),
                 origin_fails: Cell::new(false),
+                scheduled_at_login: Cell::new(true),
                 loads: RefCell::new(Vec::new()),
                 stops: RefCell::new(Vec::new()),
                 reloads: Cell::new(0),
@@ -789,6 +835,10 @@ mod tests {
 
         fn is_active(&self, _name: &str) -> Result<bool> {
             Ok(self.active.get())
+        }
+
+        fn scheduled_at_login(&self, _name: &str, _unit_path: &Path) -> Result<bool> {
+            Ok(self.scheduled_at_login.get())
         }
     }
 
@@ -1224,7 +1274,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(record.supervised, "failed reinstall keeps prior ownership");
-        // A fresh reservation whose load never took ownership releases it.
+        // A fresh reservation whose definition could start at login keeps
+        // supervision; one that cannot start releases it.
         let fresh = tempfile::tempdir().unwrap();
         let (paths, _) = setup(fresh.path());
         let error = install_with(
@@ -1244,6 +1295,26 @@ mod tests {
             record.supervised,
             "failed fresh install keeps supervision while login startup may remain"
         );
+
+        let unscheduled = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(unscheduled.path());
+        backend.scheduled_at_login.set(false);
+        let error = install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("load failed"));
+        assert!(!paths.record_path().exists());
+        assert!(!paths
+            .home
+            .join("fake-units/fake-release-default.unit")
+            .exists());
+        backend.scheduled_at_login.set(true);
     }
 
     #[test]
