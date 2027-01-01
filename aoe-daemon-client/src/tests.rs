@@ -278,13 +278,38 @@ async fn group_move_does_not_repeat_a_refusal_or_an_unconfirmed_write() {
         (200, Some("replaced-epoch")),
         (200, Some("epoch-1")),
     ] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        // Keep the HTTP client's retry policy, but avoid a loopback TCP connect
+        // per case on macOS. Only the socket underneath reqwest changes.
+        #[cfg(unix)]
+        let root = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let (listener, client) = {
+            let path = root.path().join("api.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let mut client = DaemonClient::new("http://127.0.0.1", None).unwrap();
+            client.http = native_http_client_builder(&client.sessions_url, false)
+                .unwrap()
+                .unix_socket(path)
+                .build()
+                .unwrap();
+            (listener, client)
+        };
+        #[cfg(not(unix))]
+        let (listener, client) = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            (listener, DaemonClient::new(&base, None).unwrap())
+        };
+        let (done, mut shutdown) = tokio::sync::oneshot::channel();
         let calls = Arc::new(AtomicUsize::new(0));
         let captured = calls.clone();
         let server = tokio::spawn(async move {
             loop {
-                let (stream, _) = listener.accept().await.unwrap();
+                let (stream, _) = tokio::select! {
+                    biased;
+                    connection = listener.accept() => connection.unwrap(),
+                    _ = &mut shutdown => break,
+                };
                 let captured = captured.clone();
                 serve_stream(stream, move |request| async move {
                     assert_eq!(request.method(), "PATCH");
@@ -314,8 +339,7 @@ async fn group_move_does_not_repeat_a_refusal_or_an_unconfirmed_write() {
                 .unwrap();
             }
         });
-        let result = DaemonClient::new(&base, None)
-            .unwrap()
+        let result = client
             .move_session_group(
                 "session",
                 GroupLocation {
@@ -326,8 +350,11 @@ async fn group_move_does_not_repeat_a_refusal_or_an_unconfirmed_write() {
                 "epoch-1",
             )
             .await;
-        server.abort();
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let _ = done.send(());
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("fixture finishes the last request")
+            .expect("fixture task");
         match (status, reply_epoch) {
             (422, _) => assert!(matches!(
                 result,
@@ -339,6 +366,7 @@ async fn group_move_does_not_repeat_a_refusal_or_an_unconfirmed_write() {
                 Err(DaemonClientError::InvalidMutationReceipt)
             )),
         }
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "{status} {reply_epoch:?}");
     }
 }
 
