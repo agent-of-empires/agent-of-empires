@@ -15,6 +15,7 @@ export function useRestartSession(sessions: SessionResponse[]): {
   const readSessions = useLatestReader(sessions);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const pending = sessions.find((s) => s.id === pendingId && sessionActionEligible("restart", s)) ?? null;
+  if (pendingId && !pending) setPendingId(null);
   const inFlight = useRef(new Set<string>());
 
   const send = useCallback(async ({ id, title, view }: SessionResponse) => {

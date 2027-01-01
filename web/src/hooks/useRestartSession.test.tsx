@@ -76,6 +76,14 @@ describe("useRestartSession", () => {
     expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(requests);
   });
 
+  it("does not ask again once a Session that fell asleep while asking wakes", async () => {
+    const { session, result, rerender, run } = setup({ status: "Running" });
+    await run((hook) => hook.request("s1"));
+    rerender([{ ...session, dormant: true }]);
+    rerender([session]);
+    expect(result.current.pending).toBeNull();
+  });
+
   const json = (code: string, message?: string) => JSON.stringify({ error: code, message });
   const unconfirmed = "Could not confirm the agent restarted. Check the session before trying again.";
 
