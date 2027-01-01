@@ -12,10 +12,8 @@ fn aoe_binary() -> &'static str {
 }
 
 /// Start an axum server that returns canned JSON for the two GitHub
-/// release endpoints aoe queries. Returns the base URL plus a shutdown
-/// channel; dropping the sender doesn't matter (the thread exits when
-/// the process does), the channel is here so a future test can stop
-/// the server early if needed.
+/// release endpoints aoe queries. Dropping the returned fixture closes the
+/// shutdown channel and stops the server.
 struct FixtureServer {
     base_url: String,
     _shutdown: mpsc::Sender<()>,
@@ -96,7 +94,7 @@ fn spawn_fixture_with(latest: serde_json::Value, releases: serde_json::Value) ->
             tokio::select! {
                 _ = serve => {}
                 _ = tokio::task::spawn_blocking(move || {
-                    let _ = shutdown_rx.recv();
+                    _ = shutdown_rx.recv();
                 }) => {}
             }
         });
@@ -244,7 +242,7 @@ fn spawn_download_server(files: Vec<(String, Vec<u8>)>) -> String {
                     }),
                 );
             }
-            let _ = axum::serve(listener, app).await;
+            _ = axum::serve(listener, app).await;
         });
     });
     format!("http://127.0.0.1:{}", port_rx.recv().expect("tarball port"))

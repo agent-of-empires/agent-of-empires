@@ -173,8 +173,17 @@ fn connection_unavailable_response(
         .into_response()
 }
 
-/// Status mapping for a `SupervisorError`. The dashboard also matches legacy
-/// body prefixes (`worker_not_ready`, `rate_limited`, `spawn_cancelled`).
+fn spawn_cancelled_response(context: &str, error: &dyn std::fmt::Display) -> Response {
+    let code = crate::daemon::ApiErrorCode::SpawnCancelled;
+    (
+        code.status(),
+        code.header(),
+        format!("spawn_cancelled: {context}: {error}"),
+    )
+        .into_response()
+}
+
+/// Keep the diagnostic prefixes for older Clients. New Clients use the status and code.
 pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
     if matches!(
         err,
@@ -210,7 +219,13 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
             "structured view worker already running for session".to_string(),
         ),
         SupervisorError::RestartInProgress(_) => {
-            (StatusCode::CONFLICT, format!("restart_in_progress: {err}"))
+            let code = crate::daemon::ApiErrorCode::RestartInProgress;
+            return (
+                code.status(),
+                code.header(),
+                format!("restart_in_progress: {err}"),
+            )
+                .into_response();
         }
         SupervisorError::StopSuperseded(_) => {
             return (
@@ -256,10 +271,7 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
             format!("rate_limited: {context}: {err}"),
         ),
         // A stop superseded the spawn.
-        SupervisorError::SpawnCancelled(_) => (
-            StatusCode::CONFLICT,
-            format!("spawn_cancelled: {context}: {err}"),
-        ),
+        SupervisorError::SpawnCancelled(_) => return spawn_cancelled_response(context, err),
         SupervisorError::Blocked(blocked) => {
             return crate::server::api::start_blocked_response(*blocked);
         }
@@ -418,7 +430,14 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if error.is::<crate::session::SessionGone>() {
         return session_not_found();
     }
-    if error.is::<crate::session::LifecycleReservationError>() {
+    if let Some(reservation) = error.downcast_ref::<crate::session::LifecycleReservationError>() {
+        if matches!(
+            reservation,
+            crate::session::LifecycleReservationError::Superseded
+        ) {
+            return spawn_cancelled_response(context, error);
+        }
+        // Preserve the legacy body without labelling contention or overflow as cancellation.
         return (
             StatusCode::CONFLICT,
             format!("spawn_cancelled: {context}: {error}"),
@@ -454,6 +473,42 @@ async fn pick_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_spawns_and_duplicate_restarts_have_distinct_codes() {
+        let cancelled =
+            supervisor_error_response("launch", &SupervisorError::SpawnCancelled("s".into()));
+        let duplicate =
+            supervisor_error_response("launch", &SupervisorError::RestartInProgress("s".into()));
+        let superseded = launch_error_response(
+            "preflight",
+            &crate::session::LifecycleReservationError::Superseded.into(),
+        );
+        for (response, code) in [
+            (cancelled, "spawn_cancelled"),
+            (superseded, "spawn_cancelled"),
+            (duplicate, "restart_in_progress"),
+        ] {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("AoE-Error-Code")
+                    .and_then(|v| v.to_str().ok()),
+                Some(code)
+            );
+        }
+        for refusal in [
+            crate::session::LifecycleReservationError::Busy(
+                aoe_daemon_client::LifecycleOperation::Launch,
+            ),
+            crate::session::LifecycleReservationError::GenerationOverflow,
+        ] {
+            let other = launch_error_response("preflight", &refusal.into());
+            assert_eq!(other.status(), StatusCode::CONFLICT);
+            assert!(!other.headers().contains_key("AoE-Error-Code"));
+        }
+    }
 
     fn terminal_handoff_test_state(
         prior: Vec<crate::session::Instance>,
@@ -1665,8 +1720,8 @@ mod tests {
             .context("event listener subscribes")?;
             holder = Some(tokio::task::spawn_blocking(move || {
                 storage.update(|_, _| {
-                    let _ = entered_tx.send(());
-                    let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                    _ = entered_tx.send(());
+                    _ = release_rx.recv_timeout(Duration::from_secs(10));
                     Ok(())
                 })
             }));
@@ -1736,7 +1791,7 @@ mod tests {
         .catch_unwind()
         .await;
 
-        let _ = release_tx.send(());
+        _ = release_tx.send(());
         let held = match holder {
             Some(holder) => Some(holder.await),
             None => None,
@@ -1782,7 +1837,7 @@ mod tests {
         .catch_unwind()
         .await;
         listener.abort();
-        let _ = listener.await;
+        _ = listener.await;
 
         let response = match handled {
             Some(Ok(response)) => {
@@ -1895,7 +1950,7 @@ mod tests {
             let listener =
                 tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
             let mut changes = state.status_tx.subscribe();
-            let _ = if endpoint == "spawn" {
+            _ = if endpoint == "spawn" {
                 spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
                     .await
                     .into_response()
@@ -2204,10 +2259,9 @@ mod tests {
                         _ => {
                             // What the launch does past its preparation is covered elsewhere.
                             drop(gate);
-                            let _ =
-                                tokio::time::timeout(std::time::Duration::from_secs(10), launch)
-                                    .await
-                                    .expect("the launch finishes");
+                            _ = tokio::time::timeout(std::time::Duration::from_secs(10), launch)
+                                .await
+                                .expect("the launch finishes");
                             at_gate
                         }
                     }

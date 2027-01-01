@@ -2674,10 +2674,10 @@ mod tests {
                 // The stops close once the work has returned or its unreached pause is cleared.
                 while tasks.stops.recv().await.is_some() {}
                 if let Some(op) = tasks.op.as_mut() {
-                    let _ = op.await;
+                    _ = op.await;
                 }
                 if let Some(rename) = tasks.rename.as_mut() {
-                    let _ = rename.await;
+                    _ = rename.await;
                 }
             };
             tokio::time::timeout_at(deadline(), settled).await.is_ok()

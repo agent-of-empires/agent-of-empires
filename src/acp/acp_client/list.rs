@@ -139,7 +139,7 @@ pub async fn probe_option_catalog(
                                 let result = result.map(|response| {
                                     capture_catalog_snapshot(response.config_options, &snapshot_tx);
                                 });
-                                let _ = response_tx.send(result);
+                                _ = response_tx.send(result);
                                 Ok(())
                             }
                         },
@@ -173,7 +173,7 @@ fn capture_catalog_snapshot(
     let options: Vec<_> = raw.into_iter().filter_map(map_acp_config_option).collect();
     if !options.is_empty() {
         // Capacity one keeps the first nonempty snapshot without buffering unbounded updates.
-        let _ = snapshots.try_send(options);
+        _ = snapshots.try_send(options);
     }
 }
 

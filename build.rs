@@ -54,7 +54,7 @@ fn check_stale_build_cache() {
         }
     }
 
-    let _ = std::fs::write(&hash_file, &current_hash);
+    _ = std::fs::write(&hash_file, &current_hash);
 }
 
 #[cfg(feature = "web")]
