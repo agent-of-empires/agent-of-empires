@@ -16,11 +16,11 @@ pub mod service {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    use anyhow::{bail, Context as _, Result};
+    use anyhow::{anyhow, bail, Context as _, Result};
 
     use super::super::service::{
-        BuildNamespace, CommandOutput, CommandRunner, ServiceBackend, ServiceDefinition,
-        SystemRunner,
+        BuildNamespace, CommandOutput, CommandRunner, LoadFailure, ServiceBackend,
+        ServiceDefinition, SystemRunner,
     };
 
     pub const MANAGED_MARKER: &str = "<!-- aoe-managed-service -->";
@@ -287,38 +287,58 @@ pub mod service {
             }
         }
 
-        fn load(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
-            self.check_job_origin(name, unit_path, adopt)?;
+        fn load(
+            &self,
+            name: &str,
+            unit_path: &Path,
+            adopt: bool,
+        ) -> std::result::Result<(), LoadFailure> {
+            self.check_job_origin(name, unit_path, adopt)
+                .map_err(LoadFailure::BeforeStart)?;
             let target = self.target(name);
-            if matches!(self.job_state(&target)?, JobState::Loaded(_)) {
-                let output = self.runner.run("launchctl", &["bootout", &target])?;
-                if !output.success && matches!(self.job_state(&target)?, JobState::Loaded(_)) {
-                    bail!(
+            let state = self.job_state(&target).map_err(LoadFailure::BeforeStart)?;
+            if matches!(state, JobState::Loaded(_)) {
+                let output = self
+                    .runner
+                    .run("launchctl", &["bootout", &target])
+                    .map_err(LoadFailure::BeforeStart)?;
+                let state = self.job_state(&target).map_err(LoadFailure::BeforeStart)?;
+                if !output.success && matches!(state, JobState::Loaded(_)) {
+                    return Err(LoadFailure::BeforeStart(anyhow!(
                         "launchctl bootout {target} failed: {}",
                         failure_detail(&output)
-                    );
+                    )));
                 }
-                if !self.wait_until_unloaded(&target)? {
-                    bail!(
+                if !self
+                    .wait_until_unloaded(&target)
+                    .map_err(LoadFailure::BeforeStart)?
+                {
+                    return Err(LoadFailure::BeforeStart(anyhow!(
                         "launchd did not remove the old job {name}. Run `aoe service install` again."
-                    );
+                    )));
                 }
             }
             let domain = format!("gui/{}", nix::unistd::getuid().as_raw());
             let path = unit_path.display().to_string();
             let output = self
                 .runner
-                .run("launchctl", &["bootstrap", &domain, &path])?;
+                .run("launchctl", &["bootstrap", &domain, &path])
+                .map_err(LoadFailure::StartAttempted)?;
             if !output.success {
                 let stderr = output.stderr.trim();
                 if !stderr.contains("already loaded") && !stderr.contains("already bootstrapped") {
-                    bail!(
+                    return Err(LoadFailure::StartAttempted(anyhow!(
                         "launchctl bootstrap {path} failed: {}",
                         failure_detail(&output)
-                    );
+                    )));
                 }
             }
             Ok(())
+        }
+
+        fn has_running_or_pending_job(&self, name: &str) -> Result<bool> {
+            let target = self.target(name);
+            Ok(matches!(self.job_state(&target)?, JobState::Loaded(_)))
         }
 
         fn stop_and_disable(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {

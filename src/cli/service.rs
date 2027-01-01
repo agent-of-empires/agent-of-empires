@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::serve::{daemon_status, DaemonStatus};
-use crate::process::service::{BuildNamespace, ServiceBackend, ServiceDefinition};
+use crate::process::service::{BuildNamespace, LoadFailure, ServiceBackend, ServiceDefinition};
 use crate::session::config::effective_profile;
 
 const SERVICE_LOG: &str = "service.log";
@@ -411,9 +411,15 @@ fn install_with_reserved(
     }
     // Keep the definition and supervision for a retry or uninstall: the
     // manager may already start the service at login, and a concurrent retry
-    // may now own the same identity.
-    if let Err(error) = backend.load(&name, &unit_path, args.adopt) {
-        if let Ok(false) = backend.scheduled_at_login(&name, &unit_path) {
+    // may now own the same identity. Roll back only when no login start or
+    // job can remain; an uncertain start keeps the record until the manager
+    // confirms there is no running or pending job.
+    if let Err(failure) = backend.load(&name, &unit_path, args.adopt) {
+        let login_start_remains =
+            !matches!(backend.scheduled_at_login(&name, &unit_path), Ok(false));
+        let job_remains = failure.start_attempted()
+            && !matches!(backend.has_running_or_pending_job(&name), Ok(false));
+        if !login_start_remains && !job_remains {
             match &existing_record {
                 None => {
                     let _ = rollback_fresh_install(backend, &unit_path, &record_path);
@@ -424,7 +430,7 @@ fn install_with_reserved(
                 Some(_) => {}
             }
         }
-        return Err(error);
+        return Err(failure.into_error());
     }
     println!("Started the aoe daemon as a login service. Check it with `aoe service status`.");
     Ok(())
@@ -799,6 +805,8 @@ mod tests {
         marker: &'static str,
         active: Cell<bool>,
         load_fails: Cell<bool>,
+        load_start_attempted: Cell<bool>,
+        job_present: Cell<bool>,
         stop_fails: Cell<bool>,
         origin_fails: Cell<bool>,
         scheduled_at_login: Cell<bool>,
@@ -814,6 +822,8 @@ mod tests {
                 marker: "# fake-service",
                 active: Cell::new(false),
                 load_fails: Cell::new(false),
+                load_start_attempted: Cell::new(false),
+                job_present: Cell::new(false),
                 stop_fails: Cell::new(false),
                 origin_fails: Cell::new(false),
                 scheduled_at_login: Cell::new(true),
@@ -877,13 +887,23 @@ mod tests {
             Ok(())
         }
 
-        fn load(&self, name: &str, _unit_path: &Path, _adopt: bool) -> Result<()> {
+        fn load(&self, name: &str, _unit_path: &Path, _adopt: bool) -> Result<(), LoadFailure> {
             self.loads.borrow_mut().push(name.to_string());
             if self.load_fails.get() {
-                bail!("load failed");
+                let error = anyhow::anyhow!("load failed");
+                return Err(if self.load_start_attempted.get() {
+                    LoadFailure::StartAttempted(error)
+                } else {
+                    LoadFailure::BeforeStart(error)
+                });
             }
             self.active.set(true);
+            self.job_present.set(true);
             Ok(())
+        }
+
+        fn has_running_or_pending_job(&self, _name: &str) -> Result<bool> {
+            Ok(self.job_present.get())
         }
 
         fn stop_and_disable(&self, name: &str, _unit_path: &Path, _adopt: bool) -> Result<()> {
@@ -892,6 +912,7 @@ mod tests {
                 bail!("stop failed");
             }
             self.active.set(false);
+            self.job_present.set(false);
             Ok(())
         }
 
@@ -1402,6 +1423,56 @@ mod tests {
         assert!(paths.record_path().exists());
         backend.scheduled_query_fails.set(false);
         backend.scheduled_at_login.set(true);
+    }
+
+    #[test]
+    fn failed_start_attempt_keeps_the_record_while_the_job_remains() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        backend.load_fails.set(true);
+        backend.load_start_attempted.set(true);
+        backend.job_present.set(true);
+        backend.scheduled_at_login.set(false);
+        let error = install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("load failed"));
+        assert!(
+            paths.record_path().exists(),
+            "an uncertain start keeps its removal record"
+        );
+        assert!(paths
+            .home
+            .join("fake-units/fake-release-default.unit")
+            .exists());
+
+        // A failure before the start is sent rolls back when nothing can start.
+        let fresh = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(fresh.path());
+        backend.load_start_attempted.set(false);
+        backend.job_present.set(false);
+        let error = install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("load failed"));
+        assert!(!paths.record_path().exists());
+        assert!(!paths
+            .home
+            .join("fake-units/fake-release-default.unit")
+            .exists());
     }
 
     #[test]
