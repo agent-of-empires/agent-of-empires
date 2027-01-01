@@ -2933,6 +2933,21 @@ impl Drop for RetryStartingGuard {
     }
 }
 
+// Only unkeyed host notices are display-only here. Keyed notices can
+// change quota state, and a qualified event can carry native effects.
+fn neutral_after_retry_failure(
+    event: &Event,
+    metadata: &crate::acp::event_sender::EventMetadata,
+) -> bool {
+    match event {
+        Event::ConversationSummary { .. } => true,
+        Event::SessionNotice { key: None, .. } => {
+            *metadata == crate::acp::event_sender::EventMetadata::host(event)
+        }
+        _ => false,
+    }
+}
+
 async fn revert_retry_starting(
     state: &AppState,
     id: &str,
@@ -3075,7 +3090,7 @@ async fn revert_retry_starting(
                         let store = Arc::clone(&state.acp_event_store);
                         let session = id.to_owned();
                         let Ok(Ok(events)) = tokio::task::spawn_blocking(move || {
-                            // Summary allocation can precede its durable write.
+                            // Allocation can precede the durable write.
                             supervisor.flush_events();
                             store.replay_through(&session, frontier, latest)
                         })
@@ -3085,10 +3100,7 @@ async fn revert_retry_starting(
                         };
                         for event in events {
                             if frontier.checked_add(1) != Some(event.seq)
-                                || !matches!(
-                                    event.event.as_ref(),
-                                    Event::ConversationSummary { .. }
-                                )
+                                || !neutral_after_retry_failure(&event.event, &event.metadata)
                             {
                                 return;
                             }
@@ -4963,6 +4975,35 @@ mod tests {
         assert_resumed_retry_startup_publication("summary-replacement").await;
     }
 
+    #[test]
+    fn only_unkeyed_host_notices_are_neutral_after_retry_failure() {
+        let notice = |key| Event::SessionNotice {
+            key,
+            severity: "error".into(),
+            title: "MCP servers changed".into(),
+            description: None,
+        };
+        let plain = notice(None);
+        let host = EventMetadata::host(&plain);
+        assert!(neutral_after_retry_failure(&plain, &host));
+        assert!(!neutral_after_retry_failure(
+            &plain,
+            &EventMetadata::history()
+        ));
+        let quota = notice(Some(
+            crate::acp::event_store::LEGACY_REPLAY_SKIPPED_NOTICE.into(),
+        ));
+        assert!(!neutral_after_retry_failure(&quota, &host));
+        assert!(!neutral_after_retry_failure(&Event::ThinkingStarted, &host));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn resumed_retry_startup_settles_after_later_session_notice() {
+        assert_resumed_retry_startup_publication("notice").await;
+        assert_resumed_retry_startup_publication("notice-replacement").await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn admitted_retry_startup_follows_a_profile_move_before_receipt() {
@@ -5002,6 +5043,8 @@ mod tests {
             .await
             .expect("resume owns Starting");
         let mut changes = state.status_tx.subscribe();
+        // A previous worker's MCP check can finish after the failure was stored.
+        let notice_fence = state.acp_supervisor.notice_fence(&id);
         let gate_at = if case == "queue" { "queue" } else { "accepted" };
         let (gate, entered) = BlockingGate::arm(&format!("{id}#{gate_at}"));
         guard.fail(
@@ -5044,7 +5087,11 @@ mod tests {
                 crate::server::reload::commit_retry_move_for_test(&state, moving.unwrap()).await;
                 gate.release();
             }
-            "delayed-listener" | "summary" | "summary-replacement" => {
+            "delayed-listener"
+            | "summary"
+            | "summary-replacement"
+            | "notice"
+            | "notice-replacement" => {
                 // Force the durable publication to precede replacement,
                 // while both the listener and rollback receipt are unable
                 // to acquire the rows lock. Writer must not require it.
@@ -5066,20 +5113,30 @@ mod tests {
                 })
                 .await
                 .expect("writer persists and broadcasts without the rows lock");
-                if matches!(case, "summary" | "summary-replacement") {
+                if case != "delayed-listener" {
                     let startup_seq = state.acp_supervisor.latest_seq(&id);
-                    state.acp_supervisor.publish_conversation_summary(
-                        &id,
-                        "summary written after startup".into(),
-                        0,
-                    );
+                    if matches!(case, "notice" | "notice-replacement") {
+                        assert!(state.acp_supervisor.publish_notice(
+                            &notice_fence,
+                            &id,
+                            "info",
+                            "MCP change pending",
+                            "Background work is still running.",
+                        ));
+                    } else {
+                        state.acp_supervisor.publish_conversation_summary(
+                            &id,
+                            "summary written after startup".into(),
+                            0,
+                        );
+                    }
                     state.acp_supervisor.flush_events();
                     assert_eq!(state.acp_supervisor.latest_seq(&id), startup_seq + 1);
                     assert!(rows
                         .iter()
                         .any(|row| row.id == id && row.status == Status::Starting));
                 }
-                if case != "summary" {
+                if !matches!(case, "summary" | "notice") {
                     rows.iter_mut()
                         .find(|row| row.id == id)
                         .unwrap()
@@ -5147,7 +5204,7 @@ mod tests {
             .unwrap()
             .clone();
         let cache = state.acp_control_cache.start_error(&id);
-        if matches!(case, "same-row" | "summary" | "profile-move") {
+        if matches!(case, "same-row" | "summary" | "notice" | "profile-move") {
             if case == "profile-move" {
                 assert_eq!(row.source_profile, "target");
             }
@@ -5172,7 +5229,10 @@ mod tests {
                 cache.is_none(),
                 "{case}: replacement has no stale start error"
             );
-            if matches!(case, "delayed-listener" | "summary-replacement") {
+            if matches!(
+                case,
+                "delayed-listener" | "summary-replacement" | "notice-replacement"
+            ) {
                 // This diagnostic was legitimately stored for the old
                 // generation, before the replacement; retain it as history.
                 assert_eq!(count_raw, 1, "{case}");
