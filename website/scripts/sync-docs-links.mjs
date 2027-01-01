@@ -222,8 +222,12 @@ function transformLinks(content, resolveTarget) {
     if (replacement === null) return;
     const length = rawPathEnd(input.slice(start, end), markdown);
     const originalStart = sourceOffset ? sourceOffset(start) : start;
-    // Map the last replaced character, not the next one (which can be after a prefix).
-    const originalEnd = sourceOffset && length > 0 ? sourceOffset(start + length - 1) + 1 : originalStart + length;
+    let originalEnd = originalStart + length;
+    if (sourceOffset && length > 0) {
+      // When joining lines, consume any Markdown prefix before the suffix.
+      originalEnd = start + length < end ? sourceOffset(start + length)
+        : sourceOffset(start + length - 1) + 1;
+    }
     edits.push({ start: originalStart, end: originalEnd, replacement });
   }
   function visitHtml(node, input, sourceOffset, markdownText) {
@@ -241,12 +245,14 @@ function transformLinks(content, resolveTarget) {
       // parse5 owns HTML recognition; this only locates the value inside its span.
       const value = /^[^=]+=[\t\n\f\r ]*(["']?)/.exec(raw);
       if (!value) continue;
-      const url = attr.value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
+      const trimmed = attr.value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
+      // URL parsing discards decoded tabs and line breaks, not percent escapes.
+      const url = trimmed.replace(/[\t\n\r]/g, "");
       if (!url) continue;
       let valueStart = location.startOffset + value[0].length;
       let valueEnd = location.endOffset - (value[1] ? 1 : 0);
-      if (url !== attr.value) {
-        // Resolve the decoded URL, but leave literal padding in the source.
+      if (trimmed !== attr.value) {
+        // Leave literal padding in the source.
         const rawValue = input.slice(valueStart, valueEnd);
         valueStart += /^[\t\n\f\r ]*/.exec(rawValue)[0].length;
         valueEnd -= /[\t\n\f\r ]*$/.exec(rawValue)[0].length;

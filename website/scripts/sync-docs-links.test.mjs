@@ -218,6 +218,27 @@ test("rewrites padded HTML hrefs without changing query, fragment or literal pad
   }
 });
 
+test("normalizes decoded tabs and line breaks in HTML hrefs without rewriting the suffix", (t) => {
+  const rewrite = fixture(t);
+  const suffix = "&#63;raw=1&amp;x=2#part";
+  for (const path of ["../pub\tlis\r\nhed.m\nd", "../pub&#9;lis&#13;hed.m&NewLine;d"]) {
+    const input = `<a href=' ${path}${suffix} '>Published</a>`;
+    assert.equal(rewrite(input), input.replace(path, "/docs/published/"));
+  }
+  const external = '<a href="ht&#9;tps://example.com/manual.md">External</a>';
+  assert.equal(rewrite(external), external);
+  const remapInput = `<a href='/docs/pub&#9;lished/${suffix}'>Published</a>`;
+  assert.equal(remapLinks(remapInput, { "/docs/published/": "/docs/published.md" }),
+    `<a href='/docs/published.md${suffix}'>Published</a>`);
+});
+
+test("reports missing Markdown when the HTML href splits the extension", (t) => {
+  const rewrite = fixture(t);
+  for (const path of ["../miss\ting.m\nd", "../miss&NewLine;ing.m&#9;d"]) {
+    assert.throws(() => rewrite(`<a href="${path}?raw=1">Missing</a>`), /missing\.md is not a file/);
+  }
+});
+
 test("rewrites multiline HTML blocks and inline tags inside Markdown containers", (t) => {
   const rewrite = fixture(t);
   const block = [
@@ -230,6 +251,10 @@ test("rewrites multiline HTML blocks and inline tags inside Markdown containers"
     ">   </div>",
   ].join("\r\n");
   assert.equal(rewrite(block), block.replace("../published.md", "/docs/published/")
+    .replace("../published.html", "/docs/published/"));
+
+  const splitPath = block.replace("../published.md&#63;", "../pub\r\n>   lished.md\r\n>   &#63;");
+  assert.equal(rewrite(splitPath), block.replace("../published.md", "/docs/published/")
     .replace("../published.html", "/docs/published/"));
 
   const inline = [
