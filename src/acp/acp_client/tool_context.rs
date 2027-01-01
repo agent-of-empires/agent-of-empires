@@ -15,48 +15,46 @@ pub(super) const TOOL_CONTEXT_CACHE_LIMIT: usize = 256;
 
 #[derive(Debug, Default)]
 pub(super) struct ToolCallContextCache {
-    raw_inputs: HashMap<String, serde_json::Value>,
-    insertion_order: VecDeque<String>,
+    raw_inputs: BoundedValues<serde_json::Value>,
     /// Wake tools only: their later updates may omit the title.
-    wake_titles: BoundedTitles,
-    /// Calls with a declared card header, whose input may arrive on an untitled update.
-    presented_titles: BoundedTitles,
-    /// The same by tool name, which later updates may omit while they change the title.
-    presented_names: BoundedTitles,
+    wake_titles: BoundedValues<String>,
+    presented_titles: BoundedValues<String>,
+    presented_names: BoundedValues<String>,
+    /// Display only: a request's arguments must not feed another approval or a shell command.
+    permission_inputs: BoundedValues<serde_json::Value>,
     /// Calls with a start event and no completion yet. Never evicted: a live
     /// call must keep its marker, so completion and denial remove it.
     started: HashSet<String>,
 }
 
-/// Call titles with the same oldest-first eviction as the raw inputs, so a call that
-/// never completes cannot grow the map.
+/// Per-call context with oldest-first eviction for calls that never complete.
 #[derive(Debug, Default)]
-struct BoundedTitles {
-    titles: HashMap<String, String>,
+struct BoundedValues<T> {
+    values: HashMap<String, T>,
     insertion_order: VecDeque<String>,
 }
 
-impl BoundedTitles {
-    fn insert(&mut self, id: String, title: String) -> bool {
-        if self.titles.insert(id.clone(), title).is_some() {
+impl<T> BoundedValues<T> {
+    fn insert(&mut self, id: String, value: T) -> bool {
+        if self.values.insert(id.clone(), value).is_some() {
             return false;
         }
         self.insertion_order.push_back(id);
-        while self.titles.len() > TOOL_CONTEXT_CACHE_LIMIT {
+        while self.values.len() > TOOL_CONTEXT_CACHE_LIMIT {
             let Some(oldest) = self.insertion_order.pop_front() else {
                 break;
             };
-            self.titles.remove(&oldest);
+            self.values.remove(&oldest);
         }
         true
     }
 
-    fn get(&self, id: &str) -> Option<String> {
-        self.titles.get(id).cloned()
+    fn get(&self, id: &str) -> Option<&T> {
+        self.values.get(id)
     }
 
     fn remove(&mut self, id: &str) {
-        if self.titles.remove(id).is_some() {
+        if self.values.remove(id).is_some() {
             self.insertion_order.retain(|i| i != id);
         }
     }
@@ -67,11 +65,14 @@ impl ToolCallContextCache {
         if raw_input_has_no_user_context(&raw_input) {
             return;
         }
-        if !self.raw_inputs.contains_key(&tool_call_id) {
-            self.insertion_order.push_back(tool_call_id.clone());
-        }
+        self.permission_inputs.remove(&tool_call_id);
         self.raw_inputs.insert(tool_call_id, raw_input);
-        self.enforce_limit();
+    }
+
+    pub(super) fn record_permission_input(&mut self, id: &str, input: serde_json::Value) {
+        if !raw_input_has_no_user_context(&input) && self.presented_names.get(id).is_none() {
+            self.permission_inputs.insert(id.to_owned(), input);
+        }
     }
 
     fn record_started(&mut self, tool_call_id: String) {
@@ -112,12 +113,12 @@ impl ToolCallContextCache {
 
     /// The call's last title, when a card header is declared for it.
     pub(super) fn presented_title(&self, tool_call_id: &str) -> Option<String> {
-        self.presented_titles.get(tool_call_id)
+        self.presented_titles.get(tool_call_id).cloned()
     }
 
     /// The call's last tool name, when a card header is declared for it.
     pub(super) fn presented_name(&self, tool_call_id: &str) -> Option<String> {
-        self.presented_names.get(tool_call_id)
+        self.presented_names.get(tool_call_id).cloned()
     }
 
     pub(super) fn is_started(&self, tool_call_id: &str) -> bool {
@@ -133,17 +134,8 @@ impl ToolCallContextCache {
         self.wake_titles.remove(tool_call_id);
         self.presented_titles.remove(tool_call_id);
         self.presented_names.remove(tool_call_id);
+        self.permission_inputs.remove(tool_call_id);
         self.raw_inputs.remove(tool_call_id);
-        self.insertion_order.retain(|id| id != tool_call_id);
-    }
-
-    fn enforce_limit(&mut self) {
-        while self.raw_inputs.len() > TOOL_CONTEXT_CACHE_LIMIT {
-            let Some(oldest) = self.insertion_order.pop_front() else {
-                break;
-            };
-            self.raw_inputs.remove(&oldest);
-        }
     }
 }
 
@@ -274,18 +266,21 @@ pub(super) fn restore_presentation(
             let first_name =
                 cache.record_presentation_keys(presentations, id, title, name.as_deref());
             let raw = u.fields.raw_input.as_ref().filter(|v| !v.is_null());
-            let input = raw.or_else(|| if first_name { cache.get(id) } else { None });
-            let restored = input.and_then(|input| {
-                // The mapper handles a declared title and input arriving together.
-                if raw.is_some() && title.is_some_and(|t| presentations.by_title.contains_key(t)) {
-                    return None;
-                }
-                let key = cache
+            // The mapper already handles a declared title and input arriving together.
+            let key = match (raw, title) {
+                (None, _) if !first_name => None,
+                (Some(_), Some(t)) if presentations.by_title.contains_key(t) => None,
+                _ => cache
                     .presented_titles
-                    .titles
                     .get(id)
-                    .or_else(|| cache.presented_names.titles.get(id))?;
-                crate::acp::agent_profiles::tool_presentation(presentations, key, None, Some(input))
+                    .or_else(|| cache.presented_names.get(id)),
+            };
+            let restored = key.and_then(|key| {
+                // A static header needs only the name.
+                let input = raw
+                    .or_else(|| cache.permission_inputs.get(id))
+                    .or_else(|| cache.get(id));
+                crate::acp::agent_profiles::tool_presentation(presentations, key, None, input)
             });
             if matches!(
                 u.fields.status,
@@ -340,7 +335,7 @@ pub(super) fn restore_wake_tool_title(
                 .fields
                 .title
                 .is_none()
-                .then(|| cache.wake_titles.get(&id))
+                .then(|| cache.wake_titles.get(&id).cloned())
                 .flatten();
             if matches!(
                 u.fields.status,
@@ -436,12 +431,16 @@ mod tests {
             assert!(cache.get("tc-1").is_some());
             cache.remove("tc-1");
             assert!(cache.get("tc-1").is_none());
-            assert!(!cache.insertion_order.iter().any(|id| id == "tc-1"));
+            assert!(!cache
+                .raw_inputs
+                .insertion_order
+                .iter()
+                .any(|id| id == "tc-1"));
 
             for idx in 0..=TOOL_CONTEXT_CACHE_LIMIT {
                 cache.record(format!("tc-{idx}"), json!({ "idx": idx }));
             }
-            assert_eq!(cache.raw_inputs.len(), TOOL_CONTEXT_CACHE_LIMIT);
+            assert_eq!(cache.raw_inputs.values.len(), TOOL_CONTEXT_CACHE_LIMIT);
             assert!(cache.get("tc-0").is_none());
             assert!(cache
                 .get(&format!("tc-{TOOL_CONTEXT_CACHE_LIMIT}"))

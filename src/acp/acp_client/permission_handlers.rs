@@ -208,6 +208,10 @@ pub(super) async fn handle_permission_request(
         let mut cache = tool_context_cache
             .as_ref()
             .map(|cache| cache.lock().expect("tool context cache mutex poisoned"));
+        let input = permission_raw_input_with_context(
+            request.tool_call.fields.raw_input.as_ref(),
+            cache.as_ref().and_then(|cache| cache.get(&tool_call_id)),
+        );
         if let Some(cache) = cache.as_mut() {
             cache.record_presentation_keys(
                 presentations,
@@ -215,12 +219,12 @@ pub(super) async fn handle_permission_request(
                 request.tool_call.fields.title.as_deref(),
                 tool_name.as_deref(),
             );
+            if let Some(raw) = request.tool_call.fields.raw_input {
+                cache.record_permission_input(&tool_call_id, raw);
+            }
         }
         (
-            permission_raw_input_with_context(
-                request.tool_call.fields.raw_input.as_ref(),
-                cache.as_ref().and_then(|cache| cache.get(&tool_call_id)),
-            ),
+            input,
             proxied
                 && cache
                     .as_ref()

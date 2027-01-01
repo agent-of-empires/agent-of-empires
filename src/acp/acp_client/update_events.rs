@@ -2327,27 +2327,45 @@ mod tests {
         }))
         .unwrap();
         let current = &agent_profiles::CLAUDE.execution.tool_presentations;
-        for (table, title, expected) in [
-            (current, None, Some("monitor")),
-            (current, Some("Watching"), Some("monitor")),
-            (current, Some("CronList"), Some("cron schedules")),
-            (current, None, Some("Own")),
-            (&legacy.tool_presentations, None, None),
+        for (table, name, title, expected) in [
+            (current, "Monitor", None, Some("monitor")),
+            (current, "Monitor", Some("Watching"), Some("monitor")),
+            (current, "Monitor", Some("CronList"), Some("cron schedules")),
+            (current, "Monitor", None, Some("Own")),
+            (&legacy.tool_presentations, "Monitor", None, None),
+            (current, "CronList", None, Some("cron schedules")),
+            (current, "CronDelete", None, Some("cron schedule deleted")),
+            (
+                current,
+                "CronDelete",
+                Some("CronList"),
+                Some("cron schedules"),
+            ),
+            (current, "CronDelete", None, Some("Own")),
         ] {
             let cache = crate::acp::acp_client::tool_context::ToolContextCache::default();
             let mut start = AcpToolCall::new("watch", "Starting");
-            start.raw_input = Some(json!({"description":"CI", "persistent":true}));
+            start.raw_input = match name {
+                "Monitor" => Some(json!({"description":"CI", "persistent":true})),
+                "CronList" => Some(json!({})),
+                _ => None,
+            };
             if expected == Some("Own") {
                 start.meta = json!({"aoe":{"v":4,"key":"k","tool_presentation":{"label":"Own"}}})
                     .as_object()
                     .cloned();
             }
             let mut fields = ToolCallUpdateFields::new();
-            fields.name = Some("Monitor".into());
+            fields.name = Some(name.into());
             fields.title = title.map(Into::into);
             let late = tool_update("watch", fields);
             let mut model = crate::acp::transcript::TranscriptModel::new();
             for (seq, update) in (1..).zip([SessionUpdate::ToolCall(start), late]) {
+                if seq == 2 && name == "CronDelete" {
+                    let mut context = cache.lock().unwrap();
+                    context.record_permission_input("watch", json!({"id":"nightly"}));
+                    assert!(context.get("watch").is_none());
+                }
                 let mut input = capture_tool_context_input(&update);
                 let restored = restore_presentation(&cache, table, &update);
                 let mut events = map_update_to_events(
@@ -2366,13 +2384,25 @@ mod tests {
                 }
             }
             let tool = model.rows().iter().find_map(|r| r.tool.as_ref()).unwrap();
-            assert_eq!(tool.tool_name.as_deref(), Some("Monitor"));
+            assert_eq!(tool.tool_name.as_deref(), Some(name));
             let header = tool.tool_presentation.as_ref();
-            assert_eq!(header.and_then(|h| h.label.as_deref()), expected);
-            if expected == Some("monitor") {
-                let header = header.unwrap();
-                assert_eq!(header.primary.as_deref(), Some("CI"));
-                assert_eq!(header.chips, ["persistent"]);
+            assert_eq!(header.and_then(|h| h.label.as_deref()), expected, "{name}");
+            match expected {
+                Some("monitor") => {
+                    let header = header.unwrap();
+                    assert_eq!(header.primary.as_deref(), Some("CI"));
+                    assert_eq!(header.chips, ["persistent"]);
+                }
+                Some("cron schedules") => {
+                    assert_eq!(
+                        header.unwrap().primary.as_deref(),
+                        Some("list active schedules")
+                    );
+                }
+                Some("cron schedule deleted") => {
+                    assert_eq!(header.unwrap().primary.as_deref(), Some("nightly"));
+                }
+                _ => {}
             }
         }
     }
