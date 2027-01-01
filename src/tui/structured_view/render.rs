@@ -1968,20 +1968,41 @@ pub(super) fn wrap_line_into(mut line: Line<'static>, width: u16, out: &mut Vec<
     emit(&row, out);
 }
 
-/// One-line, clipped text for a status badge.
-fn badge_text(text: &str, max_cells: Option<usize>) -> String {
+fn badge_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Keep the lifecycle badge's 24-character budget without cutting a grapheme.
+fn lifecycle_label(text: &str) -> String {
     use unicode_segmentation::UnicodeSegmentation;
 
-    let mut flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut flat = badge_line(text);
+    if let Some((limit, _)) = flat.char_indices().nth(24) {
+        let end = flat
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .take_while(|&i| i <= limit)
+            .last()
+            .unwrap_or(0);
+        flat.truncate(end);
+        flat.push_str("...");
+    }
+    flat
+}
+
+fn task_label(text: &str, max_cells: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let mut flat = badge_line(text);
     let short = flat
         .grapheme_indices(true)
         .nth(24)
-        .filter(|(end, _)| max_cells.is_none_or(|cells| painted_cells(&flat[..*end]) + 3 <= cells));
+        .filter(|(end, _)| painted_cells(&flat[..*end]) + 3 <= max_cells);
     if let Some((end, _)) = short {
         flat.truncate(end);
         flat.push_str("...");
-    } else if let Some(cells) = max_cells.filter(|&cells| painted_cells(&flat) > cells) {
-        return truncate_to_width(&flat, cells);
+    } else if painted_cells(&flat) > max_cells {
+        return truncate_to_width(&flat, max_cells);
     }
     flat
 }
@@ -2003,7 +2024,7 @@ fn task_badge(
                     .as_deref()
                     .filter(|label| !label.trim().is_empty())
                     .unwrap_or(&task.task_id);
-                let text = badge_text(label, Some(label_cells - PREFIX.len()));
+                let text = task_label(label, label_cells - PREFIX.len());
                 if !text.is_empty() && text != "…" {
                     return Some(format!("{PREFIX}{text}"));
                 }
@@ -2024,7 +2045,7 @@ fn lifecycle_badges(t: &super::reducer::AcpTranscript, now: crate::time::Timesta
             let mut badge = "workflow".to_string();
             if let Some(p) = &run.progress {
                 if let Some(label) = p.label.as_deref().filter(|l| !l.is_empty()) {
-                    badge = format!("{badge} {}", badge_text(label, None));
+                    badge = format!("{badge} {}", lifecycle_label(label));
                 }
                 if let (Some(done), Some(total)) = (p.completed, p.total) {
                     badge = format!("{badge} {done}/{total}");
@@ -2038,13 +2059,13 @@ fn lifecycle_badges(t: &super::reducer::AcpTranscript, now: crate::time::Timesta
         let mins = ((w.at - now).whole_seconds() + 59) / 60;
         let mut badge = format!("wakeup in {mins}m");
         if let Some(reason) = w.reason.as_deref().filter(|r| !r.is_empty()) {
-            badge = format!("{badge}: {}", badge_text(reason, None));
+            badge = format!("{badge}: {}", lifecycle_label(reason));
         }
         badges.push(badge);
     }
     if let Some(m) = &t.armed_monitor {
         badges.push(match m.description.as_deref().filter(|d| !d.is_empty()) {
-            Some(d) => format!("monitor: {}", badge_text(d, None)),
+            Some(d) => format!("monitor: {}", lifecycle_label(d)),
             None => "monitor".to_string(),
         });
     }
@@ -3665,6 +3686,30 @@ mod tests {
             if task.is_empty() {
                 assert!(!row.contains("1 task"), "{width}: {row}");
             }
+        }
+    }
+
+    #[test]
+    fn passive_lifecycle_badges_keep_monitor_after_a_decomposed_wakeup_label() {
+        let mut state = test_state();
+        let accent = "e\u{301}";
+        let reason = accent.repeat(24);
+        state.transcript.armed_monitor =
+            Some(serde_json::from_value(serde_json::json!({})).unwrap());
+        for (prefix, clusters) in [("", 12), ("x", 11)] {
+            state.transcript.pending_wakeup = Some(crate::acp::state::PendingWakeup {
+                at: crate::time::Timestamp::now() + crate::time::Duration::minutes(10),
+                reason: Some(format!("{prefix}{reason}")),
+            });
+            let expected = format!(
+                "wakeup in 10m: {prefix}{}... · monitor",
+                accent.repeat(clusters)
+            );
+            let rows = render_rows(&state, 93, 20, false);
+            let row = rows.iter().find(|row| row.contains("wakeup in")).unwrap();
+            assert!(row.contains(&expected), "{row}");
+            assert!(row.contains("Enter view · wheel history"), "{row}");
+            assert!(!row.contains("1 task"), "{row}");
         }
     }
 
