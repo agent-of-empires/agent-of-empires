@@ -139,6 +139,11 @@ final class AppModel: ObservableObject {
         }
         loginItemState = loginItem.state
     }
+    
+    /// Refreshes the login-item state when the app becomes active.
+    func refreshLoginItemState() {
+        loginItemState = loginItem.state
+    }
 
     private func perform(_ action: @escaping @Sendable (DaemonController) throws -> (DaemonStatus, String?)) {
         guard let controller, !busy else { return }

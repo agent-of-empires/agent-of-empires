@@ -53,12 +53,30 @@ public struct SystemCommandRunner: CommandRunning {
             process.standardInput = FileHandle.nullDevice
             try process.run()
         }
-        let out = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let err = errPipe.fileHandleForReading.readDataToEndOfFile()
+        // Drain both streams concurrently so a child writing heavily to one
+        // stream cannot fill that pipe's buffer and block before the other
+        // stream is read to EOF.
+        let outRead = outPipe.fileHandleForReading
+        let errRead = errPipe.fileHandleForReading
+        var outData = Data()
+        var errData = Data()
+        let drainQueue = DispatchQueue.global()
+        let drainGroup = DispatchGroup()
+        drainGroup.enter()
+        drainQueue.async {
+            outData = outRead.readDataToEndOfFile()
+            drainGroup.leave()
+        }
+        drainGroup.enter()
+        drainQueue.async {
+            errData = errRead.readDataToEndOfFile()
+            drainGroup.leave()
+        }
         process.waitUntilExit()
+        drainGroup.wait()
         return CommandResult(
-            stdout: String(decoding: out, as: UTF8.self),
-            stderr: String(decoding: err, as: UTF8.self),
+            stdout: String(decoding: outData, as: UTF8.self),
+            stderr: String(decoding: errData, as: UTF8.self),
             exitCode: process.terminationStatus
         )
     }
@@ -110,6 +128,7 @@ public final class DaemonController: @unchecked Sendable {
     private let vault: PassphraseVault
     private let runner: CommandRunning
     private let environment: [String: String]
+    private let startLock = NSLock()
 
     public init(
         binary: URL,
@@ -144,20 +163,26 @@ public final class DaemonController: @unchecked Sendable {
 
     /// Starts the Daemon, or attaches to one that is already running.
     public func start(tailnet: Bool) throws -> DaemonStatus {
-        let current = try status()
-        if current.running {
-            return current
+        // Hold a lock so the status check and launch below cannot be split by a
+        // concurrent start/stop from another client: if a Daemon appears between
+        // the check and the launch we must attach to it rather than sending
+        // explicit authentication settings to it.
+        try startLock.withLock {
+            let current = try status()
+            if current.running {
+                return current
+            }
+            let passphrase = try vault.passphrase()
+            let result = try run(DaemonLaunch.arguments(tailnet: tailnet), stdin: passphrase + "\n")
+            guard result.exitCode == 0 else {
+                throw DaemonControllerError.startFailed(detail: Self.detail(result))
+            }
+            let started = try status()
+            guard started.running else {
+                throw DaemonControllerError.startFailed(detail: Self.detail(result))
+            }
+            return started
         }
-        let passphrase = try vault.passphrase()
-        let result = try run(DaemonLaunch.arguments(tailnet: tailnet), stdin: passphrase + "\n")
-        guard result.exitCode == 0 else {
-            throw DaemonControllerError.startFailed(detail: Self.detail(result))
-        }
-        let started = try status()
-        guard started.running else {
-            throw DaemonControllerError.startFailed(detail: Self.detail(result))
-        }
-        return started
     }
 
     public func stop() throws {

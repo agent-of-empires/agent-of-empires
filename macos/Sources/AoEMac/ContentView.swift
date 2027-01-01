@@ -17,6 +17,11 @@ struct ContentView: View {
         }
         .frame(minWidth: 560, minHeight: 420)
         .onAppear { model.startMonitoring() }
+        .onReceive(
+            NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+        ) { _ in
+            model.refreshLoginItemState()
+        }
         .onDisappear { model.stopMonitoring() }
     }
 
@@ -57,6 +62,17 @@ struct ContentView: View {
                     }
                     row("Mode", modeLabel)
                     row("Address", model.status.primaryURL ?? "Not published")
+                }
+            }
+
+            if !model.status.warnings.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(model.status.warnings, id: \.self) { warning in
+                        Text(warning)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                    }
                 }
             }
 
