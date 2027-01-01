@@ -71,7 +71,7 @@ final class BinaryUpgradeTests: XCTestCase {
             switch invocation.arguments {
             case ["serve", "--status"]:
                 return running
-            case ["list", "--json", "--all"]:
+            case ["list", "--json", "--all", "--state=live"]:
                 return CommandResult(
                     stdout: #"[{"title":"one","state":"live","status":"idle"}]"#,
                     stderr: "",
@@ -90,6 +90,9 @@ final class BinaryUpgradeTests: XCTestCase {
         XCTAssertFalse(attached.ownedByApp)
         XCTAssertTrue(attached.status.running)
         XCTAssertTrue(try controller.isIdle())
+        XCTAssertTrue(runner.invocations.contains {
+            $0.arguments == ["list", "--json", "--all", "--state=live"]
+        })
 
         let startRunner = FakeRunner()
         var statusCalls = 0
@@ -100,7 +103,7 @@ final class BinaryUpgradeTests: XCTestCase {
                     ? CommandResult(stdout: "", stderr: "Daemon: not running", exitCode: 1)
                     : running
             }
-            if invocation.arguments == ["list", "--json", "--all"] {
+            if invocation.arguments == ["list", "--json", "--all", "--state=live"] {
                 return CommandResult(
                     stdout: #"[{"title":"one","state":"live","status":"running"}]"#,
                     stderr: "",
@@ -117,5 +120,49 @@ final class BinaryUpgradeTests: XCTestCase {
         let started = try starting.startOrAttach(tailnet: false)
         XCTAssertTrue(started.ownedByApp)
         XCTAssertFalse(try starting.isIdle())
+    }
+
+    func testAnOlderCliAttachesButRefusesAnOwnedStartOrRestart() throws {
+        let binary = URL(fileURLWithPath: "/usr/local/bin/aoe")
+        let running = CommandResult(
+            stdout: "Daemon: running (PID 77)\nMode:   local\nURL:    http://127.0.0.1:8080\n",
+            stderr: "",
+            exitCode: 0
+        )
+        let attachedRunner = FakeRunner()
+        attachedRunner.supportsLifecycleCapabilities = false
+        attachedRunner.handler = { invocation in
+            if invocation.arguments == ["serve", "--status"] { return running }
+            return CommandResult(stdout: "", stderr: "", exitCode: 0)
+        }
+        let attachedController = DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: attachedRunner
+        )
+        let attached = try attachedController.startOrAttach(tailnet: false)
+        XCTAssertFalse(attached.ownedByApp)
+        XCTAssertThrowsError(try attachedController.restart(tailnet: false, expectedPid: 77)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("older"), error.localizedDescription)
+        }
+
+        let stoppedRunner = FakeRunner()
+        stoppedRunner.supportsLifecycleCapabilities = false
+        stoppedRunner.handler = { invocation in
+            if invocation.arguments == ["serve", "--status"] {
+                return CommandResult(stdout: "", stderr: "Daemon: not running", exitCode: 1)
+            }
+            return CommandResult(stdout: "", stderr: "", exitCode: 0)
+        }
+        let stoppedController = DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: stoppedRunner
+        )
+        XCTAssertThrowsError(try stoppedController.startOrAttach(tailnet: false)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("Update aoe"), error.localizedDescription)
+        }
+        XCTAssertFalse(stoppedRunner.invocations.contains { $0.arguments.contains("--launch-report") })
+        XCTAssertFalse(stoppedRunner.invocations.contains { $0.arguments == ["serve", "--stop"] })
     }
 }

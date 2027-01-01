@@ -180,6 +180,7 @@ public enum DaemonControllerError: Error, LocalizedError {
     case restartFailed(detail: String)
     case daemonChanged
     case statusUnavailable(detail: String)
+    case cliTooOld
     case commandFailed(program: String, detail: String)
 
     public var errorDescription: String? {
@@ -202,6 +203,8 @@ public enum DaemonControllerError: Error, LocalizedError {
             return detail.isEmpty
                 ? "Could not read whether the Daemon is running."
                 : "Could not read whether the Daemon is running. \(detail)"
+        case .cliTooOld:
+            return "This aoe program is older than the app and cannot start or restart a Daemon for it. Update aoe, or start the Daemon with `aoe serve`."
         case .commandFailed(let program, let detail):
             return detail.isEmpty
                 ? "Could not run \(program)."
@@ -297,6 +300,9 @@ public final class DaemonController: @unchecked Sendable {
         if current.running {
             return DaemonStart(status: current, ownedByApp: false)
         }
+        guard supportsLifecycleControl() else {
+            throw DaemonControllerError.cliTooOld
+        }
         let passphrase = try vault.passphrase()
         let reportURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("aoe-launch-\(UUID().uuidString).json")
@@ -342,7 +348,7 @@ public final class DaemonController: @unchecked Sendable {
     /// True when every live session in every profile reports a quiet runtime
     /// status. An unreadable or incomplete answer is not idle.
     public func isIdle() throws -> Bool {
-        let result = try run(["list", "--json", "--all"], stdin: nil)
+        let result = try run(["list", "--json", "--all", "--state=live"], stdin: nil)
         guard result.exitCode == 0 else { return false }
         return SessionIdleParser.isIdle(json: result.stdout)
     }
@@ -361,6 +367,9 @@ public final class DaemonController: @unchecked Sendable {
             if let expectedPid, current.pid != expectedPid {
                 throw DaemonControllerError.daemonChanged
             }
+            if expectedPid != nil, !supportsLifecycleControl() {
+                throw DaemonControllerError.cliTooOld
+            }
             var arguments = ["serve", "--stop"]
             if let expectedPid {
                 arguments.append(contentsOf: ["--expected-pid", String(expectedPid)])
@@ -374,6 +383,22 @@ public final class DaemonController: @unchecked Sendable {
                 throw DaemonControllerError.stopFailed(detail: detail)
             }
         }
+    }
+
+    /// Whether the selected CLI writes launch receipts and checks an expected
+    /// PID. An older CLI rejects the hidden probe and the app refuses to own a
+    /// Daemon it cannot bind; attaching to a running Daemon stays allowed.
+    private func supportsLifecycleControl() -> Bool {
+        guard let result = try? run(["serve", "--lifecycle-capabilities"], stdin: nil),
+              result.exitCode == 0,
+              let data = result.stdout.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["launch_report"] as? Bool == true,
+              object["expected_pid"] as? Bool == true
+        else {
+            return false
+        }
+        return true
     }
 
     /// Whether a login service owns the Daemon lifecycle for this build. An
@@ -402,6 +427,9 @@ public final class DaemonController: @unchecked Sendable {
         }
         if current.pid != expectedPid {
             throw DaemonControllerError.daemonChanged
+        }
+        guard supportsLifecycleControl() else {
+            throw DaemonControllerError.cliTooOld
         }
         let reportURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("aoe-restart-\(UUID().uuidString).json")

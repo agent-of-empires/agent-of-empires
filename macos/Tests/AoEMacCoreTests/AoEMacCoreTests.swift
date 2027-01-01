@@ -30,6 +30,7 @@ final class FakeRunner: CommandRunning, @unchecked Sendable {
 
     private(set) var invocations: [Invocation] = []
     private(set) var deadlines: [TimeInterval] = []
+    var supportsLifecycleCapabilities = true
     var handler: (Invocation) throws -> CommandResult = { _ in
         CommandResult(stdout: "", stderr: "", exitCode: 0)
     }
@@ -47,6 +48,20 @@ final class FakeRunner: CommandRunning, @unchecked Sendable {
             environment: environment
         )
         invocations.append(invocation)
+        if arguments == ["serve", "--lifecycle-capabilities"] {
+            if supportsLifecycleCapabilities {
+                return CommandResult(
+                    stdout: #"{"launch_report":true,"expected_pid":true}"#,
+                    stderr: "",
+                    exitCode: 0
+                )
+            }
+            return CommandResult(
+                stdout: "",
+                stderr: "error: unexpected argument '--lifecycle-capabilities' found\n",
+                exitCode: 2
+            )
+        }
         let result = try handler(invocation)
         if result.exitCode == 0,
            let index = arguments.firstIndex(of: "--launch-report"),
@@ -146,7 +161,8 @@ final class DaemonControllerTests: XCTestCase {
         XCTAssertEqual(status.pid, 77)
 
         let start = try XCTUnwrap(runner.invocations.first(where: { $0.arguments.contains("serve")
-            && $0.arguments != ["serve", "--status"] }))
+            && $0.arguments != ["serve", "--status"]
+            && $0.arguments != ["serve", "--lifecycle-capabilities"] }))
         XCTAssertEqual(start.executable, binary)
         XCTAssertEqual(
             Array(start.arguments.prefix(7)),

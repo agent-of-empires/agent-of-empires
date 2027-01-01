@@ -165,9 +165,9 @@ public final class AppModel: ObservableObject {
     }
 
     public func startDaemon() {
-        let tailnet = Tailscale.isUsable()
         let markerURL = markerURL
         perform { controller in
+            let tailnet = Tailscale.isUsable()
             let start = try controller.startOrAttach(tailnet: tailnet)
             let version = try? controller.version()
             var owned = start.ownedByApp
@@ -209,7 +209,6 @@ public final class AppModel: ObservableObject {
     }
 
     private func restartOwnedDaemon() {
-        let tailnet = Tailscale.isUsable()
         let markerURL = markerURL
         let expectedPid: Int?
         if status.running {
@@ -222,6 +221,7 @@ public final class AppModel: ObservableObject {
             expectedPid = nil
         }
         perform { controller in
+            let tailnet = Tailscale.isUsable()
             let start = try controller.restart(tailnet: tailnet, expectedPid: expectedPid)
             let version = try? controller.version()
             var owned = start.ownedByApp

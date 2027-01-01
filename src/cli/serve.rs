@@ -266,6 +266,10 @@ pub struct ServeArgs {
     #[arg(long = "expected-pid", value_name = "PID", hide = true)]
     pub expected_pid: Option<u32>,
 
+    /// Internal: print the lifecycle control flags this build supports as JSON and exit.
+    #[arg(long, hide = true)]
+    pub lifecycle_capabilities: bool,
+
     /// Preserve missing defaults only during automatic read acquisition.
     #[arg(long, hide = true, requires = "daemon_child")]
     pub read_acquisition: bool,
@@ -924,6 +928,7 @@ fn to_serve_args(launch: &ServeLaunch, passphrase: Option<String>) -> ServeArgs 
         attach_if_running: false,
         launch_report: None,
         expected_pid: None,
+        lifecycle_capabilities: false,
         read_acquisition: false,
         restart: false,
         rollback: false,
@@ -1329,6 +1334,16 @@ fn remove_serve_file(path: &std::path::Path) -> Result<()> {
     }
 }
 
+/// The control flags a lifecycle manager needs. Older CLIs reject the probe
+/// with an unknown-argument error, so callers can refuse before they launch.
+fn print_lifecycle_capabilities() -> Result<()> {
+    println!(
+        "{}",
+        serde_json::json!({"launch_report": true, "expected_pid": true})
+    );
+    Ok(())
+}
+
 /// Deletes the serve state only while `serve.pid` still names `expected_pid`.
 /// Returns whether it did.
 fn clear_serve_state(expected_pid: i32) -> Result<bool> {
@@ -1530,7 +1545,9 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
 
 /// Dispatch lifecycle controls before startup migrations and profile validation.
 pub async fn run_control(args: &ServeArgs) -> Option<Result<()>> {
-    if args.stop {
+    if args.lifecycle_capabilities {
+        Some(print_lifecycle_capabilities())
+    } else if args.stop {
         Some(stop_daemon_with(args.expected_pid).await)
     } else if args.status {
         Some(print_status().await)
@@ -3868,6 +3885,18 @@ pub fn cached_serve_mode_label() -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn lifecycle_capabilities_probe_is_handled_before_any_startup() {
+        use clap::Parser;
+        let cli =
+            crate::cli::Cli::try_parse_from(["aoe", "serve", "--lifecycle-capabilities"]).unwrap();
+        let Some(crate::cli::Commands::Serve(args)) = cli.command else {
+            panic!("not serve");
+        };
+        assert!(args.lifecycle_capabilities);
+        assert!(matches!(super::run_control(&args).await, Some(Ok(()))));
+    }
+
     #[test]
     #[serial_test::serial]
     fn only_a_hosting_process_takes_the_secrets_out_of_the_environment() {
