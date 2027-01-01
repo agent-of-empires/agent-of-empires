@@ -598,6 +598,8 @@ export function SessionWizard({
   };
   // A served Profile whose defaults failed to load over another's: Launch would send the other's.
   const [defaultsFailed, setDefaultsFailed] = useState<string | null>(null);
+  // A retry after the first load failed, rerun without resetting the form's edits.
+  const [defaultsReload, setDefaultsReload] = useState(0);
   const defaultsReady = defaultsProfile !== null && defaultsProfile === (state.data.profile || servedProfile);
   const defaultsGeneration = useRef(0);
   const overridesFor = useRef<string | null>(null);
@@ -841,7 +843,7 @@ export function SessionWizard({
         // Without settings, the form's own first values or this Profile's earlier ones can launch, not another's.
         const ready = loaded || (!resetDefaults && [null, effectiveProfile].includes(defaultsFor.current));
         if (ready) markDefaults(effectiveProfile);
-        setDefaultsFailed(ready ? null : effectiveProfile);
+        setDefaultsFailed(loaded ? null : effectiveProfile);
       });
     return () => {
       if (generation !== generations.current) return;
@@ -850,7 +852,7 @@ export function SessionWizard({
       setDefaultsProfile(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [servedProfile]);
+  }, [servedProfile, defaultsReload]);
 
   // Only a definitive probe answer applies; a failed probe (null) keeps the optimistic default.
   const probePath = state.data.scratch ? "" : state.data.path;
@@ -1791,7 +1793,15 @@ export function SessionWizard({
     (!!defaultsFailed && defaultsFailed === (d.profile || servedProfile));
   // The title-only form has no Profile row to retry from.
   const retryDefaults = nameOnly && !defaultsReady && !!defaultsFailed && defaultsFailed === servedProfile;
+  // The first load failed, yet the form's own values let Launch run without the settings.
+  const settingsUnread =
+    !!defaultsFailed && defaultsReady && defaultsFailed === (d.profile || servedProfile);
   const retryServed = !d.profile && ((!nameOnly && !servedProfile) || servedProfileCheck === "failed");
+  const retryDefaultsAction = () => {
+    if (retryServed) void retryServedProfile();
+    else if (retryDefaults) void handleProfileChange("");
+    else setDefaultsReload((n) => n + 1);
+  };
   const serverDefault = servedProfile ? `Server default (${servedProfile})` : "Server default";
   const foldedSummary = [
     d.extraRepoPaths.length > 0 && "extra repos",
@@ -2161,7 +2171,7 @@ export function SessionWizard({
         end={<CloseButton buttonRef={closeRef} onClick={onClose} />}
       />
       <div data-wizard-scroll className={DIALOG_BODY}>
-        {(retryServed || retryDefaults) && (
+        {(retryServed || retryDefaults || settingsUnread) && (
           <div
             role="alert"
             className="mb-4 rounded-lg border border-status-warning/40 bg-status-warning/5 px-3 py-2 text-[15px] md:text-sm text-text-secondary"
@@ -2175,9 +2185,9 @@ export function SessionWizard({
               disabled={
                 retryServed
                   ? resolvingServedProfile || !onRetryServedProfile
-                  : profileSwitching || servedProfileCheck === "checking"
+                  : retryDefaults && (profileSwitching || servedProfileCheck === "checking")
               }
-              onClick={() => void (retryServed ? retryServedProfile() : handleProfileChange(""))}
+              onClick={retryDefaultsAction}
               className={`${BUTTON_INLINE} ml-2`}
             >
               {retryServed ? "Retry server profile" : "Retry defaults"}

@@ -2480,7 +2480,18 @@ pub(crate) async fn create_session_with(
     if (body.view == Some(crate::session::View::Structured) && !implicit_view) || importing {
         let missing = missing_structured_adapter(&body, validation_profile, &body.tool).await;
         if let Some(miss) = missing {
-            return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", miss.message);
+            let explicit_agent = body
+                .agent_name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty());
+            // An import reports its own refusal for an agent that cannot run Structured view.
+            // An explicit worker request falls back for a terminal tool only when it names no
+            // worker agent; everything else is refused before anything is stored.
+            let falls_back =
+                !importing && miss.not_capable && !explicit_agent && miss.has_terminal_command;
+            if !falls_back && !(importing && miss.not_capable) {
+                return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", miss.message);
+            }
         }
     }
 

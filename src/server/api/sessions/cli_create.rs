@@ -208,25 +208,23 @@ fn retired_agent_refusal(name: &str) -> anyhow::Error {
     )
 }
 
-/// Whether the resolved config defines a custom tool under the retired name.
-/// Such a choice stays valid for terminal and structured launches.
-pub(crate) fn custom_agent_named_retired(config: &crate::session::Config) -> bool {
+/// Whether `name` is a configured exact identity: a custom agent with a
+/// command, a valid `[session.agent_acp_cmd]` adapter, or a detected base.
+fn configured_agent_name(config: &crate::session::Config, name: &str) -> bool {
     let named = |command: &String| !command.trim().is_empty();
-    config
-        .session
-        .custom_agents
-        .get(crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
-        .is_some_and(named)
+    config.session.custom_agents.get(name).is_some_and(named)
         || config
             .session
             .agent_acp_cmd
-            .get(crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
-            .is_some_and(named)
-        || config
-            .session
-            .agent_detect_as
-            .get(crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
-            .is_some_and(named)
+            .get(name)
+            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok())
+        || config.session.agent_detect_as.get(name).is_some_and(named)
+}
+
+/// Whether the resolved config defines a custom tool under the retired name.
+/// Such a choice stays valid for terminal and structured launches.
+pub(crate) fn custom_agent_named_retired(config: &crate::session::Config) -> bool {
+    configured_agent_name(config, crate::acp::agent_registry::RETIRED_BUNDLED_AGENT)
 }
 
 /// Whether `command` launches the retired bundled agent, by its program's
@@ -282,23 +280,15 @@ pub(crate) fn resolve_offer_tool(
     };
     let explicit = explicit_tool.trim();
     if !explicit.is_empty() {
-        let configured_custom = config
-            .session
-            .custom_agents
-            .get(explicit)
-            .is_some_and(|command| !command.trim().is_empty());
-        if explicit == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT && !configured_custom {
+        if explicit == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT
+            && !configured_agent_name(config, explicit)
+        {
             return match plugin_tool(explicit) {
                 Ok(tool) => Ok(tool),
                 Err(_) => Err(retired_agent_refusal(explicit)),
             };
         }
-        let configured_acp_only = config
-            .session
-            .agent_acp_cmd
-            .get(explicit)
-            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(explicit, cmd).is_ok());
-        let resolved = if configured_custom || configured_acp_only {
+        let resolved = if configured_agent_name(config, explicit) {
             explicit.to_owned()
         } else if let Some(tool) = normalize_tool(explicit) {
             tool
@@ -325,8 +315,8 @@ pub(crate) fn resolve_offer_tool(
             Err(crate::agents::DefaultToolError::NoneAvailable(error)) => return Err(error),
         },
     };
-    if !config.session.custom_agents.contains_key(&resolved)
-        && resolved.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT
+    if resolved.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT
+        && !configured_agent_name(config, resolved.trim())
     {
         return match plugin_name(&resolved) {
             Ok(tool) => Ok(tool),
@@ -541,7 +531,7 @@ fn resolve_host_creation(
             ""
         };
         let message = if name.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT
-            && !config.session.custom_agents.contains_key(name)
+            && !configured_agent_name(&config, name.trim())
         {
             format!(
                 "the bundled agent '{}' was retired; pick another agent{fix}",
@@ -592,19 +582,14 @@ fn resolve_host_creation(
             .is_some_and(|configured| !configured.trim().is_empty())
         {
             body.tool = command.trim().to_owned();
+        } else if configured_agent_name(&config, command.trim()) {
+            body.tool = command.trim().to_owned();
         } else if is_retired_agent_command(command) {
             body.tool = match plugin_tool(command) {
                 Ok(tool) => tool,
                 Err(Some(held)) => return Err(anyhow::Error::new(AgentUnavailable(held))),
                 Err(None) => return Err(retired_agent_refusal(command)),
             };
-        } else if config
-            .session
-            .agent_acp_cmd
-            .get(command.trim())
-            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(command.trim(), cmd).is_ok())
-        {
-            body.tool = command.trim().to_owned();
         } else {
             body.tool = match normalize_tool(command) {
                 Some(tool) => tool,
@@ -650,19 +635,14 @@ fn resolve_host_creation(
                 );
             }
             body.tool = name.to_owned();
+        } else if configured_agent_name(&config, name) {
+            body.tool = name.to_owned();
         } else if name == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
             body.tool = match plugin_tool(name) {
                 Ok(tool) => tool,
                 Err(Some(held)) => return Err(anyhow::Error::new(AgentUnavailable(held))),
                 Err(None) => return Err(retired_agent_refusal(name)),
             };
-        } else if config
-            .session
-            .agent_acp_cmd
-            .get(name)
-            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok())
-        {
-            body.tool = name.to_owned();
         } else if let Some(tool) = normalize_tool(name) {
             body.tool = tool;
         } else {
@@ -1068,6 +1048,45 @@ provider_versions = ["^18"]
                 .expect("retired command is refused");
             assert!(err.to_string().contains("retired"), "{command}: {err}");
         }
+    }
+
+    /// A valid exact ACP identity named like the retired bundled agent stays
+    /// selectable on the offer, `--tool` and `--cmd` paths; a name with no
+    /// configured identity is still refused.
+    #[test]
+    #[serial_test::serial]
+    fn a_configured_retired_name_is_kept_on_every_tool_path() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        crate::session::update_config(|config| {
+            config
+                .session
+                .agent_acp_cmd
+                .insert("aoe-agent".into(), "my-acp --stdio".into());
+        })
+        .unwrap();
+        let config =
+            crate::session::config::repo_config::resolve_config_with_repo("default", home.path())
+                .unwrap();
+        assert_eq!(
+            resolve_offer_tool("aoe-agent", None, &config).unwrap(),
+            "aoe-agent"
+        );
+        let body: CreateSessionBody =
+            serde_json::from_value(serde_json::json!({ "path": home.path(), "tool": "aoe-agent" }))
+                .unwrap();
+        let (resolved, _) = resolve_host_creation(body, Default::default(), None, None, "default")
+            .expect("exact ACP identity resolves");
+        assert_eq!(resolved.tool, "aoe-agent");
+        let command_body: CreateSessionBody =
+            serde_json::from_value(serde_json::json!({ "path": home.path(), "tool": "" })).unwrap();
+        let options = crate::daemon::CliCreationOptions {
+            command: Some("aoe-agent".into()),
+            ..Default::default()
+        };
+        let (resolved, _) = resolve_host_creation(command_body, options, None, None, "default")
+            .expect("exact ACP command resolves");
+        assert_eq!(resolved.tool, "aoe-agent");
     }
 
     /// An exact ACP-only tool name must not be matched as a substring of a built-in agent name.

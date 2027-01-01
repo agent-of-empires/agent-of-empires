@@ -2564,6 +2564,18 @@ describe("SessionWizard First message", () => {
     expect(field()?.value).toBe("fix the test");
   });
 
+  it("retries an initial settings failure without losing First message or edits", async () => {
+    vi.mocked(fetchSettings).mockRejectedValueOnce(new Error("offline"));
+    renderWizard();
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+    fireEvent.click(screen.getByRole("switch", { name: "Create a worktree" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry defaults" }));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ initial_prompt: "fix the test", worktree_enabled: true });
+  });
+
   it("preserves the displayed runtime for an empty First message when the settings cannot confirm it", async () => {
     const ownPi = agent("own-pi", { kind: "custom", always_yolo: true, acp_always_yolo: false });
     vi.mocked(fetchProfileAgents).mockResolvedValue([ownPi]);
