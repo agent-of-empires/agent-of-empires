@@ -217,10 +217,6 @@ fn install_with(
             )
         }
     };
-    // The daemon arguments follow the profile that is default now, not the
-    // recorded name.
-    let runs_as_default = profile == default_profile;
-
     match classify_unit(backend, &unit_path)? {
         UnitEntry::Unmanaged if !args.adopt => bail!(
             "Refusing to replace {}: it was not created by `aoe service install`. Remove it or pass --adopt to replace it.",
@@ -256,13 +252,13 @@ fn install_with(
         namespace,
         profile: profile.to_string(),
         is_default_profile,
-        runs_as_default,
         binary: binary.clone(),
         home: paths.home.clone(),
         log_path: paths.app_dir.join(SERVICE_LOG),
         path_env: paths.path_env.clone(),
         xdg_config_home: paths.xdg_config_home.clone(),
     };
+    backend.check_job_origin(&name, &unit_path, args.adopt)?;
     let rendered = backend.render(&definition);
     write_atomic(&unit_path, rendered.as_bytes())?;
     let record = ServiceRecord {
@@ -286,7 +282,7 @@ fn install_with(
         println!("Not started (--no-start). Run `aoe service install` again or start it with your service manager.");
         return Ok(());
     }
-    backend.load(&name, &unit_path)?;
+    backend.load(&name, &unit_path, args.adopt)?;
     println!("Started the aoe daemon as a login service. Check it with `aoe service status`.");
     Ok(())
 }
@@ -326,7 +322,7 @@ fn uninstall_with(
     // attempt to stop the managed job so uninstall does not leave a
     // running Daemon. If the job cannot be stopped, retain the record
     // and report the issue.
-    backend.stop_and_disable(&identity.name)?;
+    backend.stop_and_disable(&identity.name, &identity.unit_path, args.adopt)?;
     if !matches!(
         classify_unit(backend, &identity.unit_path)?,
         UnitEntry::Absent
@@ -529,6 +525,19 @@ fn ensure_install_profile(app_dir: &Path, profile: &str) -> Result<()> {
     );
 }
 
+/// Whether a managed login service is installed for this build namespace.
+/// Clients must not start an unmanaged Daemon while the service manager owns
+/// the lifecycle.
+pub(crate) fn service_installed() -> bool {
+    let Ok(paths) = ServicePaths::from_env() else {
+        return false;
+    };
+    let Ok(backend) = backend() else {
+        return false;
+    };
+    load_record(&paths.record_path(), &*backend, paths.namespace).is_some()
+}
+
 fn load_record(
     path: &Path,
     backend: &dyn ServiceBackend,
@@ -687,7 +696,11 @@ mod tests {
             self.marker
         }
 
-        fn load(&self, name: &str, _unit_path: &Path) -> Result<()> {
+        fn check_job_origin(&self, _name: &str, _unit_path: &Path, _adopt: bool) -> Result<()> {
+            Ok(())
+        }
+
+        fn load(&self, name: &str, _unit_path: &Path, _adopt: bool) -> Result<()> {
             self.loads.borrow_mut().push(name.to_string());
             if self.load_fails.get() {
                 bail!("load failed");
@@ -696,7 +709,7 @@ mod tests {
             Ok(())
         }
 
-        fn stop_and_disable(&self, name: &str) -> Result<()> {
+        fn stop_and_disable(&self, name: &str, _unit_path: &Path, _adopt: bool) -> Result<()> {
             self.stops.borrow_mut().push(name.to_string());
             if self.stop_fails.get() {
                 bail!("stop failed");
@@ -1009,15 +1022,19 @@ mod tests {
         // the "main" service.
         let status = status_with(&backend, &paths, "work", "work").unwrap();
         assert!(!status.installed);
+        assert!(!status.active);
         assert!(backend.stops.borrow().is_empty());
-        // The recorded identity for "main" survives the default change.
-        let main_status = status_with(&backend, &paths, "main", "work").unwrap();
-        assert!(main_status.installed);
         // Uninstall for "work" must not touch the "main" record or stop it.
         let removed = uninstall_with(&backend, &paths, "work", "work", &uninstall_args()).unwrap();
         assert!(!removed);
-        assert!(main_status.installed);
         assert!(backend.stops.borrow().is_empty());
+        let main_status = status_with(&backend, &paths, "main", "work").unwrap();
+        assert!(main_status.installed && main_status.active);
+        assert!(paths
+            .home
+            .join("fake-units/fake-release-default.unit")
+            .exists());
+        assert!(load_record(&paths.record_path(), &backend, BuildNamespace::Release).is_some());
     }
 
     #[test]

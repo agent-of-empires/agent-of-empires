@@ -253,6 +253,11 @@ pub struct ServeArgs {
     #[arg(long, hide = true)]
     pub daemon_child: bool,
 
+    /// Exit successfully when a Daemon is already running instead of changing
+    /// its settings or restarting it; otherwise start with the given options.
+    #[arg(long, hide = true, conflicts_with_all = ["stop", "status", "restart", "rollback", "daemon_child"])]
+    pub attach_if_running: bool,
+
     /// Preserve missing defaults only during automatic read acquisition.
     #[arg(long, hide = true, requires = "daemon_child")]
     pub read_acquisition: bool,
@@ -774,6 +779,9 @@ pub async fn lock_for_startup(
     };
     let status = tokio::task::spawn_blocking(daemon_status).await?;
     if let DaemonStatus::Verified(pid) = status {
+        if args.attach_if_running && pid != std::process::id() {
+            return Ok(None);
+        }
         if pid != std::process::id() && announce && args.requests_serve_settings() {
             if transaction.try_lifetime()?.is_some() {
                 return Err(serve_settings_unsupported());
@@ -895,6 +903,7 @@ fn to_serve_args(launch: &ServeLaunch, passphrase: Option<String>) -> ServeArgs 
         passphrase_stdin: false,
         no_open: false,
         daemon_child: false,
+        attach_if_running: false,
         read_acquisition: false,
         restart: false,
         rollback: false,
@@ -1787,12 +1796,37 @@ fn web_start_guard_skips_core_and_lifecycle_commands() {
 #[error("Local daemon autostart is disabled; start one with `aoe serve --core-only`")]
 pub(crate) struct LocalAutostartDisabled;
 
+async fn wait_for_service_daemon() -> Result<u32> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match daemon_status() {
+            DaemonStatus::Verified(pid) => return Ok(pid),
+            DaemonStatus::Unverified => {
+                bail!("Cannot verify the existing daemon; refusing local runtime startup")
+            }
+            DaemonStatus::Absent => {
+                if tokio::time::Instant::now() >= deadline {
+                    bail!(
+                        "The aoe login service is installed, so aoe did not start a separate Daemon. \
+                         Its Daemon is not running; check `aoe service status` and `aoe logs`."
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
 /// `None` selects read acquisition; `Some` preserves native profile admission.
 pub(crate) async fn ensure_local_daemon(
     native_profile: Option<&str>,
     allow_start: bool,
 ) -> Result<(crate::daemon::DaemonEndpoint, Option<u32>)> {
     use clap::Parser;
+    let service_installed = crate::cli::service::service_installed();
+    if service_installed {
+        wait_for_service_daemon().await?;
+    }
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
     let existing = match daemon_status() {
         DaemonStatus::Verified(pid) => {
@@ -1806,6 +1840,12 @@ pub(crate) async fn ensure_local_daemon(
         }
         DaemonStatus::Unverified => {
             bail!("Cannot verify the existing daemon; refusing local runtime startup")
+        }
+        DaemonStatus::Absent if service_installed => {
+            bail!(
+                "The aoe login service is installed but its Daemon stopped before it could \
+                 answer. Check `aoe service status` and `aoe logs`."
+            )
         }
         DaemonStatus::Absent => None,
     };
