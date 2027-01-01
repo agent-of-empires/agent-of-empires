@@ -2880,6 +2880,7 @@ mod restored_shell_recovery {
             created_at: "2026-01-01T00:00:00Z".into(),
             origin_device: None,
             origin_plugin: None,
+            origin_plugin_turn: false,
             origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         });

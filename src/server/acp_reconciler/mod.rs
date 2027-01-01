@@ -5292,6 +5292,7 @@ mod tests {
                 None,
                 crate::server::session_service::QueueSender {
                     plugin: Some("cron".into()),
+                    plugin_turn: false,
                     session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },

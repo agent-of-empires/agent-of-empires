@@ -175,6 +175,7 @@ pub(crate) fn instance() -> Value {
             "id": "turn",
             "origin": "tui",
             "origin_session": "s",
+            "sender": { "kind": "plugin_message", "plugin_id": "p" },
         },
         "queued_prompts": [{
             "id": "q",
@@ -184,6 +185,7 @@ pub(crate) fn instance() -> Value {
             "created_at": when,
             "origin_device": "d",
             "origin_plugin": "p",
+            "origin_plugin_turn": true,
             "origin_session": "s",
             "origin": "cli",
         }],

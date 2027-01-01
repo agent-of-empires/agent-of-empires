@@ -84,6 +84,7 @@ fn test_row(id: String, seq: u64, text: String) -> QueuedPromptView {
             created_at: String::new(),
             origin_device: None,
             origin_plugin: None,
+            origin_plugin_turn: false,
             origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         },

@@ -472,6 +472,7 @@ pub(crate) async fn spawn_structured_session(
                 id: crate::session::PendingInitialTurn::fresh_id(),
                 origin: turn.origin,
                 origin_session: turn.origin_session,
+                sender: None,
             });
         instance.acp_mode_id = acp_mode_id;
         instance.callback_url = callback_url;

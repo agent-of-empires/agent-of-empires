@@ -1489,6 +1489,7 @@ mod queue_projection_tests {
                     created_at: crate::time::Timestamp::now().to_rfc3339(),
                     origin_device: None,
                     origin_plugin: None,
+                    origin_plugin_turn: false,
                     origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 });

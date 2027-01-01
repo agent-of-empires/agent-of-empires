@@ -1264,6 +1264,7 @@ async fn wake_prompt_frees_instance_lock_and_publishes_nothing_without_a_worker(
         id: String::new(),
         origin: crate::daemon::PromptOrigin::Unknown,
         origin_session: None,
+        sender: None,
     };
     state.instances.write().await[0].pending_initial_turn = Some(seeded.clone());
     seed_native_row(&state).await;
@@ -1838,6 +1839,7 @@ async fn no_revive_refuses_a_stopped_or_dormant_worker_without_side_effects() {
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
                 origin_session: None,
+                sender: None,
             });
         }
         seed_native_row(&state).await;
@@ -2665,6 +2667,7 @@ async fn sending_a_queued_plugin_row_now_keeps_its_stored_sender() {
                     crate::server::session_service::QueueSender {
                         session: None,
                         plugin: Some("cron".into()),
+                        plugin_turn: false,
                         origin: crate::daemon::PromptOrigin::Plugin,
                     },
                 )
@@ -2722,6 +2725,7 @@ async fn state_with_queued_plugin_row(id: &str, idle: bool) -> Arc<AppState> {
             None,
             crate::server::session_service::QueueSender {
                 plugin: Some("cron".into()),
+                plugin_turn: false,
                 session: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
@@ -2859,6 +2863,7 @@ async fn a_failed_repost_keeps_the_rows_attachment_bytes() {
                 blobs: &blobs,
                 origin_device: None,
                 origin_plugin: None,
+                origin_plugin_turn: false,
                 origin_session: None,
                 admission: QueueAdmission::Dispatch,
                 origin: crate::daemon::PromptOrigin::Unknown,
@@ -3085,6 +3090,7 @@ async fn send_now_behind_a_busy_agent_keeps_the_one_queued_row() {
                     crate::server::session_service::QueueSender {
                         session: None,
                         plugin: Some("cron".into()),
+                        plugin_turn: false,
                         origin: crate::daemon::PromptOrigin::Plugin,
                     },
                 )
@@ -3141,6 +3147,7 @@ async fn native_loss_and_legacy_refusal_precede_prompt_touch_queue_or_launch() {
                 id: crate::session::PendingInitialTurn::fresh_id(),
                 origin: crate::daemon::PromptOrigin::Unknown,
                 origin_session: None,
+                sender: None,
             });
         }
         seed_native_row(&state).await;
@@ -4453,6 +4460,7 @@ async fn sandbox_login_queue_keeps_http_prompt() {
         id: String::new(),
         origin: crate::daemon::PromptOrigin::Unknown,
         origin_session: None,
+        sender: None,
     });
     let shared = crate::session::test_support::sandbox_needing_login(app_dir.path(), &mut row);
     let selected = row.selected_acp_target().unwrap();
@@ -4838,6 +4846,7 @@ async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
             id: "older".into(),
             origin: crate::daemon::PromptOrigin::Unknown,
             origin_session: None,
+            sender: None,
         };
         state.instances.write().await[0].pending_initial_turn = Some(seeded);
         seed_native_row(&state).await;
@@ -5124,6 +5133,7 @@ async fn the_recorded_origin_is_server_derived() {
             None,
             crate::server::session_service::QueueSender {
                 plugin: None,
+                plugin_turn: false,
                 session: None,
                 origin: PromptOrigin::Dashboard,
             },
@@ -5550,6 +5560,7 @@ async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
                 origin_session: None,
+                sender: None,
             });
         seed_native_row(&state).await;
         if unreadable {
@@ -5637,6 +5648,7 @@ async fn a_prompt_whose_container_vanishes_before_the_send_is_queued() {
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
             origin_session: None,
+            sender: None,
         };
         state.instances.write().await[0].pending_initial_turn = Some(continuation.clone());
         seed_native_row(&state).await;

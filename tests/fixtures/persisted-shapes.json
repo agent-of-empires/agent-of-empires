@@ -963,6 +963,10 @@
         "id": "string",
         "origin": "string",
         "origin_session": "string",
+        "sender": {
+          "kind": "string",
+          "plugin_id": "string"
+        },
         "synthesized": "boolean",
         "text": "string"
       },
@@ -1026,6 +1030,7 @@
           "origin": "string",
           "origin_device": "string",
           "origin_plugin": "string",
+          "origin_plugin_turn": "boolean",
           "origin_session": "string",
           "seq": "number",
           "text": "string"

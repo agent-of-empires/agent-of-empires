@@ -154,6 +154,9 @@ pub struct EventMetadata {
     pub autonomous_rate_limit: Option<Arc<NativeAutonomousIdentity>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_idle_quota: Option<LegacyIdleQuota>,
+    /// Who a prompt AoE sent itself acts for, such as a rate-limit continuation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_sender: Option<crate::session::PendingTurnSender>,
 }
 
 impl EventMetadata {
@@ -176,6 +179,7 @@ impl EventMetadata {
             native_autonomous: None,
             autonomous_rate_limit: None,
             legacy_idle_quota: None,
+            continued_sender: None,
         }
     }
 
@@ -235,6 +239,7 @@ impl EventMetadata {
             && self.native_autonomous.is_none()
             && self.autonomous_rate_limit.is_none()
             && self.legacy_idle_quota.is_none()
+            && self.continued_sender.is_none()
             && !self.availability_denial
             && !self.host_action
     }
@@ -1991,6 +1996,7 @@ impl EventSender {
             native_autonomous: None,
             autonomous_rate_limit: None,
             legacy_idle_quota: None,
+            continued_sender: None,
         };
         sender.current_scope = Some(context);
         sender.constructor_scope = None;

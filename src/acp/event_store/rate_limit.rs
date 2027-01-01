@@ -8,7 +8,71 @@ use crate::acp::event_sender::{EventMetadata, EventScope};
 use crate::acp::state::{Event, NativeEventContext, RateLimitInfo, StartupCause};
 use crate::events;
 
-pub(crate) type InterruptedPrompt = (String, Vec<crate::daemon::PromptAttachmentRef>);
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterruptedPrompt {
+    pub text: String,
+    pub attachments: Vec<crate::daemon::PromptAttachmentRef>,
+    pub sender: Option<crate::session::PendingTurnSender>,
+}
+
+/// The recorded input at `seq` and who sent it: for a prompt AoE sent itself, who it acts for.
+fn recorded_prompt(
+    conn: &Connection,
+    session_id: &str,
+    seq: u64,
+) -> Result<ControlKnowledge<Option<InterruptedPrompt>>> {
+    use crate::daemon::PromptOrigin;
+    use crate::session::PendingTurnSender;
+    let (text, attachments, sender) = match control_event(conn, session_id, seq)? {
+        Some(Event::UserPromptSent {
+            text,
+            attachments,
+            origin_plugin,
+            origin_session,
+            origin,
+            ..
+        }) => {
+            let sender = match (origin_plugin, origin_session, origin) {
+                (Some(plugin_id), ..) => Some(PendingTurnSender::PluginMessage { plugin_id }),
+                (None, _, PromptOrigin::Plugin) => Some(PendingTurnSender::Plugin),
+                (None, Some(session_id), _) => Some(PendingTurnSender::Session { session_id }),
+                (None, None, PromptOrigin::Dashboard | PromptOrigin::Tui | PromptOrigin::Cli) => {
+                    Some(PendingTurnSender::User)
+                }
+                (None, None, PromptOrigin::Aoe) => continued_sender(conn, session_id, seq)?,
+                _ => None,
+            };
+            (text, attachments, sender)
+        }
+        Some(Event::UserDiffCommentsPrompt {
+            assembled_markdown, ..
+        }) => (
+            assembled_markdown,
+            Vec::new(),
+            Some(PendingTurnSender::User),
+        ),
+        None => return Ok(ControlKnowledge::Indeterminate),
+        _ => anyhow::bail!("interrupted prompt anchor does not identify an input"),
+    };
+    Ok(ControlKnowledge::Known(Some(InterruptedPrompt {
+        text,
+        attachments,
+        sender,
+    })))
+}
+
+fn continued_sender(
+    conn: &Connection,
+    session_id: &str,
+    seq: u64,
+) -> Result<Option<crate::session::PendingTurnSender>> {
+    let (scope, qualification): (i64, Option<String>) = conn.query_row(
+        "SELECT scope, qualification_json FROM acp_events WHERE session_id=?1 AND seq=?2",
+        params![session_id, i64::try_from(seq)?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(EventMetadata::decode_private(scope, qualification.as_deref())?.continued_sender)
+}
 
 pub const LEGACY_REPLAY_SKIPPED_NOTICE: &str = "legacy-quota-replay-skipped";
 pub(crate) const LEGACY_QUOTA_RESTART_STOP: &str = "restart_legacy_quota";
@@ -206,22 +270,13 @@ impl EventStore {
     pub fn rate_limited_turn_prompt(
         &self,
         session_id: &str,
-    ) -> Result<ControlKnowledge<Option<(String, Vec<crate::daemon::PromptAttachmentRef>)>>> {
+    ) -> Result<ControlKnowledge<Option<InterruptedPrompt>>> {
         self.with_control_snapshot(session_id, |conn, cursor| {
-            Ok(match cursor.projection.interrupted_prompt {
-                ControlKnowledge::Known(Some(seq)) => match control_event(conn, session_id, seq)? {
-                    Some(Event::UserPromptSent {
-                        text, attachments, ..
-                    }) => ControlKnowledge::Known(Some((text, attachments))),
-                    Some(Event::UserDiffCommentsPrompt {
-                        assembled_markdown, ..
-                    }) => ControlKnowledge::Known(Some((assembled_markdown, Vec::new()))),
-                    None => ControlKnowledge::Indeterminate,
-                    _ => anyhow::bail!("interrupted prompt anchor does not identify an input"),
-                },
-                ControlKnowledge::Known(None) => ControlKnowledge::Known(None),
-                ControlKnowledge::Indeterminate => ControlKnowledge::Indeterminate,
-            })
+            match cursor.projection.interrupted_prompt {
+                ControlKnowledge::Known(Some(seq)) => recorded_prompt(conn, session_id, seq),
+                ControlKnowledge::Known(None) => Ok(ControlKnowledge::Known(None)),
+                ControlKnowledge::Indeterminate => Ok(ControlKnowledge::Indeterminate),
+            }
         })
     }
 
@@ -310,15 +365,9 @@ impl EventStore {
                 return Ok(Known((None, false)));
             }
             let prompt = match prompt_seq {
-                Some(seq) => match control_event(conn, session_id, seq)? {
-                    Some(Event::UserPromptSent {
-                        text, attachments, ..
-                    }) => Some((text, attachments)),
-                    Some(Event::UserDiffCommentsPrompt {
-                        assembled_markdown, ..
-                    }) => Some((assembled_markdown, Vec::new())),
-                    None => return Ok(Indeterminate),
-                    _ => anyhow::bail!("interrupted prompt anchor does not identify an input"),
+                Some(seq) => match recorded_prompt(conn, session_id, seq)? {
+                    Known(prompt) => prompt,
+                    Indeterminate => return Ok(Indeterminate),
                 },
                 None => None,
             };
@@ -571,7 +620,14 @@ mod tests {
         };
         assert_eq!(
             read(3, origin.generation),
-            Known((Some(("old".into(), vec![])), false))
+            Known((
+                Some(InterruptedPrompt {
+                    text: "old".into(),
+                    attachments: vec![],
+                    sender: None,
+                }),
+                false
+            ))
         );
         assert_eq!(read(4, origin.generation), Indeterminate);
         assert_eq!(read(3, origin.generation + 1), Indeterminate);
@@ -784,10 +840,10 @@ mod tests {
                     stopped("rate_limited"),
                 ],
             );
-            assert_eq!(
-                store.rate_limited_turn_prompt("s").unwrap(),
-                Known(Some((text.to_owned(), attachments)))
-            );
+            let Known(Some(got)) = store.rate_limited_turn_prompt("s").unwrap() else {
+                panic!("expected Known(Some(_))");
+            };
+            assert_eq!((got.text, got.attachments), (text.to_owned(), attachments));
             assert_eq!(
                 store.rate_limit_interrupted_agent_turn("s").unwrap(),
                 Known(false)

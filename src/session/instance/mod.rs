@@ -295,6 +295,17 @@ impl FirstTurnHandoff {
     }
 }
 
+/// Who authored a [`PendingInitialTurn`], so draining a rate-limit continuation
+/// enforces plugin permissions only on plugin-sent prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingTurnSender {
+    User,
+    Plugin,
+    PluginMessage { plugin_id: String },
+    Session { session_id: String },
+}
+
 /// A turn queued for delivery once the (resumed) worker is live. See
 /// `Instance::pending_initial_turn`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -336,6 +347,10 @@ pub struct PendingInitialTurn {
     /// The session that created this one over MCP, recorded as the turn's sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_session: Option<String>,
+    /// Who authored the interrupted turn for a rate-limit continuation. `None` on
+    /// creation turns and older stored rows (which fail closed to the creating plugin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<PendingTurnSender>,
 }
 
 impl PendingInitialTurn {
@@ -375,6 +390,11 @@ impl PendingInitialTurn {
         self.synthesized && self.id.starts_with(Self::ACP_RESTART_PREFIX)
     }
 
+    pub fn with_sender(mut self, sender: Option<PendingTurnSender>) -> Self {
+        self.sender = sender;
+        self
+    }
+
     fn continuation_with_id(
         text: String,
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
@@ -390,6 +410,7 @@ impl PendingInitialTurn {
             id,
             origin,
             origin_session: None,
+            sender: None,
         }
     }
 
@@ -410,6 +431,7 @@ impl PendingInitialTurn {
             id: Self::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
             origin_session: None,
+            sender: None,
         }
     }
 
@@ -973,7 +995,7 @@ pub struct Instance {
     /// either the initial prompt from session create (#2897), or a
     /// rate-limit resume continuation replaying an interrupted prompt
     /// (#3028). Written in the same `Storage::update` that creates the row
-    /// (create case) or by `SessionService::set_pending_initial_turn`
+    /// (create case) or by `SessionService::set_pending_initial_turn_with_sender`
     /// (continuation case), so the write and its first turn are accepted
     /// atomically; the session service drains it once the ACP worker is live
     /// (create fast path, and the reconciler tick after a crash or restart)

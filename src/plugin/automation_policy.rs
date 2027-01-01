@@ -70,26 +70,47 @@ pub fn session_mode(
     })
 }
 
-/// The mode a plugin turn runs under when its session stores none, as after an agent switch:
-/// `agent_key`'s `initial_mode`, admitted as [`classify_mode`] admits an omitted `mode_id`.
-/// `Err` is the refusal when that class is unattended and `unattended` (the plugin's
-/// `session.unattended` grant) is false.
+/// The mode a plugin-delivered turn runs under, admitted against the plugin's
+/// current `session.unattended` grant (`unattended`).
+///
+/// With a stored `mode_id`, verifies that the stored mode is permitted (any
+/// mode not classified as attended requires `session.unattended`, matching
+/// session creation's fail-closed policy) and returns it unchanged.
+/// Without a stored mode (as after an agent switch), classifies and returns
+/// `agent_key`'s `initial_mode` as [`classify_mode`] admits an omitted mode.
 pub fn plugin_turn_mode(
     agent_key: &str,
+    stored_mode: Option<&str>,
     unattended: bool,
     registry: &crate::acp::AgentRegistry,
     session: &crate::session::config::SessionConfig,
     default_agent: &str,
 ) -> Result<Option<String>, String> {
-    let class = classify_mode(agent_key, None, None, registry, session, default_agent);
-    if class == ModeDecision::Class(ApprovalClass::Unattended) && !unattended {
-        return Err(format!(
-            "agent {agent_key:?} starts in an unattended mode and the plugin lacks the session.unattended grant"
-        ));
+    let class = classify_mode(
+        agent_key,
+        stored_mode,
+        None,
+        registry,
+        session,
+        default_agent,
+    );
+    let requires_unattended = !matches!(
+        class,
+        ModeDecision::Class(ApprovalClass::Interactive | ApprovalClass::Guarded)
+    );
+    if requires_unattended && !unattended {
+        return Err(match stored_mode {
+            Some(mode_id) => format!(
+                "mode {mode_id:?} is classified unattended and the plugin lacks the session.unattended grant"
+            ),
+            None => format!(
+                "agent {agent_key:?} starts in an unattended mode and the plugin lacks the session.unattended grant"
+            ),
+        });
     }
     Ok(session_mode(
         agent_key,
-        None,
+        stored_mode,
         registry,
         session,
         default_agent,
@@ -739,11 +760,13 @@ mod tests {
     #[test]
     fn a_plugin_turn_without_a_stored_mode_is_admitted_on_the_initial_mode() {
         let dir = tempfile::tempdir().unwrap();
-        let acp = |class: &str| {
+        let acp = |initial_class: &str, stored_class: &str| {
             let profile = format!(
                 "[agent_integrations.acp.profile]\ninitial_mode = \"start\"\n\
                  [[agent_integrations.acp.profile.modes]]\nid = \"start\"\n\
-                 approval_class = \"{class}\"\n"
+                 approval_class = \"{initial_class}\"\n\
+                 [[agent_integrations.acp.profile.modes]]\nid = \"stored\"\n\
+                 approval_class = \"{stored_class}\"\n"
             );
             registry_of(vec![acp_plugin(
                 "acme.zeta",
@@ -760,10 +783,46 @@ mod tests {
             ("unattended", false, false),
             ("unattended", true, true),
         ] {
-            let got = plugin_turn_mode("zeta", grant, &acp(class), &session, "claude");
+            let got = plugin_turn_mode(
+                "zeta",
+                None,
+                grant,
+                &acp(class, "interactive"),
+                &session,
+                "claude",
+            );
             let expected = admitted.then(|| Some("start".to_string()));
             assert_eq!(got.ok(), expected, "{class} {grant}");
         }
+        // stored mode differs from initial_mode (interactive): class, grant, admitted
+        for (class, grant, admitted) in [
+            ("interactive", false, true),
+            ("guarded", false, true),
+            ("unattended", false, false),
+            ("unattended", true, true),
+        ] {
+            let got = plugin_turn_mode(
+                "zeta",
+                Some("stored"),
+                grant,
+                &acp("interactive", class),
+                &session,
+                "claude",
+            );
+            let expected = admitted.then(|| Some("stored".to_string()));
+            assert_eq!(got.ok(), expected, "stored {class} {grant}");
+        }
+        // unknown stored mode (CatalogNotDiscovered) fails closed without session.unattended
+        let reg = acp("interactive", "interactive");
+        assert!(
+            plugin_turn_mode("zeta", Some("unknown"), false, &reg, &session, "claude").is_err(),
+            "unknown stored mode must be refused without grant"
+        );
+        assert_eq!(
+            plugin_turn_mode("zeta", Some("unknown"), true, &reg, &session, "claude").ok(),
+            Some(Some("unknown".to_string())),
+            "unknown stored mode passes to set_mode_confirmed with grant"
+        );
     }
 
     #[test]
