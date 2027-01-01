@@ -2442,9 +2442,15 @@ pub fn resolve_inherited_tool(
     resolve_default_tool(Some(tool), available).map(|tool| canonical_tool(session, tool))
 }
 
-/// The bundled agent `tool` names exactly, by name or alias; any custom agent keeps its name.
+/// The bundled agent `tool` names exactly, by name or alias; any custom agent or valid
+/// ACP-only identity keeps its name.
 fn canonical_tool(session: &crate::session::config::SessionConfig, tool: String) -> String {
-    if session.custom_agents.contains_key(&tool) {
+    if session.custom_agents.contains_key(&tool)
+        || session
+            .agent_acp_cmd
+            .get(&tool)
+            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(&tool, cmd).is_ok())
+    {
         return tool;
     }
     canonical_agent_name(tool.trim())
@@ -2583,6 +2589,18 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// A valid ACP-only identity keeps its exact name through canonicalization, including an
+    /// alias of a built-in agent.
+    #[test]
+    fn canonical_tool_keeps_a_valid_acp_only_identity() {
+        let mut session = crate::session::config::SessionConfig::default();
+        session
+            .agent_acp_cmd
+            .insert("open-code".into(), "claude-agent-acp".into());
+        assert_eq!(canonical_tool(&session, "open-code".into()), "open-code");
+        assert_eq!(canonical_tool(&session, "Claude".into()), "claude");
     }
 
     #[test]

@@ -3943,7 +3943,13 @@ impl AvailableTools {
         let custom_agents = session_config
             .map(|config| &config.custom_agents)
             .unwrap_or(&empty_custom_agents);
+        let agent_acp_cmd = session_config
+            .map(|config| &config.agent_acp_cmd)
+            .unwrap_or(&empty_custom_agents);
         let mut global_custom = unlisted_custom_names(custom_agents, &available);
+        global_custom.extend(unlisted_acp_only_names(agent_acp_cmd, &available));
+        global_custom.sort();
+        global_custom.dedup();
         available.extend(global_custom.iter().cloned());
 
         let registry = crate::plugin::registry();
@@ -3993,6 +3999,10 @@ impl AvailableTools {
                 .custom_agents
                 .get(name)
                 .is_some_and(|command| !command.trim().is_empty())
+                || session
+                    .agent_acp_cmd
+                    .get(name)
+                    .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok())
         };
         let mut available: Vec<String> = self
             .available
@@ -4001,6 +4011,7 @@ impl AvailableTools {
             .cloned()
             .collect();
         available.extend(unlisted_custom_names(&session.custom_agents, &available));
+        available.extend(unlisted_acp_only_names(&session.agent_acp_cmd, &available));
         Self {
             available,
             global_custom: self.global_custom.clone(),
@@ -4065,6 +4076,27 @@ fn unlisted_custom_names(
         .map(|(name, _)| name.clone())
         .collect();
     names.sort();
+    names
+}
+
+/// Valid ACP-only identities: a tool with no terminal command still opens the worker runtime,
+/// so selection and default resolution must offer it.
+fn unlisted_acp_only_names(
+    agent_acp_cmd: &std::collections::HashMap<String, String>,
+    available: &[String],
+) -> Vec<String> {
+    let mut names: Vec<_> = agent_acp_cmd
+        .iter()
+        .filter(|(name, cmd)| {
+            !name.trim().is_empty()
+                && crate::agents::get_agent(name).is_none()
+                && !available.iter().any(|available| available == *name)
+                && crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok()
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
     names
 }
 
@@ -4790,6 +4822,28 @@ pub(crate) mod tests {
             captured.contains("has an empty command"),
             "misconfigured custom agent must be surfaced once: {captured}"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn for_session_lists_valid_acp_only_identities() {
+        let session = crate::session::config::SessionConfig {
+            agent_acp_cmd: [
+                ("worker-only", "claude-agent-acp"),
+                ("broken", "my-agent 'unclosed"),
+                ("claude", "claude-agent-acp"),
+            ]
+            .into_iter()
+            .map(|(name, cmd)| (name.to_owned(), cmd.to_owned()))
+            .collect(),
+            ..Default::default()
+        };
+        let cached =
+            AvailableTools::from_detected(HashSet::new(), false, None, false, Some(&session));
+        let names = cached.available_list();
+        assert!(names.iter().any(|name| name == "worker-only"), "{names:?}");
+        assert!(!names.iter().any(|name| name == "broken"), "{names:?}");
     }
 
     #[test]

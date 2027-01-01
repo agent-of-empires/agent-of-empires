@@ -293,7 +293,12 @@ pub(crate) fn resolve_offer_tool(
                 Err(_) => Err(retired_agent_refusal(explicit)),
             };
         }
-        let resolved = if configured_custom {
+        let configured_acp_only = config
+            .session
+            .agent_acp_cmd
+            .get(explicit)
+            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(explicit, cmd).is_ok());
+        let resolved = if configured_custom || configured_acp_only {
             explicit.to_owned()
         } else if let Some(tool) = normalize_tool(explicit) {
             tool
@@ -1078,6 +1083,13 @@ provider_versions = ["^18"]
                 .insert("claude-review".into(), "claude-agent-acp".into());
         })
         .unwrap();
+        let config =
+            crate::session::config::repo_config::resolve_config_with_repo("default", home.path())
+                .unwrap();
+        assert_eq!(
+            resolve_offer_tool("claude-review", None, &config).unwrap(),
+            "claude-review"
+        );
         let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
             "path": home.path(), "tool": "claude-review"
         }))

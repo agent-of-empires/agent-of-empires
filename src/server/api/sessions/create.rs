@@ -762,6 +762,9 @@ struct MissingStructuredAdapter {
     /// Whether the tool the create would launch after a terminal fallback has a terminal
     /// program. An ACP-only tool has none, so it is refused instead.
     has_terminal_command: bool,
+    /// The tool cannot run Structured view at all, so an explicit worker request is refused
+    /// before any turn is stored or spawned.
+    not_capable: bool,
 }
 
 async fn missing_structured_adapter(
@@ -814,6 +817,12 @@ async fn missing_structured_adapter(
             Err(StructuredChoiceError::AdapterMissing(message)) => Some(MissingStructuredAdapter {
                 message,
                 has_terminal_command,
+                not_capable: false,
+            }),
+            Err(StructuredChoiceError::NotCapable(message)) => Some(MissingStructuredAdapter {
+                message,
+                has_terminal_command,
+                not_capable: true,
             }),
             _ => None,
         }
@@ -2424,7 +2433,7 @@ pub(crate) async fn create_session_with(
         if let Some(miss) =
             missing_structured_adapter(&body, validation_profile, &requested_tool).await
         {
-            if !miss.has_terminal_command {
+            if miss.not_capable || !miss.has_terminal_command {
                 return api_error(StatusCode::BAD_REQUEST, "acp_adapter_missing", miss.message);
             }
             resolution_warnings.push(format!("{}; using terminal view", miss.message));

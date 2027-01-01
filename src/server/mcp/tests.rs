@@ -2000,6 +2000,50 @@ async fn create_session_prompt_follows_the_terminal_fallback() {
     );
 }
 
+/// An explicit ACP agent that cannot run Structured view is refused before any turn is stored.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_session_refuses_an_unknown_explicit_agent_before_storing_a_turn() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let app_dir = crate::session::get_app_dir().unwrap();
+    crate::session::purge_owners::initialize(&app_dir).unwrap();
+    crate::tmux::tool_retirement::initialize(&app_dir).unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge the agent hook paths");
+    crate::session::Storage::new_unwatched("test").unwrap();
+    test_support::seed_instances_on_disk_for_test("test", Vec::new());
+    let (launcher, _) = test_support::counting_failing_launcher();
+    let state = test_support::build_test_app_state_impl(
+        Vec::new(),
+        vecs(&["localhost"]),
+        Vec::new(),
+        Some(TOKEN.to_string()),
+        false,
+        |state| state.mcp_config.enabled = true,
+        |supervisor| supervisor.with_launcher(launcher),
+    );
+    test_support::refresh_canonical_metadata_for_test(&state).await;
+    let app = test_support::build_router_for_test(state.clone());
+    let project = tempfile::tempdir().unwrap();
+    let result = call_result(
+        &app,
+        "create_session",
+        json!({
+            "path": project.path(), "tool": "claude", "agent_name": "not-an-agent",
+            "prompt": "go"
+        }),
+    )
+    .await;
+    assert_eq!(error_code(&result), Some("invalid_request"), "{result}");
+    assert_eq!(
+        result["structuredContent"]["http_error"], "acp_adapter_missing",
+        "{result}"
+    );
+    assert!(state.instances.read().await.is_empty());
+}
+
 /// Account selection can pick a pool alias whose adapter is missing and fall back to the
 /// requested tool's terminal view; prompt normalization and ownership follow that final view,
 /// so paste-delimiter-only input is refused before the create consumes its key.
