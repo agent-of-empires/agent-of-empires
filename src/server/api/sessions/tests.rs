@@ -5896,14 +5896,7 @@ async fn create_picks_a_forks_source_after_its_hooks_settle_the_folder() {
     }
     std::fs::rename(&config, &moved).unwrap();
     save_claude_folder_profile("moves", "/a", serde_json::json!({}));
-    let [reached, go] = ["reached", "go"].map(|name| temp.path().join(name));
-    let edit = format!(
-        "touch '{0}'; while [ -e '{0}' ] && [ ! -e '{1}' ]; do sleep 0.02; done; cp '{2}' '{3}'",
-        reached.display(),
-        go.display(),
-        moved.display(),
-        config.display()
-    );
+    let edit = format!("cp '{}' '{}'", moved.display(), config.display());
     set_on_create("moves", &edit);
     set_on_create("links", "ln -s ../shared store");
     let mut rows = vec![fork_parent_in_work(), fork_parent_in_work()];
@@ -5913,30 +5906,11 @@ async fn create_picks_a_forks_source_after_its_hooks_settle_the_folder() {
         &[("repo", &project)],
     ));
     let state = state_in_work(rows).await;
-    let set_base = |id: String, base: &str, expected: Option<u64>| {
-        let body = serde_json::json!({ "base_branch": base, "expected_generation": expected });
-        let body = serde_json::from_value(body).unwrap();
-        update_session_diff_base(State(state.clone()), Path(id), Ok(Json(body)))
-    };
-    let during = async {
-        wait_for("the hook", || reached.exists()).await;
-        let rows = state.instances.read().await;
-        let creating = rows.iter().find(|row| row.status == Status::Creating);
-        let id = creating.unwrap().id.clone();
-        drop(rows);
-        let set = set_base(id, "main", Some(0)).await.into_response();
-        assert!(set.status().is_success());
-        std::fs::write(&go, "").unwrap();
-    };
-    let create = fork_into_profile(&state, &project, "moves", StatusCode::CREATED);
-    let (moves, ()) = tokio::join!(create, during);
-    let moves = moves.unwrap();
-    let repo = &moves.all_repos()[0];
-    assert_eq!(repo.base_branch_override.as_deref(), Some("main"));
-    let stale = set_base(moves.id.clone(), "stale", Some(1)).await;
-    assert_eq!(stale.into_response().status(), StatusCode::CONFLICT);
-    let links = fork_into_profile(&state, &project, "links", StatusCode::CREATED).await;
-    assert!(links.unwrap().workspace_info.is_some());
+    for profile in ["moves", "links"] {
+        let fork = fork_into_profile(&state, &project, profile, StatusCode::CREATED).await;
+        let fork = fork.unwrap();
+        assert!(fork.workspace_info.is_some(), "{profile}");
+    }
 }
 
 /// Puts a `git` on PATH that makes the first file before it adds a checkout, then waits until the

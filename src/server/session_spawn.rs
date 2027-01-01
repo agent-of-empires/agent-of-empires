@@ -205,6 +205,7 @@ fn as_fork_of(instance: &Instance, parent: &Instance, own_workspace: bool) -> In
 /// bases changed since `planned`. A diff base it replaces moves the row's own generation on, and so
 /// does a new target for a diff base update that names no repo.
 fn move_to_source(row: &mut Instance, planned: &Instance, fork: &Instance) {
+    use crate::session::diff_base::diff_base_slot;
     let (before, unnamed) = (unnamed_diff_base(planned), unnamed_diff_base(row));
     let mut toggles = fork.mcp_toggles.clone();
     for key in row.mcp_toggles.keys().chain(planned.mcp_toggles.keys()) {
@@ -240,17 +241,10 @@ fn move_to_source(row: &mut Instance, planned: &Instance, fork: &Instance) {
     if old.0 == new.0 {
         return;
     }
-    let edited = before.as_ref() != Some(&old);
+    let carried = before.as_ref() != Some(&old) && (old.0.is_none() || new.0.is_none());
     let (_, base, generation) = old;
-    let repo = row.workspace_info.as_mut();
-    let (slot, counter) = match repo.and_then(|info| info.repos.first_mut()) {
-        Some(repo) => (
-            &mut repo.base_branch_override,
-            &mut repo.diff_base_generation,
-        ),
-        None => (&mut row.base_branch_override, &mut row.diff_base_generation),
-    };
-    if edited {
+    let (slot, counter) = diff_base_slot(row, new.0.map(|_| 0));
+    if carried {
         *slot = base;
     }
     *counter = generation.saturating_add(1);
@@ -1749,20 +1743,17 @@ mod tests {
 
     #[test]
     fn a_fork_that_changes_source_refuses_tokens_for_its_old_unnamed_diff_base() {
-        use crate::session::diff_base::{apply_diff_base_update, DiffBaseUpdateError};
+        use crate::session::diff_base::{
+            apply_diff_base_update, diff_base_slot, DiffBaseUpdateError,
+        };
         let side = |repo: Option<&str>, base: Option<&str>, generation| {
             let mut side = Instance::new("fork", "/ws");
-            let base = base.map(str::to_string);
-            if let Some(name) = repo {
-                let dir = std::path::Path::new("/ws");
-                let mut info =
-                    crate::acp::mcp_rewrite::test_support::workspace_info(dir, &[(name, dir)]);
-                info.repos[0].base_branch_override = base;
-                info.repos[0].diff_base_generation = generation;
-                side.workspace_info = Some(info);
-            } else {
-                (side.base_branch_override, side.diff_base_generation) = (base, generation);
-            }
+            let dir = std::path::Path::new("/ws");
+            side.workspace_info = repo.map(|name| {
+                crate::acp::mcp_rewrite::test_support::workspace_info(dir, &[(name, dir)])
+            });
+            let (slot, counter) = diff_base_slot(&mut side, repo.map(|_| 0));
+            (*slot, *counter) = (base.map(str::to_string), generation);
             side
         };
         for (old, new) in [
@@ -1772,7 +1763,12 @@ mod tests {
         ] {
             let planned = side(old, None, 0);
             let source = new.map(|_| "release");
-            for (edit, generation, want) in [(Some("main"), 1, Some("main")), (None, 0, source)] {
+            let kept = if old.and(new).is_some() {
+                source
+            } else {
+                Some("main")
+            };
+            for (edit, generation, want) in [(Some("main"), 1, kept), (None, 0, source)] {
                 let mut row = side(old, edit, generation);
                 move_to_source(&mut row, &planned, &side(new, source, 1));
 
