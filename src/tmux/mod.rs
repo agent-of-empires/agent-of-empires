@@ -23,7 +23,7 @@ pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
 pub use detect::{HookObservation, InputLine, InputLineWait, Observation, ObservationKey};
-pub use session::{InputPane, InputTargetChanged};
+pub use session::{InputPane, InputTargetChanged, WindowCapture};
 pub use session::{
     PaneCursor, PaneEnvMutation, ReadyIn, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL,
     VT_OWNER_TTL,
