@@ -726,7 +726,7 @@ export function useSessions() {
       }
     };
     const readList = async (poll: boolean) => {
-      const started = ++sessionReadSequence;
+      let started = ++sessionReadSequence;
       lastReadStartedAt = Date.now();
       const request = new AbortController();
       controller = request;
@@ -743,7 +743,10 @@ export function useSessions() {
       if (data === null && controller === request && !wasAuthRejected(request.signal)) {
         readFailed.current = true;
         if (Date.now() - resumedAt < RESUME_RETRY_WINDOW_MS) await pauseMs(READ_RETRY_PAUSE_MS);
-        if (controller === request) data = await fetchSessions(request.signal);
+        if (controller === request) {
+          started = ++sessionReadSequence;
+          data = await fetchSessions(request.signal);
+        }
       }
       if (controller !== request) return;
       clearTimeout(deadline);

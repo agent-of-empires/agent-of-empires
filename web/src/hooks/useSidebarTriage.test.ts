@@ -114,7 +114,7 @@ describe("useSidebarTriage pending actions", () => {
     ).toBe(true);
   });
 
-  it("reconciles an unpin on an unchanged read before another client pins the row", async () => {
+  it.each([false, true])("reconciles an unpin on an unchanged read (transport retry: %s)", async (retry) => {
     vi.useFakeTimers();
     onTestFinished(() => {
       cleanup();
@@ -123,7 +123,15 @@ describe("useSidebarTriage pending actions", () => {
     });
     const row = { id: "a", pinned_at: null } as SessionResponse;
     const read = { sessions: [row], workspace_ordering: [], cursor: { epoch: "e", revision: 1n } };
-    vi.mocked(fetchSessions).mockResolvedValue(read);
+    const failed = Promise.withResolvers<null>();
+    const replacement = Promise.withResolvers<typeof read>();
+    vi.mocked(fetchSessions).mockReset().mockResolvedValue(read);
+    if (retry) {
+      vi.mocked(fetchSessions)
+        .mockResolvedValueOnce(read)
+        .mockReturnValueOnce(failed.promise)
+        .mockReturnValueOnce(replacement.promise);
+    }
     vi.mocked(setSessionPin).mockResolvedValue(accepted);
     const { result } = renderHook(() => {
       const polled = useSessions();
@@ -138,13 +146,22 @@ describe("useSidebarTriage pending actions", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     await act(async () => {
-      await result.current.triage.pinToggle(result.current.workspace, true);
+      result.current.triage.pinToggle(result.current.workspace, true);
     });
+    if (retry) {
+      await poll();
+      expect(fetchSessions).toHaveBeenCalledTimes(2);
+    }
     await act(async () => {
-      await result.current.triage.pinToggle(result.current.workspace, false);
+      result.current.triage.pinToggle(result.current.workspace, false);
     });
     const before = result.current.workspace;
-    await poll();
+    expect(result.current.triage.optimisticFor(before).pinned).toBe(false);
+    if (retry) {
+      await act(async () => failed.resolve(null));
+      expect(fetchSessions).toHaveBeenCalledTimes(3);
+      await act(async () => replacement.resolve(read));
+    } else await poll();
     expect(result.current.workspace).toBe(before);
     vi.mocked(fetchSessions).mockResolvedValue({
       ...read,
@@ -214,6 +231,53 @@ describe("useSidebarTriage pending actions", () => {
     expect(setSessionPin).toHaveBeenNthCalledWith(2, "a", false);
     expect(result.current.optimisticFor(archivedSlice).pinned).toBe(false);
     await act(async () => unpin.resolve(accepted));
+  });
+
+  it("keeps a session hidden after an older queued pin drains", async () => {
+    const stamp = "2026-12-31T12:00:00Z";
+    const initial: SessionResponse = { ...archivedSlice.sessions[0]!, pinned_at: stamp, hidden_at: null };
+    let server = initial;
+    let revision = 0n;
+    const unpin = Promise.withResolvers<void>();
+    vi.mocked(fetchSessions)
+      .mockReset()
+      .mockImplementation(async () => ({
+        sessions: [server],
+        workspace_ordering: [],
+        cursor: { epoch: "e", revision: ++revision },
+      }));
+    vi.mocked(setSessionPin)
+      .mockReset()
+      .mockImplementation(async (_id, pinned) => {
+        server = { ...server, pinned_at: pinned ? stamp : null, hidden_at: pinned ? null : server.hidden_at };
+        const response = server;
+        if (!pinned) await unpin.promise;
+        return response;
+      });
+    vi.mocked(setSessionHidden)
+      .mockReset()
+      .mockImplementation(async () => {
+        server = { ...server, pinned_at: null, hidden_at: stamp };
+        return server;
+      });
+    const { result } = renderHook(() => {
+      const polled = useSessions();
+      const workspaces = useMemo(() => [{ ...archivedSlice, sessions: polled.sessions }], [polled.sessions]);
+      return { polled, workspace: workspaces[0]!, triage: useSidebarTriage(workspaces, polled.onSessionRead) };
+    });
+    await act(async () => {});
+    await act(async () => result.current.triage.pinToggle(result.current.workspace, false));
+    expect(setSessionPin).toHaveBeenCalledWith(initial.id, false);
+    await act(async () => result.current.triage.pinToggle(result.current.workspace, true));
+    await act(async () => result.current.triage.hideToggle(result.current.workspace.sessions[0]!));
+    await act(async () => unpin.resolve());
+    expect(setSessionPin).toHaveBeenNthCalledWith(2, initial.id, true);
+    expect(setSessionHidden).toHaveBeenCalledWith(initial.id, true);
+    await act(async () => result.current.polled.refresh());
+    const { triage, workspace } = result.current;
+    expect(workspace.sessions[0]).toMatchObject({ hidden_at: stamp, pinned_at: null });
+    expect(server).toMatchObject({ hidden_at: stamp, pinned_at: null });
+    expect(effectivePinnedOf(triage.optimisticFor(workspace), false)).toBe(false);
   });
 
   it("reverts a failed action without clearing the other session's pending action", async () => {

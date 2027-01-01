@@ -87,7 +87,19 @@ export function useSidebarTriage(workspaces: readonly Workspace[], subscribeToRe
 
   // Pin actions per Session, so a Hide can tell whether one came after it.
   const pinActions = useRef(new Map<string, number>());
-  const pinWrites = useRef(new Map<string, Promise<SessionResponse | null>>());
+  const pinVisibilityWrites = useRef(new Map<string, Promise<SessionResponse | null>>());
+  // Pin clears Hide and Hide clears Pin, so both writes use the same per-Session queue.
+  const writePinOrVisibility = useCallback(async (id: string, send: () => Promise<SessionResponse | null>) => {
+    const queue = pinVisibilityWrites.current;
+    const previous = queue.get(id);
+    const writing = previous ? previous.then(send) : send();
+    queue.set(id, writing);
+    try {
+      return await writing;
+    } finally {
+      if (queue.get(id) === writing) queue.delete(id);
+    }
+  }, []);
 
   const pin = useCallback(
     async (ws: Workspace, pinned: boolean): Promise<TriageResult> => {
@@ -98,13 +110,7 @@ export function useSidebarTriage(workspaces: readonly Workspace[], subscribeToRe
       pinActions.current.set(id, action);
       const pinWrite = { readAfter: Infinity };
       setOverride(ws.id, id, { pinned, pinWrite });
-      // A newer intent renders immediately, but the Daemon must receive the writes in order.
-      const previous = pinWrites.current.get(id);
-      const send = () => setSessionPin(id, pinned);
-      const writing = previous ? previous.then(send) : send();
-      pinWrites.current.set(id, writing);
-      const row = await writing;
-      if (pinWrites.current.get(id) === writing) pinWrites.current.delete(id);
+      const row = await writePinOrVisibility(id, () => setSessionPin(id, pinned));
       const key = optimisticKey(ws.id, id);
       const readAfter = sessionReadWatermark();
       setOverlay((prev) => {
@@ -119,7 +125,7 @@ export function useSidebarTriage(workspaces: readonly Workspace[], subscribeToRe
       });
       return { workspaceId: ws.id, ok: row !== null, skipped: pinActions.current.get(id) !== action };
     },
-    [setOverride, subscribeToReads],
+    [setOverride, subscribeToReads, writePinOrVisibility],
   );
 
   const archive = useCallback(
@@ -168,7 +174,7 @@ export function useSidebarTriage(workspaces: readonly Workspace[], subscribeToRe
       }
       const hidden = s.hidden_at == null;
       const pinsBefore = pinActions.current.get(s.id);
-      void setSessionHidden(s.id, hidden).then((row) => {
+      void writePinOrVisibility(s.id, () => setSessionHidden(s.id, hidden)).then((row) => {
         if (row == null) reportError(hidden ? "Failed to hide session" : "Failed to unhide session");
         // Hide clears the pin on the Daemon, so no poll would confirm a pin still pending here.
         else if (hidden && pinActions.current.get(s.id) === pinsBefore)
@@ -178,7 +184,7 @@ export function useSidebarTriage(workspaces: readonly Workspace[], subscribeToRe
           );
       });
     },
-    [groupHiddenToggle],
+    [groupHiddenToggle, writePinOrVisibility],
   );
 
   const reclaimOwnership = useCallback((sessionId: string) => {
