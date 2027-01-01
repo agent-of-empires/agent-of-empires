@@ -343,6 +343,7 @@ pub mod service {
                 log_path: PathBuf::from("/home/ada/.agent-of-empires/service.log"),
                 path_env: Some("/usr/local/bin:/usr/bin:/bin".to_string()),
                 xdg_config_home: None,
+                run_at_load: true,
             }
         }
 
@@ -472,8 +473,10 @@ pub mod service {
                         Ok(output(true, "\n", ""))
                     } else if args.contains(&"--property=ActiveState") {
                         Ok(output(true, "inactive\n", ""))
+                    } else if args.contains(&"--property=LoadState") {
+                        Ok(output(true, "not-found\n", ""))
                     } else {
-                        Ok(output(true, "", ""))
+                        Ok(output(false, "", "Failed to disable the unit"))
                     }
                 }),
             };

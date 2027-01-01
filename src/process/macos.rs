@@ -181,6 +181,11 @@ pub mod service {
             block
         };
         let log = xml_escape(&definition.log_path.display().to_string());
+        let run_at_load = if definition.run_at_load {
+            "  <key>RunAtLoad</key>\n  <true/>\n"
+        } else {
+            ""
+        };
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -194,9 +199,7 @@ pub mod service {
              \x20 <array>\n\
              {args}\
              \x20 </array>\n\
-             \x20 <key>RunAtLoad</key>\n\
-             \x20 <true/>\n\
-             \x20 <key>WorkingDirectory</key>\n\
+             {run_at_load}\x20 <key>WorkingDirectory</key>\n\
              \x20 <string>{}</string>\n\
              \x20 <key>StandardOutPath</key>\n\
              \x20 <string>{log}</string>\n\
@@ -387,6 +390,7 @@ pub mod service {
                 log_path: PathBuf::from("/Users/ada/.agent-of-empires/service.log"),
                 path_env: Some("/opt/homebrew/bin:/usr/bin:/bin".to_string()),
                 xdg_config_home: Some("/Users/ada/custom".to_string()),
+                run_at_load: true,
             }
         }
 
@@ -428,6 +432,10 @@ pub mod service {
             assert!(plist
                 .contains("<key>XDG_CONFIG_HOME</key>\n    <string>/Users/ada/custom</string>"));
             assert!(plist.contains("/Users/ada/.agent-of-empires/service.log"));
+            let mut staged = definition("main", true);
+            staged.run_at_load = false;
+            let staged_plist = backend.render(&staged);
+            assert!(!staged_plist.contains("RunAtLoad"));
             let other = backend.render(&definition("work box", false));
             assert!(other.contains("<string>-p</string>\n    <string>work box</string>"));
             assert!(plist.contains("<string>-p</string>\n    <string>main</string>"));

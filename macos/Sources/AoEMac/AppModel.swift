@@ -9,6 +9,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var version: String?
     @Published private(set) var message: String?
     @Published private(set) var probeError: String?
+    @Published private(set) var serviceNotice: String?
     @Published private(set) var busy = false
     @Published private(set) var loginItemState: LoginItemState = .notRegistered
     @Published private(set) var binaryPath: String?
@@ -106,6 +107,9 @@ final class AppModel: ObservableObject {
                 self.status = status
                 if let version { self.version = version }
                 self.probeError = nil
+                if status.running {
+                    self.serviceNotice = nil
+                }
             case .failure(let error):
                 self.status = .unknown
                 self.probeError = error.localizedDescription
@@ -156,12 +160,16 @@ final class AppModel: ObservableObject {
         loginItemState = loginItem.state
     }
 
-    private func perform(_ action: @escaping @Sendable (DaemonController) throws -> (DaemonStatus, String?)) {
+    private func perform(
+        _ action: @escaping @Sendable (DaemonController) throws -> (DaemonStatus, String?)
+    ) {
         guard let controller, !busy else { return }
         busy = true
         message = nil
         Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .userInitiated) { () -> Result<(DaemonStatus, String?), Error> in
+            let result: Result<(DaemonStatus, String?), Error> = await Task.detached(
+                priority: .userInitiated
+            ) {
                 do {
                     return .success(try action(controller))
                 } catch {
@@ -174,9 +182,17 @@ final class AppModel: ObservableObject {
             case .success(let (status, version)):
                 self.status = status
                 if let version { self.version = version }
+                if status.running {
+                    self.serviceNotice = nil
+                }
                 self.refreshOnboarding()
             case .failure(let error):
-                self.message = error.localizedDescription
+                let text = error.localizedDescription
+                if text.contains("login service is installed") {
+                    self.serviceNotice = text
+                } else {
+                    self.message = text
+                }
             }
         }
     }

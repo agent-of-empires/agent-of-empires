@@ -148,6 +148,11 @@ struct ContentView: View {
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
             }
+            if let serviceNotice = model.serviceNotice {
+                Text(serviceNotice)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
         }
     }
 
