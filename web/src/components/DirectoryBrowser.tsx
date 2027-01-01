@@ -125,7 +125,8 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
       void loadPath(target, BROWSE_PAGE_SIZE, { filter: nextFilter });
     }, 150);
     return clearFilterDebounce;
-  }, [clearFilterDebounce, displayTarget, filter, loadPath]);
+    // Rearm a filter that expired before the first path was available.
+  }, [clearFilterDebounce, currentPath, displayTarget, filter, loadPath]);
 
   // Discover and navigate to a starting dir on mount.
   // Priority: explicit initialPath -> last-used dir from localStorage -> home -> root.

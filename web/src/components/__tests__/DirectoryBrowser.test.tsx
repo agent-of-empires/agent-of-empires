@@ -83,6 +83,34 @@ describe("DirectoryBrowser", () => {
     expect(browseFilesystem).toHaveBeenLastCalledWith("/home/user", 100, "", false);
   });
 
+  it("applies a filter entered before the saved directory finishes restoring", async () => {
+    vi.useFakeTimers();
+    try {
+      const savedPath = "/home/user/workspaces";
+      const restore = Promise.withResolvers<BrowseResult>();
+      const matching = dir("project", `${savedPath}/project`);
+      window.localStorage.setItem("aoe-last-browse-dir", savedPath);
+      browseFilesystem.mockReturnValueOnce(restore.promise).mockResolvedValueOnce(response([matching]));
+      render(<DirectoryBrowser onSelect={vi.fn()} />);
+      await act(async () => {});
+      expect(browseFilesystem).toHaveBeenCalledExactlyOnceWith(savedPath, 100, undefined, false);
+
+      fireEvent.change(screen.getByPlaceholderText("Type to filter..."), { target: { value: "project" } });
+      await act(() => vi.advanceTimersByTimeAsync(150));
+      expect(browseFilesystem).toHaveBeenCalledTimes(1);
+
+      await act(async () => restore.resolve(response([matching, dir("notes", `${savedPath}/notes`)])));
+      expect(screen.getByRole("option", { name: "notes" })).toBeTruthy();
+      await act(() => vi.advanceTimersByTimeAsync(150));
+
+      expect(browseFilesystem).toHaveBeenNthCalledWith(2, savedPath, 100, "project", false);
+      expect(screen.getByRole("option", { name: "project" })).toBeTruthy();
+      expect(screen.queryByRole("option", { name: "notes" })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("goes home even with a filter still waiting to be applied", async () => {
     vi.useFakeTimers();
     try {
