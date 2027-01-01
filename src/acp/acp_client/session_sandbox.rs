@@ -72,8 +72,9 @@ impl SessionSandbox {
     }
 
     /// Blocking. A failure to tell counts as not saved.
-    pub fn has_saved(&self, agent_key: &str, conversation_id: &str) -> bool {
+    pub fn has_saved(&self, agent_key: &str, conversation_id: &str, reply_id: &str) -> bool {
         use crate::session::capture::store;
+        let _ = reply_id;
         let container = self
             .sandbox_info
             .container_id
@@ -420,7 +421,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn only_a_non_empty_transcript_of_this_conversation_counts_as_saved() {
+    fn only_a_transcript_with_the_latest_reply_counts_as_saved() {
         use crate::session::capture::store;
         use crate::session::test_support::{
             isolate_app_dir, local_exec_container_runtime, EnvGuard,
@@ -434,12 +435,24 @@ mod tests {
         let (resources, _map) =
             SessionSandbox::from_info(&info, tmp.path(), tmp.path(), None).unwrap();
         let layout = store::transcript_layout("claude").unwrap();
+        let earlier = concat!(
+            r#"{"type":"assistant","message":{"id":"msg_1"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"msg_20"}}"#,
+        );
+        let latest = r#"{"type":"assistant","message":{"id":"msg_2"}}"#;
         for (case, written, exec_fails, saved) in [
             ("missing", None, false, false),
             ("empty", Some(("sid", "")), false, false),
-            ("another conversation", Some(("other", "{}")), false, false),
-            ("saved", Some(("sid", "{}")), false, true),
-            ("exec fails", Some(("sid", "{}")), true, false),
+            (
+                "another conversation",
+                Some(("other", latest)),
+                false,
+                false,
+            ),
+            ("without the reply", Some(("sid", earlier)), false, false),
+            ("saved", Some(("sid", latest)), false, true),
+            ("exec fails", Some(("sid", latest)), true, false),
         ] {
             _ = std::fs::remove_dir_all(&config_dir);
             if let Some((id, contents)) = written {
@@ -450,12 +463,16 @@ mod tests {
             if exec_fails {
                 std::fs::write(&failing, "").unwrap();
             }
-            assert_eq!(resources.has_saved("claude", "sid"), saved, "{case}");
+            let got = resources.has_saved("claude", "sid", "msg_2");
+            assert_eq!(got, saved, "{case}");
         }
         std::fs::remove_file(&failing).unwrap();
         std::fs::rename(&config_dir, tmp.path().join(".claude")).unwrap();
         let _env = _env.and_unset(&["CLAUDE_CONFIG_DIR"]);
-        assert!(resources.has_saved("claude", "sid"), "default folder");
+        assert!(
+            resources.has_saved("claude", "sid", "msg_2"),
+            "default folder"
+        );
     }
 
     /// #2414: the create-time pin must beat a live recompute, which collapses

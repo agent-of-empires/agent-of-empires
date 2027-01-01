@@ -342,7 +342,7 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         }
         if !state
             .acp_supervisor
-            .has_idle_save_evidence(&lease, activity_seq)
+            .has_idle_save_evidence(&lease, activity_seq, None)
             .await
         {
             continue;
@@ -573,6 +573,7 @@ mod tests {
                     SessionSandbox::from_info(&info, root.path(), root.path(), None).unwrap();
                 *TEST_LAUNCH_SANDBOX.lock().unwrap() = Some(sandbox);
                 let (mut live, prompt) = start_managed_idle_turn(scope, "sandbox", true).await;
+                reply(&live, "msg_1").await;
                 finish_managed_idle_turn(&mut live, &prompt).await;
                 let (id, lease) = (live.id().to_owned(), live.client.lease.clone());
                 let state = live.state.clone();
@@ -593,7 +594,13 @@ mod tests {
                     &live.sid,
                 );
                 std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-                std::fs::write(transcript, b"{}").unwrap();
+                let line = |id| {
+                    format!(
+                        "{}\n",
+                        serde_json::json!({"type": "assistant", "message": {"id": id}})
+                    )
+                };
+                std::fs::write(&transcript, line("msg_1")).unwrap();
                 let (_, seq) = supervisor.idle_observation(&id).unwrap();
                 live.client.test_note_sandbox_save("another", seq);
                 idle_pass(&live).await;
@@ -621,14 +628,39 @@ mod tests {
                 );
 
                 let prompt = live.start_prompt("newer activity").await;
+                reply(&live, "msg_2").await;
                 finish_managed_idle_turn(&mut live, &prompt).await;
                 idle_pass(&live).await;
-                assert_eq!(supervisor.running_lease(&id), Some(lease), "older answer");
+                assert_eq!(
+                    supervisor.running_lease(&id),
+                    Some(lease.clone()),
+                    "older answer"
+                );
+                idle_pass(&live).await;
+                assert_eq!(
+                    supervisor.running_lease(&id),
+                    Some(lease),
+                    "second turn unsaved"
+                );
+
+                std::fs::write(&transcript, line("msg_1") + &line("msg_2")).unwrap();
+                idle_pass(&live).await;
                 idle_pass(&live).await;
                 assert_eq!(supervisor.running_lease(&id), None);
             })
         })
         .await;
+    }
+
+    async fn reply(live: &crate::server::test_support::ManagedControlSession, message_id: &str) {
+        live.native
+            .send(
+                serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":live.sid,"update":{"sessionUpdate":"agent_message_chunk",
+                        "messageId":message_id,"content":{"type":"text","text":"done"}}
+                }}),
+            )
+            .await;
     }
 
     async fn idle_pass(live: &crate::server::test_support::ManagedControlSession) {
