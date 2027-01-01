@@ -435,6 +435,21 @@ impl HomeView {
         if errors.is_empty() {
             return false;
         }
+        let (removals, errors): (Vec<_>, Vec<_>) = errors
+            .into_iter()
+            .partition(|error| error.removing_container.is_some());
+        for error in removals {
+            self.close_attaching_dialog();
+            self.container_removal_queue
+                .extend(error.removing_container.map(|request| ContainerRemoval {
+                    id: error.id,
+                    message: error.message,
+                    request,
+                }));
+        }
+        if errors.is_empty() {
+            return true;
+        }
         for error in &errors {
             if self
                 .start_after_trash
@@ -480,7 +495,12 @@ impl HomeView {
         // dialog is not the only trace of the other failures in this drain.
         let diagnostics = errors
             .iter()
-            .map(|error| format!("{}: {}", error.id, error.message))
+            .map(|error| {
+                let name = self
+                    .get_instance(&error.id)
+                    .map_or("Session", |row| row.title.as_str());
+                format!("{name}: {}", error.message)
+            })
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -499,6 +519,63 @@ impl HomeView {
             ));
         }
         true
+    }
+
+    fn close_attaching_dialog(&mut self) {
+        if self
+            .info_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.title() == "Attaching Project")
+        {
+            self.info_dialog = None;
+        }
+    }
+
+    /// Asks about the oldest change that needs its session's container removed, when no other
+    /// dialog is open and no key is on its way to a pane. True when one opened.
+    pub(super) fn promote_container_removal(&mut self) -> bool {
+        if self.container_removal_queue.is_empty()
+            || self.live_send.is_some()
+            || self.info_dialog.is_some()
+            || self.confirm_dialog.is_some()
+            || self.has_non_live_send_overlay()
+        {
+            return false;
+        }
+        let removal = self.container_removal_queue.remove(0);
+        let title = self
+            .get_instance(&removal.id)
+            .map_or(removal.id.as_str(), |row| row.title.as_str());
+        let (heading, yes, no) = if removal.request.leaves_container() {
+            ("Leave Sandbox Container Behind", "Leave", "Cancel")
+        } else {
+            ("Remove Sandbox Container", "Remove", "Keep")
+        };
+        self.confirm_dialog = Some(
+            ConfirmDialog::new(
+                heading,
+                &format!("{title}: {}", removal.message),
+                "remove_container",
+            )
+            .buttons(yes, no),
+        );
+        self.pending_container_removal = Some(removal);
+        true
+    }
+
+    pub(super) fn confirm_container_removal(&mut self) {
+        let Some(removal) = self.pending_container_removal.take() else {
+            return;
+        };
+        if let Err(error) = self
+            .session_feed
+            .submit_request(removal.id, removal.request)
+        {
+            self.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
+                "Container Kept",
+                &error.to_string(),
+            ));
+        }
     }
 
     fn open_indeterminate_dialog(&mut self, id: &str, message: &str) {
@@ -1041,7 +1118,8 @@ impl HomeView {
             }
         }
         let outcomes_changed = self.apply_runtime_outcomes(promote_dialogs)
-            | (promote_dialogs && self.promote_prompt_failure());
+            | (promote_dialogs
+                && (self.promote_prompt_failure() || self.promote_container_removal()));
         let pending_after =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
         updated
@@ -1340,6 +1418,10 @@ impl HomeView {
         }
         let mut purge_notes: Vec<(String, String)> = Vec::new();
         for (id, outcome) in row_outcomes {
+            // A notice names the Session, never its ID.
+            let name = self
+                .get_instance(&id)
+                .map_or_else(|| "Session".to_owned(), |row| row.title.clone());
             match outcome {
                 SessionCommandOutcome::Trashed(receipt) => {
                     if self
@@ -1354,17 +1436,22 @@ impl HomeView {
                         }
                     }
                     match receipt.outcome.relocation {
-                        crate::daemon::TrashRelocationOutcome::Failed { reason } => {
-                            self.record_runtime_message(format!("{id}: Session is in Trash, but its worktree relocation is incomplete: {reason}"));
-                        }
-                        crate::daemon::TrashRelocationOutcome::TeardownFailed { reason } => {
-                            self.record_runtime_message(format!("{id}: Session is in Trash, but its tmux sessions could not be stopped: {reason}"));
+                        crate::daemon::TrashRelocationOutcome::Failed { reason }
+                        | crate::daemon::TrashRelocationOutcome::TeardownFailed { reason } => {
+                            self.record_runtime_message(format!(
+                                "{name} is in the trash. {reason}"
+                            ));
                         }
                         crate::daemon::TrashRelocationOutcome::Relocated {
                             warning: Some(warning),
-                        } => self.record_runtime_message(format!("{id}: {warning}")),
+                        } => self.record_runtime_message(format!("{name}: {warning}")),
                         crate::daemon::TrashRelocationOutcome::Relocated { warning: None }
-                        | crate::daemon::TrashRelocationOutcome::Skipped => {}
+                        | crate::daemon::TrashRelocationOutcome::Skipped { reason: None } => {}
+                        crate::daemon::TrashRelocationOutcome::Skipped {
+                            reason: Some(reason),
+                        } => {
+                            self.record_runtime_message(format!("{name}: {reason}"));
+                        }
                     }
                 }
                 SessionCommandOutcome::Purged(receipt) => {
@@ -1372,25 +1459,19 @@ impl HomeView {
                 }
                 SessionCommandOutcome::Renamed(receipt) => {
                     for warning in receipt.outcome.warnings {
-                        self.record_runtime_message(format!("{id}: {warning}"));
+                        self.record_runtime_message(format!("{name}: {warning}"));
                     }
                 }
                 SessionCommandOutcome::WorktreeEdited(receipt) => {
                     for warning in receipt.outcome.warnings {
-                        self.record_runtime_message(format!("{id}: {warning}"));
+                        self.record_runtime_message(format!("{name}: {warning}"));
                     }
                 }
                 SessionCommandOutcome::ProjectAttached(receipt) => {
-                    if self
-                        .info_dialog
-                        .as_ref()
-                        .is_some_and(|dialog| dialog.title() == "Attaching Project")
-                    {
-                        self.info_dialog = None;
-                    }
+                    self.close_attaching_dialog();
                     let attached = receipt.outcome.attached;
                     self.record_runtime_message(format!(
-                        "{id}: Attached '{}' at '{}' on branch '{}'{}{}.",
+                        "{name}: Attached '{}' at '{}' on branch '{}'{}{}.",
                         attached.name,
                         attached.worktree_path,
                         attached.branch,
@@ -1405,25 +1486,25 @@ impl HomeView {
                             .unwrap_or_default()
                     ));
                     for warning in receipt.outcome.warnings {
-                        self.record_runtime_message(format!("{id}: {warning}"));
+                        self.record_runtime_message(format!("{name}: {warning}"));
                     }
                     self.record_runtime_message(match receipt.outcome.worker {
-                        crate::daemon::AttachedWorkerOutcome::Restarted => format!("{id}: The agent restarted and sees the attached project."),
-                        crate::daemon::AttachedWorkerOutcome::NotRunning => format!("{id}: The stopped agent will see the project on its next start."),
-                        crate::daemon::AttachedWorkerOutcome::RestartFailed { message } => format!("{id}: Project attachment committed, but the agent restart failed: {message}"),
+                        crate::daemon::AttachedWorkerOutcome::Restarted => format!("{name}: The agent restarted and sees the attached project."),
+                        crate::daemon::AttachedWorkerOutcome::NotRunning => format!("{name}: The stopped agent will see the project on its next start."),
+                        crate::daemon::AttachedWorkerOutcome::RestartFailed { message } => format!("{name}: Project attachment committed, but the agent restart failed: {message}"),
                     });
                 }
                 SessionCommandOutcome::Restored(receipt) => match receipt.outcome {
                     crate::daemon::RestoreOutcome::Restored { warning } => {
                         if let Some(warning) = warning {
-                            self.record_runtime_message(format!("{id}: {warning}"));
+                            self.record_runtime_message(format!("{name}: {warning}"));
                         }
                         if self.selected_session.as_deref() == Some(id.as_str()) {
                             self.select_session_by_id(&id);
                         }
                     }
                     crate::daemon::RestoreOutcome::AlreadyRestored => self.record_runtime_message(
-                        format!("{id}: already restored; canonical state retained"),
+                        format!("{name}: already restored; canonical state retained"),
                     ),
                 },
             }
@@ -1432,7 +1513,10 @@ impl HomeView {
             let intent = self.pending_namespace_intent.take();
             match result {
                 Err(
-                    CommandFailure::Rejected(message) | CommandFailure::CreateHookFailed(message),
+                    CommandFailure::Rejected(message)
+                    | CommandFailure::CreateHookFailed(message)
+                    | CommandFailure::ContainerRemovalRequired(message)
+                    | CommandFailure::ContainerLeaveRequired(message),
                 ) => {
                     if matches!(&intent, Some(NamespaceIntent::Reveal { .. })) {
                         self.retained_reveal = intent;

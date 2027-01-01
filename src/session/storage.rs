@@ -3298,6 +3298,9 @@ impl Storage {
                 .iter()
                 .find(|instance| instance.id == before.id)
                 .ok_or(ProfileMoveRejected("Session not found in source profile"))?;
+            // Every profile transfer, including a Group move, changes Retry's binding.
+            // Use the source row under both store locks, before merging the candidate.
+            source.require_sandbox_cleanup_resolved()?;
             if target_instances[..moved_start]
                 .iter()
                 .any(|instance| instance.id == before.id)

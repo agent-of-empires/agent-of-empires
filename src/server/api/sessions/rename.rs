@@ -16,7 +16,8 @@ use crate::session::rename_transaction::{
     rekey_warning, RenameRefusal, WorktreeChange,
 };
 use crate::session::worktree_edit::{
-    self, BranchRenameRefused, BranchRenameUnconfirmed, ExplicitBranchEdit, WorktreeEditError,
+    self, BranchRenameRefused, BranchRenameUnconfirmed, ExplicitBranchEdit, SandboxReleaseRemoval,
+    WorktreeEditError,
 };
 use crate::session::worktree_reconcile::{inspect_worktree_path, WorktreePathResolution};
 use crate::session::SessionStore;
@@ -344,10 +345,14 @@ impl RecoveredWorktree {
 #[error("Cannot verify the original sandbox runtime. Start the session on its original runtime to refresh the binding, then stop it before renaming")]
 struct RecoveredSandboxUnverified;
 
-const SANDBOX_REMOVED_NOTICE: &str =
-    " The stopped sandbox was removed before the edit failed; the next start recreates it.";
+const SANDBOX_REMOVED_NOTICE: &str = "The session's sandbox container had already been removed, including files it wrote outside its mounted folders. The next start creates a new container";
 
-fn release_recovered_sandbox(row: &Instance, discard: bool) -> anyhow::Result<bool> {
+fn release_recovered_sandbox(
+    row: &Instance,
+    release: bool,
+    remove: bool,
+    aside_removed: &mut bool,
+) -> anyhow::Result<bool> {
     use crate::containers::{error::DockerError, DockerContainer};
 
     if !row.is_sandboxed() {
@@ -372,24 +377,48 @@ fn release_recovered_sandbox(row: &Instance, discard: bool) -> anyhow::Result<bo
     };
     match (&row.sandbox_pin, recorded) {
         (Some(pin), Some(id)) if pin.container_id == id => {
-            if ambient_present {
-                let same_endpoint =
-                    crate::containers::RuntimeExecutionSnapshot::capture(container.runtime())
-                        .is_ok_and(|ambient| {
-                            ambient.kind == pin.runtime.kind
-                                && ambient.endpoint == pin.runtime.endpoint
-                        });
-                anyhow::ensure!(same_endpoint, RecoveredSandboxUnverified);
-            }
-            pin.runtime
-                .release_stopped_slot(&container.name, id, discard)
+            let (elsewhere, runtime) = pin.resolve();
+            anyhow::ensure!(!(ambient_present && elsewhere), RecoveredSandboxUnverified);
+            runtime
+                .release_stopped_slot(&container.name, id, release, remove, aside_removed)
                 .map_err(|error| {
                     tracing::warn!(target: "containers.runtime", session = %row.id, %error, "could not release recovered worktree sandbox");
-                    RenameRefusal::ContainerHoldsWorktree.into()
+                    match error.downcast::<DockerError>() {
+                        Ok(DockerError::ContainerRemovalRequired(reason)) => {
+                            RenameRefusal::ContainerRemovalRequired(reason).into()
+                        }
+                        Ok(DockerError::PinnedUnreachable(reason)) => {
+                            RenameRefusal::ContainerLeaveRequired(reason).into()
+                        }
+                        Ok(DockerError::PinnedRefused(reason)) => {
+                            RenameRefusal::SandboxUnreachable(reason).into()
+                        }
+                        _ => RenameRefusal::ContainerHoldsWorktree.into(),
+                    }
                 })
         }
         (None, None) => Ok(false),
         _ => Err(RecoveredSandboxUnverified.into()),
+    }
+}
+
+/// Forgets the pin of a container deleted for an edit, also when the edit then fails.
+struct ForgetRemovedPin<'a> {
+    stores: [Option<&'a crate::server::session_store::NativeSessionStore>; 2],
+    row: &'a Instance,
+    removed: &'a std::sync::atomic::AtomicBool,
+}
+
+impl Drop for ForgetRemovedPin<'_> {
+    fn drop(&mut self) {
+        let Some(pin) = self.row.sandbox_pin.as_ref() else {
+            return;
+        };
+        if self.removed.load(std::sync::atomic::Ordering::SeqCst) {
+            for store in self.stores.into_iter().flatten() {
+                worktree_edit::forget_deleted_pin(store, &self.row.id, &pin.container_id);
+            }
+        }
     }
 }
 
@@ -521,6 +550,14 @@ async fn edit_session(
         return Err(response);
     }
     let cli_rename = matches!(&edit, SessionEdit::Rename(body) if body.cli.is_some());
+    let remove_container = match &edit {
+        SessionEdit::Rename(body) => body.remove_container,
+        SessionEdit::Worktree(body) => body.remove_container,
+    };
+    let leave_container = match &edit {
+        SessionEdit::Rename(body) => body.leave_container,
+        SessionEdit::Worktree(body) => body.leave_container,
+    };
     let typed_worktree_errors = cli_rename
         || matches!(&edit, SessionEdit::Worktree(body) if body.expected_profile.is_some());
     match &edit {
@@ -725,11 +762,11 @@ async fn edit_session(
         )?;
         let lifecycle = native.storage().acquire_instance_lifecycle_lock(&live.id)?;
         let rows = native.load()?;
-        let mut before = rows
+        let durable = rows
             .iter()
             .find(|row| row.id == live.id)
-            .cloned()
             .ok_or(crate::session::SessionGone)?;
+        let mut before = durable.clone();
         before.source_profile.clone_from(&live.source_profile);
         before.merge_runtime_from_reload(&live);
         anyhow::ensure!(
@@ -820,6 +857,14 @@ async fn edit_session(
         } else {
             None
         };
+        let moves_directory =
+            FsPath::new(&after.project_path) != edit_checkout(&before, recovered.as_deref());
+        let moves_workspace = moves_directory || after.project_path != before.project_path;
+        // Retry owns the durable profile and checkout, not the live status overlay.
+        // Refuse before worker retirement, container release, or Git effects.
+        if moves_workspace || after.source_profile != before.source_profile {
+            durable.require_sandbox_cleanup_resolved()?;
+        }
         if let Some(change) = change {
             if allow_unchanged {
                 if cli_rename
@@ -854,10 +899,10 @@ async fn edit_session(
                     FsPath::new(&after.project_path),
                     target_branch,
                 )?;
-            } else if cli_rename
-                && change.moves_dir
-                && (before.is_structured() || before.is_sandboxed())
+            } else if change.moves_dir
+                && (before.is_sandboxed() || (cli_rename && before.is_structured()))
             {
+                // For a sandbox, before the user is asked about its container.
                 let worktree = before
                     .worktree_info
                     .as_ref()
@@ -884,8 +929,6 @@ async fn edit_session(
         // before git/container effects, including for cross-profile duplicates.
         let target_rows = target.as_ref().map(SessionStore::load).transpose()?;
         ensure_unique(target_rows.as_deref().unwrap_or(&rows), &before, &after)?;
-        let moves_directory = FsPath::new(&after.project_path) != current_path;
-        let moves_workspace = moves_directory || after.project_path != before.project_path;
         let explicit_branch = explicit_branch
             .map(|branch| {
                 let info = before
@@ -904,9 +947,27 @@ async fn edit_session(
                 check_explicit_branch_claims(native.storage(), &before, current_path, edit)?;
             }
         }
-        if recovered.is_some() && moves_workspace && (before.is_structured() || cli_rename) {
-            release_recovered_sandbox(&before, false)?;
-        }
+        let left_behind = if leave_container && moves_workspace {
+            worktree_edit::leave_unreachable_pin(&mut before)?
+        } else {
+            None
+        };
+        // Before its worker is stopped.
+        let removes_container = if recovered.is_some() {
+            if moves_workspace && (before.is_structured() || cli_rename) {
+                release_recovered_sandbox(&before, false, remove_container, &mut false)?;
+            }
+            remove_container
+        } else {
+            moves_directory
+                && worktree_edit::agree_to_container_loss(
+                    &before.id,
+                    before.is_sandboxed(),
+                    before.sandbox_pin.as_ref(),
+                    before.is_structured(),
+                    remove_container,
+                )?
+        };
         Ok((
             native,
             target,
@@ -918,6 +979,8 @@ async fn edit_session(
             explicit_branch,
             moves_workspace,
             moves_directory,
+            removes_container,
+            left_behind,
             recovered,
             identity,
             title_lock,
@@ -936,6 +999,8 @@ async fn edit_session(
         explicit_branch,
         moves_workspace,
         moves_directory,
+        removes_container,
+        left_behind,
         recovered,
         identity,
         title_lock,
@@ -943,7 +1008,7 @@ async fn edit_session(
     ) = match prepared {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(error)) => {
-            let response = session_edit_error(&error, false, typed_worktree_errors, false);
+            let response = session_edit_error(&error, false, typed_worktree_errors, None);
             return Err(if cli_rename && response.status().is_server_error() {
                 rename_not_applied()
             } else {
@@ -974,17 +1039,47 @@ async fn edit_session(
     let effect_flag = effect_applied.clone();
     let sandbox_removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let removed_flag = sandbox_removed.clone();
+    let sandbox_aside_removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let aside_removed_flag = sandbox_aside_removed.clone();
     let worktree_outcome = Arc::new(std::sync::Mutex::new(None));
     let worktree_outcome_slot = worktree_outcome.clone();
     let old_title = before.title.clone();
     let new_title = after.title.clone();
     let (log_before, log_after) = (before.clone(), after.clone());
     let structured = before.is_structured();
+    let stops_container = structured && remove_container && moves_directory && recovered.is_none();
     let profiles = vec![before.source_profile.clone(), after.source_profile.clone()];
     let committed = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let changes = [(before, after)];
         let (before, after) = (&changes[0].0, &changes[0].1);
         let current_path = edit_checkout(before, recovered.as_deref());
+        let pin_removed = std::sync::atomic::AtomicBool::new(false);
+        let _forget = ForgetRemovedPin {
+            stores: [Some(&native), target.as_ref()],
+            row: before,
+            removed: &pin_removed,
+        };
+        if stops_container {
+            // The worker's container outlives it, and the user agreed to lose it.
+            if let Err(error) = worktree_edit::stop_sandbox_container(
+                &before.id,
+                before.is_sandboxed(),
+                before.sandbox_pin.as_ref(),
+            ) {
+                tracing::warn!(target: "containers.runtime", session = %before.id, %error,
+                    "could not stop the sandbox container before the worktree move");
+            }
+        }
+        let release_recovered = || -> anyhow::Result<()> {
+            let mut aside_removed = false;
+            let released =
+                release_recovered_sandbox(before, true, remove_container, &mut aside_removed);
+            aside_removed_flag.store(aside_removed, std::sync::atomic::Ordering::SeqCst);
+            let removed = released?;
+            pin_removed.store(removed, std::sync::atomic::Ordering::SeqCst);
+            removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
         let effect = |candidate: &Instance| -> anyhow::Result<()> {
             if let Some(edit) = &explicit_branch {
                 if let Some(found) = &recovered {
@@ -996,8 +1091,7 @@ async fn edit_session(
                     .filter(|_| moves_workspace && before.is_sandboxed())
                 {
                     edit.validate()?;
-                    let removed = release_recovered_sandbox(before, true)?;
-                    removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
+                    release_recovered()?;
                     found.ensure_authority(native.storage(), false)?;
                 }
                 match edit.apply() {
@@ -1045,25 +1139,55 @@ async fn edit_session(
                     FsPath::new(&after.project_path),
                     target_branch,
                 )?;
-                let removed = moves_workspace && release_recovered_sandbox(before, true)?;
-                removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
+                if moves_workspace {
+                    release_recovered()?;
+                }
                 if before.is_sandboxed() {
                     found.ensure_authority(native.storage(), moves_directory)?;
                 }
                 if allow_unchanged && !moves_directory && target_branch.is_none() {
                     return Ok(());
                 }
-                worktree_edit::edit_worktree_workdir_in(request, Some(&found.git))
+                worktree_edit::edit_worktree_workdir_in(request, Some(&found.git)).map_err(
+                    |error| match error {
+                        WorktreeEditError::Move(error) if before.is_sandboxed() => {
+                            crate::containers::DockerContainer::from_session_id(&before.id)
+                                .still_holds_folder(&error.to_string())
+                                .map_or(
+                                    WorktreeEditError::Move(error),
+                                    WorktreeEditError::ContainerHolds,
+                                )
+                        }
+                        error => error,
+                    },
+                )
             } else {
-                ensure_container_released(
+                let mut removal = SandboxReleaseRemoval::default();
+                let released = ensure_container_released(
                     &before.id,
                     before.is_sandboxed(),
+                    before.sandbox_pin.as_ref(),
                     WorktreeChange {
                         moves_dir: moves_directory,
                         renames_branch: false,
                     },
-                )?;
-                apply_worktree_edit(request, &before.id, before.is_sandboxed())
+                    current_path,
+                    removes_container,
+                    &mut removal,
+                );
+                pin_removed.store(removal.pin_removed, std::sync::atomic::Ordering::SeqCst);
+                aside_removed_flag.store(
+                    removal.recorded_aside_removed,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                removed_flag.store(
+                    (removal.container_removed && !removal.recorded_aside_removed)
+                        || removal.pin_removed
+                        || (removes_container && released.is_ok()),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                let released = released?;
+                apply_worktree_edit(request, released)
             };
             match result {
                 Ok(result) => {
@@ -1098,11 +1222,11 @@ async fn edit_session(
                 }
             }
         };
-        if let Some(target) = target {
+        if let Some(target) = &target {
             let group_move =
                 crate::session::GroupMovePlan::single(&before.group_path, &after.group_path);
             native.move_instances_to_with_effect(
-                &target,
+                target,
                 &changes,
                 crate::session::ProfileMovePlan {
                     group_move: &group_move,
@@ -1165,11 +1289,19 @@ async fn edit_session(
                 return Err(error);
             }
         }
-        Ok((identity, title_lock, lifecycle))
+        // Only explicit abandonment uses the unconditional forget. The drop guard
+        // handles verified pin removal; removing a different container is not enough.
+        if left_behind.is_some() {
+            let store = target.as_ref().unwrap_or(&native);
+            worktree_edit::forget_saved_pin(store, &changes[0].0.id);
+        }
+        Ok((identity, title_lock, lifecycle, left_behind))
     })
     .await;
-    let locks = match committed {
-        Ok(Ok(locks)) => locks,
+    let (locks, left_behind) = match committed {
+        Ok(Ok((identity, title_lock, lifecycle, left_behind))) => {
+            ((identity, title_lock, lifecycle), left_behind)
+        }
         Ok(Err(error)) => {
             let partial = effect_applied.load(std::sync::atomic::Ordering::SeqCst);
             if partial {
@@ -1184,7 +1316,13 @@ async fn edit_session(
                 &error,
                 partial,
                 typed_worktree_errors,
-                sandbox_removed.load(std::sync::atomic::Ordering::SeqCst),
+                if sandbox_removed.load(std::sync::atomic::Ordering::SeqCst) {
+                    Some(SANDBOX_REMOVED_NOTICE)
+                } else {
+                    sandbox_aside_removed
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        .then_some(worktree_edit::RECORDED_ASIDE_REMOVED_NOTICE)
+                },
             ));
         }
         Err(error) => {
@@ -1209,6 +1347,7 @@ async fn edit_session(
         .expect("worktree outcome slot")
         .take();
     warnings.extend(worktree.as_mut().and_then(|effect| effect.warning.take()));
+    warnings.extend(left_behind);
     if old_title != new_title && !structured {
         let rekey_id = id.to_owned();
         match tokio::task::spawn_blocking(move || rekey_tmux(&rekey_id, &old_title, &new_title))
@@ -1241,14 +1380,11 @@ fn session_edit_error(
     error: &anyhow::Error,
     partial: bool,
     typed_worktree_errors: bool,
-    sandbox_removed: bool,
+    sandbox_notice: Option<&str>,
 ) -> axum::response::Response {
-    let describe = |message: &str| {
-        if sandbox_removed {
-            format!("{message}{SANDBOX_REMOVED_NOTICE}")
-        } else {
-            message.to_owned()
-        }
+    let describe = |message: &str| match sandbox_notice {
+        Some(notice) => format!("{message} {notice}."),
+        None => message.to_owned(),
     };
     if error.is::<BranchOwnershipUnavailable>() {
         return rename_not_applied();
@@ -1257,7 +1393,7 @@ fn session_edit_error(
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "persist_failed",
-            "The Git branch rename outcome could not be verified; inspect the worktree before retrying",
+            describe("The Git branch rename outcome could not be verified; inspect the worktree before retrying."),
         );
     }
     if partial {
@@ -1270,7 +1406,7 @@ fn session_edit_error(
     if error.is::<crate::session::NativeStoreUnavailable>()
         || error.is::<crate::session::SessionCommitApplied>()
     {
-        if sandbox_removed {
+        if sandbox_notice.is_some() {
             return api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "persist_failed",
@@ -1278,6 +1414,9 @@ fn session_edit_error(
             );
         }
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if let Some(blocked) = error.downcast_ref::<crate::session::SandboxCleanupBlocked>() {
+        return api_error_with_code_header(blocked.code(), describe(&blocked.to_string()));
     }
     if error.is::<crate::session::LifecycleReservationError>()
         || error.is::<crate::session::ProfileMoveRejected>()
@@ -1317,9 +1456,36 @@ fn session_edit_error(
             RenameRefusal::Running | RenameRefusal::ContainerHoldsWorktree => {
                 ApiErrorCode::SessionRunning
             }
+            RenameRefusal::ContainerRemovalRequired(_) => ApiErrorCode::ContainerRemovalRequired,
+            RenameRefusal::SandboxUnreachable(_) => ApiErrorCode::SandboxUnreachable,
+            RenameRefusal::ContainerLeaveRequired(_) => ApiErrorCode::ContainerLeaveRequired,
             RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
         };
-        return if typed_worktree_errors {
+        // A refused edit may still have removed the container on the first endpoint.
+        // Do not send an endpoint diagnostic along with that public notice.
+        if sandbox_notice.is_some() {
+            let reason = match refusal {
+                RenameRefusal::ContainerRemovalRequired(_) => {
+                    "The sandbox container that still holds the worktree must be removed before its folder can move. Removal deletes files written outside the mounted folders."
+                }
+                RenameRefusal::ContainerLeaveRequired(_) => {
+                    "The runtime with the remaining sandbox container did not answer. Its files outside mounted folders stay in that container, and its processes may still change the checkout."
+                }
+                RenameRefusal::SandboxUnreachable(_) => {
+                    "AoE could not reach the runtime with the remaining sandbox container."
+                }
+                _ => return api_error_with_code_header(code, describe(&refusal.to_string())),
+            };
+            return api_error_with_code_header(code, describe(reason));
+        }
+        // Clients read the message only under a code they know.
+        let carries_message = matches!(
+            code,
+            ApiErrorCode::ContainerRemovalRequired
+                | ApiErrorCode::ContainerLeaveRequired
+                | ApiErrorCode::SandboxUnreachable
+        );
+        return if typed_worktree_errors || carries_message {
             api_error_with_code_header(code, refusal.to_string())
         } else {
             api_error(code.status(), code.as_str(), refusal.to_string())
@@ -1327,11 +1493,10 @@ fn session_edit_error(
     }
     if let Some(error) = error.downcast_ref::<WorktreeEditError>() {
         let (status, message) = worktree_edit_error_response(error);
-        let message = if sandbox_removed {
-            describe(&message)
-        } else {
-            message
-        };
+        let message = describe(&message);
+        if matches!(error, WorktreeEditError::ContainerHolds(_)) {
+            return api_error_with_code_header(ApiErrorCode::ContainerRemovalRequired, message);
+        }
         if !typed_worktree_errors {
             return api_error(status, "worktree_edit_failed", message);
         }
@@ -1435,7 +1600,8 @@ fn worktree_edit_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to move the worktree, and rolling back the branch rename also failed; the repository may be left on the new branch".to_string(),
         ),
-        E::Git(_) => (
+        E::ContainerHolds(message) => (StatusCode::CONFLICT, message.clone()),
+        E::Git(_) | E::Move(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to move the worktree".to_string(),
         ),
@@ -1471,6 +1637,7 @@ pub async fn attach_session_project(
                 &id,
                 ApiErrorCode::AttachProjectRefused,
                 local,
+                None,
                 "Project path or name is required",
             );
         }
@@ -1502,6 +1669,7 @@ pub async fn attach_session_project(
                 &id,
                 ApiErrorCode::AttachProjectRefused,
                 local,
+                None,
                 message,
             )
         }
@@ -1512,9 +1680,16 @@ pub async fn attach_session_project(
     } else {
         crate::session::attach_project::ExistingBranch::Refuse
     };
-    let result =
-        crate::server::attach_project::attach_project(&state, &id, &repo, on_existing, strict)
-            .await;
+    let result = crate::server::attach_project::attach_project(
+        &state,
+        &id,
+        &repo,
+        on_existing,
+        strict,
+        body.remove_container,
+        body.leave_container,
+    )
+    .await;
     drop(namespace);
     match result {
         Ok((outcome, worker)) => {
@@ -1555,7 +1730,33 @@ pub async fn attach_session_project(
                 AttachError::SandboxPolicy(cause) => {
                     crate::server::api::sandbox_policy_response(cause)
                 }
-                AttachError::Unconfirmed => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                AttachError::ContainerRemovalRequired(reason) => api_error_with_code_header(
+                    ApiErrorCode::ContainerRemovalRequired,
+                    reason.clone(),
+                ),
+                AttachError::ContainerLeaveRequired(reason) => {
+                    api_error_with_code_header(ApiErrorCode::ContainerLeaveRequired, reason.clone())
+                }
+                AttachError::SandboxUnreachable(reason) => {
+                    api_error_with_code_header(ApiErrorCode::SandboxUnreachable, reason.clone())
+                }
+                AttachError::Unconfirmed {
+                    loss: Some(loss),
+                    recovery,
+                } => {
+                    let mut message = format!(
+                        "AoE could not confirm the result of the project attachment. {loss}. \
+                         Check the session and its folders before trying again."
+                    );
+                    if let Some(recovery) = recovery.as_ref().filter(|_| local) {
+                        message.push('\n');
+                        message.push_str(recovery);
+                    }
+                    api_error_with_code_header(ApiErrorCode::OutcomeUnconfirmed, message)
+                }
+                AttachError::Unconfirmed { loss: None, .. } => {
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                }
                 AttachError::TurnInFlight if strict => {
                     attach_project_refusal(ApiErrorCode::SessionRunning)
                 }
@@ -1583,6 +1784,7 @@ pub async fn attach_session_project(
                         &id,
                         ApiErrorCode::AttachProjectRefused,
                         local,
+                        lost_container(cause),
                         format!("{recovery}\n{cause:#}"),
                     )
                 }
@@ -1603,7 +1805,8 @@ pub async fn attach_session_project(
                     } else {
                         ApiErrorCode::AttachProjectRefused
                     };
-                    attach_project_diagnostic(&id, code, local, format!("{cause:#}"))
+                    let lost = lost_container(cause);
+                    attach_project_diagnostic(&id, code, local, lost, format!("{cause:#}"))
                 }
                 AttachError::Rejected(cause) if save_failed(cause) => api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1622,10 +1825,17 @@ fn save_failed(cause: &anyhow::Error) -> bool {
     cause.is::<crate::session::attach_project::AttachPersistFailed>()
 }
 
+fn lost_container(cause: &anyhow::Error) -> Option<&str> {
+    cause
+        .downcast_ref::<crate::server::attach_project::ContainerLost>()
+        .map(|lost| lost.notice.as_str())
+}
+
 fn attach_project_diagnostic(
     id: &str,
     code: ApiErrorCode,
     local: bool,
+    lost: Option<&str>,
     message: impl Into<String>,
 ) -> axum::response::Response {
     let mut message = message.into();
@@ -1638,6 +1848,8 @@ fn attach_project_diagnostic(
             message.push_str("… (see Daemon log)");
         }
         api_error_with_code_header(code, message)
+    } else if let Some(lost) = lost {
+        api_error_with_code_header(code, format!("Project attachment refused. {lost}."))
     } else {
         attach_project_refusal(code)
     }

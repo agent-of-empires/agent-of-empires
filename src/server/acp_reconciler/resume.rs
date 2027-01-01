@@ -395,6 +395,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
         Ok(req) => req,
         Err(PrepFailure::Reported | PrepFailure::Cancelled) => return ResumeOutcome::SpawnFinished,
         Err(PrepFailure::Raced) => return ResumeOutcome::Retry,
+        Err(PrepFailure::CleanupBlocked) => return ResumeOutcome::AdmissionDeferred,
     };
     let agent = req.agent.clone();
     match state.acp_supervisor.spawn_inner(req, reservation).await {
@@ -406,6 +407,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
             }
         }
         Err(SupervisorError::TeardownPending(_)) => return ResumeOutcome::Retry,
+        Err(SupervisorError::SandboxCleanupBlocked(_)) => return ResumeOutcome::AdmissionDeferred,
         // The supervisor already parked the session; a startup error would bury it.
         Err(SupervisorError::Acp(crate::acp::acp_client::AcpError::RateLimited(_))) | Ok(()) => {}
         Err(e) => report_spawn_failure(&state.session_service, &target, &agent, &e).await,
@@ -462,7 +464,9 @@ async fn report_spawn_failure(
 ) {
     if matches!(
         error,
-        SupervisorError::AlreadyRunning(_) | SupervisorError::SpawnCancelled(_)
+        SupervisorError::AlreadyRunning(_)
+            | SupervisorError::SpawnCancelled(_)
+            | SupervisorError::SandboxCleanupBlocked(_)
     ) {
         return;
     }
@@ -491,6 +495,7 @@ enum PrepFailure {
     Reported,
     /// The row changed under the tick; the next tick re-evaluates it.
     Raced,
+    CleanupBlocked,
     /// A stop cancelled the launch.
     Cancelled,
 }
@@ -551,6 +556,9 @@ async fn build_spawn_request(
         let Some(inst) = instances.iter().find(|i| i.id == target.id) else {
             return Err(PrepFailure::Raced);
         };
+        if inst.sandbox_cleanup.is_some() {
+            return Err(PrepFailure::CleanupBlocked);
+        }
         if inst.terminal_handoff.is_some()
             || !inst.launch_is_finalized()
             || inst.lifecycle_generation != target.lifecycle_generation
@@ -598,7 +606,13 @@ async fn build_spawn_request(
         exclusion,
     )
     .await
-    .map_err(|_| PrepFailure::Raced)?;
+    .map_err(|error| {
+        if error.is::<crate::session::SandboxCleanupBlocked>() {
+            PrepFailure::CleanupBlocked
+        } else {
+            PrepFailure::Raced
+        }
+    })?;
     let account = super::launch_account(&instance);
     let ensured = crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
         native.clone(),
@@ -613,6 +627,9 @@ async fn build_spawn_request(
         // A stop that won during preparation is a cancellation, whatever the preparation returned.
         Err(_) if cancelled.is_cancelled() => return Err(PrepFailure::Cancelled),
         Err(e) => {
+            if e.is::<crate::session::SandboxCleanupBlocked>() {
+                return Err(PrepFailure::CleanupBlocked);
+            }
             if let Some(blocked) = e.downcast_ref::<crate::session::SandboxLoginRequired>() {
                 tracing::warn!(target: "acp.supervisor", session = %target.id, "resume launch held: {blocked}");
                 service.sandbox_login.hold(&target.id, origin, blocked);
@@ -729,14 +746,18 @@ pub(crate) async fn trigger_resume_observing(
     origin: LaunchOrigin,
     observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
 ) -> Result<ResumeTrigger, SupervisorError> {
-    if service
+    if let Some(row) = service
         .instances
         .read()
         .await
         .iter()
-        .any(|row| row.id == id && row.terminal_handoff.is_some())
+        .find(|row| row.id == id)
     {
-        return Ok(ResumeTrigger::NotFound);
+        row.require_sandbox_cleanup_resolved()
+            .map_err(SupervisorError::SandboxCleanupBlocked)?;
+        if row.terminal_handoff.is_some() {
+            return Ok(ResumeTrigger::NotFound);
+        }
     }
     // Unknown turn state defers the wake: replacing the worker without closing an
     // orphaned turn would leave the session Running.
@@ -844,10 +865,12 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
 pub(super) async fn respawnable_now(state: &Arc<AppState>, id: &str) -> bool {
     let row = {
         let instances = state.instances.read().await;
-        instances
-            .iter()
-            .find(|row| row.id == id)
-            .map(|row| (row.terminal_handoff.is_some(), row.is_sandboxed()))
+        instances.iter().find(|row| row.id == id).map(|row| {
+            (
+                row.terminal_handoff.is_some() || row.sandbox_cleanup.is_some(),
+                row.is_sandboxed(),
+            )
+        })
     };
     if row.is_some_and(|(handing_off, _)| handing_off) {
         return false;

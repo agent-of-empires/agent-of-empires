@@ -149,6 +149,8 @@ pub enum HttpError {
     AcpWorkerKillUnsupported,
     #[error("ACP stop committed; Worker retirement is pending")]
     AcpWorkerRetirementPending,
+    #[error("{0}")]
+    SandboxCleanupBlocked(&'static str),
     #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
     NamedCancelNotFound(String),
     #[error("approval already resolved")]
@@ -2020,6 +2022,9 @@ fn classify_code(
     resolving: bool,
 ) -> HttpError {
     use crate::daemon::ApiErrorCode;
+    if let Some(message) = code.and_then(ApiErrorCode::sandbox_cleanup_message) {
+        return HttpError::SandboxCleanupBlocked(message);
+    }
     match (status, code) {
         (StatusCode::UNAUTHORIZED, _) => HttpError::Unauthorized,
         (_, Some(ApiErrorCode::ReadOnly)) => HttpError::ReadOnly,

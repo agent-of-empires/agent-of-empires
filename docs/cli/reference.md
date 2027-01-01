@@ -407,7 +407,7 @@ Remove a session
 
 * `--delete-worktree` — With --purge, delete the worktree directory (default: keep it).
 
-   Without --purge, trashing moves a managed worktree into a sibling `.aoe-trash` folder, unless another session uses it.
+   Without --purge, trashing moves a managed worktree into a sibling `.aoe-trash` folder, unless the session has a sandbox container or another session uses the worktree.
 * `--delete-branch` — Delete git branch after worktree removal (default: per config)
 * `--force` — Force worktree removal even with untracked/modified files
 * `--keep-container` — Keep container instead of deleting it (default: delete per config)
@@ -635,6 +635,8 @@ Rename a session
 * `-g`, `--group <GROUP>` — New group for the session (empty string to ungroup)
 * `--rename-branch` — When the session is tied (session.tie_workdir_to_name) and an aoe-managed worktree, also rename the underlying git branch to match. Off by default; ignored for untied / non-worktree sessions
 * `--branch <BRANCH>` — Rename the Git branch without moving the worktree directory
+* `--remove-container` — Agree to lose the session's sandbox container when this moves the worktree: the next start creates a new one. The files the session wrote outside its mounted folders are lost. Without this flag, AoE refuses the move and says so
+* `--leave-container` — Go on when the runtime the session's sandbox container was built on does not answer, and leave the container there. It may still be running. This never removes a container
 
 
 
@@ -668,6 +670,8 @@ Edit a managed worktree session's workdir directory name (and, optionally, its g
 
 * `--name <NAME>` — New workdir (worktree directory) name
 * `--rename-branch` — Also rename the underlying git branch to match the new name
+* `--remove-container` — Agree to lose the session's sandbox container when this moves the worktree: the next start creates a new one. The files the session wrote outside its mounted folders are lost. Without this flag, AoE refuses the move and says so
+* `--leave-container` — Go on when the runtime the session's sandbox container was built on does not answer, and leave the container there. It may still be running. This never removes a container
 
 
 
@@ -718,6 +722,8 @@ Attach another repo to an existing session, creating a worktree for it and resta
 ###### **Options:**
 
 * `--attach-existing-branch` — Check out a branch that already exists in the repo being attached instead of refusing. A same-named branch in another repo can hold unrelated commits, so this is off by default. When set, aoe records the branch as not its own and leaves it in place when the session is deleted
+* `--remove-container` — Agree to lose the session's sandbox container when the attached project changes its folders: the next start creates a new one. The files the session wrote outside its mounted folders are lost. Without this flag, AoE refuses and says so
+* `--leave-container` — Go on when the runtime the session's sandbox container was built on does not answer, and leave the container there. It may still be running. This never removes a container
 
 
 

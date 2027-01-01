@@ -116,16 +116,19 @@ export async function trashSessions(
   deps: TrashDeps & { onError: (id: string) => void },
 ): Promise<boolean> {
   let anyFailed = false;
+  // Sessions trashed together often share a warning.
+  const warnings = new Set<string>();
   for (const id of ids) {
     const res = await trashSession(id);
     if (res) {
       deps.applySession(res);
-      res.warnings?.forEach((warning) => deps.notify?.info?.(warning));
+      res.warnings?.forEach((warning) => warnings.add(warning));
     } else {
       anyFailed = true;
       deps.onError(id);
     }
   }
+  warnings.forEach((warning) => deps.notify?.info?.(warning));
   if (anyFailed) {
     deps.notify?.error?.("Failed to move session to trash");
   } else {

@@ -11,6 +11,7 @@ import {
 import { BridgeRefusal, type BridgeCall, type PageTabs } from "../../lib/pluginBridge";
 import { openExternalHref } from "../../lib/pluginHref";
 import { readOnceMore, sendOnce } from "../../lib/readRetry";
+import { reportInfo } from "../../lib/toastBus";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import type { PageSpeechCalls } from "./usePageSpeech";
 
@@ -92,10 +93,13 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
       await requireListed(pluginId, call.sessionId, sendOnce());
       if (!(await setSessionArchive(call.sessionId, true))) throw new Error("archive failed");
       return null;
-    case "session.trash":
+    case "session.trash": {
       await requireListed(pluginId, call.sessionId, sendOnce());
-      if (!(await trashSession(call.sessionId))) throw new Error("trash failed");
+      const trashed = await trashSession(call.sessionId);
+      if (!trashed) throw new Error("trash failed");
+      trashed.warnings?.forEach((warning) => reportInfo(warning));
       return null;
+    }
     case "session.contextMenu": {
       await requireListed(pluginId, call.sessionId);
       const { sessionId, x, y, items } = call;

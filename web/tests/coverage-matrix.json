@@ -3219,6 +3219,19 @@
       "notes": "The item is reachable under More on desktop, nothing is sent before the confirmation, and the dialog and both buttons fit the viewport."
     },
     {
+      "id": "sessions.container-removal",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/components/__tests__/ContainerRemovalPrompt.test.tsx"],
+      "components": [
+        "web/src/components/ContainerRemovalPrompt.tsx",
+        "web/src/lib/containerRemoval.ts",
+        "web/src/lib/trashActions.ts",
+        "web/src/lib/api.ts"
+      ],
+      "notes": "A rename, a worktree name or an attached project that needs the Session's container removed asks first, and is sent again with remove_container only on consent. A trash asks nothing and says once that the worktrees stay. The daemon side is covered by a_folder_change_removes_the_container_only_on_consent."
+    },
+    {
       "id": "sidebar.workspace-ordering",
       "kind": "live-playwright",
       "risk": "medium",
@@ -3317,6 +3330,24 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/lib/api.ts"
       ]
+    },
+    {
+      "id": "session.sandbox-cleanup-after-stop",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/lib/api.test.ts",
+        "src/components/__tests__/SessionRowSiblingTargets.test.tsx",
+        "src/components/acp/sessionState.test.ts"
+      ],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/lib/api.ts",
+        "web/src/lib/sandboxCleanup.ts",
+        "web/src/components/sidebar/SessionRowMenu.tsx",
+        "web/src/components/acp/StructuredView.tsx"
+      ],
+      "notes": "Stop keeps the Daemon's typed replies, including a distinct worker retirement refusal. A stopped row sends only the selected sandbox cleanup attempt to the retry endpoint. Manual or read-only recovery has no retry action. While cleanup is pending, Start is absent and structured Send is blocked."
     },
     {
       "id": "sidebar.trash-order",

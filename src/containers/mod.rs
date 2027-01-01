@@ -24,7 +24,8 @@ pub use container_interface::{
 use error::Result;
 #[cfg(test)]
 pub(crate) use execution::persisted_sample;
-pub use execution::{ContainerExecutionSnapshot, RuntimeExecutionSnapshot};
+pub(crate) use execution::RECORDED_STOP_BUDGET;
+pub use execution::{ContainerExecutionSnapshot, PodmanStore, RuntimeExecutionSnapshot};
 pub use runtime::RuntimeKind;
 pub use runtime::{ContainerRuntime, ContainerState};
 
@@ -219,7 +220,11 @@ impl DockerContainer {
             tracing::warn!(target: "containers.runtime", name = %self.name, %error,
                 "could not pin the sandbox runtime");
         }
-        reconcile_pin(current, fresh.ok(), id)
+        let fresh = fresh.ok().map(|runtime| {
+            let store = runtime.podman_store();
+            (runtime, store)
+        });
+        reconcile_pin(current, fresh, id)
     }
 
     pub fn exists(&self) -> Result<bool> {
@@ -417,10 +422,8 @@ impl DockerContainer {
     /// classification, but the session-scoped named ignore volumes
     /// (`aoe-vi-{session_id}-*`, e.g. `target/`, `node_modules/`) are left
     /// intact so the recreated container re-attaches the ones whose container
-    /// path is unchanged. Used on the worktree-move discard path where the
-    /// container is dropped to pick up a new bind mount and will be recreated
-    /// immediately; [`Self::remove_stranded_named_ignore_volumes`] reclaims the rest
-    /// at that create.
+    /// path is unchanged. Only for Recreate container: whatever else replaces a
+    /// container keeps it until the new one runs.
     ///
     /// The same invariant as [`Self::teardown`] applies: callers must invoke
     /// this unconditionally and act on the returned outcome; it must never
@@ -433,18 +436,8 @@ impl DockerContainer {
     /// Remove this container only if it is not running, preserving its named
     /// ignore volumes.
     ///
-    /// The non-force counterpart to [`Self::discard`], for the one caller that
-    /// legitimately reaches removal through a `probe_running()` gate
-    /// ([`crate::session::worktree_edit::ensure_sandbox_container_released`]).
-    /// That gate must not force-remove: it runs unlocked from the CLI and TUI
-    /// paths, so a container that started between the probe and here would be
-    /// force-killed under a live agent. Without `-f` the runtime refuses,
-    /// which surfaces as [`Teardown::Failed`] and makes the gate report the
-    /// worktree as held, which is the fail-closed answer it already wants.
-    ///
-    /// Do not reach for this anywhere else: [`Self::discard`]'s
-    /// invoke-unconditionally invariant (#2596) still holds for every other
-    /// removal path.
+    /// The non-force counterpart to [`Self::discard`]: the runtime refuses a container that came
+    /// up meanwhile, which surfaces as [`Teardown::Failed`].
     pub fn discard_if_stopped(&self) -> Teardown {
         self.remove_every_name(false)
     }
@@ -494,18 +487,19 @@ impl DockerContainer {
 /// when it names the same kind and endpoint, and is otherwise ignored.
 fn reconcile_pin(
     current: Option<&crate::session::SandboxPin>,
-    fresh: Option<RuntimeExecutionSnapshot>,
+    fresh: Option<(RuntimeExecutionSnapshot, Option<PodmanStore>)>,
     id: &str,
 ) -> Option<crate::session::SandboxPin> {
-    let build = |runtime| crate::session::SandboxPin {
+    let build = |(runtime, store)| crate::session::SandboxPin {
         runtime,
         container_id: id.to_owned(),
+        store,
     };
     match (current.filter(|pin| pin.container_id == id), fresh) {
-        (Some(pin), Some(fresh))
-            if fresh.kind == pin.runtime.kind && fresh.endpoint == pin.runtime.endpoint =>
+        (Some(pin), Some((runtime, store)))
+            if runtime.kind == pin.runtime.kind && runtime.endpoint == pin.runtime.endpoint =>
         {
-            Some(build(fresh))
+            Some(build((runtime, store.or_else(|| pin.store.clone()))))
         }
         (Some(pin), _) => Some(pin.clone()),
         (None, fresh) => fresh.map(build),
@@ -609,7 +603,7 @@ mod tests {
             ),
         ];
         for (current, fresh, id, program, endpoint) in cases {
-            let result = reconcile_pin(current, fresh, id).unwrap();
+            let result = reconcile_pin(current, fresh.map(|runtime| (runtime, None)), id).unwrap();
             assert_eq!(result.container_id, id);
             assert_eq!(result.runtime.program.to_str().unwrap(), program);
             assert_eq!(&result.runtime.endpoint, endpoint);

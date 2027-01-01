@@ -97,7 +97,7 @@ Unless the session is already a workspace, its directory moves, so it is stopped
 
 Scratch sessions cannot accept attached repositories; they have no repository of their own.
 
-A sandboxed session has its container recreated, since bind mounts are fixed at creation and the container mounts the common ancestor of the workspace and every repo. Build caches go with the container under the default [volume ignores strategy](sandbox.md#volume-ignores-strategy); under `"named"` they are keyed on their container path and survive an attach that leaves that path alone. Attaching a repo from outside the current common ancestor moves every mount, so those caches start cold and the volumes they leave behind need removing by hand.
+A sandboxed session gets a new container, since bind mounts are fixed at creation and the container mounts the common ancestor of the workspace and every repo. AoE [asks before it replaces the old one](sandbox.md#when-aoe-replaces-a-container), because files outside its mounts are lost. Build caches go with the container under the default [volume ignores strategy](sandbox.md#volume-ignores-strategy); under `"named"` they are keyed on their container path and survive an attach that leaves that path alone. Attaching a repo from outside the current common ancestor moves every mount, so those caches start cold and the volumes they leave behind need removing by hand.
 
 ### Kept workspace directories
 

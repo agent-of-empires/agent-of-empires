@@ -1956,6 +1956,7 @@ impl RetryStartingGuard {
             | E::Superseded(_)
             | E::Blocked(_)
             | E::SandboxRequired(_)
+            | E::SandboxCleanupBlocked(_)
             | E::StopSuperseded(_)
             | E::SessionGone(_)
             | E::NativeStoreUnavailable

@@ -141,10 +141,12 @@ import {
   trashRecoveryTargetIsCurrent,
   type TrashRecoveryTarget,
 } from "./lib/trashActions";
+import { sandboxCleanupFailure, sandboxCleanupGuidance } from "./lib/sandboxCleanup";
 import {
   loginStatus,
   logout,
   stopSession,
+  retrySandboxCleanup,
   startSession,
   acpEnable,
   fetchSessionSurfaces,
@@ -424,6 +426,7 @@ import { usePluginSearch } from "./hooks/usePluginSearch";
 import { BannerStack } from "./components/BannerStack";
 import { useAboutWatch } from "./hooks/useAboutWatch";
 import { SandboxImageProvider } from "./components/SandboxImageProvider";
+import { ContainerRemovalPrompt } from "./components/ContainerRemovalPrompt";
 import { ElevationPrompt } from "./components/ElevationPrompt";
 
 export default function App() {
@@ -599,6 +602,7 @@ export default function App() {
                   </SidebarCountsShownContext.Provider>
                 </PluginUiProvider>
                 <ElevationPrompt />
+                <ContainerRemovalPrompt />
               </MobileKeyBarContext.Provider>
             </PanelDefaultsContext.Provider>
           </SystemHealthEnabledContext.Provider>
@@ -1956,19 +1960,51 @@ function AppContent({
     if (!stoppingSession) return;
     const sessionId = stoppingSession.id;
 
-    // Close the dialog and show "Stopped" immediately; the 2s status poller
-    // reconciles the true state and corrects this if the request fails.
     setStoppingSessionId(null);
-    setSessionStatus(sessionId, "Stopped");
-
     const result = await stopSession(sessionId);
-    if (!result) {
-      setSessionStatus(sessionId, "Error");
-      toastBus.handler?.error("Failed to stop session");
+    if (!result.ok) {
+      refreshSessions();
+      const retirementPending = result.code === "acp_worker_retirement_pending" || result.code === "teardown_pending";
+      reportError(
+        sandboxCleanupFailure(result.code) ??
+          (retirementPending ? "The Session is still stopping." : "Could not confirm that the Session stopped."),
+      );
       return;
     }
-    toastBus.handler?.info("Session stopped");
-  }, [stoppingSession, setSessionStatus]);
+    if (result.cursor) applySessionMutation({ session: result.session, cursor: result.cursor });
+    refreshSessions();
+    reportInfo("Session stopped");
+  }, [stoppingSession, applySessionMutation, refreshSessions]);
+
+  const handleRetrySandboxCleanup = useCallback(
+    async (sessionId: string, attemptId: string) => {
+      const session = readSessions().find((s) => s.id === sessionId);
+      if (caps.readOnly || (caps.cityhall && session?.view !== "structured")) return;
+      if (
+        session?.status !== "Stopped" ||
+        session.trashed_at ||
+        session.sandbox_cleanup?.status !== "retryable" ||
+        session.sandbox_cleanup.attempt_id !== attemptId
+      ) {
+        reportError("Sandbox cleanup changed. Reopen the session actions to check its status.");
+        refreshSessions();
+        return;
+      }
+      const result = await retrySandboxCleanup(sessionId, attemptId);
+      refreshSessions();
+      if (result.ok) {
+        reportInfo("Sandbox cleanup completed. The Session is still stopped.");
+      } else {
+        reportError(
+          sandboxCleanupFailure(result.code) ??
+            (result.code === "lifecycle_superseded"
+              ? "Sandbox cleanup changed. Reopen the session actions to check its status."
+              : "Could not confirm sandbox cleanup. Check the session actions before trying again."),
+        );
+      }
+    },
+    [caps.readOnly, caps.cityhall, readSessions, refreshSessions],
+  );
 
   const switchViewSession = switchViewTarget
     ? (workspaces.flatMap((w) => w.sessions).find((s) => s.id === switchViewTarget.sessionId) ?? null)
@@ -2089,18 +2125,25 @@ function AppContent({
 
   const handleStartSession = useCallback(
     async (sessionId: string) => {
+      if (caps.readOnly) return;
+      const session = readSessions().find((s) => s.id === sessionId);
+      if (session?.sandbox_cleanup) {
+        reportError(sandboxCleanupGuidance(session.sandbox_cleanup, caps.cityhall && session.view !== "structured"));
+        return;
+      }
       // Optimistic Starting; the status poller reconciles to the real state.
       setSessionStatus(sessionId, "Starting");
       const result = await startSession(sessionId);
       if (!result.ok) {
-        // A refused start (archived or trashed) left the session as it was.
-        setSessionStatus(sessionId, result.refused ? "Stopped" : "Error");
-        toastBus.handler?.error(result.message ?? "Failed to start session");
+        const cleanupFailure = sandboxCleanupFailure(result.code);
+        setSessionStatus(sessionId, result.refused || cleanupFailure ? "Stopped" : "Error");
+        if (cleanupFailure) refreshSessions();
+        reportError(cleanupFailure ?? result.message ?? "Failed to start session");
         return;
       }
-      toastBus.handler?.info(result.session.message ?? "Session started");
+      reportInfo(result.session.message ?? "Session started");
     },
-    [setSessionStatus],
+    [caps.cityhall, caps.readOnly, readSessions, refreshSessions, setSessionStatus],
   );
 
   const handleCreateSession = useCallback(
@@ -2806,8 +2849,10 @@ function AppContent({
       const feature = SESSION_STATE_FEATURE[action];
       if (feature) reportFeatureUse(feature);
       const result = await run[action]();
-      if (result) applySession(result);
-      else reportError(`Failed to ${action} session`);
+      if (result) {
+        applySession(result);
+        result.warnings?.forEach((warning) => reportInfo(warning));
+      } else reportError(`Failed to ${action} session`);
     },
     [applySession, handleRestoreSession],
   );
@@ -2848,6 +2893,7 @@ function AppContent({
         onDelete: handleDeleteSession,
         onStop: handleStopSession,
         onStart: handleStartSession,
+        onRetrySandboxCleanup: handleRetrySandboxCleanup,
         onSwitchView: handleSwitchView,
         onCreateSession: handleCreateSession,
         canToggleMcp: !caps.cityhall,
@@ -3173,6 +3219,7 @@ function AppContent({
                           acpAgent={session.acp_agent ?? null}
                           startedBefore={hasStartedBefore(session)}
                           sessionStopped={session.status === "Stopped"}
+                          sandboxCleanup={session.sandbox_cleanup}
                           acpProvider={session.acp_provider ?? null}
                           acpProviders={session.acp_providers}
                           agentProfile={session.agent_profile}
@@ -3922,6 +3969,7 @@ function AppContent({
                     onRetryTrash={handleRetryTrash}
                     onStopSession={handleStopSession}
                     onStartSession={handleStartSession}
+                    onRetrySandboxCleanup={handleRetrySandboxCleanup}
                     onSwitchView={handleSwitchView}
                     readOnly={caps.readOnly}
                     canArrangeView={!caps.cityhall}

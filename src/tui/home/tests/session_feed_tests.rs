@@ -3016,6 +3016,83 @@ fn purge_dialog_rejects_stale_target_on_keyboard_and_mouse() {
 
 #[test]
 #[serial]
+fn sandbox_cleanup_palette_submits_only_the_selected_retryable_attempt() {
+    use crate::daemon::{SandboxCleanup, SandboxCleanupStatus, SessionMutation};
+    use crate::tui::session_feed::SessionRequest;
+
+    let enter = key(KeyCode::Enter);
+    for (status, replace_attempt) in [
+        (None, false),
+        (Some(SandboxCleanupStatus::Manual), false),
+        (Some(SandboxCleanupStatus::Retryable), true),
+        (Some(SandboxCleanupStatus::Retryable), false),
+    ] {
+        let mut env = create_test_env_empty();
+        let id = structured_row(&mut env, Status::Stopped);
+        let snapshot = |view: &HomeView, attempt_id: &str| {
+            let SessionFeedResult::Snapshot(mut snapshot) = daemon_snapshot(view, &id, "Stopped")
+            else {
+                unreachable!("fixture must be a snapshot");
+            };
+            Arc::make_mut(&mut snapshot).contents.sessions[0].sandbox_cleanup =
+                status.map(|status| SandboxCleanup {
+                    status,
+                    attempt_id: attempt_id.into(),
+                });
+            SessionFeedResult::Snapshot(snapshot)
+        };
+        env.view
+            .session_feed
+            .publish_for_test(snapshot(&env.view, "observed-attempt"));
+        env.view.apply_session_feed();
+        env.view.rebuild_flat_items();
+        env.view.select_session_by_id(&id);
+        let mut capture = env.view.session_feed.capture_request_driver_for_test();
+
+        if status.is_some() {
+            assert!(env.view.activate_selected_session().is_none());
+            assert!(env.view.info_dialog.take().is_some());
+            env.view
+                .restart_selected_session(None, None, None, None)
+                .unwrap();
+            assert!(env.view.info_dialog.take().is_some());
+            assert!(capture().is_none(), "flagged rows must not start");
+        }
+
+        env.view.handle_key(
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            None,
+        );
+        for ch in "Retry sandbox cleanup".chars() {
+            env.view.handle_key(key(KeyCode::Char(ch)), None);
+        }
+        if replace_attempt {
+            env.view
+                .session_feed
+                .publish_for_test(snapshot(&env.view, "new-attempt"));
+            env.view.apply_session_feed();
+        }
+        env.view.handle_key(enter, None);
+
+        if status == Some(SandboxCleanupStatus::Retryable) && !replace_attempt {
+            let command = capture().expect("chosen retry must submit");
+            assert_eq!(command.id, id);
+            let SessionRequest::Mutation(SessionMutation::RetrySandboxCleanup { attempt_id }) =
+                command.request
+            else {
+                panic!("expected a cleanup-only retry");
+            };
+            assert_eq!(attempt_id, "observed-attempt");
+        }
+        assert!(
+            capture().is_none(),
+            "no further retry for {status:?}, replaced={replace_attempt}"
+        );
+    }
+}
+
+#[test]
+#[serial]
 fn retained_trash_context_menu_keeps_opening_epoch() {
     use crate::session::{LifecycleOperation, LifecycleReservation};
     use crate::tui::dialogs::{ContextMenuAction, ContextMenuDialog};

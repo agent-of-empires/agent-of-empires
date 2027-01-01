@@ -270,6 +270,16 @@ pub struct RenameArgs {
     /// Rename the Git branch without moving the worktree directory
     #[arg(long, conflicts_with = "rename_branch")]
     branch: Option<String>,
+
+    /// Agree to lose the session's sandbox container when this moves the worktree: the next
+    /// start creates a new one. The files the session wrote outside its mounted
+    /// folders are lost. Without this flag, AoE refuses the move and says so.
+    #[arg(long)]
+    remove_container: bool,
+    /// Go on when the runtime the session's sandbox container was built on does not answer, and
+    /// leave the container there. It may still be running. This never removes a container.
+    #[arg(long)]
+    leave_container: bool,
 }
 
 #[derive(Args)]
@@ -284,6 +294,16 @@ pub struct SetWorktreeNameArgs {
     /// Also rename the underlying git branch to match the new name
     #[arg(long)]
     rename_branch: bool,
+
+    /// Agree to lose the session's sandbox container when this moves the worktree: the next
+    /// start creates a new one. The files the session wrote outside its mounted
+    /// folders are lost. Without this flag, AoE refuses the move and says so.
+    #[arg(long)]
+    remove_container: bool,
+    /// Go on when the runtime the session's sandbox container was built on does not answer, and
+    /// leave the container there. It may still be running. This never removes a container.
+    #[arg(long)]
+    leave_container: bool,
 }
 
 #[derive(Args)]
@@ -370,6 +390,15 @@ pub struct AddProjectArgs {
     /// deleted.
     #[arg(long)]
     pub attach_existing_branch: bool,
+    /// Agree to lose the session's sandbox container when the attached project changes its
+    /// folders: the next start creates a new one. The files the session wrote
+    /// outside its mounted folders are lost. Without this flag, AoE refuses and says so.
+    #[arg(long)]
+    pub remove_container: bool,
+    /// Go on when the runtime the session's sandbox container was built on does not answer, and
+    /// leave the container there. It may still be running. This never removes a container.
+    #[arg(long)]
+    pub leave_container: bool,
 }
 
 #[derive(Args)]
@@ -1922,11 +1951,13 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
                     expected_profile: row.profile,
                     branch: args.branch,
                 }),
+                remove_container: args.remove_container,
+                leave_container: args.leave_container,
             },
             &info.epoch,
         )
         .await
-        .map_err(rename_mutation_error)?
+        .map_err(|error| rename_mutation_error(error, args.leave_container))?
         .outcome;
     let receipt = outcome.cli.context(RENAME_UNCONFIRMED)?;
     use super::terminal_text;
@@ -1959,10 +1990,39 @@ async fn rename_session(profile: &str, args: RenameArgs) -> Result<()> {
 const RENAME_UNCONFIRMED: &str =
     "Rename outcome unconfirmed; check the session and worktree before retrying";
 
-fn rename_mutation_error(error: DaemonClientError) -> anyhow::Error {
+/// The Daemon's refusal says what the removal loses. `left`: the command had `--leave-container`.
+fn container_removal_required(error: &DaemonClientError, left: bool) -> anyhow::Error {
+    let without = if left {
+        ", without --leave-container"
+    } else {
+        ""
+    };
+    anyhow::anyhow!(
+        "{} If you agree, run the command again with --remove-container{without}.",
+        super::terminal_text(&error.to_string())
+    )
+}
+
+/// The Daemon's refusal says what stays behind.
+fn container_leave_required(error: &DaemonClientError) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} If you agree, run the command again, adding --leave-container.",
+        super::terminal_text(&error.to_string())
+    )
+}
+
+fn rename_mutation_error(error: DaemonClientError, left: bool) -> anyhow::Error {
     use reqwest::StatusCode;
 
     match &error {
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::ContainerRemovalRequired),
+            ..
+        } => container_removal_required(&error, left),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::ContainerLeaveRequired),
+            ..
+        } => container_leave_required(&error),
         DaemonClientError::Status {
             code: Some(ApiErrorCode::ProfileMismatch),
             ..
@@ -1975,8 +2035,9 @@ fn rename_mutation_error(error: DaemonClientError) -> anyhow::Error {
         } => anyhow::anyhow!("Daemon changed before the rename. Reconnect before sending changes."),
         DaemonClientError::Status {
             code: Some(ApiErrorCode::OutcomeUnconfirmed),
+            body,
             ..
-        } => anyhow::anyhow!(RENAME_UNCONFIRMED),
+        } if body.is_empty() => anyhow::anyhow!(RENAME_UNCONFIRMED),
         DaemonClientError::Status { status, code, .. }
             if *code == Some(ApiErrorCode::RenameNotApplied)
                 || (status.is_client_error() && *status != StatusCode::REQUEST_TIMEOUT) =>
@@ -2080,11 +2141,13 @@ async fn set_worktree_name(profile: &str, args: SetWorktreeNameArgs) -> Result<(
                 name: args.name,
                 rename_branch: args.rename_branch,
                 expected_profile: Some(row.profile),
+                remove_container: args.remove_container,
+                leave_container: args.leave_container,
             },
             &info.epoch,
         )
         .await
-        .map_err(worktree_name_mutation_error)?
+        .map_err(|error| worktree_name_mutation_error(error, args.leave_container))?
         .outcome;
     let path = outcome.new_path.context(
         "Worktree edit outcome is unconfirmed; check the session and worktree before retrying",
@@ -2103,11 +2166,19 @@ fn worktree_name_terminal_error(error: impl std::fmt::Display) -> anyhow::Error 
     anyhow::anyhow!("{}", super::terminal_text(&error.to_string()))
 }
 
-fn worktree_name_mutation_error(error: DaemonClientError) -> anyhow::Error {
+fn worktree_name_mutation_error(error: DaemonClientError, left: bool) -> anyhow::Error {
     let message = || worktree_name_terminal_error(&error);
     use reqwest::StatusCode;
 
     match &error {
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::ContainerRemovalRequired),
+            ..
+        } => container_removal_required(&error, left),
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::ContainerLeaveRequired),
+            ..
+        } => container_leave_required(&error),
         DaemonClientError::Status {
             code: Some(ApiErrorCode::ProfileMismatch),
             ..
@@ -2277,11 +2348,13 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
         project,
         attach_existing_branch: args.attach_existing_branch,
         expected_profile: Some(row.profile),
+        remove_container: args.remove_container,
+        leave_container: args.leave_container,
     };
     let outcome = daemon
         .attach_session_project(&row.id, &body, &info.epoch)
         .await
-        .map_err(|error| add_project_error(error, &row.id))?
+        .map_err(|error| add_project_error(error, &row.id, args.leave_container))?
         .outcome;
     let attached = outcome.attached;
     println!(
@@ -2321,14 +2394,27 @@ async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
     Ok(())
 }
 
-fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
+fn add_project_error(error: DaemonClientError, id: &str, left: bool) -> anyhow::Error {
     let message = match error {
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::OutcomeUnconfirmed),
+            ref body,
+            ..
+        } if !body.is_empty() => {
+            let mut message = error.to_string();
+            message.retain(|ch| ch == '\n' || !ch.is_control());
+            return anyhow::anyhow!("{message}\n{}", unknown_add_project_outcome(id));
+        }
         DaemonClientError::Status { code: Some(code), .. } => match code {
+            ApiErrorCode::ContainerRemovalRequired => return container_removal_required(&error, left),
+            ApiErrorCode::ContainerLeaveRequired => return container_leave_required(&error),
             ApiErrorCode::ProfileMismatch => "Session changed profiles; no project was attached",
             ApiErrorCode::SessionRunning => "The session is active; wait for its turn to finish or stop the session first",
             ApiErrorCode::SessionArchived => "Unarchive the session before attaching a project",
             ApiErrorCode::SessionTrashed => "Restore the session before attaching a project",
-            ApiErrorCode::AttachBranchExists | ApiErrorCode::AttachProjectRefused => {
+            ApiErrorCode::AttachBranchExists
+            | ApiErrorCode::AttachProjectRefused
+            | ApiErrorCode::SandboxUnreachable => {
                 let mut message = error.to_string();
                 message.retain(|ch| ch == '\n' || !ch.is_control());
                 return anyhow::anyhow!(message);
@@ -2676,9 +2762,56 @@ mod wait_decision_tests {
 
 #[cfg(test)]
 mod daemon_route_tests {
-    use super::{admit_terminal_attach, pick_trashed, row_from_snapshot};
+    use super::{add_project_error, admit_terminal_attach, pick_trashed, row_from_snapshot};
     use crate::daemon::{SessionResponse, RUNTIME_PROTOCOL_VERSION};
     use axum::{routing::get, Json, Router};
+
+    #[test]
+    fn add_project_unconfirmed_loss_preserves_inspection_guidance() {
+        use crate::daemon::{ApiErrorCode, DaemonClientError};
+
+        let loss =
+            "The session's sandbox container was removed; files outside mounted folders were lost.";
+        let public = serde_json::json!({
+            "message": format!("Attachment outcome unconfirmed.\n\u{1b}{loss}"),
+            "diagnostics": "PRIVATE_ATTACH_DIAGNOSTIC",
+        })
+        .to_string();
+        let status_error = |code, body| DaemonClientError::Status {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            code,
+            body,
+            truncated: false,
+        };
+        let generic = super::unknown_add_project_outcome("selected").to_string();
+        for (error, has_loss) in [
+            (
+                status_error(Some(ApiErrorCode::OutcomeUnconfirmed), public),
+                true,
+            ),
+            (
+                status_error(Some(ApiErrorCode::OutcomeUnconfirmed), String::new()),
+                false,
+            ),
+            (status_error(None, String::new()), false),
+            (DaemonClientError::Transport, false),
+        ] {
+            let message = add_project_error(error, "selected", false).to_string();
+            assert!(message.contains("outcome unconfirmed"), "{message}");
+            assert!(
+                message.contains("aoe session show --json selected"),
+                "{message}"
+            );
+            assert!(!message.contains("PRIVATE_ATTACH_DIAGNOSTIC"), "{message}");
+            assert!(!message.contains('\u{1b}'), "{message}");
+            if has_loss {
+                assert!(message.contains(&format!("\n{loss}\n")), "{message}");
+                assert!(message.ends_with(&generic), "{message}");
+            } else {
+                assert_eq!(message, generic);
+            }
+        }
+    }
 
     #[test]
     fn restore_resolves_only_trashed_rows() {

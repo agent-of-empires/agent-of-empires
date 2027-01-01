@@ -207,6 +207,9 @@ fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
         SupervisorError::Blocked(blocked) => {
             return crate::server::api::start_blocked_response(*blocked)
         }
+        SupervisorError::SandboxCleanupBlocked(blocked) => {
+            return sandbox_cleanup_blocked_response(*blocked)
+        }
         SupervisorError::SandboxRequired(required) => {
             return crate::server::api::sandbox_required_response(required)
         }
@@ -343,6 +346,10 @@ async fn launch_store_for(
     .map_err(|error| launch_error_response("session launch preflight", &error))
 }
 
+fn sandbox_cleanup_blocked_response(blocked: crate::session::SandboxCleanupBlocked) -> Response {
+    super::api_error_with_code_header(blocked.code(), blocked.to_string())
+}
+
 fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if let Some(response) = typed_launch_error_response(context, error) {
         return response;
@@ -359,6 +366,9 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
 
 /// The answer to a launch error that has one of its own.
 fn typed_launch_error_response(context: &str, error: &anyhow::Error) -> Option<Response> {
+    if let Some(blocked) = error.downcast_ref::<crate::session::SandboxCleanupBlocked>() {
+        return Some(sandbox_cleanup_blocked_response(*blocked));
+    }
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         return Some(crate::server::api::start_blocked_response(*blocked));
     }

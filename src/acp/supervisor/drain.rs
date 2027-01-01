@@ -1419,6 +1419,13 @@ impl<S: BroadcastSink> Drain<S> {
         let session_id = &self.session_id;
         let container = probe.map_or(ContainerState::Present, |(state, _)| state);
         let original_prime = lease.prime();
+        if matches!(
+            admit_stored_row(config.source_profile.as_deref(), session_id).await,
+            Err(SupervisorError::SandboxCleanupBlocked(_))
+        ) {
+            self.drop_handle(lease, None, None).await;
+            return None;
+        }
         // Retag the existing handle while both admission gates are held.
         // This is still the same drain/client; launch_epoch remains unchanged.
         let begun = {
@@ -1993,6 +2000,7 @@ impl<S: BroadcastSink> Drain<S> {
             match admit_stored_row(config.source_profile.as_deref(), &self.session_id).await {
                 Ok(()) => return,
                 Err(SupervisorError::Blocked(blocked)) => blocked.code(),
+                Err(SupervisorError::SandboxCleanupBlocked(blocked)) => blocked.code().as_str(),
                 Err(SupervisorError::SessionGone(_)) => "session_gone",
                 Err(error) => {
                     warn!(

@@ -171,6 +171,7 @@ pub fn fake_sandbox_pin(
             global_arguments: Vec::new(),
         },
         container_id: container_id.into(),
+        store: None,
     };
     (pin, calls)
 }
@@ -186,6 +187,33 @@ pub(crate) fn sandbox_launch_record(
         launch_id: launch_id.to_owned(),
         container: crate::containers::launch_stop::fake_container(root, "docker", ""),
     }
+}
+
+/// A Docker fixture that requires the saved host and changes state only on an exact-ID stop.
+#[cfg(unix)]
+pub fn fake_retryable_docker_pin(dir: &Path) -> (crate::session::SandboxPin, PathBuf) {
+    let id = "a".repeat(64);
+    let (mut pin, calls) = fake_sandbox_pin(dir, &id, 0, "");
+    let endpoint = "unix:///run/sandbox-cleanup-test.sock";
+    pin.runtime.endpoint = endpoint.into();
+    pin.runtime.routing = vec![
+        ("DOCKER_HOST".into(), Some(endpoint.into())),
+        ("DOCKER_CONTEXT".into(), None),
+    ];
+    write_script(
+        &pin.runtime.program,
+        &format!(
+            r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+    '--host={endpoint} container inspect -f {{{{.Id}}}}|{{{{json .State.Running}}}} {id}')
+        if [ -e stopped ]; then printf '%s|false\n' '{id}'; else printf '%s|true\n' '{id}'; fi ;;
+    '--host={endpoint} stop -t 5 {id}') test -e allow && : > stopped ;;
+    *) exit 64 ;;
+esac"#,
+            calls.display()
+        ),
+    );
+    (pin, calls)
 }
 
 /// An executable `sh` script at `path`.
@@ -259,7 +287,7 @@ pub fn missing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*|'logs '*) printf '%s\\n' \"$*\" >> '{}'; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            "case \"$*\" in --version|info|'system status'|'ps '*) exit 0;; 'container inspect '*|'logs '*) printf '%s\\n' \"$*\" >> '{}'; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
             calls.display()
         ),
     )
@@ -282,6 +310,19 @@ pub fn existing_container_runtime(
     )
 }
 
+/// Points Docker at an engine in a VM on this machine, or at a remote one. Call it after
+/// [`isolate_app_dir`], whose home it uses.
+pub fn docker_engine(vm: bool) -> EnvGuard {
+    let home = dirs::home_dir().expect("isolated home");
+    let socket = home.join(".docker/run/docker.sock");
+    let endpoint = if vm {
+        format!("unix://{}", socket.display())
+    } else {
+        "tcp://127.0.0.1:2375".to_owned()
+    };
+    EnvGuard::set(&[("DOCKER_HOST", endpoint)])
+}
+
 /// A runtime whose containers are the files of the returned directory, each holding whether it
 /// runs. `refusal` is run by the shell before a removal.
 #[cfg(unix)]
@@ -298,7 +339,7 @@ pub fn container_files_runtime(root: &Path, refusal: &str) -> (EnvGuard, PathBuf
          case \"$*\" in rm\\ *|delete\\ *) {refusal}; rm \"$target\";; \
          stop\\ *) printf false > \"$target\";; *.Id*) echo \"$target\";; \
          inspect\\ *) grep -q true \"$target\" && s=running || s=stopped; \
-         echo \"[{{\\\"status\\\":\\\"$s\\\"}}]\";; \
+         echo \"[{{\\\"id\\\":\\\"$target\\\",\\\"status\\\":\\\"$s\\\"}}]\";; \
          container\\ *) cat \"$target\";; esac\n",
         containers.display()
     );
@@ -355,7 +396,7 @@ pub fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf, PathBuf) 
     let (runtime, _) = fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{seen}' ] || {{ : > '{seen}'; exit 0; }}; : > '{waiting}'; i=0; while [ ! -e '{release}' ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            "case \"$*\" in --version|info|'system status'|'ps '*) exit 0;; 'container inspect '*) [ -e '{seen}' ] || {{ : > '{seen}'; exit 0; }}; : > '{waiting}'; i=0; while [ ! -e '{release}' ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
             seen = seen.display(), waiting = waiting.display(), release = release.display(),
         ),
     );

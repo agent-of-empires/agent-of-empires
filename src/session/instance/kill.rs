@@ -608,7 +608,16 @@ impl Instance {
 
         self.kill_locked()?;
         self.release_scope()?;
-        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed())?;
+        // Only warns: an endpoint that does not answer must not make Stop fail.
+        if self.is_sandboxed() {
+            if let Err(error) =
+                crate::session::worktree_edit::stop_recorded_elsewhere(self.sandbox_pin.as_ref())
+            {
+                tracing::warn!(target: "containers.runtime", session = %self.id, %error,
+                    "could not stop the pinned sandbox container; it may still run");
+            }
+        }
+        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed(), None)?;
         anyhow::ensure!(
             !publication_failed,
             "could not persist final conversation publication; hook evidence retained"

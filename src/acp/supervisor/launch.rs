@@ -2031,7 +2031,9 @@ fn stop_refusal(
 
 #[track_caller]
 fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
-    if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
+    if let Some(blocked) = error.downcast_ref::<crate::session::SandboxCleanupBlocked>() {
+        SupervisorError::SandboxCleanupBlocked(*blocked)
+    } else if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         SupervisorError::Blocked(*blocked)
     } else if let Some(required) = error.downcast_ref() {
         SupervisorError::SandboxRequired(*required)
@@ -2113,6 +2115,8 @@ async fn with_durable_row<T: Send + 'static>(
             Some(row) => {
                 row.ensure_startable().map_err(SupervisorError::Blocked)?;
                 if starts_process {
+                    row.require_sandbox_cleanup_resolved()
+                        .map_err(SupervisorError::SandboxCleanupBlocked)?;
                     crate::session::config::enforce_sandbox(row.is_sandboxed())
                         .map_err(|error| admission_error(error, &session_id))?;
                 }

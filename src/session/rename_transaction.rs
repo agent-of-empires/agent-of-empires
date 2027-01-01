@@ -3,7 +3,7 @@
 use std::fmt::Display;
 
 use crate::session::worktree_edit::{
-    discard_sandbox_container_after_move, edit_worktree_workdir, ensure_sandbox_container_released,
+    edit_worktree_workdir, release_sandbox_container, ReleasedContainer, SandboxReleaseRemoval,
     WorktreeEditError, WorktreeEditOutcome, WorktreeEditRequest,
 };
 use crate::session::{duplicate_session_error, is_duplicate_session, Instance};
@@ -18,6 +18,14 @@ pub enum RenameRefusal {
         "The sandbox container still holds the worktree; stop it before renaming its directory"
     )]
     ContainerHoldsWorktree,
+    /// The move costs the session its container, which it did not agree to.
+    #[error("{0}")]
+    ContainerRemovalRequired(String),
+    /// The endpoint the session's container was built on cannot be asked, so nothing moved.
+    #[error("{0}")]
+    SandboxUnreachable(String),
+    #[error("{0}")]
+    ContainerLeaveRequired(String),
     #[error("Renaming is unified while Tie Worktree Directory to Session Name is on; rename the session instead")]
     Tied,
 }
@@ -77,32 +85,47 @@ pub fn ensure_idle(
     Ok(())
 }
 
-/// A sandbox container pins the worktree bind mount, so a directory move needs
-/// it released. Fails closed when its state cannot be read.
+/// [`release_sandbox_container`] when the edit moves the directory.
 pub fn ensure_container_released(
     session_id: &str,
     sandboxed: bool,
+    pin: Option<&crate::session::SandboxPin>,
     change: WorktreeChange,
-) -> Result<(), RenameRefusal> {
-    if change.moves_dir && ensure_sandbox_container_released(session_id, sandboxed) {
-        return Err(RenameRefusal::ContainerHoldsWorktree);
-    }
-    Ok(())
+    worktree: &std::path::Path,
+    remove: bool,
+    removal: &mut SandboxReleaseRemoval,
+) -> Result<ReleasedContainer, RenameRefusal> {
+    release_sandbox_container(
+        session_id,
+        sandboxed && change.moves_dir,
+        pin,
+        worktree,
+        remove,
+        removal,
+    )
 }
 
-/// Apply the git edit, then drop the now-stale sandbox container if the
-/// directory moved. The gate must already have passed.
+/// Apply the git edit. The container released for it stays aside only if the directory moved.
 pub fn apply_worktree_edit(
     request: WorktreeEditRequest<'_>,
-    session_id: &str,
-    sandboxed: bool,
+    released: ReleasedContainer,
 ) -> Result<WorktreeEditOutcome, WorktreeEditError> {
     let current_path = request.current_path;
-    let outcome = edit_worktree_workdir(request)?;
-    if outcome.new_path != current_path {
-        discard_sandbox_container_after_move(session_id, sandboxed);
+    match edit_worktree_workdir(request) {
+        Ok(outcome) => {
+            if outcome.new_path != current_path {
+                released.moved();
+            }
+            Ok(outcome)
+        }
+        Err(WorktreeEditError::Move(error)) => {
+            Err(released.still_holds(&error.to_string()).map_or(
+                WorktreeEditError::Move(error),
+                WorktreeEditError::ContainerHolds,
+            ))
+        }
+        Err(error) => Err(error),
     }
-    Ok(outcome)
 }
 
 pub fn rekey_warning(error: &dyn Display) -> String {

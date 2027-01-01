@@ -158,6 +158,8 @@ pub(crate) fn instance() -> Value {
         "plugin_create_idempotency": {"key": "k", "payload_hash": "h"},
         "suggestion": {"provider_id": "p", "id": "i", "profile": "default", "source_url": "https://github.com/o/r/pull/42"},
     });
+    // Apart, as one more key exceeds the `json!` recursion limit.
+    row["checkout_identity"] = json!({"dev": 1, "ino": 2});
     row["launched_startup_turns"] = json!({"command": ["a"], "extra_args": ["b"]});
     let rest = json!({
         "created_from": "dashboard",
@@ -232,7 +234,26 @@ pub(crate) fn instance() -> Value {
             "before_start_hook_env": ["B"],
             "provider": "docker",
         },
-        "sandbox_pin": {"runtime": crate::containers::persisted_sample(), "container_id": "cid"},
+        "sandbox_stop_failed": true,
+        "sandbox_pin": {
+            "runtime": crate::containers::persisted_sample(),
+            "container_id": "cid",
+            "store": {
+                "graph_root": "/graph", "run_root": "/run", "driver": "overlay",
+                "options": ["overlay.mountopt=nodev"],
+            },
+        },
+        "sandbox_cleanup": {
+            "attempt_id": "67e55044-10b1-426f-9247-bb680e5fe0c8",
+            "stopped_generation": 5_000_000_000_u64,
+            "profile": "default",
+            "project_path": "/project",
+            "manual_recovery": true,
+            "pin": {
+                "runtime": crate::containers::persisted_sample(),
+                "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            },
+        },
         "unsaved_container": "s",
         "sandbox_store_generation": 200_u8,
         "sandbox_store_transition_paths": [{"source": "/a", "destination": "/b"}],

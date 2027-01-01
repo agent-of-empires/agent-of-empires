@@ -17,7 +17,7 @@ import {
 } from "../lib/api";
 import { useServerDown } from "../lib/connectionState";
 import { onSuggestionsChanged } from "../lib/suggestionEvents";
-import { reportError, toastBus } from "../lib/toastBus";
+import { reportError, reportInfo, toastBus } from "../lib/toastBus";
 import { STALE_NOTICE, toWizardPrefill } from "../lib/suggestionPrefill";
 import type { SuggestionItem, SuggestionsSnapshot } from "../lib/types";
 import type { WizardPrefill } from "../components/session-wizard/SessionWizard";
@@ -283,9 +283,13 @@ export function useSuggestions(
 
   // The suggestion stays linked to a live Session, so the blocked one goes to Trash before a fresh Start.
   const retryBlocked = async (item: SuggestionItem) => {
-    if (item.started_session && !(await trashSession(item.started_session.id))) {
-      setNotice("Couldn't move that Session to Trash.");
-      return;
+    if (item.started_session) {
+      const trashed = await trashSession(item.started_session.id);
+      if (!trashed) {
+        setNotice("Couldn't move that Session to Trash.");
+        return;
+      }
+      trashed.warnings?.forEach((warning) => reportInfo(warning));
     }
     await start(item);
   };

@@ -368,7 +368,15 @@ impl UnsavedContainer {
         if !unsaved && id(&row.sandbox_info).as_ref() == Some(&built) {
             return Ok(());
         }
-        Ok(self.container.abandon_created(&built, false)?)
+        let abandoned = self.container.abandon_created(&built, false);
+        // A paired terminal may have recorded it.
+        crate::session::worktree_edit::forget_pin_if_gone(
+            store.storage(),
+            &self.session,
+            &self.container,
+            &built,
+        );
+        Ok(abandoned?)
     }
 }
 
@@ -492,6 +500,7 @@ fn validate_launch(store: &dyn SessionStore, expected: &Instance) -> Result<()> 
         crate::session::LifecycleReservationError::Superseded
     );
     row.ensure_startable()?;
+    row.require_sandbox_cleanup_resolved()?;
     Ok(())
 }
 
@@ -532,6 +541,12 @@ fn abandon_if_superseded(
                 .storage()
                 .acquire_instance_lifecycle_lock(&instance.id)
                 .and_then(|_lifecycle| Ok(container.abandon_created(id, gone)?));
+            crate::session::worktree_edit::forget_pin_if_gone(
+                store.storage(),
+                &instance.id,
+                container,
+                id,
+            );
             if let Err(cleanup) = cleanup {
                 anyhow::bail!("Sandbox construction was superseded: {error:#}; created container {id} requires cleanup: {cleanup}");
             }
@@ -751,6 +766,93 @@ mod tests {
                 &tokio_util::sync::CancellationToken::new(),
                 None,
                 Instance::mint_before_start_env,
+            )?;
+            Ok((instance, container, created))
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_terminal_launch_keeps_the_pin_on_the_stored_row() {
+        // A first container, and one that replaces an old container after the pane starts.
+        for replaces in [false, true] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
+            .unwrap();
+            let (runtime, _path) = construction_runtime();
+            // The fake answers no `context inspect`, so the endpoint comes from here.
+            let _host =
+                crate::session::test_support::EnvGuard::set(&[("DOCKER_HOST", "fake://launch")]);
+            let project = runtime.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = construction_instance(&project);
+            instance.view = crate::session::View::Terminal;
+            let _hooks = ConstructionHookCleanup(instance.id.clone());
+            if replaces {
+                let sandbox = instance.sandbox_info.as_mut().unwrap();
+                sandbox.container_id = Some("old".into());
+                seed_running_resource(runtime.path(), "old", &sandbox.container_name);
+                let old = runtime.path().join("resources/old");
+                std::fs::write(old.join("running"), "false").unwrap();
+                std::fs::write(old.join("agent"), "another-tool").unwrap();
+            }
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![instance.clone()],
+            );
+
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let store = crate::session::Storage::new_unwatched("default")?;
+                let generation = instance.acquire_lifecycle_reservation(
+                    &store,
+                    crate::session::LifecycleOperation::Launch,
+                    None,
+                )?;
+                instance.ensure_container_with_hook_in(
+                    &store,
+                    &tokio_util::sync::CancellationToken::new(),
+                    Some(generation),
+                    Instance::mint_before_start_env,
+                )?;
+                // What a launch does after its hooks: the stored row replaces its own.
+                instance.reconcile_from_store(&store)?;
+                instance.settle_launch_container(&store, None, false);
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+            let row =
+                crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+            let container_id = row.sandbox_info.unwrap().container_id;
+            assert_eq!(
+                container_id.as_deref(),
+                Some("built-original"),
+                "{replaces}"
+            );
+            assert_eq!(row.sandbox_pin.map(|pin| pin.container_id), container_id);
+        }
+    }
+
+    /// As a Structured launch builds it: only its publish records the container.
+    #[cfg(unix)]
+    async fn construct_unpublished(
+        store: Arc<NativeSessionStore>,
+        mut instance: Instance,
+    ) -> (Instance, crate::containers::DockerContainer, bool) {
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let (container, created) = instance.ensure_structured_agent_container_in(
+                &*store,
+                Instance::mint_before_start_env,
+                None,
             )?;
             Ok((instance, container, created))
         })
@@ -1798,6 +1900,185 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn uncertain_apple_stop_keeps_start_and_retry_blocked_after_reload() {
+        use crate::server::test_support as support;
+        use crate::session::test_support::{admit_sandbox_store, path_prepended, write_script};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use serde_json::json;
+        use tower::ServiceExt as _;
+
+        async fn post(
+            app: &axum::Router,
+            id: &str,
+            action: &str,
+            body: serde_json::Value,
+        ) -> axum::response::Response {
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/sessions/{id}/{action}"))
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .extension(axum::extract::ConnectInfo(
+                            crate::server::peer::ConnectionPeer::UnixOwner {
+                                uid: nix::unistd::geteuid().as_raw(),
+                            },
+                        ))
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+
+        let _app = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::unset_claude_auth_routes();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::AppleContainer;
+        })
+        .unwrap();
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+        let (runtime, _path) = construction_runtime();
+        let root = runtime.path();
+        let bin = root.join("bin");
+        let engine = bin.join("container");
+        std::os::unix::fs::symlink(bin.join("docker"), &engine).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let saved_bin = root.join("saved");
+        std::fs::create_dir(&saved_bin).unwrap();
+        let saved_cli = saved_bin.join("container");
+        let route_log = root.join("saved-calls");
+        let shell = |path: &std::path::Path| {
+            crate::session::environment::shell_escape(path.to_str().unwrap())
+        };
+        write_script(
+            &saved_cli,
+            &format!(
+                r#"set -eu
+printf '%s|%s\n' "$(pwd -P)" "$*" >> {log}
+case "$1" in
+    inspect)
+        if [ -e {uncertain} ]; then
+            printf '[{{"id":"%s","status":{{"state":"starting"}}}}]\n' "$2"
+            exit 0
+        fi ;;
+    stop)
+        {engine} "$@"
+        : > {uncertain}
+        exit 0 ;;
+esac
+exec {engine} "$@""#,
+                log = shell(&route_log),
+                engine = shell(&engine),
+                uncertain = shell(&root.join("uncertain")),
+            ),
+        );
+        let _saved_path = path_prepended(&saved_bin);
+        let mut row = construction_instance(&project);
+        row.tool = "claude".into();
+        row.agent_name = Some("claude".into());
+        row.agent_provider = Some("vertex".into());
+        row.status = crate::session::Status::Running;
+        let sandbox = row.sandbox_info.as_mut().unwrap();
+        sandbox.provider = row.agent_provider.clone();
+        let name = sandbox.container_name.clone();
+        let id = row.id.clone();
+        let _hooks = ConstructionHookCleanup(id.clone());
+        admit_sandbox_store(&row);
+        // Apple IDs are the requested container name, including after explicit removal.
+        std::fs::write(root.join("next-id"), &name).unwrap();
+        let (_, store) = native(&row).await;
+        let (built, guest, created) = construct_for_test(store.clone(), row).await;
+        assert!(created);
+        tokio::task::spawn_blocking(move || publish_built_sandbox(&store, &built, &guest, created))
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = || support::load_instances_from_disk_for_test("default").remove(0);
+        let original = stored();
+        let pin = original.sandbox_pin.as_ref().unwrap();
+        assert_eq!(pin.container_id, name);
+        assert_eq!(pin.runtime.program, saved_cli);
+        let saved_cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let path = root.join("resources").join(&name);
+        let guest_file = path.join("outside-mount.txt");
+        std::fs::write(&guest_file, b"keep these bytes").unwrap();
+        let state = support::build_test_app_state_with_policy(
+            vec![original.clone()],
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+        );
+        support::seed_native_rows_for_test(&state).await;
+        let app = support::build_router_for_test(state.clone());
+        let decoy = root.join("decoy");
+        std::fs::create_dir(&decoy).unwrap();
+        let decoy_log = root.join("decoy-calls");
+        write_script(
+            &decoy.join("container"),
+            &format!("printf '%s\\n' \"$*\" >> {}\nexit 1", shell(&decoy_log)),
+        );
+        std::fs::write(&route_log, "").unwrap();
+        let _decoy_path = path_prepended(&decoy);
+        let stop = post(&app, &id, "stop", json!({})).await;
+        assert!(
+            !decoy_log.exists(),
+            "Stop must not use the configured Apple client"
+        );
+        let trace = std::fs::read_to_string(&route_log).unwrap();
+        let cwd = saved_cwd.display();
+        assert_eq!(
+            trace,
+            format!("{cwd}|inspect {name}\n{cwd}|stop -t 5 {name}\n{cwd}|inspect {name}\n")
+        );
+        let stopped = stored();
+        assert_eq!(stopped.status, crate::session::Status::Stopped);
+        assert_eq!(stopped.sandbox_pin.as_ref(), Some(pin));
+        assert_eq!(
+            std::fs::read_to_string(path.join("running")).unwrap(),
+            "false"
+        );
+        assert_eq!(std::fs::read(&guest_file).unwrap(), b"keep these bytes");
+        let code = crate::daemon::ERROR_CODE_HEADER;
+        let manual = "sandbox_cleanup_recovery_required";
+        assert_eq!(stop.status(), StatusCode::CONFLICT);
+        assert_eq!(stop.headers()[code], manual);
+        let pending = stopped.sandbox_cleanup.as_ref().unwrap();
+        assert_eq!(
+            pending.projection(&stopped).status,
+            crate::daemon::SandboxCleanupStatus::Manual
+        );
+        assert!(pending.retry_pin(&stopped).is_none());
+        let attempt = pending.attempt_id().to_owned();
+        drop(app);
+        drop(state);
+        let reopened = support::build_test_app_state_with_policy(
+            vec![stopped],
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+        );
+        support::refresh_canonical_metadata_for_test(&reopened).await;
+        let app = support::build_router_for_test(reopened);
+        for (route, body) in [
+            ("start", json!({})),
+            ("sandbox-cleanup/retry", json!({"attempt_id": &attempt})),
+            ("acp/switch-provider", json!({"provider":"api"})),
+        ] {
+            let refused = post(&app, &id, route, body).await;
+            assert_eq!(refused.status(), StatusCode::CONFLICT, "{route}");
+            assert_eq!(refused.headers()[code], manual, "{route}");
+        }
+        assert_eq!(std::fs::read_to_string(&route_log).unwrap(), trace);
+        assert!(!decoy_log.exists());
+        assert_eq!(stored().sandbox_cleanup.unwrap().attempt_id(), attempt);
+    }
+
     /// A switch its container stops leaves the session on what it has and says so: before the
     /// worker is stopped, or with a `before_start` hook after it, and then the worker is asked
     /// back.
@@ -1988,6 +2269,9 @@ mod tests {
         use crate::server::test_support as support;
         use axum::{extract::Path, extract::State, response::IntoResponse, Json};
         use std::sync::atomic::Ordering;
+        const ORIGINAL: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const TARGET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const NEXT: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         let _env = crate::session::test_support::unset_claude_auth_routes();
         let ends = [
             "saved",
@@ -2035,6 +2319,10 @@ mod tests {
             let app = crate::session::get_app_dir().unwrap();
             crate::tmux::tool_retirement::initialize(&app).unwrap();
             let (runtime, _path) = construction_runtime();
+            let _route =
+                crate::session::test_support::EnvGuard::set(&[("DOCKER_HOST", "fake://switch")])
+                    .and_unset(&["DOCKER_CONTEXT"]);
+            std::fs::write(runtime.path().join("next-id"), ORIGINAL).unwrap();
             let project = runtime.path().join("project");
             std::fs::create_dir(&project).unwrap();
             let mut instance = construction_instance(&project);
@@ -2069,7 +2357,7 @@ mod tests {
             let saving = save_waits.clone();
             let go_on = opened.clone();
             let start = support::assigning_launcher();
-            let old = resource("built-original");
+            let old = resource(ORIGINAL);
             let launches = std::sync::atomic::AtomicUsize::new(0);
             let seat = Arc::new(std::sync::OnceLock::<std::sync::Weak<_>>::new());
             let at = seat.clone();
@@ -2154,10 +2442,12 @@ mod tests {
             let (built, container, created) = construct_for_test(store.clone(), instance).await;
             let publish = move || publish_built_sandbox(&store, &built, &container, created);
             tokio::task::spawn_blocking(publish).await.unwrap().unwrap();
-            assert_eq!(recorded(), "built-original");
+            assert_eq!(recorded(), ORIGINAL);
+            let persisted = support::load_instances_from_disk_for_test("default").remove(0);
+            assert_eq!(persisted.sandbox_pin.unwrap().container_id, ORIGINAL);
             let shared = "/root/.claude/.credentials.json";
-            std::fs::write(resource("built-original").join("shared"), shared).unwrap();
-            std::fs::write(runtime.path().join("next-id"), "built-target").unwrap();
+            std::fs::write(resource(ORIGINAL).join("shared"), shared).unwrap();
+            std::fs::write(runtime.path().join("next-id"), TARGET).unwrap();
             if !stopped {
                 state
                     .acp_supervisor
@@ -2191,7 +2481,7 @@ mod tests {
                 }
             };
             let open_terminal = || async {
-                std::fs::write(resource("built-target").join("shared"), shared).unwrap();
+                std::fs::write(resource(TARGET).join("shared"), shared).unwrap();
                 let terminal = crate::server::pane::ensure_native_container_terminal(
                     &state, &id, 0, None, false, None,
                 );
@@ -2202,11 +2492,8 @@ mod tests {
                 }
                 let row = support::load_instances_from_disk_for_test("default").remove(0);
                 let _ = row.kill_container_terminal();
-                assert_eq!(recorded(), "built-original", "{what}, {end}: terminal");
-                assert!(
-                    resource("built-original").exists(),
-                    "{what}, {end}: terminal"
-                );
+                assert_eq!(recorded(), ORIGINAL, "{what}, {end}: terminal");
+                assert!(resource(ORIGINAL).exists(), "{what}, {end}: terminal");
             };
             let mut switch = Box::pin(request(what));
             let mut answer = tokio::select! {
@@ -2295,10 +2582,10 @@ mod tests {
                 drop(save_waits.lock().unwrap().take());
             }
             if end.starts_with("cut off") {
-                assert!(resource("built-target").exists(), "precondition");
-                assert_eq!(recorded(), "built-original", "{what}, {end}");
+                assert!(resource(TARGET).exists(), "precondition");
+                assert_eq!(recorded(), ORIGINAL, "{what}, {end}");
                 if end.contains("container stopped") {
-                    std::fs::write(resource("built-target").join("running"), "false").unwrap();
+                    std::fs::write(resource(TARGET).join("running"), "false").unwrap();
                 }
                 if end.ends_with("terminal") {
                     open_terminal().await;
@@ -2307,21 +2594,22 @@ mod tests {
                     let query = axum::extract::Query(Default::default());
                     let (at, path) = (State(state.clone()), Path(id.clone()));
                     let answer = crate::server::api::shutdown_acp(at, path, query).await;
-                    assert!(answer.into_response().status().is_success(), "{what}");
-                    for of in ["built-original", "built-target"] {
+                    let status = answer.into_response().status();
+                    assert!(status.is_success(), "{what}, {end}: {status}");
+                    for of in [ORIGINAL, TARGET] {
                         let running = std::fs::read_to_string(resource(of).join("running"));
                         assert_eq!(running.unwrap(), "false", "{what}, {of}");
                     }
                 }
                 if end.ends_with("switch") {
-                    std::fs::write(runtime.path().join("next-id"), "built-next").unwrap();
+                    std::fs::write(runtime.path().join("next-id"), NEXT).unwrap();
                     let answer = request("agent").await;
                     assert!(answer.contains("switch_seq"), "{what}, {end}: {answer}");
                     let row = support::load_instances_from_disk_for_test("default").remove(0);
                     assert_eq!(row.agent_name.as_deref(), Some("codex"), "{what}, {end}");
-                    assert_eq!(recorded(), "built-next", "{what}, {end}");
-                    assert!(!resource("built-original").exists(), "{what}, {end}");
-                    assert!(!resource("built-target").exists(), "{what}, {end}");
+                    assert_eq!(recorded(), NEXT, "{what}, {end}");
+                    assert!(!resource(ORIGINAL).exists(), "{what}, {end}");
+                    assert!(!resource(TARGET).exists(), "{what}, {end}");
                     continue;
                 }
                 let mut row = support::load_instances_from_disk_for_test("default").remove(0);
@@ -2339,8 +2627,8 @@ mod tests {
                     };
                     let set_aside = tokio::task::spawn_blocking(restart).await.unwrap();
                     assert!(set_aside.unwrap(), "{what}, {end}");
-                    assert!(resource("built-original").exists(), "{what}, {end}");
-                    assert!(!resource("built-target").exists(), "{what}, {end}");
+                    assert!(resource(ORIGINAL).exists(), "{what}, {end}");
+                    assert!(!resource(TARGET).exists(), "{what}, {end}");
                     continue;
                 }
                 let ensured =
@@ -2350,9 +2638,9 @@ mod tests {
             }
             let saved = end.starts_with("saved") || end == "disconnected";
             let (kept, gone) = if saved {
-                ("built-target", "built-original")
+                (TARGET, ORIGINAL)
             } else {
-                ("built-original", "built-target")
+                (ORIGINAL, TARGET)
             };
             assert!(!resource(gone).exists(), "{what}, {end}");
             let named = std::fs::read_to_string(resource(kept).join("name")).unwrap();
@@ -2414,6 +2702,7 @@ mod tests {
             (AppleContainer, Some("built-target"), "cut off"),
             (AppleContainer, Some("built-target"), "cut off, stop"),
             (Docker, None, "fails"),
+            (Docker, None, "cut off"),
             (Docker, None, "cut off, stop"),
         ];
         let runs = [("agent", "codex"), ("provider", "api")];
@@ -2450,10 +2739,26 @@ mod tests {
             let before = stored();
             let launching = Arc::new(tokio::sync::Notify::new());
             let (started, target) = (launching.clone(), built.clone());
+            // A paired terminal records the container it finds while the agent starts.
+            let paired = (recorded.is_none() && !cut).then(|| runtime.path().to_owned());
             let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_, _| {
                 assert!(target.exists(), "precondition");
                 started.notify_one();
+                let paired = paired.clone();
                 Box::pin(async move {
+                    if let Some(dir) = paired {
+                        use crate::session::test_support::fake_sandbox_pin;
+                        let (pin, _) = fake_sandbox_pin(&dir, "built-target", 0, "");
+                        let store = crate::session::Storage::open_unwatched("default").unwrap();
+                        store
+                            .update(|rows, _| {
+                                let sandbox = rows[0].sandbox_info.as_mut().unwrap();
+                                sandbox.container_id = Some(pin.container_id.clone());
+                                rows[0].sandbox_pin = Some(pin);
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
                     if cut {
                         std::future::pending::<()>().await;
                     }
@@ -2472,10 +2777,33 @@ mod tests {
                 if end.ends_with("stop") {
                     let query = Query(Default::default());
                     let stop = crate::server::api::shutdown_acp(State(state), Path(id), query);
-                    let status = axum::response::IntoResponse::into_response(stop.await).status();
-                    assert!(status.is_success(), "{case}: {status}");
+                    let response = axum::response::IntoResponse::into_response(stop.await);
+                    assert_eq!(
+                        response.status(),
+                        axum::http::StatusCode::CONFLICT,
+                        "{case}"
+                    );
+                    assert_eq!(
+                        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                        "sandbox_cleanup_recovery_required",
+                        "{case}"
+                    );
                     let running = std::fs::read_to_string(built.join("running")).unwrap();
                     assert_eq!(running, "false", "{case}");
+                    // The labelled replacement stopped; the stopped row still has no verified pin.
+                    let stopped = support::load_instances_from_disk_for_test("default").remove(0);
+                    assert_eq!(stopped.status, crate::session::Status::Stopped, "{case}");
+                    assert_eq!(
+                        stopped
+                            .require_sandbox_cleanup_resolved()
+                            .unwrap_err()
+                            .code(),
+                        crate::daemon::ApiErrorCode::SandboxCleanupRecoveryRequired,
+                        "{case}"
+                    );
+                    assert!(stopped.sandbox_pin.is_none(), "{case}");
+                    assert_eq!(stored(), before, "{case}");
+                    continue;
                 }
                 // The next Daemon has only what is on disk. Its container gets the same id.
                 std::fs::write(built.join("unsaved"), "").unwrap();
@@ -2502,10 +2830,12 @@ mod tests {
                 let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
                 assert!(calls.lines().any(|call| call.starts_with("run ")), "{case}");
                 assert!(!built.exists(), "{case}");
+                let row = support::load_instances_from_disk_for_test("default").remove(0);
+                assert!(row.sandbox_pin.is_none(), "{case}");
                 // The row may still hold the id of the switch. A container that a paired terminal
                 // creates later does not carry it, so the next one keeps it.
-                let row = support::load_instances_from_disk_for_test("default").remove(0);
                 assert!(row.unsaved_container.is_some(), "{case}: precondition");
+                assert_eq!(stored(), before, "{case}");
                 let (_next, store) = native(&row).await;
                 construct_for_test(store.clone(), row.clone()).await;
                 std::fs::write(built.join("shared"), "/root/.claude/.credentials.json").unwrap();
@@ -2513,8 +2843,10 @@ mod tests {
                 std::fs::write(built.join("file"), "").unwrap();
                 let (_, _, created) = construct_for_test(store, row).await;
                 assert!(!created && built.join("file").exists(), "{case}");
+                // The terminal saves what it builds.
+                assert_eq!(stored().2.as_deref(), Some("built-target"), "{case}");
+                assert_eq!((stored().0, stored().1), (before.0, before.1), "{case}");
             }
-            assert_eq!(stored(), before, "{case}");
         }
     }
 
@@ -3245,7 +3577,7 @@ mod tests {
         let instance = construction_instance(&project);
         let _hooks = ConstructionHookCleanup(instance.id.clone());
         let (state, store) = native(&instance).await;
-        let (built, container, created) = construct_for_test(store.clone(), instance).await;
+        let (built, container, created) = construct_unpublished(store.clone(), instance).await;
         assert!(created);
         let failing_state = state.clone();
         let error = tokio::task::spawn_blocking(move || {
@@ -3304,7 +3636,7 @@ mod tests {
         let instance = construction_instance(&project);
         let _hooks = ConstructionHookCleanup(instance.id.clone());
         let (state, store) = native(&instance).await;
-        let (built, container, created) = construct_for_test(store.clone(), instance).await;
+        let (built, container, created) = construct_unpublished(store.clone(), instance).await;
         assert!(created);
         let profile = store
             .storage()

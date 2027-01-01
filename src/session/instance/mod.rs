@@ -691,6 +691,9 @@ pub(crate) struct UnsettledContainer {
     /// Whether this launch created it, so nothing but the launch has used it.
     created: bool,
     generation: u64,
+    /// What was built, to record once it settles: the reload after hooks drops it.
+    sandbox: Option<SandboxInfo>,
+    pin: Option<SandboxPin>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -904,6 +907,10 @@ pub struct Instance {
     /// `sessions.json` rows, so no migration is needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_trash_project_path: Option<String>,
+    /// Identity of the worktree directory, saved before Trash moves it, so that an interrupted
+    /// move is still recognised after another branch is checked out there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_identity: Option<DirectoryIdentity>,
 
     /// Current-generation lifecycle owner. Only that generation may perform
     /// irreversible effects, commit, or release this reservation. A pending
@@ -1042,6 +1049,8 @@ pub struct Instance {
     /// Target of the last container this row built or adopted; absent on older rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_pin: Option<SandboxPin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_cleanup: Option<super::SandboxCleanupRecord>,
     /// The agent or provider switch whose container is not saved yet, written before that
     /// container is created with this as its label. Without a container that carries it, it
     /// means nothing. Additive: absent in older rows, no migration.
@@ -1411,6 +1420,11 @@ pub struct Instance {
     /// nothing there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_session_path: Option<String>,
+
+    /// Trashing did not stop the sandbox container. Saved, unlike `last_error`, whose text for
+    /// it is derived from this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_stop_failed: bool,
 
     #[serde(skip)]
     pub last_error: LastError,

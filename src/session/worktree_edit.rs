@@ -24,12 +24,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use crate::containers::{DockerContainer, Probe, Teardown};
+use crate::containers::{error::DockerError, DockerContainer, Probe, RECORDED_STOP_BUDGET};
 use crate::git::error::GitError;
 use crate::git::template::sanitize_branch_name;
 use crate::git::GitWorktree;
 use crate::session::builder::git_sanitize_branch_name;
-use crate::session::WorktreeInfo;
+use crate::session::rename_transaction::RenameRefusal;
+use crate::session::{SandboxPin, WorktreeInfo};
 
 /// Derive the worktree directory leaf for a tied session from its title.
 ///
@@ -61,20 +62,9 @@ pub fn target_worktree_path(current_path: &Path, new_name: &str) -> Option<PathB
 /// Whether a workdir edit for `new_name` would actually move the worktree
 /// directory.
 ///
-/// Callers must gate [`ensure_sandbox_container_released`] on this. That helper
-/// removes a stopped sandbox container to free the bind mount, which is only
-/// worth doing when the rename is going to `rename(2)` the directory. Three
-/// cases reach these endpoints without moving anything, and each one would
-/// otherwise destroy a container for no reason:
-///
-///   - a name that sanitizes to the leaf the worktree already has,
-///   - a no-op edit submitting the current name unchanged,
-///   - a branch-only edit (`rename_branch` with the title or name unchanged),
-///     which [`edit_worktree_workdir`] handles without touching the path.
-///
-/// The post-move `discard_sandbox_container_after_move` call already gates on
-/// `path != current_path` for the same reason; this is the pre-move half of
-/// that rule. See #3171 review.
+/// Callers must gate [`release_sandbox_container`] on this: an edit that moves nothing (a name
+/// that sanitizes to the current leaf, or a branch-only edit) must leave the container alone.
+/// See #3171 review.
 ///
 /// An empty name is reported as "no move": `edit_worktree_workdir` rejects it
 /// with `EmptyName` before doing anything.
@@ -106,142 +96,452 @@ pub fn worktree_branch_rename_required(
     rename_branch && git_sanitize_branch_name(new_name) != worktree_info.branch
 }
 
-/// Release a sandbox session's hold on its worktree directory ahead of a
-/// `git worktree move`, and report whether the worktree is *still* held.
-///
-/// `true` means the caller must refuse the move.
-///
-/// A sandbox container bind-mounts the worktree dir. `git worktree move`
-/// `rename(2)`s that dir, and the mount holder makes the rename fail: as
-/// `EBUSY` on Linux, and as `EACCES` ("Permission denied") on Docker
-/// Desktop for macOS, where the bind is re-exported through the VM's
-/// file-sharing layer. Either way git surfaces `fatal: failed to move`.
-///
-/// Two cases, and the distinction is the whole point of this function:
-///
-///   - **Running.** The agent is live in there; we can't yank its mount out
-///     from under it. Report held and let the caller tell the user to stop
-///     the session first.
-///   - **Stopped but still present.** `docker stop` does *not* release the
-///     bind on Docker Desktop, so the rename fails exactly as it would
-///     against a live container, but there is nothing to protect. Discard
-///     the container here, which drops the mount, and report not-held. The
-///     container is recreated with the new path on next start (see
-///     [`discard_sandbox_container_after_move`], which the caller still
-///     invokes post-move and which no-ops as `AlreadyGone` when we got here
-///     first).
-///
-/// Before this, the gate tested `probe_running()` alone, so a session the
-/// user had just stopped sailed past it and hit the rename failure the gate
-/// exists to prevent: trashing a stopped sandboxed session logged
-/// `trash worktree relocation skipped: ... Permission denied` and left the
-/// worktree in place until a later daemon reconcile happened to remove the
-/// container first. See #1927 follow-up, #2596, and #3171.
-///
-/// `is_sandboxed` is taken so non-sandbox sessions skip the `docker inspect`
-/// subprocess entirely.
-///
-/// Fails closed on a transient `docker inspect` failure: a [`Probe::Unknown`]
-/// answer is treated as "possibly running" and blocks the rename, rather
-/// than swallowing the failure into a false negative (`unwrap_or(false)`)
-/// that would let the rename proceed against a live container. This function
-/// is *the* barrier that stops the failed rename, not a best-effort post-move
-/// cleanup.
-pub fn ensure_sandbox_container_released(session_id: &str, is_sandboxed: bool) -> bool {
-    if !is_sandboxed {
-        return false;
-    }
-    let container = DockerContainer::from_session_id(session_id);
-    match container.probe_running() {
-        Probe::Running => true,
-        Probe::NotRunning => {
-            // Stopped, but a surviving container still pins the bind mount.
-            // Dropping it now is what makes the rename succeed. Non-force, so a
-            // container that came back up between the probe above and here is
-            // refused rather than force-killed: only the two server callers hold
-            // `instance_lock`, and the CLI, TUI, and trash paths race a daemon
-            // reconcile or a Start from the dashboard.
-            match container.discard_if_stopped() {
-                Teardown::Removed => {
-                    tracing::info!(
-                        target: "containers.runtime",
-                        session = %session_id,
-                        "removed stopped sandbox container to release its bind mount before the worktree move"
-                    );
-                    false
-                }
-                Teardown::AlreadyGone => false,
-                // Couldn't drop it, so assume it still holds the mount and fail the rename with a
-                // real reason instead of letting git fail with a bare `Permission denied`.
-                Teardown::Failed(e) => {
-                    tracing::warn!(
-                        target: "containers.runtime",
-                        session = %session_id,
-                        error = %e,
-                        "failed to remove stopped sandbox container before the worktree move; reporting the worktree as held"
-                    );
-                    true
-                }
-            }
+/// A session's sandbox container, out of the way of a move of its worktree. Dropping this
+/// without [`Self::moved`] gives the container back, as long as its worktree is still there.
+#[must_use]
+pub struct ReleasedContainer {
+    container: Option<DockerContainer>,
+    set_aside: bool,
+    worktree: PathBuf,
+}
+
+impl ReleasedContainer {
+    /// The worktree has moved. A container's mounts do not follow it, so the next start creates
+    /// one, and the one set aside stays until that one runs. See #1927 follow-up and #2596.
+    pub fn moved(mut self) {
+        self.set_aside = false;
+        let Some(mut container) = self.container.take() else {
+            return;
+        };
+        // One that appeared since the release was created on the old path.
+        let removed = match container.remove(true) {
+            Err(DockerError::ContainerNotFound(_)) => Ok(()),
+            result => result,
+        };
+        if let Err(error) = removed.and_then(|()| container.retire()) {
+            tracing::warn!(target: "containers.runtime", name = %container.name, %error,
+                "could not put the outdated sandbox container out of use after the worktree move");
         }
-        Probe::Unknown(e) => {
-            tracing::warn!(
-                target: "containers.runtime",
-                session = %session_id,
-                error = %e,
-                "docker inspect failed while probing sandbox container for the worktree rename gate; failing closed and reporting the worktree as held to prevent a failed rename against a possibly-live container"
-            );
-            true
+    }
+
+    /// See [`DockerContainer::still_holds_folder`].
+    pub fn still_holds(&self, error: &str) -> Option<String> {
+        self.container.as_ref()?.still_holds_folder(error)
+    }
+}
+
+impl Drop for ReleasedContainer {
+    fn drop(&mut self) {
+        let Some(container) = self.container.as_ref().filter(|_| self.set_aside) else {
+            return;
+        };
+        if !self.worktree.is_dir() {
+            return;
+        }
+        if let Err(error) = container.restore_after_failed_change() {
+            tracing::warn!(target: "containers.runtime", name = %container.name, %error,
+                "could not take the sandbox container back after a failed worktree move");
         }
     }
 }
 
-/// Drop a sandbox session's container after its worktree directory has been
-/// moved by a rename.
+/// Public notice for a confirmed recorded aside loss, without asserting what happened to the pin.
+pub const RECORDED_ASIDE_REMOVED_NOTICE: &str = "A sandbox container that had been set aside was removed, including files it held outside its mounted folders";
+
+#[derive(Default)]
+pub struct SandboxReleaseRemoval {
+    /// A container was removed, even if another removal failed afterwards.
+    pub container_removed: bool,
+    /// An aside was removed on the recorded runtime, without proof of pin removal.
+    pub recorded_aside_removed: bool,
+    /// The recorded binding may be forgotten. Removing another container is not enough.
+    pub pin_removed: bool,
+}
+
+/// Release a sandbox session's hold on its worktree directory ahead of a `git worktree move`.
 ///
-/// A container's bind mounts and working dir are baked in at creation time
-/// (`src/containers/runtime_base.rs`); they do NOT follow a host-side
-/// `git worktree move`. `get_container_for_instance` reuses an existing
-/// stopped container as-is, so without this the restarted container would
-/// still mount (and `cd` into) the old path. [`DockerContainer::discard`]
-/// forces a fresh `create` with the new path on next start while preserving
-/// the session's named ignore volumes (`target/`, `node_modules/`), so the
-/// recreated container re-attaches every cache the move did not move; see
-/// [`DockerContainer::remove_stranded_named_ignore_volumes`] for the ones it did.
+/// A sandbox container bind-mounts the worktree, and one that runs makes the move fail. A
+/// stopped one is set aside: it must not start again on the old path, and with it goes what it
+/// holds outside its mounts, so it is only removed once a new one runs. On Docker Desktop a
+/// stopped container may hold the folder too (#3171); the move then fails and the container
+/// comes back. With `remove`, which only the user's own consent sets, the stopped container is
+/// deleted before the move instead.
 ///
-/// No-op for non-sandbox sessions, and commonly a no-op
-/// ([`Teardown::AlreadyGone`]) on the sandbox path too: the rename gate
-/// ([`ensure_sandbox_container_released`]) already discards a stopped
-/// container to free the bind mount, so this call is what covers the
-/// remaining case of a container that reappeared, plus callers that reach a
-/// rename without passing the gate. Best-effort: a failure is logged, not
-/// surfaced, since the
-/// rename itself has already succeeded. See #1927 follow-up and #2596.
-pub fn discard_sandbox_container_after_move(session_id: &str, is_sandboxed: bool) {
+/// Fails closed when the container's state cannot be read, and does not touch a container that
+/// came up meanwhile: the CLI, TUI and trash paths do not hold `instance_lock`.
+pub fn release_sandbox_container(
+    session_id: &str,
+    is_sandboxed: bool,
+    pin: Option<&SandboxPin>,
+    worktree: &Path,
+    remove: bool,
+    removal: &mut SandboxReleaseRemoval,
+) -> Result<ReleasedContainer, RenameRefusal> {
+    let mut released = ReleasedContainer {
+        container: None,
+        set_aside: false,
+        worktree: worktree.to_path_buf(),
+    };
     if !is_sandboxed {
-        return;
+        return Ok(released);
+    }
+    let mut container = DockerContainer::from_session_id(session_id);
+    match container.probe_running() {
+        Probe::Running => return Err(RenameRefusal::ContainerHoldsWorktree),
+        Probe::NotRunning => {}
+        Probe::Unknown(error) => return Err(release_refusal(session_id, error)),
+    }
+    // First, so a refusal there loses nothing here. Never set aside, since no launch would find
+    // it: deleted on consent, or refused.
+    let recorded = pin.map(SandboxPin::resolve);
+    if let (Some(pin), Some((true, route))) = (pin, &recorded) {
+        let removed = route.release_stopped_slot(
+            &container.name,
+            &pin.container_id,
+            true,
+            remove,
+            &mut removal.recorded_aside_removed,
+        );
+        removal.container_removed |= removal.recorded_aside_removed;
+        let removed = removed.map_err(|error| match error.downcast::<DockerError>() {
+            Ok(error) => release_refusal(session_id, error),
+            Err(error) => {
+                tracing::warn!(target: "containers.runtime", session = %session_id, %error,
+                    "could not release the pinned sandbox container");
+                RenameRefusal::ContainerHoldsWorktree
+            }
+        })?;
+        removal.pin_removed |= removed;
+        removal.container_removed |= removed;
+    }
+    let set_aside = container.set_aside_for_new_mounts(remove, &mut removal.container_removed);
+    if let (true, Some(pin), Some((false, route))) = (remove, pin, &recorded) {
+        // Removing the configured names does not remove a guest renamed outside AoE.
+        removal.pin_removed |= if pin.has_immutable_id() {
+            let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
+            matches!(
+                pin.exact_container_exists_before(route, deadline),
+                Ok(false)
+            )
+        } else {
+            // Preserve the name-only runtime's existing release behavior.
+            set_aside.is_ok() || confirmed_gone(&container, &pin.container_id)
+        };
+    }
+    released.set_aside = set_aside.map_err(|error| release_refusal(session_id, error))?;
+    released.container = Some(container);
+    Ok(released)
+}
+
+/// Stops, and with `remove` deletes, the container on the pinned endpoint for a purge. It never
+/// fails the purge: what it returns is for the user, and says where a container may remain.
+pub(crate) fn purge_pinned_sandbox_container(
+    row: &super::Instance,
+    remove: bool,
+    pin_removed: &mut bool,
+) -> Option<String> {
+    let pin = pinned_elsewhere(row.sandbox_pin.as_ref()).filter(|_| row.is_sandboxed())?;
+    let name = DockerContainer::generate_name(&row.id);
+    let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
+    let route = &pin.runtime;
+    let mut aside_removed = false;
+    let removed = route
+        .stop_container_elsewhere(&pin.container_id, deadline)
+        .and_then(|_| {
+            if !remove {
+                return Ok(false);
+            }
+            route.release_stopped_slot(&name, &pin.container_id, true, true, &mut aside_removed)
+        });
+    match removed {
+        Ok(removed) => {
+            *pin_removed |= removed;
+            if removed {
+                Some("Container removed".to_string())
+            } else {
+                aside_removed.then(|| RECORDED_ASIDE_REMOVED_NOTICE.to_string())
+            }
+        }
+        Err(error) => {
+            tracing::warn!(target: "containers.runtime", session = %row.id, %error,
+                "could not stop or remove the pinned sandbox container");
+            let mut warning = format!(
+                "AoE could not remove this session's sandbox container from {}, so it may still \
+                 be there. Remove the container {name} there.",
+                pin.runtime.place()
+            );
+            if aside_removed {
+                warning.push(' ');
+                warning.push_str(RECORDED_ASIDE_REMOVED_NOTICE);
+                warning.push('.');
+            }
+            Some(warning)
+        }
+    }
+}
+
+/// What `leave_container` and a restore do: drops an unreachable pin from `row`, so the change does not
+/// consult it, and returns what to tell the user. It never lets a container be deleted: one the
+/// endpoint answers for again is refused with the removal question, even alongside
+/// `remove_container`. The saved row still has to forget the pin.
+pub fn leave_unreachable_pin(row: &mut super::Instance) -> Result<Option<String>, RenameRefusal> {
+    let Some(pin) = pinned_elsewhere(row.sandbox_pin.as_ref()).filter(|_| row.is_sandboxed())
+    else {
+        return Ok(None);
+    };
+    let name = DockerContainer::generate_name(&row.id);
+    match pin.runtime.exists_under_any_name(&name) {
+        Err(DockerError::PinnedUnreachable(_)) => {}
+        Ok(true) => {
+            return Err(RenameRefusal::ContainerRemovalRequired(
+                crate::containers::aside::needs_new_container().to_string(),
+            ))
+        }
+        _ => return Ok(None),
+    }
+    let left_behind = format!(
+        "AoE left this session's sandbox container on {}, which it could not reach. It may still \
+         be running on the session's folder. Remove the container {name} there.",
+        pin.runtime.place()
+    );
+    row.forget_sandbox_pin();
+    Ok(Some(left_behind))
+}
+
+/// [`super::Instance::forget_sandbox_pin`] on the saved row, once the change went through.
+pub fn forget_saved_pin(store: &dyn super::SessionStore, session_id: &str) {
+    let saved = store.update(|rows, _| {
+        if let Some(row) = rows.iter_mut().find(|row| row.id == session_id) {
+            row.forget_sandbox_pin();
+        }
+        Ok(())
+    });
+    if let Err(error) = saved {
+        tracing::warn!(target: "containers.runtime", session = %session_id, %error,
+            "could not forget the sandbox pin that was left behind");
+    }
+}
+
+/// Forgets the saved pin of a container that was deleted, whatever became of the rest of the
+/// change. A pin for another container stays.
+pub fn forget_deleted_pin(store: &dyn super::SessionStore, session_id: &str, container_id: &str) {
+    let saved = store.update(|rows, _| {
+        if let Some(row) = rows.iter_mut().find(|row| {
+            row.id == session_id
+                && row
+                    .sandbox_pin
+                    .as_ref()
+                    .is_some_and(|pin| pin.container_id == container_id)
+        }) {
+            row.forget_sandbox_pin();
+        }
+        Ok(())
+    });
+    if let Err(error) = saved {
+        tracing::warn!(target: "containers.runtime", session = %session_id, %error,
+            "could not forget the pin of a deleted sandbox container");
+    }
+}
+
+/// The pin, when the configured runtime does not reach its container, with the runtime that
+/// does. A session whose container was built there can only be asked about it through this.
+pub(crate) fn pinned_elsewhere(pin: Option<&SandboxPin>) -> Option<SandboxPin> {
+    pin.and_then(|pin| {
+        let (elsewhere, runtime) = pin.resolve();
+        elsewhere.then(|| SandboxPin {
+            runtime,
+            ..pin.clone()
+        })
+    })
+}
+
+/// Whether a sandboxed session has a container under any of its names, on the configured runtime
+/// or on the endpoint its pin records.
+pub fn has_sandbox_container(
+    session_id: &str,
+    is_sandboxed: bool,
+    pin: Option<&SandboxPin>,
+) -> crate::containers::error::Result<bool> {
+    if !is_sandboxed {
+        return Ok(false);
     }
     let container = DockerContainer::from_session_id(session_id);
-    match container.discard() {
-        Teardown::Removed => tracing::info!(
-            target: "containers.runtime",
-            session = %session_id,
-            "removed stale sandbox container after worktree move; it will be recreated with the new path on next start"
-        ),
-        Teardown::AlreadyGone => {}
-        Teardown::Failed(e) => tracing::warn!(
-            target: "containers.runtime",
-            session = %session_id,
-            "failed to remove stale sandbox container after worktree move: {e}"
-        ),
+    Ok(container.exists_under_any_name()?
+        || match pinned_elsewhere(pin) {
+            Some(pin) => pin.runtime.exists_under_any_name(&container.name)?,
+            None => false,
+        })
+}
+
+/// [`DockerContainer::agree_to_new_mounts`] for both endpoints of a session.
+pub fn agree_to_new_mounts(
+    session_id: &str,
+    pin: Option<&SandboxPin>,
+    agreed: bool,
+) -> crate::containers::error::Result<bool> {
+    let container = DockerContainer::from_session_id(session_id);
+    let mut remove = container.agree_to_new_mounts(agreed)?;
+    if let Some(pin) = pinned_elsewhere(pin) {
+        if pin.runtime.exists_under_any_name(&container.name)? {
+            if !agreed {
+                return Err(crate::containers::aside::needs_new_container());
+            }
+            remove = true;
+        }
     }
+    Ok(remove)
+}
+
+fn release_refusal(session_id: &str, error: DockerError) -> RenameRefusal {
+    match error {
+        DockerError::ContainerRemovalRequired(reason) => {
+            return RenameRefusal::ContainerRemovalRequired(reason)
+        }
+        DockerError::PinnedUnreachable(reason) => {
+            return RenameRefusal::ContainerLeaveRequired(reason)
+        }
+        DockerError::PinnedRefused(reason) => return RenameRefusal::SandboxUnreachable(reason),
+        _ => {}
+    }
+    tracing::warn!(target: "containers.runtime", session = %session_id, %error,
+        "could not release the sandbox container before the worktree move; reporting the worktree as held");
+    RenameRefusal::ContainerHoldsWorktree
+}
+
+/// Asks, before anything is stopped, whether an edit may move the worktree of a session that has
+/// a container. `Ok` is the `remove` for [`release_sandbox_container`]. A running container is
+/// refused first unless the caller `stops` it, so that nobody agrees in vain.
+pub fn agree_to_container_loss(
+    session_id: &str,
+    is_sandboxed: bool,
+    pin: Option<&SandboxPin>,
+    stops: bool,
+    agreed: bool,
+) -> Result<bool, RenameRefusal> {
+    if !is_sandboxed {
+        return Ok(false);
+    }
+    let container = DockerContainer::from_session_id(session_id);
+    if !stops && matches!(container.probe_running(), Probe::Running) {
+        return Err(RenameRefusal::ContainerHoldsWorktree);
+    }
+    if let Some(pin) = pinned_elsewhere(pin).filter(|_| !stops) {
+        if pin
+            .runtime
+            .is_running(&container.name)
+            .map_err(|error| release_refusal(session_id, error))?
+        {
+            return Err(RenameRefusal::ContainerHoldsWorktree);
+        }
+    }
+    agree_to_new_mounts(session_id, pin, agreed).map_err(|error| release_refusal(session_id, error))
 }
 
 /// Stop, but retain, the container. Run outside UI threads and publication locks.
-pub fn stop_sandbox_container(session_id: &str, is_sandboxed: bool) -> anyhow::Result<()> {
+pub fn stop_sandbox_container(
+    session_id: &str,
+    is_sandboxed: bool,
+    pin: Option<&SandboxPin>,
+) -> anyhow::Result<()> {
+    stop_sandbox_container_finding(session_id, is_sandboxed, pin, false).map(drop)
+}
+
+/// Whether the recorded endpoint has a container, when asked to find out.
+pub(crate) type RecordedFound = crate::containers::error::Result<bool>;
+
+/// Stop the configured slot and the recorded guest, even if they share an endpoint.
+/// With `find`, report what remains on the recorded endpoint within the same stop budget.
+pub(crate) fn stop_sandbox_container_finding(
+    session_id: &str,
+    is_sandboxed: bool,
+    pin: Option<&SandboxPin>,
+    find: bool,
+) -> anyhow::Result<RecordedFound> {
     if !is_sandboxed {
-        return Ok(());
+        return Ok(Ok(false));
     }
+    let name = find.then(|| DockerContainer::generate_name(session_id));
+    // Together, so a silent recorded endpoint does not add to the configured runtime's time.
+    let (configured, pinned) = std::thread::scope(|scope| {
+        let pinned = scope.spawn(|| stop_recorded(pin, name, true));
+        let configured = stop_configured_container(session_id);
+        let pinned = pinned
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (configured, pinned)
+    });
+    configured.and(pinned)
+}
+
+/// Stops the pinned container when the configured runtime does not reach it, within
+/// [`RECORDED_STOP_BUDGET`].
+pub(crate) fn stop_recorded_elsewhere(pin: Option<&SandboxPin>) -> anyhow::Result<()> {
+    stop_recorded(pin, None, false).map(drop)
+}
+
+/// The recorded side of a stop, and with `find` the search for a container there. Another thread
+/// does the work, so that finding the route counts against the budget too.
+fn stop_recorded(
+    pin: Option<&SandboxPin>,
+    find: Option<String>,
+    include_configured_endpoint: bool,
+) -> anyhow::Result<RecordedFound> {
+    let Some(pin) = pin.cloned() else {
+        return Ok(Ok(false));
+    };
+    let started = std::time::Instant::now();
+    let deadline = started + RECORDED_STOP_BUDGET;
+    let (stopped, stop_result) = std::sync::mpsc::channel();
+    let (found, find_result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (present, search_route) =
+            match pin.stop_recorded_before(started, deadline, include_configured_endpoint) {
+                Ok(result) => {
+                    let _ = stopped.send(Ok(()));
+                    result
+                }
+                Err(error) => {
+                    let _ = stopped.send(Err(error));
+                    return;
+                }
+            };
+        let _ = found.send(match (search_route, find) {
+            (Some(route), Some(name)) => route.exists_under_any_name_before(&name, deadline),
+            // Use the stop observation; asking again could outlast the budget.
+            _ => Ok(present),
+        });
+    });
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    stop_result
+        .recv_timeout(left())
+        .map_err(|_| anyhow::anyhow!("the recorded endpoint did not finish the stop in time"))??;
+    Ok(find_result.recv_timeout(left()).unwrap_or_else(|_| {
+        Err(DockerError::InspectFailed(
+            "the recorded sandbox endpoint did not answer in time".into(),
+        ))
+    }))
+}
+
+/// Whether the configured runtime confirms that container `id` is gone, under any name, after a
+/// removal that reported a failure, which can be a sidecar's.
+pub(crate) fn confirmed_gone(container: &DockerContainer, id: &str) -> bool {
+    matches!(container.runtime().does_container_exist(id), Ok(false))
+}
+
+/// [`forget_deleted_pin`] once `confirmed_gone` says that the container a removal targeted is
+/// gone, whatever that removal returned.
+pub fn forget_pin_if_gone(
+    store: &dyn super::SessionStore,
+    session_id: &str,
+    container: &DockerContainer,
+    id: &str,
+) {
+    if confirmed_gone(container, id) {
+        forget_deleted_pin(store, session_id, id);
+    }
+}
+
+fn stop_configured_container(session_id: &str) -> anyhow::Result<()> {
     let container = DockerContainer::from_session_id(session_id);
     match container.probe_running() {
         Probe::NotRunning => return Ok(()),
@@ -257,41 +557,55 @@ pub fn stop_sandbox_container(session_id: &str, is_sandboxed: bool) -> anyhow::R
     }
 }
 
-/// Stop, but retain, the container this row pinned, and one under the session's name that the
-/// row does not name or that an unsaved agent or provider switch created. A recorded
-/// container without a pin is left running rather than guessed from the current runtime
-/// configuration.
+/// Stop, but retain, the container this row pinned. Never guess a recorded target from
+/// configuration. An independently identified unsaved container may also be stopped.
 pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()> {
     if !row.is_sandboxed() {
         return Ok(());
     }
+    let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
     let recorded = row
         .sandbox_info
         .as_ref()
         .and_then(|s| s.container_id.as_deref());
-    let unsaved = crate::containers::DockerContainer::from_session_id(&row.id);
-    let left = unsaved.is_unrecorded(recorded).and_then(|unrecorded| {
-        Ok(unrecorded || unsaved.is_unsaved(row.unsaved_container.as_deref())?)
+    let pin = row
+        .sandbox_pin
+        .as_ref()
+        .filter(|pin| recorded == Some(pin.container_id.as_str()));
+    let stopped = match pin {
+        Some(pin) if pin.supports_cleanup_retry() => pin.retry_stop(),
+        #[cfg(unix)]
+        Some(pin) if pin.runtime.kind == crate::session::ContainerRuntimeName::AppleContainer => {
+            match (&row.sandbox_info, &row.unsaved_container) {
+                (Some(sandbox), None) => pin.stop_initial_apple(&sandbox.container_name, deadline),
+                // The name can already belong to a replacement. Only its separate switch label
+                // can authorize stopping it; that does not confirm the predecessor's cleanup.
+                _ => Err(super::SandboxCleanupBlocked::manual_recovery().into()),
+            }
+        }
+        Some(pin) => pin.stop_legacy_local_podman(deadline),
+        None => Err(super::SandboxCleanupBlocked::manual_recovery().into()),
+    };
+    // The switch label authorizes stopping the replacement, not settling the predecessor.
+    let replacement = row.unsaved_container.as_deref().map_or(Ok(()), |switch| {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "sandbox stop deadline expired"
+        );
+        let runtime = crate::containers::get_container_runtime();
+        if runtime.kind == crate::containers::RuntimeKind::AppleContainer
+            && row.sandbox_pin.as_ref().is_some_and(|pin| {
+                pin.runtime.kind == crate::session::ContainerRuntimeName::AppleContainer
+            })
+        {
+            // With a saved Apple guest and an Apple switch, the same name is ambiguous.
+            // Do not fall through to a second, configured name-based operation.
+            return Err(super::SandboxCleanupBlocked::manual_recovery().into());
+        }
+        let name = DockerContainer::generate_name(&row.id);
+        runtime.stop_configured_slot(&name, deadline, |_, label| label == Some(switch))
     });
-    match left {
-        Ok(true) => {
-            // Logs its own failure. The next start removes it.
-            let _ = unsaved.stop();
-        }
-        Ok(false) => {}
-        Err(error) => tracing::warn!(target: "containers.runtime", session = %row.id, %error,
-            "could not check for the sandbox container of an unsaved switch"),
-    }
-    match &row.sandbox_pin {
-        Some(pin) if recorded == Some(pin.container_id.as_str()) => {
-            pin.runtime.stop_container(&pin.container_id)
-        }
-        _ => {
-            tracing::warn!(target: "containers.runtime", session = %row.id,
-                "sandbox container target is not pinned; leaving it running");
-            Ok(())
-        }
-    }
+    stopped.and(replacement)
 }
 
 /// Inputs for an in-place worktree workdir edit.
@@ -342,8 +656,14 @@ pub enum WorktreeEditError {
         rollback_err: String,
         branch: String,
     },
+    /// The move failed because the session's container still holds the directory.
+    #[error("{0}")]
+    ContainerHolds(String),
     #[error(transparent)]
     Git(#[from] GitError),
+    /// The directory move itself failed, not a step before it.
+    #[error(transparent)]
+    Move(GitError),
 }
 
 /// Validate and apply an in-place worktree workdir edit.
@@ -435,7 +755,7 @@ pub fn edit_worktree_workdir_in(
                         });
                     }
                 }
-                return Err(e.into());
+                return Err(WorktreeEditError::Move(e));
             }
         }
     }
@@ -605,69 +925,605 @@ mod tests {
     use super::*;
     use crate::time::Timestamp;
 
+    /// What the container holds outside its mounts survives the move, whatever comes of it. It
+    /// comes back only while its folder is still there.
+    #[cfg(unix)]
     #[test]
-    fn pinned_stop_targets_only_the_recorded_container() {
-        // (sandboxed, pin id, recorded id, runtime exit, runtime stderr, expect call, expect ok)
-        let cases = [
-            (true, Some("c1"), Some("c1"), 0, "", true, true),
-            (
-                true,
-                Some("c1"),
-                Some("c1"),
-                1,
-                "Error: No such container: c1",
-                true,
-                true,
-            ),
-            (
-                true,
-                Some("c1"),
-                Some("c1"),
-                1,
-                "permission denied",
-                true,
-                false,
-            ),
-            (true, None, Some("c1"), 0, "", false, true),
-            (true, Some("c1"), Some("c2"), 0, "", false, true),
-            (false, Some("c1"), Some("c1"), 0, "", false, true),
+    #[serial_test::serial]
+    fn a_worktree_move_keeps_the_container() {
+        use crate::session::test_support::{container_file_names, container_files_runtime};
+        use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+        // (runtime, the container before, whether it runs, whether the folder moves, whether the
+        // edit then succeeds, the container after; `None`: refused). All without the user's
+        // consent to remove it, then with it.
+        let rows = [
+            (Docker, "", false, true, true, Some("moved-")),
+            (Docker, "", false, true, false, Some("moved-")),
+            (Docker, "", false, false, false, Some("")),
+            (Docker, "old-", false, true, true, Some("moved-")),
+            (Docker, "", true, false, false, None),
+            (AppleContainer, "", false, false, false, None),
         ];
-        for (sandboxed, pinned, recorded, code, stderr, called, ok) in cases {
-            let dir = tempfile::tempdir().unwrap();
-            let (pin, calls) = crate::session::test_support::fake_sandbox_pin(
-                dir.path(),
-                pinned.unwrap_or("c1"),
-                code,
-                stderr,
-            );
-            let mut row = crate::session::Instance::new("pinned stop", "/tmp/p");
-            row.sandbox_info = Some(crate::session::SandboxInfo {
-                provider: None,
-                enabled: sandboxed,
-                container_id: recorded.map(Into::into),
-                image: "img".into(),
-                container_name: "aoe-pinned".into(),
-                extra_env: None,
-                custom_instruction: None,
-                before_start_env: Vec::new(),
-                before_start_hook_env: Vec::new(),
-                container_workdir: None,
-                workspace_root_identity: None,
-            });
-            row.sandbox_pin = pinned.map(|_| pin);
-            let result = stop_pinned_sandbox_container(&row);
-            let label = format!("{sandboxed} {pinned:?} {recorded:?} {code} {stderr}");
-            assert_eq!(result.is_ok(), ok, "{label}");
-            let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        // On an engine in a VM, which can still hold the folder, and on one that cannot.
+        let engines = |row| [(row, false, false), (row, true, false), (row, false, true)];
+        for (row, remove, vm) in rows.into_iter().flat_map(engines) {
+            let (kind, prefix, running, moves, succeeds, after) = row;
+            let _app = crate::session::test_support::isolate_app_dir();
+            let _engine = crate::session::test_support::docker_engine(vm);
+            crate::session::config::update_config(|c| c.sandbox.container_runtime = kind).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let (_path, containers) = container_files_runtime(root.path(), ":");
+            let name = DockerContainer::generate_name("0123456789abcdef");
+            let before = format!("{prefix}{name}");
+            std::fs::write(containers.join(&before), running.to_string()).unwrap();
+            let worktree = root.path().join("worktree");
+            std::fs::create_dir(&worktree).unwrap();
+
+            match release_sandbox_container(
+                "0123456789abcdef",
+                true,
+                None,
+                &worktree,
+                remove,
+                &mut SandboxReleaseRemoval::default(),
+            ) {
+                Ok(released) => {
+                    assert!(after.is_some() || remove, "{row:?}");
+                    let denied = released.still_holds("failed to move: Permission denied");
+                    assert_eq!(denied.is_some(), vm, "{row:?}");
+                    if moves {
+                        std::fs::rename(&worktree, root.path().join("moved")).unwrap();
+                    }
+                    if succeeds {
+                        released.moved();
+                    }
+                }
+                Err(refusal) => {
+                    assert_eq!(after, None, "{row:?}: {refusal}");
+                    assert!(running || !remove, "{row:?}: {refusal}");
+                    let offers = matches!(refusal, RenameRefusal::ContainerRemovalRequired(_));
+                    assert_eq!(offers, kind == AppleContainer, "{row:?}: {refusal}");
+                }
+            }
+            let expected = if remove && !running {
+                Vec::new()
+            } else {
+                vec![after.map_or(before, |prefix| format!("{prefix}{name}"))]
+            };
             assert_eq!(
-                log.trim(),
-                if called {
-                    "inspect --format {{json .Config.Entrypoint}}|{{json .HostConfig.Init}}|{{json .Config.StopTimeout}}|{{json .State.Pid}} c1\nstop c1"
-                } else {
-                    ""
-                },
-                "{label}"
+                container_file_names(&containers),
+                expected,
+                "{row:?} {remove} {vm}"
             );
+        }
+    }
+
+    /// A pinned container that cannot be released costs the configured runtime nothing, and a
+    /// purge only reports it.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_pinned_refusal_loses_nothing() {
+        use crate::session::test_support::{container_file_names, container_files_runtime};
+        let _app = crate::session::test_support::isolate_app_dir();
+        // (whether the pinned endpoint answers, with its container running; else what it says, and
+        // whether that lets the user leave the container)
+        let ssh = "error during connect: command [ssh host] has exited with exit status 255";
+        let login = "error during connect: ssh: Permission denied (publickey)";
+        for (reachable, said, silent) in [
+            (true, "", false),
+            (false, "Cannot connect to the Docker daemon", true),
+            (false, ssh, true),
+            (false, login, false),
+            (false, "internal error", false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let id = "0123456789abcdef";
+            let name = DockerContainer::generate_name(id);
+            let (_, pinned) = container_files_runtime(&root.path().join("pinned"), ":");
+            std::fs::write(pinned.join(&name), "true").unwrap();
+            let (_ambient, containers) = container_files_runtime(&root.path().join("ambient"), ":");
+            std::fs::write(containers.join(&name), "false").unwrap();
+            let (mut pin, _) =
+                crate::session::test_support::fake_sandbox_pin(root.path(), &name, 1, said);
+            if reachable {
+                pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
+            }
+
+            let refused = release_sandbox_container(
+                id,
+                true,
+                Some(&pin),
+                root.path(),
+                true,
+                &mut SandboxReleaseRemoval::default(),
+            )
+            .err()
+            .expect("refused");
+            assert_eq!(
+                matches!(refused, RenameRefusal::ContainerLeaveRequired(_)),
+                silent,
+                "{refused}"
+            );
+            assert_eq!(container_file_names(&containers), [name.as_str()]);
+
+            let mut row = crate::session::Instance::new("purged", "/tmp/p");
+            row.id = id.into();
+            row.sandbox_info = Some(
+                serde_json::from_value(serde_json::json!({
+                    "enabled": true, "image": "fixture", "container_name": name,
+                }))
+                .unwrap(),
+            );
+            row.sandbox_pin = Some(pin);
+            let message = purge_pinned_sandbox_container(&row, true, &mut false).unwrap();
+            assert_eq!(message == "Container removed", reachable, "{message}");
+
+            // Only an endpoint that does not answer can be left behind.
+            let left = leave_unreachable_pin(&mut row.clone());
+            assert_eq!(matches!(left, Ok(Some(_))), silent, "{said}");
+            if silent {
+                let asked =
+                    agree_to_container_loss(id, true, row.sandbox_pin.as_ref(), false, false);
+                assert!(matches!(
+                    asked,
+                    Err(RenameRefusal::ContainerLeaveRequired(_))
+                ));
+                assert_eq!(container_file_names(&containers), [name.as_str()]);
+
+                assert!(leave_unreachable_pin(&mut row).unwrap().is_some());
+                assert!(row.sandbox_pin.is_none());
+                let remove = agree_to_container_loss(id, true, None, false, true).unwrap();
+                assert!(release_sandbox_container(
+                    id,
+                    true,
+                    None,
+                    root.path(),
+                    remove,
+                    &mut SandboxReleaseRemoval::default(),
+                )
+                .is_ok());
+            }
+            assert_eq!(container_file_names(&pinned).is_empty(), reachable);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_release_reports_the_pinned_container_it_deleted() {
+        use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+        let _app = crate::session::test_support::isolate_app_dir();
+        let id = "0123456789abcdef";
+        let name = DockerContainer::generate_name(id);
+        // (the pin is on the configured endpoint, what the configured runtime does with `rm`,
+        // whether the release goes through, whether the pinned container is the sidecar). Rows
+        // that refuse only a sidecar's removal use `sidecar`; `lost` is a pinned runtime that
+        // removes and then reports an error.
+        let sidecar = "case $target in old-*) exit 1;; esac";
+        let lost = "rm \"$target\"; exit 1";
+        for (configured, rm, pinned_rm, ok, parked) in [
+            (false, "exit 1", ":", false, false),
+            (false, ":", lost, true, false),
+            (false, ":", "exit 1", false, false),
+            (true, ":", ":", true, false),
+            (true, sidecar, ":", false, false),
+            (true, sidecar, ":", false, true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (_, pinned) = container_files_runtime(&root.path().join("pinned"), pinned_rm);
+            let (path, containers) = container_files_runtime(root.path(), rm);
+            let _path = path.and_set("DOCKER_HOST", "unix:///configured.sock");
+            std::fs::write(pinned.join(&name), "false").unwrap();
+            std::fs::write(containers.join(&name), "false").unwrap();
+            std::fs::write(containers.join(format!("old-{name}")), "false").unwrap();
+            let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 0, "");
+            pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
+            if configured {
+                pin.runtime = crate::containers::RuntimeExecutionSnapshot::capture(
+                    &crate::containers::get_container_runtime(),
+                )
+                .unwrap();
+            }
+            if parked {
+                pin.container_id = format!("old-{name}");
+            }
+            let mut removal = SandboxReleaseRemoval::default();
+            let released =
+                release_sandbox_container(id, true, Some(&pin), root.path(), true, &mut removal);
+            assert_eq!(released.is_ok(), ok, "{rm} {pinned_rm}");
+            let gone = !parked && pinned_rm != "exit 1";
+            assert_eq!(removal.pin_removed, gone, "{rm} {pinned_rm}");
+            assert_eq!(
+                removal.container_removed,
+                pinned_rm != "exit 1",
+                "{rm} {pinned_rm}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn removing_an_aside_does_not_release_a_separately_renamed_pin() {
+        use crate::session::test_support::{
+            container_files_runtime, fake_sandbox_pin, isolate_app_dir, write_script,
+        };
+        let _app = isolate_app_dir();
+        let session = "0123456789abcdef";
+        let name = DockerContainer::generate_name(session);
+        let aside = format!("old-{name}");
+        let id = "a".repeat(64);
+        let aside_id = "b".repeat(64);
+        let endpoint = "unix:///configured.sock";
+        for configured in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (path, _) = container_files_runtime(root.path(), ":");
+            let _path = path
+                .and_set("DOCKER_HOST", endpoint)
+                .and_unset(&["DOCKER_CONTEXT"]);
+            let (mut pin, _) = fake_sandbox_pin(root.path(), &id, 0, "");
+            if configured {
+                pin.runtime = crate::containers::RuntimeExecutionSnapshot::capture(
+                    &crate::containers::get_container_runtime(),
+                )
+                .unwrap();
+            }
+            let renamed = root.path().join("renamed");
+            let parked = root.path().join("parked");
+            std::fs::write(&renamed, "outside-mount data").unwrap();
+            std::fs::write(&parked, "aside data").unwrap();
+            write_script(
+                &pin.runtime.program,
+                &format!(
+                    r#"cd '{}'
+for target do :; done
+case "$1" in ps) [ ! -f parked ] || echo '{aside}'; exit 0 ;; esac
+case "$target" in
+    renamed|{id}) file=renamed; id='{id}' ;;
+    {aside}|{aside_id}) file=parked; id='{aside_id}' ;;
+    *) file=''; id='' ;;
+esac
+if [ ! -f "$file" ]; then
+    printf 'Error response from daemon: No such container: %s\n' "$target" >&2
+    exit 1
+fi
+case "$*" in
+    'container inspect -f {{{{.Id}}}} '*) echo "$id" ;;
+    'container inspect -f {{{{.State.Running}}}} '*) echo false ;;
+    'container inspect '*) printf '[{{"Id":"%s","Name":"/%s","State":{{"Running":false}},"Mounts":[]}}]\n' "$id" "$target" ;;
+    'rm '*) rm "$file" ;;
+    *) exit 64 ;;
+esac"#,
+                    root.path().display(),
+                ),
+            );
+            let mut removal = SandboxReleaseRemoval::default();
+            assert!(release_sandbox_container(
+                session,
+                true,
+                Some(&pin),
+                root.path(),
+                true,
+                &mut removal,
+            )
+            .is_ok());
+            assert!(removal.container_removed);
+            assert_eq!(removal.recorded_aside_removed, !configured);
+            assert!(!removal.pin_removed);
+            assert!(!parked.exists());
+            assert_eq!(
+                std::fs::read_to_string(&renamed).unwrap(),
+                "outside-mount data"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_pin_on_another_local_podman_store_is_elsewhere() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Podman
+        })
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        // The store is a folder that `--root`, else `CONTAINERS_STORAGE_CONF`, picks, as with
+        // real Podman. `info` does not answer while `mute` exists.
+        let podman = root.path().join("podman");
+        let script = format!(
+            "#!/bin/sh\ncd '{}'\necho \"$*\" >> calls\nstore=${{CONTAINERS_STORAGE_CONF:-default}}\n\
+             while :; do case \"$1\" in --root) store=$2;; --runroot|--storage-*) ;; *) break;; esac\n\
+             shift 2; done\nfor target do :; done\ncase \"$*\" in *ServiceIsRemote*) echo false;; \
+             *GraphRoot*) [ ! -e mute ] && printf '%s\\nrun\\noverlay\\n{{}}\\n' $store;; \
+             ps*) ls $store;; stop*) printf false > $store/$target;; *) [ -e $store/$target ] || \
+             {{ echo 'no such container' >&2; exit 1; }}; cat $store/$target;; esac\n",
+            root.path().display()
+        );
+        std::fs::write(&podman, script).unwrap();
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(root.path())
+            .and_unset(&["CONTAINERS_STORAGE_CONF"]);
+        let id = "0123456789abcdef";
+        let name = DockerContainer::generate_name(id);
+        let option = "overlay.mount_program=/bin/fuse";
+
+        // (what the pin's launch overrode, the (graph, run) roots it records, whether `info`
+        // is mute, the store with the container, whether that is elsewhere)
+        for (key, recorded, mute, store, elsewhere) in [
+            ("CONTAINERS_CONF", None, false, "default", false),
+            ("CONTAINERS_STORAGE_CONF", None, false, "other", true),
+            // The same store, recorded with a program and folder since removed.
+            ("SSH_AUTH_SOCK", None, false, "default", false),
+            // A configuration file edited since: nothing in the environment differs.
+            (
+                "CONTAINERS_CONF",
+                Some(("other", "run")),
+                false,
+                "other",
+                true,
+            ),
+            (
+                "CONTAINERS_CONF",
+                Some(("default", "moved")),
+                false,
+                "default",
+                true,
+            ),
+            (
+                "CONTAINERS_CONF",
+                Some(("default", "run")),
+                true,
+                "default",
+                true,
+            ),
+            // The configured store answers ordinary inspections but has no container. With
+            // GraphRoot unavailable, only the saved store can establish the container's state.
+            (
+                "CONTAINERS_CONF",
+                Some(("other", "run")),
+                true,
+                "other",
+                true,
+            ),
+        ] {
+            // Only this row's store has the container.
+            for store in ["default", "other"] {
+                let _ = std::fs::remove_file(root.path().join(store).join(&name));
+            }
+            std::fs::create_dir_all(root.path().join(store)).unwrap();
+            std::fs::write(root.path().join(store).join(&name), "true").unwrap();
+            let mut pin = SandboxPin {
+                runtime: crate::containers::RuntimeExecutionSnapshot::capture_with(
+                    &crate::containers::get_container_runtime(),
+                    &[(key.into(), store.into())],
+                )
+                .unwrap(),
+                container_id: name.clone(),
+                store: recorded.map(
+                    |(graph, run): (&str, &str)| crate::containers::PodmanStore {
+                        graph_root: graph.into(),
+                        run_root: run.into(),
+                        driver: "overlay".into(),
+                        options: vec![option.into()],
+                    },
+                ),
+            };
+            if key == "SSH_AUTH_SOCK" {
+                pin.runtime.cwd = root.path().join("gone");
+                pin.runtime.program = root.path().join("gone/podman");
+            }
+            if mute {
+                std::fs::write(root.path().join("mute"), "").unwrap();
+            }
+            let row = format!("{key} {recorded:?} {mute}");
+            assert_eq!(pinned_elsewhere(Some(&pin)).is_some(), elsewhere, "{row}");
+            if mute && store == "other" {
+                assert!(!has_sandbox_container(id, true, None).unwrap(), "{row}");
+            }
+            assert!(
+                has_sandbox_container(id, true, Some(&pin)).unwrap(),
+                "{row}"
+            );
+            let _ = std::fs::remove_file(root.path().join("calls"));
+            stop_sandbox_container(id, true, Some(&pin)).unwrap();
+            let state = std::fs::read_to_string(root.path().join(store).join(&name)).unwrap();
+            assert_eq!(state.trim(), "false", "{row}");
+            let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
+            let replayed = calls.contains(&format!("--storage-opt {option}"));
+            assert_eq!(replayed, recorded.is_some() && elsewhere, "{row}: {calls}");
+        }
+    }
+
+    fn pinned_stop_row(sandboxed: bool, recorded: Option<&str>) -> crate::session::Instance {
+        let mut row = crate::session::Instance::new("pinned stop", "/tmp/p");
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: sandboxed,
+            container_id: recorded.map(Into::into),
+            image: "img".into(),
+            container_name: "aoe-pinned".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        row
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn structured_stop_reaches_pinned_docker_without_preparing_slow_configured_podman() {
+        use crate::session::test_support::{
+            fake_retryable_docker_pin, isolate_app_dir, path_prepended, write_script,
+        };
+
+        let _app = isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Podman;
+        })
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let podman_calls = root.path().join("podman-calls");
+        write_script(
+            &root.path().join("podman"),
+            &format!(
+                "printf '%s\\n' \"$*\" >> '{}'\nexec /bin/sleep 2",
+                podman_calls.display()
+            ),
+        );
+        let _path = path_prepended(root.path());
+        let (pin, docker_calls) = fake_retryable_docker_pin(root.path());
+        let mut row = pinned_stop_row(true, Some(&pin.container_id));
+        row.sandbox_pin = Some(pin);
+        std::fs::write(root.path().join("allow"), "").unwrap();
+
+        stop_pinned_sandbox_container(&row).unwrap();
+        assert!(root.path().join("stopped").exists());
+        assert!(std::fs::read_to_string(docker_calls)
+            .unwrap()
+            .contains(" stop -t 5 "));
+        assert!(
+            !podman_calls.exists(),
+            "configured Podman must not be probed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn structured_stop_only_cleans_up_a_labelled_unsaved_switch_after_the_pin() {
+        use crate::session::test_support::{
+            fake_retryable_docker_pin, isolate_app_dir, path_prepended, write_script,
+        };
+
+        let _app = isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Podman;
+        })
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (pin, _) = fake_retryable_docker_pin(root.path());
+        let stopped = root.path().join("stopped");
+        std::fs::write(root.path().join("allow"), "").unwrap();
+        let podman_calls = root.path().join("podman-calls");
+        write_script(
+            &root.path().join("podman"),
+            &format!(
+                r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+  'container inspect '*com.agent-of-empires.switch*)
+    test -e '{}' || exit 1
+    printf '%s\n' 'switch-container-id|"actual-switch"';;
+  inspect\ *|stop\ *) ;;
+  *) exit 1;;
+esac"#,
+                podman_calls.display(),
+                stopped.display(),
+            ),
+        );
+        let _path = path_prepended(root.path());
+        let mut row = pinned_stop_row(true, Some(&pin.container_id));
+        row.sandbox_pin = Some(pin);
+
+        row.unsaved_container = Some("stale-switch".into());
+        stop_pinned_sandbox_container(&row).unwrap();
+        let log = std::fs::read_to_string(&podman_calls).unwrap();
+        assert!(!log.lines().any(|line| line.starts_with("stop ")), "{log}");
+        std::fs::remove_file(&podman_calls).unwrap();
+
+        row.unsaved_container = Some("actual-switch".into());
+        stop_pinned_sandbox_container(&row).unwrap();
+        let log = std::fs::read_to_string(&podman_calls).unwrap();
+        assert_eq!(log.lines().last(), Some("stop -t 5 switch-container-id"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn structured_stop_does_not_target_an_ambiguous_apple_switch_name() {
+        use crate::session::test_support::{isolate_app_dir, path_prepended, write_script};
+
+        let _app = isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::AppleContainer;
+        })
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let calls = root.path().join("calls");
+        write_script(
+            &root.path().join("container"),
+            &format!("echo called >> '{}'\nexit 1", calls.display()),
+        );
+        let _path = path_prepended(root.path());
+        let mut row = pinned_stop_row(true, Some("aoe-pinned"));
+        row.unsaved_container = Some("switch".into());
+        row.sandbox_pin = Some(crate::session::SandboxPin {
+            runtime: crate::containers::RuntimeExecutionSnapshot::capture(
+                &crate::containers::get_container_runtime(),
+            )
+            .unwrap(),
+            container_id: "aoe-pinned".into(),
+            store: None,
+        });
+        let refused = stop_pinned_sandbox_container(&row).unwrap_err();
+        assert!(refused.is::<crate::session::SandboxCleanupBlocked>());
+        assert!(!calls.exists(), "neither Apple name may be targeted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn pinned_stop_targets_only_the_recorded_container() {
+        use crate::session::test_support::{isolate_app_dir, path_prepended, write_script};
+
+        let _app = isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let configured = tempfile::tempdir().unwrap();
+        let configured_calls = configured.path().join("configured-calls");
+        write_script(
+            &configured.path().join("docker"),
+            &format!(
+                r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+  'container inspect '*) printf '%s\n' 'configured-id|null';;
+  inspect\ *|stop\ *) ;;
+  *) exit 1;;
+esac"#,
+                configured_calls.display()
+            ),
+        );
+        let _path = path_prepended(configured.path());
+        let dir = tempfile::tempdir().unwrap();
+        let (pin, calls) = crate::session::test_support::fake_retryable_docker_pin(dir.path());
+        for recorded in [None, Some("different-id")] {
+            let mut row = pinned_stop_row(true, recorded);
+            row.sandbox_pin = Some(pin.clone());
+            let error = stop_pinned_sandbox_container(&row).unwrap_err();
+            assert!(error.is::<crate::session::SandboxCleanupBlocked>());
+            assert!(!calls.exists());
+            assert!(!configured_calls.exists());
+
+            // A switch marker does not authorize an unlabelled guest in the usual slot.
+            row.unsaved_container = Some("switch".into());
+            let error = stop_pinned_sandbox_container(&row).unwrap_err();
+            assert!(error.is::<crate::session::SandboxCleanupBlocked>());
+            assert!(!calls.exists());
+            let log = std::fs::read_to_string(&configured_calls).unwrap();
+            assert!(
+                log.lines()
+                    .all(|line| line.starts_with("container inspect ")),
+                "{log}"
+            );
+            std::fs::remove_file(&configured_calls).unwrap();
         }
     }
 
@@ -681,7 +1537,7 @@ mod tests {
         }
     }
 
-    /// The gate that keeps `ensure_sandbox_container_released` (which discards a
+    /// The gate that keeps `release_sandbox_container` (which sets aside a
     /// stopped container) from firing for a rename that never moves the
     /// directory. Before this, a no-op or branch-only edit destroyed a stopped
     /// sandbox container while leaving the worktree exactly where it was, on all

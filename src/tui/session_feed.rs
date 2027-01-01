@@ -180,6 +180,51 @@ pub(crate) enum SessionRequest {
 }
 
 impl SessionRequest {
+    /// This request with the user's consent to remove the session's container, for one that the
+    /// Daemon may refuse without it. Drops any consent to leave one behind, which must not
+    /// carry over into a deletion.
+    fn removing_container(&self) -> Option<Self> {
+        self.consenting(|remove, leave| {
+            *remove = true;
+            *leave = false;
+        })
+    }
+
+    /// This request with the user's consent to leave an unreachable container where it is.
+    fn leaving_container(&self) -> Option<Self> {
+        self.consenting(|_, leave| *leave = true)
+    }
+
+    pub(crate) fn leaves_container(&self) -> bool {
+        match self {
+            Self::Rename(body) => body.leave_container,
+            Self::SetWorktreeName(body) => body.leave_container,
+            Self::AttachProject(body) => body.leave_container,
+            _ => false,
+        }
+    }
+
+    fn consenting(&self, agree: impl FnOnce(&mut bool, &mut bool)) -> Option<Self> {
+        match self {
+            Self::Rename(body) => {
+                let mut body = body.clone();
+                agree(&mut body.remove_container, &mut body.leave_container);
+                Some(Self::Rename(body))
+            }
+            Self::SetWorktreeName(body) => {
+                let mut body = body.clone();
+                agree(&mut body.remove_container, &mut body.leave_container);
+                Some(Self::SetWorktreeName(body))
+            }
+            Self::AttachProject(body) => {
+                let mut body = body.clone();
+                agree(&mut body.remove_container, &mut body.leave_container);
+                Some(Self::AttachProject(body))
+            }
+            _ => None,
+        }
+    }
+
     /// A click's request: it changes nothing, so however it fails there is no outcome to resolve.
     fn changes_nothing(&self) -> bool {
         matches!(
@@ -251,6 +296,10 @@ pub(crate) enum CommandFailure {
     /// A refused creation whose `on_create` hook failed, with the daemon's text. Retrying, or
     /// creating without setup, can succeed where an ordinary refusal can't.
     CreateHookFailed(String),
+    /// A refusal that the same request with `remove_container` would not get.
+    ContainerRemovalRequired(String),
+    /// A refusal that the same request with `leave_container` would not get.
+    ContainerLeaveRequired(String),
     Unknown(String),
 }
 
@@ -311,7 +360,23 @@ impl CommandFailure {
             | DaemonClientError::Committed { .. } => false,
             DaemonClientError::UnixTransport | DaemonClientError::PeerIdentity => false,
         };
-        if rejected {
+        if matches!(
+            &error,
+            DaemonClientError::Status {
+                code: Some(crate::daemon::ApiErrorCode::ContainerRemovalRequired),
+                ..
+            }
+        ) {
+            Self::ContainerRemovalRequired(error.to_string())
+        } else if matches!(
+            &error,
+            DaemonClientError::Status {
+                code: Some(crate::daemon::ApiErrorCode::ContainerLeaveRequired),
+                ..
+            }
+        ) {
+            Self::ContainerLeaveRequired(error.to_string())
+        } else if rejected {
             Self::Rejected(error.to_string())
         } else {
             Self::Unknown(error.to_string())
@@ -320,9 +385,11 @@ impl CommandFailure {
 
     fn message(self) -> String {
         match self {
-            Self::Rejected(message) | Self::CreateHookFailed(message) | Self::Unknown(message) => {
-                message
-            }
+            Self::Rejected(message)
+            | Self::CreateHookFailed(message)
+            | Self::ContainerRemovalRequired(message)
+            | Self::ContainerLeaveRequired(message)
+            | Self::Unknown(message) => message,
         }
     }
 }
@@ -475,6 +542,11 @@ pub(crate) struct CapturedRequest {
 }
 #[cfg(test)]
 impl CapturedRequest {
+    pub fn refuse_for_container(self, message: &str) {
+        let reply = Err(CommandFailure::ContainerRemovalRequired(message.into()));
+        assert!(self.reply.send(reply).is_ok());
+    }
+
     pub fn finish(self, result: Result<SessionCommandOutcome, String>) {
         let reply = result
             .map(|outcome| match outcome {
@@ -604,6 +676,7 @@ struct PendingCommand {
     marks_unread: bool,
     is_engagement: bool,
     changes_nothing: bool,
+    consents: (Option<SessionRequest>, Option<SessionRequest>),
     deferred_native: Option<Box<DeferredNativePreparation>>,
     diff_save: Option<tokio::sync::oneshot::Sender<Result<RuntimeCursor, CommandFailure>>>,
 }
@@ -641,6 +714,12 @@ impl PendingCommand {
 
     fn fail(&mut self, id: &str, failure: CommandFailure, errors: &mut Vec<SessionCommandError>) {
         let unknown = matches!(&failure, CommandFailure::Unknown(_));
+        let (removing, leaving) = std::mem::take(&mut self.consents);
+        let removing_container = match &failure {
+            CommandFailure::ContainerRemovalRequired(_) => removing,
+            CommandFailure::ContainerLeaveRequired(_) => leaving,
+            _ => None,
+        };
         let diff_failure = self.diff_save.take();
         if let Some(result) = diff_failure {
             let _ = result.send(Err(failure.clone()));
@@ -667,6 +746,7 @@ impl PendingCommand {
             message,
             marks_unread: self.marks_unread,
             outcome_unknown: unknown,
+            removing_container,
         });
     }
 }
@@ -676,6 +756,8 @@ pub(crate) struct SessionCommandError {
     pub message: String,
     pub marks_unread: bool,
     pub(crate) outcome_unknown: bool,
+    /// The request to send once the user agrees to remove the session's container.
+    pub(crate) removing_container: Option<SessionRequest>,
 }
 
 /// One in-flight daemon creation, correlated with the caller's own row by
@@ -1037,6 +1119,8 @@ async fn run_queued_command(
                             match &mut failure {
                                 CommandFailure::Rejected(message)
                                 | CommandFailure::CreateHookFailed(message)
+                                | CommandFailure::ContainerRemovalRequired(message)
+                                | CommandFailure::ContainerLeaveRequired(message)
                                 | CommandFailure::Unknown(message) => {
                                     message.insert_str(
                                         0,
@@ -1635,7 +1719,10 @@ impl SessionFeed {
                     return self.poll_write(slot);
                 }
                 Ok(Err(
-                    CommandFailure::Rejected(message) | CommandFailure::CreateHookFailed(message),
+                    CommandFailure::Rejected(message)
+                    | CommandFailure::CreateHookFailed(message)
+                    | CommandFailure::ContainerRemovalRequired(message)
+                    | CommandFailure::ContainerLeaveRequired(message),
                 )) => ViewWriteFailure::Refused(message),
                 Ok(Err(CommandFailure::Unknown(message))) => ViewWriteFailure::Unconfirmed(message),
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
@@ -1784,6 +1871,7 @@ impl SessionFeed {
                     message: "Runtime permission revoked before bulk submission".into(),
                     marks_unread: false,
                     outcome_unknown: false,
+                    removing_container: None,
                 });
                 self.bulk_errors
                     .extend(
@@ -1794,6 +1882,7 @@ impl SessionFeed {
                                 message: "Runtime permission revoked before bulk submission".into(),
                                 marks_unread: false,
                                 outcome_unknown: false,
+                                removing_container: None,
                             }),
                     );
                 break;
@@ -1812,6 +1901,7 @@ impl SessionFeed {
                     message: error.to_string(),
                     marks_unread: false,
                     outcome_unknown: false,
+                    removing_container: None,
                 });
             }
         }
@@ -2373,6 +2463,8 @@ impl SessionFeed {
         let (result, receiver) = tokio::sync::oneshot::channel();
         let marks_unread = matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if body.unread);
         let changes_nothing = request.changes_nothing();
+        // Built now, as the request moves into the command. The reply says which one it asks for.
+        let consents = (request.removing_container(), request.leaving_container());
         let is_engagement = matches!(&request, SessionRequest::Mutation(SessionMutation::Access))
             || matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if !body.unread);
         commands
@@ -2399,6 +2491,7 @@ impl SessionFeed {
                 marks_unread,
                 is_engagement,
                 changes_nothing,
+                consents,
                 deferred_native: None,
                 diff_save: None,
             },
@@ -4251,6 +4344,8 @@ mod tests {
                 project: "frontend".into(),
                 attach_existing_branch: false,
                 expected_profile: None,
+                remove_container: false,
+                leave_container: false,
             }),
         );
         let deadline = Duration::from_secs(3);
@@ -4263,6 +4358,8 @@ mod tests {
                 profile: None,
                 rename_branch: false,
                 cli: None,
+                remove_container: false,
+                leave_container: false,
             }),
         );
         let renamed = timeout(deadline, rename).await;

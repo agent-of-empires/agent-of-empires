@@ -539,6 +539,10 @@
         "nanos_since_epoch": "number",
         "secs_since_epoch": "number"
       },
+      "checkout_identity": {
+        "dev": "number",
+        "ino": "number"
+      },
       "command": "string",
       "created_at": "string",
       "created_by_plugin": "string",
@@ -1075,6 +1079,31 @@
           "transcript_path": "string"
         }
       ],
+      "sandbox_cleanup": {
+        "attempt_id": "string",
+        "manual_recovery": "boolean",
+        "pin": {
+          "container_id": "string",
+          "runtime": {
+            "cwd": "string",
+            "endpoint": "string",
+            "global_arguments": [
+              "string"
+            ],
+            "kind": "string",
+            "local_mounts": "boolean",
+            "program": "string",
+            "routing": [
+              [
+                "string"
+              ]
+            ]
+          }
+        },
+        "profile": "string",
+        "project_path": "string",
+        "stopped_generation": "number"
+      },
       "sandbox_content_policy": "number",
       "sandbox_content_resets": [
         {
@@ -1187,8 +1216,17 @@
               "string"
             ]
           ]
+        },
+        "store": {
+          "driver": "string",
+          "graph_root": "string",
+          "options": [
+            "string"
+          ],
+          "run_root": "string"
         }
       },
+      "sandbox_stop_failed": "boolean",
       "sandbox_store_generation": "number",
       "sandbox_store_transition_paths": [
         {

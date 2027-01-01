@@ -62,10 +62,23 @@ pub enum DockerError {
     #[error("{0}")]
     ContainerKept(String),
 
+    /// The old container stays, and a change to the session's folders costs the session that
+    /// container. The text says why and what is lost.
+    #[error("{0}")]
+    ContainerRemovalRequired(String),
+
     /// [`Self::ContainerKept`] because the runtime cannot keep it next to the new one the
     /// launch needs, whatever the launch needs that for.
     #[error("{0}")]
     CannotReplace(String),
+
+    /// The endpoint a session's container was built on cannot be asked. The text says so in plain
+    /// words.
+    #[error("{0}")]
+    PinnedUnreachable(String),
+    /// The pinned endpoint answered, but not with the container's state.
+    #[error("{0}")]
+    PinnedRefused(String),
 
     #[error("Cancelled: {0}")]
     Cancelled(String),

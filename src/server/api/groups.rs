@@ -131,6 +131,9 @@ fn check_members(
 }
 
 async fn failure(state: &AppState, error: anyhow::Error) -> Response {
+    if let Some(blocked) = error.downcast_ref::<crate::session::SandboxCleanupBlocked>() {
+        return super::api_error_with_code_header(blocked.code(), blocked.to_string());
+    }
     let error = match error.downcast_ref::<crate::session::ProfileMoveRejected>() {
         Some(rejected) if rejected.is_membership_change() => membership_changed(),
         _ => error,

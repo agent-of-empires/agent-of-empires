@@ -397,7 +397,7 @@ pub struct CreateSessionBody {
     pub cli: Option<CliCreationOptions>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RenameSessionBody {
     #[serde(default)]
     pub title: Option<String>,
@@ -409,9 +409,19 @@ pub struct RenameSessionBody {
     pub rename_branch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<CliRenameOptions>,
+    /// Agree to lose the session's sandbox container when the edit moves the session's folder.
+    /// Without it, such an edit is refused with
+    /// [`crate::ApiErrorCode::ContainerRemovalRequired`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_container: bool,
+    /// Go on when the runtime the session's container was built on does not answer, and leave
+    /// the container there. Never removes one. See
+    /// [`crate::ApiErrorCode::ContainerLeaveRequired`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leave_container: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CliRenameOptions {
     pub expected_profile: String,
@@ -437,13 +447,19 @@ pub struct CliRenameOutcome {
     pub new_branch: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SetWorktreeNameBody {
     pub name: String,
     #[serde(default)]
     pub rename_branch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_profile: Option<String>,
+    /// See [`RenameSessionBody::remove_container`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_container: bool,
+    /// See [`RenameSessionBody::leave_container`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leave_container: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -601,13 +617,19 @@ pub enum StopTerminalOutcome {
     Stopped,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AttachProjectBody {
     pub project: String,
     #[serde(default)]
     pub attach_existing_branch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_profile: Option<String>,
+    /// See [`RenameSessionBody::remove_container`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_container: bool,
+    /// See [`RenameSessionBody::leave_container`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leave_container: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1725,7 +1747,12 @@ pub struct TrashOutcome {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum TrashRelocationOutcome {
-    Skipped,
+    /// `reason` is set, as text to show, when the worktree stays in place for the session's
+    /// sandbox container.
+    Skipped {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// `warning` is set when git is left degraded at the new path.
     Relocated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2487,6 +2514,25 @@ pub struct AgentProviderInfo {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxCleanupStatus {
+    Retryable,
+    Manual,
+}
+
+/// The cleanup decision and the opaque identity a client may retry. The runtime binding is private.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SandboxCleanup {
+    pub status: SandboxCleanupStatus,
+    pub attempt_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RetrySandboxCleanupBody {
+    pub attempt_id: String,
+}
+
 /// One session from the daemon. Only `id` is required when decoding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionResponse {
@@ -2609,6 +2655,8 @@ pub struct SessionResponse {
     pub plugin_prompts: Vec<PluginPromptInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_container_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_cleanup: Option<SandboxCleanup>,
     /// Negative so older daemon rows decode as repositories.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outside_repository: bool,

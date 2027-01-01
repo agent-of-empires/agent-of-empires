@@ -192,6 +192,7 @@ fn sandbox_readiness(
 
 /// Force-pulls `image` for a create that asked for the latest one; a cancel kills the pull.
 fn pull_latest(
+    runtime: &crate::containers::ContainerRuntime,
     image: &str,
     progress: Option<&crate::server::create_progress::CreateProgress>,
     cancel: &tokio_util::sync::CancellationToken,
@@ -199,11 +200,10 @@ fn pull_latest(
     if let Some(progress) = progress {
         progress.set_stage(crate::server::create_progress::CreateStage::PullingImage);
     }
-    let runtime = crate::containers::get_container_runtime();
     runtime
         .pull_image_until_cancelled(image, cancel)
         .map_err(create_pull_error)?;
-    crate::server::api::invalidate_sandbox_image_status(&runtime, image);
+    crate::server::api::invalidate_sandbox_image_status(runtime, image);
     Ok(())
 }
 
@@ -312,6 +312,7 @@ pub(crate) async fn spawn_structured_session(
             requested,
         } = spec;
 
+        let generated_session_id = session_id.is_none();
         // Blank resolves against the profile-merged config in the builder.
         let sandbox_image = sandbox_image.unwrap_or_default();
 
@@ -787,6 +788,8 @@ pub(crate) async fn spawn_structured_session(
             rollback(native, instance, provisioning_failed);
             return Err(error);
         }
+        let initial_sandbox =
+            generated_session_id && instance.is_structured() && instance.is_sandboxed();
         let creation = match provision_error.or(validation_error) {
             Some(error) => Err(error),
             None => creation_guard
@@ -802,8 +805,17 @@ pub(crate) async fn spawn_structured_session(
                 .and_then(|()| {
                     creation_guard.phase(CreationPhase::CreateHooks);
                     if let Some(sandbox) = instance.sandbox_info.as_ref().filter(|_| pull_latest_image) {
-                        pull_latest(&sandbox.image, progress.as_deref(), &creation_guard.cancellation())?;
-                        // A cancel that lands as the pull exits must still stop the hooks.
+                        let image = sandbox.image.clone();
+                        let runtime = crate::containers::get_container_runtime();
+                        let cancel = creation_guard.cancellation();
+                        let pull = || pull_latest(&runtime, &image, progress.as_deref(), &cancel);
+                        if initial_sandbox {
+                            instance.with_initial_sandbox_preparation(store.storage(), generation, |instance| {
+                                instance.pull_before_initial_sandbox_launch(store, generation, &runtime, pull)
+                            })?;
+                        } else {
+                            pull()?;
+                        }
                         creation_guard.check()?;
                     }
                     if instance.sandbox_info.is_some() {
@@ -813,14 +825,23 @@ pub(crate) async fn spawn_structured_session(
                             );
                         }
                     }
-                    crate::server::api::sessions::run_create_hooks(
-                        &mut instance,
-                        &hook_plan,
-                        store,
-                        &creation_guard.cancellation(),
-                        Some(&creation_progress),
-                    )
-                    .map_err(|error| {
+                    let cancel = creation_guard.cancellation();
+                    let run_hooks = |instance: &mut Instance| {
+                        crate::server::api::sessions::run_create_hooks(
+                            instance,
+                            &hook_plan,
+                            store,
+                            generation,
+                            &cancel,
+                            Some(&creation_progress),
+                        )
+                    };
+                    let hooks = if initial_sandbox && !hook_plan.on_create().is_empty() {
+                        instance.with_initial_sandbox_preparation(store.storage(), generation, run_hooks)
+                    } else {
+                        run_hooks(&mut instance)
+                    };
+                    hooks.map_err(|error| {
                         let hint = hook_plan
                             .hooks
                             .as_ref()
@@ -905,7 +926,20 @@ pub(crate) async fn spawn_structured_session(
         creation_guard.phase(CreationPhase::LaunchHooks);
         // With no on_create, this is where a missing image is pulled, under the create's cancel.
         let cancel = creation_guard.cancellation();
-        let hooks = instance.run_pre_launch_hooks(false, store, Some(&creation_progress), Some(generation), &cancel);
+        let run_hooks = |instance: &mut Instance| {
+            instance.run_pre_launch_hooks(
+                false,
+                store,
+                Some(&creation_progress),
+                Some(generation),
+                &cancel,
+            )
+        };
+        let hooks = if initial_sandbox && hook_plan.on_create().is_empty() {
+            instance.with_initial_sandbox_preparation(store.storage(), generation, run_hooks)
+        } else {
+            run_hooks(&mut instance)
+        };
         if let Err(error) = hooks {
             rollback(native, instance, false);
             return Err(crate::server::session_service::CreationCancelled::or_error(&cancel, error));

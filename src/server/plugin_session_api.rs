@@ -878,6 +878,12 @@ async fn sessions_turn_send(
                 }
                 return Err(sandbox_refusal_error(refused));
             }
+            PromptTouch::SandboxCleanupBlocked(blocked) => {
+                if marked_pending {
+                    clear_revival_pending(&deps.session_service, &req.session_id).await;
+                }
+                return Err(sandbox_cleanup_error(blocked));
+            }
             PromptTouch::Ignored => {
                 if marked_pending {
                     clear_revival_pending(&deps.session_service, &req.session_id).await;
@@ -1560,6 +1566,7 @@ async fn deliver_structured(
         PromptTouch::WorkerNotReady => return Err(map_send_error(SendTurnError::WorkerNotReady)),
         PromptTouch::Blocked(blocked) => return Err(blocked_error(blocked)),
         PromptTouch::Sandbox(refused) => return Err(sandbox_refusal_error(refused)),
+        PromptTouch::SandboxCleanupBlocked(blocked) => return Err(sandbox_cleanup_error(blocked)),
         PromptTouch::Ignored => {
             return Err(DispatchError::with_kind(
                 codes::FAILED_PRECONDITION,
@@ -1845,6 +1852,14 @@ fn sandbox_refusal_error(refused: crate::server::session_service::SandboxRefusal
     )
 }
 
+fn sandbox_cleanup_error(blocked: crate::session::SandboxCleanupBlocked) -> DispatchError {
+    DispatchError::with_kind(
+        codes::FAILED_PRECONDITION,
+        blocked.code().as_str(),
+        blocked.to_string(),
+    )
+}
+
 fn map_send_error(e: SendTurnError) -> DispatchError {
     match e {
         SendTurnError::Sandbox(refused) => sandbox_refusal_error(refused),
@@ -1863,6 +1878,9 @@ fn map_send_error(e: SendTurnError) -> DispatchError {
             "mode_application_failed",
             format!("mode application failed: {e}"),
         ),
+        SendTurnError::ResumeFailed(
+            crate::acp::supervisor::SupervisorError::SandboxCleanupBlocked(blocked),
+        ) => sandbox_cleanup_error(blocked),
         SendTurnError::ResumeFailed(e) => DispatchError::with_kind(
             codes::SERVICE_UNAVAILABLE,
             "worker_not_ready",

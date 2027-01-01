@@ -1,3 +1,4 @@
+import { confirmContainerRemoval } from "./containerRemoval";
 import { isProviderSwitchOutcome, type ProviderSwitchOutcome } from "./acpTypes";
 import { notifySettingsChanged } from "./settingsEvents";
 import { clientFormFactor } from "./formFactor";
@@ -3662,6 +3663,31 @@ export async function logout(): Promise<void> {
   }
 }
 
+const CONTAINER_KEPT = "Container kept, so nothing changed.";
+
+/** Sends an edit that may move the Session's folder. When that costs the Session its container, asks, and with
+ *  the person's consent sends the edit again. One edit can ask both questions in turn. */
+async function sendAskingAboutContainer(send: (consent: Payload) => Promise<Response>): Promise<Response> {
+  let consent: Payload = {};
+  for (;;) {
+    const response = await send(consent);
+    const code = response.headers.get("AoE-Error-Code");
+    const leave = code === "container_leave_required";
+    if (response.status !== 409 || (!leave && code !== "container_removal_required")) return response;
+    const message = stringField(await readPayload(response), "message")?.trim();
+    const reason =
+      message ||
+      (leave
+        ? "Files written outside mounted folders stay in the old container. If it is still running, its programs can keep changing the checkout."
+        : "Removing the container deletes the files the session wrote outside its mounted folders.");
+    if (!(await confirmContainerRemoval(reason, leave))) {
+      return Response.json({ message: CONTAINER_KEPT, kept: true }, { status: 409 });
+    }
+    // Consent to remove drops the one to leave, which must never carry over into a deletion.
+    consent = leave ? { ...consent, leave_container: true } : { remove_container: true };
+  }
+}
+
 /**
  * Rename a session's title. When the session is a tied aoe-managed worktree
  * (session.tie_workdir_to_name), the server also moves the worktree directory
@@ -3670,14 +3696,17 @@ export async function logout(): Promise<void> {
  */
 export type SessionEditResult =
   | (SessionMutation & { ok: true; warnings?: string[] })
-  | { ok: false; message?: string; warnings?: never; session?: never; cursor?: never };
+  /** `kept`: the person chose to keep the container, which is no error. */
+  | { ok: false; message?: string; kept?: boolean; warnings?: never; session?: never; cursor?: never };
 
 export async function renameSession(id: string, title: string): Promise<SessionEditResult> {
   try {
-    const res = await fetch("/api/sessions/" + id, jsonInit("PATCH", { title }));
+    const res = await sendAskingAboutContainer((consent) =>
+      fetch("/api/sessions/" + id, jsonInit("PATCH", { title, ...consent })),
+    );
     if (!res.ok) {
       const payload = (await res.json().catch(() => null)) as Payload | null;
-      return { ok: false, message: stringField(payload, "message") };
+      return { ok: false, message: stringField(payload, "message"), kept: payload?.kept === true || undefined };
     }
     const mutation = await sessionMutation(res);
     if (!mutation)
@@ -3773,9 +3802,11 @@ export async function switchSessionAccount(id: string, tool: string): Promise<{ 
  */
 export async function setWorktreeName(id: string, name: string, renameBranch: boolean): Promise<SessionEditResult> {
   try {
-    const res = await fetch(
-      "/api/sessions/" + id + "/worktree-name",
-      jsonInit("PATCH", { name, rename_branch: renameBranch }),
+    const res = await sendAskingAboutContainer((consent) =>
+      fetch(
+        "/api/sessions/" + id + "/worktree-name",
+        jsonInit("PATCH", { name, rename_branch: renameBranch, ...consent }),
+      ),
     );
     if (!res.ok) {
       const payload = (await res.json().catch(() => null)) as Payload | null;
@@ -3834,12 +3865,14 @@ export async function attachSessionProject(
   opts: { epoch: string; attachExistingBranch?: boolean },
 ): Promise<AttachProjectResult> {
   try {
-    const res = await fetch(
-      "/api/sessions/" + id + "/projects",
-      jsonInit(
-        "POST",
-        { project, attach_existing_branch: opts.attachExistingBranch ?? false },
-        { "aoe-runtime-epoch": opts.epoch },
+    const res = await sendAskingAboutContainer((consent) =>
+      fetch(
+        "/api/sessions/" + id + "/projects",
+        jsonInit(
+          "POST",
+          { project, attach_existing_branch: opts.attachExistingBranch ?? false, ...consent },
+          { "aoe-runtime-epoch": opts.epoch },
+        ),
       ),
     );
     if (!res.ok) {
@@ -4062,14 +4095,14 @@ export const archiveUnusedSessions = (ids: string[]) =>
  *  and hides it from the normal list while keeping every durable artifact so
  *  it can be restored. NOT a permanent delete; use `deleteWorkspace` for that. */
 export async function trashSession(id: string, killPane = true): Promise<SessionResponse | null> {
-  try {
-    return withMoveWarning(await sessionUpdate(id, "trash", jsonInit("POST", { kill_pane: killPane })), (o) =>
-      stringField(o.relocation as Payload | undefined, "warning"),
-    );
-  } catch {
-    return null;
-  }
+  return withMoveWarning(await sessionUpdate(id, "trash", jsonInit("POST", { kill_pane: killPane })), relocationNote);
 }
+
+/** What to say about the worktree of a trashed Session: git is degraded at its new place, or why it did not move. */
+const relocationNote = (outcome: Payload) => {
+  const relocation = outcome.relocation as Payload | undefined;
+  return stringField(relocation, "warning") ?? stringField(relocation, "reason");
+};
 
 export interface TrashRetryConsent {
   expected_profile: string;
@@ -4141,15 +4174,43 @@ export async function restoreSession(id: string): Promise<SessionMutation | null
   }
 }
 
-/** Stop a session, matching the TUI's `x` keybind: kills the tmux pane and
- *  stops (but does not remove) the Docker container for plain sessions, or
- *  shuts down the worker for structured-view sessions. The session record is
- *  preserved with status `Stopped` and can be resumed later. NOT a delete. */
-export async function stopSession(id: string): Promise<SessionResponse | null> {
+export type SessionStopFailure = { ok: false; status: number; code?: string; message?: string };
+
+export type StopSessionResult =
+  | { ok: true; session: SessionResponse; cursor: RuntimeCursor | null }
+  | SessionStopFailure;
+
+async function sessionStopFailure(res: Response): Promise<SessionStopFailure> {
+  const body = await readPayload(res);
+  return {
+    ok: false,
+    status: res.status,
+    code: res.headers.get("AoE-Error-Code") ?? stringField(body, "error"),
+    message: stringField(body, "message"),
+  };
+}
+
+/** Stop the Session's resources without deleting its record. A refusal may follow a committed Stop. */
+export async function stopSession(id: string): Promise<StopSessionResult> {
   try {
-    return await sessionUpdate(id, "stop", jsonInit("POST"));
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/stop`, jsonInit("POST"));
+    if (!res.ok) return await sessionStopFailure(res);
+    return { ok: true, session: (await res.json()) as SessionResponse, cursor: runtimeCursor(res) };
   } catch {
-    return null;
+    return { ok: false, status: 0 };
+  }
+}
+
+/** Retry only the sandbox cleanup identified by the Daemon's displayed attempt id. */
+export async function retrySandboxCleanup(id: string, attemptId: string): Promise<{ ok: true } | SessionStopFailure> {
+  try {
+    const res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/sandbox-cleanup/retry`,
+      jsonInit("POST", { attempt_id: attemptId }),
+    );
+    return res.status === 204 ? { ok: true } : await sessionStopFailure(res);
+  } catch {
+    return { ok: false, status: 0 };
   }
 }
 
@@ -4158,7 +4219,7 @@ export const isStartRefusal = (code: string | undefined) => code === "session_ar
 
 export type StartSessionResult =
   | { ok: true; session: SessionResponse }
-  | { ok: false; refused: boolean; message?: string };
+  | { ok: false; refused: boolean; code?: string; message?: string };
 
 /**
  * Start (resume) a stopped session, the inverse of stopSession: restarts a
@@ -4171,7 +4232,8 @@ export async function startSession(id: string): Promise<StartSessionResult> {
     const res = await fetch(`/api/sessions/${id}/start`, { method: "POST" });
     if (res.ok) return { ok: true, session: (await res.json()) as SessionResponse };
     const body = await readPayload(res);
-    return { ok: false, refused: isStartRefusal(stringField(body, "error")), message: stringField(body, "message") };
+    const code = res.headers.get("AoE-Error-Code") ?? stringField(body, "error");
+    return { ok: false, refused: isStartRefusal(code), code, message: stringField(body, "message") };
   } catch (e) {
     return { ok: false, refused: false, message: e instanceof Error ? e.message : "Network error" };
   }

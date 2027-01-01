@@ -61,6 +61,36 @@ describe("shared-worktree row session actions (#3387)", () => {
     expect(onStop).toHaveBeenCalledWith("s2");
   });
 
+  it("retries the chosen stopped sibling's cleanup attempt instead of launching or stopping it again", () => {
+    const onRetrySandboxCleanup = vi.fn();
+    const onStart = vi.fn();
+    const stopped = { status: "Stopped", is_sandboxed: true } as const;
+    openRowMenu(
+      makeWorkspace("w", [
+        sibling("first", { ...stopped, sandbox_cleanup: { status: "retryable", attempt_id: "first-token" } }),
+        sibling("second", { ...stopped, sandbox_cleanup: { status: "retryable", attempt_id: "second-token" } }),
+      ]),
+      { onRetrySandboxCleanup, onStart },
+    );
+    expect(screen.queryByTestId("sidebar-context-menu-stop")).toBeNull();
+    expect(screen.queryByTestId("sidebar-context-menu-start")).toBeNull();
+    click("sidebar-context-menu-retry-sandbox-cleanup");
+    expect(onRetrySandboxCleanup).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /^title second/ }));
+    expect(onRetrySandboxCleanup).toHaveBeenCalledExactlyOnceWith("second", "second-token");
+  });
+
+  it.each([
+    ["manual", false, /Sandbox cleanup needs manual recovery/],
+    ["retryable", true, /Ask the Session owner to finish it/],
+  ] as const)("shows guidance without a retry action (%s, readOnly=%s)", (status, readOnly, guidance) => {
+    const session = sibling("stopped", { status: "Stopped", sandbox_cleanup: { status, attempt_id: "attempt" } });
+    openRowMenu(makeWorkspace("w", [session]), { readOnly, onRetrySandboxCleanup: vi.fn() });
+    expect(screen.getByText(guidance)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Retry sandbox cleanup/ })).toBeNull();
+    expect(screen.queryByTestId("sidebar-context-menu-start")).toBeNull();
+  });
+
   it("asks which sibling when several qualify, and acts on the chosen one only", () => {
     const onStop = vi.fn();
     openRowMenu(

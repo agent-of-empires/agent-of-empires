@@ -3,13 +3,14 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
 use unicode_width::UnicodeWidthStr;
 
 use super::RemoteHomeState;
 use crate::plugin::ui_state::Tone;
+use crate::tui::components::text::wrapped_line_count;
 use crate::tui::components::{fixed_width, truncate_to_width};
 use crate::tui::plugin_ui;
 use crate::tui::styles::{has_min_contrast, Theme};
@@ -76,17 +77,41 @@ fn selected_row_style(style: Style, theme: &Theme) -> Style {
 }
 
 pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHomeState) {
+    let notice_lines: Vec<_> = [
+        state.cleanup_result(),
+        state
+            .selected()
+            .and_then(|session| session.cleanup_guidance()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(Line::from)
+    .collect();
+    let notice_height = notice_lines
+        .iter()
+        .map(|line| wrapped_line_count(line, area.width))
+        .sum::<usize>()
+        .min(usize::from(area.height.saturating_sub(5))) as u16;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
             Constraint::Min(1),
+            Constraint::Length(notice_height),
             Constraint::Length(2),
         ])
         .split(area);
     render_header(frame, chunks[0], theme);
     render_list(frame, chunks[1], theme, state);
-    render_footer(frame, chunks[2], theme, state);
+    if notice_height > 0 {
+        frame.render_widget(
+            Paragraph::new(notice_lines)
+                .style(Style::default().fg(theme.hint))
+                .wrap(Wrap { trim: true }),
+            chunks[2],
+        );
+    }
+    render_footer(frame, chunks[3], theme, state);
 }
 
 fn render_header(frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -202,8 +227,13 @@ fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHom
             Style::default().fg(theme.hint),
         ));
     }
+    let action = match state.selected() {
+        Some(session) if session.retryable_cleanup().is_some() => " · c=retry cleanup",
+        Some(session) if session.sandbox_cleanup.is_some() => "",
+        _ => " · Enter=open",
+    };
     spans.push(Span::styled(
-        " j/k=navigate · Enter=open · r=refresh · q=quit ",
+        format!(" j/k=navigate{action} · r=refresh · q=quit "),
         Style::default().fg(theme.hint),
     ));
     if !plugin_ui::sort_specs(&state.plugin_ui).is_empty() {

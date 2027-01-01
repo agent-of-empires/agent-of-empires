@@ -1426,6 +1426,9 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
             "send_failed",
             "The agent stopped after the prompt was recorded; read_output before resending it",
         ),
+        PromptSubmitError::Turn(SendTurnError::ResumeFailed(
+            crate::acp::supervisor::SupervisorError::SandboxCleanupBlocked(blocked),
+        )) => tool_error(blocked.code().as_str(), blocked.to_string()),
         PromptSubmitError::Turn(SendTurnError::ResumeFailed(e)) => tool_error(
             "busy",
             format!("The session's agent could not be resumed: {e}"),

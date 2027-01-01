@@ -66,6 +66,8 @@ pub enum ApiErrorCode {
     GroupMembershipChanged,
     /// An exact ACP stop committed but the Worker retirement is not yet proven.
     AcpWorkerRetirementPending,
+    SandboxCleanupPending,
+    SandboxCleanupRecoveryRequired,
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,
     PendingTargetGone,
@@ -139,6 +141,15 @@ pub enum ApiErrorCode {
     WorktreeNotManaged,
     WorktreeNameUnchanged,
     WorktreeEditConflict,
+    /// The change costs the session its sandbox container. A request that sets
+    /// `remove_container` agrees to that.
+    ContainerRemovalRequired,
+    /// The runtime the session's container was built on does not answer. A request that sets
+    /// `leave_container` agrees to go on and leave the container there.
+    ContainerLeaveRequired,
+    /// The sandbox runtime a session's container was built on cannot be reached, so nothing
+    /// changed.
+    SandboxUnreachable,
     RenameBranchExists,
     RenameBranchShared,
     RenameBranchInvalid,
@@ -278,6 +289,8 @@ impl ApiErrorCode {
             Self::StaleTarget => "stale_target",
             Self::GroupMembershipChanged => "group_membership_changed",
             Self::AcpWorkerRetirementPending => "acp_worker_retirement_pending",
+            Self::SandboxCleanupPending => "sandbox_cleanup_pending",
+            Self::SandboxCleanupRecoveryRequired => "sandbox_cleanup_recovery_required",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
             Self::ApprovalRefused => "approval_refused",
@@ -336,6 +349,9 @@ impl ApiErrorCode {
             Self::WorktreeNotManaged => "worktree_not_managed",
             Self::WorktreeNameUnchanged => "worktree_name_unchanged",
             Self::WorktreeEditConflict => "worktree_edit_failed",
+            Self::ContainerRemovalRequired => "container_removal_required",
+            Self::ContainerLeaveRequired => "container_leave_required",
+            Self::SandboxUnreachable => "sandbox_unreachable",
             Self::RenameBranchExists => "rename_branch_exists",
             Self::RenameBranchShared => "rename_branch_shared",
             Self::RenameBranchInvalid => "rename_branch_invalid",
@@ -413,6 +429,14 @@ impl ApiErrorCode {
         }
     }
 
+    pub const fn sandbox_cleanup_message(self) -> Option<&'static str> {
+        match self {
+            Self::SandboxCleanupPending => Some("The Session is stopped, but its sandbox may still be running. Retry sandbox cleanup before starting it."),
+            Self::SandboxCleanupRecoveryRequired => Some("The Session is stopped, but AoE cannot safely find its sandbox. Check the original runtime and container on the Daemon host before starting it."),
+            _ => None,
+        }
+    }
+
     pub const fn status(self) -> StatusCode {
         match self {
             Self::ReadOnly
@@ -429,6 +453,8 @@ impl ApiErrorCode {
             | Self::StaleTarget
             | Self::GroupMembershipChanged
             | Self::AcpWorkerRetirementPending
+            | Self::SandboxCleanupPending
+            | Self::SandboxCleanupRecoveryRequired
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
@@ -455,6 +481,9 @@ impl ApiErrorCode {
             | Self::DuplicateSession
             | Self::WorktreeTied
             | Self::WorktreeEditConflict
+            | Self::ContainerRemovalRequired
+            | Self::ContainerLeaveRequired
+            | Self::SandboxUnreachable
             | Self::RenameBranchExists
             | Self::RenameBranchShared
             | Self::RenameBranchProtected
@@ -652,6 +681,8 @@ impl ApiErrorCode {
             b"stale_target" => Self::StaleTarget,
             b"group_membership_changed" => Self::GroupMembershipChanged,
             b"acp_worker_retirement_pending" => Self::AcpWorkerRetirementPending,
+            b"sandbox_cleanup_pending" => Self::SandboxCleanupPending,
+            b"sandbox_cleanup_recovery_required" => Self::SandboxCleanupRecoveryRequired,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
             b"approval_refused" => Self::ApprovalRefused,
@@ -710,6 +741,9 @@ impl ApiErrorCode {
             b"worktree_not_managed" => Self::WorktreeNotManaged,
             b"worktree_name_unchanged" => Self::WorktreeNameUnchanged,
             b"worktree_edit_failed" => Self::WorktreeEditConflict,
+            b"container_removal_required" => Self::ContainerRemovalRequired,
+            b"container_leave_required" => Self::ContainerLeaveRequired,
+            b"sandbox_unreachable" => Self::SandboxUnreachable,
             b"rename_branch_exists" => Self::RenameBranchExists,
             b"rename_branch_shared" => Self::RenameBranchShared,
             b"rename_branch_invalid" => Self::RenameBranchInvalid,
@@ -1257,6 +1291,8 @@ mod tests {
             PinNamespaceBusy,
             OutcomeUnconfirmed,
             AcpWorkerRetirementPending,
+            SandboxCleanupPending,
+            SandboxCleanupRecoveryRequired,
             CleanupInventoryUnavailable,
             MaintenanceUnavailable,
             CleanupPlanCapacity,
@@ -1314,6 +1350,9 @@ mod tests {
             WorktreeNotManaged,
             WorktreeNameUnchanged,
             WorktreeEditConflict,
+            ContainerRemovalRequired,
+            ContainerLeaveRequired,
+            SandboxUnreachable,
             RenameBranchExists,
             RenameBranchShared,
             RenameBranchInvalid,

@@ -709,7 +709,7 @@ pub(crate) async fn accepted_session_mutation_response(
     .await
 }
 
-async fn published_session_response(
+pub(crate) async fn published_session_response(
     state: &Arc<AppState>,
     id: &str,
     respond: impl FnOnce(&crate::daemon::SessionResponse) -> Response,

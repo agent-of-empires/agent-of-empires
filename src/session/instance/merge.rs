@@ -594,6 +594,9 @@ impl Instance {
             self.trash_lifecycle_id = post.trash_lifecycle_id.clone();
             self.failed_purge = None;
         }
+        if pre.checkout_identity != post.checkout_identity {
+            self.checkout_identity = post.checkout_identity;
+        }
         if pre.pre_trash_project_path != post.pre_trash_project_path {
             self.pre_trash_project_path = post.pre_trash_project_path.clone();
         }

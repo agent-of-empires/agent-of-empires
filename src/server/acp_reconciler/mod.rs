@@ -198,7 +198,10 @@ fn is_untriaged_structured(i: &Instance) -> bool {
 
 /// Eligible for a reconciler-driven worker.
 fn is_resumable(i: &Instance) -> bool {
-    is_untriaged_structured(i) && !i.is_idle_dormant() && i.launch_is_finalized()
+    is_untriaged_structured(i)
+        && i.sandbox_cleanup.is_none()
+        && !i.is_idle_dormant()
+        && i.launch_is_finalized()
 }
 
 /// `(user-prompt turn, agent-initiated turn)` open in the log; `None` when unreadable.

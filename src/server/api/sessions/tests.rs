@@ -1061,6 +1061,9 @@ async fn trash_teardown_failure_allows_explicit_restore_and_purge() -> anyhow::R
             body["outcome"]["relocation"]["status"], "teardown_failed",
             "{body}"
         );
+        let reason = body["outcome"]["relocation"]["reason"].as_str().unwrap();
+        assert!(reason.contains("left the session's folder as it was"));
+        assert!(!reason.contains("teardown-fault"), "{reason}");
         let stored = storage
             .load()?
             .into_iter()
@@ -1224,6 +1227,68 @@ async fn startup_reconcile_keeps_worktree_after_failed_trash_teardown() -> anyho
     let holding = crate::session::trash::trash_holding_path(&worktree, &id).unwrap();
     assert_eq!(stored.project_path, holding.to_str().unwrap());
     assert!(holding.exists() && !worktree.exists());
+    Ok(())
+}
+
+/// An interrupted Trash of a session that keeps its container, then another branch in it.
+#[tokio::test]
+#[serial_test::serial]
+async fn trash_retry_finishes_after_a_branch_switch_beside_a_kept_container() -> anyhow::Result<()>
+{
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    let root = tempfile::tempdir()?;
+    let main = root.path().join("repo");
+    let checkout = root.path().join("recorded");
+    let repo = git2::Repository::init(&main)?;
+    let signature = git2::Signature::now("Test", "test@example.com")?;
+    let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+    repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
+    crate::git::GitWorktree::new(main.clone())?
+        .create_worktree("recorded", &checkout, true, None)?;
+    let mut row = Instance::new("Managed checkout", checkout.to_str().unwrap());
+    row.source_profile = "default".into();
+    row.worktree_info = Some(worktree("recorded", main.to_string_lossy(), None));
+    let (_path, containers) =
+        crate::session::test_support::container_files_runtime(root.path(), ":");
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    std::fs::write(containers.join(&name), "false")?;
+    let (dev, ino) = crate::process::metadata_identity(&std::fs::metadata(&checkout)?);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": name,
+        "workspace_root_identity": { "dev": dev, "ino": ino }
+    }))?);
+    row.try_acquire_lifecycle_reservation(
+        crate::session::LifecycleOperation::Trash,
+        Instance::LIFECYCLE_RESERVATION_TTL,
+        crate::time::Timestamp::now()
+            - Instance::LIFECYCLE_RESERVATION_TTL
+            - crate::time::Duration::seconds(1),
+    )?;
+    row.trash();
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    git2::Repository::open(&checkout)?
+        .find_branch("recorded", git2::BranchType::Local)?
+        .rename("elsewhere", false)?;
+
+    let response = trash_session(State(state), Path(id.clone()), None)
+        .await
+        .into_response();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let body: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(body["outcome"]["relocation"]["status"], "skipped");
+    let stored = storage
+        .load()?
+        .into_iter()
+        .find(|row| row.id == id)
+        .unwrap();
+    assert!(!stored.has_pending_trash());
+    assert!(checkout.is_dir() && containers.join(name).exists());
     Ok(())
 }
 
@@ -1397,6 +1462,14 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
             holding_repo
                 .find_branch("interrupted-trash", git2::BranchType::Local)?
                 .rename("unconfirmed-trash-location", false)?;
+            // A row trashed before `checkout_identity` has only its branch to be known by.
+            storage.update(|rows, _| {
+                rows.iter_mut()
+                    .find(|row| row.id == id)
+                    .unwrap()
+                    .checkout_identity = None;
+                Ok(())
+            })?;
             for _ in 0..2 {
                 let response = trash_session(State(state.clone()), Path(id.clone()), None)
                     .await
@@ -4529,6 +4602,363 @@ fn build_rename_test_state(
     (storage, state)
 }
 
+/// The client waits 15 s: a recorded endpoint that hangs is reported well before, both on the
+/// first request and on a repeated one, with no worktree to move.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn trash_reports_a_hanging_pinned_endpoint_every_time() -> anyhow::Result<()> {
+    use crate::session::test_support::{container_files_runtime, fake_sandbox_pin, EnvGuard};
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let _engine = EnvGuard::set(&[("DOCKER_HOST", "unix:///fixture-current.sock")])
+        .and_unset(&["DOCKER_CONTEXT"]);
+    let root = tempfile::tempdir()?;
+    let (_path, containers) = container_files_runtime(root.path(), ":");
+    let mut row = Instance::new("hanging", &root.path().to_string_lossy());
+    let pin_id = "a".repeat(64);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": "c1", "container_id": pin_id,
+    }))?);
+    let (pin, calls) = fake_sandbox_pin(root.path(), &pin_id, 0, "");
+    let program = pin.runtime.program.clone();
+    row.sandbox_pin = Some(pin);
+    let id = row.id.clone();
+    // Slow before the stop, silent after it, with a worktree, so the move asks what is left.
+    // Its own folder: a shared one stays for the other session.
+    let own = root.path().join("slow");
+    std::fs::create_dir(&own)?;
+    let mut slow = Instance::new("slow", &own.to_string_lossy());
+    slow.sandbox_info.clone_from(&row.sandbox_info);
+    slow.sandbox_pin.clone_from(&row.sandbox_pin);
+    slow.worktree_info = Some(serde_json::from_value(serde_json::json!({
+        "branch": "feature", "main_repo_path": root.path(), "managed_by_aoe": true,
+        "created_at": "2026-01-01T00:00:00Z",
+    }))?);
+    let slow_id = slow.id.clone();
+    let (storage, state) =
+        build_rename_test_state(vec![row.clone(), slow.clone()], vec![row, slow]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    std::fs::write(
+        &program,
+        "#!/bin/sh\ncase \"$1\" in inspect|stop) sleep 1;; container|ps) sleep 300;; esac\n",
+    )?;
+    let asked = std::time::Instant::now();
+    let body = TrashSessionBody {
+        kill_pane: false,
+        ..Default::default()
+    };
+    let response = trash_session(State(state.clone()), Path(slow_id), Some(Json(body)));
+    let body = start_response_json(response.await.into_response()).await;
+    assert!(asked.elapsed().as_secs() < 13, "slow: {body}");
+    let reason = body["outcome"]["relocation"]["reason"].as_str();
+    assert!(
+        reason.is_some_and(|r| r.contains("container uses it")),
+        "{body}"
+    );
+
+    let ambient = root.path().join("runtime-bin/docker");
+    let normal_ambient = std::fs::read_to_string(&ambient)?;
+    let guest = containers.join(crate::containers::DockerContainer::generate_name(&id));
+    std::fs::write(&guest, "true")?;
+    // Resolving the current route can hang even though its normal Stop works. The normal Stop
+    // takes longer than the saved-side reachability budget and must finish without a shorter grace.
+    let _context = EnvGuard::set(&[("DOCKER_CONTEXT", "fixture-context")]);
+    std::fs::write(
+        &ambient,
+        normal_ambient.replacen(
+            "#!/bin/sh\n",
+            "#!/bin/sh\ncase \"$1\" in\n  context) exec /bin/sleep 300;;\n  stop) [ \"$#\" -eq 2 ] || exit 64; /bin/sleep 6;;\nesac\n",
+            1,
+        ),
+    )?;
+    // First, the route comparison times out. Then the saved engine itself hangs, then answers
+    // only the first probe, and finally allows Stop to finish.
+    for (attempt, script, limit_secs, stops) in [
+        (
+            "route lookup",
+            "printf '%s\\n' \"$*\" >> runtime-calls; exec /bin/sleep 300",
+            9,
+            false,
+        ),
+        ("first probe", "exec /bin/sleep 300", 8, false),
+        (
+            "stop command",
+            "case \"$1\" in stop) exec /bin/sleep 300;; esac",
+            13,
+            false,
+        ),
+        (
+            "wrong absence",
+            "if [ \"$1\" = stop ]; then echo 'Error response from daemon: No such container: another' >&2; exit 1; fi",
+            8,
+            false,
+        ),
+        ("answering", "exit 0", 8, true),
+    ] {
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n"))?;
+        let asked = std::time::Instant::now();
+        let body = TrashSessionBody {
+            kill_pane: false,
+            ..Default::default()
+        };
+        let response = trash_session(State(state.clone()), Path(id.clone()), Some(Json(body)));
+        let body = start_response_json(response.await.into_response()).await;
+        assert!(asked.elapsed().as_secs() < limit_secs, "{attempt}: {body}");
+        if attempt == "route lookup" {
+            assert_eq!(
+                std::fs::read_to_string(&guest)?,
+                "false",
+                "healthy Stop finished"
+            );
+            assert!(
+                !calls.exists(),
+                "do not probe or stop after reachability expires"
+            );
+            // Future retries use a responsive route lookup.
+            std::fs::write(
+                &ambient,
+                normal_ambient.replacen(
+                    "#!/bin/sh\n",
+                    "#!/bin/sh\nif [ \"$1\" = context ]; then echo '{\"Name\":\"default\",\"Endpoints\":{\"docker\":{\"Host\":\"unix:///fixture-current.sock\"}}}'; exit 0; fi\n",
+                    1,
+                ),
+            )?;
+        }
+        let relocation = &body["outcome"]["relocation"];
+        let reason = relocation["reason"].as_str().unwrap_or_default();
+        assert_eq!(
+            reason.contains("may still run"),
+            !stops,
+            "{attempt}: {body}"
+        );
+        // Saved for a client that gave up, and across a Daemon restart.
+        let saved = storage
+            .load()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert_eq!(saved.sandbox_stop_failed, !stops, "{attempt}");
+        assert_eq!(saved.sandbox_pin.as_ref().unwrap().container_id, pin_id);
+        assert_eq!(saved.status == Status::Error, !stops, "{attempt}");
+        let shown = crate::session::projection::SessionProjection::new(&saved, "default");
+        assert_eq!(shown.last_error.is_some(), !stops, "{attempt}");
+    }
+    Ok(())
+}
+
+/// The saved cleanup record, rather than a new Stop, owns the sandbox. Report its warning
+/// even when there is no checkout to relocate, including after the Trash reservation is gone.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn trash_repeats_a_retained_cleanup_warning_without_stopping_either_runtime(
+) -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_files_runtime, fake_retryable_docker_pin, fake_sandbox_pin, EnvGuard,
+    };
+    use crate::session::{ContainerRuntimeName, SandboxCleanupRecord};
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = ContainerRuntimeName::Docker;
+    })?;
+    let _engine = EnvGuard::set(&[("DOCKER_HOST", "unix:///fixture-current.sock")])
+        .and_unset(&["DOCKER_CONTEXT"]);
+    let root = tempfile::tempdir()?;
+    let (_path, containers) = container_files_runtime(root.path(), ":");
+    let docker = root.path().join("saved-docker");
+    let apple = root.path().join("saved-apple");
+    std::fs::create_dir(&docker)?;
+    std::fs::create_dir(&apple)?;
+    let (docker_pin, docker_calls) = fake_retryable_docker_pin(&docker);
+    let (mut apple_pin, apple_calls) = fake_sandbox_pin(&apple, "apple-guest", 0, "");
+    apple_pin.runtime.kind = ContainerRuntimeName::AppleContainer;
+    apple_pin.runtime.endpoint = "local://apple-container".into();
+    let cases = [(docker_pin, docker_calls), (apple_pin, apple_calls)];
+    let mut rows = Vec::new();
+    for (pin, _) in &cases {
+        let mut row = Instance::new("Unconfirmed sandbox cleanup", root.path().to_str().unwrap());
+        row.view = crate::session::View::Structured;
+        row.source_profile = "default".into();
+        row.status = Status::Stopped;
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        std::fs::write(containers.join(&name), "true")?;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": name,
+            "container_id": pin.container_id,
+        }))?);
+        row.sandbox_pin = Some(pin.clone());
+        let mut cleanup = SandboxCleanupRecord::for_stop(&row);
+        if pin.runtime.kind == ContainerRuntimeName::AppleContainer {
+            cleanup.require_manual_recovery();
+        }
+        row.sandbox_cleanup = Some(cleanup);
+        rows.push(row);
+    }
+    let (storage, state) = build_rename_test_state(rows.clone(), rows.clone());
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    for (row, (pin, calls)) in rows.into_iter().zip(cases) {
+        let mut first_attempt = None;
+        for _ in 0..2 {
+            let response = trash_session(
+                State(state.clone()),
+                Path(row.id.clone()),
+                Some(Json(TrashSessionBody {
+                    kill_pane: false,
+                    ..Default::default()
+                })),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = start_response_json(response).await;
+            assert_eq!(
+                body["outcome"]["relocation"]["reason"],
+                crate::session::trash::STOP_FAILED
+            );
+            let saved = storage
+                .load()?
+                .into_iter()
+                .find(|saved| saved.id == row.id)
+                .unwrap();
+            assert!(saved.is_trashed());
+            assert_eq!(saved.status, Status::Stopped);
+            assert_eq!(saved.project_path, row.project_path);
+            assert_eq!(saved.sandbox_pin.as_ref(), Some(&pin));
+            let cleanup = saved.sandbox_cleanup.expect("retained cleanup authority");
+            if let Some(first) = &first_attempt {
+                assert_eq!(&cleanup, first);
+            } else {
+                first_attempt = Some(cleanup);
+            }
+            assert!(!calls.exists(), "must not send a new saved-runtime command");
+            let name = crate::containers::DockerContainer::generate_name(&row.id);
+            assert_eq!(std::fs::read_to_string(containers.join(name))?, "true");
+        }
+    }
+    Ok(())
+}
+
+/// A pinned endpoint that does not answer: the route asks and changes nothing. Consent to leave
+/// its container never deletes it, and goes on only while the endpoint stays silent.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn consent_to_leave_a_pinned_container_never_deletes_it() -> anyhow::Result<()> {
+    use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
+    let root = tempfile::tempdir()?;
+    // Its PATH guard drops at once, so only the pin reaches it.
+    let (_, pinned) = container_files_runtime(&root.path().join("pinned"), ":");
+    let (_path, _containers) = container_files_runtime(root.path(), ":");
+    let (_checkout, mut row) = explicit_branch_fixture(root.path())?;
+    row.status = Status::Stopped;
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    std::fs::write(pinned.join(&name), "false")?;
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": name,
+    }))?);
+    let down = "Cannot connect to the Docker daemon";
+    let (pin, _) = fake_sandbox_pin(root.path(), &name, 1, down);
+    let endpoint = pin.runtime.program.clone();
+    let silent = std::fs::read_to_string(&endpoint)?;
+    let answering = format!(
+        "#!/bin/sh\nexec '{}' \"$@\"\n",
+        root.path().join("pinned/runtime-bin/docker").display()
+    );
+    row.sandbox_pin = Some(pin);
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let removal = Some("container_removal_required");
+    let leave = Some("container_leave_required");
+    // (the endpoint answers, `remove_container`, `leave_container`, the refusal; `None`: it goes on)
+    for (answers, remove_container, leave_container, refusal) in [
+        (false, false, false, leave),
+        (false, true, false, leave),
+        (true, false, true, removal),
+        (true, true, true, removal),
+        (false, false, true, None),
+    ] {
+        let case = format!("{answers} {remove_container} {leave_container}");
+        std::fs::write(&endpoint, if answers { &answering } else { &silent })?;
+        let body = SetWorktreeNameBody {
+            name: "next".into(),
+            rename_branch: false,
+            expected_profile: None,
+            remove_container,
+            leave_container,
+        };
+        let response = set_worktree_name(State(state.clone()), Path(id.clone()), Ok(Json(body)));
+        let response = response.await.into_response();
+        let status = response.status();
+        let body = start_response_json(response).await;
+        let done = refusal.is_none();
+        assert!(pinned.join(&name).exists(), "{case}: {body}");
+        assert_eq!(
+            storage.load()?[0].sandbox_pin.is_none(),
+            done,
+            "{case}: {body}"
+        );
+        assert_eq!(root.path().join("next").exists(), done, "{case}: {body}");
+        match refusal {
+            Some(code) => assert_eq!(body["error"], code, "{case}: {body}"),
+            None => {
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                assert!(body.to_string().contains("AoE left"), "{case}: {body}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An earlier version moved this worktree to the trash and may have left a container elsewhere.
+/// A restore removes none, so it goes on and says where.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restore_leaves_an_unreachable_pinned_container_and_says_so() -> anyhow::Result<()> {
+    use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+    let _home = crate::session::test_support::isolate_app_dir();
+    let root = tempfile::tempdir()?;
+    let (_path, _containers) = container_files_runtime(root.path(), ":");
+    let (_checkout, mut row) = explicit_branch_fixture(root.path())?;
+    row.status = Status::Stopped;
+    let original = row.project_path.clone();
+    row.trash();
+    assert!(matches!(
+        crate::session::trash::relocate_worktree_to_trash(&mut row),
+        crate::session::trash::RelocateOutcome::Relocated { .. }
+    ));
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": name,
+    }))?);
+    let down = "Cannot connect to the Docker daemon";
+    row.sandbox_pin = Some(fake_sandbox_pin(root.path(), "c1", 1, down).0);
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let response = restore_session(State(state), Path(id))
+        .await
+        .into_response();
+    let status = response.status();
+    let body = start_response_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("AoE left"), "{body}");
+    assert_eq!(storage.load()?[0].project_path, original);
+    assert_eq!(storage.load()?[0].sandbox_pin, None);
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn rename_waits_for_a_brief_submission_without_holding_the_namespace() -> anyhow::Result<()> {
@@ -4550,6 +4980,8 @@ async fn rename_waits_for_a_brief_submission_without_holding_the_namespace() -> 
             profile: None,
             rename_branch: false,
             cli: None,
+            remove_container: false,
+            leave_container: false,
         })),
     );
     tokio::pin!(rename);
@@ -4595,6 +5027,8 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
                 profile: None,
                 rename_branch: false,
                 cli: None,
+                remove_container: false,
+                leave_container: false,
             })),
         )
         .await
@@ -4655,6 +5089,8 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
                 profile: None,
                 rename_branch: false,
                 cli: None,
+                remove_container: false,
+                leave_container: false,
             })),
         )
         .await
@@ -4699,6 +5135,8 @@ async fn rename_session_rejects_duplicates_and_preserves_newer_cache() {
                 profile: None,
                 rename_branch: false,
                 cli: None,
+                remove_container: false,
+                leave_container: false,
             })),
         )
         .await
@@ -6848,6 +7286,8 @@ async fn set_worktree_name_refuses_busy_pane_despite_idle_cache() -> anyhow::Res
                 name: "new-leaf".into(),
                 rename_branch: false,
                 expected_profile: Some(expected_profile.into()),
+                remove_container: false,
+                leave_container: false,
             })),
         )
     };
@@ -6982,6 +7422,8 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
                     profile: None,
                     rename_branch: false,
                     cli: None,
+                    remove_container: false,
+                    leave_container: false,
                 })),
             )
             .await
@@ -7087,6 +7529,8 @@ async fn worktree_edits_quiesce_structured_worker_only_when_its_cwd_moves() {
                     name: case.new_name.to_string(),
                     rename_branch: false,
                     expected_profile: None,
+                    remove_container: false,
+                    leave_container: false,
                 })),
             )
             .await
@@ -7540,6 +7984,414 @@ impl PluginStatusFeed {
         let (_, from, to) = self.next_of_session().await;
         (from, to)
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn sandbox_cleanup_survives_reload_and_retries_only_the_observed_attempt(
+) -> anyhow::Result<()> {
+    use crate::server::test_support as support;
+    use crate::session::test_support::{fake_retryable_docker_pin, isolate_app_dir};
+
+    let _home = isolate_app_dir();
+    let scratch = tempfile::tempdir()?;
+    let (pin, calls) = fake_retryable_docker_pin(scratch.path());
+    let id64 = pin.container_id.clone();
+    let program = pin.runtime.program.clone();
+    let mut row = Instance::new("Sandbox retry", scratch.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.view = crate::session::View::Structured;
+    row.status = Status::Running;
+    row.sandbox_info = Some(serde_json::from_value(
+        serde_json::json!({"enabled":true,"container_name":"fixture","container_id":id64,"image":"fixture"}),
+    )?);
+    row.sandbox_pin = Some(pin);
+    let id = row.id.clone();
+    async fn request(
+        app: axum::Router,
+        uri: String,
+        value: serde_json::Value,
+    ) -> axum::response::Response {
+        use tower::ServiceExt as _;
+        app.oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .extension(axum::extract::ConnectInfo(
+                    crate::server::peer::ConnectionPeer::UnixOwner {
+                        uid: nix::unistd::geteuid().as_raw(),
+                    },
+                ))
+                .body(axum::body::Body::from(value.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+    let first = support::build_test_app_state_with_policy(
+        vec![row],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    support::seed_native_rows_for_test(&first).await;
+    let stop = request(
+        support::build_router_for_test(first),
+        format!("/api/sessions/{id}/stop"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(stop.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stop.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    let stopped = support::load_instances_from_disk_for_test("default").remove(0);
+    assert_eq!(stopped.status, Status::Stopped);
+    assert!(stopped.lifecycle_reservation.is_none());
+    let token = stopped
+        .sandbox_cleanup
+        .as_ref()
+        .unwrap()
+        .attempt_id()
+        .to_owned();
+    let prior = std::fs::read_to_string(&calls)?;
+    let reopened = support::build_test_app_state_with_policy(
+        vec![stopped.clone()],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    support::refresh_canonical_metadata_for_test(&reopened).await;
+    let app = support::build_router_for_test(reopened);
+    let start = request(
+        app.clone(),
+        format!("/api/sessions/{id}/start"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        start.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    let retry = format!("/api/sessions/{id}/sandbox-cleanup/retry");
+    let stale = request(
+        app.clone(),
+        retry.clone(),
+        serde_json::json!({"attempt_id":"old"}),
+    )
+    .await;
+    assert_eq!(
+        stale.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "lifecycle_superseded"
+    );
+    assert_eq!(std::fs::read_to_string(&calls)?, prior);
+    let unavailable = scratch.path().join("unavailable");
+    std::fs::rename(&program, &unavailable)?;
+    let failed = request(
+        app.clone(),
+        retry.clone(),
+        serde_json::json!({"attempt_id":token}),
+    )
+    .await;
+    assert_eq!(failed.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        failed.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    assert_eq!(std::fs::read_to_string(&calls)?, prior);
+    assert_eq!(
+        support::load_instances_from_disk_for_test("default")[0].sandbox_cleanup,
+        stopped.sandbox_cleanup
+    );
+
+    let trash_path = format!("/api/sessions/{id}/trash");
+    for _ in 0..2 {
+        let trash = request(
+            app.clone(),
+            trash_path.clone(),
+            serde_json::json!({"kill_pane":false}),
+        )
+        .await;
+        assert_eq!(trash.status(), StatusCode::OK);
+    }
+    let trashed = support::load_instances_from_disk_for_test("default").remove(0);
+    assert!(trashed.is_trashed());
+    assert_eq!(trashed.sandbox_pin, stopped.sandbox_pin);
+    let trash_token = trashed
+        .sandbox_cleanup
+        .as_ref()
+        .unwrap()
+        .attempt_id()
+        .to_owned();
+    assert_ne!(trash_token, token);
+    let denied = request(
+        app,
+        retry.clone(),
+        serde_json::json!({"attempt_id":trash_token}),
+    )
+    .await;
+    assert_eq!(
+        denied.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "lifecycle_superseded"
+    );
+
+    let reopened = support::build_test_app_state_with_policy(
+        vec![trashed],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    support::refresh_canonical_metadata_for_test(&reopened).await;
+    let app = support::build_router_for_test(reopened);
+    let restore = request(
+        app.clone(),
+        format!("/api/sessions/{id}/restore"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(restore.status(), StatusCode::OK);
+    let restored = support::load_instances_from_disk_for_test("default").remove(0);
+    assert!(!restored.is_trashed());
+    assert_eq!(restored.project_path, stopped.project_path);
+    assert_eq!(restored.sandbox_pin, stopped.sandbox_pin);
+    assert_eq!(
+        restored.lifecycle_generation,
+        stopped.lifecycle_generation + 2
+    );
+    let record = restored.sandbox_cleanup.as_ref().unwrap();
+    assert_eq!(
+        record.projection(&restored).status,
+        crate::daemon::SandboxCleanupStatus::Retryable
+    );
+    let restored_token = record.attempt_id();
+    assert_ne!(restored_token, token);
+    assert_ne!(restored_token, trash_token);
+    for stale_token in [token, trash_token] {
+        let stale = request(
+            app.clone(),
+            retry.clone(),
+            serde_json::json!({"attempt_id":stale_token}),
+        )
+        .await;
+        assert_eq!(
+            stale.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "lifecycle_superseded"
+        );
+    }
+    let blocked = request(
+        app.clone(),
+        format!("/api/sessions/{id}/start"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        blocked.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    let unavailable_after_restore = request(
+        app.clone(),
+        retry.clone(),
+        serde_json::json!({"attempt_id":restored_token}),
+    )
+    .await;
+    assert_eq!(
+        unavailable_after_restore.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    assert_eq!(std::fs::read_to_string(&calls)?, prior);
+
+    std::fs::rename(&unavailable, &program)?;
+    std::fs::write(scratch.path().join("allow"), "")?;
+    let success = request(app, retry, serde_json::json!({"attempt_id":restored_token})).await;
+    assert_eq!(success.status(), StatusCode::NO_CONTENT);
+    assert!(success
+        .headers()
+        .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
+    let current = support::load_instances_from_disk_for_test("default").remove(0);
+    assert!(current.sandbox_cleanup.is_none());
+    assert_eq!(current.status, Status::Stopped);
+    assert_eq!(current.lifecycle_generation, restored.lifecycle_generation);
+    assert_eq!(current.sandbox_pin, stopped.sandbox_pin);
+    let after = std::fs::read_to_string(&calls)?;
+    let operations = after.strip_prefix(&prior).unwrap();
+    let stop = operations
+        .lines()
+        .filter(|line| line.contains(" stop "))
+        .collect::<Vec<_>>();
+    assert_eq!(stop.len(), 1);
+    assert!(stop[0].ends_with(&format!("stop -t 5 {id64}")));
+    assert!(scratch.path().join("stopped").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn sandbox_cleanup_blocks_binding_edits_until_retry_succeeds() -> anyhow::Result<()> {
+    use crate::daemon::{ApiErrorCode, ERROR_CODE_HEADER};
+    use crate::server::test_support as support;
+    use crate::session::test_support::{
+        fake_retryable_docker_pin, isolate_app_dir, missing_container_runtime,
+        TieWorkdirToNameGuard,
+    };
+    use axum::http::Method;
+    use serde_json::json;
+    use tower::ServiceExt as _;
+
+    let _home = isolate_app_dir();
+    let _tie = TieWorkdirToNameGuard::set(false);
+    let scratch = tempfile::tempdir()?;
+    let (_ambient, _) = missing_container_runtime(scratch.path());
+    let (_checkout, mut row) = explicit_branch_fixture(&scratch.path().canonicalize()?)?;
+    let (pin, calls) = fake_retryable_docker_pin(scratch.path());
+    row.view = crate::session::View::Structured;
+    row.group_path = "source-group".into();
+    row.sandbox_info = Some(serde_json::from_value(json!({
+        "enabled": true, "container_name": "fixture", "container_id": pin.container_id,
+        "image": "fixture",
+    }))?);
+    row.sandbox_pin = Some(pin.clone());
+    let id = row.id.clone();
+    let checkout = std::path::Path::new(&row.project_path);
+    let target_checkout = checkout.with_file_name("next");
+    let source = Storage::new_unwatched("default")?;
+    let target = Storage::new_unwatched("move-target")?;
+    // Give the empty destination a durable registry so refusal can check both stores.
+    target.update(|_, _| Ok(()))?;
+    let state = support::build_test_app_state_with_policy(
+        vec![row.clone()],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    support::seed_native_rows_for_test(&state).await;
+    let app = support::build_router_for_test(state);
+    let request = |method: Method, path: String, body: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let session = format!("/api/sessions/{id}");
+    let stop = request(Method::POST, format!("{session}/stop"), json!({})).await;
+    let stop = assert_response_status(stop, StatusCode::CONFLICT, "retryable Stop").await;
+    assert_eq!(
+        stop.headers()[ERROR_CODE_HEADER],
+        ApiErrorCode::SandboxCleanupPending.as_str()
+    );
+    let stopped = source.load()?.remove(0);
+    assert_eq!(stopped.status, Status::Stopped);
+    let record = stopped.sandbox_cleanup.as_ref().expect("Stop saved Retry");
+    let attempt = record.attempt_id();
+    let prior = std::fs::read_to_string(&calls)?;
+
+    // Non-binding edits still succeed; in particular this must not rotate Retry.
+    let title = request(
+        Method::PATCH,
+        session.clone(),
+        json!({"title": "New title", "profile": "default"}),
+    )
+    .await;
+    assert_response_status(title, StatusCode::OK, "title-only rename").await;
+    let renamed = source.load()?.remove(0);
+    assert_eq!(renamed.title, "New title");
+    assert_eq!(renamed.sandbox_cleanup.as_ref(), Some(record));
+    let source_before = std::fs::read(source.sessions_path())?;
+    let target_before = std::fs::read(target.sessions_path())?;
+    let unavailable = scratch.path().join("unavailable");
+    std::fs::rename(&pin.runtime.program, &unavailable)?;
+
+    let profile_edit = json!({"profile": "move-target", "title": "Moved title"});
+    for (path, body) in [
+        (session.clone(), profile_edit.clone()),
+        (
+            format!("{session}/worktree-name"),
+            // Even consent to leave an unreachable sandbox cannot discard Retry.
+            json!({"name": "next", "rename_branch": true, "leave_container": true}),
+        ),
+        (
+            "/api/groups".to_owned(),
+            json!({
+                "source": {"profile": "default", "path": "source-group"},
+                "target": {"profile": "move-target", "path": "moved-group"},
+                "expected_session_ids": [id],
+            }),
+        ),
+    ] {
+        let refusal = request(Method::PATCH, path.clone(), body).await;
+        let refusal = assert_response_status(refusal, StatusCode::CONFLICT, &path).await;
+        assert_eq!(
+            refusal.headers()[ERROR_CODE_HEADER],
+            ApiErrorCode::SandboxCleanupPending.as_str(),
+            "{path}"
+        );
+        assert_eq!(std::fs::read(source.sessions_path())?, source_before);
+        assert_eq!(std::fs::read(target.sessions_path())?, target_before);
+        assert_eq!(std::fs::read(checkout.join("uncommitted"))?, b"keep");
+        assert!(!target_checkout.exists());
+        assert_eq!(
+            git2::Repository::open(checkout)?.head()?.shorthand()?,
+            "old"
+        );
+        assert_eq!(std::fs::read_to_string(&calls)?, prior);
+    }
+
+    std::fs::rename(&unavailable, &pin.runtime.program)?;
+    std::fs::write(scratch.path().join("allow"), "")?;
+    let retry = request(
+        Method::POST,
+        format!("{session}/sandbox-cleanup/retry"),
+        json!({"attempt_id": attempt}),
+    )
+    .await;
+    assert_response_status(retry, StatusCode::NO_CONTENT, "original Retry").await;
+    let settled = source.load()?.remove(0);
+    assert!(settled.sandbox_cleanup.is_none());
+    assert_eq!(settled.sandbox_pin.as_ref(), Some(&pin));
+    assert_eq!(settled.status, Status::Stopped);
+    assert_eq!(settled.lifecycle_generation, stopped.lifecycle_generation);
+    let after = std::fs::read_to_string(&calls)?;
+    let operations = after
+        .strip_prefix(&prior)
+        .expect("runtime log was retained");
+    let expected_stop = format!(
+        "--host={} stop -t 5 {}",
+        pin.runtime.endpoint, pin.container_id
+    );
+    let mut stops = operations.lines().filter(|line| line.contains(" stop "));
+    assert_eq!(stops.next(), Some(expected_stop.as_str()));
+    assert_eq!(stops.next(), None);
+    assert!(scratch.path().join("stopped").exists());
+
+    let moved = request(Method::PATCH, session, profile_edit).await;
+    assert_response_status(moved, StatusCode::OK, "profile transfer after Retry").await;
+    assert!(source.load()?.is_empty());
+    let moved = target.load()?.remove(0);
+    assert_eq!(moved.id, id);
+    assert_eq!(moved.source_profile, "move-target");
+    assert_eq!(moved.project_path, row.project_path);
+    assert_eq!(moved.title, "Moved title");
+    assert!(moved.sandbox_cleanup.is_none());
+    Ok(())
 }
 
 /// The same gap for the explicit structured start, which flips the live row to `Idle`.
@@ -8672,6 +9524,154 @@ async fn archive_persists_under_the_lifecycle_lock() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn archive_and_unarchive_rotate_a_public_sandbox_cleanup_attempt() -> anyhow::Result<()> {
+    use crate::server::test_support as support;
+    use crate::session::test_support::{fake_retryable_docker_pin, isolate_app_dir};
+    use tower::ServiceExt as _;
+
+    let _home = isolate_app_dir();
+    let scratch = tempfile::tempdir()?;
+    let (pin, calls) = fake_retryable_docker_pin(scratch.path());
+    let mut row = Instance::new("Archive with cleanup", scratch.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.view = crate::session::View::Structured;
+    row.status = Status::Running;
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "container_name": "fixture", "container_id": pin.container_id,
+        "image": "fixture",
+    }))?);
+    row.sandbox_pin = Some(pin.clone());
+    let id = row.id.clone();
+    let state = support::build_test_app_state_with_policy(
+        vec![row],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    support::seed_native_rows_for_test(&state).await;
+    let app = support::build_router_for_test(state);
+    let request = |method: &'static str, action: &str, body: serde_json::Value| {
+        let app = app.clone();
+        let uri = format!("/api/sessions/{id}/{action}");
+        async move {
+            app.oneshot(
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let stored = || support::load_instances_from_disk_for_test("default").remove(0);
+    let stop = request("POST", "stop", serde_json::json!({})).await;
+    assert_eq!(stop.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stop.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    let stopped = stored();
+    let mut attempts = vec![stopped
+        .sandbox_cleanup
+        .as_ref()
+        .unwrap()
+        .attempt_id()
+        .to_owned()];
+    let prior = std::fs::read_to_string(&calls)?;
+    let archive_generation = stopped.lifecycle_generation + 1;
+
+    // Let any accidentally accepted old attempt succeed, so the stale assertions
+    // prove rejection even when the exact container can now be stopped.
+    std::fs::write(scratch.path().join("allow"), "")?;
+    for archived in [true, false] {
+        let response = request(
+            "PATCH",
+            "archive",
+            serde_json::json!({"archived": archived, "kill_pane": false}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let public: crate::daemon::SessionResponse = serde_json::from_slice(&body)?;
+        assert_eq!(public.id, id);
+        assert_eq!(public.archived_at.is_some(), archived);
+        let cleanup = public.sandbox_cleanup.expect("published cleanup warning");
+        assert_eq!(
+            cleanup.status,
+            crate::daemon::SandboxCleanupStatus::Retryable
+        );
+        assert!(!attempts.contains(&cleanup.attempt_id));
+        let durable = stored();
+        assert_eq!(durable.status, Status::Stopped);
+        assert_eq!(durable.is_archived(), archived);
+        assert_eq!(durable.lifecycle_generation, archive_generation);
+        assert_eq!(durable.project_path, stopped.project_path);
+        assert_eq!(durable.sandbox_pin.as_ref(), Some(&pin));
+        assert_eq!(
+            durable.sandbox_cleanup.as_ref().unwrap().attempt_id(),
+            cleanup.attempt_id
+        );
+        for attempt in &attempts {
+            let stale = request(
+                "POST",
+                "sandbox-cleanup/retry",
+                serde_json::json!({"attempt_id": attempt}),
+            )
+            .await;
+            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                stale.headers()[crate::daemon::ERROR_CODE_HEADER],
+                "lifecycle_superseded"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&calls)?, prior);
+        attempts.push(cleanup.attempt_id);
+    }
+
+    let start = request("POST", "start", serde_json::json!({})).await;
+    assert_eq!(start.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        start.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    assert_eq!(std::fs::read_to_string(&calls)?, prior);
+    let retry = request(
+        "POST",
+        "sandbox-cleanup/retry",
+        serde_json::json!({"attempt_id": attempts.last().unwrap()}),
+    )
+    .await;
+    assert_eq!(retry.status(), StatusCode::NO_CONTENT);
+    let settled = stored();
+    assert!(settled.sandbox_cleanup.is_none());
+    assert_eq!(settled.status, Status::Stopped);
+    assert_eq!(settled.lifecycle_generation, archive_generation);
+    assert_eq!(settled.sandbox_pin.as_ref(), Some(&pin));
+    let after = std::fs::read_to_string(&calls)?;
+    let operations = after.strip_prefix(&prior).expect("preserved runtime log");
+    let mut stops = operations.lines().filter(|line| line.contains(" stop "));
+    let expected_stop = format!(
+        "--host={} stop -t 5 {}",
+        pin.runtime.endpoint, pin.container_id
+    );
+    assert_eq!(stops.next(), Some(expected_stop.as_str()));
+    assert_eq!(stops.next(), None);
+    assert!(scratch.path().join("stopped").exists());
+    Ok(())
+}
+
 /// #5346: a stale client can archive a session after a peer completed its Trash. The locked
 /// canonical row refuses it and leaves the flags Trash preserves for restore; an active
 /// pinned row still archives and drops its pin.
@@ -8910,6 +9910,8 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
                 profile: profile.map(str::to_string),
                 rename_branch: false,
                 cli: None,
+                remove_container: false,
+                leave_container: false,
             })),
         )
         .await
@@ -8995,6 +9997,8 @@ async fn rename_session_refuses_profile_move_that_cannot_restart_the_worker() ->
             profile: Some("rename-target".into()),
             rename_branch: false,
             cli: None,
+            remove_container: false,
+            leave_container: false,
         };
         let id = Path("stopping".to_string());
         let response = rename_session(State(state.clone()), id, Default::default(), Ok(Json(body)));
@@ -9099,6 +10103,8 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
                 name: "moved".into(),
                 rename_branch,
                 expected_profile: Some("default".into()),
+                remove_container: true,
+                leave_container: false,
             })),
         )
     };
@@ -9198,8 +10204,17 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
         assert!(body["message"]
             .as_str()
             .unwrap()
-            .contains("The stopped sandbox was removed"));
-        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+            .contains("sandbox container had already been removed"));
+        // The failed edit still forgets the deleted container. Put it back for the next one.
+        let saved = storage
+            .load()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert_eq!(saved.sandbox_pin, None);
+        assert_eq!(saved.sandbox_info.unwrap().container_id, None);
+        std::fs::write(storage.sessions_path(), &before)?;
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         if code == "superseded" {
             std::fs::remove_dir(&moved)?;
             std::fs::rename(root.path().join("saved-checkout"), &moved)?;
@@ -9233,7 +10248,7 @@ async fn set_worktree_name_quiesces_worker_on_recovered_branch_only_edit() -> an
     let log = std::fs::read_to_string(calls)?;
     assert_eq!(
         log.lines()
-            .filter(|line| line.starts_with("rm "))
+            .filter(|line| line.starts_with("rm ") || line.starts_with("rename "))
             .collect::<Vec<_>>(),
         ["rm -v pinned-id"; 3]
     );
@@ -9274,6 +10289,8 @@ async fn set_worktree_name_refuses_recovered_checkout_claimed_in_another_profile
             name: "new-name".into(),
             rename_branch: true,
             expected_profile: Some("default".into()),
+            remove_container: false,
+            leave_container: false,
         })),
     )
     .await
@@ -9360,6 +10377,8 @@ async fn set_worktree_name_revalidates_claims_observed_without_global_exclusion(
                 name: "new-name".into(),
                 rename_branch: true,
                 expected_profile: Some("default".into()),
+                remove_container: false,
+                leave_container: false,
             })),
         )
         .await
@@ -9486,6 +10505,8 @@ async fn explicit_branch_edit(
                 expected_profile: profile.into(),
                 branch: Some(branch.into()),
             }),
+            remove_container: false,
+            leave_container: false,
         })),
     )
     .await
@@ -9712,6 +10733,8 @@ async fn cli_tied_rename_refuses_occupied_path_without_retiring_the_worker() -> 
                 expected_profile: "default".into(),
                 branch: None,
             }),
+            remove_container: false,
+            leave_container: false,
         })),
     )
     .await
@@ -9758,13 +10781,776 @@ async fn explicit_rename_releases_stale_sandbox_before_adopting_checkout() -> an
         .any(|line| line.starts_with("rm ")));
 
     std::fs::write(&running, "false")?;
-    let edited = explicit_branch_edit(&state, &id, "default", "new").await;
+    let asked = explicit_branch_edit(&state, &id, "default", "new").await;
+    assert_eq!(
+        asked.headers()[crate::daemon::ERROR_CODE_HEADER],
+        crate::daemon::ApiErrorCode::ContainerRemovalRequired.as_str()
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    let removed = || -> std::io::Result<bool> {
+        Ok(std::fs::read_to_string(&calls)?
+            .lines()
+            .any(|line| line == "rm -v pinned-id"))
+    };
+    assert!(!removed()?);
+    let edited = rename_session(
+        State(state.clone()),
+        Path(id),
+        cli_rename_test_headers(),
+        Ok(Json(RenameSessionBody {
+            title: None,
+            group: None,
+            profile: None,
+            rename_branch: false,
+            cli: Some(crate::daemon::CliRenameOptions {
+                expected_profile: "default".into(),
+                branch: Some("new".into()),
+            }),
+            remove_container: true,
+            leave_container: false,
+        })),
+    )
+    .await
+    .into_response();
     assert_response_status(edited, StatusCode::OK, "stopped sandbox").await;
-    assert!(std::fs::read_to_string(&calls)?
-        .lines()
-        .any(|line| line == "rm -v pinned-id"));
+    assert!(removed()?);
     assert_eq!(storage.load()?[0].project_path, moved.to_str().unwrap());
+    assert_eq!(storage.load()?[0].sandbox_pin, None);
     assert_eq!(checkout.head()?.shorthand()?, "new");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn recovered_branch_rename_reports_removed_sandbox_when_git_is_unconfirmed(
+) -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_files_runtime, fake_sandbox_pin, isolate_app_dir, missing_container_runtime,
+        path_prepended,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _home = isolate_app_dir();
+    crate::session::config::update_config(|c| {
+        c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let (root, mut row, moved, original_mount) = moved_worktree_fixture()?;
+    let (_, recorded) = container_files_runtime(&root.path().join("recorded-engine"), ":");
+    let (_ambient, _) = missing_container_runtime(root.path());
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 0, "");
+    pin.runtime.program = root.path().join("recorded-engine/runtime-bin/docker");
+    let guest = recorded.join(&name);
+    std::fs::write(&guest, "false")?;
+    let (dev, ino) = crate::process::metadata_identity(&original_mount);
+    row.sandbox_pin = Some(pin);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "container_id": name, "image": "fixture",
+        "container_name": name, "workspace_root_identity": { "dev": dev, "ino": ino }
+    }))?);
+    let original = row.project_path.clone();
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let real_git = which::which("git")?;
+    let git_bin = root.path().join("git-bin");
+    std::fs::create_dir(&git_bin)?;
+    let shim = git_bin.join("git");
+    // Let Git rename the branch, then detach only the recovered checkout's HEAD so the rename
+    // cannot verify that checkout. Do not disturb the earlier Git and recovery probes.
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+matches_rename() {
+    while [ "$1" = -c ]; do shift 2; done
+    [ "$#" -eq 4 ] && [ "$1" = branch ] && [ "$2" = -m ] && [ "$3" = recorded ] && [ "$4" = new ]
+}
+if [ "$(pwd -P)" = "$AOE_TEST_RENAME_ROOT/repo/.git" ] && matches_rename "$@"; then
+    "$AOE_TEST_REAL_GIT" "$@" || exit $?
+    checkout="$AOE_TEST_RENAME_ROOT/moved"
+    oid=$("$AOE_TEST_REAL_GIT" -C "$checkout" rev-parse HEAD) || exit $?
+    exec "$AOE_TEST_REAL_GIT" -C "$checkout" update-ref --no-deref HEAD "$oid"
+fi
+exec "$AOE_TEST_REAL_GIT" "$@"
+"#,
+    )?;
+    std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755))?;
+    let _git = path_prepended(&git_bin)
+        .and_set("AOE_TEST_REAL_GIT", real_git)
+        .and_set("AOE_TEST_RENAME_ROOT", root.path().canonicalize()?);
+
+    let response = rename_session(
+        State(state),
+        Path(id),
+        cli_rename_test_headers(),
+        Ok(Json(RenameSessionBody {
+            title: None,
+            group: None,
+            profile: None,
+            rename_branch: false,
+            cli: Some(crate::daemon::CliRenameOptions {
+                expected_profile: "default".into(),
+                branch: Some("new".into()),
+            }),
+            remove_container: true,
+            leave_container: false,
+        })),
+    )
+    .await
+    .into_response();
+    let response = assert_response_status(
+        response,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "unconfirmed Git branch rename",
+    )
+    .await;
+    let checkout = git2::Repository::open(&moved)?;
+    assert!(checkout.head_detached()?);
+    assert!(checkout.find_reference("refs/heads/new").is_ok());
+    assert!(!guest.exists());
+    let persisted = &storage.load()?[0];
+    assert_eq!(persisted.project_path, original);
+    assert_eq!(persisted.worktree_info.as_ref().unwrap().branch, "recorded");
+    assert!(persisted.sandbox_pin.is_none());
+    assert!(!response
+        .headers()
+        .contains_key(crate::daemon::ERROR_CODE_HEADER));
+    let body = start_response_json(response).await;
+    assert_eq!(body["error"], "persist_failed", "{body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        message.contains("Git branch rename outcome could not be verified"),
+        "{body}"
+    );
+    assert!(
+        message.contains("outside its mounted folders") && !message.contains('/'),
+        "{body}"
+    );
+    Ok(())
+}
+
+/// A rename or an attach costs the session its container on every runtime. It keeps both and
+/// says so with one code, and goes on once the request agrees to lose the container. A move to
+/// the trash and back keeps the container and the folder without asking.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Result<()> {
+    use crate::session::test_support::{container_file_names, container_files_runtime};
+    use crate::session::ContainerRuntimeName::{AppleContainer, Docker};
+    use std::os::unix::fs::PermissionsExt;
+    // (runtime, change, whether losing the container is what the change waits for).
+    for (runtime, change, offers) in [
+        (AppleContainer, "rename", true),
+        (AppleContainer, "worktree", true),
+        (AppleContainer, "attach", true),
+        (AppleContainer, "trash", false),
+        // Its worker leaves the container running, which the consent also covers.
+        (AppleContainer, "structured", true),
+        // The target folder is taken, which no consent settles.
+        (AppleContainer, "taken", false),
+        (Docker, "worktree", true),
+        // An engine that shares no folders keeps the container until a new one runs.
+        (Docker, "structured", true),
+        (Docker, "attach", true),
+        // Fails before the move, at the branch.
+        (Docker, "branch", false),
+        (Docker, "trash", false),
+    ] {
+        let case = format!("{runtime:?} {change} {offers}");
+        let _home = crate::session::test_support::isolate_app_dir();
+        let set_aside = runtime == Docker && matches!(change, "structured" | "attach");
+        let _engine = crate::session::test_support::docker_engine(change == "worktree");
+        let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(change == "rename");
+        crate::session::config::update_config(|c| c.sandbox.container_runtime = runtime)?;
+        let root = tempfile::tempdir()?;
+        let (_path, containers) = container_files_runtime(root.path(), ":");
+        let (_checkout, mut row) = explicit_branch_fixture(root.path())?;
+        let old = root.path().join("fixed");
+        let added = root.path().join("added");
+        let repo = git2::Repository::init(&added)?;
+        let signature = git2::Signature::now("Test", "test@example.com")?;
+        let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+        repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        std::fs::write(containers.join(&name), (change == "structured").to_string())?;
+        row.status = Status::Stopped;
+        if change == "structured" {
+            row.view = crate::session::View::Structured;
+        }
+        if change == "taken" {
+            std::fs::create_dir(root.path().join("next"))?;
+        }
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": name,
+        }))?);
+        let id = row.id.clone();
+        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        // On Docker the move itself fails, as when the engine still shares the folder.
+        let locked = if change == "branch" {
+            root.path().join("repo/.git/refs/heads")
+        } else {
+            root.path().to_path_buf()
+        };
+        let writable =
+            |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
+        if runtime == Docker && matches!(change, "worktree" | "branch") {
+            writable(0o555)?;
+            if std::fs::write(locked.join("probe"), "").is_ok() {
+                writable(0o755)?;
+                continue; // Root ignores the mode.
+            }
+        }
+        for remove_container in [false, true] {
+            if change == "branch" && !remove_container {
+                continue; // Asks, before it gets to the branch.
+            }
+            let (state, id) = (State(state.clone()), Path(id.clone()));
+            let response = match change {
+                "rename" => {
+                    let body = RenameSessionBody {
+                        title: Some("Next".into()),
+                        group: None,
+                        profile: None,
+                        rename_branch: false,
+                        cli: None,
+                        remove_container,
+                        leave_container: false,
+                    };
+                    let response = rename_session(state, id, Default::default(), Ok(Json(body)));
+                    response.await.into_response()
+                }
+                "worktree" | "structured" | "taken" | "branch" => {
+                    let body = SetWorktreeNameBody {
+                        name: "next".into(),
+                        rename_branch: change == "branch",
+                        expected_profile: None,
+                        remove_container,
+                        leave_container: false,
+                    };
+                    let response = set_worktree_name(state, id, Ok(Json(body)));
+                    response.await.into_response()
+                }
+                "attach" => {
+                    let body = AttachProjectBody {
+                        project: added.to_string_lossy().into_owned(),
+                        attach_existing_branch: false,
+                        expected_profile: Some("default".into()),
+                        remove_container,
+                        leave_container: false,
+                    };
+                    let response = attach_session_project(state, id, None, Ok(Json(body)));
+                    response.await.into_response()
+                }
+                _ => {
+                    let body = TrashSessionBody {
+                        kill_pane: false,
+                        ..Default::default()
+                    };
+                    let trashed = trash_session(state.clone(), Path(id.clone()), Some(Json(body)));
+                    let trashed = trashed.await.into_response();
+                    let body = start_response_json(trashed).await;
+                    let relocation = &body["outcome"]["relocation"];
+                    assert_eq!(relocation["status"], "skipped", "{case}: {body}");
+                    let reason = relocation["reason"].as_str().unwrap();
+                    assert!(reason.contains("stays where it is"), "{case}: {body}");
+                    assert!(storage.load()?[0].is_trashed(), "{case}");
+                    restore_session(state, id).await.into_response()
+                }
+            };
+            let status = response.status();
+            let code = response
+                .headers()
+                .get(crate::daemon::ERROR_CODE_HEADER)
+                .cloned();
+            let body = start_response_json(response).await;
+            let case = format!("{case} {remove_container}: {status} {body}");
+            if !offers {
+                assert!(!body.to_string().contains("container_removal"), "{case}");
+                assert_eq!(status.is_success(), change == "trash", "{case}");
+                assert!(old.exists(), "{case}");
+                let kept = container_file_names(&containers);
+                assert_eq!(kept, std::slice::from_ref(&name), "{case}");
+                if change == "trash" {
+                    assert!(!storage.load()?[0].is_trashed(), "{case}");
+                    break;
+                }
+                continue;
+            }
+            if remove_container {
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert!(!old.exists(), "{case}");
+                let left = Vec::from_iter(set_aside.then(|| format!("moved-{name}")));
+                assert_eq!(container_file_names(&containers), left, "{case}");
+                continue;
+            }
+            assert_eq!(status, StatusCode::CONFLICT, "{case}");
+            assert_eq!(code.unwrap(), "container_removal_required", "{case}");
+            assert!(old.exists(), "{case}");
+            let kept = container_file_names(&containers);
+            assert_eq!(kept, std::slice::from_ref(&name), "{case}");
+            writable(0o755)?;
+        }
+        writable(0o755)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn both_name_edits_report_the_first_removal_when_the_second_engine_refuses(
+) -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_file_names, container_files_runtime, fake_sandbox_pin,
+    };
+
+    for tied in [true, false] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(tied);
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })?;
+        let root = tempfile::tempdir()?;
+        let (checkout, mut row) = explicit_branch_fixture(root.path())?;
+        let original = row.project_path.clone();
+        let (_, recorded) = container_files_runtime(&root.path().join("recorded"), ":");
+        let (_path, configured) = container_files_runtime(root.path(), "exit 1");
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 0, "");
+        pin.runtime.program = root.path().join("recorded/runtime-bin/docker");
+        row.sandbox_pin = Some(pin);
+        row.status = Status::Stopped;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": name,
+        }))?);
+        std::fs::write(recorded.join(&name), "false")?;
+        std::fs::write(configured.join(&name), "false")?;
+        let id = row.id.clone();
+        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let response = if tied {
+            rename_session(
+                State(state),
+                Path(id),
+                Default::default(),
+                Ok(Json(RenameSessionBody {
+                    title: Some("Next".into()),
+                    group: None,
+                    profile: None,
+                    rename_branch: false,
+                    cli: None,
+                    remove_container: true,
+                    leave_container: false,
+                })),
+            )
+            .await
+            .into_response()
+        } else {
+            set_worktree_name(
+                State(state),
+                Path(id),
+                Ok(Json(SetWorktreeNameBody {
+                    name: "next".into(),
+                    rename_branch: false,
+                    expected_profile: None,
+                    remove_container: true,
+                    leave_container: false,
+                })),
+            )
+            .await
+            .into_response()
+        };
+
+        let response =
+            assert_response_status(response, StatusCode::CONFLICT, "second removal refused").await;
+        assert_eq!(
+            response
+                .headers()
+                .get(crate::daemon::ERROR_CODE_HEADER)
+                .and_then(|code| code.to_str().ok()),
+            Some("session_running")
+        );
+        let body = start_response_json(response).await;
+        assert_eq!(body["error"], "session_running", "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains("outside its mounted folders") && !message.contains('/'),
+            "{body}"
+        );
+        assert!(container_file_names(&recorded).is_empty());
+        assert_eq!(container_file_names(&configured), [name.as_str()]);
+        let row = &storage.load()?[0];
+        assert_eq!(row.project_path, original);
+        assert!(row.sandbox_pin.is_none());
+        assert_eq!(checkout.head()?.shorthand()?, "old");
+    }
+    Ok(())
+}
+
+/// The recorded engine removes an aside but refuses the pinned guest. No configured removal
+/// can mask that result, and a retry finds no aside to remove.
+#[cfg(unix)]
+fn recorded_aside_removal_fixture(
+    root: &std::path::Path,
+    row: &mut Instance,
+) -> anyhow::Result<(crate::session::test_support::EnvGuard, std::path::PathBuf)> {
+    use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+
+    crate::session::config::update_config(|c| {
+        c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    let engine = root.join("recorded-engine");
+    let (_, recorded) = container_files_runtime(
+        &engine,
+        &format!(
+            r#"if [ "$target" = '{name}' ]; then printf 'Could not remove %s/%s\n' "$PWD" "$target" >&2; exit 1; fi"#
+        ),
+    );
+    let (path, _) = container_files_runtime(root, ":");
+    let runtime = path
+        .and_unset(&["DOCKER_CONTEXT"])
+        .and_set("DOCKER_HOST", "unix:///configured-test.sock");
+    let (mut pin, _) = fake_sandbox_pin(root, &name, 0, "");
+    pin.runtime.program = engine.join("runtime-bin/docker");
+    std::fs::write(recorded.join(&name), "false")?;
+    std::fs::write(recorded.join(format!("old-{name}")), "false")?;
+    row.sandbox_pin = Some(pin);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": name, "container_id": name,
+    }))?);
+    row.source_profile = "default".into();
+    row.status = Status::Stopped;
+    Ok((runtime, recorded))
+}
+
+#[cfg(unix)]
+fn assert_recorded_aside_notice(body: &serde_json::Value, had_aside: bool) {
+    let message = body["message"].as_str().unwrap();
+    assert_eq!(
+        message.contains("outside its mounted folders"),
+        had_aside,
+        "{body}"
+    );
+    assert_eq!(
+        message.contains("set aside was removed"),
+        had_aside,
+        "{body}"
+    );
+    assert!(
+        !message.contains('/') && !message.contains("next start"),
+        "{body}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn worktree_edits_report_recorded_aside_loss_without_forgetting_the_pin() -> anyhow::Result<()>
+{
+    use crate::session::test_support::{
+        container_file_names, isolate_app_dir, TieWorkdirToNameGuard,
+    };
+
+    for recover in [false, true] {
+        let _home = isolate_app_dir();
+        let _tie = TieWorkdirToNameGuard::set(false);
+        let (root, mut row, checkout, original_mount) = if recover {
+            let (root, row, moved, mount) = moved_worktree_fixture()?;
+            (root, row, moved, Some(mount))
+        } else {
+            let root = tempfile::tempdir()?;
+            let (_, row) = explicit_branch_fixture(root.path())?;
+            let checkout = std::path::PathBuf::from(&row.project_path);
+            (root, row, checkout, None)
+        };
+        let (_runtime, recorded) = recorded_aside_removal_fixture(root.path(), &mut row)?;
+        if let Some(mount) = original_mount {
+            let (dev, ino) = crate::process::metadata_identity(&mount);
+            let mut info = serde_json::to_value(row.sandbox_info.as_ref().unwrap())?;
+            info["workspace_root_identity"] = serde_json::json!({ "dev": dev, "ino": ino });
+            row.sandbox_info = Some(serde_json::from_value(info)?);
+        }
+        let pin = row.sandbox_pin.clone().unwrap();
+        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        for had_aside in [true, false] {
+            let response = if recover {
+                rename_session(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    cli_rename_test_headers(),
+                    Ok(Json(RenameSessionBody {
+                        title: None,
+                        group: None,
+                        profile: None,
+                        rename_branch: false,
+                        cli: Some(crate::daemon::CliRenameOptions {
+                            expected_profile: "default".into(),
+                            branch: Some("next".into()),
+                        }),
+                        remove_container: true,
+                        leave_container: false,
+                    })),
+                )
+                .await
+                .into_response()
+            } else {
+                set_worktree_name(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    Ok(Json(SetWorktreeNameBody {
+                        name: "next".into(),
+                        rename_branch: false,
+                        expected_profile: Some("default".into()),
+                        remove_container: true,
+                        leave_container: false,
+                    })),
+                )
+                .await
+                .into_response()
+            };
+            let response =
+                assert_response_status(response, StatusCode::CONFLICT, "pinned removal refused")
+                    .await;
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                "session_running"
+            );
+            let body = start_response_json(response).await;
+            assert_eq!(body["error"], "session_running", "{body}");
+            assert_recorded_aside_notice(&body, had_aside);
+            assert_eq!(container_file_names(&recorded), [pin.container_id.as_str()]);
+            let saved = &storage.load()?[0];
+            assert_eq!(saved.project_path, row.project_path);
+            assert_eq!(saved.sandbox_pin.as_ref(), Some(&pin));
+            assert_eq!(
+                saved.sandbox_info.as_ref().unwrap().container_id.as_deref(),
+                Some(pin.container_id.as_str()),
+            );
+            let checkout = git2::Repository::open(&checkout)?;
+            assert_eq!(
+                checkout.head()?.shorthand()?,
+                if recover { "recorded" } else { "old" }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn successful_worktree_rename_keeps_the_pin_when_only_an_aside_is_removed(
+) -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_file_names, isolate_app_dir, TieWorkdirToNameGuard,
+    };
+
+    let _home = isolate_app_dir();
+    let _tie = TieWorkdirToNameGuard::set(false);
+    let root = tempfile::tempdir()?;
+    let (_, mut row) = explicit_branch_fixture(&root.path().canonicalize()?)?;
+    let (_runtime, recorded) = recorded_aside_removal_fixture(root.path(), &mut row)?;
+    // Simulate a known ID that still exists but is no longer in any managed name slot.
+    let pin = row.sandbox_pin.as_mut().unwrap();
+    let retained_id = "a".repeat(64);
+    std::fs::rename(
+        recorded.join(&pin.container_id),
+        recorded.join(&retained_id),
+    )?;
+    pin.container_id.clone_from(&retained_id);
+    let pin = pin.clone();
+    row.sandbox_info.as_mut().unwrap().container_id = Some(retained_id.clone());
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let response = set_worktree_name(
+        State(state),
+        Path(row.id.clone()),
+        Ok(Json(SetWorktreeNameBody {
+            name: "next".into(),
+            rename_branch: false,
+            expected_profile: Some("default".into()),
+            remove_container: true,
+            leave_container: false,
+        })),
+    )
+    .await
+    .into_response();
+    assert_response_status(
+        response,
+        StatusCode::OK,
+        "checkout moved after aside removal",
+    )
+    .await;
+    assert_eq!(container_file_names(&recorded), [retained_id.as_str()]);
+    let saved = storage.load()?.remove(0);
+    let destination = std::path::Path::new(&row.project_path).with_file_name("next");
+    assert_eq!(std::path::Path::new(&saved.project_path), destination);
+    assert_eq!(std::fs::read(destination.join("uncommitted"))?, b"keep");
+    assert_eq!(saved.sandbox_pin.as_ref(), Some(&pin));
+    assert_eq!(
+        saved.sandbox_info.as_ref().unwrap().container_id.as_deref(),
+        Some(retained_id.as_str())
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn attach_refusal_reports_recorded_aside_loss_without_forgetting_the_pin(
+) -> anyhow::Result<()> {
+    use crate::server::principal::Principal;
+    use crate::session::test_support::{container_file_names, isolate_app_dir};
+
+    let _home = isolate_app_dir();
+    let root = tempfile::tempdir()?;
+    let (main, _) = crate::git::test_support::init_repo();
+    let (added, _) = crate::git::test_support::init_repo();
+    let mut row = Instance::new("Recorded aside loss", main.path().to_str().unwrap());
+    row.view = crate::session::View::Structured;
+    let (_runtime, recorded) = recorded_aside_removal_fixture(root.path(), &mut row)?;
+    let pin = row.sandbox_pin.clone().unwrap();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    for had_aside in [true, false] {
+        let response = attach_session_project(
+            State(state.clone()),
+            Path(row.id.clone()),
+            Some(axum::Extension(Principal::TokenHolder)),
+            Ok(Json(AttachProjectBody {
+                project: added.path().display().to_string(),
+                attach_existing_branch: false,
+                expected_profile: Some("default".into()),
+                remove_container: true,
+                leave_container: false,
+            })),
+        )
+        .await
+        .into_response();
+        let response =
+            assert_response_status(response, StatusCode::BAD_REQUEST, "attachment refused").await;
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "attach_project_refused",
+        );
+        let body = start_response_json(response).await;
+        assert_eq!(body["error"], "attach_project_refused", "{body}");
+        assert_recorded_aside_notice(&body, had_aside);
+        assert_eq!(container_file_names(&recorded), [pin.container_id.as_str()]);
+        let saved = &storage.load()?[0];
+        assert_eq!(saved.project_path, row.project_path);
+        assert!(saved.workspace_info.is_none());
+        assert_eq!(saved.sandbox_pin.as_ref(), Some(&pin));
+        assert_eq!(
+            saved.sandbox_info.as_ref().unwrap().container_id.as_deref(),
+            Some(pin.container_id.as_str()),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn both_name_edits_report_primary_removal_when_retired_cleanup_fails() -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_file_names, container_files_runtime, isolate_app_dir, TieWorkdirToNameGuard,
+    };
+
+    for tied in [true, false] {
+        let _home = isolate_app_dir();
+        let _tie = TieWorkdirToNameGuard::set(tied);
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })?;
+        let root = tempfile::tempdir()?;
+        let (checkout, mut row) = explicit_branch_fixture(root.path())?;
+        let original = row.project_path.clone();
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        let retired = format!("moved-{name}");
+        let (_runtime, configured) = container_files_runtime(
+            root.path(),
+            &format!(
+                r#"if [ "$target" = '{retired}' ]; then
+                printf '%s' "$target" > ../retired-removal-attempt
+                printf 'Could not remove %s/%s\n' "$PWD" "$target" >&2
+                exit 1
+            fi"#
+            ),
+        );
+        std::fs::write(configured.join(&name), "false")?;
+        std::fs::write(configured.join(&retired), "false")?;
+        row.status = Status::Stopped;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": name,
+        }))?);
+        let id = row.id.clone();
+        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let response = if tied {
+            rename_session(
+                State(state),
+                Path(id),
+                Default::default(),
+                Ok(Json(RenameSessionBody {
+                    title: Some("Next".into()),
+                    group: None,
+                    profile: None,
+                    rename_branch: false,
+                    cli: None,
+                    remove_container: true,
+                    leave_container: false,
+                })),
+            )
+            .await
+            .into_response()
+        } else {
+            set_worktree_name(
+                State(state),
+                Path(id),
+                Ok(Json(SetWorktreeNameBody {
+                    name: "next".into(),
+                    rename_branch: false,
+                    expected_profile: None,
+                    remove_container: true,
+                    leave_container: false,
+                })),
+            )
+            .await
+            .into_response()
+        };
+
+        let response =
+            assert_response_status(response, StatusCode::CONFLICT, "retired cleanup refused").await;
+        assert_eq!(
+            response
+                .headers()
+                .get(crate::daemon::ERROR_CODE_HEADER)
+                .and_then(|code| code.to_str().ok()),
+            Some("session_running")
+        );
+        let body = start_response_json(response).await;
+        assert_eq!(body["error"], "session_running", "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("outside its mounted folders"), "{body}");
+        assert!(!message.contains('/'), "{body}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("retired-removal-attempt"))?,
+            retired
+        );
+        assert_eq!(container_file_names(&configured), [retired.as_str()]);
+        assert_eq!(storage.load()?[0].project_path, original);
+        assert_eq!(checkout.head()?.shorthand()?, "old");
+    }
     Ok(())
 }
 
@@ -9827,6 +11613,8 @@ async fn tied_rename_persist_failure_reports_actual_git_effects_without_rollback
             profile: None,
             rename_branch: true,
             cli: None,
+            remove_container: false,
+            leave_container: false,
         })),
     )
     .await
@@ -9897,6 +11685,8 @@ async fn composed_tied_rename_validates_target_before_git_and_publishes_actual_p
         profile: Some("rename-target".into()),
         rename_branch: true,
         cli: None,
+        remove_container: false,
+        leave_container: false,
     };
     let rejected = rename_session(
         State(state.clone()),
@@ -9952,6 +11742,181 @@ async fn composed_tied_rename_validates_target_before_git_and_publishes_actual_p
         .unwrap();
     assert_eq!(published.project_path, new.to_string_lossy());
     assert_eq!(published.profile, "rename-target");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unconfirmed_attach_keeps_the_confirmed_container_loss() -> anyhow::Result<()> {
+    use crate::server::principal::Principal;
+    // The CLI names the profile it expects; the dashboard does not.
+    for (expected_profile, principal) in [
+        (Some("default"), Principal::LocalPeer { uid: 1000 }),
+        (None, Principal::TokenHolder),
+    ] {
+        assert_attach_keeps_the_loss(expected_profile, principal, Checkout::Stays).await?;
+    }
+    Ok(())
+}
+
+/// What becomes of the session's own checkout when the attach fails.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq)]
+enum Checkout {
+    /// No checkout move: the configured removal is refused and the profile cannot be read.
+    Stays,
+    /// Moved, and neither the commit nor its recovery can be stored.
+    Stranded,
+    /// Moved, then recorded at its recovered location after the commit failed.
+    Recovered,
+}
+
+/// The checkout move is recovered, so the attach keeps its refusal, and the loss with it.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_recovered_checkout_refusal_keeps_the_confirmed_container_loss() -> anyhow::Result<()> {
+    use crate::server::principal::Principal;
+    for principal in [Principal::LocalPeer { uid: 1000 }, Principal::TokenHolder] {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_start(
+                crate::session::attach_project::test_support::fail_only_next_portable_attachment_commit,
+            )
+            .build()?
+            .block_on(assert_attach_keeps_the_loss(None, principal, Checkout::Recovered))?;
+    }
+    Ok(())
+}
+
+/// Both containers go, then neither the commit nor the checkout recovery can be stored.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn an_unrecovered_checkout_keeps_the_confirmed_container_loss() -> anyhow::Result<()> {
+    use crate::server::principal::Principal;
+    for principal in [Principal::LocalPeer { uid: 1000 }, Principal::TokenHolder] {
+        // The injected failures are thread-local and fire once, and the attach runs on
+        // blocking threads: every principal needs its own.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_start(
+                crate::session::attach_project::test_support::fail_next_portable_attachment_commit,
+            )
+            .build()?
+            .block_on(assert_attach_keeps_the_loss(
+                None,
+                principal,
+                Checkout::Stranded,
+            ))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn assert_attach_keeps_the_loss(
+    expected_profile: Option<&str>,
+    principal: crate::server::principal::Principal,
+    outcome: Checkout,
+) -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_file_names, container_files_runtime, fake_sandbox_pin,
+    };
+    let _home = crate::session::test_support::isolate_app_dir();
+    let root = tempfile::tempdir()?;
+    let (main, _) = crate::git::test_support::init_repo();
+    let (added, _) = crate::git::test_support::init_repo();
+    let storage = Storage::new_unwatched("default")?;
+    let profile = storage.sessions_path().parent().unwrap();
+    let saved_profile = profile.with_extension("saved");
+    let refusal = if outcome == Checkout::Stays {
+        format!(
+            "mv '{}' '{}'; : > '{}'; exit 1",
+            profile.display(),
+            saved_profile.display(),
+            profile.display()
+        )
+    } else {
+        ":".to_owned()
+    };
+    let (_, pinned) = container_files_runtime(&root.path().join("pinned"), ":");
+    let (_path, configured) = container_files_runtime(root.path(), &refusal);
+    let mut row = Instance::new("Partial removal", main.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.status = Status::Stopped;
+    row.view = crate::session::View::Structured;
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": name,
+    }))?);
+    let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 0, "");
+    pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
+    row.sandbox_pin = Some(pin);
+    std::fs::write(pinned.join(&name), "false")?;
+    std::fs::write(configured.join(&name), "false")?;
+    let checkout = root.path().join("checkout");
+    if outcome != Checkout::Stays {
+        crate::git::GitWorktree::new(main.path().into())?
+            .create_worktree("feature", &checkout, true, None)?;
+        row.project_path = checkout.display().to_string();
+        row.worktree_info = Some(worktree("feature", main.path().display().to_string(), None));
+    }
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let response = attach_session_project(
+        State(state.clone()),
+        Path(row.id),
+        Some(axum::Extension(principal)),
+        Ok(Json(AttachProjectBody {
+            project: added.path().display().to_string(),
+            attach_existing_branch: false,
+            expected_profile: expected_profile.map(Into::into),
+            remove_container: true,
+            leave_container: false,
+        })),
+    )
+    .await
+    .into_response();
+    let (status, code) = match outcome {
+        Checkout::Recovered => (StatusCode::BAD_REQUEST, "attach_project_refused"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "outcome_unconfirmed"),
+    };
+    let response = assert_response_status(response, status, "partial removal").await;
+    assert_eq!(response.headers()[crate::daemon::ERROR_CODE_HEADER], code);
+    let body = start_response_json(response).await;
+    let message = body["message"].as_str().unwrap();
+    // Host paths are for the local owner only.
+    assert!(
+        principal.is_local_peer() || !message.contains('/'),
+        "{body}"
+    );
+    assert!(container_file_names(&pinned).is_empty());
+    if outcome != Checkout::Stays {
+        assert!(message.contains("had already been removed"), "{body}");
+        let (hint, pending) = match outcome {
+            Checkout::Stranded => ("inspect the primary checkout", true),
+            _ => ("original checkout is ready at", false),
+        };
+        assert_eq!(message.contains(hint), principal.is_local_peer(), "{body}");
+        assert!(container_file_names(&configured).is_empty());
+        assert_eq!(storage.load()?[0].pending_attach_move.is_some(), pending);
+        return Ok(());
+    }
+    assert!(
+        message.contains("has been removed, with the files"),
+        "{body}"
+    );
+    assert_ne!(
+        *state.canonical_health.read().await,
+        crate::daemon::RuntimeHealth::Healthy
+    );
+    assert_eq!(container_file_names(&configured), [name.as_str()]);
+    std::fs::remove_file(profile)?;
+    std::fs::rename(saved_profile, profile)?;
+    assert!(storage.load()?[0].sandbox_pin.is_none());
     Ok(())
 }
 
@@ -10020,6 +11985,8 @@ async fn attach_receipt_preserves_added_repo_metadata_and_complete_peer_publicat
         project: "frontend-alias ".into(),
         attach_existing_branch: false,
         expected_profile: Some(profile.into()),
+        remove_container: false,
+        leave_container: false,
     };
     for (profile, status, code) in [
         (
@@ -10165,6 +12132,8 @@ async fn rename_rejects_missing_authoritative_row_without_synthesizing_it() {
             profile: None,
             rename_branch: false,
             cli: None,
+            remove_container: false,
+            leave_container: false,
         })),
     )
     .await

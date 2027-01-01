@@ -1171,6 +1171,7 @@ thread_local! {
 thread_local! {
     static CHECKOUT_RENAME_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static FAIL_PORTABLE_ATTACHMENT_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECOVERY_CAN_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 const STAGED_CHECKOUT: &str = "checkout";
@@ -1332,8 +1333,11 @@ fn move_owned_checkout(
     }
     let mut placement = None;
     let moved = git.relocate_attachment_checkout(from, to, || {
-        let held = HeldCheckout::take(from, original)?;
-        placement = Some(held.publish(&destination, original)?);
+        let held = HeldCheckout::take(from, original).context(AttachMoveFailed)?;
+        placement = Some(
+            held.publish(&destination, original)
+                .context(AttachMoveFailed)?,
+        );
         Ok(())
     })?;
     let placed = placement.expect("relocated checkout has a placement");
@@ -1365,7 +1369,8 @@ fn move_into_private_workspace(
     CheckoutSlot::new(workspace.path())?.parent.sync()?;
     source
         .parent
-        .rename_into_private_dir(&source.leaf, workspace, target.leaf.as_os_str())?;
+        .rename_into_private_dir(&source.leaf, workspace, target.leaf.as_os_str())
+        .context(AttachMoveFailed)?;
     let placed = intent.verify_moved_checkout()?;
     git.recover_attachment_repair(&intent.to, &placed, &intent.repair)
 }
@@ -1826,6 +1831,23 @@ pub struct AttachRefusedWithRetainedPaths;
 #[error("attachment refused during revalidation; no project was attached")]
 pub struct AttachReplanRefused;
 
+/// The move of the session's own worktree failed, not a step before or after it.
+#[derive(Debug, thiserror::Error)]
+#[error("the session's worktree could not be moved")]
+pub struct AttachMoveFailed;
+
+/// The attach failed, but a sandbox container was already lost.
+#[derive(Debug, thiserror::Error)]
+pub enum PinnedContainerRemoved {
+    #[error(
+        "The sandbox container this session was using on {0} has been removed, with the files the \
+         session wrote outside its mounted folders"
+    )]
+    Container(&'static str),
+    #[error("{}", super::worktree_edit::RECORDED_ASIDE_REMOVED_NOTICE)]
+    Aside,
+}
+
 fn rollback_error(error: anyhow::Error, warnings: Vec<String>, confirm: bool) -> anyhow::Error {
     if !warnings.is_empty() {
         error.context(AttachRollbackIncomplete(warnings.join("; ")))
@@ -1878,7 +1900,7 @@ pub fn attach(
         .with_context(|| format!("session not found: {session_id}"))?;
 
     let plan = plan(instance, profile, repo_path, on_existing)?;
-    attach_planned(storage, session_id, instance, plan, None)
+    attach_planned(storage, session_id, instance, plan, None, false)
 }
 
 /// Revalidate and persist an attachment under identity then lifecycle exclusion.
@@ -1920,16 +1942,19 @@ pub fn attach_planned(
     instance: &super::Instance,
     plan: AttachPlan,
     owned_generation: Option<u64>,
+    remove_container: bool,
 ) -> Result<AttachOutcome> {
     let _identity = super::storage::acquire_session_identity_lock()?;
     let _lifecycle = storage
         .storage()
         .acquire_instance_lifecycle_lock(session_id)?;
-    let fresh = storage
+    let mut fresh = storage
         .load()?
         .into_iter()
         .find(|row| row.id == session_id)
         .with_context(|| format!("session not found: {session_id}"))?;
+    // A pin the user agreed to leave behind is dropped from the caller's row, not yet from disk.
+    fresh.sandbox_pin.clone_from(&instance.sandbox_pin);
     anyhow::ensure!(
         fresh.lifecycle_reservation.is_none()
             && fresh.project_path == instance.project_path
@@ -1976,6 +2001,10 @@ pub fn attach_planned(
             ),
         }
     }
+    if remove_container {
+        // Only now: a refusal above keeps the container.
+        set_aside_sandbox_container(storage, &fresh, true).context(AttachReplanRefused)?;
+    }
     let id = session_id;
     let mut pending = None;
     let mut generation = fresh.lifecycle_generation;
@@ -1996,7 +2025,7 @@ pub fn attach_planned(
     let mut moved_to = prepared.outcome.moved_to.clone();
     let mut staged = false;
     #[cfg(any(test, debug_assertions))]
-    let _failed_write = FAIL_PORTABLE_ATTACHMENT_COMMIT
+    let failed_write = FAIL_PORTABLE_ATTACHMENT_COMMIT
         .replace(false)
         .then(|| storage.storage().fail_writes_for_test());
     let persisted = storage.commit_attachment(&mut |instances, _groups| {
@@ -2033,6 +2062,9 @@ pub fn attach_planned(
         staged = true;
         Ok(())
     });
+
+    #[cfg(any(test, debug_assertions))]
+    let _failed_write = failed_write.filter(|_| !RECOVERY_CAN_WRITE.replace(false));
 
     if let Err(e) = persisted {
         let e = if let Some((_, path, _, _)) = &prepared.undo.moved_primary {
@@ -2115,6 +2147,8 @@ pub struct Quiesced {
     /// `None` when no pane was stopped; never inferred from a later reload.
     pub lifecycle_generation: Option<u64>,
     pub original_identity: Option<super::DirectoryIdentity>,
+    /// The session's container was set aside, to come back if the attach fails.
+    pub container_aside: bool,
 }
 
 /// Stop everything holding the session's current working directory.
@@ -2127,11 +2161,12 @@ pub struct Quiesced {
 /// [`resume_after_conversion`] writes the restart marker only after the new path
 /// is durable, so the reconciler cannot respawn the worker in the old directory.
 ///
-/// BLOCKING: kills a tmux session and shells out to `docker rm`.
+/// BLOCKING: kills a tmux session and shells out to the container runtime.
 pub fn quiesce_for_conversion(
     storage: &dyn super::SessionStore,
     instance: &super::Instance,
     original_identity: Option<super::DirectoryIdentity>,
+    remove_container: bool,
 ) -> Result<Quiesced> {
     let path = Path::new(&instance.project_path);
     verify_restore_target(path, path, original_identity)?;
@@ -2168,7 +2203,16 @@ pub fn quiesce_for_conversion(
         quiesced.pane_was_live = true;
     }
 
-    reset_sandbox_container(storage, &instance.id, instance.is_sandboxed())?;
+    if remove_container {
+        // `attach_planned` removes it, once it has checked the attach again.
+        super::worktree_edit::stop_sandbox_container(
+            &instance.id,
+            instance.is_sandboxed(),
+            instance.sandbox_pin.as_ref(),
+        )?;
+    } else {
+        quiesced.container_aside = set_aside_sandbox_container(storage, instance, false)?;
+    }
     Ok(quiesced)
 }
 
@@ -2185,13 +2229,39 @@ pub fn resume_after_conversion(
 ) -> (Vec<String>, Option<String>) {
     let mut warnings = Vec::new();
     let mut failure = None;
+    let load = || {
+        let rows = storage.load().ok()?;
+        rows.into_iter().find(|row| row.id == session_id)
+    };
+
+    if original_path.is_none() && load().is_some_and(|row| row.is_sandboxed()) {
+        // One that an earlier launch set aside has outdated mounts now too.
+        let mut container = crate::containers::DockerContainer::from_session_id(session_id);
+        if let Err(error) = container.retire() {
+            warnings.push(format!(
+                "the outdated sandbox container could not be put out of use ({error})"
+            ));
+        }
+    } else if quiesced.container_aside {
+        // Its mounts are valid only while the session is still where it was.
+        let unmoved = original_path.is_some_and(|path| {
+            load().is_some_and(|row| {
+                let current = Path::new(&row.project_path);
+                verify_restore_target(current, path, quiesced.original_identity).is_ok()
+            })
+        });
+        if unmoved {
+            let container = crate::containers::DockerContainer::from_session_id(session_id);
+            if let Err(error) = container.restore_after_failed_change() {
+                warnings.push(format!(
+                    "the sandbox container could not be taken back ({error})"
+                ));
+            }
+        }
+    }
 
     if quiesced.pane_was_live || original_path.is_some() && quiesced.worker_was_running {
-        match storage
-            .load()
-            .ok()
-            .and_then(|all| all.into_iter().find(|i| i.id == session_id))
-        {
+        match load() {
             Some(instance) => {
                 if let Some(path) = original_path {
                     if let Err(error) = verify_restore_target(
@@ -2295,64 +2365,93 @@ pub fn verify_restore_target(
     Ok(())
 }
 
-/// Drop a sandbox session's container so its next start mounts the new repo.
-///
-/// A container's bind mounts are fixed at `docker run`, and
-/// [`super::Instance::get_container_for_instance`] reuses an existing container
-/// by name: a stopped one is simply started again. Nothing short of removing it
-/// changes the mount set, so without this the agent comes back up in a container
-/// that has no idea the repo was attached. `discard` keeps the session's named
-/// cache volumes, and clearing the create-time pins lets the workdir and
-/// container id be re-derived against the new set.
-///
-/// Every surface needs it, so it lives here rather than in the daemon: the CLI
-/// and the TUI bounce their worker through the registry and would otherwise
-/// restart it into the stale container.
-///
-/// A no-op when `is_sandboxed` is false, so an unsandboxed session pays no
-/// `docker` subprocess. Errors from the pin clear are logged rather than
-/// returned: the removal is what makes the next start correct, and a stale pin
-/// on disk is re-derived on the next create anyway.
-///
-/// BLOCKING: shells out to `docker rm`.
+/// Set a sandbox session's container aside so its next start creates one that mounts the new
+/// repo: mounts are fixed at creation. It stays until that one runs, and comes back when the
+/// attach fails ([`resume_after_conversion`]). Clearing the create-time pins lets the workdir
+/// and container id be re-derived. `true` when there was a container. With `remove`, it is
+/// deleted instead.
 ///
 /// The caller must have stopped any worker running inside the container first.
-/// Removing a container out from under a live agent kills it mid-turn.
-pub(crate) fn reset_sandbox_container(
+fn set_aside_sandbox_container(
     storage: &dyn super::SessionStore,
-    session_id: &str,
-    is_sandboxed: bool,
-) -> Result<()> {
-    if !is_sandboxed {
-        return Ok(());
+    instance: &super::Instance,
+    remove: bool,
+) -> Result<bool> {
+    if !instance.is_sandboxed() {
+        return Ok(false);
     }
-
-    match crate::containers::DockerContainer::from_session_id(session_id).discard() {
-        crate::containers::Teardown::Removed => tracing::info!(
-            target: "containers.runtime",
-            session = %session_id,
-            "removed the sandbox container after attaching a repo; it is recreated with the new mount set on next start"
-        ),
-        crate::containers::Teardown::AlreadyGone => {}
-        crate::containers::Teardown::Failed(e) => {
-            bail!("could not remove the old container: {e}")
+    let session_id = instance.id.as_str();
+    let mut container = crate::containers::DockerContainer::from_session_id(session_id);
+    // First, so a failure there leaves nothing to put back here.
+    let elsewhere = super::worktree_edit::pinned_elsewhere(instance.sandbox_pin.as_ref());
+    // Which runtime deleted a container, for a failure after that.
+    let mut removed_from = None;
+    if let Some(pin) = &elsewhere {
+        let route = &pin.runtime;
+        route.exists_under_any_name(&container.name)?;
+        route.stop_container_elsewhere(
+            &pin.container_id,
+            std::time::Instant::now() + crate::containers::RECORDED_STOP_BUDGET,
+        )?;
+        let mut aside_removed = false;
+        let released = route.release_stopped_slot(
+            &container.name,
+            &pin.container_id,
+            true,
+            remove,
+            &mut aside_removed,
+        );
+        let released = if aside_removed {
+            released.context(PinnedContainerRemoved::Aside)?
+        } else {
+            released?
+        };
+        if released {
+            super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
+            // Not `place()`: an endpoint can be a path on this host.
+            removed_from = Some(route.kind.binary());
         }
     }
-
-    let id = session_id.to_string();
-    let cleared = storage.update(|instances, _groups| {
-        if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-            if let Some(sandbox) = inst.sandbox_info.as_mut() {
-                sandbox.container_id = None;
-                sandbox.container_workdir = None;
+    let set_aside = (|| -> Result<bool> {
+        if container.is_running()? {
+            container.stop()?;
+        }
+        let mut removed = false;
+        let set_aside = container.set_aside_for_new_mounts(remove, &mut removed);
+        if removed {
+            removed_from.get_or_insert(container.runtime().display_name());
+        }
+        if let (true, None, Some(pin)) = (remove, &elsewhere, &instance.sandbox_pin) {
+            if set_aside.is_ok()
+                || super::worktree_edit::confirmed_gone(&container, &pin.container_id)
+            {
+                super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
+                removed_from = Some(pin.runtime.kind.binary());
             }
         }
-        Ok(())
-    });
-    cleared.context(
-        "the old sandbox container was removed, but its durable pins could not be cleared",
-    )?;
-    Ok(())
+        let set_aside = set_aside?;
+        let id = session_id.to_string();
+        let cleared = storage.update(|instances, _groups| {
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+                if let Some(sandbox) = inst.sandbox_info.as_mut() {
+                    sandbox.container_id = None;
+                    sandbox.container_workdir = None;
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = cleared {
+            if set_aside {
+                container.restore_after_failed_change()?;
+            }
+            return Err(error.context("could not record that the sandbox container is outdated"));
+        }
+        Ok(set_aside)
+    })();
+    set_aside.map_err(|error| match removed_from {
+        Some(place) => error.context(PinnedContainerRemoved::Container(place)),
+        None => error,
+    })
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -2400,6 +2499,20 @@ pub mod test_support {
         }
     }
 
+    /// On this thread, place checkouts portably and fail the next attachment commit, so that
+    /// neither the commit nor the recovery of the moved checkout can be stored.
+    pub fn fail_next_portable_attachment_commit() {
+        CHECKOUT_RENAME_ERROR.set(Some(libc::EINVAL));
+        FAIL_PORTABLE_ATTACHMENT_COMMIT.set(true);
+    }
+
+    /// As [`fail_next_portable_attachment_commit`], but the recovery of the moved checkout is
+    /// stored.
+    pub fn fail_only_next_portable_attachment_commit() {
+        fail_next_portable_attachment_commit();
+        RECOVERY_CAN_WRITE.set(true);
+    }
+
     /// A saved session whose pending attachment finds neither of its two paths as it left them.
     pub fn prepare_unverifiable_attachment(root: &Path) -> Instance {
         let _fallback = PortablePlacement::new();
@@ -2429,7 +2542,7 @@ pub mod test_support {
             .unwrap();
         let plan = plan(&row, profile, &incoming, ExistingBranch::Refuse).unwrap();
         FAIL_PORTABLE_ATTACHMENT_COMMIT.set(true);
-        assert!(attach_planned(&store, &row.id, &row, plan, None)
+        assert!(attach_planned(&store, &row.id, &row, plan, None, false)
             .unwrap_err()
             .is::<AttachPrimaryRecoveryRequired>());
         let mut saved = store.load().unwrap().remove(0);
@@ -2447,6 +2560,149 @@ mod tests {
     use super::test_support::{git_in, init_repo, PortablePlacement};
     use super::*;
     use crate::session::{Instance, Status, WorkspaceInfo, WorkspaceRepo, WorktreeInfo};
+
+    /// A new repo needs new mounts, so the container is set aside. A failed attach gives it back.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn an_attach_keeps_the_container_until_a_new_one_runs() {
+        use crate::containers::DockerContainer;
+        use crate::session::test_support::{container_file_names, container_files_runtime};
+        // (the container before, whether the user agreed to remove it, whether the attach
+        // succeeds, the container after).
+        for (before, remove, attached, after) in [
+            ("", false, true, Some("moved-")),
+            ("", false, false, Some("")),
+            ("tool-0-", false, true, Some("moved-")),
+            ("tool-0-", false, false, Some("tool-0-")),
+            ("", true, true, None),
+            // Refused before the removal, so the container is still there.
+            ("", true, false, Some("")),
+        ] {
+            let _app = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            })
+            .unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let (_path, containers) = container_files_runtime(root.path(), ":");
+            let project = root.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let mut instance = Instance::new("Attach", project.to_str().unwrap());
+            let name = DockerContainer::generate_name(&instance.id);
+            instance.sandbox_info = Some(
+                serde_json::from_value(serde_json::json!({
+                    "enabled": true, "image": "fixture", "container_name": name,
+                }))
+                .unwrap(),
+            );
+            let running = before.is_empty().to_string();
+            std::fs::write(containers.join(format!("{before}{name}")), running).unwrap();
+            let storage = crate::session::Storage::new_unwatched("default").unwrap();
+            storage
+                .update(|rows, _| {
+                    rows.push(instance.clone());
+                    Ok(())
+                })
+                .unwrap();
+            let identity = AnchoredDir::open_traversal(&project)
+                .and_then(|directory| directory.directory_identity())
+                .unwrap();
+
+            let quiesced =
+                quiesce_for_conversion(&storage, &instance, Some(identity), remove).unwrap();
+            assert_eq!(quiesced.container_aside, before.is_empty() && !remove);
+            if remove && attached {
+                set_aside_sandbox_container(&storage, &instance, true).unwrap();
+            }
+            let original = (!attached).then_some(project.as_path());
+            let (warnings, failure) =
+                resume_after_conversion(&storage, &instance.id, quiesced, original);
+            assert_eq!((warnings, failure), (Vec::new(), None));
+            assert_eq!(
+                container_file_names(&containers),
+                Vec::from_iter(after.map(|after| format!("{after}{name}"))),
+                "{before} remove={remove} attached={attached}"
+            );
+        }
+    }
+
+    /// The pinned container is deleted, then the configured runtime refuses its own removal.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_later_refusal_still_forgets_the_deleted_pinned_container() {
+        use crate::session::test_support::{container_file_names, container_files_runtime};
+        let _app = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let (_, pinned) = container_files_runtime(&root.path().join("pinned"), ":");
+        let (_path, containers) = container_files_runtime(root.path(), "exit 1");
+        let mut row = Instance::new("Attach", "/tmp/p");
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        std::fs::write(pinned.join(&name), "false").unwrap();
+        std::fs::write(containers.join(&name), "false").unwrap();
+        row.sandbox_info = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true, "image": "fixture", "container_name": name,
+            }))
+            .unwrap(),
+        );
+        let (mut pin, _) =
+            crate::session::test_support::fake_sandbox_pin(root.path(), &name, 0, "");
+        pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
+        row.sandbox_pin = Some(pin);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        let error = set_aside_sandbox_container(&storage, &row, true).unwrap_err();
+        // The survivor must not hide what was lost.
+        assert!(error.is::<PinnedContainerRemoved>(), "{error:#}");
+        assert!(container_file_names(&pinned).is_empty());
+        assert_eq!(container_file_names(&containers), [name.as_str()]);
+        assert_eq!(storage.load().unwrap()[0].sandbox_pin, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn failed_retired_cleanup_preserves_configured_container_loss_for_attach() -> anyhow::Result<()>
+    {
+        use crate::session::test_support::{container_file_names, container_files_runtime};
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })?;
+        let root = tempfile::tempdir()?;
+        let mut row = Instance::new("Attach", root.path().to_str().unwrap());
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        let retired = format!("moved-{name}");
+        let (_runtime, containers) = container_files_runtime(
+            root.path(),
+            &format!(
+                r#"if [ "$target" = '{retired}' ]; then printf 'Could not remove %s/%s\n' "$PWD" "$target" >&2; exit 1; fi"#
+            ),
+        );
+        std::fs::write(containers.join(&name), "false")?;
+        std::fs::write(containers.join(&retired), "false")?;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": name,
+        }))?);
+        let storage = crate::session::Storage::new_unwatched("default")?;
+
+        let error = set_aside_sandbox_container(&storage, &row, true).unwrap_err();
+        let notice = error
+            .downcast_ref::<PinnedContainerRemoved>()
+            .expect("confirmed loss");
+        assert!(notice.to_string().contains("outside its mounted folders"));
+        assert!(!notice.to_string().contains('/'));
+        assert_eq!(container_file_names(&containers), [retired.as_str()]);
+        Ok(())
+    }
 
     fn workspace_instance() -> Instance {
         let mut inst = Instance::new("WS", "/tmp/ws");
@@ -2610,7 +2866,7 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             ready_tx.send(()).unwrap();
-            let outcome = attach_planned(&storage, &inst.id, &inst, plan, None);
+            let outcome = attach_planned(&storage, &inst.id, &inst, plan, None, false);
             done_tx.send(()).unwrap();
             outcome
         });
@@ -2655,7 +2911,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let rejected = attach_planned(&storage, &current.id, &current, pending, None);
+        let rejected = attach_planned(&storage, &current.id, &current, pending, None, false);
         assert!(
             rejected.is_err(),
             "a plan cannot attach after the durable row is trashed"
@@ -2718,11 +2974,12 @@ mod tests {
             &inst,
             foreign_plan,
             Some(generation - 1),
+            false,
         );
         assert!(rejected.is_err(), "a foreign generation must be refused");
         assert!(!plan.workspace_dir().exists());
 
-        let outcome = attach_planned(&storage, &inst.id, &inst, plan, Some(generation))
+        let outcome = attach_planned(&storage, &inst.id, &inst, plan, Some(generation), false)
             .expect("the conversion's own stop must not reject its attach");
         assert!(Path::new(&outcome.repo.worktree_path).exists());
     }
@@ -2921,7 +3178,8 @@ mod tests {
             })
             .unwrap();
         FAIL_PORTABLE_ATTACHMENT_COMMIT.set(true);
-        let refusal = attach_planned(&storage, &instance.id, &instance, planned, None).unwrap_err();
+        let refusal =
+            attach_planned(&storage, &instance.id, &instance, planned, None, false).unwrap_err();
         assert!(refusal.is::<AttachPrimaryRecoveryRequired>(), "{refusal:#}");
         let before = storage.load().unwrap().remove(0);
         let intent = before.pending_attach_move.as_deref().unwrap();

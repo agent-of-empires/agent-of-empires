@@ -202,6 +202,62 @@ impl HomeView {
         }
     }
 
+    pub(super) fn sandbox_cleanup_for(&self, id: &str) -> Option<&crate::daemon::SandboxCleanup> {
+        self.session_feed
+            .applied_session(id)?
+            .sandbox_cleanup
+            .as_ref()
+    }
+
+    pub(super) fn sandbox_cleanup_guidance(&self, id: &str) -> Option<&'static str> {
+        use crate::daemon::{ApiErrorCode, SandboxCleanupStatus};
+        match self.sandbox_cleanup_for(id)?.status {
+            SandboxCleanupStatus::Retryable => Some(
+                "The sandbox may still be running. Press Ctrl+K and choose Retry sandbox cleanup before starting this session.",
+            ),
+            SandboxCleanupStatus::Manual => {
+                ApiErrorCode::SandboxCleanupRecoveryRequired.sandbox_cleanup_message()
+            }
+        }
+    }
+
+    pub(super) fn refuse_start_if_cleanup_required(&mut self, id: &str) -> bool {
+        let Some(guidance) = self.sandbox_cleanup_guidance(id) else {
+            return false;
+        };
+        self.info_dialog = Some(InfoDialog::sized_to_fit(
+            "Sandbox cleanup required",
+            guidance,
+        ));
+        true
+    }
+
+    pub(super) fn retry_sandbox_cleanup(&mut self, id: String, epoch: &str, attempt_id: String) {
+        use crate::daemon::{SandboxCleanupStatus, SessionMutation};
+        if self.selected_session.as_deref() != Some(id.as_str())
+            || self.session_feed.applied_epoch() != Some(epoch)
+            || !self.sandbox_cleanup_for(&id).is_some_and(|cleanup| {
+                cleanup.status == SandboxCleanupStatus::Retryable
+                    && cleanup.attempt_id == attempt_id
+            })
+        {
+            self.flash_status("Sandbox cleanup changed; reopen the command palette");
+            return;
+        }
+        match self
+            .session_feed
+            .submit(id, SessionMutation::RetrySandboxCleanup { attempt_id })
+        {
+            Ok(()) => self.flash_status("Sandbox cleanup retry submitted"),
+            Err(error) => {
+                self.info_dialog = Some(InfoDialog::sized_to_fit(
+                    "Sandbox cleanup not submitted",
+                    &error.to_string(),
+                ));
+            }
+        }
+    }
+
     /// A trashed/archived row's agent was stopped deliberately, so refuse a start
     /// visibly and point at the restore key instead of swallowing the press.
     pub(in crate::tui) fn refuse_start_if_shelved(&mut self, id: &str) -> bool {
@@ -286,7 +342,7 @@ impl HomeView {
             return Ok(());
         }
 
-        if self.refuse_start_if_shelved(&id) {
+        if self.refuse_start_if_cleanup_required(&id) || self.refuse_start_if_shelved(&id) {
             return Ok(());
         }
 
@@ -557,6 +613,8 @@ impl HomeView {
                     name: new_name.to_owned(),
                     rename_branch,
                     expected_profile: None,
+                    remove_container: false,
+                    leave_container: false,
                 },
             ),
         )
@@ -592,6 +650,8 @@ impl HomeView {
                     project,
                     attach_existing_branch: false,
                     expected_profile: None,
+                    remove_container: false,
+                    leave_container: false,
                 },
             ),
         )
@@ -616,6 +676,8 @@ impl HomeView {
                 profile: new_profile.map(str::to_owned),
                 rename_branch,
                 cli: None,
+                remove_container: false,
+                leave_container: false,
             }),
         )
     }
@@ -1201,7 +1263,7 @@ mod tests {
             &state,
             "PATCH",
             &format!("/api/sessions/{id}/worktree-name"),
-            serde_json::json!({"name":"new", "rename_branch":false}),
+            serde_json::json!({"name":"new", "rename_branch":false, "remove_container":sandboxed}),
         )
         .await;
         if status.blocks_worktree_edit() || (sandboxed && running) {

@@ -140,13 +140,18 @@ mod managed_switch {
     use agent_of_empires::acp::provider_switch::{
         ProviderSwitchOutcome, ProviderSwitchOutcomeState::*, ProviderSwitchReason,
     };
+    use agent_of_empires::containers::{ContainerRuntime, RuntimeExecutionSnapshot};
     use agent_of_empires::process::worker_registry;
-    use agent_of_empires::session::{Instance, SandboxInfo, Status, View};
+    use agent_of_empires::session::{ContainerRuntimeName, Instance, SandboxInfo, Status, View};
     use reqwest::StatusCode;
     use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use tokio::process::{Child, Command};
+
+    const ORIGINAL_ID: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const TARGET_ID: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const NEXT_ID: &str = "3333333333333333333333333333333333333333333333333333333333333333";
 
     struct Fixture {
         home: crate::common::TestHome,
@@ -169,8 +174,8 @@ mod managed_switch {
     }
 
     impl Fixture {
-        async fn start(sandboxed: bool, fail: bool) -> Self {
-            let home = crate::common::setup_temp_home();
+        async fn start(runtime: Option<ContainerRuntimeName>, fail: bool) -> Self {
+            let mut home = crate::common::setup_temp_home();
             let project = home.path().join("project");
             let binary_dir = home.path().join("bin");
             std::fs::create_dir(&project).unwrap();
@@ -197,20 +202,70 @@ mod managed_switch {
             row.status = Status::Stopped;
             row.agent_name = Some("claude".into());
             row.agent_provider = Some("vertex".into());
-            row.acp_session_id = Some("acp-old".into());
-            row.acp_load_session_capable = Some(true);
-            if sandboxed {
-                Self::seed_sandbox(&home, &project, &binary_dir, &mut row);
+            // The Apple case starts with a saved guest but no selected ACP conversation.
+            if runtime != Some(ContainerRuntimeName::AppleContainer) {
+                row.acp_session_id = Some("acp-old".into());
+                row.acp_load_session_capable = Some(true);
+            }
+            let paths = std::env::join_paths(std::iter::once(binary_dir.clone()).chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+            ))
+            .unwrap();
+            if let Some(runtime) = runtime {
+                // Isolate Docker discovery even for the Apple daemon's startup migrations.
+                let endpoint = format!("unix://{}/.docker/run/docker.sock", home.path().display());
+                home.env.set("DOCKER_HOST", &endpoint);
+                home.env.set("DOCKER_CONTEXT", "");
+                Self::seed_sandbox(&home, &project, &binary_dir, &mut row, runtime);
+                let mut env = crate::common::EnvGuard::new(&[]);
+                env.set("PATH", &paths);
+                let snapshot = match runtime {
+                    ContainerRuntimeName::Docker => {
+                        let snapshot =
+                            RuntimeExecutionSnapshot::capture(&ContainerRuntime::docker()).unwrap();
+                        assert_eq!(snapshot.program, binary_dir.join("docker"));
+                        assert_eq!(snapshot.endpoint, endpoint);
+                        snapshot
+                    }
+                    ContainerRuntimeName::AppleContainer => {
+                        let saved_bin = home.path().join("saved");
+                        std::fs::create_dir(&saved_bin).unwrap();
+                        let saved_cli = saved_bin.join("container");
+                        write_executable(
+                            &saved_cli,
+                            &format!(
+                                "#!/bin/sh\nset -eu\nprintf '%s|%s\\n' \"$(pwd -P)\" \"$*\" >> {}\nexec {} \"$@\"\n",
+                                shell_path(&home.path().join("saved-calls")),
+                                shell_path(&binary_dir.join("container")),
+                            ),
+                        );
+                        let saved_path = std::env::join_paths(
+                            std::iter::once(saved_bin).chain(std::env::split_paths(&paths)),
+                        )
+                        .unwrap();
+                        env.set("PATH", &saved_path);
+                        let snapshot =
+                            RuntimeExecutionSnapshot::capture(&ContainerRuntime::apple_container())
+                                .unwrap();
+                        assert_eq!(snapshot.program, saved_cli);
+                        assert_eq!(snapshot.endpoint, "local://apple-container");
+                        snapshot
+                    }
+                    ContainerRuntimeName::Podman => unreachable!("no managed Podman fixture"),
+                };
+                row.sandbox_pin = Some(
+                    serde_json::from_value(json!({
+                        "runtime": snapshot,
+                        "container_id": row.sandbox_info.as_ref().unwrap().container_id,
+                    }))
+                    .unwrap(),
+                );
             }
             let session = row.id.clone();
             agent_of_empires::server::test_support::seed_instances_on_disk_for_test(
                 "default",
                 vec![row],
             );
-            let paths = std::env::join_paths(std::iter::once(binary_dir.clone()).chain(
-                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-            ))
-            .unwrap();
             let mut fixture = Self {
                 home,
                 project,
@@ -233,27 +288,29 @@ mod managed_switch {
             project: &Path,
             bin: &Path,
             row: &mut Instance,
+            runtime: ContainerRuntimeName,
         ) {
-            use agent_of_empires::session::{
-                config::container_config::CURRENT_SANDBOX_STORE_GENERATION, ContainerRuntimeName,
-            };
+            use agent_of_empires::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+            let apple = runtime == ContainerRuntimeName::AppleContainer;
             let root = home.path();
             let docker = std::fs::read_to_string(
                 Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/fixtures/fake-sandbox-runtime.sh"),
             )
             .unwrap();
-            write_executable(
-                &bin.join("docker"),
-                &docker.replace("@ROOT@", &shell_path(root)),
-            );
+            let facade = docker.replace("@ROOT@", &shell_path(root));
+            write_executable(&bin.join("docker"), &facade);
+            if apple {
+                write_executable(&bin.join("container"), &facade);
+            }
             let adapter = format!(
-                "#!/bin/sh\n[ \"${{1##*/}}\" != built-original ] || export CLAUDE_CODE_USE_VERTEX=1\nshift\nexec {} \"$@\"\n",
+                "#!/bin/sh\n[ \"${{1##*/}}\" != {ORIGINAL_ID} ] || export CLAUDE_CODE_USE_VERTEX=1\nshift\nexec {} \"$@\"\n",
                 shell_path(&bin.join("claude-agent-acp")),
             );
             write_executable(&root.join("provider-adapter"), &adapter);
             let name = agent_of_empires::containers::DockerContainer::generate_name(&row.id);
-            let original = root.join("resources/built-original");
+            let original_id = if apple { &name } else { ORIGINAL_ID };
+            let original = root.join("resources").join(original_id);
             std::fs::create_dir_all(&original).unwrap();
             let generation = CURRENT_SANDBOX_STORE_GENERATION.to_string();
             let cwd = format!(
@@ -267,16 +324,23 @@ mod managed_switch {
                 ("agent", "claude"),
                 ("fingerprint", ""),
                 ("running", "true"),
-                ("env", "ANTHROPIC_API_KEY=fixture-only\n"),
+                (
+                    "env",
+                    if apple {
+                        "ANTHROPIC_API_KEY=fixture-only\nCLAUDE_CODE_USE_VERTEX=1\nCLAUDE_CODE_USE_BEDROCK=\n"
+                    } else {
+                        "ANTHROPIC_API_KEY=fixture-only\n"
+                    },
+                ),
                 ("shared", "/root/.claude/.credentials.json"),
             ] {
                 std::fs::write(original.join(file), value).unwrap();
             }
-            std::fs::write(root.join("next-id"), "built-target").unwrap();
+            std::fs::write(root.join("next-id"), if apple { &name } else { TARGET_ID }).unwrap();
             row.sandbox_store_generation = CURRENT_SANDBOX_STORE_GENERATION;
             row.sandbox_info = Some(SandboxInfo {
                 enabled: true,
-                container_id: Some("built-original".into()),
+                container_id: Some(original_id.into()),
                 image: "alpine:latest".into(),
                 container_name: name,
                 container_workdir: Some(cwd),
@@ -292,10 +356,13 @@ mod managed_switch {
                 workspace_root_identity: None,
             });
             agent_of_empires::session::config::update_config(|config| {
-                config.sandbox.container_runtime = ContainerRuntimeName::Docker;
+                config.sandbox.container_runtime = runtime;
                 config.acp.auto_install_adapters = false;
             })
             .unwrap();
+            if apple {
+                agent_of_empires::session::test_support::admit_sandbox_store(row);
+            }
         }
 
         async fn serve(&mut self) {
@@ -424,13 +491,13 @@ mod managed_switch {
         }
 
         async fn stop(&self) {
-            self.http
-                .delete(self.acp())
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap();
+            let response = self.http.delete(self.acp()).send().await.unwrap();
+            assert!(
+                response.status().is_success(),
+                "{}: {}",
+                response.status(),
+                response.text().await.unwrap()
+            );
         }
 
         async fn kill_daemon(&mut self) {
@@ -456,7 +523,7 @@ mod managed_switch {
             eprintln!("skipping: {reason}");
             return;
         }
-        let fixture = Fixture::start(false, false).await;
+        let fixture = Fixture::start(None, false).await;
         let id = uuid::Uuid::new_v4().to_string();
         let mut switch = fixture.switch(&id);
         fixture.load_waiting(&mut switch).await;
@@ -478,7 +545,7 @@ mod managed_switch {
             eprintln!("skipping: {reason}");
             return;
         }
-        let fixture = Fixture::start(false, true).await;
+        let fixture = Fixture::start(None, true).await;
         let id = uuid::Uuid::new_v4().to_string();
         let mut switch = fixture.switch(&id);
         fixture.load_waiting(&mut switch).await;
@@ -516,6 +583,127 @@ mod managed_switch {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn apple_stop_then_manual_delete_allows_provider_switch() {
+        if let Err(reason) = shim_ready() {
+            eprintln!("skipping: {reason}");
+            return;
+        }
+        let _auth = agent_of_empires::session::test_support::unset_claude_auth_routes();
+        let fixture = Fixture::start(Some(ContainerRuntimeName::AppleContainer), false).await;
+        let original = fixture.stored();
+        let name = original
+            .sandbox_info
+            .as_ref()
+            .unwrap()
+            .container_name
+            .clone();
+        let pin = original.sandbox_pin.unwrap();
+        let root = fixture.home.path();
+        let saved_cli = root.join("saved/container");
+        assert_eq!(pin.container_id, name);
+        assert_eq!(pin.runtime.program, saved_cli);
+        let guest = root.join("resources").join(&name);
+        let sentinel = guest.join("outside-mount.txt");
+        let backup = fixture.project.join("backup.txt");
+        std::fs::write(&sentinel, b"keep these bytes").unwrap();
+        let guest_env = || std::fs::read_to_string(guest.join("env")).unwrap();
+        let running = || std::fs::read_to_string(guest.join("running")).unwrap();
+        let env = guest_env();
+        assert!(env.lines().any(|entry| entry == "CLAUDE_CODE_USE_VERTEX=1"));
+        assert!(env.lines().any(|entry| entry == "CLAUDE_CODE_USE_BEDROCK="));
+
+        let refused_id = uuid::Uuid::new_v4().to_string();
+        let refused = fixture.switch(&refused_id).await.unwrap().unwrap();
+        assert!(!refused.status().is_success());
+        let body = refused.text().await.unwrap();
+        assert!(
+            body.contains("stop the session, remove the container"),
+            "{body}"
+        );
+        assert!(body.contains(&name), "{body}");
+        assert_eq!(fixture.stored().agent_provider.as_deref(), Some("vertex"));
+        assert_eq!(running(), "true");
+
+        let route_log = root.join("saved-calls");
+        std::fs::write(&route_log, "").unwrap();
+        let response = fixture
+            .http
+            .post(format!(
+                "{}/api/sessions/{}/stop",
+                fixture.base, fixture.session
+            ))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        assert!(
+            status.is_success(),
+            "{status}: {}",
+            response.text().await.unwrap()
+        );
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let cwd = cwd.display();
+        assert_eq!(
+            std::fs::read_to_string(route_log).unwrap(),
+            format!("{cwd}|inspect {name}\n{cwd}|stop -t 5 {name}\n{cwd}|inspect {name}\n")
+        );
+        let stopped = fixture.stored();
+        assert_eq!(stopped.status, Status::Stopped);
+        assert!(stopped.lifecycle_generation > original.lifecycle_generation);
+        assert_eq!(stopped.sandbox_pin.as_ref(), Some(&pin));
+        assert!(stopped.sandbox_cleanup.is_none());
+        assert_eq!(running(), "false");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep these bytes");
+        std::fs::copy(&sentinel, &backup).unwrap();
+
+        // This is the user's explicit deletion, not a cleanup Retry or an automatic replacement.
+        let deleted = Command::new(&saved_cli)
+            .args(["delete", &name])
+            .output()
+            .await
+            .unwrap();
+        assert!(deleted.status.success(), "{deleted:?}");
+        assert!(!guest.exists());
+        let switch_id = uuid::Uuid::new_v4().to_string();
+        let response = fixture.switch(&switch_id).await.unwrap().unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            response.text().await.unwrap()
+        );
+        let outcome = fixture.outcome(&switch_id).await;
+        assert!(outcome.committed);
+        let successor = fixture.stored();
+        assert_eq!(successor.agent_provider.as_deref(), Some("api"));
+        assert!(successor
+            .acp_session_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("shim-")));
+        let sandbox = successor.sandbox_info.unwrap();
+        assert_eq!(sandbox.provider.as_deref(), Some("api"));
+        assert_eq!(sandbox.container_id.as_deref(), Some(name.as_str()));
+        assert!(successor.sandbox_cleanup.is_none());
+        let successor = successor.sandbox_pin.unwrap();
+        assert_ne!(successor, pin);
+        assert_eq!(successor.container_id, name);
+        assert_eq!(
+            successor.runtime.program,
+            fixture.binary_dir.join("container")
+        );
+        assert_eq!(successor.runtime.endpoint, pin.runtime.endpoint);
+        assert!(!guest_env()
+            .lines()
+            .any(|entry| entry == "CLAUDE_CODE_USE_VERTEX=1"));
+        assert_eq!(running(), "true");
+        assert!(!sentinel.exists());
+        assert_eq!(std::fs::read(backup).unwrap(), b"keep these bytes");
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_managed_provider_switch_keeps_the_old_container_until_it_is_saved() {
         if let Err(reason) = shim_ready() {
             eprintln!("skipping: {reason}");
@@ -527,7 +715,9 @@ mod managed_switch {
             (false, true, false),
             (false, false, true),
         ] {
-            let mut fixture = Fixture::start(true, fail).await;
+            let mut fixture = Fixture::start(Some(ContainerRuntimeName::Docker), fail).await;
+            let original_pin = fixture.stored().sandbox_pin.unwrap();
+            assert_eq!(original_pin.container_id, ORIGINAL_ID);
             let id = uuid::Uuid::new_v4().to_string();
             let mut switch = fixture.switch(&id);
             fixture.load_waiting(&mut switch).await;
@@ -542,10 +732,7 @@ mod managed_switch {
                 .await
                 .unwrap();
             assert_eq!(shell.status(), StatusCode::CONFLICT);
-            assert!(
-                fixture.container_exists("built-original")
-                    && fixture.container_exists("built-target")
-            );
+            assert!(fixture.container_exists(ORIGINAL_ID) && fixture.container_exists(TARGET_ID));
             assert_eq!(
                 fixture
                     .stored()
@@ -553,12 +740,12 @@ mod managed_switch {
                     .unwrap()
                     .container_id
                     .as_deref(),
-                Some("built-original")
+                Some(ORIGINAL_ID)
             );
             if cutoff {
                 fixture.kill_daemon().await;
                 assert!(switch.await.unwrap().is_err());
-                assert!(fixture.container_exists("built-original"));
+                assert!(fixture.container_exists(ORIGINAL_ID));
                 assert_eq!(fixture.stored().agent_provider.as_deref(), Some("vertex"));
                 fixture.serve().await;
                 let result = fixture.outcome(&id).await;
@@ -571,7 +758,7 @@ mod managed_switch {
                 // A new explicit operation can finish after recovery without reusing the
                 // interrupted attempt or leaving either predecessor container behind.
                 fixture.release();
-                std::fs::write(fixture.home.path().join("next-id"), "built-next").unwrap();
+                std::fs::write(fixture.home.path().join("next-id"), NEXT_ID).unwrap();
                 let retry = uuid::Uuid::new_v4().to_string();
                 let response = fixture.switch(&retry).await.unwrap().unwrap();
                 assert_eq!(
@@ -582,10 +769,9 @@ mod managed_switch {
                 );
                 assert_eq!(fixture.outcome(&id).await, result);
                 assert_eq!(fixture.outcome(&retry).await.state, Pending);
-                assert!(fixture.container_exists("built-next"));
+                assert!(fixture.container_exists(NEXT_ID));
                 assert!(
-                    !fixture.container_exists("built-original")
-                        && !fixture.container_exists("built-target")
+                    !fixture.container_exists(ORIGINAL_ID) && !fixture.container_exists(TARGET_ID)
                 );
             } else if disconnect {
                 // The switch outlives its request.
@@ -594,7 +780,7 @@ mod managed_switch {
                 fixture.release();
                 let saved = async {
                     while fixture.outcome(&id).await.state != Pending
-                        || fixture.container_exists("built-original")
+                        || fixture.container_exists(ORIGINAL_ID)
                     {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
@@ -602,7 +788,7 @@ mod managed_switch {
                 tokio::time::timeout(Duration::from_secs(20), saved)
                     .await
                     .expect("the switch was not saved after its client left");
-                assert!(fixture.container_exists("built-target"));
+                assert!(fixture.container_exists(TARGET_ID));
                 assert_eq!(fixture.stored().agent_provider.as_deref(), Some("api"));
             } else {
                 fixture.release();
@@ -615,9 +801,9 @@ mod managed_switch {
                     response.text().await.unwrap()
                 );
                 let (kept, removed, provider, state) = if fail {
-                    ("built-original", "built-target", "vertex", Failed)
+                    (ORIGINAL_ID, TARGET_ID, "vertex", Failed)
                 } else {
-                    ("built-target", "built-original", "api", Pending)
+                    (TARGET_ID, ORIGINAL_ID, "api", Pending)
                 };
                 assert!(fixture.container_exists(kept) && !fixture.container_exists(removed));
                 let stored = fixture.stored();
@@ -628,7 +814,24 @@ mod managed_switch {
                 assert_eq!(stored.agent_provider.as_deref(), Some(provider));
                 assert_eq!(fixture.outcome(&id).await.state, state);
             }
+            let stored = fixture.stored();
+            let retained = stored.sandbox_info.unwrap().container_id.unwrap();
+            let pin = stored.sandbox_pin.unwrap();
+            assert_eq!(pin.container_id, retained);
+            assert_eq!(pin.runtime.endpoint, original_pin.runtime.endpoint);
             fixture.stop().await;
+            assert_eq!(
+                std::fs::read_to_string(
+                    fixture
+                        .home
+                        .path()
+                        .join("resources")
+                        .join(retained)
+                        .join("running")
+                )
+                .unwrap(),
+                "false"
+            );
         }
     }
 }

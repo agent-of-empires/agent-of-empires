@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 use crate::time::Timestamp;
 
 use crate::git::GitWorktree;
+use crate::session::rename_transaction::RenameRefusal;
 use crate::session::worktree_edit::{
-    discard_sandbox_container_after_move, ensure_sandbox_container_released,
+    has_sandbox_container, release_sandbox_container, RecordedFound, SandboxReleaseRemoval,
 };
 use crate::session::Instance;
 
@@ -66,7 +67,15 @@ pub enum RelocateOutcome {
     /// dir, locked, cross-device, git error). `project_path` is untouched;
     /// the caller trashes in place and surfaces `reason`. Never blocks trash.
     Failed { reason: String },
+    /// The session has a sandbox container, which cannot follow the worktree: both stay, so a
+    /// restore gets both back.
+    KeptForContainer,
 }
+
+/// What a client shows for [`RelocateOutcome::KeptForContainer`].
+pub const KEPT_FOR_CONTAINER: &str =
+    "The worktree stays where it is, because the session's sandbox container uses it. A restore \
+     gets both back.";
 
 /// Result of attempting to move a worktree back out of the holding area.
 #[derive(Debug)]
@@ -174,19 +183,60 @@ fn is_sandboxed(inst: &Instance) -> bool {
     inst.sandbox_info.as_ref().is_some_and(|s| s.enabled)
 }
 
+fn has_container(inst: &Instance) -> crate::containers::error::Result<bool> {
+    if has_sandbox_container(&inst.id, is_sandboxed(inst), None)? {
+        return Ok(true);
+    }
+    let Some(pin) = &inst.sandbox_pin else {
+        return Ok(false);
+    };
+    if !is_sandboxed(inst) {
+        // A flag change is not evidence that the container recorded on this row is gone.
+        return Ok(true);
+    }
+    let (elsewhere, route) = pin.resolve();
+    let deadline = std::time::Instant::now() + crate::containers::RECORDED_STOP_BUDGET;
+    if pin.exact_container_exists_before(&route, deadline)? {
+        return Ok(true);
+    }
+    if elsewhere {
+        let name = crate::containers::DockerContainer::generate_name(&inst.id);
+        return route.exists_under_any_name_before(&name, deadline);
+    }
+    Ok(false)
+}
+
+/// What a client shows, whole, for a trashed session whose worktree did not move.
+fn not_moved(why: &str) -> String {
+    format!("Its worktree could not be moved and is still where it was. {why}")
+}
+
 /// Move a freshly-trashed session's managed worktree into the holding area and
 /// repoint `project_path`, capturing the original location in
-/// `pre_trash_project_path`. The caller MUST have stopped the live agent first
-/// (a running sandbox container holds the dir and the move fails EBUSY); this
-/// checks that gate and returns [`RelocateOutcome::Failed`] rather than
-/// blocking. Idempotent: a session that already carries
-/// `pre_trash_project_path` is [`RelocateOutcome::Skipped`].
+/// `pre_trash_project_path`. The caller MUST have stopped the live agent first.
+/// Idempotent: a session that already carries `pre_trash_project_path` is
+/// [`RelocateOutcome::Skipped`].
 pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
-    if !inst.is_trashed() || !is_managed_single_worktree(inst) {
+    relocate(inst, has_container)
+}
+
+fn relocate(
+    inst: &mut Instance,
+    has_container: impl FnOnce(&Instance) -> crate::containers::error::Result<bool>,
+) -> RelocateOutcome {
+    if !can_relocate(inst) {
         return RelocateOutcome::Skipped;
     }
-    if inst.pre_trash_project_path.is_some() {
-        return RelocateOutcome::Skipped;
+    relocate_eligible(inst, has_container)
+}
+
+fn can_relocate(inst: &Instance) -> bool {
+    if !inst.is_trashed()
+        || !is_managed_single_worktree(inst)
+        || inst.pre_trash_project_path.is_some()
+        || inst.sandbox_cleanup.is_some()
+    {
+        return false;
     }
     // A default branch's checkout is infrastructure: sibling tooling expects `<project>/main` to
     // stay where it is, so moving it into the holding area breaks that layout even though the move
@@ -198,37 +248,53 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
             path = %inst.project_path,
             "leaving a default branch's checkout in place instead of relocating it"
         );
-        return RelocateOutcome::Skipped;
+        return false;
     }
 
-    let current = PathBuf::from(&inst.project_path);
     // Moving the checkout would pull the directory out from under the other session.
-    if crate::session::deletion::paths_in_use_except(&[&inst.id]).covers(&current) {
+    if crate::session::deletion::paths_in_use_except(&[&inst.id])
+        .covers(Path::new(&inst.project_path))
+    {
         tracing::info!(
             target: "session.trash",
             session = %inst.id,
             path = %inst.project_path,
             "leaving a worktree in place that another session uses"
         );
-        return RelocateOutcome::Skipped;
+        return false;
+    }
+    true
+}
+
+fn relocate_eligible(
+    inst: &mut Instance,
+    has_container: impl FnOnce(&Instance) -> crate::containers::error::Result<bool>,
+) -> RelocateOutcome {
+    let current = PathBuf::from(&inst.project_path);
+    match has_container(inst) {
+        Ok(false) => {}
+        Ok(true) => return RelocateOutcome::KeptForContainer,
+        Err(error) => {
+            tracing::warn!(target: "session.trash", session = %inst.id, %error,
+                "could not check for a sandbox container before moving a trashed worktree");
+            return RelocateOutcome::Failed {
+                reason: not_moved("AoE could not check whether it has a sandbox container."),
+            };
+        }
     }
     let Some(target) = trash_holding_path(&current, &inst.id) else {
         return RelocateOutcome::Failed {
-            reason: format!("worktree path {} has no parent dir", current.display()),
+            reason: not_moved("The folder it is in cannot hold a trash folder."),
         };
     };
     if target.exists() {
         return RelocateOutcome::Failed {
-            reason: format!("trash holding path {} already exists", target.display()),
+            reason: not_moved(
+                "Its place in the .aoe-trash folder next to it is taken. Remove what is there, \
+                 restore the session and move it to the trash again.",
+            ),
         };
     }
-    if ensure_sandbox_container_released(&inst.id, is_sandboxed(inst)) {
-        return RelocateOutcome::Failed {
-            reason: "sandbox container still holds the worktree; stop the session first"
-                .to_string(),
-        };
-    }
-
     let main_repo = inst
         .worktree_info
         .as_ref()
@@ -237,28 +303,38 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
     let git = match GitWorktree::new(PathBuf::from(&main_repo)) {
         Ok(g) => g,
         Err(e) => {
+            tracing::warn!(target: "session.trash", session = %inst.id, %main_repo, error = %e,
+                "could not open the main repository of a trashed worktree");
             return RelocateOutcome::Failed {
-                reason: format!("open main repo {main_repo}: {e}"),
-            }
+                reason: not_moved("AoE could not open its main repository."),
+            };
         }
     };
     if let Some(parent) = target.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::warn!(target: "session.trash", session = %inst.id, parent = %parent.display(),
+                error = %e, "could not create the trash folder");
             return RelocateOutcome::Failed {
-                reason: format!("create {}: {e}", parent.display()),
+                reason: not_moved(
+                    "AoE could not create the .aoe-trash folder next to it. Check that you can \
+                     write there.",
+                ),
             };
         }
     }
     let warning = match git.move_worktree(&current, &target) {
         Ok(moved) => moved.into_warning(),
         Err(e) => {
+            tracing::warn!(target: "session.trash", session = %inst.id, error = %e,
+                "git could not move a trashed worktree");
             return RelocateOutcome::Failed {
-                reason: format!("git worktree move: {e}"),
-            }
+                reason: not_moved("Git could not move it, and the AoE log has the cause."),
+            };
         }
     };
 
-    discard_sandbox_container_after_move(&inst.id, is_sandboxed(inst));
+    // `has_container` found none, on the recorded endpoint too.
+    inst.forget_sandbox_pin();
     inst.pre_trash_project_path = Some(inst.project_path.clone());
     inst.project_path = target.to_string_lossy().into_owned();
     tracing::info!(
@@ -295,8 +371,23 @@ fn holding_matches_registered_worktree(inst: &Instance, holding: &Path, original
     !entries
         .iter()
         .any(|entry| current.as_ref() == Some(&entry.path))
-        && entries.iter().any(|entry| {
-            entry.path == holding && entry.branch.as_deref() == Some(info.branch.as_str())
+        && entries
+            .iter()
+            .any(|entry| entry.path == holding && is_session_checkout(inst, entry))
+}
+
+/// Whether a registered worktree is still the session's checkout: on its branch, or the directory
+/// recorded when it was trashed, whatever branch is checked out there now.
+fn is_session_checkout(inst: &Instance, entry: &crate::git::WorktreeEntry) -> bool {
+    let on_branch = inst
+        .worktree_info
+        .as_ref()
+        .is_some_and(|info| entry.branch.as_deref() == Some(info.branch.as_str()));
+    on_branch
+        || inst.checkout_identity.is_some_and(|recorded| {
+            crate::session::AnchoredDir::open_traversal(&entry.path)
+                .and_then(|directory| directory.directory_identity())
+                .is_ok_and(|actual| actual == recorded)
         })
 }
 
@@ -318,7 +409,7 @@ pub fn trashed_worktree_location_is_verified(inst: &Instance) -> bool {
     };
     entries
         .iter()
-        .any(|entry| entry.path == path && entry.branch.as_deref() == Some(info.branch.as_str()))
+        .any(|entry| entry.path == path && is_session_checkout(inst, entry))
 }
 
 pub fn trashed_worktree_paths_are_missing(inst: &Instance) -> bool {
@@ -377,21 +468,56 @@ pub fn recover_trashed_worktree_move(inst: &mut Instance) -> Option<RelocateOutc
     })
 }
 
-/// Stop the sandbox before moving its managed worktree into the holding area.
-/// Caller holds identity then lifecycle, owns the durable Trash reservation,
-/// and supplies the source profile. Ownership is rechecked after container stop.
-/// Blocking: container stop and git movement must run off the UI/async thread.
-pub fn prepare_trashed_worktree(inst: &mut Instance) -> RelocateOutcome {
-    if let Err(error) =
-        crate::session::worktree_edit::stop_sandbox_container(&inst.id, is_sandboxed(inst))
-    {
-        tracing::warn!(
-            target: "session.trash",
-            session = %inst.id,
-            "stopping sandbox container before trash relocation failed: {error}"
-        );
+/// What a client shows when the sandbox container of a trashed session did not stop.
+pub const STOP_FAILED: &str =
+    "AoE could not stop the session's sandbox container, so it may still \
+                               run. Check its container runtime.";
+
+/// A warning saved by Trash or an unresolved Structured Stop, independent of the checkout.
+pub fn retained_stop_warning(inst: &Instance) -> Option<&'static str> {
+    (inst.sandbox_stop_failed || inst.sandbox_cleanup.is_some()).then_some(STOP_FAILED)
+}
+
+/// Stop, but retain, the sandbox container of a trashed session. `Err` is for the user.
+pub fn stop_trashed_sandbox(inst: &Instance) -> Result<(), &'static str> {
+    stop_and_find(inst, false).map(drop)
+}
+
+fn stop_and_find(inst: &Instance, find: bool) -> Result<RecordedFound, &'static str> {
+    // A previous Structured Stop owns the cleanup. Do not retry by name or settle its record.
+    if inst.sandbox_cleanup.is_some() {
+        return Err(STOP_FAILED);
     }
-    relocate_worktree_to_trash(inst)
+    crate::session::worktree_edit::stop_sandbox_container_finding(
+        &inst.id,
+        is_sandboxed(inst),
+        inst.sandbox_pin.as_ref(),
+        find,
+    )
+    .map_err(|error| {
+        tracing::warn!(target: "session.trash", session = %inst.id,
+            "stopping the sandbox container of a trashed session failed: {error}");
+        STOP_FAILED
+    })
+}
+
+/// Stop the sandbox even if no worktree move is needed. A stop warning is independent of
+/// relocation so it can also be reported after recovering a move that already landed.
+/// Caller holds identity then lifecycle, owns the durable Trash reservation,
+/// and supplies the source profile. Blocking: do not call on an async or UI thread.
+pub fn prepare_trashed_worktree(inst: &mut Instance) -> Result<RelocateOutcome, &'static str> {
+    let relocate = can_relocate(inst);
+    let recorded = stop_and_find(inst, relocate)?;
+    if !relocate {
+        return Ok(RelocateOutcome::Skipped);
+    }
+    // Use what the recorded endpoint answered during Stop, not a second search.
+    Ok(relocate_eligible(inst, |inst| {
+        if !is_sandboxed(inst) {
+            return Ok(inst.sandbox_pin.is_some());
+        }
+        Ok(has_sandbox_container(&inst.id, true, None)? || recorded?)
+    }))
 }
 
 #[cfg(test)]
@@ -407,6 +533,8 @@ fn prepare_trashed_worktree_with(
 pub struct TrashRelocation {
     pub new_project_path: String,
     pub pre_trash_project_path: Option<String>,
+    /// The moved row still records a container endpoint.
+    pub holds_sandbox_pin: bool,
 }
 
 /// Undo a trash relocation that landed after the row had already been
@@ -428,6 +556,12 @@ pub fn undo_raced_relocation(live: &Instance, relocation: &TrashRelocation) -> R
     restore_worktree_location(&mut tmp)
 }
 
+/// A restore cannot remove the container, so it does not offer to.
+const HELD_IN_TRASH: &str =
+    "The session's sandbox container is in the way of moving its worktree back, so the session \
+     stays in the trash. Remove the container with your container runtime, then restore the \
+     session again. That deletes the files the session wrote outside its mounted folders";
+
 /// Move a trashed session's worktree back to its pre-trash location and clear
 /// `pre_trash_project_path`. Strict: if the original path is now occupied, the
 /// session stays trashed and the caller surfaces the failure, rather than
@@ -444,12 +578,31 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         inst.pre_trash_project_path = None;
         return RestoreOutcome::NoChange;
     }
-    if ensure_sandbox_container_released(&inst.id, is_sandboxed(inst)) {
-        return RestoreOutcome::Failed {
-            reason: "sandbox container still holds the worktree; stop the session first"
-                .to_string(),
-        };
-    }
+    // Only a worktree moved without a container gets here, unless one appeared since.
+    let released = match release_sandbox_container(
+        &inst.id,
+        is_sandboxed(inst),
+        inst.sandbox_pin.as_ref(),
+        &current,
+        false,
+        &mut SandboxReleaseRemoval::default(),
+    ) {
+        Ok(released) => released,
+        Err(RenameRefusal::ContainerRemovalRequired(_)) => {
+            return RestoreOutcome::Failed {
+                reason: HELD_IN_TRASH.into(),
+            }
+        }
+        Err(
+            RenameRefusal::SandboxUnreachable(reason)
+            | RenameRefusal::ContainerLeaveRequired(reason),
+        ) => return RestoreOutcome::Failed { reason },
+        Err(_) => {
+            return RestoreOutcome::Failed {
+                reason: "sandbox container still holds the worktree; stop the session first".into(),
+            }
+        }
+    };
     if original.exists() {
         return RestoreOutcome::Failed {
             reason: format!(
@@ -466,20 +619,31 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
     let git = match GitWorktree::new(PathBuf::from(&main_repo)) {
         Ok(g) => g,
         Err(e) => {
+            tracing::warn!(target: "session.trash", session = %inst.id, %main_repo, error = %e,
+                "could not open the main repository of a trashed worktree");
             return RestoreOutcome::Failed {
-                reason: format!("open main repo {main_repo}: {e}"),
-            }
+                reason: "AoE could not open its main repository, so the session stays in the trash"
+                    .into(),
+            };
         }
     };
     let warning = match git.move_worktree(&current, &original) {
         Ok(moved) => moved.into_warning(),
         Err(e) => {
+            tracing::warn!(target: "session.trash", session = %inst.id, error = %e,
+                "git could not move a trashed worktree back");
             return RestoreOutcome::Failed {
-                reason: format!("git worktree move: {e}"),
-            }
+                reason: if released.still_holds(&e.to_string()).is_some() {
+                    HELD_IN_TRASH
+                } else {
+                    "Git could not move it, so the session stays in the trash. The AoE log has \
+                     the cause"
+                }
+                .into(),
+            };
         }
     };
-    discard_sandbox_container_after_move(&inst.id, is_sandboxed(inst));
+    released.moved();
     inst.project_path = original.to_string_lossy().into_owned();
     inst.pre_trash_project_path = None;
     tracing::info!(
@@ -592,6 +756,9 @@ fn plan_trashed_reconcile_cached(
         if holding_matches_registered_worktree(inst, &holding, &original) {
             return ReconcilePlan::PointAtHolding { holding, original };
         }
+        if inst.sandbox_cleanup.is_some() {
+            return ReconcilePlan::Nothing;
+        }
         // Terminal state for a relocation that can never succeed.
         if is_stranded_checkout(&current) {
             tracing::warn!(
@@ -611,6 +778,10 @@ fn plan_trashed_reconcile_cached(
         // A pane that survived a failed Trash teardown must not lose its checkout. A pending
         // transition is left to the lifecycle guard in `reconcile_trashed_transition`.
         if !inst.has_pending_trash() && has_live_owned_pane(inst) {
+            return ReconcilePlan::Nothing;
+        }
+        // Stays for its container, see [`RelocateOutcome::KeptForContainer`].
+        if !inst.has_pending_trash() && has_container(inst).unwrap_or(true) {
             return ReconcilePlan::Nothing;
         }
         return ReconcilePlan::Relocate;
@@ -670,7 +841,7 @@ pub fn reconcile_trashed_location(inst: &mut Instance) -> bool {
                 );
                 false
             }
-            RelocateOutcome::Skipped => false,
+            RelocateOutcome::Skipped | RelocateOutcome::KeptForContainer => false,
         },
         ReconcilePlan::PointAtHolding { holding, original } => {
             inst.project_path = holding.to_string_lossy().into_owned();
@@ -702,7 +873,7 @@ pub fn reconcile_trashed_location(inst: &mut Instance) -> bool {
 /// Returns the rows whose durable record changed. Rows that need nothing are
 /// decided from the recorded paths and the filesystem, so a profile whose
 /// trash is already consistent takes no lock, spawns no git, and writes
-/// nothing; the one libgit2 open the default-branch check needs is shared
+/// nothing (a sandboxed worktree still in place costs a container probe); the one libgit2 open the default-branch check needs is shared
 /// across every row in a repo. The rows that do need work are
 /// reserved in one [`crate::session::Storage::update`] per batch, do their
 /// blocking filesystem work outside the storage lock, and commit in a second,
@@ -846,6 +1017,7 @@ fn reconcile_trashed_batch(
             let relocation = TrashRelocation {
                 new_project_path: durable.project_path.clone(),
                 pre_trash_project_path: durable.pre_trash_project_path.clone(),
+                holds_sandbox_pin: durable.sandbox_pin.is_some(),
             };
             match crate::session::claim::commit_trash_relocation(
                 instances,
@@ -911,6 +1083,8 @@ pub fn reconcile_trashed_transition(
             Instance::LIFECYCLE_RESERVATION_TTL,
             Timestamp::now(),
         )?;
+        // Saved by this write, ahead of the move.
+        stored.record_checkout_identity();
         Ok((generation, stored.clone()))
     })?;
 
@@ -918,6 +1092,7 @@ pub fn reconcile_trashed_transition(
     let relocation = TrashRelocation {
         new_project_path: durable.project_path.clone(),
         pre_trash_project_path: durable.pre_trash_project_path.clone(),
+        holds_sandbox_pin: durable.sandbox_pin.is_some(),
     };
     store.update(|instances, _groups| {
         if changed {
@@ -940,6 +1115,9 @@ pub fn reconcile_trashed_transition(
         Ok(())
     })?;
     durable.lifecycle_reservation = None;
+    if changed && durable.pre_trash_project_path.is_some() && !relocation.holds_sandbox_pin {
+        durable.forget_sandbox_pin();
+    }
     *inst = durable;
     Ok(changed)
 }
@@ -992,6 +1170,7 @@ pub fn expired_trashed_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::containers::DockerContainer;
 
     fn trashed_days_ago(days: i64) -> Instance {
         let mut inst = Instance::new("s", "/tmp/x");
@@ -1411,6 +1590,38 @@ mod tests {
         }
     }
 
+    /// The Daemon start does not move the worktree of a session that has a container.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_container_keeps_its_worktree_out_of_the_reconcile() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            crate::test_require::skip_or_fail("git not available");
+            return;
+        }
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let _tmux = no_tmux_server();
+        let (tmp, mut inst) = real_worktree_instance();
+        let (_path, containers) =
+            crate::session::test_support::container_files_runtime(tmp.path(), ":");
+        let name = DockerContainer::generate_name(&inst.id);
+        inst.sandbox_info = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true, "image": "fixture", "container_name": name,
+            }))
+            .unwrap(),
+        );
+        inst.trash();
+        std::fs::write(containers.join(&name), "false").unwrap();
+        assert_eq!(plan_trashed_reconcile(&inst), ReconcilePlan::Nothing);
+        std::fs::remove_file(containers.join(&name)).unwrap();
+        assert_eq!(plan_trashed_reconcile(&inst), ReconcilePlan::Relocate);
+    }
+
     /// A pane that goes live after the scan but before the batch reserves the row must keep its
     /// checkout: the reservation hides the pending-Trash guard from the plan.
     #[test]
@@ -1593,6 +1804,403 @@ mod tests {
             generations(&stored),
             "a consistent profile is left untouched"
         );
+    }
+
+    /// A row trashed by an earlier version has no record of its checkout.
+    #[test]
+    #[serial_test::serial]
+    fn the_daemon_start_records_the_checkout_before_it_moves_it() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        let _tmux = no_tmux_server();
+        let (_tmp, mut inst) = real_worktree_instance();
+        inst.trash();
+        inst.checkout_identity = None;
+        inst.source_profile = "default".into();
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(reconcile_trashed_transition(&storage, &mut inst).unwrap());
+        assert!(storage.load().unwrap()[0].checkout_identity.is_some());
+    }
+
+    fn sandboxed_trashed_instance() -> (tempfile::TempDir, Instance) {
+        let (tmp, mut inst) = real_worktree_instance();
+        inst.sandbox_info = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true, "image": "fixture", "container_name": "fixture",
+            }))
+            .unwrap(),
+        );
+        inst.trash();
+        (tmp, inst)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn trash_stops_a_renamed_pinned_guest_on_the_configured_endpoint() {
+        use crate::session::test_support::{
+            container_files_runtime, fake_sandbox_pin, isolate_app_dir, write_script,
+        };
+
+        let _app = isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        let _tmux = no_tmux_server();
+        let endpoint = "unix:///run/trash-renamed-guest-test.sock";
+        let id = "a".repeat(64);
+        for (present, ignore_stop, relocatable) in [
+            (true, false, true),
+            (true, true, true),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let case =
+                format!("present={present}, ignore_stop={ignore_stop}, relocatable={relocatable}");
+            let (tmp, mut inst) = sandboxed_trashed_instance();
+            let original = inst.project_path.clone();
+            if !relocatable {
+                inst.worktree_info = None;
+            }
+            // Neither the old name nor an AoE aside exists on the configured endpoint.
+            let (path, _) = container_files_runtime(&tmp.path().join("configured"), ":");
+            let _path = path
+                .and_set("DOCKER_HOST", endpoint)
+                .and_unset(&["DOCKER_CONTEXT"]);
+            let (mut pin, _) = fake_sandbox_pin(tmp.path(), &id, 0, "");
+            pin.runtime.endpoint = endpoint.into();
+            pin.runtime.routing = vec![
+                ("DOCKER_HOST".into(), Some(endpoint.into())),
+                ("DOCKER_CONTEXT".into(), None),
+            ];
+            // The saved client can see the renamed guest by exact ID. Model both the old
+            // presence-only probe and the stateful Stop so the test catches false success.
+            write_script(
+                &pin.runtime.program,
+                &format!(
+                    r#"[ "$DOCKER_HOST" = '{endpoint}' ] && [ -z "$DOCKER_CONTEXT" ] || exit 64
+case "$1" in --host={endpoint}) shift ;; esac
+missing() {{ echo 'Error response from daemon: No such container: {id}' >&2; exit 1; }}
+case "$*" in
+    'container inspect {id}')
+        [ -f renamed ] || missing
+        printf '[{{"Id":"{id}","Name":"/renamed","State":{{"Running":%s}}}}]\n' "$(cat renamed)" ;;
+    'container inspect -f {{{{.Id}}}}|{{{{json .State.Running}}}} {id}')
+        [ -f renamed ] || missing
+        printf '%s|%s\n' '{id}' "$(cat renamed)" ;;
+    'stop -t 5 {id}')
+        [ -f renamed ] || missing
+        [ ! -f ignore-stop ] || exit 0
+        printf false > renamed ;;
+    *) exit 64 ;;
+esac"#,
+                ),
+            );
+            let renamed = tmp.path().join("renamed");
+            if present {
+                std::fs::write(&renamed, "true").unwrap();
+            }
+            if ignore_stop {
+                std::fs::write(tmp.path().join("ignore-stop"), "").unwrap();
+            }
+            let sandbox = inst.sandbox_info.as_mut().unwrap();
+            sandbox.container_id = Some(id.clone());
+            sandbox.container_name = DockerContainer::generate_name(&inst.id);
+            inst.sandbox_pin = Some(pin.clone());
+            assert!(!pin.is_elsewhere(), "{case}: same endpoint");
+
+            let outcome = prepare_trashed_worktree(&mut inst);
+            match (present, ignore_stop, relocatable) {
+                (_, true, _) => assert_eq!(outcome.unwrap_err(), STOP_FAILED, "{case}"),
+                (true, false, true) => assert!(
+                    matches!(outcome, Ok(RelocateOutcome::KeptForContainer)),
+                    "{case}: {outcome:?}"
+                ),
+                (true, false, false) => assert!(
+                    matches!(outcome, Ok(RelocateOutcome::Skipped)),
+                    "{case}: {outcome:?}"
+                ),
+                (false, false, _) => assert!(
+                    matches!(outcome, Ok(RelocateOutcome::Relocated { .. })),
+                    "{case}: {outcome:?}"
+                ),
+            }
+            if present {
+                assert_eq!(
+                    std::fs::read_to_string(renamed).unwrap(),
+                    ignore_stop.to_string(),
+                    "{case}: the renamed guest was not stopped and verified"
+                );
+                assert_eq!(inst.sandbox_pin, Some(pin), "{case}: retains custody");
+                assert_eq!(inst.project_path, original, "{case}");
+            } else {
+                assert!(inst.sandbox_pin.is_none(), "{case}: confirmed absent");
+                assert!(!Path::new(&original).exists(), "{case}: moved checkout");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn trash_checks_a_persisted_pre_store_podman_pin_by_exact_id() {
+        use crate::session::test_support::{isolate_app_dir, path_prepended, write_script};
+        use crate::session::{ContainerRuntimeName, Storage};
+
+        let _app = isolate_app_dir();
+        let _tmux = no_tmux_server();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = ContainerRuntimeName::Podman;
+        })
+        .unwrap();
+        let (tmp, mut inst) = sandboxed_trashed_instance();
+        let checkout = inst.project_path.clone();
+        let name = DockerContainer::generate_name(&inst.id);
+        let id = "a".repeat(64);
+        let other_id = "b".repeat(64);
+        let _path = path_prepended(tmp.path());
+        write_script(
+            &tmp.path().join("podman"),
+            &format!(
+                r#"cd '{}'
+case "$*" in
+    'info --format {{{{json .Host.ServiceIsRemote}}}}') echo false ;;
+    'ps -a '*) ;;
+    'container inspect {name}'|'container inspect -f {{{{.State.Running}}}} {name}')
+        printf 'Error: no container with name or ID "%s" found: no such container\n' '{name}' >&2
+        exit 125 ;;
+    '--remote=false container inspect -f {{{{.ID}}}}|{{{{json .State.Running}}}} {id}'|'--remote=false container inspect {id}')
+        if [ ! -f renamed ]; then
+            printf 'Error: no container with name or ID "%s" found: no such container\n' '{id}' >&2
+            exit 125
+        fi
+        case "$4" in
+            -f) printf '%s|false\n' "$(cat renamed)" ;;
+            *) printf '[{{"Id":"%s","Name":"/renamed","State":{{"Running":false}},"Mounts":[]}}]\n' "$(cat renamed)" ;;
+        esac ;;
+    *) exit 64 ;;
+esac"#,
+                tmp.path().display(),
+            ),
+        );
+        let runtime = crate::containers::RuntimeExecutionSnapshot::capture(
+            &crate::containers::get_container_runtime(),
+        )
+        .unwrap();
+        assert_eq!(runtime.endpoint, "local://podman");
+        let sandbox = inst.sandbox_info.as_mut().unwrap();
+        sandbox.container_id = Some(id.clone());
+        sandbox.container_name = name;
+        // Pre-store rows do not have a persisted `store` field.
+        inst.sandbox_pin = Some(
+            serde_json::from_value(serde_json::json!({"runtime": runtime, "container_id": id}))
+                .unwrap(),
+        );
+        let storage = Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+        let mut inst = storage.load().unwrap().remove(0);
+        let pin = inst.sandbox_pin.clone().unwrap();
+        assert!(!pin.is_elsewhere());
+        assert!(!pin.supports_cleanup_retry());
+
+        let guest = tmp.path().join("renamed");
+        std::fs::write(&guest, &id).unwrap();
+        let outcome = prepare_trashed_worktree(&mut inst).unwrap();
+        assert!(matches!(outcome, RelocateOutcome::KeptForContainer));
+        assert_eq!(inst.project_path, checkout);
+        assert_eq!(inst.sandbox_pin.as_ref(), Some(&pin));
+
+        std::fs::write(&guest, other_id).unwrap();
+        assert_eq!(
+            prepare_trashed_worktree(&mut inst).unwrap_err(),
+            STOP_FAILED
+        );
+        std::fs::remove_file(&guest).unwrap();
+        assert_eq!(
+            prepare_trashed_worktree(&mut inst).unwrap_err(),
+            STOP_FAILED
+        );
+        // Startup relocation, which only checks existence, must likewise preserve custody.
+        assert!(matches!(
+            relocate_worktree_to_trash(&mut inst),
+            RelocateOutcome::Failed { .. }
+        ));
+        assert_eq!(inst.project_path, checkout);
+        assert_eq!(inst.sandbox_pin, Some(pin));
+    }
+
+    /// The configured runtime has no container; the endpoint the pin records may.
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn a_container_on_the_pinned_endpoint_keeps_the_checkout() {
+        use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        let _tmux = no_tmux_server();
+        // (whether the pinned container runs, `None` for no container; the endpoint fails)
+        let cases = [
+            (None, false),
+            (Some(false), false),
+            (Some(true), false),
+            (None, true),
+        ];
+        for ((running, fails), reconcile) in cases
+            .into_iter()
+            .flat_map(|case| [(case, false), (case, true)])
+        {
+            let label = format!("running={running:?} fails={fails} reconcile={reconcile}");
+            let (tmp, mut inst) = sandboxed_trashed_instance();
+            let original = inst.project_path.clone();
+            let name = DockerContainer::generate_name(&inst.id);
+            // Its PATH guard drops at once, so only the pin reaches it.
+            let (_, pinned) = container_files_runtime(&tmp.path().join("pinned"), ":");
+            let (_ambient, _) = container_files_runtime(&tmp.path().join("ambient"), ":");
+            let (mut pin, _) =
+                fake_sandbox_pin(tmp.path(), &name, i32::from(fails), "permission denied");
+            if !fails {
+                pin.runtime.program = tmp.path().join("pinned/runtime-bin/docker");
+            }
+            if let Some(running) = running {
+                std::fs::write(pinned.join(&name), running.to_string()).unwrap();
+            }
+            inst.sandbox_pin = Some(pin);
+
+            if reconcile {
+                reconcile_trashed_location(&mut inst);
+            } else {
+                let outcome = prepare_trashed_worktree(&mut inst);
+                assert_eq!(outcome.is_err(), fails, "{label}: {outcome:?}");
+                if running.is_some() {
+                    let state = std::fs::read_to_string(pinned.join(&name)).unwrap();
+                    assert_eq!(state, "false", "{label}: stopped through the pin");
+                }
+            }
+            assert_eq!(
+                inst.sandbox_pin.is_some(),
+                running.is_some() || fails,
+                "{label}: the pin goes only with a move"
+            );
+            assert_eq!(
+                inst.project_path == original,
+                running.is_some() || fails,
+                "{label}"
+            );
+        }
+    }
+
+    /// The move landed before the row said so, and the recorded endpoint cannot be asked.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_checkout_already_in_trash_keeps_the_pin_of_an_unavailable_endpoint() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        let _tmux = no_tmux_server();
+        for startup in [true, false] {
+            let (tmp, mut inst) = sandboxed_trashed_instance();
+            let original = PathBuf::from(&inst.project_path);
+            let holding = trash_holding_path(&original, &inst.id).unwrap();
+            std::fs::create_dir_all(holding.parent().unwrap()).unwrap();
+            let info = inst.worktree_info.as_ref().unwrap();
+            GitWorktree::new(PathBuf::from(&info.main_repo_path))
+                .unwrap()
+                .move_worktree(&original, &holding)
+                .unwrap();
+            let name = DockerContainer::generate_name(&inst.id);
+            let (pin, _) = crate::session::test_support::fake_sandbox_pin(
+                tmp.path(),
+                &name,
+                1,
+                "permission denied",
+            );
+            inst.sandbox_pin = Some(pin.clone());
+            inst.source_profile = "default".into();
+            let storage = crate::session::Storage::new_unwatched("default").unwrap();
+            storage
+                .update(|rows, _| {
+                    *rows = vec![inst.clone()];
+                    Ok(())
+                })
+                .unwrap();
+
+            if startup {
+                assert_eq!(reconcile_trashed_profile("default").unwrap().len(), 1);
+            } else {
+                assert!(reconcile_trashed_transition(&storage, &mut inst).unwrap());
+                assert_eq!(inst.sandbox_pin.as_ref(), Some(&pin));
+            }
+
+            let row = storage.load().unwrap().remove(0);
+            assert_eq!(PathBuf::from(&row.project_path), holding);
+            assert_eq!(row.sandbox_pin, Some(pin), "startup={startup}");
+        }
+    }
+
+    /// An interrupted Trash, then another branch in the same checkout.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_branch_switch_does_not_lose_an_interrupted_trash() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        let _tmux = no_tmux_server();
+        for (moved, sandboxed) in [(false, true), (true, true), (false, false), (true, false)] {
+            let (tmp, mut inst) = sandboxed_trashed_instance();
+            if !sandboxed {
+                inst.sandbox_info = None;
+            }
+            let (_path, _containers) =
+                crate::session::test_support::container_files_runtime(tmp.path(), ":");
+            let original = PathBuf::from(&inst.project_path);
+            let mut checkout = original.clone();
+            if moved {
+                checkout = trash_holding_path(&original, &inst.id).unwrap();
+                std::fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+                let info = inst.worktree_info.as_ref().unwrap();
+                GitWorktree::new(PathBuf::from(&info.main_repo_path))
+                    .unwrap()
+                    .move_worktree(&original, &checkout)
+                    .unwrap();
+            }
+            let switched = std::process::Command::new("git")
+                .args(["checkout", "-qb", "elsewhere"])
+                .current_dir(&checkout)
+                .status()
+                .unwrap();
+            assert!(switched.success());
+
+            assert_eq!(
+                recover_trashed_worktree_move(&mut inst).is_some(),
+                moved,
+                "moved={moved}"
+            );
+            assert_eq!(PathBuf::from(&inst.project_path), checkout);
+            assert!(
+                trashed_worktree_location_is_verified(&inst),
+                "moved={moved}"
+            );
+        }
     }
 
     #[test]
@@ -1814,6 +2422,7 @@ mod tests {
         let reloc = TrashRelocation {
             new_project_path: inst.project_path.clone(),
             pre_trash_project_path: inst.pre_trash_project_path.clone(),
+            holds_sandbox_pin: false,
         };
 
         let mut live = inst.clone();

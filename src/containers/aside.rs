@@ -14,14 +14,14 @@ pub(crate) enum Aside {
     /// Set aside by a switch away from the agent this identity names, which no label of its own
     /// says. Only a launch of that agent takes it back.
     BuiltFor(String),
-    /// Never runs again: its mounts predate a store move, or nothing says which agent it was
-    /// built for. It is kept only until a new container is up.
+    /// Never runs again: its mounts predate a move of the store or worktree or an attached repo,
+    /// or nothing says which agent it was built for. It is kept only until a new one is up.
     Retired,
 }
 
 impl Aside {
     /// Outside [`super::SANDBOX_NAME_PREFIX`], so a listing by that prefix leaves them out.
-    fn name(&self, container: &str) -> String {
+    pub(super) fn name(&self, container: &str) -> String {
         use sha2::{Digest, Sha256};
         match self {
             Self::Replaced => format!("old-{container}"),
@@ -106,12 +106,43 @@ const NOT_CHECKED: &str =
     "AoE could not check that the new sandbox container runs. AoE kept the old container and its \
      files. Run `aoe logs` for the cause";
 
-fn two_containers(container: &str, asides: &[String]) -> DockerError {
+pub(super) fn two_containers(container: &str, asides: &[String]) -> DockerError {
     DockerError::ContainerKept(format!(
         "An earlier start left this session with more than one sandbox container, and AoE cannot \
          tell which one you need, so it kept them all: {container}, {}. Remove the ones you do \
          not need, then try again",
         asides.join(", ")
+    ))
+}
+
+const REMOVAL_LOSS: &str = "That deletes the files the session wrote outside its mounted \
+                            folders, including anything installed in the container.";
+
+/// The refusal of a runtime that cannot keep the container while its mounts change.
+fn cannot_keep(runtime: &ContainerRuntime) -> DockerError {
+    DockerError::ContainerRemovalRequired(format!(
+        "{} cannot keep this session's sandbox container while the session's folders change, so \
+         AoE left the folders as they are. To go on, AoE has to stop and remove the container. \
+         {REMOVAL_LOSS}",
+        runtime.base.name,
+    ))
+}
+
+/// [`two_containers`] for a change to the session's folders.
+fn cannot_keep_several() -> DockerError {
+    DockerError::ContainerRemovalRequired(format!(
+        "An earlier start left this session with more than one sandbox container, so AoE left \
+         the session's folders as they are. To go on, AoE has to stop and remove these \
+         containers. {REMOVAL_LOSS}"
+    ))
+}
+
+/// The question before a change to the session's folders, whatever the runtime can keep.
+pub(crate) fn needs_new_container() -> DockerError {
+    DockerError::ContainerRemovalRequired(format!(
+        "This change gives the session different folders, and its sandbox container cannot \
+         follow. Nothing has changed yet. If you go on, AoE stops the container, and the session \
+         gets a new one when it next starts. {REMOVAL_LOSS}"
     ))
 }
 
@@ -121,7 +152,7 @@ impl DockerContainer {
     }
 
     /// Whether the session has a container under any of its names.
-    pub(crate) fn exists_under_any_name(&self) -> Result<bool> {
+    pub fn exists_under_any_name(&self) -> Result<bool> {
         Ok(self.exists()? || !self.asides()?.is_empty())
     }
 
@@ -177,6 +208,90 @@ impl DockerContainer {
             self.yields_to_agent(identity)?;
         }
         Ok(())
+    }
+
+    /// Asks before a change to the session's folders, which costs the session its container.
+    /// `Ok` says whether that one has to be deleted at once, because it cannot be set aside
+    /// until a new one runs.
+    pub fn agree_to_new_mounts(&self, agreed: bool) -> Result<bool> {
+        let present = self.exists()?;
+        let asides = self.asides()?;
+        let retired = Aside::Retired.name(&self.name);
+        // A retired one is lost already.
+        if !agreed && (present || asides.iter().any(|aside| *aside != retired)) {
+            return Err(needs_new_container());
+        }
+        let containers = usize::from(present) + asides.len();
+        Ok(agreed
+            && containers > 0
+            && (containers > 1
+                || !self.runtime.supports_rename()
+                || self.runtime.shares_folders_with_a_vm()))
+    }
+
+    /// Refuses a change to the session's folders when the container cannot be kept.
+    fn ensure_mounts_can_change(&self) -> Result<()> {
+        if !self.exists()? {
+            return Ok(());
+        }
+        if !self.runtime.supports_rename() {
+            return Err(cannot_keep(&self.runtime));
+        }
+        if !self.asides()?.is_empty() {
+            return Err(cannot_keep_several());
+        }
+        Ok(())
+    }
+
+    /// Sets the stopped container aside for a change to the session's folders, after which it
+    /// must not run again. `false` when there is none, also because `remove` asked to delete it.
+    /// The runtime refuses to delete one that came up meanwhile. Records successful removal
+    /// even when a later cleanup fails.
+    pub(crate) fn set_aside_for_new_mounts(
+        &mut self,
+        remove: bool,
+        removed: &mut bool,
+    ) -> Result<bool> {
+        if remove {
+            return match self.remove_every_name_recording(false, removed) {
+                Teardown::Failed(error) => Err(error),
+                Teardown::Removed | Teardown::AlreadyGone => Ok(false),
+            };
+        }
+        self.recover_aside(None)?;
+        if !self.exists()? {
+            return Ok(false);
+        }
+        self.ensure_mounts_can_change()?;
+        self.set_aside(&Aside::Retired)?;
+        Ok(true)
+    }
+
+    /// Undoes [`Self::set_aside_for_new_mounts`] when the folders did not change after all.
+    pub(crate) fn restore_after_failed_change(&self) -> Result<()> {
+        if self.exists()? {
+            return Ok(());
+        }
+        self.take_back(&Aside::Retired)
+    }
+
+    /// What to do when moving the session's folder itself failed with `error` because the engine
+    /// still shares it. Docker Desktop does so for a stopped container, until the container is
+    /// removed.
+    pub fn still_holds_folder(&self, error: &str) -> Option<String> {
+        let held = ["Permission denied", "resource busy"]
+            .iter()
+            .any(|cause| error.contains(cause));
+        (held
+            && self.runtime.shares_folders_with_a_vm()
+            && self.exists_under_any_name().unwrap_or(false))
+        .then(|| {
+            format!(
+                "The session's folder could not be moved, probably because its stopped sandbox \
+                 container still holds it. AoE kept both. To go on, AoE has to stop and remove \
+                 the container. {REMOVAL_LOSS}"
+            )
+        })
     }
 
     /// Puts the containers in order at the start of a launch, whatever an earlier one left.
@@ -335,9 +450,9 @@ impl DockerContainer {
         }
     }
 
-    /// [`Self::set_aside`] for a store move: whatever container the session has must not run on
-    /// its old mounts again. A failure of the runtime comes back as it is, since the migration
-    /// tells one that cannot answer from a local fault.
+    /// [`Self::set_aside`] once the mounts are outdated: whatever container the session has must
+    /// not run on its old mounts again. A failure of the runtime comes back as it is, since a
+    /// store migration tells one that cannot answer from a local fault.
     pub(crate) fn retire(&mut self) -> Result<()> {
         if self.exists()? {
             if !self.runtime.supports_rename() {
@@ -402,7 +517,7 @@ impl DockerContainer {
                 "keeping the replaced container: the new one is not seen running");
             return;
         }
-        if let Err(error) = self.remove_asides(true) {
+        if let Err(error) = self.remove_asides(true, &mut false) {
             tracing::warn!(target: "containers.runtime", name = %self.name, %error,
                 "could not remove the replaced container; the next launch tries again");
             return;
@@ -424,33 +539,38 @@ impl DockerContainer {
             return Ok(());
         }
         if session_gone {
-            return self.remove_asides(true).map(|_| ());
+            return self.remove_asides(true, &mut false);
         }
         self.restore_aside()
     }
 
-    /// Whether there was one to remove.
-    fn remove_asides(&self, force: bool) -> Result<bool> {
-        let mut removed = false;
+    fn remove_asides(&self, force: bool, removed: &mut bool) -> Result<()> {
         for aside in self.asides()? {
             match self.runtime.remove(&aside, force) {
-                Ok(()) => removed = true,
+                Ok(()) => *removed = true,
                 Err(DockerError::ContainerNotFound(_)) => {}
                 Err(error) => return Err(error),
             }
         }
-        Ok(removed)
+        Ok(())
     }
 
     /// Removes the container and any it replaced.
     pub(super) fn remove_every_name(&self, force: bool) -> Teardown {
-        let removed = super::classify_removal(self.remove(force));
-        if matches!(removed, Teardown::Failed(_)) {
-            return removed;
-        }
-        match self.remove_asides(force) {
-            Ok(true) => Teardown::Removed,
-            Ok(false) => removed,
+        self.remove_every_name_recording(force, &mut false)
+    }
+
+    fn remove_every_name_recording(&self, force: bool, removed: &mut bool) -> Teardown {
+        let mut removed_here = match super::classify_removal(self.remove(force)) {
+            Teardown::Removed => true,
+            Teardown::AlreadyGone => false,
+            failure @ Teardown::Failed(_) => return failure,
+        };
+        let cleanup = self.remove_asides(force, &mut removed_here);
+        *removed |= removed_here;
+        match cleanup {
+            Ok(()) if removed_here => Teardown::Removed,
+            Ok(()) => Teardown::AlreadyGone,
             Err(error) => Teardown::Failed(error),
         }
     }

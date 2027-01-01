@@ -31,6 +31,7 @@ import {
 import type { SessionResponse } from "../../lib/types";
 import { triageMenuShape, triageStateOf } from "../../lib/sidebarSort";
 import { MENU_ITEM } from "../../lib/surfaces";
+import { sandboxCleanupGuidance } from "../../lib/sandboxCleanup";
 import type { BulkTriageBuckets } from "../../lib/sidebarBulk";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
 import { recordLinkLabel, sessionRecordLinks } from "../../lib/pluginUi";
@@ -116,6 +117,7 @@ export interface SingleRowActions {
   openOwnWindow?: (sessionId: string) => void;
   stop: (sessionId: string) => void;
   start: (sessionId: string) => void;
+  retrySandboxCleanup?: (sessionId: string) => void;
   recreateContainer: (sessionId: string) => void;
   mcpServers?: (sessionId: string) => void;
   notify: (preset: NotifyPreset) => void;
@@ -461,6 +463,22 @@ export function SingleRowMenuItems({
         [
           item("stop", { label: "Stop", testId: "sidebar-context-menu-stop", glyph: icon(CircleStop) }),
           item("start", { label: "Start", testId: "sidebar-context-menu-start", glyph: icon(Play) }),
+          ...model.pendingSandboxCleanup.map((s) => {
+            if (!s.sandbox_cleanup || (write && a.retrySandboxCleanup && t.retrySandboxCleanup.includes(s)))
+              return null;
+            const guidance = sandboxCleanupGuidance(s.sandbox_cleanup, true);
+            return (
+              <p key={`sandbox-cleanup:${s.id}`} className="px-3 py-1 font-sans text-meta text-text-secondary">
+                {model.sessionCount > 1 && <span className="font-mono">{s.title}: </span>}
+                {guidance}
+              </p>
+            );
+          }),
+          item("retrySandboxCleanup", {
+            label: "Retry sandbox cleanup",
+            testId: "sidebar-context-menu-retry-sandbox-cleanup",
+            glyph: icon(Container),
+          }),
           item(
             "switchView",
             {

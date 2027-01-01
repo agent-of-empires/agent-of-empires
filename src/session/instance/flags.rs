@@ -405,16 +405,47 @@ impl Instance {
             self.failed_purge = None;
             self.trash_lifecycle_id = Some(Uuid::new_v4().to_string());
         }
+        self.record_checkout_identity();
+    }
+
+    /// Fills `checkout_identity` while the worktree is provably where the row says it is.
+    pub(crate) fn record_checkout_identity(&mut self) {
+        if self.worktree_info.is_none()
+            || self.checkout_identity.is_some()
+            || self.pre_trash_project_path.is_some()
+        {
+            return;
+        }
+        let path = std::path::Path::new(&self.project_path);
+        // A holding directory means the move already happened, and this path is something else.
+        if super::super::trash::trash_holding_path(path, &self.id).is_some_and(|held| held.exists())
+        {
+            return;
+        }
+        self.checkout_identity = crate::session::AnchoredDir::open_traversal(path)
+            .and_then(|directory| directory.directory_identity())
+            .ok();
+    }
+
+    /// Drops the record of a container on an endpoint the user agreed to leave behind.
+    pub fn forget_sandbox_pin(&mut self) {
+        self.sandbox_pin = None;
+        if let Some(sandbox) = self.sandbox_info.as_mut() {
+            sandbox.container_id = None;
+            sandbox.container_workdir = None;
+        }
     }
 
     /// Restore a trashed session back to its prior bucket (active or
     /// archived, depending on the preserved sibling flags). Idempotent.
     pub fn untrash(&mut self) {
         if self.trashed_at.take().is_some() {
+            self.sandbox_stop_failed = false;
             self.restart_unused_count();
         }
         self.failed_purge = None;
         self.trash_lifecycle_id = None;
+        self.checkout_identity = None;
     }
 
     /// Match a durable trash lifecycle independently of clock resolution.

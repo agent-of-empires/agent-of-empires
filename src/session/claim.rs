@@ -115,6 +115,11 @@ pub fn commit_trash_relocation(
     }
     row.project_path = relocation.new_project_path.clone();
     row.pre_trash_project_path = relocation.pre_trash_project_path.clone();
+    // A move made after its endpoint said there is no container leaves no pin. One recovered
+    // from disk was asked nothing, so it keeps the pin for Restore and Purge.
+    if row.pre_trash_project_path.is_some() && !relocation.holds_sandbox_pin {
+        row.forget_sandbox_pin();
+    }
     row.release_lifecycle_reservation_if_owned(LifecycleOperation::Trash, generation);
     RelocationCommit::Persisted
 }
@@ -135,6 +140,7 @@ mod tests {
         crate::session::trash::TrashRelocation {
             new_project_path: "/tmp/.aoe-trash/session".to_string(),
             pre_trash_project_path: Some("/tmp/worktree".to_string()),
+            holds_sandbox_pin: false,
         }
     }
 
@@ -185,6 +191,9 @@ mod tests {
                 now,
             )
             .unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        row.sandbox_pin =
+            Some(crate::session::test_support::fake_sandbox_pin(runtime.path(), "c1", 0, "").0);
         let mut instances = vec![row];
 
         assert_eq!(
@@ -197,6 +206,7 @@ mod tests {
             RelocationCommit::Persisted,
         );
         assert_eq!(instances[0].project_path, "/tmp/.aoe-trash/session");
+        assert_eq!(instances[0].sandbox_pin, None);
         assert_eq!(instances[0].lifecycle_reservation, None);
     }
 

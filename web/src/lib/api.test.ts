@@ -592,7 +592,41 @@ const requestCases: RequestCase[] = [
     () => api.restoreSession("s1"),
     { respond: runtimeJson(session), result: { session, cursor } },
   ],
-  ["POST /api/sessions/s1/stop", () => api.stopSession("s1"), { respond: json(session), result: session }],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSession("s1"),
+    { respond: runtimeJson(session), result: { ok: true, session, cursor } },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSession("s1"),
+    {
+      respond: json({ error: "sandbox_cleanup_pending", message: "Cleanup is pending." }, 409),
+      result: { ok: false, status: 409, code: "sandbox_cleanup_pending", message: "Cleanup is pending." },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSession("s1"),
+    {
+      respond: new Response("{}", { status: 409, headers: { "AoE-Error-Code": "acp_worker_retirement_pending" } }),
+      result: { ok: false, status: 409, code: "acp_worker_retirement_pending" },
+    },
+  ],
+  [
+    "POST /api/sessions/a%2Fb/sandbox-cleanup/retry",
+    () => api.retrySandboxCleanup("a/b", "opaque-attempt"),
+    { body: { attempt_id: "opaque-attempt" }, respond: new Response(null, { status: 204 }), result: { ok: true } },
+  ],
+  [
+    "POST /api/sessions/s1/sandbox-cleanup/retry",
+    () => api.retrySandboxCleanup("s1", "previous-attempt"),
+    {
+      body: { attempt_id: "previous-attempt" },
+      respond: json({ error: "lifecycle_superseded" }, 409),
+      result: { ok: false, status: 409, code: "lifecycle_superseded" },
+    },
+  ],
   [
     "POST /api/sessions/s1/start",
     () => api.startSession("s1"),

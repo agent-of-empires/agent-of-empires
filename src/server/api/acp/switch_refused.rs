@@ -193,12 +193,22 @@ impl SwitchRefused {
         Self::coded(left, code, format!("{why} {state}, then {again}."))
     }
 
+    pub(super) fn sandbox_cleanup(
+        left: Left<'_>,
+        blocked: crate::session::SandboxCleanupBlocked,
+    ) -> Self {
+        Self::coded(left, blocked.code(), blocked.to_string())
+    }
+
     /// The answer to an error that has one of its own, wherever in a switch it comes up.
     pub(super) fn typed(id: &str, left: Left<'_>, error: &anyhow::Error) -> Option<Self> {
         use crate::session::{
             BeforeStartHookError, SandboxLoginRequired, SandboxLoginUnsupported, StartBlocked,
         };
         let (why, again) = left.why();
+        if let Some(blocked) = error.downcast_ref::<crate::session::SandboxCleanupBlocked>() {
+            return Some(Self::sandbox_cleanup(left, *blocked));
+        }
         if let Some(blocked) = error.downcast_ref::<StartBlocked>() {
             return Some(Self::blocked(left, *blocked));
         }
@@ -363,6 +373,7 @@ impl SwitchRefused {
         let provider = what == "provider";
         let why = match error {
             Blocked(blocked) => return Self::blocked(left, *blocked),
+            SandboxCleanupBlocked(blocked) => return Self::sandbox_cleanup(left, *blocked),
             SandboxRequired(required) => {
                 return Self::sandbox_policy(id, left, &(*required).into())
             }

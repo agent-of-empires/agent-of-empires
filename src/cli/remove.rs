@@ -19,7 +19,8 @@ pub struct RemoveArgs {
     /// With --purge, delete the worktree directory (default: keep it).
     ///
     /// Without --purge, trashing moves a managed worktree into a sibling
-    /// `.aoe-trash` folder, unless another session uses it.
+    /// `.aoe-trash` folder, unless the session has a sandbox container or another
+    /// session uses the worktree.
     #[arg(long = "delete-worktree")]
     delete_worktree: bool,
 
@@ -140,16 +141,20 @@ pub async fn run(profile: &str, args: RemoveArgs) -> Result<()> {
 /// Teardown failure is an error; worktree relocation problems only warn.
 fn trash_result(relocation: TrashRelocationOutcome, title: &str) -> Result<()> {
     match relocation {
-        TrashRelocationOutcome::TeardownFailed { reason } => anyhow::bail!(
-            "Session {title} trashed, but resources retained because tmux teardown failed: {reason}"
-        ),
+        TrashRelocationOutcome::TeardownFailed { reason } => {
+            anyhow::bail!("{title} is in the trash. {reason}")
+        }
         TrashRelocationOutcome::Relocated {
             warning: Some(warning),
         } => eprintln!("  Warning: {warning}"),
         TrashRelocationOutcome::Failed { reason } => {
-            eprintln!("  Note: left worktree in place ({reason}).")
+            eprintln!("  Note: {title} is in the trash. {reason}")
         }
-        TrashRelocationOutcome::Relocated { warning: None } | TrashRelocationOutcome::Skipped => {}
+        TrashRelocationOutcome::Skipped {
+            reason: Some(reason),
+        } => println!("  {reason}"),
+        TrashRelocationOutcome::Relocated { warning: None }
+        | TrashRelocationOutcome::Skipped { reason: None } => {}
     }
     Ok(())
 }
@@ -231,7 +236,7 @@ mod tests {
     #[test]
     fn trash_result_fails_only_on_teardown_failure() {
         let outcomes = [
-            (TrashRelocationOutcome::Skipped, false),
+            (TrashRelocationOutcome::Skipped { reason: None }, false),
             (TrashRelocationOutcome::Relocated { warning: None }, false),
             (
                 TrashRelocationOutcome::Relocated {

@@ -35,6 +35,7 @@ list_env() {
     printf ']'
 }
 printf '%s\n' "$*" >> "$root/calls"
+case "$0:$1" in */docker:--host=*) shift ;; esac
 case "$0:$1" in
     */container:system) exit 0 ;;
     */container:logs) find_resource "$2"; exit ;;
@@ -86,6 +87,13 @@ case "$1" in
         done
         find_resource "$1" || exit 1
         shift
+        # Apple exec wraps argv to get the guest's PATH without interpolating arguments.
+        case "$0:$1" in
+            */container:/bin/sh)
+                if [ "${2-}" = -c ] && [ "${3-}" = 'exec "$@"' ] && [ "${4-}" = sh ]; then
+                    shift 4
+                fi ;;
+        esac
         case "$1" in
             claude-agent-acp|*/claude-agent-acp) shift; exec "$root/provider-adapter" "$resource" "$@" ;;
             sh|bash|/bin/sh|/bin/bash)
@@ -99,6 +107,7 @@ case "$1" in
     run)
         shift
         name= workdir= generation= agent= fingerprint= providers= switch=
+        unset shared
         : > "$root/run-env"
         : > "$root/run-args"
         # What `containers.conf` adds, which no argument asks for.
@@ -119,6 +128,7 @@ case "$1" in
                         com.agent-of-empires.agent-tool=*) agent=${2#*=} ;;
                         com.agent-of-empires.mount-fingerprint=*) fingerprint=${2#*=} ;;
                         com.agent-of-empires.provider-inputs=*) providers=${2#*=} ;;
+                        com.agent-of-empires.shared-credential-mounts=*) shared=${2#*=} ;;
                         com.agent-of-empires.workspace-root=*) wsroot=${2#*=} ;;
                         com.agent-of-empires.switch=*) switch=${2#*=} ;;
                     esac
@@ -144,6 +154,7 @@ case "$1" in
         printf '%s' "$agent" > "$resource/agent"
         printf '%s' "$fingerprint" > "$resource/fingerprint"
         printf '%s' "$providers" > "$resource/providers"
+        if [ -n "${shared+x}" ]; then printf '%s' "$shared" > "$resource/shared"; fi
         if [ -n "$switch" ]; then printf '%s' "$switch" > "$resource/switch"; fi
         mv "$root/run-env" "$resource/env"
         if [ -e "$root/unseen-mounts" ]; then cp "$root/unseen-mounts" "$resource/mounts"; fi
@@ -169,6 +180,7 @@ case "$1" in
         else
             case "$4" in
                 '{{.Id}}') printf '%s\n' "$id" ;;
+                '{{.Id}}|{{json .State.Running}}') printf '%s|%s\n' "$id" "$(cat "$resource/running")" ;;
                 '{{.State.Running}}') cat "$resource/running" ;;
                 '{{.State.StartedAt}}')
                     if [ -e "$resource/never-started" ]; then
@@ -179,6 +191,12 @@ case "$1" in
                 '{{.Config.WorkingDir}}') cat "$resource/workdir" ;;
                 *sandbox-store-generation*) cat "$resource/generation" ;;
                 *agent-tool*) cat "$resource/agent" ;;
+                '{{.Id}}|{{json (index .Config.Labels "com.agent-of-empires.switch")}}')
+                    if [ -e "$resource/switch" ]; then
+                        printf '%s|"%s"\n' "$id" "$(cat "$resource/switch")"
+                    else
+                        printf '%s|null\n' "$id"
+                    fi ;;
                 *empires.switch*) cat "$resource/switch" 2>/dev/null || true ;;
                 *mount-fingerprint*) cat "$resource/fingerprint" ;;
                 *shared-credential-mounts*) cat "$resource/shared" 2>/dev/null || true ;;

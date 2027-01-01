@@ -315,6 +315,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::stop_session).layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/{id}/sandbox-cleanup/retry",
+            post(api::sessions::retry_sandbox_cleanup).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/{id}/stop-terminal",
             post(api::stop_terminal_session).layer(read_only.clone()),
         )

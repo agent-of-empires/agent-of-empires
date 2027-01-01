@@ -3876,6 +3876,12 @@ impl HomeView {
             .and_then(|id| self.get_instance(id))
             .is_some_and(|inst| inst.is_trashed());
 
+        let cleanup_guidance = self
+            .selected_session
+            .as_deref()
+            .filter(|_| !live_send_active && !selected_trashed)
+            .and_then(|id| self.sandbox_cleanup_guidance(id));
+
         let selected_stopped = !live_send_active
             && !selected_archived
             && !selected_trashed
@@ -3906,14 +3912,22 @@ impl HomeView {
         // Keep the capture worker pointed at whatever pane this view shows, and tuned to
         // the live-send cadence, before any refresh reads it. Done once here so the
         // creating / no-selection / archived / stopped paths also retarget or idle it.
-        let desired =
-            if selected_archived || selected_trashed || selected_stopped || selected_structured {
-                None
-            } else {
-                self.displayed_pane_tmux_name()
-            };
+        let desired = if cleanup_guidance.is_some()
+            || selected_archived
+            || selected_trashed
+            || selected_stopped
+            || selected_structured
+        {
+            None
+        } else {
+            self.displayed_pane_tmux_name()
+        };
         self.sync_preview_capture_worker(desired);
-        let passive = if selected_archived || selected_trashed || selected_stopped {
+        let passive = if cleanup_guidance.is_some()
+            || selected_archived
+            || selected_trashed
+            || selected_stopped
+        {
             None
         } else {
             split.as_ref().and_then(|_| self.split_passive_tmux_name())
@@ -3926,7 +3940,8 @@ impl HomeView {
             && !selected_archived
             && !selected_trashed
             && !selected_stopped
-            && !selected_structured;
+            && !selected_structured
+            && cleanup_guidance.is_none();
         let fleet_exclude = if selected_owns_sync {
             self.selected_session.clone()
         } else {
@@ -3934,6 +3949,22 @@ impl HomeView {
         };
         let fleet_inner = split.as_ref().map_or(inner, |rects| rects.agent);
         self.reconcile_passive_fleet(fleet_inner, compact, show_info, fleet_exclude.as_deref());
+
+        if let Some(guidance) = cleanup_guidance {
+            render_placeholder(
+                frame,
+                inner,
+                theme,
+                Placeholder {
+                    heading: "Stopped · Sandbox cleanup required",
+                    body: guidance.into(),
+                    inst: None,
+                    hint: None,
+                    wrap: true,
+                },
+            );
+            return;
+        }
 
         if selected_archived {
             self.render_archived_preview(frame, inner, theme);

@@ -123,7 +123,13 @@ async fn refuse_if_stored_row_shelved(
         Ok(Some(stored)) => stored
             .ensure_startable()
             .err()
-            .map(crate::server::api::start_blocked_response),
+            .map(crate::server::api::start_blocked_response)
+            .or_else(|| {
+                stored
+                    .require_sandbox_cleanup_resolved()
+                    .err()
+                    .map(super::sandbox_cleanup_blocked_response)
+            }),
         Err(resp) => Some(resp),
     }
 }
@@ -180,6 +186,9 @@ pub async fn spawn_acp(
     }
     if let Err(blocked) = instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
+    }
+    if let Err(blocked) = instance.require_sandbox_cleanup_resolved() {
+        return super::sandbox_cleanup_blocked_response(blocked);
     }
     if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
         return refused;
@@ -476,6 +485,9 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     if let Err(blocked) = preflight_instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
     }
+    if let Err(blocked) = preflight_instance.require_sandbox_cleanup_resolved() {
+        return super::sandbox_cleanup_blocked_response(blocked);
+    }
     if let Some(refused) = crate::server::api::refuse_host_launch(preflight_instance.is_sandboxed())
     {
         return refused;
@@ -559,6 +571,9 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     }
     if let Err(blocked) = instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
+    }
+    if let Err(blocked) = instance.require_sandbox_cleanup_resolved() {
+        return super::sandbox_cleanup_blocked_response(blocked);
     }
     if !instance.launch_is_finalized() {
         return (
@@ -666,6 +681,9 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     }
     if let Err(blocked) = instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
+    }
+    if let Err(blocked) = instance.require_sandbox_cleanup_resolved() {
+        return super::sandbox_cleanup_blocked_response(blocked);
     }
     if !instance.launch_is_finalized() {
         return (
@@ -1355,6 +1373,9 @@ fn ensure_switchable(instance: &crate::session::Instance, what: &str) -> Result<
     instance
         .ensure_startable()
         .map_err(|blocked| SwitchRefused::blocked(left, blocked))?;
+    instance
+        .require_sandbox_cleanup_resolved()
+        .map_err(|blocked| SwitchRefused::sandbox_cleanup(left, blocked))?;
     ensure_sandbox_policy(instance, what)?;
     if !instance.launch_is_finalized() {
         return Err(SwitchRefused::new(
@@ -1381,21 +1402,26 @@ async fn ensure_stored_row_startable(
     instance: &crate::session::Instance,
     left: Left<'_>,
 ) -> Result<(), SwitchRefused> {
-    crate::server::api::load_persisted_instance(state, &instance.source_profile, &instance.id)
-        .await
-        .map_err(|_| {
-            SwitchRefused::failed(
-                &instance.id,
-                left,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "read its session data",
-                "loading the stored session failed, as logged just before",
-            )
-        })?
-        .ok_or_else(SwitchRefused::gone)?
+    let stored =
+        crate::server::api::load_persisted_instance(state, &instance.source_profile, &instance.id)
+            .await
+            .map_err(|_| {
+                SwitchRefused::failed(
+                    &instance.id,
+                    left,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "read its session data",
+                    "loading the stored session failed, as logged just before",
+                )
+            })?
+            .ok_or_else(SwitchRefused::gone)?;
+    stored
         .ensure_startable()
-        .map_err(|blocked| SwitchRefused::blocked(left, blocked))
+        .map_err(|blocked| SwitchRefused::blocked(left, blocked))?;
+    stored
+        .require_sandbox_cleanup_resolved()
+        .map_err(|blocked| SwitchRefused::sandbox_cleanup(left, blocked))
 }
 
 /// Validate a switch target before the current worker is torn down, returning
@@ -1933,6 +1959,7 @@ impl BeforeSwitch {
                 | SessionGone(_)
                 | UnknownSession(_)
                 | Blocked(_)
+                | SandboxCleanupBlocked(_)
                 | AlreadyRunning(_)
                 | RestartInProgress(_)
                 | PurgeInProgress(_)

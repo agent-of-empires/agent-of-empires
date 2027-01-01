@@ -2067,6 +2067,10 @@ selection. `drop_failed` removes the row only after a forced failure for the sam
 selection; it retains worktree files. Restore or a new lifecycle generation
 invalidates the failure marker.
 
+## POST /api/sessions/{id}/restore
+
+Restore a trashed session and move its worktree back. It takes no body. A restore never removes a container. If the runtime the session's container was built on does not answer while the worktree has to move back, the restore goes on, and the `warning` says where the container was left. The outcome is `restored`, with a `warning` when there is one, or `already_restored`.
+
 ## POST /api/sessions/{id}/trash
 
 Move a session to Trash. Optional JSON fields:
@@ -2077,9 +2081,17 @@ Move a session to Trash. Optional JSON fields:
 | `expected_generation` | omitted | Require the selected session's `lifecycle_generation`; a mismatch returns `409 lifecycle_superseded` without mutation. |
 | `expected_profile` | omitted | Require the selected profile as well as the generation; a mismatch returns `409 lifecycle_superseded` without mutation. |
 
-Repeating a completed request for an already-trashed session succeeds without
-repeating teardown or relocation. A fresh lifecycle reservation returns
-`409 lifecycle_locked` rather than acknowledging an unfinished transition.
+The worktree of a session that has a sandbox container stays where it is, and the
+container is kept. The relocation outcome is then `skipped` with a `reason` to
+show. The `reason` of a `failed` or `teardown_failed` outcome is also text to
+show: it says where the worktree is and, when the terminals could not be stopped,
+that the container is still there.
+
+Repeating a completed request for an already-trashed session does not repeat
+terminal teardown or folder relocation. AoE can recheck the sandbox Stop, but
+retains the warning if it still cannot confirm cleanup, even when there is no
+worktree to move. A fresh lifecycle reservation returns `409 lifecycle_locked`
+rather than acknowledging an unfinished transition.
 Generation preconditions are checked before the already-trashed state.
 Restore and Purge return `409 trash_incomplete` while a Trash outcome remains
 unconfirmed. Retry `POST /api/sessions/{id}/trash`, or use `aoe rm <id>`, before
@@ -2132,6 +2144,10 @@ End the link between two sessions, from either side. It only narrows reach, so i
 
 Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitted fields are left unchanged. For a tied worktree, `rename_branch: true` also renames the branch to match the title. See [Worktree naming](guides/worktrees.md#naming).
 
+While [sandbox cleanup](#explicit-structured-worker-stop) is unresolved, an edit that would change the profile or checkout location returns `409 sandbox_cleanup_pending` or `409 sandbox_cleanup_recovery_required`. Resolve cleanup before trying the move again.
+
+When the edit moves the folder of a session that has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`. Repeat the request with `remove_container: true` to go on: the next start creates a new container, and what the old one holds outside its mounts is lost.
+
 If a prompt submission or another operation holds the Session, the Daemon
 allows up to 250 ms to retry admission without holding the Profile namespace
 between attempts. If the Session is only saving a prompt's receipt, the edit
@@ -2141,6 +2157,20 @@ waits for that save first. If the Session stays busy, it returns `409` with
 When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
 
 A successful response includes the published Session, its runtime cursor headers, and `outcome.warnings`. For a CLI request `outcome.cli` records `old_title` and `title`. It includes `new_branch` if the request renamed the branch and `new_path` only if the request moved the directory. Use the published Session's `project_path` for the recorded path, including when the Daemon recovers a checkout moved outside AoE. Do not retry after an unconfirmed response without inspecting the Session and checkout.
+
+## PATCH /api/sessions/{id}/worktree-name
+
+Move the folder of a worktree that is not tied to the session name to `name`; `rename_branch: true` also renames the branch. When the session has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`, as for `PATCH /api/sessions/{id}`: repeat the request with `remove_container: true` to go on, and what the container holds outside its mounts is lost.
+
+## POST /api/sessions/{id}/projects
+
+Add `project` to a session; `attach_existing_branch: true` accepts a branch that already exists there. When the change restarts a session that has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`. Repeat the request with `remove_container: true` to go on: the next start creates a new container, and what the old one holds outside its mounts is lost. If a container was removed and AoE then cannot confirm the result, the answer is `503` with `AoE-Error-Code: outcome_unconfirmed`, and the `message` names that loss. A refused attachment whose checkout was recovered keeps `400 attach_project_refused`; its `message` also names any confirmed container loss, without local checkout paths for remote clients.
+
+These three routes answer `409` with `AoE-Error-Code: container_leave_required`, and change nothing, while the runtime the session's container was built on does not answer. The `message` says that AoE cannot stop the container, that going on loses the session the files it wrote outside its mounted folders, and that a container that still runs can keep changing the session's folder. Repeat the request with `leave_container: true` to go on: the container is left there, AoE forgets it, and the result's warnings say so.
+
+`leave_container` never removes a container, and `remove_container` never skips an unreachable runtime. If the runtime answers again and still has the container, a request with `leave_container` gets `409 container_removal_required` even when it also sets `remove_container`: to agree, send `remove_container` without `leave_container`. One change can ask both questions, for two containers; send both fields when the leave question follows the removal one.
+
+A runtime that answers still refuses a running or replaced container. One that answers with an error instead of the container's state, or denies permission, gives `409` with `AoE-Error-Code: sandbox_unreachable` on the first three routes and `worktree_restore_failed` on restore, which no consent skips.
 
 ## PATCH /api/sessions/{id}/diff-base
 
@@ -2186,7 +2216,15 @@ generation, even when `expected_generation` is omitted.
 
 ## Explicit structured worker stop
 
-`DELETE /api/sessions/:id/acp` is a durable user stop, not a daemon detach. It commits the native stopped/dormant generation before retiring the captured original worker and returns `204` only after retirement is proven. Generic `POST /api/sessions/:id/stop` uses the same structured-worker stop boundary.
+`DELETE /api/sessions/:id/acp` is a durable user stop, not a daemon detach. It commits the native stopped/dormant generation before retiring the captured original worker and returns `204` only after retirement and sandbox stop are confirmed. Generic `POST /api/sessions/:id/stop` uses the same boundary. Unproven worker retirement still answers its existing retirement error. If sandbox stop cannot be confirmed after retirement, the Session stays Stopped and cannot start until the cleanup is resolved.
+
+The Session response includes optional `sandbox_cleanup: {status, attempt_id}`. `status` is `retryable` when AoE can retry against the saved runtime and exact container, or `manual` when it cannot. The Stop response is `409 sandbox_cleanup_pending` or `409 sandbox_cleanup_recovery_required`, respectively. The manual case asks the operator to recover the original runtime or container and does not offer a fallback action.
+
+`POST /api/sessions/:id/sandbox-cleanup/retry` takes `{ "attempt_id": "…" }` from the Session response. It returns `204` after confirming that the saved container stopped or is absent on its recorded route. It does not stop another worker, rerun hooks, remove containers or start the Session. A stale attempt is refused without sending Stop; a runtime failure keeps the record for another retry.
+
+Apple Container can use its saved runtime for the initial Stop. If AoE cannot confirm that Stop, the session needs manual recovery. Retry cannot target a container by name alone.
+
+Trash keeps the worktree in place while sandbox cleanup is unresolved. After Restore, use the new attempt ID from the Session response. Retry remains available only if the saved checkout and container binding are unchanged.
 
 Admitted stop work survives HTTP cancellation; its committed native fence survives daemon reconstruction. Automatic reconciliation does not resume a committed stop. A later explicit spawn, start, restart, backend/provider switch or accepted prompt proves original retirement before consuming only its observed stop generation and token; a newer stop wins. A `no_revive` prompt cannot clear the stop.
 

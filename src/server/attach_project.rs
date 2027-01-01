@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::session::attach_project::{
-    AttachMetadataUnconfirmed, AttachOutcome, AttachPrimaryRecovered,
+    AttachMetadataUnconfirmed, AttachMoveFailed, AttachOutcome, AttachPrimaryRecovered,
     AttachPrimaryRecoveryRequired, AttachRefusedWithRetainedPaths, AttachReplanRefused,
     AttachRollbackIncomplete, AttachRolledBack, ExistingBranch,
 };
@@ -27,11 +27,20 @@ pub(crate) enum WorkerOutcome {
 pub(crate) enum AttachError {
     NotFound,
     Refused(crate::daemon::ApiErrorCode),
-    Unconfirmed,
+    Unconfirmed {
+        /// A confirmed container removal, safe to show any client.
+        loss: Option<String>,
+        /// Where to inspect an unrecovered checkout. Names host paths.
+        recovery: Option<String>,
+    },
     /// A turn is in flight.
     TurnInFlight,
     /// `sandbox.required` refuses the restart, or the global config could not be read.
     SandboxPolicy(anyhow::Error),
+    /// The attach costs the session its container, which it did not agree to; says why.
+    ContainerRemovalRequired(String),
+    SandboxUnreachable(String),
+    ContainerLeaveRequired(String),
     /// Validation, git, or persistence failure from the session-domain half.
     Rejected(anyhow::Error),
 }
@@ -41,7 +50,10 @@ impl std::fmt::Display for AttachError {
         match self {
             AttachError::NotFound => write!(f, "session not found"),
             AttachError::Refused(code) => f.write_str(code.as_str()),
-            AttachError::Unconfirmed => f.write_str("attachment outcome unconfirmed"),
+            AttachError::ContainerRemovalRequired(reason)
+            | AttachError::SandboxUnreachable(reason)
+            | AttachError::ContainerLeaveRequired(reason) => f.write_str(reason),
+            AttachError::Unconfirmed { .. } => write!(f, "attachment outcome unconfirmed"),
             AttachError::TurnInFlight => write!(
                 f,
                 "the agent is mid-turn; wait for it to finish or cancel the turn, \
@@ -52,14 +64,26 @@ impl std::fmt::Display for AttachError {
     }
 }
 
+/// An attach that failed after removing the session's container.
+#[derive(Debug, thiserror::Error)]
+#[error("{shown}")]
+pub(crate) struct ContainerLost {
+    shown: String,
+    /// The loss alone, with no path of this host, so any client may read it.
+    pub(crate) notice: String,
+}
+
 /// Attach `repo_path` to session `id`, stopping and starting it around the
-/// conversion when the conversion moves it.
+/// conversion when the conversion moves it. A session that has a sandbox container
+/// loses it then, which `remove_container` agrees to.
 pub(crate) async fn attach_project(
     state: &Arc<AppState>,
     id: &str,
     repo_path: &Path,
     on_existing: ExistingBranch,
     strict: bool,
+    remove_container: bool,
+    leave_container: bool,
 ) -> Result<(AttachOutcome, WorkerOutcome), AttachError> {
     let Some(_submission) = state
         .session_service
@@ -101,9 +125,9 @@ pub(crate) async fn attach_project(
     // workers or touching git; attach_planned repeats it under lifecycle exclusion.
     let plan_id = id.to_owned();
     let repo = repo_path.to_path_buf();
-    let (instance, plan, restarts, original_identity) =
+    let (instance, plan, restarts, original_identity, remove_container, left_behind) =
         run_blocking(state, &profile, id, move |storage| {
-            let instance = storage
+            let mut instance = storage
                 .load()?
                 .into_iter()
                 .find(|row| row.id == plan_id)
@@ -120,6 +144,19 @@ pub(crate) async fn attach_project(
             plan.check_placement_filesystems()?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
+            let left_behind = if leave_container && restarts {
+                crate::session::worktree_edit::leave_unreachable_pin(&mut instance)?
+            } else {
+                None
+            };
+            // Before anything is stopped.
+            let remove_container = restarts
+                && instance.is_sandboxed()
+                && crate::session::worktree_edit::agree_to_new_mounts(
+                    &plan_id,
+                    instance.sandbox_pin.as_ref(),
+                    remove_container,
+                )?;
             let original_identity = if restarts {
                 Some(
                     crate::session::AnchoredDir::open_traversal(Path::new(&instance.project_path))?
@@ -128,14 +165,38 @@ pub(crate) async fn attach_project(
             } else {
                 None
             };
-            Ok((instance, plan, restarts, original_identity))
+            Ok((
+                instance,
+                plan,
+                restarts,
+                original_identity,
+                remove_container,
+                left_behind,
+            ))
         })
         .await
         .map_err(|error| {
+            use crate::containers::error::DockerError;
             if error.is::<crate::session::SessionGone>() {
-                AttachError::NotFound
-            } else {
-                AttachError::Rejected(error)
+                return AttachError::NotFound;
+            }
+            if let Some(
+                crate::session::rename_transaction::RenameRefusal::ContainerRemovalRequired(reason),
+            ) = error.downcast_ref()
+            {
+                return AttachError::ContainerRemovalRequired(reason.clone());
+            }
+            match error.downcast_ref() {
+                Some(DockerError::ContainerRemovalRequired(reason)) => {
+                    AttachError::ContainerRemovalRequired(reason.clone())
+                }
+                Some(DockerError::PinnedUnreachable(reason)) => {
+                    AttachError::ContainerLeaveRequired(reason.clone())
+                }
+                Some(DockerError::PinnedRefused(reason)) => {
+                    AttachError::SandboxUnreachable(reason.clone())
+                }
+                _ => AttachError::Rejected(error),
             }
         })?;
     // `sandbox.required` would refuse the restart after the move.
@@ -151,7 +212,7 @@ pub(crate) async fn attach_project(
             .map_err(|error| {
                 let error = anyhow::anyhow!("could not stop the current worker: {error}");
                 if strict {
-                    unconfirmed(id, &error)
+                    unconfirmed(id, &error, None)
                 } else {
                     AttachError::Rejected(error)
                 }
@@ -173,13 +234,14 @@ pub(crate) async fn attach_project(
                 storage,
                 &instance,
                 original_identity,
+                remove_container,
             )
             .map(Some)
         })
         .await
         .map_err(|error| {
             if strict {
-                unconfirmed(id, &error)
+                unconfirmed(id, &error, None)
             } else {
                 AttachError::Rejected(error)
             }
@@ -192,6 +254,8 @@ pub(crate) async fn attach_project(
     };
     let attach_id = id.to_owned();
     let original_path = PathBuf::from(&instance.project_path);
+    let container_stopped = restarts && instance.is_sandboxed();
+    let sandbox_pin = instance.sandbox_pin.clone();
     let result = run_blocking(state, &profile, id, move |storage| {
         if let Some(identity) = original_identity {
             let path = Path::new(&instance.project_path);
@@ -203,20 +267,70 @@ pub(crate) async fn attach_project(
             &instance,
             plan,
             quiesced.lifecycle_generation,
+            remove_container,
         )
     })
     .await;
     let mut outcome = match result {
         Ok(outcome) => outcome,
-        Err(error) => {
+        Err(mut error) => {
+            let (held, removed) = if container_stopped {
+                let move_error = error.is::<AttachMoveFailed>().then(|| format!("{error:#}"));
+                let id = id.to_owned();
+                let pin = sandbox_pin.clone();
+                tokio::task::spawn_blocking(move || {
+                    let container = crate::containers::DockerContainer::from_session_id(&id);
+                    let held = move_error.and_then(|error| container.still_holds_folder(&error));
+                    let removed = remove_container
+                        && !crate::session::worktree_edit::has_sandbox_container(
+                            &id,
+                            true,
+                            pin.as_ref(),
+                        )
+                        .unwrap_or(true);
+                    (held, removed)
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                (None, false)
+            };
+            // With a container left, only the recorded one is known to be lost.
+            let lost = if removed {
+                Some(
+                    "The session's sandbox container had already been removed; the next start \
+                     creates a new one"
+                        .to_owned(),
+                )
+            } else {
+                error
+                    .downcast_ref::<crate::session::attach_project::PinnedContainerRemoved>()
+                    .map(ToString::to_string)
+            };
+            if let Some(lost) = &lost {
+                // A client that is not strict shows only the outermost context.
+                let context = if strict {
+                    lost.clone()
+                } else {
+                    format!("{error}. {lost}")
+                };
+                error = error.context(ContainerLost {
+                    shown: context,
+                    notice: lost.clone(),
+                });
+            }
             if error.is::<AttachMetadataUnconfirmed>() {
-                return Err(unconfirmed(id, &error));
+                return Err(unconfirmed(id, &error, lost));
+            }
+            if error.is::<AttachPrimaryRecoveryRequired>() && lost.is_some() {
+                return Err(unconfirmed(id, &error, lost));
             }
             if error.is::<AttachPrimaryRecoveryRequired>() || error.is::<AttachPrimaryRecovered>() {
                 return Err(AttachError::Rejected(error));
             }
             // Only restore a rejected/precommit conversion. A durable write
             // whose canonical adoption failed must not be 'undone' on disk.
+            let mut recovered = false;
             if !error.is::<crate::session::SessionCommitApplied>()
                 && !error.is::<crate::session::NativeStoreUnavailable>()
                 && !error.is::<AttachRollbackIncomplete>()
@@ -230,21 +344,26 @@ pub(crate) async fn attach_project(
                     original_path,
                 )
                 .await;
-                if strict
-                    && warnings.is_empty()
+                recovered = warnings.is_empty();
+                let undone = recovered
                     && (error.is::<AttachRolledBack>()
                         || error.is::<AttachReplanRefused>()
-                        || error.is::<AttachRefusedWithRetainedPaths>())
-                {
+                        || error.is::<AttachRefusedWithRetainedPaths>());
+                if let Some(reason) = held.filter(|_| undone) {
+                    tracing::warn!(target: "session.attach", session = %id, error = %format!("{error:#}"), "attach needs the sandbox container removed");
+                    return Err(AttachError::ContainerRemovalRequired(reason));
+                }
+                if strict && undone {
                     return Err(AttachError::Rejected(error));
                 }
-                if !warnings.is_empty() && !strict {
+                if !recovered && !strict && lost.is_none() {
                     return Err(AttachError::Rejected(error.context(format!(
                         "restoring the previous session after the failed attachment also failed: {}", warnings.join("; ")))));
                 }
             }
-            return Err(if strict {
-                unconfirmed(id, &error)
+            // Without a full recovery, only this response carries a loss to every client.
+            return Err(if strict || lost.is_some() && !recovered {
+                unconfirmed(id, &error, lost)
             } else {
                 AttachError::Rejected(error)
             });
@@ -252,6 +371,20 @@ pub(crate) async fn attach_project(
     };
     // Every write above has already adopted a complete canonical profile.
     // There is no hand-patched cache row and no second unlocked disk read.
+    // Before the restart below builds the new container and pins it.
+    if remove_container || left_behind.is_some() {
+        let pin_id = id.to_owned();
+        let forgotten = run_blocking(state, &profile, id, move |storage| {
+            crate::session::worktree_edit::forget_saved_pin(storage, &pin_id);
+            Ok(())
+        })
+        .await;
+        if let Err(error) = forgotten {
+            tracing::warn!(target: "session.attach", session = %id, %error,
+                "could not forget the sandbox pin of a container that is gone or left behind");
+        }
+    }
+    outcome.warnings.extend(left_behind);
     if !restarts {
         return Ok((outcome, WorkerOutcome::NotRunning));
     }
@@ -309,9 +442,12 @@ pub(crate) async fn recover_pending_moves(state: &Arc<AppState>) {
     }
 }
 
-fn unconfirmed(id: &str, error: &anyhow::Error) -> AttachError {
+fn unconfirmed(id: &str, error: &anyhow::Error, loss: Option<String>) -> AttachError {
     tracing::warn!(target: "session.attach", session = %id, error = %format_args!("{error:#}"), "attachment outcome unconfirmed");
-    AttachError::Unconfirmed
+    let recovery = error
+        .downcast_ref::<AttachPrimaryRecoveryRequired>()
+        .map(ToString::to_string);
+    AttachError::Unconfirmed { loss, recovery }
 }
 
 /// Include queued worker events before deciding whether attachment is safe.
@@ -534,7 +670,7 @@ mod tests {
         support::refresh_canonical_metadata_for_test(&state).await;
 
         let error = run_blocking(&state, "default", &id, move |storage| {
-            attach_planned(storage, &row.id, &row, planned, None)
+            attach_planned(storage, &row.id, &row, planned, None, false)
         })
         .await
         .unwrap_err();
@@ -547,6 +683,39 @@ mod tests {
                 .workspace_info
                 .is_none()
         );
+        Ok(())
+    }
+
+    /// The attach reads the row again, where the pin the user agreed to leave is still saved.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_attach_never_asks_about_a_pin_the_caller_left_behind() -> anyhow::Result<()> {
+        use crate::session::attach_project::{attach_planned, plan};
+        use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir()?;
+        let (_path, _containers) = container_files_runtime(root.path(), ":");
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let mut row = crate::session::Instance::new("Feature", main.path().to_str().unwrap());
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": "fixture",
+        }))?);
+        let (pin, calls) = fake_sandbox_pin(root.path(), "c1", 0, "");
+        row.sandbox_pin = Some(pin);
+        let id = row.id.clone();
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = support::build_test_app_state(vec![row.clone()]);
+        support::refresh_canonical_metadata_for_test(&state).await;
+
+        run_blocking(&state, "default", &id, move |storage| {
+            let planned = plan(&row, "default", added.path(), ExistingBranch::Refuse)?;
+            row.forget_sandbox_pin();
+            attach_planned(storage, &row.id, &row, planned, None, true)
+        })
+        .await?;
+        assert!(!calls.exists(), "the left container's endpoint was asked");
         Ok(())
     }
 
@@ -564,8 +733,16 @@ mod tests {
         state.acp_supervisor.test_insert_worker(&row.id).await;
         crate::session::update_config(|config| config.sandbox.required = true).unwrap();
 
-        let result =
-            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        let result = attach_project(
+            &state,
+            &row.id,
+            added.path(),
+            ExistingBranch::Refuse,
+            false,
+            false,
+            false,
+        )
+        .await;
         let Err(AttachError::SandboxPolicy(error)) = result else {
             panic!("attachment was not refused");
         };
@@ -606,8 +783,16 @@ mod tests {
         support::refresh_canonical_metadata_for_test(&state).await;
         let worker = state.acp_supervisor.test_insert_worker(&row.id).await;
 
-        let result =
-            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        let result = attach_project(
+            &state,
+            &row.id,
+            added.path(),
+            ExistingBranch::Refuse,
+            false,
+            false,
+            false,
+        )
+        .await;
         let Err(AttachError::Rejected(error)) = result else {
             panic!("attachment was not refused");
         };
@@ -661,7 +846,7 @@ mod tests {
                     crate::session::anchored_fs::FAIL_SYNC_ONCE
                         .set(disk.sessions_path().parent().map(Path::to_path_buf));
                 }
-                attach_planned(storage, &row.id, &row, plan, None)
+                attach_planned(storage, &row.id, &row, plan, None, false)
             })
             .await
             .unwrap_err();

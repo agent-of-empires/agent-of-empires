@@ -1136,6 +1136,7 @@ fn wait_with_timeout_inner_with_clock(
 /// Spawn `cmd` with stdout/stderr captured through pipes and wait for it to
 /// exit, killing it if it outlives `timeout`. Returns `Ok(None)` when the
 /// timeout fired and the child was killed; `Err` covers spawn/wait failures.
+/// A zero `timeout` starts nothing and returns `Ok(None)`.
 ///
 /// The pipes are read while the child runs, so a full one can't wedge it. A
 /// descendant that keeps them open doesn't delay the return, and gets a broken
@@ -1144,9 +1145,18 @@ fn wait_with_timeout_inner_with_clock(
 /// The caller keeps control of stdin; pipe it to null when the child might
 /// prompt (SSH passphrases, credential helpers).
 pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Option<Output>> {
+    run_until_deadline(cmd, Instant::now() + timeout)
+}
+
+/// [`run_with_timeout`] for a limit the caller already counts: once `deadline` passes, also
+/// during the setup here, nothing is started.
+pub(crate) fn run_until_deadline(
+    cmd: &mut Command,
+    deadline: Instant,
+) -> std::io::Result<Option<Output>> {
     run_with_timeout_inner(
         cmd,
-        timeout,
+        deadline,
         false,
         false,
         None,
@@ -1161,7 +1171,8 @@ pub fn run_with_timeout_retaining(
     timeout: Duration,
     retain: [Retain; 2],
 ) -> std::io::Result<Option<Output>> {
-    run_with_timeout_inner(cmd, timeout, false, false, None, retain, None)
+    let deadline = Instant::now() + timeout;
+    run_with_timeout_inner(cmd, deadline, false, false, None, retain, None)
 }
 
 /// [`run_with_timeout`] for output that is only shown or logged: any amount is fine, and the
@@ -1170,7 +1181,8 @@ pub(crate) fn run_with_timeout_keeping_tail(
     cmd: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<Option<Output>> {
-    run_with_timeout_inner(cmd, timeout, false, false, None, [Retain::Tail; 2], None)
+    let deadline = Instant::now() + timeout;
+    run_with_timeout_inner(cmd, deadline, false, false, None, [Retain::Tail; 2], None)
 }
 
 /// [`run_with_timeout`] that also kills the child once `cancel` fires, returning `Ok(None)`.
@@ -1181,7 +1193,7 @@ pub fn run_until_cancelled(
 ) -> std::io::Result<Option<Output>> {
     run_with_timeout_inner(
         cmd,
-        timeout,
+        Instant::now() + timeout,
         false,
         false,
         Some(cancel),
@@ -1202,7 +1214,7 @@ pub fn run_with_timeout_process_group(
     platform::configure_process_group(cmd);
     run_with_timeout_inner(
         cmd,
-        timeout,
+        Instant::now() + timeout,
         cfg!(any(target_os = "linux", target_os = "macos")),
         false,
         None,
@@ -1244,7 +1256,7 @@ pub fn run_owned_process_group(
     platform::configure_process_group(cmd);
     run_with_timeout_inner(
         cmd,
-        timeout,
+        Instant::now() + timeout,
         cfg!(any(target_os = "linux", target_os = "macos")),
         true,
         Some(cancel),
@@ -1262,7 +1274,7 @@ pub(crate) fn run_until_cancelled_process_group(
     platform::configure_process_group(cmd);
     run_with_timeout_inner(
         cmd,
-        timeout,
+        Instant::now() + timeout,
         cfg!(any(target_os = "linux", target_os = "macos")),
         false,
         Some(cancel),
@@ -1285,7 +1297,7 @@ pub(crate) fn run_until_cancelled_process_group_keeping_tail(
     platform::configure_process_group(cmd);
     run_with_timeout_inner(
         cmd,
-        timeout,
+        Instant::now() + timeout,
         cfg!(any(target_os = "linux", target_os = "macos")),
         false,
         Some(cancel),
@@ -1432,7 +1444,7 @@ fn wait_readable(streams: &[StreamCapture; 2], timeout: Duration) {
 
 fn run_with_timeout_inner(
     cmd: &mut Command,
-    timeout: Duration,
+    deadline: Instant,
     kill_process_group: bool,
     cleanup_on_exit: bool,
     cancel: Option<&CancellationToken>,
@@ -1440,8 +1452,9 @@ fn run_with_timeout_inner(
     mut on_output: Option<&mut dyn FnMut(OutputStream, &[u8])>,
 ) -> std::io::Result<Option<Output>> {
     let cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
-    // Before any setup, so a cancelled run can't fail on it instead.
-    if cancelled() {
+    // Before any setup, so a cancelled run can't fail on it instead. A spent budget starts
+    // nothing: the caller may already have given up.
+    if cancelled() || deadline <= Instant::now() {
         return Ok(None);
     }
     let streams = [
@@ -1450,7 +1463,8 @@ fn run_with_timeout_inner(
     ];
     cmd.stdout(Stdio::from(streams[0].writer.try_clone()?));
     cmd.stderr(Stdio::from(streams[1].writer.try_clone()?));
-    if cancelled() {
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    if cancelled() || timeout.is_zero() {
         return Ok(None);
     }
     let mut child = cmd.spawn()?;
@@ -4560,6 +4574,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_zero_timeout_starts_nothing() {
+        // Spawning this would fail.
+        let mut cmd = Command::new("/nonexistent/aoe");
+        let result = run_with_timeout(&mut cmd, Duration::ZERO);
+        assert!(matches!(result, Ok(None)), "{result:?}");
+    }
+
     /// Freeze logical time for real TERM acknowledgements, so OS scheduling cannot
     /// consume the grace budget whose escalation ordering is under test.
     #[test]
@@ -4818,7 +4840,7 @@ mod tests {
         // Without the bound, `yes` runs into the watchdog, which is `Ok(None)`.
         let error = run_with_timeout_inner(
             &mut Command::new("yes"),
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             false,
             false,
             None,
@@ -4882,7 +4904,7 @@ mod tests {
         };
         let error = run_with_timeout_inner(
             &mut cmd,
-            Duration::from_secs(30),
+            Instant::now() + Duration::from_secs(30),
             true,
             false,
             None,

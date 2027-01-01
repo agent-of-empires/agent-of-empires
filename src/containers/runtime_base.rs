@@ -216,6 +216,8 @@ pub(crate) struct RuntimeBase {
     pub binary: &'static str,
     pub name: &'static str,
     pub daemon_check_args: &'static [&'static str],
+    /// How long [`Self::probe_output`] lets a command run.
+    pub probe_limit: Duration,
     pub pull_prefix: &'static [&'static str],
     /// Reads a pull's layer lines. `None` until the runtime's non-TTY output is captured, so
     /// its pulls show a spinner.
@@ -257,6 +259,7 @@ impl RuntimeBase {
     pub const DOCKER: Self = Self {
         binary: "docker",
         name: "Docker",
+        probe_limit: RUNTIME_CMD_TIMEOUT,
         daemon_check_args: &["info"],
         pull_prefix: &["pull"],
         pull_progress: Some(super::pull_progress::docker_layer),
@@ -289,6 +292,7 @@ impl RuntimeBase {
     pub const APPLE_CONTAINER: Self = Self {
         binary: "container",
         name: "Apple Container",
+        probe_limit: RUNTIME_CMD_TIMEOUT,
         daemon_check_args: &["system", "status"],
         pull_prefix: &["image", "pull"],
         // `auto` already picks plain without a TTY; this keeps it from depending on that.
@@ -315,6 +319,7 @@ impl RuntimeBase {
     pub const PODMAN: Self = Self {
         binary: "podman",
         name: "Podman",
+        probe_limit: RUNTIME_CMD_TIMEOUT,
         daemon_check_args: &["info"],
         pull_prefix: &["pull"],
         pull_progress: None,
@@ -440,7 +445,7 @@ impl RuntimeBase {
 
     /// Maps a missing binary to `NotInstalled` and a timeout to an `IoError`.
     pub fn probe_output(&self, cmd: &mut Command) -> Result<std::process::Output> {
-        self.probe_output_with_timeout(cmd, RUNTIME_CMD_TIMEOUT)
+        self.probe_output_with_timeout(cmd, self.probe_limit)
     }
 
     pub(crate) fn probe_output_with_timeout(
@@ -450,6 +455,17 @@ impl RuntimeBase {
     ) -> Result<std::process::Output> {
         cmd.stdin(Stdio::null());
         self.probe_result(crate::process::run_with_timeout(cmd, timeout), timeout)
+    }
+
+    /// [`Self::probe_output_with_timeout`] that starts nothing once `deadline` has passed.
+    pub(crate) fn probe_output_until(
+        &self,
+        cmd: &mut Command,
+        deadline: std::time::Instant,
+    ) -> Result<std::process::Output> {
+        cmd.stdin(Stdio::null());
+        let limit = deadline.saturating_duration_since(std::time::Instant::now());
+        self.probe_result(crate::process::run_until_deadline(cmd, deadline), limit)
     }
 
     /// [`Self::probe_output`] that kills the command's process group once `cancel` fires.
@@ -1063,9 +1079,7 @@ impl RuntimeBase {
             )));
         };
         tracing::info!(target: "containers.runtime", runtime = %self.name, %from, %to, "renaming container");
-        let mut cmd = self.command();
-        cmd.args([subcommand, from, to]);
-        let output = self.probe_output(&mut cmd)?;
+        let output = self.probe_output(self.command().args([subcommand, from, to]))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if self.is_not_found(&stderr) {

@@ -109,6 +109,13 @@ pub(super) struct SessionDialogTarget {
     lifecycle_generation: u64,
 }
 
+pub(super) struct ContainerRemoval {
+    pub id: String,
+    /// The Daemon's reason, which says what the removal loses.
+    pub message: String,
+    pub request: crate::tui::session_feed::SessionRequest,
+}
+
 pub(super) struct TrashDialogTarget {
     session_id: String,
     source_profile: String,
@@ -759,6 +766,10 @@ pub struct HomeView {
     pub(super) prompt_failures_seeded: bool,
     /// Announced failures waiting for the tick path: session id and message.
     pub(super) prompt_failure_queue: Vec<(String, String)>,
+    /// Changes the Daemon refused until the user agrees to remove the session's container.
+    pub(super) container_removal_queue: Vec<ContainerRemoval>,
+    /// The one the open dialog asks about.
+    pub(super) pending_container_removal: Option<ContainerRemoval>,
     /// The suggested-sessions tip queues once the first suggestions snapshot loads.
     pub(super) suggested_sessions_tip_armed: bool,
     /// The prompt the "Prompt not delivered" dialog's Copy button puts on the clipboard.

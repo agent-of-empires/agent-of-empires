@@ -250,7 +250,7 @@ function RenameModal({
     const result = await renameSession(sessionId, trimmed);
     setBusy(false);
     if (!result.ok) {
-      reportError(result.message ?? "Could not rename this session. Please try again.");
+      if (!result.kept) reportError(result.message ?? "Could not rename this session. Please try again.");
       return;
     }
     onSessionMutation(result);

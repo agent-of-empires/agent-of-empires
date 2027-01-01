@@ -5,6 +5,7 @@ import { effectiveArchivedOf, type RowOptimistic } from "../../lib/sidebarOptimi
 export type SessionAction =
   | "stop"
   | "start"
+  | "retrySandboxCleanup"
   | "ignore"
   | "hide"
   | "reclaimOwnership"
@@ -58,8 +59,13 @@ const ELIGIBLE: Record<SessionAction, (s: SessionResponse, archived: boolean) =>
   // Archive and trash outrank Hidden, so their rows unarchive or restore first.
   hide: (s, archived) => !s.trashed_at && !archived,
   // Archived and trashed sessions must be unarchived or restored before they start (#4116).
-  start: (s, archived) => s.status === "Stopped" && !archived && !s.trashed_at,
-  recreateContainer: canRecreateContainer,
+  start: (s, archived) => s.status === "Stopped" && !archived && !s.trashed_at && !s.sandbox_cleanup,
+  retrySandboxCleanup: (s) =>
+    s.status === "Stopped" &&
+    !s.trashed_at &&
+    s.sandbox_cleanup?.status === "retryable" &&
+    !!s.sandbox_cleanup.attempt_id,
+  recreateContainer: (s, archived) => !s.sandbox_cleanup && canRecreateContainer(s, archived),
   fork: (s) => isStructured(s) && !!s.acp_session_id && !!s.acp_can_fork,
   // A terminal row restarts on the new tool through the Daemon, so it is not offered once sunk (#4033).
   switchAgent: (s, archived) => isStructured(s) || (!archived && !s.trashed_at),
@@ -91,6 +97,7 @@ export function resolveActionTargets(sessions: SessionResponse[], optimistic: Ro
   return {
     stop: targets("stop"),
     start: targets("start"),
+    retrySandboxCleanup: targets("retrySandboxCleanup"),
     ignore: targets("ignore"),
     hide: targets("hide"),
     reclaimOwnership: targets("reclaimOwnership"),
