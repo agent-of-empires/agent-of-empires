@@ -319,7 +319,7 @@ impl FixtureDaemon {
 impl Drop for FixtureDaemon {
     fn drop(&mut self) {
         // The captured incarnation cannot target a recycled PID, even without serve.pid.
-        let _ = self.0.signal(nix::libc::SIGKILL);
+        drop(self.0.signal(nix::libc::SIGKILL));
     }
 }
 
@@ -365,9 +365,9 @@ async fn killall_stops_owned_runtimes_without_confirmation_and_keeps_stored_sess
         .await;
         let Ok(status) = stopped else {
             // Either process may already be gone.
-            let _ = killall.kill().await;
+            drop(killall.kill().await);
             if let Some((mut worker, _)) = worker {
-                let _ = worker.kill().await;
+                drop(worker.kill().await);
             }
             panic!("killall or its owned worker was still running after 30s");
         };
