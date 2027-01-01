@@ -26,7 +26,7 @@ import {
 } from "../lib/fileEditGuard";
 import { isImeComposing } from "../lib/ime";
 import { toastBus } from "../lib/toastBus";
-import { oneAtATime } from "../lib/treeChanges";
+import { oneAtATime, overlapping } from "../lib/treeChanges";
 import { BUTTON_GHOST_SM, BUTTON_SECONDARY_SM, INPUT } from "../lib/surfaces";
 import { useFilesIndex } from "./acp/useFilesIndex";
 import { Chevron } from "./diff/DiffFileRows";
@@ -236,12 +236,19 @@ function ProjectTree({
     return true;
   };
 
+  // A change on what one still running may move in or away waits: it was confirmed against the tree as it was.
+  const busy = (...paths: string[]) => {
+    const other = overlapping(sessionId, paths);
+    if (other !== null) toastBus.handler?.error(`Wait for the change to ${other} to finish, then try again.`);
+    return other !== null;
+  };
+
   const move = async (from: string, to: string) => {
-    if (!writable(from) || from === to) return;
+    if (!writable(from) || from === to || busy(from, to)) return;
     const edits = unsavedEdits(from);
     if (edits === "saving" || (edits && !window.confirm(`Discard unsaved file changes in ${from}?`))) return;
     const consent = fileEditsConsent(sessionId, from);
-    return oneAtATime(sessionId, async () => {
+    return oneAtATime(sessionId, [from, to], async () => {
       const result = await moveSessionEntry(sessionId, from, to);
       if (!result.ok) {
         // A lost response may hide a move that happened.
@@ -268,11 +275,12 @@ function ProjectTree({
       return move(edit.path, fromRoot ? name : joinPath(parentOf(edit.path), name));
     }
     const path = joinPath(edit.parent, name);
+    if (busy(path)) return;
     const open =
       edit.kind === "file"
         ? (deferOpen?.() ?? ((created: string | null) => created && onOpenFile(created)))
         : undefined;
-    return oneAtATime(sessionId, async () => {
+    return oneAtATime(sessionId, [path], async () => {
       const result = await createSessionEntry(sessionId, path, edit.kind);
       load(parentOf(path));
       open?.(result.ok ? path : null);
@@ -287,12 +295,12 @@ function ProjectTree({
 
   const remove = async (row: TreeRow, asked: FileEditsConsent) => {
     setDeleting(null);
-    if (!writable(row.path)) return;
+    if (!writable(row.path) || busy(row.path)) return;
     // A save may have started, or a draft changed, while the dialog was open.
     const late = unsavedEdits(row.path, asked);
     if (late === "saving" || (late && !window.confirm(`Discard unsaved file changes in ${row.path}?`))) return;
     const consent = fileEditsConsent(sessionId, row.path);
-    return oneAtATime(sessionId, async () => {
+    return oneAtATime(sessionId, [row.path], async () => {
       const result = await deleteSessionEntry(sessionId, row.path, row.kind);
       if (!result.ok) {
         // A folder may be partly removed before the failure.

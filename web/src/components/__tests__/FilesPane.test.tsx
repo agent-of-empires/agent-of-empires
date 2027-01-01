@@ -182,10 +182,13 @@ describe("FilesPane", () => {
     expect(api.listSessionDir).not.toHaveBeenCalledWith("s36", "link/a");
   });
 
-  it("sends a tree change only once the one before it was answered and followed", async () => {
+  it("queues a change behind the one before it, and refuses one on what that change moves in or away", async () => {
     editingOn();
     const first = Promise.withResolvers<{ ok: boolean }>();
     const move = vi.spyOn(api, "moveSessionEntry").mockReturnValueOnce(first.promise).mockResolvedValue({ ok: true });
+    const del = vi.spyOn(api, "deleteSessionEntry").mockResolvedValue({ ok: true });
+    const error = vi.fn();
+    toastBus.handler = { error } as unknown as ToastApi;
     const onEntryMoved = vi.fn();
     render(<FilesPane sessionId="s31" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
     const rename = (row: string, to: string) => {
@@ -197,15 +200,22 @@ describe("FilesPane", () => {
     await screen.findByRole("button", { name: "main.rs" });
     rename("main.rs", "lib.rs");
     await waitFor(() => expect(move).toHaveBeenCalledTimes(1));
+    // Its folder, a move onto it, and a delete of the row still shown all wait for it.
     rename("src", "lib");
-    // Sent at once, its answer could reach App first and leave the open file at lib/main.rs.
+    rename(".env", "/src/main.rs");
+    fireEvent.keyDown(screen.getByRole("button", { name: "main.rs" }), { key: "Delete" });
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+    expect(error).toHaveBeenCalledTimes(3);
+    expect(error).toHaveBeenCalledWith("Wait for the change to src/main.rs to finish, then try again.");
+    expect(del).not.toHaveBeenCalled();
+    // Elsewhere, it waits its turn, so App follows both in the Daemon's order.
+    rename(".env", ".env.local");
     expect(move).toHaveBeenCalledTimes(1);
     first.resolve({ ok: true });
-    await waitFor(() => expect(move).toHaveBeenLastCalledWith("s31", "src", "lib"));
     await waitFor(() => expect(onEntryMoved).toHaveBeenCalledTimes(2));
     expect(onEntryMoved.mock.calls).toEqual([
       ["src/main.rs", "src/lib.rs"],
-      ["src", "lib"],
+      [".env", ".env.local"],
     ]);
   });
 
