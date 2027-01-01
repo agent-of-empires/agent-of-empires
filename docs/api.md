@@ -1068,6 +1068,34 @@ curl -sS \
   "http://localhost:8080/api/sessions?state=live"
 ```
 
+### Shared recovery observations
+
+Session rows and CLI `session show --json` expose nullable `recovery`. It contains
+`reason`, a public-safe `diagnostic`, optional historical operation `evidence`,
+the independent current `runtime` observation, `work_in_progress`, optional
+`uncertainty`, actionable `guidance`, `actions`, and opaque `expected`.
+The action keys are `attach`, `retry_operation`, `restart_same`, `stop`, and
+`fresh`. Clients render these server grants rather than infer them from `Error`,
+a raw Native session ID, a tool label or a historical Ready event.
+
+Terminal recovery also supplies nullable `observe_expected`, an equality token
+for the exact observed pane. Connect to `/api/sessions/{id}/live-ws` with
+`observe=true`, `expected`, and `observe_expected` to observe without Native
+input permission. Missing witnesses return `400`; stale or unavailable
+observations return `409`. The stream refuses input, resize and ownership
+claims, and closes when its profile, generation, selection or physical pane
+changes. It never ensures or replaces a pane.
+
+`evidence` describes the failed operation, not current liveness. Unknown or
+absent retryability is not permission to retry. ACP transport readiness is not
+proof that the OS process is alive. A stale or partial observation does not
+grant mutation permission. WebSocket omission of recovery is not a clear:
+an explicit current `null` clears it.
+
+`last_error` and `recovery` are runtime observations, not persisted session
+fields or a cross-daemon-restart retention guarantee. See the canonical
+[recovery actions and consequences](guides/session-resume.md#diagnosing-and-recovering-an-existing-session).
+
 ### Status values
 
 The `status` field on each session is **PascalCase** on the wire, and the same
@@ -1106,6 +1134,10 @@ installs that adapter itself, as it does the ones it pins, so a global copy
 would never run.
 
 ## GET /api/sessions/{id}/acp/install-info and POST /api/sessions/{id}/acp/install-agent
+
+In CityHall mode, both `install-info` and `GET /api/sessions/{id}/acp-default-model`
+return `403` with `AoE-Error-Code: cityhall_mode` for any ID that does not name a
+structured Session, including an unknown ID.
 
 For a host Session whose adapter is aoe-managed, core-pinned or declared by a
 plugin, `install-agent` never runs npm. It returns `400` with
@@ -1753,6 +1785,25 @@ without requiring a response body. See
 [Native Session Resume](guides/session-resume.md#pinning-or-resetting-a-conversation)
 for preservation and inspection guidance.
 
+An explicit recovery uses the current row's `expected` selection witness:
+
+```json
+{ "recovery": { "action": "same", "expected": "<current opaque value>" } }
+```
+
+`action` is `same` or `fresh`. This cannot also change execution settings or
+send a nonempty wake message. The server rechecks the current selection and
+admission before committing; an unknown, withdrawn or changed selection refuses
+without substituting Fresh. `expected` is only a concurrency witness, not Native
+identity or authority. Do not decode it or construct it from a saved ID.
+
+Same preserves the exact qualified target and sends no previous input. Fresh
+abandons pending AoE input and attachments without replay and retains native
+and transcript history. Omitting AoE restore flags cannot prevent an undeclared
+wrapper from restoring its own history. The
+[canonical recovery workflow](guides/session-resume.md#diagnosing-and-recovering-an-existing-session)
+describes CLI and interactive consent.
+
 ## GET and PUT /api/sessions/{id}/file
 
 GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, `edit_disabled_reason`, and `tree_path`: the file's path from the session root with symlinks resolved, as the [Files tree](#apisessionsidfiles) names it, or null outside that root. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
@@ -2262,6 +2313,11 @@ generation, even when `expected_generation` is omitted.
 `DELETE /api/sessions/:id/acp` is a durable user stop, not a daemon detach. It commits the native stopped/dormant generation before retiring the captured original worker and returns `204` only after retirement is proven. Generic `POST /api/sessions/:id/stop` uses the same structured-worker stop boundary.
 
 Admitted stop work survives HTTP cancellation; its committed native fence survives daemon reconstruction. Automatic reconciliation does not resume a committed stop. A later explicit spawn, start, restart, backend/provider switch or accepted prompt proves original retirement before consuming only its observed stop generation and token; a newer stop wins. A `no_revive` prompt cannot clear the stop.
+
+A cancelled structured worker start on `POST /api/sessions/{id}/acp/spawn` or
+`POST /api/sessions/{id}/acp/restart` returns `409` with `AoE-Error-Code: spawn_cancelled`.
+If another restart is already in progress, the code is `restart_in_progress` instead.
+Use the status and header, not the diagnostic text, to distinguish these refusals.
 
 A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /api/sessions/{id}/acp/prompt` without `no_revive` or a queued prompt id) starts it. If a newer stop wins that start, the answer is `409` with header `aoe-error-code: resume_failed` and a `stop_fenced: ...` body. The prompt is not queued, so do not retry it automatically. Prompts from other origins stay queued behind the stop until an explicit start.
 

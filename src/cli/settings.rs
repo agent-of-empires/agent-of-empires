@@ -26,6 +26,7 @@ pub fn run(profile: &str, command: SettingsCommands) -> Result<()> {
 
 fn source_label(source: &SettingSource) -> String {
     match source {
+        SettingSource::Runtime { policy } => format!("runtime constraint ({policy})"),
         SettingSource::Profile { profile } => format!("profile value ({profile})"),
         SettingSource::User => "user value".to_string(),
         SettingSource::PluginDefault { plugin } => {
@@ -43,7 +44,7 @@ fn run_explain(profile: &str, key: &str) -> Result<()> {
     let probe = crate::session::probe_global_config();
     if let Some(err) = probe.load_err.as_deref() {
         eprintln!(
-            "warning: config.toml failed to parse; every value below is a built-in default.\n  file: {}\n  reason: {err}\n",
+            "warning: config.toml failed to parse; its saved values are ignored.\n  file: {}\n  reason: {err}\n",
             crate::session::config_path_display()
         );
     } else if !probe.ignored_keys.is_empty() {
@@ -66,18 +67,19 @@ fn run_explain(profile: &str, key: &str) -> Result<()> {
         }
     }
 
-    let Some(resolved) = resolve(key, profile) else {
+    let Some(resolved) = resolve(key, profile)? else {
         bail!("'{key}' is not a known setting. Use a core `section.field` or a `plugin:<id>.<field>` key.");
     };
     let value = serde_json::to_string(&resolved.value).unwrap_or_else(|_| "null".to_string());
     println!("{key} = {value}");
     println!("  source: {}", source_label(&resolved.source));
-    // Only a profile's value can stand before the user value.
-    if let [profile, user, ..] = &resolved.candidates[..] {
-        let tables = profile.value.is_object() && user.value.is_object();
-        if tables && user.source == SettingSource::User {
-            println!("  merged key by key with the user value");
-        }
+    if resolved.candidates.windows(2).any(|pair| {
+        matches!(pair[0].source, SettingSource::Profile { .. })
+            && pair[1].source == SettingSource::User
+            && pair[0].value.is_object()
+            && pair[1].value.is_object()
+    }) {
+        println!("  merged key by key with the user value");
     }
     println!("  candidates (highest precedence first):");
     for c in &resolved.candidates {
