@@ -85,40 +85,14 @@ pub fn scan_sessions_in_checked(config_dir: &Path) -> std::io::Result<Vec<Claude
     Ok(out)
 }
 
-/// Retain sessions whose recorded `cwd` is at or under one of `roots`.
-pub fn sessions_under_paths(
-    sessions: Vec<ClaudeSessionSummary>,
-    roots: &[PathBuf],
-) -> Vec<ClaudeSessionSummary> {
-    sessions
-        .into_iter()
-        .filter(|s| {
-            let cwd = Path::new(&s.cwd);
-            roots.iter().any(|r| cwd.starts_with(r))
-        })
-        .collect()
-}
-
 impl From<ClaudeSessionSummary> for crate::session::import::ImportableSession {
     fn from(s: ClaudeSessionSummary) -> Self {
         let updated_at = (s.last_modified_ms > 0)
             .then(|| crate::time::Timestamp::from_millis(s.last_modified_ms as i64))
             .flatten()
             .map(|t| t.to_rfc3339_opts(crate::time::SecondsFormat::Millis, true));
-        let binding = crate::session::ConversationBinding {
-            session_id: s.session_id.clone(),
-            execution: Some(crate::session::ExecutionBinding {
-                agent: "claude".into(),
-                stores: vec![s.config_dir],
-                configuration: Vec::new(),
-                cwd: crate::session::capture::canonicalize_or_raw(&s.cwd),
-                filesystem: "host".into(),
-                cwd_filesystem: "host".into(),
-                exported_default_store: Some(true),
-            }),
-            provenance: crate::session::ConversationProvenance::Imported,
-            transcript_path: None,
-        };
+        let binding =
+            crate::session::import::import_binding("claude", &s.session_id, s.config_dir, &s.cwd);
         Self {
             session_id: s.session_id,
             cwd: s.cwd,
@@ -198,7 +172,7 @@ fn extract_user_title(record: &serde_json::Value) -> Option<String> {
         }),
         _ => None,
     }?;
-    Some(truncate(&text, 120))
+    Some(truncate_title(&text))
 }
 
 /// A user message's displayable text, or `None` for the command wrappers and caveat blocks Claude
@@ -212,8 +186,8 @@ fn displayable_user_text(text: &str) -> Option<&str> {
     }
 }
 
-fn truncate(s: &str, max_chars: usize) -> String {
-    let trimmed: String = s.chars().take(max_chars).collect();
+pub(crate) fn truncate_title(s: &str) -> String {
+    let trimmed: String = s.chars().take(120).collect();
     if trimmed.chars().count() < s.chars().count() {
         format!("{trimmed}…")
     } else {

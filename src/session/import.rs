@@ -48,6 +48,38 @@ impl ImportableSession {
     }
 }
 
+/// The binding an import of `session_id` resumes through, in the host store it was listed from.
+pub fn import_binding(
+    agent: &str,
+    session_id: &str,
+    store: PathBuf,
+    cwd: &str,
+) -> crate::session::ConversationBinding {
+    crate::session::ConversationBinding {
+        session_id: session_id.into(),
+        execution: Some(crate::session::ExecutionBinding {
+            agent: agent.into(),
+            stores: vec![store],
+            configuration: Vec::new(),
+            cwd: crate::session::capture::canonicalize_or_raw(cwd),
+            filesystem: "host".into(),
+            cwd_filesystem: "host".into(),
+            exported_default_store: Some(true),
+        }),
+        provenance: crate::session::ConversationProvenance::Imported,
+        transcript_path: None,
+    }
+}
+
+/// Retain sessions whose recorded `cwd` is at or under one of `roots`.
+pub fn sessions_under_paths(
+    mut sessions: Vec<ImportableSession>,
+    roots: &[PathBuf],
+) -> Vec<ImportableSession> {
+    sessions.retain(|s| roots.iter().any(|r| Path::new(&s.cwd).starts_with(r)));
+    sessions
+}
+
 /// Importable sessions, newest first, and whether more existed than [`MAX_SESSIONS`].
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct ImportableList {

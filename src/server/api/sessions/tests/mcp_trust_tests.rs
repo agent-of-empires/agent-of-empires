@@ -13,8 +13,7 @@ fn project_mcp_names(project: &std::path::Path) -> Vec<String> {
         Some("test"),
         project,
         project,
-        &[],
-        None,
+        &Default::default(),
         &toggles,
     )
     .into_iter()

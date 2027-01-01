@@ -2351,6 +2351,8 @@ fn validate_agent_declaration(
         && integration.extension.is_none()
         && integration.sandbox_mounts.is_empty()
         && integration.store.is_none()
+        && integration.skills.is_none()
+        && integration.skill_roots.is_empty()
     {
         return;
     }
@@ -2373,6 +2375,44 @@ fn validate_agent_declaration(
     validate_agent_sandbox_mounts(i, integration, check);
     if let Some(store) = &integration.store {
         validate_agent_store(i, store, integration, check);
+    }
+    if let Some(skills) = &integration.skills {
+        check(
+            integration.store.is_some(),
+            format!("agent_integrations[{i}].skills requires store"),
+        );
+        check(
+            !skills.label.trim().is_empty() && !skills.label.chars().any(char::is_control),
+            format!(
+                "agent_integrations[{i}].skills.label must be nonblank without control characters"
+            ),
+        );
+        check(
+            declaration_rel_path_ok(&skills.dir),
+            format!(
+                "agent_integrations[{i}].skills.dir must be a relative directory inside the store"
+            ),
+        );
+    }
+    let mut skill_root_ids = std::collections::HashSet::new();
+    for (j, root) in integration.skill_roots.iter().enumerate() {
+        let at = format!("agent_integrations[{i}].skill_roots[{j}]");
+        check(
+            cli_verb_ok(&root.id) && skill_root_ids.insert(root.id.as_str()),
+            format!("{at}.id must be a unique lowercase id of 1..=64 letters, digits, hyphens or underscores"),
+        );
+        check(
+            !root.label.trim().is_empty() && !root.label.chars().any(char::is_control),
+            format!("{at}.label must be nonblank without control characters"),
+        );
+        check(
+            declaration_rel_path_ok(&root.home_dir),
+            format!("{at}.home_dir must be a relative directory inside the home directory"),
+        );
+        check(
+            cli_verb_ok(&root.marker),
+            format!("{at}.marker must be a lowercase id of 1..=64 letters, digits, hyphens or underscores"),
+        );
     }
     check(
         !integration.hooks_and_trust_overlap(),
@@ -3127,7 +3167,9 @@ impl PluginManifest {
                         && integration.trust.is_none()
                         && integration.extension.is_none()
                         && integration.sandbox_mounts.is_empty()
-                        && integration.store.is_none()),
+                        && integration.store.is_none()
+                        && integration.skills.is_none()
+                        && integration.skill_roots.is_empty()),
                 format!("agent_integrations[{i}] declarations require api_version >= 21"),
             );
             check(
@@ -3205,6 +3247,14 @@ impl PluginManifest {
             check(
                 self.api_version >= 68 || integration.store.is_none(),
                 format!("agent_integrations[{i}].store requires api_version >= 68"),
+            );
+            check(
+                self.api_version >= 76 || integration.skills.is_none(),
+                format!("agent_integrations[{i}].skills requires api_version >= 76"),
+            );
+            check(
+                self.api_version >= 76 || integration.skill_roots.is_empty(),
+                format!("agent_integrations[{i}].skill_roots requires api_version >= 76"),
             );
             check(
                 self.api_version >= 75

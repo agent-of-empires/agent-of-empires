@@ -3438,7 +3438,7 @@ pub struct SkillsConfig {
         widget = "toggle",
         web = "elevation:writes into the agent config directories in your home dir",
         global_only,
-        summary = "Copies AoE's skills into each Agent's skills folder (like ~/.claude/skills) when a Session starts. Copies you've edited are left alone."
+        summary = "Copies AoE's skills into each Agent's skills folder (like ~/.claude/skills) when a Session starts. A sandboxed Session gets them in its own folder instead, except with Codex, which gets none. Copies you've edited are left alone."
     )]
     pub auto_propagate: bool,
 }

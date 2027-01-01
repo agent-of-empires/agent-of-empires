@@ -8,6 +8,13 @@ use serde_json::Value;
 use crate::plugin::host::PluginHost;
 use crate::plugin::worker_requests::{CallTicket, WorkerInput, WorkerRef, WorkerRequestError};
 
+/// How long a call waits for a worker that is not running yet, so a plugin whose worker is gone
+/// fails fast instead of holding the call for its whole timeout.
+pub const START_WAIT: Duration = Duration::from_secs(5);
+
+/// The longest a call may take that a session's launch waits for, its [`START_WAIT`] included.
+pub const LAUNCH_WAIT: Duration = Duration::from_secs(10);
+
 pub trait WorkerCall: Send + Sync {
     fn call<'a>(
         &'a self,

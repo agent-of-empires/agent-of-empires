@@ -6,8 +6,10 @@
 //! and create, edit or delete AoE-owned global servers.
 //! All values are redacted; AoE never writes an agent-native config.
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     extract::{Path, Query, State},
@@ -24,6 +26,7 @@ use crate::daemon::{
     McpToggleList, McpToggleQuery, McpToggleRow, McpToggleTarget, McpToggleWrite,
 };
 use crate::plugin::mcp_serve::PluginListStatus;
+use crate::plugin::native_data::{self, NativeCall};
 use crate::server::auth::AuthenticatedBrowserSession;
 use crate::server::principal::{authorize, Capability, Principal};
 use crate::session::config::profile_config;
@@ -69,18 +72,17 @@ pub async fn get_mcp_servers(
     }
     let refresh = query.refresh.unwrap_or(false);
     let only = query.only.clone();
-    let result = state.blocking_on_served_profile(move |served| {
-        let profile = query.profile.as_deref().unwrap_or(served);
-        if query.profile.is_some() {
-            require_listed_profile(profile)?;
-        }
-        let agent = resolve_agent(profile, query.agent);
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let profile_opt = (!profile.is_empty()).then_some(profile);
-        let view = mcp_model::resolve_surface(&agent, profile_opt, &cwd, None);
-        let served = crate::session::config::effective_profile(profile);
+    let request = McpSettingsRequest {
+        profile: query.profile,
+        agent: query.agent,
+    };
+    let result = request.run(&state, true, |selected, provider, _| {
+        let agent = &selected.agent;
+        let view = mcp_model::resolve_surface(
+            agent, Some(&selected.profile), &selected.cwd, None, provider.as_ref(),
+        );
         let known = crate::session::list_profiles()
-            .map(|listed| listed.contains(&served))
+            .map(|listed| listed.contains(&selected.profile))
             .unwrap_or(false);
         let targets = [("effective", &view.effective), ("disabled", &view.disabled)]
             .into_iter()
@@ -90,9 +92,9 @@ pub async fn get_mcp_servers(
                 })
             })
             .collect::<Vec<_>>();
-        Ok((targets, serde_json::json!({
+        (targets, serde_json::json!({
             "agent": agent,
-            "profile": known.then_some(served),
+            "profile": known.then_some(&selected.profile),
             "effective": view.effective.iter().map(|s| s.redacted()).collect::<Vec<_>>(),
             "keptOnRemoval": view.kept_on_removal.iter().map(|s| {
                 let mut row = serde_json::json!(s.redacted());
@@ -122,13 +124,17 @@ pub async fn get_mcp_servers(
                 }))
                 .collect::<Vec<_>>(),
             "driftPaused": view.drift_paused,
+            "nativePluginFailed": provider
+                .as_ref()
+                .and_then(|read| read.as_ref().err())
+                .and_then(native_data::PluginFailed::of)
+                .map(|failed| &failed.plugin),
             "nativeStore": view.native_store,
-        })))
-    })
-    .await;
+        }))
+    }).await;
 
     match result {
-        Ok(Ok((targets, mut body))) => {
+        Ok((targets, mut body)) => {
             super::mcp_auth::annotate_login_state(
                 &state,
                 &mut body,
@@ -139,12 +145,172 @@ pub async fn get_mcp_servers(
             .await;
             Json(body).into_response()
         }
-        Ok(Err(refused)) => refused,
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "resolve_failed"})),
+        Err(refused) => refused,
+    }
+}
+
+fn resolve_failed() -> axum::response::Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error": "resolve_failed"})),
+    )
+        .into_response()
+}
+
+fn surface_cwd() -> std::path::PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+const MCP_STORE_LOOKUP_LIMIT: Duration = Duration::from_secs(2);
+static MCP_STORE_LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+
+type NativeAnswer = Option<anyhow::Result<mcp_model::NativeRead>>;
+
+#[derive(Clone, Default)]
+struct McpSettingsRequest {
+    profile: Option<String>,
+    agent: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+struct McpSelection {
+    profile: String,
+    identity: Option<(u64, u64)>,
+    agent: String,
+    cwd: PathBuf,
+    provider: Option<native_data::McpSnapshot>,
+}
+
+impl McpSettingsRequest {
+    fn for_agent(agent: String) -> Self {
+        Self {
+            profile: None,
+            agent: Some(agent),
+        }
+    }
+
+    fn capture(&self, served: &str) -> (McpSelection, Option<crate::session::Storage>) {
+        let profile =
+            crate::session::config::effective_profile(self.profile.as_deref().unwrap_or(served));
+        let storage = crate::session::Storage::open_reference(&profile).ok();
+        let identity = storage
+            .as_ref()
+            .and_then(|store| store.bound_profile_identity().ok());
+        let agent = resolve_agent(&profile, self.agent.clone());
+        let cwd = surface_cwd();
+        let provider = native_data::surface_mcp_snapshot(&agent, Some(&profile), Some(&cwd));
+        (
+            McpSelection {
+                profile,
+                identity,
+                agent,
+                cwd,
+                provider,
+            },
+            storage,
         )
-            .into_response(),
+    }
+
+    /// Provider lookups and dispatch run outside the namespace. Keep the profile handle alive
+    /// across that gap so a replacement cannot reuse the old directory's identity.
+    async fn run<T: Send + 'static>(
+        self,
+        state: &AppState,
+        read: bool,
+        use_route: impl FnOnce(McpSelection, NativeAnswer, Option<String>) -> T + Send + 'static,
+    ) -> Result<T, axum::response::Response> {
+        let request = self.clone();
+        let route = state
+            .blocking_on_served_profile(move |served| {
+                if let Some(profile) = request.profile.as_deref() {
+                    require_listed_profile(profile)?;
+                }
+                let (selected, binding) = request.capture(served);
+                // The built-in reader needs no unlocked provider phase. Use the selection
+                // under the same guard so a queued rename can't split capture from use.
+                let route = if selected.provider.is_none() {
+                    ControlFlow::Break(use_route(selected, None, None))
+                } else {
+                    ControlFlow::Continue((selected, binding, use_route))
+                };
+                Ok::<_, axum::response::Response>(route)
+            })
+            .await
+            .map_err(|_| resolve_failed())??;
+        let (selected, binding, use_route) = match route {
+            ControlFlow::Break(result) => return Ok(result),
+            ControlFlow::Continue(provider) => provider,
+        };
+        let current = resolve_mcp_store(selected.provider.clone()).await?;
+        let (selected, answer, key) = if read && current.is_some() {
+            let selected = self
+                .with_current(state, selected, None, |selected| selected)
+                .await?;
+            let read = native_data::read_mcp(current).await;
+            let current = resolve_mcp_store(selected.provider.clone()).await?;
+            let key = current
+                .as_ref()
+                .and_then(|call| call.as_ref().ok())
+                .map(|call| call.drift_key.clone());
+            let answer = read.if_resolved(current);
+            if matches!(&answer, Some(Err(error)) if error.is::<native_data::SettingsChanged>()) {
+                return Err(stale());
+            }
+            (selected, answer, key)
+        } else {
+            let key = current
+                .transpose()
+                .map_err(|_| resolve_failed())?
+                .map(|call| call.drift_key);
+            (selected, None, key)
+        };
+        self.with_current(state, selected, binding, move |selected| {
+            use_route(selected, answer, key)
+        })
+        .await
+    }
+
+    async fn with_current<T: Send + 'static>(
+        &self,
+        state: &AppState,
+        selected: McpSelection,
+        binding: Option<crate::session::Storage>,
+        work: impl FnOnce(McpSelection) -> T + Send + 'static,
+    ) -> Result<T, axum::response::Response> {
+        let request = self.clone();
+        state
+            .blocking_on_served_profile(move |served| {
+                let _binding = binding;
+                if request.capture(served).0 != selected {
+                    return Err(stale());
+                }
+                Ok(work(selected))
+            })
+            .await
+            .map_err(|_| resolve_failed())?
+    }
+}
+
+async fn resolve_mcp_store(
+    snapshot: Option<native_data::McpSnapshot>,
+) -> Result<Option<anyhow::Result<NativeCall>>, axum::response::Response> {
+    let Some(snapshot) = snapshot else {
+        return Ok(None);
+    };
+    // Timed-out syscalls may still be running. Hold the permit in the worker until it exits.
+    let permit = MCP_STORE_LOOKUPS
+        .try_acquire()
+        .map_err(|_| resolve_failed())?;
+    let mut work = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        snapshot.resolve()
+    });
+    match tokio::time::timeout(MCP_STORE_LOOKUP_LIMIT, &mut work).await {
+        Ok(result) => result.map(Some).map_err(|_| resolve_failed()),
+        Err(_) => {
+            work.abort(); // Cancels queued work, not a blocking syscall that already started.
+            Err(resolve_failed())
+        }
     }
 }
 
@@ -161,13 +327,34 @@ pub struct ResolveConflictBody {
     fingerprint: String,
 }
 
-/// The native file the served profile reads for `agent`, or `None` when `store`
-/// names another one. Every drift action refuses those. Nothing is parsed.
-fn served_store_path(profile: &str, agent: &str, store: &str) -> anyhow::Result<Option<PathBuf>> {
-    let profile_opt = (!profile.is_empty()).then_some(profile);
-    let session_env = mcp_model::session_env_for_discovery(profile_opt);
-    let path = mcp_model::served_native_path(agent, profile_opt, &session_env, None)?;
+/// Only the built-in reader needs to look up its path here. Plugin routes already have a
+/// resolved key, which may name a different config file than the built-in reader would open.
+fn builtin_store_path(selected: &McpSelection, store: &str) -> anyhow::Result<Option<PathBuf>> {
+    let profile = Some(selected.profile.as_str());
+    let session_env = mcp_model::session_env_for_discovery(profile);
+    let path = mcp_model::served_native_path(&selected.agent, profile, &session_env, None)?;
     Ok((mcp_model::store_key(&path) == store).then_some(path))
+}
+
+fn drift_read(
+    selected: &McpSelection,
+    store: &str,
+    provider: NativeAnswer,
+    key: Option<String>,
+) -> anyhow::Result<NativeAnswer> {
+    let read = if let Some(read) = provider {
+        if key.as_deref() != Some(store) {
+            return Ok(None);
+        }
+        read
+    } else {
+        let Some(path) = builtin_store_path(selected, store)? else {
+            return Ok(None);
+        };
+        mcp_model::read_native_at(&selected.agent, path, None)
+    };
+    // The built-in path can change between the check above and this read.
+    Ok((!read.as_ref().is_ok_and(|read| read.store != store)).then_some(read))
 }
 
 fn stale() -> axum::response::Response {
@@ -221,21 +408,15 @@ pub async fn resolve_mcp_conflict(
     }
 
     let (agent, winner_label, server) = (body.agent.clone(), body.winner.clone(), name.clone());
-    let writing = state.acp_supervisor.mcp_write();
-    let result = state
-        .blocking_on_served_profile(move |profile| {
+    let supervisor = state.acp_supervisor.clone();
+    let result = McpSettingsRequest::for_agent(agent.clone())
+        .run(&state, true, move |selected, provider, key| {
+            let writing = supervisor.mcp_write();
             let result = (|| {
-                // Re-resolve the current conflicts and find the one for `name`; the
-                // fingerprint guard in resolve_conflict rejects a stale resolution.
-                let Some(path) = served_store_path(profile, &body.agent, &body.store)? else {
+                let Some(read) = drift_read(&selected, &body.store, provider, key)? else {
                     return Ok(mcp_state::ResolveStatus::Stale);
                 };
-                let read = mcp_model::read_native_at(&body.agent, path, None)?;
-                // The path can change between the check above and this read.
-                if read.store != body.store {
-                    return Ok(mcp_state::ResolveStatus::Stale);
-                }
-                let reconcile = mcp_state::reconcile_agent(&body.agent, &read)?;
+                let reconcile = mcp_state::reconcile_agent(&body.agent, &read?)?;
                 let Some(conflict) = reconcile
                     .conflicts
                     .into_iter()
@@ -263,7 +444,7 @@ pub async fn resolve_mcp_conflict(
         }
         Ok(Ok(mcp_state::ResolveStatus::Stale)) => stale(),
         Ok(Err(e)) => refusal_or_internal(e),
-        Err(_) => internal_error(),
+        Err(refused) => refused,
     }
 }
 
@@ -293,21 +474,18 @@ pub async fn keep_mcp_server(
         return bad_body();
     };
     let (agent, server) = (body.agent.clone(), name.clone());
-    let writing = state.acp_supervisor.mcp_write();
-    let result = state
-        .blocking_on_served_profile(move |profile| {
+    let supervisor = state.acp_supervisor.clone();
+    let result = McpSettingsRequest::for_agent(agent.clone())
+        .run(&state, true, move |selected, provider, key| {
+            let writing = supervisor.mcp_write();
             let result = (|| {
-                let Some(path) = served_store_path(profile, &body.agent, &body.store)? else {
-                    return Ok(None);
-                };
-                // A list with this row can't be current while the native file is broken, and the
-                // path can change between the check above and this read.
-                let Ok(read) = mcp_model::read_native_at(&body.agent, path, None) else {
+                // A list with this row can't be current while its servers can't be read.
+                let Some(Ok(read)) = drift_read(&selected, &body.store, provider, key)? else {
                     return Ok(None);
                 };
                 // Keeping a server added back since the list was shown would promote the old
                 // definition over the new one.
-                if read.store != body.store || mcp_state::is_added_back(&read, &name) {
+                if mcp_state::is_added_back(&read, &name) {
                     return Ok(None);
                 }
                 mcp_state::keep_removed(&body.agent, &body.store, &name).map(Some)
@@ -334,7 +512,7 @@ pub async fn keep_mcp_server(
         )
             .into_response(),
         Ok(Err(e)) => refusal_or_internal(e),
-        Err(_) => internal_error(),
+        Err(refused) => refused,
     }
 }
 
@@ -356,11 +534,16 @@ pub async fn drop_mcp_server(
         return bad_body();
     };
     let (agent, server) = (body.agent.clone(), name.clone());
-    let writing = state.acp_supervisor.mcp_write();
-    let result = state
-        .blocking_on_served_profile(move |profile| {
+    let supervisor = state.acp_supervisor.clone();
+    let result = McpSettingsRequest::for_agent(agent.clone())
+        .run(&state, false, move |selected, _, key| {
+            let writing = supervisor.mcp_write();
             let result = (|| {
-                if served_store_path(profile, &body.agent, &body.store)?.is_none() {
+                let current = match key {
+                    Some(key) => key == body.store,
+                    None => builtin_store_path(&selected, &body.store)?.is_some(),
+                };
+                if !current {
                     return Ok::<_, anyhow::Error>(None);
                 }
                 mcp_state::forget_native(&body.agent, &body.store, &name).map(Some)
@@ -377,7 +560,8 @@ pub async fn drop_mcp_server(
             tracing::info!(target: "http.api", name = %server, %agent, "mcp server dropped");
             Json(serde_json::json!({"status": "dropped"})).into_response()
         }
-        _ => internal_error(),
+        Ok(Err(_)) => internal_error(),
+        Err(refused) => refused,
     }
 }
 
@@ -425,22 +609,34 @@ pub(crate) async fn run_write<R: Send + 'static>(
     state: &AppState,
     write: impl FnOnce() -> Result<R, McpWriteError> + Send + 'static,
 ) -> Result<R, McpWriteError> {
+    let io = |e: tokio::task::JoinError| McpWriteError::Io(e.into());
     let writing = state.acp_supervisor.mcp_write();
-    state
-        .blocking_on_served_profile(move |profile| {
-            let result = write().map_err(|e| {
-                let agent = resolve_agent(profile, None);
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-                let profile_opt = (!profile.is_empty()).then_some(profile);
-                mcp_overrides::classify_missing(e, &agent, profile_opt, &cwd)
-            });
+    let missing = match state
+        .blocking_on_served_profile(move |_| {
+            let result = write();
             if result.is_err() {
                 writing.stored_nothing();
             }
             result
         })
         .await
-        .unwrap_or_else(|e| Err(McpWriteError::Io(e.into())))
+        .map_err(io)?
+    {
+        Err(e @ McpWriteError::NotFound(_)) => e,
+        result => return result,
+    };
+    Err(McpSettingsRequest::default()
+        .run(state, true, move |selected, provider, _| {
+            mcp_overrides::classify_missing(
+                missing,
+                &selected.agent,
+                Some(&selected.profile),
+                &selected.cwd,
+                provider.as_ref(),
+            )
+        })
+        .await
+        .map_err(|_| McpWriteError::Io(native_data::SettingsChanged.into()))?)
 }
 
 fn bad_json() -> axum::response::Response {
@@ -576,7 +772,7 @@ fn session_not_found() -> axum::response::Response {
     api_error_with_code_header(ApiErrorCode::SessionNotFound, "Session not found")
 }
 
-fn profile_not_found(name: &str) -> axum::response::Response {
+pub(super) fn profile_not_found(name: &str) -> axum::response::Response {
     api_error_with_code_header(
         ApiErrorCode::ProfileNotFound,
         format!("Profile '{}' does not exist", name.escape_debug()),
@@ -1227,6 +1423,196 @@ mod tests {
         std::fs::write(dir.join(".claude.json"), r#"{"mcpServers":{}}"#).unwrap();
         let reply = call(&f.app, Method::POST, uri, body).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+
+    const NATIVE_SERVERS: &str = "/api/mcp/servers?agent=claude";
+
+    fn configure_claude_store(path: &std::path::Path) {
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_config_dir
+                .insert("claude".into(), path.to_str().unwrap().into());
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn mcp_settings_does_not_probe_the_stalled_default_for_a_configured_store() {
+        use crate::plugin::native_data::test_support::{on_default_store_identity, FakeProvider};
+        let f = fixture().await;
+        let home = f._guard.path().canonicalize().unwrap();
+        let _env = crate::session::test_support::isolate_home(&home);
+        let configured = home.join("configured");
+        std::fs::create_dir(&configured).unwrap();
+        configure_claude_store(&configured);
+        let (provider, _slot, _registry) = FakeProvider::install();
+        provider.answer(Some(
+            json!({"servers": {"configured-only": {"command": "configured"}}}),
+        ));
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let _gate = on_default_store_identity(&home.join(".claude"), move || {
+            _ = entered.send(());
+            _ = held.recv_timeout(std::time::Duration::from_secs(8));
+        });
+        let reply = call(&f.app, Method::GET, NATIVE_SERVERS, Value::Null).await;
+        let probed_default = observed.try_recv().is_ok();
+        drop(release);
+        assert!(
+            !probed_default,
+            "configured MCP Settings entered the stalled default lookup"
+        );
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert!(reply.body["effective"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["name"] == "configured-only"));
+        assert_eq!(
+            provider.params.lock().unwrap()[0]["store"],
+            json!({"dir": configured, "exported": true})
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn mcp_settings_refuses_stale_selection_during_either_lookup() {
+        use crate::plugin::native_data::test_support::{on_next_store_resolution, FakeProvider};
+        use std::time::Duration;
+        let f = fixture().await;
+        let home = f._guard.path().canonicalize().unwrap();
+        let _env = crate::session::test_support::isolate_home(&home);
+        let (provider, _slot, _registry) = FakeProvider::install();
+        provider.answer(Some(
+            json!({"servers": {"stale-only": {"command": "stale"}}}),
+        ));
+        for recheck in [false, true] {
+            configure_claude_store(&home.join("initial"));
+            provider.params.lock().unwrap().clear();
+            let (entered, observed) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let pause = move || {
+                _ = entered.send(());
+                _ = held.recv_timeout(Duration::from_secs(8));
+            };
+            if recheck {
+                on_next_store_resolution(move || on_next_store_resolution(pause));
+            } else {
+                on_next_store_resolution(pause);
+            }
+            let app = f.app.clone();
+            let listing = tokio::spawn(async move {
+                call(
+                    &app,
+                    Method::GET,
+                    "/api/mcp/servers?agent=claude&profile=work",
+                    Value::Null,
+                )
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), observed)
+                .await
+                .unwrap()
+                .unwrap();
+            let namespace =
+                tokio::time::timeout(Duration::from_secs(1), f.state.profile_namespace.write())
+                    .await
+                    .expect("profile writer must enter while MCP Settings is resolving");
+            if recheck {
+                let root = crate::session::get_profile_dir_path("work").unwrap();
+                std::fs::rename(&root, root.with_extension("old")).unwrap();
+                std::fs::create_dir(&root).unwrap();
+            } else {
+                configure_claude_store(&home.join("moved"));
+            }
+            drop(namespace);
+            release.send(()).unwrap();
+            let reply = listing.await.unwrap();
+            assert_eq!(
+                reply.status,
+                StatusCode::CONFLICT,
+                "{recheck}: {}",
+                reply.body
+            );
+            assert_eq!(provider.params.lock().unwrap().len(), usize::from(recheck));
+            assert!(!crate::session::get_app_dir()
+                .unwrap()
+                .join("mcp_state.json")
+                .exists());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn mcp_settings_times_out_without_consuming_the_stalled_result() {
+        use crate::plugin::native_data::test_support::{on_next_store_resolution, FakeProvider};
+        use std::time::Duration;
+        let f = fixture().await;
+        let (provider, _slot, _registry) = FakeProvider::install();
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        on_next_store_resolution(move || {
+            _ = entered.send(());
+            _ = held.recv_timeout(Duration::from_secs(8));
+        });
+        let app = f.app.clone();
+        let listing =
+            tokio::spawn(async move { call(&app, Method::GET, NATIVE_SERVERS, Value::Null).await });
+        tokio::time::timeout(Duration::from_secs(5), observed)
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(4), listing)
+            .await
+            .expect("MCP Settings must answer before the filesystem lookup finishes")
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(reply.body["error"], "resolve_failed");
+        assert!(provider.params.lock().unwrap().is_empty());
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn drift_actions_work_on_the_servers_a_plugin_listed() {
+        let f = fixture().await;
+        let dir = f._guard.path().join("store");
+        std::fs::create_dir_all(&dir).unwrap();
+        let native = r#"{"mcpServers":{"decoy":{"command":"d"}}}"#;
+        std::fs::write(dir.join(".claude.json"), native).unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", dir)]);
+        let (provider, _slot, _registry) =
+            crate::plugin::native_data::test_support::FakeProvider::install();
+        let list = async |servers: Value| {
+            provider.answer(Some(json!({ "servers": servers })));
+            let uri = "/api/mcp/servers?agent=claude";
+            call(&f.app, Method::GET, uri, Value::Null).await.body
+        };
+        let (old, new) = (json!({"command": "old"}), json!({"command": "new"}));
+        list(json!({"fs": old, "k": old, "d": old})).await;
+        let view = list(json!({"fs": new})).await;
+        assert_eq!(view["keptOnRemoval"].as_array().unwrap().len(), 2, "{view}");
+
+        let body = json!({"agent": "claude", "winner": "native", "store": view["nativeStore"],
+            "fingerprint": view["conflicts"][0]["fingerprint"]});
+        // Added back in the plugin's list, or unknown because the plugin fails.
+        for reply in [Some(json!({"servers": {"fs": new, "k": new}})), None] {
+            provider.answer(reply);
+            let uri = "/api/mcp/servers/k/keep";
+            let reply = call(&f.app, Method::POST, uri, body.clone()).await;
+            assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+        }
+        provider.answer(Some(json!({"servers": {"fs": new}})));
+        for action in ["fs/resolve", "k/keep", "d/drop"] {
+            let uri = format!("/api/mcp/servers/{action}");
+            let reply = call(&f.app, Method::POST, &uri, body.clone()).await;
+            assert_eq!(reply.status, StatusCode::OK, "{action}: {}", reply.body);
+        }
+        let view = list(json!({"fs": new})).await;
+        assert_eq!(view["conflicts"], json!([]), "{view}");
+        assert_eq!(view["keptOnRemoval"], json!([]), "{view}");
     }
 
     #[tokio::test]

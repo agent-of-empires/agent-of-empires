@@ -139,6 +139,15 @@ describe("McpServers conflict resolution", () => {
   });
 });
 
+describe("McpServers without the agent's own servers", () => {
+  it("names the plugin that failed instead of blaming the config", async () => {
+    fetchMcpServers.mockResolvedValue(response({ driftPaused: true, nativePluginFailed: "Claude" }));
+    render(<McpServers />);
+    expect(await screen.findByText(/disable the Claude plugin and enable it again/)).toBeTruthy();
+    expect(screen.queryByText(/Drift detection is paused/)).toBeNull();
+  });
+});
+
 describe("McpServers keep / drop", () => {
   function keptResponse() {
     return response({

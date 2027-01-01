@@ -10,8 +10,8 @@ use axum::{
 use serde::Deserialize;
 
 use super::mcp::{
-    internal_error, non_empty, project_not_found, registered_project, require_listed_profile,
-    resolve_agent, JsonBody,
+    internal_error, non_empty, profile_not_found, project_not_found, registered_project,
+    require_listed_profile, resolve_agent, JsonBody,
 };
 use super::mutation_guard::ElevatedMutationGuard;
 use super::{api_error, api_error_with_code_header, AppState};
@@ -21,6 +21,7 @@ use crate::daemon::{
     McpLoginSupport, McpLoginUnusedReason, McpLogoutResult, McpRedirectMode, McpRedirectRequest,
 };
 use crate::mcp_oauth::OAuthError;
+use crate::plugin::native_data;
 use crate::server::auth::{CallerAddress, CredentialFreeCaller};
 use crate::server::mcp_auth::{AttemptStatus, CallbackInput, Completed, LoginError, RedirectMode};
 use crate::server::mcp_probe::{Probe, ProbeReason};
@@ -29,7 +30,7 @@ use crate::session::mcp::mcp_auth::{
     McpLoginIneligible,
 };
 use crate::session::mcp::mcp_auth_store::StoredLoginSummary;
-use crate::session::mcp::mcp_model::{self, McpProvenance, ResolvedMcpServer};
+use crate::session::mcp::mcp_model::{self, McpProvenance, NativeInput, ResolvedMcpServer};
 use crate::session::mcp::mcp_toggle::{self, McpToggles};
 
 macro_rules! dashboard_mcp_path {
@@ -327,21 +328,39 @@ async fn resolve_key(
         return Err(project_required(&server));
     }
     let explicit_profile = profile.is_some();
+    let profile = non_empty(profile.unwrap_or_else(|| state.served_profile().to_string()));
+    // A profile renamed during the call must not resolve to a same-named global server.
+    let require_profile = move |name: Option<&str>, served: &str| match name {
+        Some(name) if explicit_profile => require_listed_profile(name),
+        Some(name) if name != served => Err(profile_not_found(name)),
+        _ => Ok(()),
+    };
+    let ((agent, project_path, cwd), provider) = native_data::read_mcp_settled(|| async {
+        let (profile, project, agent) = (profile.clone(), project.clone(), agent.clone());
+        state
+            .blocking_on_served_profile(move |served| {
+                let profile = profile.as_deref();
+                require_profile(profile, served)?;
+                let project_path = project
+                    .map(|path| registered_project(profile, &path))
+                    .transpose()?
+                    .map(|project| std::path::PathBuf::from(project.path));
+                let cwd = match &project_path {
+                    Some(path) => path.clone(),
+                    None => crate::session::get_app_dir().map_err(|_| internal_error())?,
+                };
+                let agent = resolve_agent(profile.unwrap_or_default(), agent);
+                let call = native_data::surface_mcp_call(&agent, profile, Some(&cwd));
+                Ok(((agent, project_path, cwd), call))
+            })
+            .await
+            .unwrap_or_else(|_| Err(internal_error()))
+    })
+    .await?;
     state
         .blocking_on_served_profile(move |served| {
-            let profile = non_empty(profile.unwrap_or_else(|| served.to_string()));
-            if let Some(name) = profile.as_deref().filter(|_| explicit_profile) {
-                require_listed_profile(name)?;
-            }
-            let project_path = project
-                .map(|path| registered_project(profile.as_deref(), &path))
-                .transpose()?
-                .map(|project| std::path::PathBuf::from(project.path));
-            let cwd = match &project_path {
-                Some(path) => path.clone(),
-                None => crate::session::get_app_dir().map_err(|_| internal_error())?,
-            };
-            let agent = resolve_agent(profile.as_deref().unwrap_or_default(), agent);
+            require_profile(profile.as_deref(), served)?;
+            let provider = provider.if_current(&agent, profile.as_deref(), Some(&cwd));
             let toggles = mcp_toggle::load_toggle_layers(
                 &McpToggles::new(),
                 profile.as_deref(),
@@ -353,11 +372,22 @@ async fn resolve_key(
                 profile.as_deref(),
                 &cwd,
                 &cwd,
-                &session_env,
-                None,
+                &NativeInput {
+                    session_env: &session_env,
+                    config_override: None,
+                    provider: provider.as_ref(),
+                },
                 &toggles,
             );
             effective.extend(mcp_model::resolve_disabled(profile.as_deref(), &toggles));
+            if let Some(Err(error)) = &provider {
+                if !effective.iter().any(|found| found.def.name == server) {
+                    return Err(api_error_with_code_header(
+                        ApiErrorCode::McpServerNotFound,
+                        crate::session::mcp::mcp_overrides::unchecked(&server, &agent, error),
+                    ));
+                }
+            }
             pick(
                 effective,
                 project_path.as_deref(),

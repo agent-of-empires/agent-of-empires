@@ -4338,7 +4338,9 @@ export interface McpServersResponse {
   disabled: McpServerView[];
   conflicts: McpConflictView[];
   driftPaused: boolean;
-  /** The native config file the drift is about; keep, drop and resolve send it back. */
+  /** The plugin that failed to read the agent's own servers, which are then missing. */
+  nativePluginFailed?: string | null;
+  /** Names the config file and reader the drift is about; keep, drop and resolve send it back. */
   nativeStore: string;
 }
 
@@ -4599,14 +4601,22 @@ export interface SkillDetail {
   description: string;
   provenance: SkillProvenance;
   content: string;
+  /** The physical folder an external skill was read from. */
+  location?: string;
 }
 
 export interface SkillRoot {
   id: string;
   label: string;
   relativePath: string;
+  /** The physical directory, which can move while the page is open. */
+  location: string;
   consumers: string[];
   legacy: boolean;
+  /** The folder did not answer in time, so none of its skills are listed. */
+  unanswered?: boolean;
+  /** The folder is there. False when it did not answer. */
+  exists: boolean;
 }
 
 export interface SkillsResponse {
@@ -4617,6 +4627,8 @@ export interface SkillsResponse {
 export interface SkillMutationResult {
   ok: boolean;
   directory?: string;
+  /** After an adopt, the folder the skill was copied from. */
+  location?: string;
   error?: string;
   status?: number;
 }
@@ -4636,6 +4648,7 @@ async function skillMutation(url: string, method: string, body?: unknown): Promi
       body === undefined ? { method } : jsonInit(method, body),
       (p) => ({
         directory: (p.directory as string | null | undefined) ?? undefined,
+        location: (p.location as string | null | undefined) ?? undefined,
       }),
     );
   } catch (error) {
@@ -4658,9 +4671,10 @@ export function deleteSkill(directory: string): Promise<SkillMutationResult> {
   return skillMutation(`/api/skills/${encodeURIComponent(directory)}`, "DELETE");
 }
 
-export function adoptSkill(source: string, directory: string, destination?: string): Promise<SkillMutationResult> {
+/** `location` is where the source root was when the user reviewed the skill; the Daemon refuses if it moved. */
+export function adoptSkill(source: string, directory: string, location?: string): Promise<SkillMutationResult> {
   return skillMutation(`/api/skills/${encodeURIComponent(source)}/${encodeURIComponent(directory)}/adopt`, "POST", {
-    destination,
+    location,
   });
 }
 
@@ -4671,8 +4685,12 @@ export type SkillSyncStatus = "created" | "updated" | "unchanged" | "removed" | 
  *  alone) and `error`. */
 export interface SkillSyncOutcome {
   root: string;
+  /** The root's {@link SkillRoot.location} this outcome is about. */
+  location: string;
   directory: string;
   status: SkillSyncStatus;
+  /** A conflict that naming the skill in `replace` settles. */
+  replaceable: boolean;
   message: string | null;
 }
 
@@ -4692,18 +4710,20 @@ export interface SkillSyncResult {
  *  directory is overwritten instead of left alone; omitting it (or passing an
  *  empty array) overwrites nothing. `directories`, when non-empty, reconciles
  *  only those skills and skips orphan removal for everything else, so a
- *  single-skill share cannot touch unrelated skills. Distinct shape from
+ *  single-skill share cannot touch unrelated skills. `locations` maps a root
+ *  to where the user reviewed it; the Daemon refuses if it moved. Distinct shape from
  *  {@link skillMutation} (outcomes array, not a single directory), so this is
  *  a sibling rather than a reuse. */
 export async function syncSkills(options?: {
   roots?: string[];
   replace?: string[];
   directories?: string[];
+  locations?: Record<string, string>;
 }): Promise<SkillSyncResult> {
   try {
     return await skillRequest<SkillSyncResult>(
       "/api/skills/sync",
-      jsonInit("POST", { roots: options?.roots, replace: options?.replace, directories: options?.directories }),
+      jsonInit("POST", options ?? {}),
       (p) => ({ outcomes: (p.outcomes as SkillSyncOutcome[] | undefined) ?? [] }),
       { outcomes: [] },
     );

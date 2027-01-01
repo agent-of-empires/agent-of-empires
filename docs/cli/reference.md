@@ -2026,6 +2026,7 @@ Copy an external skill into AoE's managed store
 
 ###### **Options:**
 
+* `--location <PATH>` — The folder `aoe skill view --source SOURCE` read the skill from. When given, the skill is not copied if the source is another folder by now
 * `--as <DESTINATION>` — Destination directory name in AoE's managed store
 
 
@@ -2050,8 +2051,8 @@ Copy AoE-managed skills into the agents' own skills directories
 
 ###### **Options:**
 
-* `--root <ID>` — Limit the sync to these source roots. Repeatable. Defaults to all of them
-* `--replace <DIRECTORY>` — Take over this skill in the agents' directories, overwriting a skill AoE does not manage or a propagated copy that was edited there. Repeatable. Without it a sync never overwrites anything it did not itself write
+* `--root <ID[=LOCATION]>` — Limit the sync to these source roots. Repeatable. Defaults to all of them. With `=LOCATION`, nothing is synced when the root is another folder by now
+* `--replace <DIRECTORY>` — Take over this skill in the agents' directories, overwriting a skill AoE does not manage or a propagated copy that was edited there. Repeatable. Without it a sync never overwrites anything it did not itself write. Needs `--root ID=LOCATION`, as the sync that reported the conflict prints it
 * `--only <DIRECTORY>` — Reconcile only this skill. Repeatable. Defaults to every managed skill
 * `--json` — Output the per-skill outcomes as JSON
 

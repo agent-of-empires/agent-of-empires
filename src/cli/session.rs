@@ -928,6 +928,12 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
         "Claude store: {}",
         terminal_text(&request.claude_config_dir.to_string_lossy())
     );
+    if let Some(plugin) = &plan.partial_from {
+        println!(
+            "  (the {} plugin returned only part of the list)",
+            terminal_text(plugin)
+        );
+    }
     let count = plan.candidates.len();
     if count == 0 {
         println!("No new Claude Code sessions to import.");
@@ -997,6 +1003,12 @@ async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
         eprintln!(
             "Skipping {}: its project path is missing or being purged",
             terminal_text(&path)
+        );
+    }
+    if outcome.unlisted > 0 {
+        eprintln!(
+            "Skipping {} session(s): the latest list does not offer them any more; rerun the import to check",
+            outcome.unlisted
         );
     }
     println!("✓ Imported {} session(s).", outcome.created_ids.len());

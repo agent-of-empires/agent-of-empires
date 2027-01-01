@@ -319,7 +319,9 @@ Each row of `GET /api/mcp/servers` whose server can log in carries `loginId`: th
 provenance, name and canonical URL, so a login made for an earlier URL of that
 server does not match the row. `GET /api/mcp/servers?profile=<name>` resolves the set of
 that profile instead of the Daemon's, so a Client showing another profile lists the
-servers its login start resolves.
+servers its login start resolves. `nativePluginFailed` is the display name of the plugin
+that reads the agent's own servers when it failed, so those are missing from the list,
+else `null`.
 
 Rows of both `effective` and `disabled` servers that can log in (aoe-owned http
 servers without a static `Authorization` header) also say what a Client should offer:
@@ -400,13 +402,21 @@ Physical source roots are stable ids:
 
 | Source id | Directory | Consumers |
 | --- | --- | --- |
-| `claude-user` | `~/.claude/skills` | Claude, OpenCode |
+| `claude-user` | `skills` in Claude's store, by default `~/.claude/skills` | Claude, OpenCode |
 | `agents-standard` | `~/.agents/skills` | Codex, OpenCode |
 | `gemini-user` | `~/.gemini/skills` | Gemini |
 | `opencode-user` | `~/.config/opencode/skills` | OpenCode |
 | `kimi-legacy` | `~/.kimi-code/skills` | Kimi legacy installations |
 | `prime-agent-user` | `~/.prime/agent/skills` | Prime Agent |
 | `aoe-managed` | `<app-dir>/skills` | AoE-managed packages |
+
+Claude's store is `session.agent_config_dir` for `claude`, else
+`CLAUDE_CONFIG_DIR` from the profile's host `environment` or the process, else
+`~/.claude`. A `HOME` entry in `environment` moves `~`. When it is not `~/.claude`, `claude-user`
+serves Claude only, and OpenCode, which always reads `~/.claude/skills`, gets
+that directory as `opencode-claude`. A root's `relativePath` is absolute when it
+is outside the home directory. The skills endpoints read both settings from
+the profile the Daemon serves.
 
 ### GET /api/skills
 
@@ -430,19 +440,37 @@ same directory name remain separate source-qualified entries.
       "id": "claude-user",
       "label": "Claude",
       "relativePath": ".claude/skills",
+      "location": "/home/me/.claude/skills",
       "consumers": ["claude", "opencode"],
       "primaryAgent": "claude",
-      "legacy": false
+      "legacy": false,
+      "unanswered": false,
+      "exists": true
     }
   ]
 }
 ```
 
+A root whose folder does not answer within five seconds, for example on a hung
+network drive, has `unanswered` true and none of its skills are listed. Reading
+or adopting from it answers `503 skill_root_unavailable`; a sync answers as
+described [below](#post-apiskillssync). A folder that answers while a read or copy
+inside it makes no progress for ten seconds is treated the same way until that
+work ends.
+
+`exists` says whether the root's folder is there. It is false when the folder did
+not answer. A sync creates a missing folder.
+
+`location` is the physical directory behind the root, with symlinks resolved. It
+changes when the store moves. Send it back with an adopt or a sync that replaces,
+as below, to be refused with `409 skill_root_moved` when the root is no longer
+the directory you looked at.
+
 ### GET /api/skills/{source}/{directory}
 
 Reads one source-qualified package and returns its full `SKILL.md` in the
-`content` field. Use `aoe-managed` for a managed skill or one of the external
-source ids above.
+`content` field, and the root's `location` for an external skill. Use
+`aoe-managed` for a managed skill or one of the external source ids above.
 
 ### POST /api/skills
 
@@ -455,7 +483,9 @@ Creates a managed skill and scaffolds its `SKILL.md`.
 ### PUT /api/skills/{directory}
 
 Replaces a managed skill's `SKILL.md` after validating its frontmatter and
-1 MiB size limit.
+1 MiB size limit. Neither this nor a delete looks at an external root: the
+copies agents have change with the next sync. A skill AoE does not manage
+answers `404 skill_not_found`.
 
 ```json
 { "content": "---\nname: release-check\ndescription: Validate a release candidate\n---\n" }
@@ -469,10 +499,18 @@ through AoE.
 ### POST /api/skills/{source}/{directory}/adopt
 
 Copies an external package into the managed store without changing the source.
-The optional `destination` field changes the managed directory name.
+The optional `destination` field changes the managed directory name, and the
+optional `location` is the source root's `location` you reviewed.
 
 ```json
-{ "destination": "team-review" }
+{ "destination": "team-review", "location": "/home/me/.claude/skills" }
+```
+
+Answers `201` with the managed name and the source root's `location` it copied
+from, whether or not you sent one:
+
+```json
+{ "ok": true, "directory": "team-review", "location": "/home/me/.claude/skills" }
 ```
 
 ### POST /api/skills/sync
@@ -496,6 +534,29 @@ AoE-owned, so later syncs keep it current on their own. Replacing a symlinked
 entry moves the link aside and leaves whatever it pointed at alone, so a skill
 managed by another tool keeps its own store.
 
+`locations` maps a root id to the `location` you reviewed, taken from the
+conflict's outcome. AoE checks all of them before the first write. When one has
+moved (`409 skill_root_moved`) or does not answer (`503 skill_root_unavailable`),
+the whole sync is refused and nothing is written.
+
+After that check the answer is `200`, also when a root fails. A root that does not
+answer, or stops answering during the sync, gets one `error` outcome with an empty
+`directory`, and the sync goes on with the next root. So a `200` can be partial:
+read every outcome. Skills copied to that root before it stopped answering stay
+there.
+
+Once a root is reported that way, the sync replaces, adds and removes no further
+skill in it. If one such change had already started, the outcome's `message` says
+that it can still finish. Hidden `.tmp-` folders can stay behind; a later sync
+removes those older than an hour, except one that holds a copy you edited.
+
+One sync at a time writes to a folder. Another waits up to five seconds, then
+reports an `error` outcome for each skill, or one with an empty `directory` when
+AoE manages none, and changes nothing there.
+
+A sync and an adopt also take an optional `profile`: when the daemon serves
+another one, the request is refused with `409 profile_not_served`.
+
 Automatic syncs never replace anything.
 
 Returns one outcome per skill per root rather than stopping at the first
@@ -505,13 +566,14 @@ conflict.
 {
   "ok": true,
   "outcomes": [
-    { "root": "claude-user", "directory": "review", "status": "created", "message": null }
+    { "root": "claude-user", "location": "/home/me/.claude/skills", "directory": "review", "status": "created", "replaceable": false, "message": null }
   ]
 }
 ```
 
 `status` is `created`, `updated`, `unchanged`, `removed`, `conflict`, or
-`error`.
+`error`. `replaceable` is true for a conflict that `replace` settles, and false
+when the managed source is gone, since there is nothing to copy.
 
 A propagated copy carries an `.aoe-managed.json` marker naming its root, its
 skill, and the package digest at the time it was written. That marker is the
@@ -527,8 +589,12 @@ such as `skillshare`: a symlinked skill directory is something AoE did not
 deploy, so it is reported and left in place rather than followed or replaced.
 
 Setting `skills.auto_propagate` runs the same sync at session launch for the
-agent being launched. It is off by default because it writes into your real
-agent config directories.
+agent being launched. A sandboxed session gets the skills in its own store
+instead, except a Codex one, which gets none; the host directory is left alone.
+An OpenCode launch also refreshes or removes unedited AoE copies already in
+`~/.claude/skills`, even if another profile moved Claude's store. It creates
+nothing there and keeps edited, unreadable and foreign copies.
+It is off by default because it writes into your real agent config directories.
 
 All skill mutations require a read-write server and an elevated authenticated
 session when login is enabled. They are unavailable in CityHall mode. Adoption
@@ -614,6 +680,12 @@ be read. Other failures have the statuses and codes of a [provider call](plugin-
 such as 404 `provider_call_undeclared` for a page without `search`, 502 `provider_rejected` for an answer
 without a `results` list, and 504 `provider_timeout` after 2 seconds or the call's shorter `timeout_ms`. With `--read-only`, where no plugin runs,
 every search answers 503 `no_host`, and in CityHall mode 403.
+
+## Plugin provider calls
+
+`POST /api/plugins/{id}/provider-calls/{name}` calls a [provider call](plugin-api.md#provider-calls-api_version--30)
+the plugin declares; the body is its params and the answer is the worker's reply. `mcp.list_native`
+returns secrets, so any caller but the Daemon's owner on its Unix socket gets 403 `local_owner_required`.
 
 ## Plugin lifecycle
 
@@ -1686,6 +1758,35 @@ A session changed before admission is skipped.
 A target refused because its lifecycle is busy has a definite failure, not
 an unconfirmed result. A lost receipt is not evidence that no sessions
 restarted. Inspect the same Daemon and profile before issuing another restart.
+
+## POST /api/sessions/import/plan and /apply
+
+`aoe session import` uses both, on the Daemon's Unix socket only. The plan lists
+what can be imported and changes nothing:
+
+- `candidates`: one `{session_id, title, cwd}` per session. `title` can be `null`.
+- `already_imported` and `missing_cwd`: how many sessions were left out because
+  AoE has them, or because their directory is gone.
+- `limit`: the largest number of candidates, when there were more, else `null`.
+- `partial_from`: the display name of the plugin that listed the sessions, when
+  it returned only part of its list, else `null`.
+- `plan_id`: sent when `prepare_apply` was true and there are candidates, else
+  `null`. Post it as `{"plan_id": "..."}` to apply.
+
+Apply lists the sessions again and imports the candidates that are still offered:
+
+- `created_ids`: the new AoE sessions.
+- `skipped_paths`: directories that are gone or being deleted.
+- `unlisted`: how many candidates the new list no longer offers. They are not
+  imported.
+- `launch_selection`: the sessions to start, or `null` when there is nothing to start: the plan asked for no launch or for structured sessions, nothing was imported, or `reconciliation_required` is true.
+- `reconciliation_required`: true when the import was saved but the Daemon could
+  not take it over yet.
+
+Both endpoints return `503` with `AoE-Error-Code: maintenance_unavailable` when
+native-session listing fails or its provider or store changes during validation.
+Nothing is imported. Retry the command; a failed provider call is not an empty
+list and does not fall back to AoE's on-disk listing.
 
 ## POST /api/sessions/archive-unused
 

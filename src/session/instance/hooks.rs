@@ -593,25 +593,83 @@ impl Instance {
     /// Off unless the user opted in, because it writes into their real agent
     /// config dirs. Best-effort: a root that is missing, read-only, or holds a
     /// conflicting skill is logged and never blocks the launch. A sandboxed
-    /// session gets its own copy from `build_container_config`, which reconciles
-    /// into the sandbox dir rather than relying on this host pass.
+    /// session never reads these folders: `build_container_config` reconciles
+    /// into its own store instead.
     fn propagate_managed_skills(&self) {
+        if self.is_sandboxed() {
+            return;
+        }
         // Read the global config, not the profile chain.
         let config = crate::session::config::Config::load_or_warn();
         if !config.skills.auto_propagate {
             return;
         }
-        let (Some(home), Ok(app_dir)) = (dirs::home_dir(), crate::session::get_app_dir()) else {
+        // The session's environment and recorded store, as its launch reads them.
+        let environment = self.resolved_host_environment();
+        let (Some(home), Ok(app_dir)) = (host_home(&environment), crate::session::get_app_dir())
+        else {
             tracing::warn!(target: "session.skills", "skipping skill propagation: no home or app dir");
             return;
         };
+        let roots = self.host_skill_roots(&home, &environment);
         let Some(outcomes) =
-            crate::session::skills_model::sync_for_agent(&home, &app_dir, &self.tool)
+            crate::session::skills_model::sync_for_agent(&roots, &app_dir, &self.tool)
         else {
             tracing::debug!(target: "session.skills", agent = %self.tool, "no skills location known for agent");
             return;
         };
         crate::session::skills_model::log_sync_outcomes(&self.tool, &outcomes);
+    }
+
+    fn host_skill_roots(
+        &self,
+        home: &Path,
+        environment: &[String],
+    ) -> Vec<crate::session::skills_model::SkillRoot> {
+        let recorded = self.selected_claude_store_pin().map(|pin| pin.store);
+        let config = crate::session::config::profile_config::resolve_config_or_warn(
+            &self.effective_profile(),
+        );
+        crate::session::skills_model::launch_skill_roots(
+            home,
+            &self.tool,
+            |tool| {
+                recorded
+                    .clone()
+                    .or_else(|| config.session.agent_config_dir_for(tool, home))
+            },
+            |var| crate::hooks::resolve_config_dir_override(var, environment),
+        )
+    }
+
+    /// What this sandboxed session's launch did not copy because of a symlink, for the user.
+    pub(crate) fn skipped_skills_notice(&self) -> Option<String> {
+        use crate::session::skills_model;
+        if !self.is_sandboxed()
+            || !crate::session::config::Config::load_or_warn()
+                .skills
+                .auto_propagate
+        {
+            return None;
+        }
+        let (home, app_dir) = (host_home(&[])?, crate::session::get_app_dir().ok()?);
+        let config = crate::session::config::profile_config::resolve_config_or_warn(
+            &self.effective_profile(),
+        );
+        let targets = crate::session::config::container_config::sandbox_skills_dirs(
+            &self.tool,
+            Some(&self.get_tool_command()),
+            &config.session,
+            &home,
+            &self.id,
+        );
+        let skips: Vec<String> = targets
+            .iter()
+            .filter_map(|(config_dir, target)| {
+                skills_model::sandboxed_sync_skips(config_dir, target, &app_dir)
+            })
+            .collect();
+        (!skips.is_empty()).then(|| skips.join(" "))
     }
 
     /// Runs `use_agent` with the agent this launch's hooks and trust belong to: the
@@ -1224,7 +1282,7 @@ fn host_hooks_acknowledged() -> bool {
         .is_some_and(|config| config.app_state.has_acknowledged_agent_hooks)
 }
 
-pub(super) fn host_home(host_environment: &[String]) -> Option<std::path::PathBuf> {
+pub(in crate::session) fn host_home(host_environment: &[String]) -> Option<std::path::PathBuf> {
     crate::session::environment::resolve_host_environment_value(host_environment, "HOME")
         .map(std::path::PathBuf::from)
         .or_else(dirs::home_dir)
@@ -1769,6 +1827,100 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_declared_skills_root_is_under_the_home_it_is_resolved_for() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("app"));
+        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
+        let _env = EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        write_profile(
+            "skills-home",
+            "environment = [\"HOME=/profile/home\"]\n[session.agent_config_dir]\nclaude = \"~/custom\"\n",
+        );
+        let mut inst = hook_inst("claude");
+        inst.source_profile = "skills-home".to_string();
+        assert_eq!(
+            inst.declared_agent_config_dir_for("claude"),
+            Some(PathBuf::from("/profile/home/custom"))
+        );
+
+        let roots = inst.host_skill_roots(tmp.path(), &[]);
+        let root = crate::session::skills_model::primary_root_for_agent(&roots, "claude").unwrap();
+        assert_eq!(
+            root.dir,
+            tmp.path().canonicalize().unwrap().join("custom/skills")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn only_a_host_launch_fills_the_host_skills_folder() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("app"));
+        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
+        let _env = EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::write(
+            app_dir.join("config.toml"),
+            "[skills]\nauto_propagate = true\n",
+        )
+        .unwrap();
+        crate::session::skills_model::create_skill(&app_dir, "shared", Some("d")).unwrap();
+        let mut inst = hook_inst("claude");
+        let copied = tmp.path().join(".claude/skills/shared/SKILL.md");
+
+        inst.sandbox_info = Some(crate::session::instance::test_helpers::test_sandbox(
+            "sandbox-skills",
+            None,
+        ));
+        inst.propagate_managed_skills();
+        assert!(!copied.exists());
+
+        inst.sandbox_info = None;
+        inst.propagate_managed_skills();
+        assert!(copied.is_file());
+
+        crate::session::skills_model::delete_skill(&app_dir, "shared").unwrap();
+        crate::session::skills_model::create_skill(&app_dir, "shared", Some("new")).unwrap();
+        inst.tool = "opencode".into();
+        // The default profile did not move Claude's store; another profile could have done so.
+        for (enabled, sandboxed, refreshed) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            std::fs::write(
+                app_dir.join("config.toml"),
+                format!("[skills]\nauto_propagate = {enabled}\n"),
+            )
+            .unwrap();
+            inst.sandbox_info = sandboxed.then(|| {
+                crate::session::instance::test_helpers::test_sandbox("sandbox-skills", None)
+            });
+            inst.propagate_managed_skills();
+            let content = std::fs::read_to_string(&copied).unwrap();
+            assert_eq!(content.contains("new"), refreshed);
+        }
+        crate::session::skills_model::delete_skill(&app_dir, "shared").unwrap();
+        inst.propagate_managed_skills();
+        assert!(!copied.exists());
+
+        crate::session::skills_model::create_skill(&app_dir, "shared", Some("old")).unwrap();
+        inst.tool = "claude".into();
+        inst.propagate_managed_skills();
+        crate::session::skills_model::delete_skill(&app_dir, "shared").unwrap();
+        crate::session::skills_model::create_skill(&app_dir, "shared", Some("new")).unwrap();
+        write_profile(
+            "moved",
+            "[session.agent_config_dir]\nclaude = \"~/moved\"\n",
+        );
+        inst.tool = "opencode".into();
+        inst.source_profile = "moved".into();
+        inst.propagate_managed_skills();
+        assert!(std::fs::read_to_string(&copied).unwrap().contains("new"));
     }
 
     // The host pre-trust is opt-in and host-only. Both gates are what stop it

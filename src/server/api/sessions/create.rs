@@ -2503,6 +2503,7 @@ pub(crate) async fn create_session_with(
                 project: import_cwd.into(),
                 command_override: body.command_override.clone(),
             }),
+            None,
         )
         .await
         {

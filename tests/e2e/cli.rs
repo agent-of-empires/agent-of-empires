@@ -932,7 +932,30 @@ fn cli_skill_management_flow() {
             && skill["provenance"]["kind"] == "external"
     }));
 
-    h.run_cli_ok(&["skill", "adopt", "gemini-user", "review"]);
+    let viewed = json_out(
+        &h,
+        &[
+            "skill",
+            "view",
+            "review",
+            "--source",
+            "gemini-user",
+            "--json",
+        ],
+    );
+    let location = viewed["location"].as_str().unwrap();
+    let adopt = |location: &str| {
+        h.run_cli(&[
+            "skill",
+            "adopt",
+            "gemini-user",
+            "review",
+            "--location",
+            location,
+        ])
+    };
+    assert!(!adopt("/moved").status.success());
+    assert!(adopt(location).status.success());
     assert_eq!(source_text(), original, "adopt must not touch the source");
 
     let edited = "---\nname: review\ndescription: Updated\n---\n\nEdited body\n";
@@ -969,13 +992,20 @@ fn cli_skill_management_flow() {
     assert_eq!(outcomes[0]["status"], "conflict", "{outcomes}");
     assert_eq!(source_text(), original);
 
+    for root in ["gemini-user", "gemini-user=/moved"] {
+        let refused = h.run_cli(&["skill", "sync", "--root", root, "--replace", "review"]);
+        assert!(!refused.status.success(), "{root}");
+        assert_eq!(source_text(), original, "{root}");
+    }
+
+    let reviewed = format!("gemini-user={}", outcomes[0]["location"].as_str().unwrap());
     let outcomes = json_out(
         &h,
         &[
             "skill",
             "sync",
             "--root",
-            "gemini-user",
+            &reviewed,
             "--replace",
             "review",
             "--json",

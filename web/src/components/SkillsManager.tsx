@@ -21,11 +21,13 @@ import { Markdown } from "./acp/Markdown";
 import { skillBody } from "../lib/skillBody";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
-function sourceId(skill: SkillSummary): string {
+type SkillRef = Pick<SkillSummary, "provenance" | "directory">;
+
+function sourceId(skill: SkillRef): string {
   return skill.provenance.kind === "aoe-managed" ? "aoe-managed" : skill.provenance.root;
 }
 
-function skillKey(skill: SkillSummary): string {
+function skillKey(skill: SkillRef): string {
   return `${sourceId(skill)}:${skill.directory}`;
 }
 
@@ -117,6 +119,7 @@ function SkillGroup({
 export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {}) {
   const [data, setData] = useState<SkillsResponse | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  // `location` is where the content was read, which a later list reload can move on from.
   const [detail, setDetail] = useState<SkillDetail | null>(null);
   const [draft, setDraft] = useState("");
   const [search, setSearch] = useState("");
@@ -159,6 +162,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
   }, [load]);
 
   const selected = data?.skills.find((skill) => skillKey(skill) === selectedKey) ?? null;
+  const reviewed = detail !== null && selected !== null && skillKey(detail) === skillKey(selected);
   const dirty = detail !== null && draft !== detail.content;
 
   // Keyed on the selection's primitives, NOT the `selected` object: that object is a fresh `.find()` result on
@@ -166,6 +170,8 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
   // unsaved edit.
   const selectedSource = selected ? sourceId(selected) : null;
   const selectedDirectory = selected?.directory ?? null;
+  const silentRoots = data?.roots.filter((root) => root.unanswered).map((root) => root.label) ?? [];
+  const selectedLocation = data?.roots.find((root) => root.id === selectedSource)?.location;
 
   useEffect(() => {
     if (!selectedSource || !selectedDirectory) {
@@ -184,7 +190,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
     return () => {
       cancelled = true;
     };
-  }, [selectedSource, selectedDirectory]);
+  }, [selectedSource, selectedDirectory, selectedLocation]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -208,14 +214,14 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
     call: () => Promise<T>,
     fallback: string,
     onOk: (result: T) => Promise<void> | void,
-    onError?: () => void,
+    onError?: (result: T) => string | void,
   ) => {
     setBusy(true);
     const result = await call();
     setBusy(false);
     if (!result.ok) {
-      onError?.();
-      setNotice(result.error ?? fallback);
+      const next = onError?.(result);
+      setNotice([result.error ?? fallback, next].filter(Boolean).join(" "));
       return;
     }
     await onOk(result);
@@ -252,15 +258,28 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
       () => setSyncOutcomes(null),
     );
 
-  /** Re-syncs one conflict, naming it in `replace` so the backend overwrites it. */
+  /** Re-syncs one conflict, naming it in `replace` so the backend overwrites it where it was reported. */
   const replaceConflict = (outcome: SkillSyncOutcome) =>
     run(
-      () => syncSkills({ roots: [outcome.root], replace: [outcome.directory] }),
+      () =>
+        syncSkills({
+          roots: [outcome.root],
+          directories: [outcome.directory],
+          replace: [outcome.directory],
+          locations: { [outcome.root]: outcome.location },
+        }),
       "Could not replace skill.",
       async (result) => {
         setNotice(null);
         setSyncOutcomes((current) => mergeSyncOutcomes(current, result.outcomes));
         await reload();
+      },
+      ({ status }) => {
+        // 409: the skills folder moved, so every outcome shown may be about the old one.
+        if (status !== 409) return;
+        setSyncOutcomes(null);
+        void reload();
+        return `To see this conflict again, select ${outcome.directory} under Managed and press Share this skill.`;
       },
     );
 
@@ -279,12 +298,14 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
     if (!selected || selected.provenance.kind !== "external" || !confirmDiscard()) return;
     const { root } = selected.provenance;
     await run(
-      () => adoptSkill(root, selected.directory),
+      () => adoptSkill(root, selected.directory, detail?.location),
       "Could not adopt skill.",
       async (result) => {
-        setNotice("Skill adopted into AoE's managed store.");
+        const from = result.location ? ` from ${result.location}` : "";
+        setNotice(`Skill adopted${from} into AoE's managed store.`);
         await load(`aoe-managed:${result.directory ?? selected.directory}`);
       },
+      () => void reload(),
     );
   };
 
@@ -295,7 +316,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
       "Could not save skill.",
       async () => {
         setDetail((current) => (current ? { ...current, content: draft } : current));
-        setNotice("Skill saved.");
+        setNotice("Skill saved. Share it to update the copies agents have.");
         await reload();
       },
     );
@@ -312,7 +333,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
       "Could not delete skill.",
       async () => {
         setDetail(null);
-        setNotice("Managed skill deleted.");
+        setNotice("Managed skill deleted. Share with all agents to remove the copies they have.");
         await load();
       },
     );
@@ -410,6 +431,16 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
         )}
       </div>
 
+      {silentRoots.length > 0 && (
+        <div
+          role="status"
+          className="rounded border border-surface-700 bg-surface-800 px-3 py-2 text-[12px] md:text-meta text-text-secondary"
+        >
+          Skills are missing from this list, because these skills folders did not answer: {silentRoots.join(", ")}.
+          Check that the drive they are on is connected, then reload.
+        </div>
+      )}
+
       {notice && (
         <div
           role="status"
@@ -433,12 +464,10 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                   <li key={`${outcome.root}:${outcome.directory}:${index}`} className="flex items-center gap-2">
                     <span>
                       {outcome.status}{" "}
-                      <span className="font-mono">
-                        {outcome.root}/{outcome.directory}
-                      </span>
+                      <span className="font-mono">{[outcome.root, outcome.directory].filter(Boolean).join("/")}</span>
                       {outcome.message ? `: ${outcome.message}` : ""}
                     </span>
-                    {outcome.status === "conflict" && (
+                    {outcome.replaceable && (
                       <button
                         type="button"
                         disabled={busy || readOnly}
@@ -636,7 +665,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                   ) : (
                     <button
                       type="button"
-                      disabled={busy || readOnly}
+                      disabled={busy || readOnly || !reviewed}
                       onClick={() => void adopt()}
                       className="h-8 cursor-pointer rounded-md bg-brand-600 px-3 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-40"
                     >

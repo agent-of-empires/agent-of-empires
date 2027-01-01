@@ -306,6 +306,27 @@ impl McpRewriter for PluginMcpRewriter {
         })
     }
 
+    fn has_plugin_host(&self) -> bool {
+        self.host.is_some()
+    }
+
+    fn provider_call<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        name: &'a str,
+        params: serde_json::Value,
+    ) -> BoxFuture<'a, anyhow::Result<serde_json::Value>> {
+        Box::pin(async move {
+            let host = self
+                .host
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("plugin host unavailable"))?;
+            crate::plugin::provider_call::call_active(host, plugin_id, name, params)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        })
+    }
+
     fn report_serve_notice(&self, plugin_id: &str, message: &str) {
         if let Some(host) = &self.host {
             WorkerCall::report_serve_notice(host.as_ref(), plugin_id, message);
