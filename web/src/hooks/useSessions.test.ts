@@ -153,6 +153,71 @@ describe("useSessions / pushed status", () => {
     expect(result.current.stopAttemptsById.a?.confirmed).toBe(false);
   });
 
+  it.each([
+    "same",
+    "generation",
+    "identity",
+    "profile",
+    "unknown",
+    "running",
+    "epoch",
+    "newer-attempt",
+    "refused",
+  ] as const)("rechecks only a covered matching Stop receipt after a newer status push: %s", async (change) => {
+    const { result, resolvers, row, envelope } = mountWithReads();
+    const starting = {
+      ...row("a", "Stopped"),
+      acp_worker_state: "resuming" as const,
+      lifecycle_generation: 1,
+      profile: "default",
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    const stopped = { ...starting, acp_worker_state: "absent" as const, lifecycle_generation: 2 };
+    await act(async () => resolvers[0]!(envelope([starting], 1n)));
+    let attempt = 0;
+    act(() => {
+      attempt = result.current.beginStopAttempt("a");
+      result.current.applyPushedStatus("a", "Stopped", cursor(4n));
+    });
+    act(() => result.current.completeStopAttempt("a", attempt, { session: stopped, cursor: cursor(2n) }));
+    expect(result.current.stopAttemptsById.a?.confirmed).toBe(false);
+    // A full row before the push cannot spend the receipt.
+    act(() => result.current.refresh());
+    await act(async () => resolvers[1]!(envelope([stopped], 3n)));
+    expect(result.current.stopAttemptsById.a?.confirmed).toBe(false);
+    if (change === "newer-attempt") {
+      act(() => result.current.beginStopAttempt("a"));
+    } else if (change === "refused") {
+      act(() => result.current.refuseStopAttempt("a", attempt));
+    }
+    const covering =
+      change === "generation"
+        ? { ...stopped, lifecycle_generation: 3 }
+        : change === "identity"
+          ? { ...stopped, created_at: "2026-02-01T00:00:00Z" }
+          : change === "profile"
+            ? { ...stopped, profile: "other" }
+            : change === "unknown"
+              ? { ...stopped, acp_worker_state: "stopping" as const }
+              : change === "running"
+                ? { ...stopped, status: "Running" as const }
+                : stopped;
+    act(() => result.current.refresh());
+    await act(async () => resolvers[2]!(envelope([covering], 5n, change === "epoch" ? "new-boot" : "boot")));
+    if (change === "same") {
+      expect(result.current.stopAttemptsById.a).toEqual({ id: attempt, runtimeEpoch: "boot", confirmed: true });
+      act(() => result.current.completeStopAttempt("a", attempt, { session: stopped, cursor: cursor(2n) }));
+      expect(result.current.stopAttemptsById.a?.confirmed).toBe(true);
+    } else {
+      expect(result.current.stopAttemptsById.a?.confirmed).not.toBe(true);
+      if (change === "running" || change === "unknown") {
+        act(() => result.current.refresh());
+        await act(async () => resolvers[3]!(envelope([stopped], 6n)));
+        expect(result.current.stopAttemptsById.a?.confirmed).toBe(change === "unknown");
+      }
+    }
+  });
+
   it("keeps a newer Restore receipt over a late Retry without fencing unrelated rows", async () => {
     const { result, resolvers, row, envelope } = mountWithReads();
     const pending = { ...row("a", "Stopped"), trashed_at: "2026-01-01T00:00:00Z", lifecycle_generation: 2 };

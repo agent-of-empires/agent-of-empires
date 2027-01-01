@@ -65,6 +65,47 @@ export interface SessionStopAttempt {
   id: number;
   runtimeEpoch: string | null;
   confirmed: boolean;
+  /** A successful Stop fenced by a newer status push, awaiting a covering full row. */
+  receipt?: {
+    cursor: RuntimeCursor;
+    generation: number;
+    createdAt: string;
+    profile: string;
+  };
+}
+
+function confirmedStop(attempt: SessionStopAttempt): SessionStopAttempt {
+  return { id: attempt.id, runtimeEpoch: attempt.runtimeEpoch, confirmed: true };
+}
+
+function coverStopReceipt(
+  pending: SessionStopAttempt | undefined,
+  row: SessionResponse,
+  cursor: RuntimeCursor,
+  stopped: boolean | undefined,
+  held: PushedStatus | undefined,
+): SessionStopAttempt | undefined {
+  const receipt = pending?.receipt;
+  if (
+    !pending ||
+    pending.confirmed ||
+    !receipt ||
+    pending.runtimeEpoch !== cursor.epoch ||
+    receipt.cursor.epoch !== cursor.epoch ||
+    cursor.revision < receipt.cursor.revision ||
+    (held && outranks(held, cursor))
+  )
+    return pending;
+  if (
+    stopped === false ||
+    row.lifecycle_generation !== receipt.generation ||
+    row.created_at !== receipt.createdAt ||
+    row.profile !== receipt.profile
+  ) {
+    // This attempt cannot borrow a different lifecycle, even if a later row is Stopped.
+    return { id: pending.id, runtimeEpoch: pending.runtimeEpoch, confirmed: false };
+  }
+  return stopped === true && row.acp_worker_state === "absent" ? confirmedStop(pending) : pending;
 }
 
 interface SessionState {
@@ -372,7 +413,20 @@ export function useSessions() {
           });
           const unchanged = next.length === prev.sessions.length && next.every((row, i) => row === prev.sessions[i]);
           const stopAttemptsById = sameEpoch
-            ? Object.fromEntries(next.map((row) => [row.id, prev.stopAttemptsById[row.id]]))
+            ? Object.fromEntries(
+                next.map((row) => [
+                  row.id,
+                  rowById.has(row.id) && !newer(row.id)
+                    ? coverStopReceipt(
+                        prev.stopAttemptsById[row.id],
+                        row,
+                        cursor,
+                        stoppedById[row.id],
+                        pushed.get(row.id),
+                      )
+                    : prev.stopAttemptsById[row.id],
+                ]),
+              )
             : {};
           return {
             sessions: unchanged ? prev.sessions : next,
@@ -771,6 +825,7 @@ export function useSessions() {
         const current = prev.sessions.find((row) => row.id === id);
         if (
           pending?.id !== attempt ||
+          pending.confirmed ||
           pending.runtimeEpoch === null ||
           pending.runtimeEpoch !== prev.epoch ||
           mutation.cursor.epoch !== prev.epoch ||
@@ -783,14 +838,40 @@ export function useSessions() {
               current.lifecycle_generation !== mutation.session.lifecycle_generation ||
               current.created_at !== mutation.session.created_at ||
               current.profile !== mutation.session.profile)) ||
-          prev.stoppedById[id] !== true ||
-          stoppedObservation(mutation.session, mutation.cursor, pushedRef.current.get(id)) !== true
+          stoppedObservation(mutation.session, mutation.cursor, undefined) !== true
         )
           return prev;
-        return {
-          ...prev,
-          stopAttemptsById: { ...prev.stopAttemptsById, [id]: { ...pending, confirmed: true } },
-        };
+        const held = pushedRef.current.get(id);
+        if (prev.stoppedById[id] === true && stoppedObservation(mutation.session, mutation.cursor, held) === true)
+          return {
+            ...prev,
+            stopAttemptsById: { ...prev.stopAttemptsById, [id]: confirmedStop(pending) },
+          };
+        // A status-only push may fence the successful receipt. Keep only a fully identified stopped
+        // constructor candidate, never confirm it from the push itself or an unknown outcome.
+        if (
+          !pending.receipt &&
+          held &&
+          outranks(held, mutation.cursor) &&
+          mutation.session.acp_worker_state === "absent" &&
+          Number.isSafeInteger(mutation.session.lifecycle_generation) &&
+          typeof mutation.session.created_at === "string" &&
+          mutation.session.created_at.length > 0 &&
+          typeof mutation.session.profile === "string" &&
+          mutation.session.profile.length > 0
+        ) {
+          const receipt = {
+            cursor: mutation.cursor,
+            generation: mutation.session.lifecycle_generation,
+            createdAt: mutation.session.created_at,
+            profile: mutation.session.profile,
+          };
+          return {
+            ...prev,
+            stopAttemptsById: { ...prev.stopAttemptsById, [id]: { ...pending, receipt } },
+          };
+        }
+        return prev;
       });
     },
     [applySessionMutation],

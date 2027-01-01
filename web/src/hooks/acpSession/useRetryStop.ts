@@ -12,6 +12,7 @@ interface RetryEpisode {
   cancelledBy?: number;
   priorPendingStopId?: number;
   priorStoppedSeen?: boolean;
+  priorNonStoppedSeen?: boolean;
   locallyRetired?: string;
   stoppedGeneration?: number;
   // Preserve the last pending constructor across revocation before the Stop row arrives.
@@ -102,23 +103,29 @@ export function useRetryStop(
       stopAttempt.id > observed.stopAttemptId &&
       (observed.cancelledBy === undefined || observed.cancelledBy === stopAttempt.id)
     ) {
-      if (!stopAttempt.confirmed) {
-        if (observed.cancelledBy === undefined) setObserved({ ...observed, cancelledBy: stopAttempt.id });
-        return;
-      }
       // A pending native constructor can outlive the cancellation and the Stop row.
       // Only that exact constructor settling under this generation can spend the receipt.
       const held = observed.recovery;
       const revision = state.establishmentRevision;
+      const expected = held?.revision ?? observed.pendingRevision;
       if (
-        sessionStopped !== true ||
-        state.connectionReady ||
-        state.connectionUnavailable !== null ||
-        (held &&
-          (held.stoppedGeneration !== stoppedGeneration ||
-            (revision !== null && JSON.stringify(held.revision) !== JSON.stringify(revision))))
+        ((stopAttempt.confirmed || held) && (sessionStopped === false || state.connectionReady)) ||
+        (held && sessionStopped === true && held.stoppedGeneration !== stoppedGeneration) ||
+        (expected !== undefined && revision !== null && JSON.stringify(expected) !== JSON.stringify(revision))
       ) {
         setObserved(null);
+        return;
+      }
+      // Keep the first constructor bound to this cancellation through a missing row,
+      // a disconnect or a settlement before the Stop acknowledgement arrives.
+      if (!stopAttempt.confirmed || sessionStopped === undefined || state.connectionUnavailable !== null) {
+        if (observed.cancelledBy === undefined || (!observed.pendingRevision && currentPendingRevision)) {
+          setObserved({
+            ...observed,
+            cancelledBy: stopAttempt.id,
+            pendingRevision: observed.pendingRevision ?? currentPendingRevision,
+          });
+        }
         return;
       }
       if (held && state.nativeSnapshotSeq === null) return;
@@ -158,6 +165,7 @@ export function useRetryStop(
       nonStoppedSeen: sessionStopped === false && stopAttempt?.confirmed !== false,
       stopAttemptId: stopAttempt?.id ?? 0,
       priorPendingStopId: stopAttempt?.confirmed === false ? stopAttempt.id : undefined,
+      priorNonStoppedSeen: stopAttempt?.confirmed === false && sessionStopped === false,
       pendingRevision: currentPendingRevision,
     });
     return;
@@ -206,18 +214,29 @@ export function useRetryStop(
   if (observed.priorPendingStopId !== undefined) {
     // The failed request was removed without supplying any Stop evidence.
     if (!stopAttempt) {
-      setObserved({ ...observed, priorPendingStopId: undefined, nonStoppedSeen: sessionStopped === false });
+      setObserved({
+        ...observed,
+        priorPendingStopId: undefined,
+        priorNonStoppedSeen: undefined,
+        nonStoppedSeen:
+          sessionStopped === false ||
+          (sessionStopped === undefined && observed.priorNonStoppedSeen === true && !observed.priorStoppedSeen),
+      });
       return;
     }
     if (sessionStopped === true && !observed.priorStoppedSeen) {
-      setObserved({ ...observed, priorStoppedSeen: true });
+      setObserved({ ...observed, priorStoppedSeen: true, priorNonStoppedSeen: undefined });
       return;
     }
     if (observed.priorStoppedSeen && sessionStopped === false) {
-      setObserved({ ...observed, priorPendingStopId: undefined, nonStoppedSeen: true });
+      setObserved({ ...observed, priorPendingStopId: undefined, priorNonStoppedSeen: undefined, nonStoppedSeen: true });
       return;
     }
-    if (!stopAttempt?.confirmed || stopAttempt.id <= observed.priorPendingStopId) return;
+    if (sessionStopped === false && !observed.priorNonStoppedSeen) {
+      setObserved({ ...observed, priorNonStoppedSeen: true });
+      return;
+    }
+    if (!stopAttempt.confirmed || stopAttempt.id <= observed.priorPendingStopId) return;
   }
   if (sessionStopped === false && !observed.nonStoppedSeen) {
     setObserved({ ...observed, nonStoppedSeen: true });
