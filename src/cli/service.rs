@@ -69,6 +69,9 @@ struct ServiceRecord {
     name: String,
     unit_path: PathBuf,
     binary: PathBuf,
+    /// Whether the manager owns the Daemon lifecycle. A `--no-start` definition
+    /// is staged only and does not block Client autostart.
+    supervised: bool,
 }
 
 struct ServicePaths {
@@ -153,14 +156,20 @@ pub async fn run(profile: &str, command: ServiceCommands) -> Result<()> {
     let default_profile = effective_profile("");
     match command {
         ServiceCommands::Install(args) => {
-            let daemon = daemon_status();
-            install_with(
+            // Hold the lifecycle lock across the daemon probe, the ownership
+            // reservation and the record write, so a Client cannot start an
+            // unmanaged Daemon before the manager owns this profile. Release it
+            // before waiting for the service manager.
+            let reservation = crate::daemon::lifecycle::Transaction::acquire().await?;
+            let daemon = tokio::task::spawn_blocking(daemon_status).await?;
+            install_with_reserved(
                 &*backend,
                 &paths,
                 &target_profile,
                 &default_profile,
                 &args,
                 daemon,
+                Some(reservation),
             )
         }
         ServiceCommands::Uninstall(args) => {
@@ -172,6 +181,7 @@ pub async fn run(profile: &str, command: ServiceCommands) -> Result<()> {
     }
 }
 
+#[cfg(test)]
 fn install_with(
     backend: &dyn ServiceBackend,
     paths: &ServicePaths,
@@ -179,6 +189,18 @@ fn install_with(
     default_profile: &str,
     args: &InstallArgs,
     daemon: DaemonStatus,
+) -> Result<()> {
+    install_with_reserved(backend, paths, profile, default_profile, args, daemon, None)
+}
+
+fn install_with_reserved(
+    backend: &dyn ServiceBackend,
+    paths: &ServicePaths,
+    profile: &str,
+    default_profile: &str,
+    args: &InstallArgs,
+    daemon: DaemonStatus,
+    reservation: Option<crate::daemon::lifecycle::Transaction>,
 ) -> Result<()> {
     ensure_install_profile(&paths.app_dir, profile)?;
     let namespace = paths.namespace;
@@ -217,10 +239,6 @@ fn install_with(
             )
         }
     };
-    // The daemon arguments follow the profile that is default now, not the
-    // recorded name.
-    let runs_as_default = profile == default_profile;
-
     match classify_unit(backend, &unit_path)? {
         UnitEntry::Unmanaged if !args.adopt => bail!(
             "Refusing to replace {}: it was not created by `aoe service install`. Remove it or pass --adopt to replace it.",
@@ -256,16 +274,19 @@ fn install_with(
         namespace,
         profile: profile.to_string(),
         is_default_profile,
-        runs_as_default,
         binary: binary.clone(),
         home: paths.home.clone(),
         log_path: paths.app_dir.join(SERVICE_LOG),
         path_env: paths.path_env.clone(),
         xdg_config_home: paths.xdg_config_home.clone(),
     };
+    backend.check_job_origin(&name, &unit_path, args.adopt)?;
+    let earlier_supervised = existing_record
+        .as_ref()
+        .is_some_and(|record| record.supervised);
     let rendered = backend.render(&definition);
     write_atomic(&unit_path, rendered.as_bytes())?;
-    let record = ServiceRecord {
+    let mut record = ServiceRecord {
         schema: RECORD_SCHEMA,
         platform: backend.platform_name().to_string(),
         namespace: namespace.as_str().to_string(),
@@ -274,8 +295,14 @@ fn install_with(
         name: name.clone(),
         unit_path: unit_path.clone(),
         binary,
+        supervised: if args.no_start {
+            earlier_supervised
+        } else {
+            true
+        },
     };
     write_record(&record_path, &record)?;
+    drop(reservation);
     println!(
         "Installed the {} service {} at {}",
         backend.platform_name(),
@@ -286,7 +313,13 @@ fn install_with(
         println!("Not started (--no-start). Run `aoe service install` again or start it with your service manager.");
         return Ok(());
     }
-    backend.load(&name, &unit_path)?;
+    if let Err(error) = backend.load(&name, &unit_path, args.adopt) {
+        // Keep the definition for a retry, but do not hold Client autostart
+        // behind a service the manager never started.
+        record.supervised = false;
+        write_record(&record_path, &record)?;
+        return Err(error);
+    }
     println!("Started the aoe daemon as a login service. Check it with `aoe service status`.");
     Ok(())
 }
@@ -320,9 +353,13 @@ fn uninstall_with(
         ResolvedService::Managed(identity) => identity,
     };
 
-    // Keep the file and record until the manager confirms the job is gone,
-    // so a failed removal can be retried.
-    backend.stop_and_disable(&identity.name)?;
+    // Only stop the manager job when the recorded definition file still
+    // exists, so we never stop a manual job that merely shares the recorded
+    // name. However, when the file has been externally removed we still
+    // attempt to stop the managed job so uninstall does not leave a
+    // running Daemon. If the job cannot be stopped, retain the record
+    // and report the issue.
+    backend.stop_and_disable(&identity.name, &identity.unit_path, args.adopt)?;
     if !matches!(
         classify_unit(backend, &identity.unit_path)?,
         UnitEntry::Absent
@@ -525,6 +562,20 @@ fn ensure_install_profile(app_dir: &Path, profile: &str) -> Result<()> {
     );
 }
 
+/// Whether a managed login service is installed for this build namespace.
+/// Clients must not start an unmanaged Daemon while the service manager owns
+/// the lifecycle.
+pub(crate) fn service_installed() -> bool {
+    let Ok(paths) = ServicePaths::from_env() else {
+        return false;
+    };
+    let Ok(backend) = backend() else {
+        return false;
+    };
+    load_record(&paths.record_path(), &*backend, paths.namespace)
+        .is_some_and(|record| record.supervised)
+}
+
 fn load_record(
     path: &Path,
     backend: &dyn ServiceBackend,
@@ -683,7 +734,11 @@ mod tests {
             self.marker
         }
 
-        fn load(&self, name: &str, _unit_path: &Path) -> Result<()> {
+        fn check_job_origin(&self, _name: &str, _unit_path: &Path, _adopt: bool) -> Result<()> {
+            Ok(())
+        }
+
+        fn load(&self, name: &str, _unit_path: &Path, _adopt: bool) -> Result<()> {
             self.loads.borrow_mut().push(name.to_string());
             if self.load_fails.get() {
                 bail!("load failed");
@@ -692,7 +747,7 @@ mod tests {
             Ok(())
         }
 
-        fn stop_and_disable(&self, name: &str) -> Result<()> {
+        fn stop_and_disable(&self, name: &str, _unit_path: &Path, _adopt: bool) -> Result<()> {
             self.stops.borrow_mut().push(name.to_string());
             if self.stop_fails.get() {
                 bail!("stop failed");
@@ -976,13 +1031,48 @@ mod tests {
             DaemonStatus::Absent,
         )
         .unwrap();
-        // The default profile is now "work"; the service must still be the
-        // nondefault one installed earlier.
-        let status = status_with(&backend, &paths, "work", "work").unwrap();
+        // Resolving for the recorded profile must find it even though the
+        // default profile changed away from "main". The record is matched by
+        // its own profile selector, never deleted because the default changed.
+        let status = status_with(&backend, &paths, "work", "main").unwrap();
         assert_eq!(status.name, "fake-release-work");
         assert!(status.installed);
         uninstall_with(&backend, &paths, "work", "work", &uninstall_args()).unwrap();
         assert_eq!(backend.stops.borrow().as_slice(), ["fake-release-work"]);
+    }
+
+    #[test]
+    fn mismatched_profile_resolution_returns_none_before_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        // Switch the default to "work". The recorded service is for "main",
+        // so asking for "work" must not fall through to discovery or claim
+        // the "main" service.
+        let status = status_with(&backend, &paths, "work", "work").unwrap();
+        assert!(!status.installed);
+        assert!(!status.active);
+        assert!(backend.stops.borrow().is_empty());
+        // Uninstall for "work" must not touch the "main" record or stop it.
+        let removed = uninstall_with(&backend, &paths, "work", "work", &uninstall_args()).unwrap();
+        assert!(!removed);
+        assert!(backend.stops.borrow().is_empty());
+        let main_status = status_with(&backend, &paths, "main", "work").unwrap();
+        assert!(main_status.installed && main_status.active);
+        assert!(paths
+            .home
+            .join("fake-units/fake-release-default.unit")
+            .exists());
+        assert!(load_record(&paths.record_path(), &backend, BuildNamespace::Release).is_some());
     }
 
     #[test]
@@ -1048,6 +1138,57 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    #[test]
+    fn install_no_start_stages_the_record_without_supervision() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &InstallArgs {
+                no_start: true,
+                ..install_args()
+            },
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        let record = load_record(&paths.record_path(), &backend, BuildNamespace::Release).unwrap();
+        assert!(record.unit_path.exists());
+        assert!(!record.supervised);
+
+        install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        let record = load_record(&paths.record_path(), &backend, BuildNamespace::Release).unwrap();
+        assert!(record.supervised);
+
+        backend.load_fails.set(true);
+        let error = install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("load failed"));
+        let record = load_record(&paths.record_path(), &backend, BuildNamespace::Release).unwrap();
+        assert!(
+            !record.supervised,
+            "a failed load keeps the record for retry only"
+        );
     }
 
     #[test]

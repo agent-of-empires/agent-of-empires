@@ -8,6 +8,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var status: DaemonStatus = .stopped
     @Published private(set) var version: String?
     @Published private(set) var message: String?
+    @Published private(set) var probeError: String?
     @Published private(set) var busy = false
     @Published private(set) var loginItemState: LoginItemState = .notRegistered
     @Published private(set) var binaryPath: String?
@@ -87,12 +88,24 @@ final class AppModel: ObservableObject {
     func refresh() {
         guard let controller, !busy, !refreshing else { return }
         refreshing = true
-        Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .utility) { () -> Result<(DaemonStatus, String?), Error> in
-                do {
-                    return .success((try controller.status(), try? controller.version()))
-                } catch {
-                    return .failure(error)
+        Task.detached(priority: .utility) { [weak self] in
+            let result: Result<(DaemonStatus, String?), Error>
+            do {
+                result = .success((try controller.status(), try? controller.version()))
+            } catch {
+                result = .failure(error)
+            }
+            await MainActor.run {
+                guard let self else { return }
+                self.refreshing = false
+                switch result {
+                case .success(let (status, version)):
+                    self.status = status
+                    self.version = version
+                    self.probeError = nil
+                case .failure(let error):
+                    self.status = .unknown
+                    self.probeError = error.localizedDescription
                 }
             }.value
             guard let self else { return }

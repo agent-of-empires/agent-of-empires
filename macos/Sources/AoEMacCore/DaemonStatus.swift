@@ -19,6 +19,8 @@ public struct DaemonStatus: Equatable, Sendable {
     public var urls: [DaemonURL]
     public var logPath: String?
     public var warnings: [String]
+    /// False when the status probe failed without saying whether a Daemon runs.
+    public var known: Bool
 
     public init(
         running: Bool,
@@ -26,7 +28,8 @@ public struct DaemonStatus: Equatable, Sendable {
         mode: String? = nil,
         urls: [DaemonURL] = [],
         logPath: String? = nil,
-        warnings: [String] = []
+        warnings: [String] = [],
+        known: Bool = true
     ) {
         self.running = running
         self.pid = pid
@@ -34,9 +37,11 @@ public struct DaemonStatus: Equatable, Sendable {
         self.urls = urls
         self.logPath = logPath
         self.warnings = warnings
+        self.known = known
     }
 
     public static let stopped = DaemonStatus(running: false)
+    public static let unknown = DaemonStatus(running: false, known: false)
 
     /// The address a phone or another device should use: the published tailnet
     /// or tunnel address first, else the first advertised address.
@@ -49,14 +54,18 @@ public struct DaemonStatus: Equatable, Sendable {
 /// Reads the text `aoe serve --status` prints, as `print_local_status` writes it.
 public enum DaemonStatusParser {
     public static func parse(_ output: String) -> DaemonStatus {
-        var status = DaemonStatus.stopped
+        var status = DaemonStatus.unknown
         for rawLine in output.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
             if let pid = pid(from: line) {
                 status.running = true
+                status.known = true
                 status.pid = pid
             } else if line.hasPrefix("Daemon: reachable") {
                 status.running = true
+                status.known = true
+            } else if isNotRunning(line) {
+                status = .stopped
             } else if let value = value(after: "Mode:", in: line), !value.isEmpty {
                 status.mode = value
             } else if let value = value(after: "URL:", in: line), !value.isEmpty {
@@ -76,6 +85,12 @@ public enum DaemonStatusParser {
             }
         }
         return status
+    }
+
+    private static func isNotRunning(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let message = trimmed.hasPrefix("Error: ") ? String(trimmed.dropFirst(7)) : trimmed
+        return message.hasPrefix("Daemon: not running")
     }
 
     private static func pid(from line: String) -> Int? {

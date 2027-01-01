@@ -89,6 +89,23 @@ pub mod service {
                 std::thread::sleep(UNLOAD_POLL);
             }
         }
+
+        fn same_path(left: &Path, right: &Path) -> bool {
+            left == right
+                || match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+                    (Ok(left), Ok(right)) => left == right,
+                    _ => false,
+                }
+        }
+    }
+
+    fn printed_plist_path(print_output: &str) -> Option<&str> {
+        print_output.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("path = ")
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+        })
     }
 
     fn label(namespace: BuildNamespace, profile: &str, is_default_profile: bool) -> String {
@@ -113,15 +130,14 @@ pub mod service {
     }
 
     fn program_args(definition: &ServiceDefinition) -> Vec<String> {
-        let mut args = vec![definition.binary.display().to_string()];
-        if !definition.runs_as_default {
-            args.push("-p".to_string());
-            args.push(definition.profile.clone());
-        }
-        args.push("serve".to_string());
-        args.push("--foreground".to_string());
-        args.push("--no-open".to_string());
-        args
+        vec![
+            definition.binary.display().to_string(),
+            "-p".to_string(),
+            definition.profile.clone(),
+            "serve".to_string(),
+            "--foreground".to_string(),
+            "--no-open".to_string(),
+        ]
     }
 
     fn xml_escape(value: &str) -> String {
@@ -247,7 +263,29 @@ pub mod service {
             MANAGED_MARKER
         }
 
-        fn load(&self, name: &str, unit_path: &Path) -> Result<()> {
+        fn check_job_origin(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
+            if adopt {
+                return Ok(());
+            }
+            let target = self.target(name);
+            let JobState::Loaded(output) = self.job_state(&target)? else {
+                return Ok(());
+            };
+            match printed_plist_path(&output.stdout) {
+                Some(path) if Self::same_path(Path::new(path), unit_path) => Ok(()),
+                Some(path) => bail!(
+                    "Refusing to replace or stop {name}: the loaded job comes from {}, not {}. Pass --adopt to replace it.",
+                    path,
+                    unit_path.display()
+                ),
+                None => bail!(
+                    "Refusing to replace or stop {name}: launchd did not report which plist defines the loaded job. Pass --adopt to replace it."
+                ),
+            }
+        }
+
+        fn load(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
+            self.check_job_origin(name, unit_path, adopt)?;
             let target = self.target(name);
             if matches!(self.job_state(&target)?, JobState::Loaded(_)) {
                 let output = self.runner.run("launchctl", &["bootout", &target])?;
@@ -280,7 +318,8 @@ pub mod service {
             Ok(())
         }
 
-        fn stop_and_disable(&self, name: &str) -> Result<()> {
+        fn stop_and_disable(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
+            self.check_job_origin(name, unit_path, adopt)?;
             let target = self.target(name);
             let output = self.runner.run("launchctl", &["bootout", &target])?;
             if !output.success && matches!(self.job_state(&target)?, JobState::Loaded(_)) {
@@ -343,7 +382,6 @@ pub mod service {
                 namespace: BuildNamespace::Release,
                 profile: profile.to_string(),
                 is_default_profile,
-                runs_as_default: is_default_profile,
                 binary: PathBuf::from("/opt/homebrew/bin/aoe"),
                 home: PathBuf::from("/Users/ada"),
                 log_path: PathBuf::from("/Users/ada/.agent-of-empires/service.log"),
@@ -392,6 +430,7 @@ pub mod service {
             assert!(plist.contains("/Users/ada/.agent-of-empires/service.log"));
             let other = backend.render(&definition("work box", false));
             assert!(other.contains("<string>-p</string>\n    <string>work box</string>"));
+            assert!(plist.contains("<string>-p</string>\n    <string>main</string>"));
         }
 
         #[test]
@@ -407,7 +446,7 @@ pub mod service {
                 calls: RefCell::new(Vec::new()),
                 script: Box::new(move |_, args| match args.first().copied() {
                     Some("print") => Ok(if *loaded.borrow() {
-                        output(true, "state = running", "")
+                        output(true, "path = /tmp/aoe.plist\nstate = running\npid = 42", "")
                     } else {
                         output(false, "", "Could not find service")
                     }),
@@ -428,25 +467,65 @@ pub mod service {
         fn load_restarts_a_loaded_job_before_bootstrap() {
             let backend = MacosBackend::with_runner(stateful_runner(true));
             backend
-                .load("com.agentofempires.daemon", Path::new("/tmp/aoe.plist"))
+                .load(
+                    "com.agentofempires.daemon",
+                    Path::new("/tmp/aoe.plist"),
+                    false,
+                )
                 .unwrap();
             let calls = backend.runner.calls.borrow();
             assert!(calls[0].starts_with("launchctl print "));
-            assert!(calls[1].starts_with("launchctl bootout "));
-            assert!(calls[2].starts_with("launchctl print "));
-            assert!(calls[3].starts_with("launchctl bootstrap "));
+            assert!(calls[1].starts_with("launchctl print "));
+            assert!(calls[2].starts_with("launchctl bootout "));
+            assert!(calls[3].starts_with("launchctl print "));
+            assert!(calls[4].starts_with("launchctl bootstrap "));
         }
 
         #[test]
         fn load_starts_an_absent_job_directly() {
             let backend = MacosBackend::with_runner(stateful_runner(false));
             backend
-                .load("com.agentofempires.daemon", Path::new("/tmp/aoe.plist"))
+                .load(
+                    "com.agentofempires.daemon",
+                    Path::new("/tmp/aoe.plist"),
+                    false,
+                )
                 .unwrap();
             let calls = backend.runner.calls.borrow();
             assert!(calls[0].starts_with("launchctl print "));
-            assert!(calls[1].starts_with("launchctl bootstrap "));
-            assert_eq!(calls.len(), 2);
+            assert!(calls[1].starts_with("launchctl print "));
+            assert!(calls[2].starts_with("launchctl bootstrap "));
+            assert_eq!(calls.len(), 3);
+        }
+
+        #[test]
+        fn load_refuses_a_job_registered_from_another_plist() {
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| match args.first().copied() {
+                    Some("print") => Ok(output(
+                        true,
+                        "path = /Users/ada/Library/LaunchAgents/other.plist\nstate = running",
+                        "",
+                    )),
+                    _ => unreachable!(),
+                }),
+            };
+            let backend = MacosBackend::with_runner(runner);
+            let error = backend
+                .load(
+                    "com.agentofempires.daemon",
+                    Path::new("/tmp/aoe.plist"),
+                    false,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("--adopt"));
+            assert!(backend
+                .runner
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| !call.contains("bootout")));
         }
 
         #[test]
@@ -461,7 +540,11 @@ pub mod service {
             };
             let backend = MacosBackend::with_runner(runner);
             let error = backend
-                .stop_and_disable("com.agentofempires.daemon")
+                .stop_and_disable(
+                    "com.agentofempires.daemon",
+                    Path::new("/tmp/aoe.plist"),
+                    false,
+                )
                 .unwrap_err();
             assert!(error.to_string().contains("launchctl print"));
         }
@@ -472,13 +555,17 @@ pub mod service {
                 calls: RefCell::new(Vec::new()),
                 script: Box::new(|_, args| match args.first().copied() {
                     Some("bootout") => Ok(output(false, "", "Bootstrap failed: 5")),
-                    Some("print") => Ok(output(true, "state = running", "")),
+                    Some("print") => Ok(output(true, "path = /tmp/aoe.plist\nstate = running", "")),
                     _ => unreachable!(),
                 }),
             };
             let backend = MacosBackend::with_runner(runner);
             let error = backend
-                .stop_and_disable("com.agentofempires.daemon")
+                .stop_and_disable(
+                    "com.agentofempires.daemon",
+                    Path::new("/tmp/aoe.plist"),
+                    false,
+                )
                 .unwrap_err();
             assert!(error.to_string().contains("bootout"));
 
@@ -492,7 +579,11 @@ pub mod service {
             };
             let backend = MacosBackend::with_runner(runner);
             backend
-                .stop_and_disable("com.agentofempires.daemon")
+                .stop_and_disable(
+                    "com.agentofempires.daemon",
+                    Path::new("/tmp/aoe.plist"),
+                    false,
+                )
                 .unwrap();
         }
 
