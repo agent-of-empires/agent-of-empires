@@ -69,23 +69,25 @@ interface StopReceipt {
 
 // Retry can still be waiting for this exact request after the dashboard starts a later one.
 // Only the request and its observers own this signal; there is no per-session attempt history.
+type StopReply = { kind: "refused" } | { kind: "received"; receipt: StopReceipt | undefined };
+
 function stopRequest(sessionId: string, id: number) {
-  let reply: "refused" | "received" | undefined;
+  let reply: StopReply | undefined;
   const subscribers = new Set<() => void>();
   return {
     sessionId,
     id,
-    isRefused: () => reply === "refused",
+    getReply: () => reply,
     subscribe(notify: () => void) {
       subscribers.add(notify);
       return () => {
         subscribers.delete(notify);
       };
     },
-    finish(result: "refused" | "received") {
+    finish(result: StopReply) {
       if (reply !== undefined) return;
       reply = result;
-      if (result === "refused") for (const notify of subscribers) notify();
+      for (const notify of subscribers) notify();
     },
   };
 }
@@ -95,7 +97,7 @@ export type StopRequest = ReturnType<typeof stopRequest>;
 /** A locally initiated Stop, not itself proof until a current full-row receipt confirms it. */
 export interface SessionStopAttempt {
   id: number;
-  request?: Pick<StopRequest, "isRefused" | "subscribe">;
+  request?: Pick<StopRequest, "getReply" | "subscribe">;
   runtimeEpoch: string | null;
   confirmed: boolean;
   /** A successful Stop awaiting a covering full row. */
@@ -889,7 +891,7 @@ export function useSessions() {
   // A definite refusal settles this attempt without proving a Stop. A lost response cannot.
   const refuseStopAttempt = useCallback((id: string, request: StopRequest) => {
     if (request.sessionId !== id) return;
-    request.finish("refused");
+    request.finish({ kind: "refused" });
     // A provisional receipt fenced by a push can still be refused in the current slot.
     // The signal never retroactively changes a received reply in another episode.
     setState((prev) => {
@@ -909,8 +911,23 @@ export function useSessions() {
     (id: string, request: StopRequest, mutation: SessionMutation | null) => {
       if (request.sessionId !== id || !mutation || mutation.session.id !== id || mutation.cursor.revision === 0n)
         return;
-      request.finish("received");
-      if (request.isRefused()) return;
+      const identifiedReceipt =
+        stoppedObservation(mutation.session, mutation.cursor, undefined) === true &&
+        mutation.session.acp_worker_state === "absent" &&
+        Number.isSafeInteger(mutation.session.lifecycle_generation) &&
+        typeof mutation.session.created_at === "string" &&
+        mutation.session.created_at.length > 0 &&
+        typeof mutation.session.profile === "string" &&
+        mutation.session.profile.length > 0
+          ? {
+              cursor: mutation.cursor,
+              generation: mutation.session.lifecycle_generation,
+              createdAt: mutation.session.created_at,
+              profile: mutation.session.profile,
+            }
+          : undefined;
+      request.finish({ kind: "received", receipt: identifiedReceipt });
+      if (request.getReply()?.kind === "refused") return;
       const attempt = request.id;
       applySessionMutation(mutation, attempt);
       setState((prev) => {
@@ -931,20 +948,6 @@ export function useSessions() {
         )
           return prev;
         const held = pushedRef.current.get(id);
-        const identifiedReceipt =
-          mutation.session.acp_worker_state === "absent" &&
-          Number.isSafeInteger(mutation.session.lifecycle_generation) &&
-          typeof mutation.session.created_at === "string" &&
-          mutation.session.created_at.length > 0 &&
-          typeof mutation.session.profile === "string" &&
-          mutation.session.profile.length > 0
-            ? {
-                cursor: mutation.cursor,
-                generation: mutation.session.lifecycle_generation,
-                createdAt: mutation.session.created_at,
-                profile: mutation.session.profile,
-              }
-            : undefined;
         // A covering read may beat the Stop response. Settle the successful receipt against
         // that row now, using precisely the same fence as a later covering poll.
         if (observed.revision > mutation.cursor.revision) {

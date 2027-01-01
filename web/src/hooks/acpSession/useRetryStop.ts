@@ -28,7 +28,7 @@ interface RetryEpisode {
   };
 }
 
-const noRefusal = () => false;
+const noReply = () => undefined;
 const noSubscription = () => () => {};
 
 /** A stale Stopped row predating a Retry is not the replacement stopping. */
@@ -43,10 +43,10 @@ export function useRetryStop(
   sessionCursor?: RuntimeCursor,
 ) {
   const [observed, setObserved] = useState<RetryEpisode | null>(null);
-  const priorRefused = useSyncExternalStore(
+  const priorReply = useSyncExternalStore(
     observed?.priorRequest?.subscribe ?? noSubscription,
-    observed?.priorRequest?.isRefused ?? noRefusal,
-    noRefusal,
+    observed?.priorRequest?.getReply ?? noReply,
+    noReply,
   );
   const retrying = sessionId !== null && state.restartInFlight && state.retriedError !== null;
   const sameSession = observed !== null && observed.sessionId === sessionId;
@@ -245,10 +245,22 @@ export function useRetryStop(
       stopAttempt !== undefined &&
       stopAttempt.id === observed.priorPendingStopId &&
       stopAttempt.runtimeEpoch === runtimeEpoch;
+    // Another Stop may own the dashboard slot now. The older request can still settle
+    // this Retry, but only a newer full row can show that its receipt is superseded.
+    const displaced = !samePrior && priorReply?.kind === "received" ? priorReply.receipt : undefined;
+    const covered =
+      displaced &&
+      displaced.cursor.epoch === runtimeEpoch &&
+      sessionCursor &&
+      sessionCursor.epoch === runtimeEpoch &&
+      sessionCursor.revision > displaced.cursor.revision &&
+      ((nonStoppedRow && nonStoppedRow.generation >= displaced.generation) ||
+        (stoppedGeneration !== undefined && stoppedGeneration > displaced.generation));
     const settlement =
       (samePrior ? stopAttempt?.settled : undefined) ??
       observed.priorSettlement ??
-      (priorRefused ? { kind: "refused" as const } : undefined);
+      (priorReply?.kind === "refused" ? priorReply : undefined) ??
+      (covered ? { kind: "superseded" as const, receipt: displaced } : undefined);
     const releasePrior = (nonStoppedSeen: boolean) =>
       setObserved({
         ...observed,

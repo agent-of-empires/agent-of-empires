@@ -438,6 +438,12 @@ describe("StructuredView Retry recovery", () => {
     "overlap-pin",
     "overlap-wrong-session",
     "overlap-epoch",
+    "displaced-between",
+    "displaced-after-pin",
+    "displaced-same",
+    "displaced-too-late",
+    "displaced-other-epoch",
+    "displaced-missing-generation",
   ] as const)(
     "uses an ordered retry transition only after the exact older Stop is accounted for: %s",
     async (order) => {
@@ -463,11 +469,17 @@ describe("StructuredView Retry recovery", () => {
       } as SessionResponse;
       const oldStop = {
         ...stopped,
-        lifecycle_generation: order === "same-stop" || order === "later-generation" ? 4 : 2,
+        lifecycle_generation:
+          order === "same-stop" || order === "later-generation" || order === "displaced-same" ? 4 : 2,
       };
       const stopCursor = {
-        epoch: "boot",
-        revision: order === "same-stop" ? 6n : order === "later-receipt" ? 5n : 2n,
+        epoch: order === "displaced-other-epoch" ? "another" : "boot",
+        revision:
+          order === "same-stop" || order === "displaced-same"
+            ? 6n
+            : order === "later-receipt" || order === "displaced-too-late"
+              ? 5n
+              : 2n,
       };
       let envelope: api.SessionsEnvelope = {
         sessions: [starting],
@@ -541,13 +553,14 @@ describe("StructuredView Retry recovery", () => {
         expect(dashboard.stoppedById.s1).toBeUndefined();
         expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
       }
-      if (order === "newer-refusal" || order.startsWith("overlap-")) {
+      if (order === "newer-refusal" || order.startsWith("overlap-") || order.startsWith("displaced-")) {
         act(() => {
           const newer = dashboard.beginStopAttempt("s1");
           dashboard.refuseStopAttempt("s1", newer);
           if (order === "overlap-third") dashboard.beginStopAttempt("s1");
         });
       }
+      if (order === "displaced-between") acknowledge();
       if (order === "unknown-then-newer") {
         await accept({ ...stopped, acp_worker_state: "stopping" }, 5n);
         acknowledge();
@@ -558,7 +571,28 @@ describe("StructuredView Retry recovery", () => {
         act(() => dashboard.beginStopAttempt("s1"));
       }
       await accept(stopped, 6n);
-      if (order.startsWith("overlap-")) {
+      if (order.startsWith("displaced-") || order === "newer-refusal") {
+        const current = dashboard.stopAttemptsById.s1;
+        expect(current?.settled?.kind).toBe("refused");
+        if (order !== "displaced-between") {
+          expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+          if (order === "displaced-after-pin") act(() => dashboard.applySession({ ...stopped, title: "Pinned" }));
+          if (order === "displaced-missing-generation") {
+            act(() =>
+              dashboard.completeStopAttempt("s1", attempt, {
+                session: { ...oldStop, lifecycle_generation: undefined },
+                cursor: stopCursor,
+              }),
+            );
+          } else acknowledge();
+          if (order === "displaced-after-pin") {
+            expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+            expect(dashboard.sessions[0]?.title).toBe("Pinned");
+          }
+        }
+        expect(dashboard.stopAttemptsById.s1).toBe(current);
+        await accept(stopped, 6n);
+      } else if (order.startsWith("overlap-")) {
         const current = dashboard.stopAttemptsById.s1;
         expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
         if (order === "overlap-pin") act(() => dashboard.applySession({ ...stopped, title: "Pinned" }));
@@ -614,6 +648,9 @@ describe("StructuredView Retry recovery", () => {
         "overlap-refused",
         "overlap-third",
         "overlap-pin",
+        "newer-refusal",
+        "displaced-between",
+        "displaced-after-pin",
       ].includes(order);
       if (attributable) {
         expect(screen.queryByTestId("startup-wait-line")).toBeNull();
