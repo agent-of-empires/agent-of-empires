@@ -1523,13 +1523,14 @@ fn projection_fingerprint(rows: &[Instance], cache: &RuntimeReadCache) -> u64 {
             })
             .collect()
     };
-    let _ = write!(
+    write!(
         out,
         "{:?}{:?}{:?}",
         projected(rows),
         cache.inventory,
         projected(&cache.alias_only_instances)
-    );
+    )
+    .expect("formatting into a hash writer is infallible");
     cache.health.enumeration_failed.hash(&mut out.0);
     let mut unreadable: Vec<_> = cache.health.unreadable_profiles.iter().collect();
     unreadable.sort();
@@ -1706,6 +1707,7 @@ pub(super) fn merge_loaded_rows(
                     old: prior.status,
                     new: row.status,
                     at: now,
+                    publication_fence: crate::session::status_change::PublicationFence::capture(),
                     restores_prior: false,
                     boot_seed: false,
                 });
@@ -2277,7 +2279,7 @@ mod tests {
     /// `AgentStartupError` and `seed_acp_statuses` re-derives that on every boot.
     fn phantom_structured_row(id: &str) -> Instance {
         let mut inst = Instance::new(id, "/tmp/test");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = Status::Idle;
         inst
     }
@@ -2418,10 +2420,10 @@ mod tests {
         // A capability the prior row discovered is runtime state too: a reload
         // must not drop it and make the next load re-probe the session.
         let mut prior = Instance::new("seed", "/tmp/seed");
-        prior.view = crate::session::View::Structured;
+        prior.runtime = crate::session::View::Structured;
         prior.acp_load_session_capable = Some(true);
         let mut fresh = Instance::new("seed", "/tmp/seed");
-        fresh.view = crate::session::View::Structured;
+        fresh.runtime = crate::session::View::Structured;
         merge_runtime_fields(prior, &mut fresh);
         assert_eq!(fresh.acp_load_session_capable, Some(true));
     }
@@ -2668,7 +2670,7 @@ mod tests {
         prior.source_profile = "main".into();
         prior.status = Status::Running;
         prior.tool = "claude".into();
-        prior.view = crate::session::View::Terminal;
+        prior.runtime = crate::session::View::Terminal;
         let id = prior.id.clone();
         prior.arm_first_turn_handoff("turn");
         prior.mark_first_turn_delivered();

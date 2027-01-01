@@ -490,12 +490,12 @@ fn a_resume_less_takeover_carries_only_a_structured_row_onto_claude() {
     check(&mut row, "b", "", "claude", false);
     row.agent_name = Some("b".into());
     check(&mut row, "claude", "", "claude", false);
-    row.view = Structured;
+    row.runtime = Structured;
     check(&mut row, "claude", "", "claude", true);
     let agents = crate::acp::AgentRegistry::with_defaults();
     assert!(row.acp_transcript_cli_resumable(&agents, "claude"));
     assert!(!row.terminal_resumes_acp_transcript(&agents, "claude"));
-    (row.view, row.agent_name) = (Terminal, None);
+    (row.runtime, row.agent_name) = (Terminal, None);
     // The alias runs the built-in, and so does a command that isn't the declared one.
     check(&mut row, "claude", "claude", "b", true);
     check(&mut row, "b", "claude --model sonnet", "claude", true);
@@ -531,14 +531,22 @@ fn a_takeover_of_claude_hands_a_structured_row_back_to_its_store() {
     instance.source_profile = profile;
     instance.tool = "claude".into();
     instance.command = "claude".into();
-    instance.view = crate::session::View::Structured;
+    instance.runtime = crate::session::View::Structured;
     let observed = instance
         .asserted_resume_binding(sid, Some(&source))
         .unwrap()
         .execution;
     instance.acp_session_id = Some(sid.into());
     let agents = crate::acp::AgentRegistry::with_defaults();
-    assert!(instance.record_observed_acp_store(&agents, sid, observed.as_ref()));
+    let mut choice = instance.conversation_state();
+    choice.establish_acp_identity(
+        sid,
+        observed.as_ref(),
+        false,
+        false,
+        Some(instance.acp_transcript_cli_resumable(&agents, "claude")),
+    );
+    instance.adopt_conversation_state(choice);
     let state = instance.terminal_keep_context_state(None).unwrap();
     assert_eq!(
         state.binding.unwrap().execution.unwrap().stores,
@@ -1174,7 +1182,7 @@ impl ConversationCarry {
     /// nothing. The launch falls back to a fresh conversation the same way it
     /// does for any sid whose transcript is missing.
     pub fn run(&self) {
-        let _ = self.execute().map_err(|error| {
+        if let Err(error) = self.execute() {
             tracing::warn!(
                 target: "session.store",
                 source = %self.source_root.display(),
@@ -1182,7 +1190,7 @@ impl ConversationCarry {
                 error = %format_args!("{error:#}"),
                 "could not carry the conversation to the new account; the agent starts fresh there"
             );
-        });
+        }
     }
 }
 
@@ -2096,7 +2104,7 @@ fn publish_newer(
         Ok(false) if replace.is_some() => Ok(target.regular_exists(relative)),
         Ok(false) => Ok(false),
         Err(error) => {
-            let _ = target.remove_file(&staging);
+            _ = target.remove_file(&staging);
             Err(error)
         }
     }
@@ -2447,7 +2455,7 @@ esac
         plant(&source);
         let before = entries(&source);
         for name in ["run", "rm", "broken", "stuck", "locked"] {
-            let _ = std::fs::remove_file(bin.join(name));
+            crate::session::test_support::remove_fixture_file_if_present(bin.join(name));
         }
         if !fault.is_empty() {
             std::fs::write(bin.join(fault), "").unwrap();

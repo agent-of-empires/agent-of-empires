@@ -47,7 +47,7 @@ async fn serve(state: Arc<AppState>) -> SocketAddr {
     let address = listener.local_addr().expect("local addr");
     let app = build_router_for_test(state);
     tokio::spawn(async move {
-        let _ = axum::serve(
+        _ = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
@@ -375,8 +375,8 @@ async fn cli_restart_all_reports_each_target_without_replaying() -> anyhow::Resu
                 let outcome = if mode == "lost" { json!({}) } else { json!({
                     "profile": "work",
                     "targets": [
-                        {"id":"a","title":"Fresh","outcome":{"status":"restarted","generation":2,"prior_session_id":"sid-a"}},
-                        {"id":"e","title":"Declared","outcome":{"status":"restarted","generation":2,"prior_session_id":"sid-e","resume_command":"/resume sid-e"}},
+                        {"id":"a","title":"Restarted","outcome":{"status":"restarted","generation":2}},
+                        {"id":"e","title":"Prior probe","outcome":{"status":"failed","code":"previous_probe_failed"}},
                         {"id":"b","title":"Refused","outcome":{"status":"failed","code":"resume_failed","resume_session_id":"sid-b"}},
                         {"id":"c","title":"Changed","outcome":{"status":"skipped"}},
                         {"id":"d","title":"Unknown","outcome":{"status":"unconfirmed"}},
@@ -412,9 +412,8 @@ async fn cli_restart_all_reports_each_target_without_replaying() -> anyhow::Resu
         match mode {
             "mixed" => {
                 for text in [
-                    "Restarted 2/6",
-                    "failed for sid sid-a; the old conversation remains in the agent's history",
-                    "failed for sid sid-e; reopen the old conversation in the agent with `/resume sid-e`",
+                    "Restarted 1/6",
+                    "Managed resume refused: the previous resume probe failed.",
                     "sid sid-b; preserved",
                     "Changed: skipped",
                     "Unknown: restart outcome unconfirmed",
@@ -467,16 +466,9 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
         ("terminal", "ok", "Restarted session", true, 1),
         (
             "terminal",
-            "fresh",
-            "the old conversation remains in the agent's history",
-            true,
-            1,
-        ),
-        (
-            "terminal",
-            "fresh_declared",
-            "reopen the old conversation in the agent with `/resume prior-id`",
-            true,
+            "previous_probe_failed",
+            "Managed resume refused: the previous resume probe failed.",
+            false,
             1,
         ),
         (
@@ -524,7 +516,14 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
             false,
             1,
         ),
-        ("structured", "ok", "cannot `aoe session restart`", false, 0),
+        (
+            "terminal",
+            "surface_unavailable",
+            "Structured view only",
+            false,
+            1,
+        ),
+        ("structured", "ok", "Restarted session", true, 1),
     ] {
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let requests = captured.clone();
@@ -579,15 +578,25 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
                         let sid = if mode == "resume_failed" { "prior-id" } else { "never print this\n" };
                         json!({"resume_session_id": sid, "message": "never print this"}).to_string()
                     }
+                    "previous_probe_failed" => {
+                        receipt = receipt
+                            .status(StatusCode::CONFLICT)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, "managed_resume_refused")
+                            .header(agent_of_empires::daemon::MANAGED_RESUME_CAUSE_HEADER, mode);
+                        "{}".to_owned()
+                    }
                     "launch_indeterminate" | "session_archived" | "session_trashed" => {
                         receipt = receipt.status(StatusCode::CONFLICT)
                             .header(agent_of_empires::daemon::ERROR_CODE_HEADER, mode);
                         "{}".to_owned()
                     }
+                    "surface_unavailable" => {
+                        receipt = receipt.status(StatusCode::BAD_REQUEST)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, mode);
+                        "{}".to_owned()
+                    }
                     _ => json!({"outcome": {
-                        "lifecycle_generation": 1, "profile": "work", "target": null,
-                        "prior_session_id": mode.starts_with("fresh").then_some("prior-id"),
-                        "resume_command": (mode == "fresh_declared").then_some("/resume prior-id")
+                        "lifecycle_generation": 1, "profile": "work", "target": null
                     }}).to_string(),
                 };
                 receipt.body(axum::body::Body::from(body)).unwrap()
@@ -633,7 +642,11 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
         if let Some((id, epoch, body)) = requests.first() {
             assert_eq!(id, "selected");
             assert_eq!(epoch, "epoch");
-            assert_eq!(body["expected_terminal_profile"], "work");
+            assert_eq!(
+                body["expected_terminal_profile"].as_str(),
+                (view == "terminal").then_some("work"),
+                "{view}: {mode}"
+            );
             assert!(body["tool"].is_null() && body["profile"].is_null());
         }
         assert_eq!(std::fs::read(&store)?, decoy);
@@ -665,7 +678,13 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
     std::fs::write(&local, decoy)?;
     for (old, view, outcome, expected, posts) in [
         (true, "terminal", "ok", "aoe serve --restart", 0),
-        (false, "structured", "ok", "cannot `aoe session start`", 0),
+        (
+            false,
+            "structured",
+            "surface_unavailable",
+            "Structured view only",
+            1,
+        ),
         (false, "terminal", "lost", "Start outcome unconfirmed", 1),
         (
             false,
@@ -773,7 +792,7 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
                             "ok" => Body::from(r#"{"outcome":{"status":"already_ready"}}"#),
                             "started" => Body::from(r#"{"outcome":{"status":"started"}}"#),
                             _ => Body::from(json!({ "outcome": {
-                                "status": outcome, "prior_session_id": "original-native-id", "after_failed_resume": true
+                                "status": outcome, "prior_session_id": "original-native-id"
                             }}).to_string()),
                         }
                     }
@@ -781,6 +800,7 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
                         let status = match code {
                             "start_failed" => StatusCode::INTERNAL_SERVER_ERROR,
                             "before_start_hook_failed" => StatusCode::BAD_GATEWAY,
+                            "surface_unavailable" => StatusCode::BAD_REQUEST,
                             _ => StatusCode::CONFLICT,
                         };
                         response = response.status(status)
@@ -829,7 +849,7 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
         if outcome == "association_replaced" {
             assert!(result
                 .stdout
-                .contains("original-native-id after a failed resume"));
+                .contains("replaced its association with conversation original-native-id"));
         } else {
             assert!(!result.stdout.contains("replaced its association"));
             assert!(!result.stdout.contains("new conversation"));

@@ -288,14 +288,21 @@ async fn run_set_enabled(id: &str, enabled: bool) -> Result<()> {
     Ok(())
 }
 
-fn confirm(question: &str) -> Result<bool> {
+const PLUGIN_NO_TERMINAL: &str =
+    "stdin is not a terminal; re-run with --yes to approve this plugin";
+
+pub(super) fn confirm(question: &str, no_terminal: &'static str) -> Result<bool> {
     if !io::stdin().is_terminal() {
-        bail!("stdin is not a terminal; re-run with --yes to approve this plugin");
+        bail!(no_terminal);
     }
     print!("{question} [y/N] ");
     io::stdout().flush()?;
+    Ok(read_yes(&mut io::stdin().lock())?)
+}
+
+fn read_yes(input: &mut impl io::BufRead) -> io::Result<bool> {
     let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
+    input.read_line(&mut line)?;
     let answer = line.trim();
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
@@ -374,7 +381,7 @@ async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
     eprintln!("{}", consent.notice);
     if consent.unverified {
         println!("This is unverified, un-audited code from an explicit ref or the default branch.");
-        if !yes && !confirm("Continue?")? {
+        if !yes && !confirm("Continue?", PLUGIN_NO_TERMINAL)? {
             bail!("install cancelled; the unverified source was not approved");
         }
     }
@@ -389,7 +396,7 @@ async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
         || !consent.ui.is_empty()
         || !consent.build_steps.is_empty()
         || !consent.agent_integrations.is_empty();
-    if needs_consent && !yes && !confirm("Grant them and install?")? {
+    if needs_consent && !yes && !confirm("Grant them and install?", PLUGIN_NO_TERMINAL)? {
         bail!("install cancelled; no capabilities were granted");
     }
     let accepted = submission(
@@ -456,7 +463,7 @@ async fn run_update(id: &str, yes: bool) -> Result<()> {
                 &consent.build_steps,
                 &consent.agent_integrations,
             );
-            if !yes && !confirm("Approve this update?")? {
+            if !yes && !confirm("Approve this update?", PLUGIN_NO_TERMINAL)? {
                 bail!("update cancelled; the installed version is unchanged");
             }
             consent.fingerprint
@@ -599,6 +606,24 @@ mod tests {
         Arc,
     };
 
+    #[test]
+    fn only_a_yes_confirms() {
+        for (input, expected) in [
+            ("y\n", true),
+            (" YES \n", true),
+            ("", false),
+            ("\n", false),
+            ("n\n", false),
+            ("yes please\n", false),
+        ] {
+            assert_eq!(
+                read_yes(&mut input.as_bytes()).unwrap(),
+                expected,
+                "{input:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -722,7 +747,9 @@ mod tests {
         .await;
         state.runtime.work.drain().await;
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);
         }
@@ -778,7 +805,9 @@ mod tests {
             }
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             serve.abort();
-            let _ = serve.await;
+            if let Err(error) = serve.await {
+                assert!(error.is_cancelled(), "{error}");
+            }
         }
     }
 
@@ -883,7 +912,9 @@ mod tests {
             let _endpoint = EnvGuard::set(&[("AOE_DAEMON_URL", format!("http://{address}"))]);
             let result = run_update("acme.old", true).await;
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "{error}");
+            }
             let error = result.unwrap_err();
             assert!(
                 matches!(

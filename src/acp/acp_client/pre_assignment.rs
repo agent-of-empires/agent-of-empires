@@ -107,13 +107,22 @@ pub struct CarriedPrompts(std::sync::Arc<Mutex<CarriedState>>);
 #[derive(Debug, Default)]
 struct CarriedState {
     prompts: Vec<PromptInput>,
+    dispatching: usize,
     /// Set by a stop; later prompts are dropped instead of carried.
     closed: bool,
 }
 
+pub(crate) struct CarriedTurn<'a>(&'a Mutex<CarriedState>);
+
+impl Drop for CarriedTurn<'_> {
+    fn drop(&mut self) {
+        self.0.lock().expect("carried prompts mutex").dispatching -= 1;
+    }
+}
+
 impl CarriedPrompts {
     pub fn extend(&self, prompts: Vec<PromptInput>) {
-        let _ = self.try_extend(prompts);
+        _ = self.try_extend(prompts);
     }
 
     /// Like `extend`, but hands the prompts back when a stop closed the list.
@@ -142,11 +151,19 @@ impl CarriedPrompts {
         std::mem::take(&mut self.0.lock().expect("carried prompts mutex").prompts)
     }
 
-    /// The oldest prompt, left in the list until the worker takes it so a
-    /// stop or a second restart still sees it.
-    pub(crate) fn pop_front(&self) -> Option<PromptInput> {
+    /// Claim occupancy with the pop; the popped payload must never be carried again.
+    pub(crate) fn begin_front(&self) -> Option<(PromptInput, CarriedTurn<'_>)> {
         let mut state = self.0.lock().expect("carried prompts mutex");
-        (!state.prompts.is_empty()).then(|| state.prompts.remove(0))
+        if state.prompts.is_empty() {
+            return None;
+        }
+        state.dispatching += 1;
+        Some((state.prompts.remove(0), CarriedTurn(&self.0)))
+    }
+
+    pub(crate) fn has_work(&self) -> bool {
+        let state = self.0.lock().expect("carried prompts mutex");
+        state.dispatching != 0 || !state.prompts.is_empty()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -161,7 +178,25 @@ impl CarriedPrompts {
     /// the list's lock, then the prompts drop. Nothing pops or stops them
     /// meanwhile, so the turns end once.
     pub(crate) fn end_turns(&self, ended: impl FnOnce()) {
-        let mut state = self.0.lock().expect("carried prompts mutex");
+        Self::end_locked(&mut self.0.lock().expect("carried prompts mutex"), ended);
+    }
+
+    /// The shared writer cannot wait for a caller that may itself be publishing.
+    pub(crate) fn try_end_turns(&self, ended: impl FnOnce()) -> bool {
+        let mut state = match self.0.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(err)) => panic!("{err}"),
+        };
+        Self::end_locked(&mut state, ended);
+        true
+    }
+
+    pub(crate) fn wait_for_turns(&self) {
+        drop(self.0.lock().expect("carried prompts mutex"));
+    }
+
+    fn end_locked(state: &mut CarriedState, ended: impl FnOnce()) {
         if !state.prompts.is_empty() {
             ended();
             state.prompts.clear();

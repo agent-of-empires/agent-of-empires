@@ -58,7 +58,12 @@ impl PassphraseSessionCache {
     pub fn invalidate(&self, endpoint: &DaemonEndpoint) {
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(dir) = session_cache_dir(endpoint) {
-            let _ = std::fs::remove_file(dir.join(SESSION_COOKIE_FILENAME));
+            match std::fs::remove_file(dir.join(SESSION_COOKIE_FILENAME)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(target: "acp.client", %error, "could not remove rejected session cookie");
+                }
+                _ => {}
+            }
         }
     }
 
@@ -280,7 +285,7 @@ fn write_owner_only(path: &Path, contents: &str) {
     {
         return;
     }
-    let _ = std::fs::rename(&tmp, path);
+    _ = std::fs::rename(&tmp, path);
 }
 
 #[cfg(unix)]
@@ -438,7 +443,9 @@ mod tests {
                 .send()
                 .await;
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "{error}");
+            }
             let response = response.unwrap();
             let (status, peer, headers) = (
                 response.status(),
@@ -757,6 +764,7 @@ pub mod test_daemon {
                 cli_session_import_per_target: false,
                 cli_set_session_id: false,
                 cli_worktree_cleanup_guarded: false,
+                cli_acp_prune: false,
                 epoch: "epoch".into(),
                 namespace: "ns".into(),
                 tmux_socket: None,

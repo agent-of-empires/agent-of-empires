@@ -79,6 +79,29 @@ fn usable_session(inst: &Instance) -> bool {
 impl SessionService {
     /// Keep a previously saved continuation when a scheduled wake has replay disabled.
     pub(crate) async fn defer_rate_limit_continuation(self: &Arc<Self>, id: &str) -> bool {
+        self.hold_synthesized_quota_replay(
+            id,
+            "Automatic replay is disabled.",
+            DEFERRED_RATE_LIMIT_REPLAY,
+        )
+        .await
+    }
+
+    pub(crate) async fn skip_legacy_quota_replay(self: &Arc<Self>, id: &str) -> bool {
+        self.hold_synthesized_quota_replay(
+            id,
+            "The interrupted message could not be verified and was not sent again.",
+            crate::acp::event_store::LEGACY_REPLAY_SKIPPED_NOTICE,
+        )
+        .await
+    }
+
+    async fn hold_synthesized_quota_replay(
+        self: &Arc<Self>,
+        id: &str,
+        reason: &'static str,
+        code: &'static str,
+    ) -> bool {
         if !self.instances.read().await.iter().any(|row| {
             row.id == id
                 && row
@@ -97,8 +120,8 @@ impl SessionService {
                 return ((), None);
             };
             let key = turn.key();
-            turn.error = Some("Automatic replay is disabled.".into());
-            turn.error_code = Some(DEFERRED_RATE_LIMIT_REPLAY.into());
+            turn.error = Some(reason.into());
+            turn.error_code = Some(code.into());
             let undo: Undo = Box::new(move |inst| {
                 if let Some(turn) = inst
                     .pending_initial_turn
@@ -215,6 +238,8 @@ impl SessionService {
     }
 
     pub(crate) async fn drain_scheduled_prompt(self: &Arc<Self>, id: &str) {
+        use crate::daemon::AcpWorkerState;
+
         let Some(_claim) = self.claim_pending_drain(id) else {
             return;
         };
@@ -251,13 +276,12 @@ impl SessionService {
         if crate::process::worker_registry::stop_requested(id) {
             return;
         }
-        let control = self.fold_control_state(id).await;
-        if !control.accepts_queue_drain() {
+        let Ok(control) = self.fold_control_state(id).await else {
             return;
-        }
+        };
         match self.acp_supervisor.worker_state(id).await {
-            crate::daemon::AcpWorkerState::Running => {}
-            crate::daemon::AcpWorkerState::Absent if dormant => {
+            AcpWorkerState::Running if control.accepts_queue_drain() => {}
+            AcpWorkerState::Absent if dormant && control.accepts_dormant_queue_wake() => {
                 self.wake_dormant_for_queue_drain(id).await;
                 return;
             }
@@ -278,6 +302,7 @@ impl SessionService {
                 id,
                 SendTurnRequest {
                     resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
+                    resume_reservation: None,
                     text: &prompt.text,
                     attachments: &[],
                     woke_idle_dormant: false,
@@ -660,7 +685,7 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("scheduled-stale", "/tmp/aoe-scheduled-stale");
         inst.id = "sess-scheduled-stale".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         inst.source_profile = "default".into();
         crate::session::Storage::new_unwatched(&inst.source_profile)

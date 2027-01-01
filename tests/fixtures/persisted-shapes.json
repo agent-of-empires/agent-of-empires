@@ -1,5 +1,5 @@
 {
-  "current_version": 91,
+  "current_version": 94,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -400,6 +400,9 @@
         "auto_update_plugins": "boolean",
         "update_check_mode": "string"
       },
+      "voice": {
+        "enabled": "boolean"
+      },
       "web": {
         "auto_open_diff_pane": "boolean",
         "auto_open_plugin_panes": "boolean",
@@ -437,6 +440,10 @@
     "Instance": {
       "account_pinned": "boolean",
       "acp_effort": "string",
+      "acp_establishment": {
+        "attempt_id": "string",
+        "state": "string"
+      },
       "acp_mode_id": "string",
       "acp_model_config": {
         "k": "string"
@@ -1075,6 +1082,7 @@
           "transcript_path": "string"
         }
       ],
+      "runtime": "string",
       "sandbox_content_policy": "number",
       "sandbox_content_resets": [
         {
@@ -1547,6 +1555,7 @@
         "launch_required": "boolean",
         "launch_started": "boolean",
         "outcome": "string",
+        "preserve_native_history": "boolean",
         "profile": "string",
         "profile_identity": [
           "number"
@@ -1879,7 +1888,6 @@
         "launch_id": "string",
         "session_id": "string"
       },
-      "view": "string",
       "workspace_info": {
         "branch": "string",
         "cleanup_on_delete": "boolean",

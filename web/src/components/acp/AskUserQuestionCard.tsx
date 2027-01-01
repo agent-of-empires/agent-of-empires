@@ -2,7 +2,7 @@
 // elicitations). Submit accepts, Skip declines, Cancel aborts the tool call.
 // Validation mirrors the server's, which re-validates anyway.
 
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useMemo, type ReactNode } from "react";
 import { useRequestState, type RequestPhase } from "./requestState";
 import { HelpCircle } from "lucide-react";
 import {
@@ -31,6 +31,7 @@ import {
 
 interface Props {
   elicitation: FormElicitation;
+  canDecide: boolean;
   onResolve: (resolution: ElicitationResolution) => Promise<void>;
 }
 
@@ -174,23 +175,25 @@ function toResolution(questions: ElicitationQuestion[], answers: AnswerMap): Eli
   return { action: "accept", answers: payload };
 }
 
-export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
+export function AskUserQuestionCard({ elicitation, canDecide, onResolve }: Props) {
   const offline = useServerDown();
   const [phase, setPhase] = useRequestState<RequestPhase>(elicitation.nonce, "phase", () => "pending");
   const [answers, setAnswers] = useRequestState<AnswerMap>(elicitation.nonce, "answers", () =>
     initialAnswers(elicitation.questions),
   );
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useRequestState<string | null>(elicitation.nonce, "error", () => null);
 
   const setSingle = useCallback(
     (field: string, value: string) => {
+      setError(null);
       setAnswers((prev) => ({ ...prev, [field]: { ...entryFor(prev, field), single: value } }));
     },
-    [setAnswers],
+    [setAnswers, setError],
   );
 
   const toggleMulti = useCallback(
     (field: string, value: string) => {
+      setError(null);
       setAnswers((prev) => {
         const prevEntry = entryFor(prev, field);
         const multi = new Set(prevEntry.multi);
@@ -199,11 +202,12 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
         return { ...prev, [field]: { ...prevEntry, multi } };
       });
     },
-    [setAnswers],
+    [setAnswers, setError],
   );
 
   const run = useCallback(
     async (resolution: ElicitationResolution) => {
+      if (!canDecide || offline || phase === "submitting") return;
       setPhase("submitting");
       try {
         await onResolve(resolution);
@@ -211,7 +215,7 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
         setPhase("rolled-back");
       }
     },
-    [onResolve, setPhase],
+    [onResolve, canDecide, offline, phase, setPhase],
   );
 
   const submit = useCallback(() => {
@@ -222,9 +226,9 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
     }
     setError(null);
     void run(toResolution(elicitation.questions, answers));
-  }, [elicitation.questions, answers, run]);
+  }, [elicitation.questions, answers, run, setError]);
 
-  const disabled = offline || phase === "submitting";
+  const disabled = !canDecide || offline || phase === "submitting";
 
   const field = (q: ElicitationQuestion, other?: ReactNode) => (
     <QuestionField

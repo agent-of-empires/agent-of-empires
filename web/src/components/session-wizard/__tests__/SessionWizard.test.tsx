@@ -1997,6 +1997,37 @@ describe("SessionWizard Yolo mode", () => {
     await waitFor(() => expect(yoloRow()).toContain("asks before running commands"));
   });
 
+  it("locks on for a built-in agent aliased to an always-Yolo adapter only in Structured view", async () => {
+    const copilotAsPi = agent("copilot", {
+      kind: "builtin",
+      always_yolo: false,
+      acp_always_yolo: true,
+      acp_capable: false,
+      acp_create_ready: true,
+    });
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), copilotAsPi]);
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      session: { yolo_mode_default: false },
+      sandbox: {},
+    } as never);
+    renderWizard({ path: "/tmp/proj", tool: "copilot" });
+    await waitFor(() => expect(yoloRow()).toContain("always on for copilot"));
+    expect(yolo().getAttribute("aria-checked")).toBe("true");
+    expect(yolo().disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
+    await waitFor(() => expect(yoloRow()).toContain("asks before running commands"));
+    expect(yolo().getAttribute("aria-checked")).toBe("false");
+    expect(yolo().disabled).toBe(false);
+
+    fireEvent.click(screen.getByRole("radio", { name: "Structured view" }));
+    await waitFor(() => expect(yoloRow()).toContain("always on for copilot"));
+    expect(yolo().disabled).toBe(true);
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ tool: "copilot", yolo_mode: false });
+  });
+
   const AGENTS = [agent("claude"), agent("pi", { always_yolo: true, acp_capable: false })];
   const launchButton = () => screen.getByText(/Launch session/).closest("button") as HTMLButtonElement;
 

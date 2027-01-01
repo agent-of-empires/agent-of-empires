@@ -70,3 +70,18 @@ fn exit_code_follows_the_findings() {
         "{stdout}"
     );
 }
+
+#[test]
+fn a_preview_without_a_runtime_option_fails_the_cli() {
+    let frame = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{
+        "sessionId":"s","toolCall":{"toolCallId":"t"},
+        "_meta":{"aoe":{"v":4,"key":"preview","option_preview":{"option_id":"missing","markdown":"why"}}},
+        "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+    }});
+    let (exit, output) = lint(&frame.to_string(), &["--json"]);
+    assert_eq!(exit, Some(1), "{output}");
+    let findings: Vec<serde_json::Value> = serde_json::from_str(&output).expect("JSON findings");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["line"], 1);
+    assert_eq!(findings[0]["code"], "unknown_option_preview");
+}

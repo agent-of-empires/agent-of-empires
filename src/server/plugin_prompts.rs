@@ -791,7 +791,7 @@ impl Drop for Settle {
                 crate::server::mcp::requests::restore_running(&state, &session).await;
                 publish(&state).await;
                 if let Some(notified) = notified {
-                    let _ = notified.await;
+                    _ = notified.await;
                 }
                 crate::server::acp_ws::trigger_plugin_prompt_clear_push(&state, &session, id).await;
             });
@@ -1063,7 +1063,7 @@ mod tests {
     async fn an_archive_withdraws_an_unanswered_prompt_but_keeps_a_given_answer() {
         let _guard = crate::session::test_support::isolate_app_dir();
         let mut inst = crate::session::Instance::new("asker", "/tmp/asker");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.archived_at = Some(crate::time::Timestamp::now());
         let session = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
@@ -1175,7 +1175,7 @@ mod tests {
         let _guard = crate::session::test_support::isolate_app_dir();
         let mut inst = crate::session::Instance::new("asker", "/tmp/asker");
         inst.status = Status::Running;
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let session = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         let status = || async { state.instances.read().await[0].status };
@@ -1298,7 +1298,7 @@ mod tests {
         let _guard = crate::session::test_support::isolate_app_dir();
         let mut inst = crate::session::Instance::new("asker", "/tmp/asker");
         inst.status = Status::Waiting;
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let session = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         let approval = crate::acp::permissions::build_approval(
@@ -1323,6 +1323,7 @@ mod tests {
                 &session,
                 1,
                 &crate::acp::Event::ApprovalRequested { approval },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         state.acp_supervisor.hydrate_seqs([(session.clone(), 1)]);
@@ -1361,6 +1362,7 @@ mod tests {
                     nonce,
                     decision: crate::acp::ApprovalDecision::Allow,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         state.acp_supervisor.hydrate_seqs([(session.clone(), 2)]);
@@ -1384,7 +1386,7 @@ mod tests {
     async fn a_terminal_session_is_refused_and_ending_the_call_cancels_the_prompt() {
         let _guard = crate::session::test_support::isolate_app_dir();
         let mut inst = crate::session::Instance::new("asker", "/tmp/asker");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let session = inst.id.clone();
         let terminal = crate::session::Instance::new("terminal", "/tmp/terminal");
         let terminal_id = terminal.id.clone();

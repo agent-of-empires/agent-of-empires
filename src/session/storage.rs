@@ -203,7 +203,7 @@ fn atomic_write_resolved(path: &Path, content: &[u8]) -> Result<()> {
     tmp.persist(path)?;
     // Best-effort dir fsync so the rename itself survives power loss.
     if let Ok(dir_file) = fs::File::open(dir) {
-        let _ = dir_file.sync_all();
+        _ = dir_file.sync_all();
     }
     Ok(())
 }
@@ -332,7 +332,7 @@ pub(crate) fn replace_anchored_file(
         Ok(())
     })();
     if written.is_err() {
-        let _ = unlinkat(dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+        _ = unlinkat(dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
     }
     written
 }
@@ -672,7 +672,7 @@ where
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
     }
     Ok(result)
@@ -835,7 +835,7 @@ pub struct StorageFlock {
 
 impl Drop for StorageFlock {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
+        _ = FileExt::unlock(&self.file);
     }
 }
 
@@ -1014,16 +1014,14 @@ fn run_quarantine_read_hook() {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     static LOCK_CONTENTION_OBSERVER: std::cell::RefCell<Option<std::sync::mpsc::Sender<PathBuf>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
-pub(crate) fn observe_lock_contention_for_test(
-    sender: std::sync::mpsc::Sender<PathBuf>,
-) -> impl Drop {
+#[cfg(any(test, debug_assertions))]
+pub fn observe_lock_contention_for_test(sender: std::sync::mpsc::Sender<PathBuf>) -> impl Drop {
     struct Observer(std::marker::PhantomData<std::rc::Rc<()>>);
     impl Drop for Observer {
         fn drop(&mut self) {
@@ -1036,13 +1034,67 @@ pub(crate) fn observe_lock_contention_for_test(
     Observer(std::marker::PhantomData)
 }
 
-#[cfg(test)]
-fn report_lock_contention_for_test(path: &Path) {
+#[cfg(any(test, debug_assertions))]
+struct SharedLockContentionObserver {
+    path: PathBuf,
+    sender: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[cfg(any(test, debug_assertions))]
+static SHARED_LOCK_CONTENTION_OBSERVER: std::sync::Mutex<Option<SharedLockContentionObserver>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(any(test, debug_assertions))]
+pub struct SharedLockContentionGuard;
+
+#[cfg(any(test, debug_assertions))]
+impl Drop for SharedLockContentionGuard {
+    fn drop(&mut self) {
+        let observer = SHARED_LOCK_CONTENTION_OBSERVER.lock().unwrap().take();
+        drop(observer);
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+impl Storage {
+    pub fn observe_shared_lock_contention_for_test(
+        &self,
+        sender: tokio::sync::oneshot::Sender<()>,
+    ) -> SharedLockContentionGuard {
+        let path = self
+            .sessions_path
+            .parent()
+            .unwrap()
+            .join(STORAGE_LOCK_FILENAME);
+        let mut slot = SHARED_LOCK_CONTENTION_OBSERVER.lock().unwrap();
+        assert!(slot.is_none(), "one scoped shared-flock observer");
+        *slot = Some(SharedLockContentionObserver {
+            path,
+            sender: Some(sender),
+        });
+        SharedLockContentionGuard
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+fn report_lock_contention_for_test(path: &Path, shared_flock: bool) {
     LOCK_CONTENTION_OBSERVER.with(|slot| {
-        if let Some(sender) = slot.borrow_mut().take() {
-            let _ = sender.send(path.to_path_buf());
+        if let Some(sender) = slot.borrow().as_ref() {
+            _ = sender.send(path.to_path_buf());
         }
     });
+    if shared_flock {
+        let sender = {
+            let mut slot = SHARED_LOCK_CONTENTION_OBSERVER.lock().unwrap();
+            // Keep the registration until Drop so an old guard cannot clear a newer one.
+            slot.as_mut()
+                .filter(|observer| observer.path == path)
+                .and_then(|observer| observer.sender.take())
+        };
+        if let Some(sender) = sender {
+            _ = sender.send(());
+        }
+    }
 }
 
 pub fn acquire_open_storage_flock(file: fs::File, path: &Path) -> Result<StorageFlock> {
@@ -1054,8 +1106,8 @@ pub fn acquire_open_storage_flock(file: fs::File, path: &Path) -> Result<Storage
         if let Some(marker) = std::env::var_os("AOE_E2E_STORAGE_LOCK_CONTENDED") {
             fs::write(marker, path.as_os_str().as_encoded_bytes())?;
         }
-        #[cfg(test)]
-        report_lock_contention_for_test(path);
+        #[cfg(any(test, debug_assertions))]
+        report_lock_contention_for_test(path, false);
         let started = Instant::now();
         let mut warned = false;
         loop {
@@ -1103,8 +1155,8 @@ fn acquire_open_storage_shared_flock(file: fs::File, path: &Path) -> Result<Stor
         if e.kind() != std::io::ErrorKind::WouldBlock {
             return Err(e.into());
         }
-        #[cfg(test)]
-        report_lock_contention_for_test(path);
+        #[cfg(any(test, debug_assertions))]
+        report_lock_contention_for_test(path, true);
         let started = Instant::now();
         let mut warned = false;
         loop {
@@ -1411,7 +1463,131 @@ pub struct Storage {
     file_watch: Arc<FileWatchService>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("profile storage binding changed")]
+pub(crate) struct NativeInputBindingChanged;
+
+/// A channel-local binding to the profile and the current sessions-file name.
+pub(crate) struct NativeInputStore {
+    storage: Storage,
+    sessions_directory: super::anchored_fs::AnchoredDir,
+    sessions_leaf: PathBuf,
+    lifecycle_leaf: std::ffi::OsString,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NativeInputRevision {
+    profile_identity: (u64, u64),
+    device: nix::libc::dev_t,
+    inode: nix::libc::ino_t,
+    size: nix::libc::off_t,
+    modified: (nix::libc::time_t, nix::libc::c_long),
+    changed: (nix::libc::time_t, nix::libc::c_long),
+}
+
+impl NativeInputStore {
+    pub(crate) fn profile(&self) -> &str {
+        self.storage.profile()
+    }
+
+    pub(crate) fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    pub(crate) fn acquire_lifecycle_lock(&self) -> Result<StorageFlock> {
+        let files = self
+            .storage
+            .files
+            .as_deref()
+            .context("unbound input store")?;
+        let (file, path) = files.directory.open_lock(&self.lifecycle_leaf)?;
+        acquire_open_storage_flock(file, &path)
+    }
+
+    pub(crate) fn try_acquire_lifecycle_lock(&self) -> Result<Option<StorageFlock>> {
+        let files = self
+            .storage
+            .files
+            .as_deref()
+            .context("unbound input store")?;
+        let (file, _) = files.directory.open_lock(&self.lifecycle_leaf)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(StorageFlock { file })),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Inspect the current directory entry, never a retained data-file descriptor.
+    pub(crate) fn revision(&self) -> Result<NativeInputRevision> {
+        self.storage.verify_bound_profile()?;
+        let stat = self
+            .sessions_directory
+            .entry_stat(&self.sessions_leaf)?
+            .context("native input sessions file is missing")?;
+        anyhow::ensure!(
+            stat.st_mode & nix::libc::S_IFMT == nix::libc::S_IFREG && stat.st_size >= 0,
+            "native input sessions file is not regular"
+        );
+        Ok(NativeInputRevision {
+            profile_identity: self.storage.bound_profile_identity()?,
+            device: stat.st_dev,
+            inode: stat.st_ino,
+            size: stat.st_size,
+            modified: (stat.st_mtime, stat.st_mtime_nsec),
+            changed: (stat.st_ctime, stat.st_ctime_nsec),
+        })
+    }
+
+    pub(crate) fn load_complete(&self) -> Result<(NativeInputRevision, Vec<Instance>)> {
+        let files = self
+            .storage
+            .files
+            .as_deref()
+            .context("unbound input store")?;
+        let (file, path) = files
+            .directory
+            .open_lock(std::ffi::OsStr::new(STORAGE_LOCK_FILENAME))?;
+        let _flock = acquire_open_storage_shared_flock(file, &path)?;
+        self.read_complete_locked()
+    }
+
+    /// The producer must never wait on the profile-wide writer while holding
+    /// global worker/lifecycle exclusion, even after obtaining its native flock.
+    pub(crate) fn try_load_complete(&self) -> Result<Option<(NativeInputRevision, Vec<Instance>)>> {
+        let files = self
+            .storage
+            .files
+            .as_deref()
+            .context("unbound input store")?;
+        let (file, _) = files
+            .directory
+            .open_lock(std::ffi::OsStr::new(STORAGE_LOCK_FILENAME))?;
+        match FileExt::try_lock_shared(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let _flock = StorageFlock { file };
+        self.read_complete_locked().map(Some)
+    }
+
+    fn read_complete_locked(&self) -> Result<(NativeInputRevision, Vec<Instance>)> {
+        let revision = self.revision()?;
+        let rows = self.storage.load_instances_complete()?;
+        anyhow::ensure!(
+            revision == self.revision()?,
+            "native input sessions revision changed while reading"
+        );
+        Ok((revision, rows))
+    }
+}
+
 pub type SessionMutation<'a> = dyn FnMut(&mut Vec<Instance>, &mut Vec<Group>) -> Result<()> + 'a;
+
+#[derive(Debug, thiserror::Error)]
+#[error("session mutation would make the profile unreadable")]
+pub struct InvalidSessionMutation;
 
 #[derive(Debug, thiserror::Error)]
 #[error("runtime state is unavailable")]
@@ -1490,6 +1666,8 @@ pub(super) fn retry_deferred_lifecycle_release(
 pub trait SessionStore: Send + Sync {
     fn storage(&self) -> &Storage;
     fn load(&self) -> Result<Vec<Instance>>;
+    /// Returns `None` when the profile store is locked by a writer.
+    fn try_load(&self) -> Result<Option<Vec<Instance>>>;
     fn check_available(&self) -> Result<()>;
     fn configuration(&self, profile: Option<&str>) -> Result<super::config::Config>;
     fn sandbox_configuration(
@@ -1507,6 +1685,11 @@ pub trait SessionStore: Send + Sync {
     fn commit_attachment(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
         self.commit(mutation)
     }
+    /// Commit launch metadata without publishing the stored sidebar status.
+    fn commit_launch_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit(mutation)
+    }
+
     /// Finalize initial readiness without replacing newer runtime activity.
     fn commit_launch_ready(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
         self.commit(mutation)
@@ -1514,6 +1697,16 @@ pub trait SessionStore: Send + Sync {
     /// Commit fields other than status: the live row keeps the status it shows.
     fn commit_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
         self.commit(mutation)
+    }
+    /// Canonical post-launch metadata checkpoint on this already bound store.
+    /// The mutation must fence its original physical context, producer and full
+    /// selection. Launch-only presentation fields are not metadata authority.
+    fn commit_metadata_checkpoint(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit(mutation)
+    }
+    /// Release the caller's exact unissued attempt without changing runtime status.
+    fn commit_unissued_selection(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_metadata(mutation)
     }
     fn release_lifecycle_reservation(
         &self,
@@ -1725,6 +1918,10 @@ impl SessionStore for Storage {
         Storage::load(self)
     }
 
+    fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+        self.try_read_profile(|_| self.load_instances_readonly())
+    }
+
     fn check_available(&self) -> Result<()> {
         match self.files.as_deref() {
             Some(files) => files.verify_current(&self.sessions_path),
@@ -1849,7 +2046,7 @@ impl ProfileFiles {
             || !self.sessions.same_target(&current.sessions)?
             || !self.groups.same_target(&current.groups)?
         {
-            anyhow::bail!("profile storage binding changed");
+            anyhow::bail!(NativeInputBindingChanged);
         }
         Ok(())
     }
@@ -2064,7 +2261,10 @@ impl Storage {
 
         Ok(Self {
             profile: profile_name,
-            files: None,
+            files: Some(Box::new(ProfileFiles::open(
+                &sessions_path,
+                ProfileRootPolicy::Reference,
+            )?)),
             sessions_path,
             save_lock,
             file_watch,
@@ -2148,6 +2348,30 @@ impl Storage {
     /// [`Storage::open`] without file-watch subscriptions.
     pub fn open_unwatched(profile: &str) -> Result<Self> {
         Self::open(profile, FileWatchService::noop())
+    }
+
+    pub(crate) fn bind_native_input(self, instance_id: &str) -> Result<NativeInputStore> {
+        super::validate_instance_id(instance_id)?;
+        self.verify_bound_profile()?;
+        let resolved = resolve_symlink_chain(&self.sessions_path)?;
+        let sessions_directory = super::anchored_fs::AnchoredDir::open_reference(
+            resolved.parent().context("sessions path needs a parent")?,
+        )?;
+        let leaf = resolved.file_name().context("sessions path needs a leaf")?;
+        let files = self.files.as_deref().context("unbound input store")?;
+        anyhow::ensure!(
+            sessions_directory
+                .bind_file(leaf)?
+                .same_target(&files.sessions)?,
+            "native input sessions binding changed"
+        );
+        self.verify_bound_profile()?;
+        Ok(NativeInputStore {
+            storage: self,
+            sessions_directory,
+            sessions_leaf: PathBuf::from(leaf),
+            lifecycle_leaf: format!("{INSTANCE_LIFECYCLE_LOCK_PREFIX}{instance_id}.lock").into(),
+        })
     }
 
     /// Serialize launch/restart and explicit resume-target mutation for one
@@ -2496,7 +2720,7 @@ impl Storage {
             ReadPolicy::ReadOnly,
             "group",
             self.files.as_deref().map(|files| &files.groups),
-            |_| Ok(()),
+            (|content| Ok(serde_json::from_str(content)?), |_, _| Ok(())),
             |_| Ok(()),
         )
     }
@@ -2516,7 +2740,42 @@ impl Storage {
                 .is_some_and(|intent| !intent.is_null()),
             "row retains terminal handoff authority and cannot be decoded"
         );
+        if let Some(authority) = row
+            .get("acp_establishment")
+            .filter(|value| !value.is_null())
+        {
+            use crate::acp::establishment::AcpEstablishment;
+
+            // Applied records carry no pending effect. Unrecognized or
+            // malformed authority must not be discarded by recovery reads.
+            anyhow::ensure!(
+                matches!(
+                    serde::Deserialize::deserialize(authority),
+                    Ok(AcpEstablishment::Applied { .. })
+                ),
+                "row may retain unresolved ACP establishment authority and cannot be decoded"
+            );
+        }
         Ok(())
+    }
+
+    fn require_migrated_handoff(row: &serde_json::Value) -> Result<()> {
+        if let Some(intent) = row
+            .get("terminal_handoff")
+            .filter(|intent| !intent.is_null())
+        {
+            anyhow::ensure!(
+                intent.get("preserve_native_history").is_some(),
+                "terminal handoff needs migration; stop the daemon and run aoe migrate"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_stored_acp_establishment(&self, instance: &Instance) -> Result<()> {
+        instance
+            .validate_acp_establishment(self)
+            .with_context(|| format!("invalid ACP establishment for session {}", instance.id))
     }
 
     fn load_instances(&self, policy: ReadPolicy<'_>) -> Result<Vec<Instance>> {
@@ -2525,14 +2784,28 @@ impl Storage {
             policy,
             "session",
             self.profile_files(policy).map(|files| &files.sessions),
-            |instance: &Instance| {
-                if let Some(intent) = &instance.terminal_handoff {
-                    intent.validate_relationships().with_context(|| {
-                        format!("invalid terminal handoff for session {}", instance.id)
-                    })?;
-                }
-                Ok(())
-            },
+            (
+                |content| {
+                    let rows: Vec<Instance> = serde_json::from_str(content)?;
+                    if rows.iter().any(|row| row.terminal_handoff.is_some()) {
+                        for row in serde_json::from_str::<Vec<serde_json::Value>>(content)? {
+                            Self::require_migrated_handoff(&row)?;
+                        }
+                    }
+                    Ok(rows)
+                },
+                |instance: &Instance, raw| {
+                    if let Some(intent) = &instance.terminal_handoff {
+                        if let Some(raw) = raw {
+                            Self::require_migrated_handoff(raw)?;
+                        }
+                        intent.validate_relationships().with_context(|| {
+                            format!("invalid terminal handoff for session {}", instance.id)
+                        })?;
+                    }
+                    self.validate_stored_acp_establishment(instance)
+                },
+            ),
             Self::on_corrupt_session,
         )?;
         for instance in &mut instances {
@@ -2551,7 +2824,10 @@ impl Storage {
         policy: ReadPolicy<'_>,
         kind: &str,
         source: Option<&super::anchored_fs::ResolvedDataFile>,
-        validate: impl Fn(&T) -> Result<()>,
+        (parse_complete, validate): (
+            impl Fn(&str) -> Result<Vec<T>>,
+            impl Fn(&T, Option<&serde_json::Value>) -> Result<()>,
+        ),
         on_corrupt: impl Fn(&serde_json::Value) -> Result<()>,
     ) -> Result<Vec<T>> {
         let result = (|| {
@@ -2563,9 +2839,9 @@ impl Storage {
                 return Ok(Vec::new());
             };
             if matches!(policy, ReadPolicy::Complete(_)) {
-                let rows: Vec<T> = serde_json::from_str(&content)?;
+                let rows = parse_complete(&content)?;
                 for row in &rows {
-                    validate(row)?;
+                    validate(row, None)?;
                 }
                 return Ok(rows);
             }
@@ -2577,9 +2853,9 @@ impl Storage {
             let mut corrupt = Vec::new();
             for (index, row) in rows.into_iter().enumerate() {
                 match T::deserialize(&row) {
-                    Ok(row) => {
-                        validate(&row)?;
-                        valid.push(row);
+                    Ok(decoded) => {
+                        validate(&decoded, Some(&row))?;
+                        valid.push(decoded);
                     }
                     Err(error) => {
                         if let Err(refusal) = on_corrupt(&row) {
@@ -2713,6 +2989,13 @@ impl Storage {
     }
 
     pub fn try_load_complete_with_groups(&self) -> Result<Option<(Vec<Instance>, Vec<Group>)>> {
+        self.try_read_profile(|files| self.read_complete_bundle(files, None))
+    }
+
+    fn try_read_profile<T>(
+        &self,
+        read: impl FnOnce(&ProfileFiles) -> Result<T>,
+    ) -> Result<Option<T>> {
         let files = self
             .files
             .as_deref()
@@ -2726,7 +3009,7 @@ impl Storage {
             Err(error) => return Err(error.into()),
         }
         let _flock = StorageFlock { file };
-        self.read_complete_bundle(files, None).map(Some)
+        read(files).map(Some)
     }
 
     pub fn load_complete_with_groups_cached(
@@ -2769,7 +3052,7 @@ impl Storage {
             ReadPolicy::Complete(files),
             "group",
             Some(&files.groups),
-            |_| Ok(()),
+            (|content| Ok(serde_json::from_str(content)?), |_, _| Ok(())),
             |_| Ok(()),
         )?;
         files.verify_current(&self.sessions_path)?;
@@ -2881,7 +3164,7 @@ impl Storage {
             ReadPolicy::Complete(files),
             "group",
             Some(&files.groups),
-            |_| Ok(()),
+            (|content| Ok(serde_json::from_str(content)?), |_, _| Ok(())),
             |_| Ok(()),
         )?;
         self.verify_bound_profile()?;
@@ -2911,7 +3194,7 @@ impl Storage {
             policy,
             "group",
             self.profile_files(policy).map(|files| &files.groups),
-            |_| Ok(()),
+            (|content| Ok(serde_json::from_str(content)?), |_, _| Ok(())),
             |_| Ok(()),
         )?;
         Ok((instances, groups))
@@ -2930,7 +3213,7 @@ impl Storage {
     }
 
     /// Like [`Self::update`], but refuses to rewrite a store holding an undecodable row.
-    pub(crate) fn update_complete<F, R>(&self, f: F) -> Result<R>
+    pub fn update_complete<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
     {
@@ -2998,7 +3281,7 @@ impl Storage {
     {
         #[cfg(test)]
         let _mu = crate::session::test_support::lock_reporting_contention(&self.save_lock, || {
-            report_lock_contention_for_test(&self.sessions_path)
+            report_lock_contention_for_test(&self.sessions_path, false)
         })
         .unwrap_or_else(|error| error.into_inner());
         #[cfg(not(test))]
@@ -3046,6 +3329,10 @@ impl Storage {
             (profile, before)
         });
         let result = f(&mut instances, &mut groups)?;
+        for instance in &instances {
+            self.validate_stored_acp_establishment(instance)
+                .context(InvalidSessionMutation)?;
+        }
 
         // Serialization failure must leave both files untouched.
         let instances_buf = serde_json::to_vec_pretty(&instances)?;
@@ -3306,6 +3593,9 @@ impl Storage {
             }
             if source.terminal_handoff.is_some() {
                 return Err(ProfileMoveRejected("terminal handoff is pending").into());
+            }
+            if source.has_unresolved_acp_establishment() {
+                return Err(ProfileMoveRejected("ACP establishment is unresolved").into());
             }
             let mut candidate = source.clone();
             if plan.profile.merge_complete_post {
@@ -4545,17 +4835,36 @@ pub fn backup_before_migration(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write one copy beside `path` under `marker`, then prune the set that was
-/// there before, never the copy just made. `None` means `path` held nothing to
-/// copy.
-fn backup_beside(path: &Path, marker: &str) -> Result<Option<PathBuf>> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).context(format!("failed reading {} for backup", path.display()))
-        }
-    };
+pub(crate) fn publish_migration_snapshot(
+    path: &Path,
+    snapshot: tempfile::NamedTempFile,
+) -> Result<()> {
+    anyhow::ensure!(
+        snapshot.path().parent() == path.parent(),
+        "migration snapshot must be beside its source"
+    );
+    let BackupTarget {
+        path: backup,
+        previous,
+    } = backup_target(path, MIGRATION_BACKUP_MARKER)?;
+    snapshot.as_file().sync_all()?;
+    snapshot
+        .persist_noclobber(&backup)
+        .map_err(|error| error.error)
+        .with_context(|| format!("publish migration snapshot {}", backup.display()))?;
+    sync_parent_directory(&backup)?;
+    if let Err(error) = prune_backups_beside(path, &previous, sync_resolved_parent_directory) {
+        tracing::warn!(target: "session.store", %error, path = %path.display(), "migration snapshots not pruned");
+    }
+    Ok(())
+}
+
+struct BackupTarget {
+    path: PathBuf,
+    previous: Vec<(u128, PathBuf)>,
+}
+
+fn backup_target(path: &Path, marker: &str) -> Result<BackupTarget> {
     let file_name = path
         .file_name()
         .ok_or_else(|| anyhow!("a file to back up needs a name: {}", path.display()))?;
@@ -4591,6 +4900,28 @@ fn backup_beside(path: &Path, marker: &str) -> Result<Option<PathBuf>> {
     let mut name = file_name.to_os_string();
     name.push(format!("{marker}{stamp}"));
     let backup = path.with_file_name(&name);
+    Ok(BackupTarget {
+        path: backup,
+        previous: backups,
+    })
+}
+
+/// Write one copy beside `path` under `marker`, then prune the set that was
+/// there before, never the copy just made. `None` means `path` held nothing to
+/// copy.
+fn backup_beside(path: &Path, marker: &str) -> Result<Option<PathBuf>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).context(format!("failed reading {} for backup", path.display()))
+        }
+    };
+    let BackupTarget {
+        path: backup,
+        previous: backups,
+    } = backup_target(path, marker)?;
+    let name = backup.file_name().expect("backup target has a file name");
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("a file to back up needs a parent: {}", path.display()))?;
@@ -4905,6 +5236,52 @@ mod tests {
         write(&stores[1])?;
         assert_eq!(stores[0].load()?[0].title, "persisted");
         assert_eq!(stores[1].load()?.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn native_input_store_tracks_current_link_target_and_rejects_profile_retargeting() -> Result<()>
+    {
+        use std::os::unix::fs::symlink;
+        let _app = crate::session::test_support::isolate_app_dir();
+        let target = tempdir()?;
+        let source = Storage::new_unwatched("input-store-source")?;
+        let replacement = Storage::new_unwatched("input-store-replacement")?;
+        let row = Instance::new("retained input", "/tmp/retained-input");
+        source.update(|rows, _| {
+            rows.push(row.clone());
+            Ok(())
+        })?;
+        replacement.update(|rows, _| {
+            rows.push(Instance::new("replacement input", "/tmp/replacement-input"));
+            Ok(())
+        })?;
+        let resolved = target.path().join("shared-sessions.json");
+        fs::rename(source.sessions_path(), &resolved)?;
+        symlink(&resolved, source.sessions_path())?;
+        let alias = get_profile_dir_path("input-store-alias")?;
+        symlink(get_profile_dir_path("input-store-source")?, &alias)?;
+        let input = Storage::open_reference("input-store-alias")?.bind_native_input(&row.id)?;
+        let _lifecycle = input.acquire_lifecycle_lock()?;
+        let (before, rows) = input.load_complete()?;
+        assert_eq!(rows[0].id, row.id);
+        assert_eq!(before, input.revision()?);
+        let mut renamed = row.clone();
+        renamed.title = "display only".into();
+        atomic_write(&resolved, &serde_json::to_vec(&vec![renamed])?)?;
+        assert_ne!(before, input.revision()?);
+        let (_, rows) = input.load_complete()?;
+        assert_eq!(rows[0].title, "display only");
+        let source_bytes = fs::read(&resolved)?;
+        let replacement_bytes = fs::read(replacement.sessions_path())?;
+        fs::remove_file(&alias)?;
+        symlink(get_profile_dir_path("input-store-replacement")?, &alias)?;
+        assert!(input.revision().is_err());
+        assert!(input.load_complete().is_err());
+        assert_eq!(fs::read(&resolved)?, source_bytes);
+        assert_eq!(fs::read(replacement.sessions_path())?, replacement_bytes);
         Ok(())
     }
 
@@ -5552,11 +5929,26 @@ mod tests {
     }
 
     #[test]
-    fn retained_handoff_policy_does_not_depend_on_row_label() -> Result<()> {
-        for handoff in [
-            None,
-            Some(serde_json::Value::Null),
-            Some(serde_json::json!({"id": "retained"})),
+    fn retained_authority_policy_does_not_depend_on_row_label() -> Result<()> {
+        for (field, authority, retained) in [
+            ("terminal_handoff", None, false),
+            ("terminal_handoff", Some(serde_json::Value::Null), false),
+            (
+                "terminal_handoff",
+                Some(serde_json::json!({"id": "retained"})),
+                true,
+            ),
+            ("acp_establishment", Some(serde_json::Value::Null), false),
+            (
+                "acp_establishment",
+                Some(serde_json::json!({"state": "unknown"})),
+                true,
+            ),
+            (
+                "acp_establishment",
+                Some(serde_json::json!({"state": "applied", "attempt_id": "invalid"})),
+                true,
+            ),
         ] {
             let root = tempdir()?;
             let path = root.path().join("sessions.json");
@@ -5564,9 +5956,8 @@ mod tests {
             let healthy = Instance::new("healthy", "/tmp/healthy");
             let mut corrupt = serde_json::to_value(Instance::new("corrupt", "/tmp/corrupt"))?;
             corrupt["title"] = serde_json::json!(17);
-            let retained = handoff.as_ref().is_some_and(|value| !value.is_null());
-            if let Some(handoff) = handoff {
-                corrupt["terminal_handoff"] = handoff;
+            if let Some(authority) = authority {
+                corrupt[field] = authority;
             }
             let bytes = serde_json::to_vec(&serde_json::json!([healthy, corrupt]))?;
             fs::write(&path, &bytes)?;
@@ -5575,7 +5966,7 @@ mod tests {
                 ReadPolicy::Recover,
                 "record",
                 None,
-                |_| Ok(()),
+                (|content| Ok(serde_json::from_str(content)?), |_, _| Ok(())),
                 Storage::on_corrupt_session,
             );
             let quarantine = path.with_file_name("records.corrupt.jsonl");
@@ -5592,6 +5983,177 @@ mod tests {
             }
             assert_eq!(fs::read(&path)?, bytes);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_applied_row_does_not_hide_healthy_sessions() -> Result<()> {
+        let root = tempdir()?;
+        let path = root.path().join("sessions.json");
+        let storage = Storage::new_for_test_path("applied-row-recovery", path.clone());
+        let healthy = Instance::new("healthy", "/tmp/healthy");
+        let mut corrupt = serde_json::to_value(Instance::new("corrupt", "/tmp/corrupt"))?;
+        corrupt["title"] = serde_json::json!(17);
+        corrupt["acp_session_id"] = serde_json::json!("established");
+        corrupt["acp_establishment"] = serde_json::json!({
+            "state": "applied",
+            "attempt_id": "00000000-0000-0000-0000-000000000001"
+        });
+        let bytes = serde_json::to_vec(&serde_json::json!([healthy, corrupt]))?;
+        fs::write(&path, &bytes)?;
+
+        let rows = storage.load()?;
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            [healthy.id.as_str()]
+        );
+        let quarantine = path.with_file_name("sessions.corrupt.jsonl");
+        let preserved: serde_json::Value = serde_json::from_str(&fs::read_to_string(quarantine)?)?;
+        assert_eq!(preserved, corrupt);
+        assert!(storage.load_instances_complete().is_err());
+        assert_eq!(fs::read(path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn update_rejects_an_invalid_acp_postimage_before_either_file_is_written() -> Result<()> {
+        use crate::acp::establishment::{
+            EstablishmentBlockReason, EstablishmentExpected, EstablishmentRecoveryAction,
+            EstablishmentRecoveryRequest,
+        };
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default")?;
+        let mut row = Instance::new("blocked", "/tmp/original");
+        row.runtime = crate::session::View::Structured;
+        row.acp_session_id = Some("retained".into());
+        let attempt = row.arm_acp_establishment(&storage, None)?;
+        row.block_acp_establishment(&storage, &attempt, EstablishmentBlockReason::Rejected)?;
+        storage.update(|rows, groups| {
+            rows.push(row);
+            groups.push(Group::new("before", "before"));
+            Ok(())
+        })?;
+        let sessions_path = storage.sessions_path();
+        let groups_path = sessions_path.with_file_name("groups.json");
+        let sessions_before = fs::read(sessions_path)?;
+        let groups_before = fs::read(&groups_path)?;
+        let (rows, _) = storage.load_complete_with_groups()?;
+        let retry = EstablishmentRecoveryRequest {
+            revision: EstablishmentExpected::capture(&rows[0], &storage)?.revision()?,
+            action: EstablishmentRecoveryAction::Same,
+        };
+
+        let error = storage
+            .update(|rows, groups| {
+                rows[0].project_path = "/tmp/replacement".into();
+                groups.push(Group::new("rejected", "rejected"));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.is::<InvalidSessionMutation>());
+        assert_eq!(fs::read(sessions_path)?, sessions_before);
+        assert_eq!(fs::read(groups_path)?, groups_before);
+
+        let next = storage.update_complete(|rows, _| {
+            let row = &mut rows[0];
+            let recovery = retry.resolve(row, &storage)?;
+            row.arm_acp_establishment(&storage, Some(&recovery))
+        })?;
+        let row = storage.load_instances_complete()?.remove(0);
+        assert_eq!(row.project_path, "/tmp/original");
+        assert_ne!(next.id, attempt.id);
+        assert_eq!(next.target, attempt.target);
+        assert!(next.matches_pending(&row, &storage)?);
+        Ok(())
+    }
+
+    #[test]
+    fn copied_profile_loads_without_reauthorizing_unresolved_attempts() -> Result<()> {
+        use crate::acp::establishment::{
+            EstablishmentBlockReason, EstablishmentExpected, EstablishmentRecoveryAction,
+            EstablishmentRecoveryRequest, EstablishmentRefusal, EstablishmentTarget,
+        };
+
+        let original = tempdir()?;
+        let copied = tempdir()?;
+        let bound = |dir: &Path| -> Result<Storage> {
+            let path = dir.join("sessions.json");
+            let mut store = Storage::new_for_test_path("copied-profile", path);
+            store.files = Some(Box::new(ProfileFiles::open(
+                &store.sessions_path,
+                ProfileRootPolicy::Canonical,
+            )?));
+            Ok(store)
+        };
+        let original = bound(original.path())?;
+        let healthy = Instance::new("healthy", "/tmp/healthy");
+        let mut pending = Instance::new("pending", "/tmp/pending");
+        pending.runtime = crate::session::View::Structured;
+        pending.acp_session_id = Some("saved".into());
+        let attempt = pending.arm_acp_establishment(&original, None)?;
+        let producer = uuid::Uuid::new_v4();
+        let attempt = pending.bind_acp_producer(&original, &attempt, producer)?;
+        assert!(attempt.matches_pending(&pending, &original)?);
+
+        let mut blocked = Instance::new("blocked", "/tmp/blocked");
+        blocked.runtime = crate::session::View::Structured;
+        blocked.acp_session_id = Some("another-saved".into());
+        let blocked_attempt = blocked.arm_acp_establishment(&original, None)?;
+        blocked.block_acp_establishment(
+            &original,
+            &blocked_attempt,
+            EstablishmentBlockReason::Rejected,
+        )?;
+        let bytes = serde_json::to_vec(&[&healthy, &pending, &blocked])?;
+        fs::write(&original.sessions_path, &bytes)?;
+        let copied_path = copied.path().join("sessions.json");
+        fs::copy(&original.sessions_path, &copied_path)?;
+        let copied_store = bound(copied.path())?;
+
+        let (rows, _) = copied_store.load_complete_with_groups()?;
+        assert_eq!(rows[0].id, healthy.id);
+        for (row, old) in [(&rows[1], &pending), (&rows[2], &blocked)] {
+            assert_eq!(row.acp_establishment, old.acp_establishment);
+            assert_eq!(row.acp_session_id, old.acp_session_id);
+            assert!(matches!(
+                row.require_resolved_acp_selection(),
+                Err(EstablishmentRefusal::Unresolved)
+            ));
+        }
+        assert!(!blocked_attempt.matches_physical_source(&rows[2], &copied_store)?);
+        let mut restored = rows.into_iter().nth(1).unwrap();
+        let refused = restored
+            .bind_acp_producer(&copied_store, &attempt, producer)
+            .unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<EstablishmentRefusal>(),
+            Some(&EstablishmentRefusal::Superseded)
+        );
+        let revision = EstablishmentExpected::capture(&restored, &copied_store)?.revision()?;
+        let same = EstablishmentRecoveryRequest {
+            revision,
+            action: EstablishmentRecoveryAction::Same,
+        }
+        .resolve(&restored, &copied_store)?;
+        let refused = restored
+            .arm_acp_establishment(&copied_store, Some(&same))
+            .unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<EstablishmentRefusal>(),
+            Some(&EstablishmentRefusal::Superseded)
+        );
+        let fresh = EstablishmentRecoveryRequest {
+            revision,
+            action: EstablishmentRecoveryAction::Fresh,
+        }
+        .resolve(&restored, &copied_store)?;
+        let replacement = restored.arm_acp_establishment(&copied_store, Some(&fresh))?;
+        assert_eq!(replacement.target, EstablishmentTarget::New);
+        assert_ne!(replacement.id, attempt.id);
+        assert!(replacement.matches_pending(&restored, &copied_store)?);
+        assert_eq!(fs::read(&copied_path)?, bytes);
         Ok(())
     }
 
@@ -5726,7 +6288,7 @@ mod tests {
         // Dropping the sender releases the paused loader on every exit path.
         *QUARANTINE_READ_HOOK.lock().unwrap() = Some(Box::new(move || {
             paused_tx.send(()).unwrap();
-            let _ = release_rx.recv();
+            _ = release_rx.recv();
         }));
         let _clear_hook = ClearHook;
         let deadline = std::time::Duration::from_secs(30);
@@ -5741,7 +6303,7 @@ mod tests {
             let updater = scope.spawn(move || -> Result<()> {
                 let _observer = observe_lock_contention_for_test(event_tx.clone());
                 let result = storage.update(|_, _| Ok(()));
-                let _ = event_tx.send(PathBuf::new());
+                _ = event_tx.send(PathBuf::new());
                 result
             });
             match event_rx.recv_timeout(deadline) {
@@ -6001,12 +6563,15 @@ mod tests {
         let _guard = setup_test_home(temp.path());
 
         let storage_outer = Storage::new_unwatched("test-poison-recovery")?;
-        let _ = std::thread::spawn(move || {
-            let _ = storage_outer.update(|_instances, _groups| -> Result<()> {
+        let Err(panic) = std::thread::spawn(move || {
+            storage_outer.update(|_instances, _groups| -> Result<()> {
                 panic!("forced poison");
-            });
+            })
         })
-        .join();
+        .join() else {
+            panic!("the update must panic while holding the save lock");
+        };
+        assert_eq!(panic.downcast_ref::<&str>().copied(), Some("forced poison"));
 
         let storage_after = Storage::new_unwatched("test-poison-recovery")?;
         storage_after.update(|instances, _groups| {
@@ -6530,11 +7095,11 @@ mod tests {
     ) {
         let _crash = ArmedCrashPoint::arm(point);
         // Panic output for the simulated crash is expected noise.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut after = source.load().unwrap().remove(0);
             after.group_path = "moved".to_string();
             let before = source.load().unwrap().remove(0);
-            let _ = source.move_instances_to_inner(
+            source.move_instances_to_inner(
                 target,
                 &[(before, after)],
                 MoveTransactionPlan {
@@ -6548,8 +7113,12 @@ mod tests {
                 |_existing, _candidates| Ok(()),
                 |_| Ok(()),
                 sync_resolved_parent_directory,
-            );
-        }));
+            )
+        })) else {
+            panic!("crash point {point} did not fire");
+        };
+        let expected = format!("simulated crash at crash point `{point}`");
+        assert_eq!(panic.downcast_ref::<String>(), Some(&expected));
     }
 
     #[test]
@@ -7155,7 +7724,7 @@ mod tests {
         let effect_ran = std::cell::Cell::new(false);
         let crash = ArmedCrashPoint::arm("profile-move-journal");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = source.move_instances_to_inner(
+            source.move_instances_to_inner(
                 &target,
                 &[(before, after)],
                 MoveTransactionPlan {
@@ -7172,10 +7741,17 @@ mod tests {
                     Ok(())
                 },
                 sync_resolved_parent_directory,
-            );
+            )
         }));
         drop(crash);
-        assert!(result.is_err(), "journal crash point must fire");
+        let Err(panic) = result else {
+            panic!("journal crash point must fire");
+        };
+        let expected = "simulated crash at crash point `profile-move-journal`";
+        assert_eq!(
+            panic.downcast_ref::<String>().map(String::as_str),
+            Some(expected)
+        );
         assert!(
             !effect_ran.get(),
             "journal must precede the external effect"

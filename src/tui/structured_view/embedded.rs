@@ -194,7 +194,7 @@ impl RetainedView {
             }
             .await
             .map_err(|error: crate::acp::client::HttpError| error.to_string());
-            let _ = tx.send(read);
+            _ = tx.send(read);
         }));
         false
     }
@@ -443,11 +443,22 @@ impl EmbeddedView {
         Ok(view)
     }
 
+    pub(crate) fn can_submit_prompt_intent(&self) -> bool {
+        self.state.can_submit_prompt_intent()
+    }
+
     /// Test constructor: a mounted, non-activated view over a state that
     /// never talks to a daemon. Lets App-level tests drive the paste-drain
     /// handoff without a live connection.
     #[cfg(test)]
     pub(crate) fn for_test(session_id: &str) -> Self {
+        let mut view = Self::offline_for_test(session_id);
+        view.state.mark_native_ready_for_test();
+        view
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offline_for_test(session_id: &str) -> Self {
         let endpoint = crate::daemon::DaemonEndpoint::new(
             // Port 1 is never served, so a submit refuses offline instead of hitting a real daemon.
             "http://127.0.0.1:1".into(),
@@ -640,7 +651,7 @@ impl EmbeddedView {
             EmbeddedEvent::Socket(SocketEvent::Message(None)) => {
                 // Channel closed without an error frame: treat as a disconnect so
                 // `next_event` stops polling the dead handle.
-                self.state.drop_socket();
+                self.state.disconnect_management();
                 set_toast(
                     &mut self.state,
                     &mut self.toast_deadline,
@@ -809,6 +820,7 @@ mod retained_tests {
                         }],
                     },
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         state
@@ -825,6 +837,7 @@ mod retained_tests {
                     async_subagent: false,
                     output_redacted: false,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         inst.trash();
@@ -905,7 +918,9 @@ mod retained_tests {
             assert!(!painted.contains(original.to_str().unwrap()), "{painted}");
         }
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "fixture server failed: {error}");
+        }
     }
 
     #[test]
@@ -923,12 +938,13 @@ mod retained_tests {
             let http = crate::acp::client::HttpClient::new(endpoint.clone()).unwrap();
             let mut state = StructuredViewState::new(inst.id.clone(), endpoint, http, None);
             let mut model = crate::acp::transcript::TranscriptModel::new();
-            model.apply_event(
+            model.apply_scoped_event(
                 1,
                 &Event::AgentMessageChunk {
                     text: format!("{prefix} **tail**"),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             );
             state.transcript.set_rows(model.into_rows());
             let mut view = RetainedView::new(None, &inst);
@@ -986,7 +1002,7 @@ mod retained_tests {
         let mut state = StructuredViewState::new(inst.id.clone(), endpoint, http, None);
         let mut model = crate::acp::transcript::TranscriptModel::new();
         let at = crate::time::Timestamp::from_unix_secs(100).unwrap();
-        model.apply_event(
+        model.apply_scoped_event(
             1,
             &Event::ToolCallStarted {
                 tool_call: ToolCall {
@@ -1007,8 +1023,9 @@ mod retained_tests {
                     }],
                 },
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         );
-        model.apply_event(
+        model.apply_scoped_event(
             2,
             &Event::ToolCallCompleted {
                 tool_call_id: "projection".into(),
@@ -1019,6 +1036,7 @@ mod retained_tests {
                 async_subagent: false,
                 output_redacted: false,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         );
         state.transcript.set_rows(model.into_rows());
         let mut view = RetainedView::new(None, &inst);
@@ -1078,7 +1096,7 @@ mod retained_tests {
         let http = crate::acp::client::HttpClient::new(endpoint.clone()).unwrap();
         let mut state = StructuredViewState::new(inst.id.clone(), endpoint, http, None);
         let mut model = crate::acp::transcript::TranscriptModel::new();
-        model.apply_event(
+        model.apply_scoped_event(
             1,
             &crate::acp::state::Event::AgentMessageChunk {
                 text: format!(
@@ -1087,6 +1105,7 @@ mod retained_tests {
                 ),
                 message_id: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         );
         state.transcript.merge_server_rows(model.rows().to_vec());
         let mut view = RetainedView::new(None, &inst);
@@ -1120,7 +1139,7 @@ mod retained_tests {
                 let mut state = StructuredViewState::new(inst.id.clone(), endpoint, http, None);
                 let mut model = crate::acp::transcript::TranscriptModel::new();
                 let at = crate::time::Timestamp::from_unix_secs(100).unwrap();
-                model.apply_event(
+                model.apply_scoped_event(
                     1,
                     &Event::ToolCallStarted {
                         tool_call: ToolCall {
@@ -1145,6 +1164,7 @@ mod retained_tests {
                             },
                         },
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 );
                 let output = (0..40)
                     .map(|i| format!("output-{i:02}\n"))
@@ -1164,7 +1184,7 @@ mod retained_tests {
                 } else {
                     Vec::new()
                 };
-                model.apply_event(
+                model.apply_scoped_event(
                     2,
                     &Event::ToolCallCompleted {
                         tool_call_id: "tool".into(),
@@ -1179,6 +1199,7 @@ mod retained_tests {
                         async_subagent: false,
                         output_redacted: false,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 );
                 state.transcript.set_rows(model.into_rows());
                 let mut view = RetainedView::new(None, &inst);
@@ -1301,14 +1322,15 @@ mod retained_tests {
                 let http = crate::acp::client::HttpClient::new(endpoint.clone()).unwrap();
                 let mut state = StructuredViewState::new(inst.id.clone(), endpoint, http, None);
                 let mut model = crate::acp::transcript::TranscriptModel::new();
-                model.apply_event(
+                model.apply_scoped_event(
                     1,
                     &Event::ToolCallContent {
                         tool_call_id: "media".into(),
                         content: "BUFFER-TEXT".into(),
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 );
-                model.apply_event(
+                model.apply_scoped_event(
                     2,
                     &Event::ToolCallCompleted {
                         tool_call_id: "media".into(),
@@ -1319,6 +1341,7 @@ mod retained_tests {
                         async_subagent: false,
                         output_redacted: false,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 );
                 state.transcript.set_rows(model.into_rows());
                 let mut view = RetainedView::new(None, &inst);
@@ -1369,12 +1392,13 @@ mod retained_tests {
                 let inst = crate::session::Instance::new("retained state", "/tmp");
                 let mut model = crate::acp::transcript::TranscriptModel::new();
                 if !empty {
-                    model.apply_event(
+                    model.apply_scoped_event(
                         1,
                         &crate::acp::state::Event::AgentMessageChunk {
                             text: "retained message".into(),
                             message_id: None,
                         },
+                        &crate::acp::event_sender::EventMetadata::history(),
                     );
                 }
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1456,6 +1480,7 @@ mod retained_tests {
                                 diffs: Vec::new(),
                             },
                         },
+                        &crate::acp::event_sender::EventMetadata::history(),
                     )
                     .unwrap();
             }
@@ -1472,6 +1497,7 @@ mod retained_tests {
                             tool_call_id: "unfinished".into(),
                             content: text.into(),
                         },
+                        &crate::acp::event_sender::EventMetadata::history(),
                     )
                     .unwrap();
             }
@@ -1519,7 +1545,9 @@ mod retained_tests {
                 assert!(!painted.contains(marker));
             }
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "fixture server failed: {error}");
+            }
         }
     }
 
@@ -1550,6 +1578,7 @@ mod retained_tests {
                             diffs: Vec::new(),
                         },
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
             state
@@ -1561,6 +1590,7 @@ mod retained_tests {
                         tool_call_id: "pending".into(),
                         content: "BEFORE-TEARDOWN".into(),
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
             if summary_races {
@@ -1573,6 +1603,7 @@ mod retained_tests {
                             text: "CONCURRENT-SUMMARY".into(),
                             summarized_until_seq: 2,
                         },
+                        &crate::acp::event_sender::EventMetadata::history(),
                     )
                     .unwrap();
             }
@@ -1608,18 +1639,20 @@ mod retained_tests {
                             tool_call_id: "pending".into(),
                             content: "AFTER-TEARDOWN".into(),
                         },
+                        &crate::acp::event_sender::EventMetadata::history(),
                     )
                     .unwrap();
             }
             state
                 .acp_event_store
-                .record(
+                .record_at(
                     &id,
                     if summary_races { 3 } else { 4 },
                     &Event::Stopped {
                         reason: "teardown complete".into(),
                         initiator: None,
                     },
+                    crate::time::Timestamp::now().as_millis(),
                 )
                 .unwrap();
             let mut ticker = tokio::time::interval(Duration::from_millis(10));
@@ -1662,7 +1695,9 @@ mod retained_tests {
                 .collect();
             assert!(painted.contains(expected));
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "fixture server failed: {error}");
+            }
         }
     }
 
@@ -1691,6 +1726,7 @@ mod retained_tests {
                         text: "ORIGINAL-RETAINED\n\n".into(),
                         message_id: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
         }
@@ -1764,6 +1800,7 @@ mod retained_tests {
                         text: "KEEP-ON-ERROR\n\n".into(),
                         message_id: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
         }
@@ -1795,7 +1832,9 @@ mod retained_tests {
             axum::serve(listener, replacement_app).await.unwrap();
         });
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "fixture server failed: {error}");
+        }
         state.acp_event_store.delete_session(&id);
         for seq in 1..=2 {
             state
@@ -1807,6 +1846,7 @@ mod retained_tests {
                         text: "REPLACEMENT-CONTENT\n\n".into(),
                         message_id: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
         }
@@ -1834,6 +1874,7 @@ mod retained_tests {
                     text: "RESET-RETAINED".into(),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         assert!(refresh(&mut view).await);
@@ -1849,6 +1890,7 @@ mod retained_tests {
                     text: "AFTER-GAP".into(),
                     message_id: Some("after-gap".into()),
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         assert!(refresh(&mut view).await);
@@ -1865,6 +1907,7 @@ mod retained_tests {
                             reason: "done".into(),
                             initiator: None,
                         },
+                        &crate::acp::event_sender::EventMetadata::history(),
                     )
                     .unwrap();
             }
@@ -1880,13 +1923,14 @@ mod retained_tests {
         }
         state
             .acp_event_store
-            .record(
+            .record_at(
                 &id,
                 2,
                 &Event::AgentMessageChunk {
                     text: "BACKFILLED".into(),
                     message_id: Some("backfill".into()),
                 },
+                crate::time::Timestamp::now().as_millis(),
             )
             .unwrap();
         assert!(refresh(&mut view).await);
@@ -1896,7 +1940,12 @@ mod retained_tests {
             .contains("BACKFILLED"));
         assert_eq!(full_reads.load(Ordering::SeqCst), previous_reads + 1);
         replacement.abort();
-        let _ = replacement.await;
+        if let Err(error) = replacement.await {
+            assert!(
+                error.is_cancelled(),
+                "replacement fixture server failed: {error}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1976,6 +2025,8 @@ mod retained_tests {
         assert!(failed.message.contains("503"), "{}", failed.message);
         assert!(prepared_text(&mut failed, 60).lines.is_empty());
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "fixture server failed: {error}");
+        }
     }
 }

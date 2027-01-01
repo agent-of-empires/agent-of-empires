@@ -456,7 +456,6 @@ pub struct TuiTestHarness {
 /// The CSI-u encoding is self-delimiting and decodes to the same Esc press.
 const ESCAPE_CSI_U: &[&str] = &["1b", "5b", "32", "37", "75"];
 
-#[allow(dead_code)]
 impl TuiTestHarness {
     /// Create a new harness with an isolated `$HOME`, a `fake-agent` PATH stub,
     /// and `fake-agent` as the default tool.
@@ -672,21 +671,25 @@ last_seen_version = "{}"
     /// chain may drop env) and Node's real path (the isolated HOME cannot run
     /// version-manager shims). Also raises the runner-socket timeout for contended CI.
     pub fn install_acp_shim(&mut self, fake_acp_script: &Path) {
-        self.install_acp_shim_inner(fake_acp_script, None);
+        self.install_acp_shim_inner(fake_acp_script, "fake-agent-acp", None);
     }
 
-    /// Install the shared fake ACP agent and record the environment every
-    /// adapter invocation starts with, one file per pid under `capture_dir`.
-    /// The capture happens inside the adapter shim, after daemon-side env
-    /// filtering and the detached-runner handoff, so it proves what reaches a
-    /// real structured worker rather than inspecting a half-built `Command`.
-    /// Per-pid files (not one shared path) keep any additional shim
-    /// invocation from overwriting the worker's capture.
-    pub fn install_acp_shim_capturing_env(&mut self, fake_acp_script: &Path, capture_dir: &Path) {
-        self.install_acp_shim_inner(fake_acp_script, Some(capture_dir));
+    /// Capture the named adapter's environment after the runner handoff, one file per invocation.
+    pub fn install_acp_shim_capturing_env(
+        &mut self,
+        fake_acp_script: &Path,
+        adapter: &str,
+        capture_dir: &Path,
+    ) {
+        self.install_acp_shim_inner(fake_acp_script, adapter, Some(capture_dir));
     }
 
-    fn install_acp_shim_inner(&mut self, fake_acp_script: &Path, capture_dir: Option<&Path>) {
+    fn install_acp_shim_inner(
+        &mut self,
+        fake_acp_script: &Path,
+        adapter: &str,
+        capture_dir: Option<&Path>,
+    ) {
         let bin = self.home_dir.path().join("acp-bin");
         std::fs::create_dir_all(&bin).expect("create acp-bin dir");
         let fake_agent =
@@ -712,7 +715,7 @@ last_seen_version = "{}"
             node.display(),
             fake_agent.display(),
         );
-        for name in ["fake-agent", "fake-agent-acp"] {
+        for name in ["fake-agent", adapter] {
             let path = bin.join(name);
             std::fs::write(&path, &script).expect("write acp shim");
             #[cfg(unix)]
@@ -914,7 +917,11 @@ last_seen_version = "{}"
     fn build_tmux_command(&mut self, args: &[&str], cols: &str, rows: &str) -> String {
         let runtime_state = self.home_dir.path().join("runtime-state");
         // A respawned TUI must not read as ready before its first draw.
-        let _ = std::fs::remove_file(&runtime_state);
+        match std::fs::remove_file(&runtime_state) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove stale runtime state: {error}"),
+        }
         let mut aoe_cmd = format!(
             "env AOE_E2E_RUNTIME_STATE={} {}",
             shell_words::quote(runtime_state.to_str().expect("runtime state path")),
@@ -986,6 +993,7 @@ last_seen_version = "{}"
         unset.chain(set).collect::<Vec<_>>().join(" ")
     }
 
+    #[cfg(unix)]
     pub fn spawn_peer_tui(&self, name: &str) {
         let binary = self.binary_path.to_str().expect("binary path");
         self.tmux_new_detached(name, &format!("env {} {binary}", self.pane_env_policy()));
@@ -1563,6 +1571,7 @@ last_seen_version = "{}"
             .env_remove("AOE_NO_AUTOSTART")
             .env_remove("AOE_DAEMON_URL")
             .env_remove("AOE_DAEMON_TOKEN")
+            .env_remove("AOE_SERVE_TOKEN")
             // The harness creates only the `default` profile.
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
             // AoE reads the Claude store from this before `$HOME/.claude`.
@@ -1743,7 +1752,7 @@ last_seen_version = "{}"
     }
 
     pub fn tmux_kill_session(&self, name: &str) {
-        let _ = self.tmux().args(["kill-session", "-t", name]).output();
+        self.tmux_ok(&["kill-session", "-t", name], "kill tmux session");
     }
 
     /// Send a key without the input barrier used by ordinary TUI interactions.
@@ -1776,7 +1785,7 @@ last_seen_version = "{}"
 
     /// Tear down every session on this test's private tmux socket.
     fn kill_server(&self) {
-        let _ = Command::new("tmux")
+        _ = Command::new("tmux")
             .arg("-S")
             .arg(&self.socket_path)
             .arg("kill-server")
@@ -1802,13 +1811,13 @@ fn assert_exit(output: &Output, code: i32, args: &[&str]) -> String {
 impl Drop for TuiTestHarness {
     fn drop(&mut self) {
         if self.stop_daemon_on_drop || self.spawned {
-            let _ = self.cli_command(&["acp", "stop", "--all"]).output();
+            _ = self.cli_command(&["acp", "stop", "--all"]).output();
         }
         if self.stop_daemon_on_drop
             || self.spawned
             || app_dir_in(self.home_dir.path()).join("serve.pid").exists()
         {
-            let _ = self.cli_command(&["serve", "--stop"]).output();
+            _ = self.cli_command(&["serve", "--stop"]).output();
         }
         // Reap all sessions on this private socket, including CLI-created panes.
         self.kill_server();

@@ -183,7 +183,7 @@ fn watch_loop(
                     results.push((dir, generation, reply, result));
                 }
                 WatchRequest::Unwatch(dir) => {
-                    let _ = paths.remove(&dir);
+                    _ = paths.remove(&dir);
                 }
             }
         }
@@ -196,9 +196,9 @@ fn watch_loop(
                     .map_err(|error| notify::Error::generic(&error.to_string()))
             });
             if let Some(reply) = reply {
-                let _ = reply.send(result);
+                _ = reply.send(result);
             } else {
-                let _ = dispatch.send(DispatchMsg::WatchReady(dir, generation, result));
+                _ = dispatch.send(DispatchMsg::WatchReady(dir, generation, result));
             }
         }
     }
@@ -291,7 +291,7 @@ impl FileWatchService {
         }
         let (notify_tx, notify_rx) = std::sync::mpsc::channel();
         let watcher = match notify::recommended_watcher(move |res| {
-            let _ = notify_tx.send(res);
+            _ = notify_tx.send(res);
         }) {
             Ok(w) => w,
             Err(e) => {
@@ -369,7 +369,7 @@ impl FileWatchService {
         Self::build(None, tokio_tx)
     }
 
-    pub(crate) fn notify_local_change(&self, path: &Path) {
+    pub fn notify_local_change(&self, path: &Path) {
         if self.dispatcher_dead.load(Ordering::Acquire) {
             return;
         }
@@ -789,7 +789,7 @@ async fn run_dispatcher(
                     DispatchMsg::WatchReady(dir, generation, result) => watch_ready(&arc, &dir, generation, result),
                     #[cfg(any(test, debug_assertions))]
                     DispatchMsg::Barrier(tx) => {
-                        let _ = tx.send(());
+                        _ = tx.send(());
                     }
                 }
             }
@@ -920,7 +920,7 @@ fn handle_kernel(svc: &Arc<FileWatchService>, res: notify::Result<notify::Event>
         #[cfg(any(test, debug_assertions))]
         if let Some(observers) = svc.kernel_observers.lock().unwrap().remove(path) {
             for observer in observers {
-                let _ = observer.send(());
+                _ = observer.send(());
             }
         }
     }
@@ -1041,7 +1041,7 @@ impl Drop for SubscriptionHandle {
             if state.refcount == 0 {
                 inner.dirs.remove(&dir);
                 if let Some(w) = inner.watcher.as_ref() {
-                    let _ = w.send(WatchRequest::Unwatch(dir));
+                    _ = w.send(WatchRequest::Unwatch(dir));
                 }
             }
         }

@@ -556,6 +556,28 @@ pub(in crate::tui) struct LiveSendWorker {
     /// Set by the worker when resize-window fails or times out. Paint consumes
     /// the flag and schedules a bounded retry for the same geometry.
     resize_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A test's app dir goes when the test ends, and a tmux client forked into it then aborts.
+#[cfg(test)]
+impl Drop for LiveSendWorker {
+    fn drop(&mut self) {
+        // The thread ends once its channel is closed.
+        self.tx = channel().0;
+        join_test_worker(self.thread.take());
+    }
+}
+
+/// Join a worker thread, passing its panic on unless the test already panics.
+#[cfg(test)]
+fn join_test_worker(thread: Option<std::thread::JoinHandle<()>>) {
+    if let Some(Err(panic)) = thread.map(std::thread::JoinHandle::join) {
+        if !std::thread::panicking() {
+            std::panic::resume_unwind(panic);
+        }
+    }
 }
 
 impl LiveSendWorker {
@@ -604,7 +626,7 @@ impl LiveSendWorker {
         let input_receipt = input_receipt.map(std::sync::Arc::new);
         let thread_receipt = input_receipt.clone();
 
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let mut pinned_sizing = input_pane.as_ref().map(|pane| PinnedWindowSizing {
                 pane: &pane.identity,
                 resized_windows: Vec::new(),
@@ -860,6 +882,8 @@ impl LiveSendWorker {
                 session.release_size_owner(&owner_id);
             }
         });
+        #[cfg(not(test))]
+        drop(thread);
         Self {
             tx,
             pinned_pane,
@@ -868,6 +892,8 @@ impl LiveSendWorker {
             pane_lost,
             shell_took_over,
             resize_failed,
+            #[cfg(test)]
+            thread: Some(thread),
         }
     }
 
@@ -922,14 +948,14 @@ impl LiveSendWorker {
     /// thread, so the UI never blocks on tmux latency.
     pub(super) fn send(&self, key: TmuxKey) {
         // Do not queue keys for a successor after the worker exits.
-        let _ = self.tx.send(WorkerMsg::Send(key));
+        _ = self.tx.send(WorkerMsg::Send(key));
     }
 
     /// Enqueue a tmux pane resize, serialized with surrounding keystrokes so keys typed
     /// before it arrive in the old size and keys after in the new one, which matters when
     /// an agent uses cursor-position escapes.
     pub(super) fn resize(&self, cols: u16, rows: u16) {
-        let _ = self.tx.send(WorkerMsg::Resize { cols, rows });
+        _ = self.tx.send(WorkerMsg::Resize { cols, rows });
     }
 }
 
@@ -1247,7 +1273,7 @@ fn frame_needs_publish(
 /// publishes into a single-slot mailbox the render loop drains, moving the per-frame
 /// capture cost (~8.5ms on macOS, ~90% of a live-send frame) off the hot path. Dropping
 /// the worker flips `stop` so the thread exits after its cycle; like `LiveSendWorker` it
-/// is not joined.
+/// is joined only in tests.
 ///
 /// It tracks whichever pane the preview displays (agent, terminal, container shell or
 /// tool): `sync_preview_capture_worker` points it via `set_target` on every selection or
@@ -1306,15 +1332,7 @@ impl Drop for LiveCaptureWorker {
         // its current inter-capture sleep.
         self.nudge();
         #[cfg(test)]
-        if let Some(thread) = self.thread.take() {
-            if let Err(panic) = thread.join() {
-                // Preserve the original test panic instead of aborting on a
-                // second panic from cleanup.
-                if !std::thread::panicking() {
-                    std::panic::resume_unwind(panic);
-                }
-            }
-        }
+        join_test_worker(self.thread.take());
     }
 }
 /// Refresh cadence for `LiveCaptureWorker` pane-count and zoom observations.
@@ -2217,7 +2235,8 @@ impl LiveCaptureWorker {
                 if let Some(done) = &cycle_done {
                     if !name.is_empty() && Arc::ptr_eq(&lock_capture_target(&target_cell), &target)
                     {
-                        let _ = done.send((generation_now, lines));
+                        // The test can stop observing before the worker stops.
+                        _ = done.send((generation_now, lines));
                     }
                 }
                 // Interruptible wait: `set_live` / `set_target` notify the condvar so a

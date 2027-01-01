@@ -214,7 +214,7 @@ async fn restart_counts(state: &Arc<AppState>, in_use: &HashSet<String>) {
             }
         };
         // A failed write is logged there, and the next look tries again.
-        let _ = super::api::sessions::commit_profile_update(
+        _ = super::api::sessions::commit_profile_update(
             state,
             profile,
             "restart unused count",
@@ -237,9 +237,12 @@ pub(crate) async fn has_work(state: &AppState, id: &str) -> bool {
         return true;
     }
     let park = query_store(&state.acp_event_store, id, "usage limit", |store, id| {
-        store.rate_limit_park_checked(id)
+        store.rate_limit_park(id)
     });
-    !matches!(park.await, Some(Ok(None)))
+    !matches!(
+        park.await,
+        Some(Ok(crate::acp::event_store::ControlKnowledge::Known(None)))
+    )
 }
 
 /// Decides in the save that archives a Session, on the rows and Groups that save has read. The
@@ -406,16 +409,19 @@ mod tests {
             rows.is_ok_and(|rows| rows[0].unused_reset_at.is_some())
         };
 
-        // The Daemon has read the query once a connect returns with its hello.
+        // Block replay before connecting, but leave the hello and view messages free.
         let endpoint = DaemonEndpoint::new(url, None, Source::Env);
+        let held = state.instances.write().await;
         let preview = ws_connect_with(&endpoint, &id, 0, false).await?;
         assert_eq!(open(), None);
-        assert!(!restarted());
+        assert!(held[0].unused_reset_at.is_none());
         // Opened and left at once is still a use, also when the preview goes with it.
         preview.set_opened(true);
         preview.set_opened(false);
         drop(preview);
-        until(|| open() == Some(0) && restarted()).await?;
+        until(|| open() == Some(0)).await?;
+        drop(held);
+        until(restarted).await?;
         let preview = ws_connect_with(&endpoint, &id, 0, false).await?;
         preview.set_opened(true);
         until(|| open() == Some(1)).await?;

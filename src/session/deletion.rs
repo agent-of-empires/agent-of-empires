@@ -515,6 +515,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
                 .iter_mut()
                 .find(|instance| instance.id == id)
                 .expect("reserved purge row must still exist");
+            stored.rebase_acp_generation(store.storage())?;
             lifecycle_changed = was_trashed && !stored.same_trash_lifecycle(&request.instance);
             stored.failed_purge = None;
             stored.status = crate::session::Status::Deleting;
@@ -536,6 +537,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
             request.instance.status = snapshot.status;
             request.instance.lifecycle_reservation = snapshot.lifecycle_reservation.clone();
             request.instance.source_profile = snapshot.source_profile;
+            request.instance.acp_establishment = snapshot.acp_establishment;
         } else {
             request.instance = snapshot;
         }
@@ -1116,11 +1118,65 @@ impl<S: SessionStore> CommittedPurge<S> {
         self.owner.ensure_retirement_target(target)
     }
 
-    pub fn complete_retirement(
+    /// Keep committed ownership inside the blocking worker through journal and
+    /// Native-store checkpointing. Cancellation leaves its durable owner intact.
+    pub async fn complete_retirement(
+        mut self,
+        target: crate::acp::supervisor::RetirementTarget,
+    ) -> Result<Self>
+    where
+        S: 'static,
+    {
+        tokio::task::spawn_blocking(move || {
+            // The supplied target is frozen; do not recursively reacquire a
+            // recovered owner's preparation locks during its final checkpoint.
+            self.release_retirement_exclusion();
+            self.checkpoint_retirement(&target)?;
+            Ok(self)
+        })
+        .await?
+    }
+
+    fn checkpoint_retirement(
         &mut self,
         target: &crate::acp::supervisor::RetirementTarget,
     ) -> Result<()> {
-        self.owner.complete_retirement(target)
+        self.owner.complete_retirement(target)?;
+        let Some(projection) = target
+            .lease
+            .as_ref()
+            .and_then(|lease| lease.retirement().establishment_projection())
+        else {
+            return Ok(());
+        };
+        if !projection.retirement_checkpoint_pending() {
+            return Ok(());
+        }
+        // This is the committed remover's permanent-forget checkpoint, not
+        // establishment completion against a Native row that no longer exists.
+        let _identity = super::acquire_session_identity_lock()?;
+        let _lifecycle = self
+            .store
+            .storage()
+            .acquire_instance_lifecycle_lock(&self.request.session_id)?;
+        self.store.check_available()?;
+        anyhow::ensure!(
+            !self
+                .store
+                .load()?
+                .iter()
+                .any(|row| row.id == self.request.session_id),
+            "session identity was reused before permanent establishment retirement"
+        );
+        let delivery = projection
+            .seal_retirement()
+            .context("Permanent purge establishment retirement is unsealed")?;
+        let proof = self.owner.permanent_establishment_retirement(
+            self.store.storage(),
+            &delivery.attempt,
+            target,
+        )?;
+        projection.finish_permanent_forget(&delivery, &proof)
     }
 
     /// Durable journal token of the owner backing this purge, so a caller can
@@ -3186,7 +3242,7 @@ mod tests {
             instance.source_profile = profile.into();
             instance.scratch = true;
             if structured {
-                instance.view = crate::session::View::Structured;
+                instance.runtime = crate::session::View::Structured;
             }
             let old = crate::session::scratch::provision_scratch_dir(&instance.id).unwrap();
             let moved = old.with_file_name(format!("{}-moved", instance.id));
@@ -3321,8 +3377,8 @@ mod tests {
         struct ChildGuard(std::process::Child);
         impl Drop for ChildGuard {
             fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                _ = self.0.kill();
+                _ = self.0.wait();
             }
         }
         for irreversible in [true, false] {
@@ -3334,7 +3390,7 @@ mod tests {
             let storage = Storage::new_unwatched("purge-runner").unwrap();
             let mut instance = create_test_instance();
             instance.source_profile = "purge-runner".into();
-            instance.view = crate::session::View::Structured;
+            instance.runtime = crate::session::View::Structured;
             instance.scratch = true;
             let scratch = crate::session::scratch::provision_scratch_dir(&instance.id).unwrap();
             instance.project_path = scratch.to_string_lossy().into_owned();
@@ -3715,6 +3771,10 @@ mod tests {
 
         fn load(&self) -> Result<Vec<Instance>> {
             self.storage.load()
+        }
+
+        fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+            self.storage.try_load()
         }
 
         fn check_available(&self) -> Result<()> {
@@ -4619,7 +4679,7 @@ mod tests {
                                         Ok(())
                                     })
                                     .unwrap();
-                                let _ = event_tx.send(PathBuf::new());
+                                _ = event_tx.send(PathBuf::new());
                                 present
                             }))
                             .unwrap();
@@ -6289,7 +6349,7 @@ mod tests {
                 let result = perform_deletion(&request);
 
                 let survived = dir.join("file.txt").exists();
-                let _ = fs::remove_dir_all(&dir);
+                _ = fs::remove_dir_all(&dir);
                 assert!(survived, "scratch={scratch}: {dir:?} must survive");
                 assert_eq!(
                     result.errors.iter().any(|e| e.contains("scratch guard")),

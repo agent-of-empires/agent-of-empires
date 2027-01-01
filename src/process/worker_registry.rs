@@ -2,6 +2,7 @@
 //! Writes and owned deletes serialize on a per-session lock so a superseded runner cannot
 //! unlink its replacement's record.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -15,6 +16,60 @@ pub use crate::process::worker::{is_pid_alive, validate_id as validate_session_i
 
 /// Generation 7 binds runner retirement to a kernel birth identity.
 pub const RUNNER_VERSION: u32 = 7;
+const LEGACY_CONTROL_V5: u32 = 5;
+
+/// Proof for retiring this exact legacy runner, never for attaching or sending ACP requests.
+pub struct AttestedV5Runner(WorkerRecord);
+
+impl AttestedV5Runner {
+    pub fn record(&self) -> &WorkerRecord {
+        &self.0
+    }
+
+    pub async fn observe(record: WorkerRecord) -> Result<Self> {
+        use crate::acp::control_protocol::{self, ControlBody};
+        anyhow::ensure!(
+            record.runner_version == RUNNER_VERSION
+                && record
+                    .control_protocol_version
+                    .is_none_or(|version| version == LEGACY_CONTROL_V5)
+                && record.runner_identity.is_some()
+                && record.prime_runtime.is_none()
+                && record.agent_key != "prime-agent",
+            "legacy runner does not qualify for automatic retirement"
+        );
+        let expected = record
+            .runner_identity
+            .as_ref()
+            .expect("checked birth identity");
+        let socket = expected_socket(&record);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut connection = tokio::net::UnixStream::connect(socket).await?;
+            anyhow::ensure!(
+                crate::process::worker::connected_peer_pid(&connection) == Some(record.pid)
+                    && crate::process::process_birth_identity(record.pid)?.as_ref()
+                        == Some(expected),
+                "legacy socket does not belong to the recorded runner"
+            );
+            anyhow::ensure!(
+                matches!(control_protocol::read_frame(&mut connection).await?,
+                    Some(ControlBody::Hello {
+                        control_protocol_version: LEGACY_CONTROL_V5,
+                        session_id, prompt_head: None, native_autonomous: None,
+                    }) if session_id == record.session_id),
+                "legacy runner did not send the matching v5 Hello"
+            );
+            anyhow::ensure!(
+                crate::process::process_birth_identity(record.pid)?.as_ref() == Some(expected),
+                "legacy runner changed while observing Hello"
+            );
+            // Never send Attach. The old runner keeps its current connection and replay queue.
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(Self(record))
+    }
+}
 
 /// Frozen scope authority for this runner, never a session-wide wildcard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +83,10 @@ pub enum ScopeOwnership {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerRecord {
     pub runner_version: u32,
+    /// Missing/null means unknown. Only an actual runner publication claims a
+    /// control protocol; generic records must not invent legacy capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_protocol_version: Option<u32>,
     /// Build identity of the runner that wrote the record; independent of `runner_version`.
     /// Legacy records default to "", which forces a one-time respawn.
     #[serde(default)]
@@ -72,8 +131,167 @@ pub struct WorkerRecord {
     pub detached_at: Option<u64>,
 }
 
+/// Non-destructive admission refusal, independent of native process liveness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlRefusalReason {
+    ProtocolUnknown,
+    ProtocolIncompatible,
+    OwnershipUnconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlAdmissionRefusal {
+    pub reason: ControlRefusalReason,
+    pub owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
+    pub declared_protocol: Option<u32>,
+    pub observed_protocol: Option<u32>,
+    pub route_fingerprint: Option<[u8; 32]>,
+}
+
+impl ControlAdmissionRefusal {
+    pub fn from_record(record: &WorkerRecord, reason: ControlRefusalReason) -> Self {
+        Self {
+            reason,
+            owner: Some(crate::acp::runner_lifecycle::RunnerIdentity::from_record(
+                record,
+            )),
+            declared_protocol: record.control_protocol_version,
+            observed_protocol: None,
+            route_fingerprint: Some(control_route_fingerprint(&expected_socket(record))),
+        }
+    }
+
+    pub fn unconfirmed(owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>) -> Self {
+        Self {
+            reason: ControlRefusalReason::OwnershipUnconfirmed,
+            owner,
+            declared_protocol: None,
+            observed_protocol: None,
+            route_fingerprint: None,
+        }
+    }
+}
+
+impl ControlAdmissionRefusal {
+    pub fn observation(self) -> crate::acp::state::AcpConnectionUnavailability {
+        use crate::acp::state::{AcpConnectionCause, AcpConnectionPhase, AcpConnectionSource};
+        crate::acp::state::AcpConnectionUnavailability {
+            source: AcpConnectionSource::RunnerRecord,
+            cause: match self.reason {
+                ControlRefusalReason::ProtocolUnknown => AcpConnectionCause::ControlProtocolUnknown,
+                ControlRefusalReason::ProtocolIncompatible => {
+                    AcpConnectionCause::ControlProtocolIncompatible
+                }
+                ControlRefusalReason::OwnershipUnconfirmed => {
+                    AcpConnectionCause::OwnershipUnconfirmed
+                }
+            },
+            phase: AcpConnectionPhase::Establishing,
+        }
+    }
+}
+
+impl std::fmt::Display for ControlAdmissionRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .write_str("We could not reconnect to the agent. Restart the session to try again.")
+    }
+}
+
+/// Metadata is a prerequisite to dialing, never proof of native usability.
+pub fn control_protocol_refusal(record: &WorkerRecord) -> Option<ControlAdmissionRefusal> {
+    let reason = match record.control_protocol_version {
+        None => ControlRefusalReason::ProtocolUnknown,
+        Some(version) if version != crate::acp::control_protocol::CONTROL_PROTOCOL_VERSION => {
+            ControlRefusalReason::ProtocolIncompatible
+        }
+        Some(_) if record.runner_identity.is_none() => ControlRefusalReason::OwnershipUnconfirmed,
+        Some(_) => return None,
+    };
+    Some(ControlAdmissionRefusal::from_record(record, reason))
+}
+
+/// An unavailable socket is not evidence that its recorded process died.
+/// An unreaped process has exited and cannot serve a retained control channel.
+pub fn retained_process_may_be_alive(record: &WorkerRecord) -> bool {
+    let executing =
+        crate::process::process_executing(record.pid).unwrap_or_else(|_| is_pid_alive(record.pid));
+    if !executing {
+        return false;
+    }
+    match (
+        record.runner_identity.as_ref(),
+        crate::process::process_birth_identity(record.pid),
+    ) {
+        (Some(expected), Ok(Some(current))) => expected == &current,
+        _ => true,
+    }
+}
+
+/// Refuse unknown live ownership before reconciliation or replacement side effects.
+pub fn control_admission(
+    session_id: &str,
+) -> std::result::Result<Option<WorkerRecord>, ControlAdmissionRefusal> {
+    let guard = try_registry_lock(session_id)
+        .map_err(|_| ControlAdmissionRefusal::unconfirmed(None))?
+        .ok_or_else(|| ControlAdmissionRefusal::unconfirmed(None))?;
+    guard.control_admission()
+}
+
+fn control_admission_for_record(
+    session_id: &str,
+    record: Option<WorkerRecord>,
+) -> std::result::Result<Option<WorkerRecord>, ControlAdmissionRefusal> {
+    let record = match record {
+        Some(record) if retained_process_may_be_alive(&record) => {
+            if let Some(refusal) = control_protocol_refusal(&record) {
+                return Err(refusal);
+            }
+            return match socket_exists(&expected_socket(&record)) {
+                true => Ok(Some(record)),
+                false => Err(ControlAdmissionRefusal::from_record(
+                    &record,
+                    ControlRefusalReason::OwnershipUnconfirmed,
+                )),
+            };
+        }
+        record => record,
+    };
+    let socket = match record.as_ref() {
+        Some(record) => expected_socket(record),
+        None => socket_path_for(session_id)
+            .map(|path| crate::process::worker::control_socket_sibling(&path))
+            .map_err(|_| ControlAdmissionRefusal::unconfirmed(None))?,
+    };
+    match crate::process::worker::observe_socket_peer(&socket) {
+        Ok(None) => Ok(record),
+        Ok(Some(_)) | Err(_) => {
+            Err(ControlAdmissionRefusal::unconfirmed(record.as_ref().map(
+                crate::acp::runner_lifecycle::RunnerIdentity::from_record,
+            )))
+        }
+    }
+}
+
+pub(crate) fn control_route_fingerprint(path: &Path) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(path.as_os_str().as_encoded_bytes()).into()
+}
+
+/// A refusal is conditional on its original owner and declaration, not a worker epoch.
+pub fn refusal_still_applies(session_id: &str, refusal: &ControlAdmissionRefusal) -> bool {
+    match try_registry_lock(session_id) {
+        Ok(Some(registry)) => registry.refusal_still_applies(refusal),
+        Ok(None) | Err(_) => true,
+    }
+}
+
 impl WorkerRecord {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The worker record captures launch inputs and ownership in one snapshot"
+    )]
     pub fn new(
         session_id: String,
         pid: u32,
@@ -89,6 +307,7 @@ impl WorkerRecord {
     ) -> Self {
         Self {
             runner_version: RUNNER_VERSION,
+            control_protocol_version: None,
             build_version: crate::build_info::build_version().to_string(),
             session_id,
             pid,
@@ -183,6 +402,203 @@ pub struct StopIntent {
     token: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("worker registry admission is busy")]
+pub struct RegistryBusy;
+
+pub struct RegistryGuard<'a> {
+    session_id: &'a str,
+    _file: std::fs::File,
+}
+
+impl RegistryGuard<'_> {
+    pub fn record(&self) -> Result<Option<WorkerRecord>> {
+        load_strict_unlocked(self.session_id)
+    }
+
+    pub fn stop(&self) -> Result<Option<StopIntent>> {
+        stop_intent(self.session_id)
+    }
+
+    pub fn claim_stop(&self, observed: &StopIntent) -> Result<Option<WorkerRecord>> {
+        if self.stop()?.as_ref() != Some(observed) {
+            return Ok(None);
+        }
+        Ok(self.record()?.filter(|record| {
+            record.session_id == self.session_id
+                && record.pid == observed.pid
+                && record.generation == observed.generation
+                && record.runner_identity.is_some()
+        }))
+    }
+
+    pub fn verify_resume(
+        &self,
+        authority: ResumeAuthority,
+        observed: &Option<StopIntent>,
+    ) -> Result<()> {
+        let current = self.stop().map_err(|error| error.context(StopSuperseded))?;
+        let record = self.record()?;
+        anyhow::ensure!(&current == observed, StopSuperseded);
+        if current.is_some() {
+            anyhow::ensure!(authority == ResumeAuthority::Explicit, StopSuperseded);
+            anyhow::ensure!(record.is_none(), "worker shutdown remains unsettled");
+        }
+        Ok(())
+    }
+
+    pub fn admit_resume(
+        &self,
+        authority: ResumeAuthority,
+        observed: &Option<StopIntent>,
+    ) -> Result<()> {
+        self.verify_resume(authority, observed)?;
+        if observed.is_some() {
+            std::fs::remove_file(stop_path(self.session_id)?)?;
+            std::fs::File::open(workers_dir()?)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    pub fn control_admission(
+        &self,
+    ) -> std::result::Result<Option<WorkerRecord>, ControlAdmissionRefusal> {
+        control_admission_for_record(self.session_id, self.record().map_err(|error| {
+            warn!(target: "acp.registry", session = self.session_id, ?error, "control ownership read failed");
+            ControlAdmissionRefusal::unconfirmed(None)
+        })?)
+    }
+
+    pub fn legacy_replacement_record(
+        &self,
+        attested: &AttestedV5Runner,
+    ) -> std::result::Result<WorkerRecord, ControlAdmissionRefusal> {
+        let frozen = attested.record();
+        let owner = crate::acp::runner_lifecycle::RunnerIdentity::from_record(frozen);
+        self.record()
+            .ok()
+            .flatten()
+            .filter(|current| {
+                self.session_id == frozen.session_id
+                    && same_runner(current, frozen)
+                    && current.socket_path == frozen.socket_path
+                    && current.runner_version == frozen.runner_version
+                    && current.control_protocol_version == frozen.control_protocol_version
+                    && current.source_profile == frozen.source_profile
+                    && current.stored_acp_session_id == frozen.stored_acp_session_id
+                    && current.prime_runtime.is_none()
+                    && current.agent_key == frozen.agent_key
+                    && current.scope == frozen.scope
+                    && current.last_attached_at == frozen.last_attached_at
+                    && current.detached_at == frozen.detached_at
+                    && is_record_live(current)
+            })
+            .ok_or_else(|| ControlAdmissionRefusal::unconfirmed(Some(owner)))
+    }
+
+    pub fn revalidate_control_record(
+        &self,
+        frozen: &WorkerRecord,
+    ) -> std::result::Result<(), ControlAdmissionRefusal> {
+        let owner = crate::acp::runner_lifecycle::RunnerIdentity::from_record(frozen);
+        if let Some(refusal) = control_protocol_refusal(frozen) {
+            return Err(refusal);
+        }
+        match self.control_admission() {
+            Ok(Some(current))
+                if owner.owns_record(&current) && current.socket_path == frozen.socket_path =>
+            {
+                Ok(())
+            }
+            Err(refusal) if refusal.owner == Some(owner) => Err(refusal),
+            _ => Err(ControlAdmissionRefusal::unconfirmed(Some(owner))),
+        }
+    }
+
+    pub fn refusal_still_applies(&self, refusal: &ControlAdmissionRefusal) -> bool {
+        match self.record() {
+            Ok(Some(current)) => refusal.owner.is_some_and(|owner| {
+                owner.owns_record(&current)
+                    && retained_process_may_be_alive(&current)
+                    && current.control_protocol_version == refusal.declared_protocol
+                    && refusal.route_fingerprint.is_none_or(|route| {
+                        route == control_route_fingerprint(&expected_socket(&current))
+                    })
+            }),
+            Err(_) => {
+                refusal.owner.is_none()
+                    && refusal.reason == ControlRefusalReason::OwnershipUnconfirmed
+            }
+            Ok(None) => match refusal.owner {
+                Some(owner) => {
+                    is_pid_alive(owner.pid)
+                        && match crate::process::process_birth_identity(owner.pid) {
+                            Ok(Some(birth)) => {
+                                Some(crate::process::process_birth_fingerprint(&birth))
+                                    == owner.birth_fingerprint
+                            }
+                            _ => true,
+                        }
+                }
+                None => self.control_admission().is_err(),
+            },
+        }
+    }
+
+    pub fn mark_restart_for(&self, frozen: &WorkerRecord) -> Result<()> {
+        anyhow::ensure!(
+            frozen.session_id == self.session_id
+                && self
+                    .record()?
+                    .is_some_and(|current| same_runner(&current, frozen)),
+            "worker generation changed before marking restart"
+        );
+        write_restart_marker(self.session_id, frozen.generation)
+    }
+
+    pub fn clear_restart_for(&self, frozen: &WorkerRecord) -> Result<bool> {
+        let Some(current) = self.record()? else {
+            return Ok(false);
+        };
+        if frozen.session_id != self.session_id
+            || frozen.runner_identity.is_none()
+            || !same_runner(&current, frozen)
+            || peek_restart_marker(self.session_id) != Some(frozen.generation)
+        {
+            return Ok(false);
+        }
+        std::fs::remove_file(restart_marker_path(self.session_id)?)?;
+        Ok(true)
+    }
+
+    pub fn claim_restart_for_owner(
+        &self,
+        owner: crate::acp::runner_lifecycle::RunnerIdentity,
+    ) -> Result<bool> {
+        if owner.birth_fingerprint.is_none()
+            || self
+                .record()?
+                .as_ref()
+                .is_some_and(|record| !owner.owns_record(record))
+            || peek_restart_marker(self.session_id) != Some(owner.generation)
+        {
+            return Ok(false);
+        }
+        Ok(self.claim_restart() == Some(Some(owner.generation)))
+    }
+
+    pub fn claim_restart(&self) -> Option<Option<u64>> {
+        let path = restart_marker_path(self.session_id).ok()?;
+        let claim = path.with_extension(format!("restart.claim-{}", std::process::id()));
+        std::fs::rename(&path, &claim).ok()?;
+        let generation = crate::process::worker::read_restart_marker(&claim);
+        if let Err(error) = std::fs::remove_file(claim) {
+            warn!(target: "acp.registry", session = %self.session_id, %error, "failed to remove claimed restart marker");
+        }
+        Some(generation)
+    }
+}
+
 fn stop_path(session_id: &str) -> Result<PathBuf> {
     validate_session_id(session_id)?;
     Ok(workers_dir()?.join(format!("{session_id}.stop")))
@@ -216,7 +632,7 @@ fn same_runner(current: &WorkerRecord, selected: &WorkerRecord) -> bool {
 }
 
 pub fn request_stop(selected: &WorkerRecord) -> Result<StopIntent> {
-    with_registry_lock(&selected.session_id, || {
+    with_registry_admission(&selected.session_id, || {
         let current = load_strict_unlocked(&selected.session_id)?
             .context("worker disappeared before stop admission")?;
         anyhow::ensure!(
@@ -239,35 +655,20 @@ pub fn request_stop(selected: &WorkerRecord) -> Result<StopIntent> {
 /// An explicit resume was refused because the stop fence is not the one it observed.
 #[derive(Debug, thiserror::Error)]
 #[error("worker stop intent fences automatic or superseded resume")]
-pub(crate) struct StopSuperseded;
+pub struct StopSuperseded;
 
 pub fn admit_resume(
     session_id: &str,
     authority: ResumeAuthority,
     observed: &Option<StopIntent>,
 ) -> Result<()> {
-    with_registry_lock(session_id, || {
-        // An unreadable intent still fences: it is as unobserved as a newer one.
-        let current = stop_intent(session_id).map_err(|e| e.context(StopSuperseded))?;
-        let record = load_strict_unlocked(session_id)?;
-        if current.is_none() {
-            return Ok(());
-        }
-        if authority != ResumeAuthority::Explicit || &current != observed {
-            return Err(StopSuperseded.into());
-        }
-        anyhow::ensure!(
-            record.is_none(),
-            "worker shutdown is not settled; resume remains fenced"
-        );
-        std::fs::remove_file(stop_path(session_id)?)?;
-        std::fs::File::open(workers_dir()?)?.sync_all()?;
-        Ok(())
-    })
+    try_registry_lock(session_id)?
+        .ok_or(RegistryBusy)?
+        .admit_resume(authority, observed)
 }
 
 pub fn retire_selected(selected: &WorkerRecord) -> Result<()> {
-    with_registry_lock(&selected.session_id, || {
+    with_registry_admission(&selected.session_id, || {
         if let Some(current) = load_strict_unlocked(&selected.session_id)? {
             anyhow::ensure!(
                 same_runner(&current, selected),
@@ -278,37 +679,42 @@ pub fn retire_selected(selected: &WorkerRecord) -> Result<()> {
     })
 }
 
-pub(crate) fn register_runner(record: &WorkerRecord) -> Result<tokio::net::UnixListener> {
-    with_registry_lock(&record.session_id, || {
-        anyhow::ensure!(
-            stop_intent(&record.session_id)?.is_none(),
-            "worker launch cancelled by a stop request"
-        );
-        anyhow::ensure!(
-            load_strict_unlocked(&record.session_id)?.is_none(),
-            "previous worker ownership remains"
-        );
-        anyhow::ensure!(
-            record.runner_identity.is_some(),
-            "new runner birth identity unavailable"
-        );
-        let control = crate::process::worker::control_socket_sibling(&record.socket_path);
-        anyhow::ensure!(
-            crate::process::worker::peer_pid_from_socket(&control).is_none(),
-            "worker control socket still has a live owner"
-        );
-        if control.try_exists()? {
-            std::fs::remove_file(&control)?;
-        }
-        let listener = tokio::net::UnixListener::bind(&control)?;
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o600))?;
-        if let Err(error) = save_unlocked(record) {
-            let _ = std::fs::remove_file(&control);
-            return Err(error);
-        }
-        Ok(listener)
-    })
+pub(crate) fn register_runner(
+    record: &WorkerRecord,
+    registry: &RegistryGuard<'_>,
+) -> Result<tokio::net::UnixListener> {
+    anyhow::ensure!(
+        registry.session_id == record.session_id,
+        "runner registration scope changed"
+    );
+    anyhow::ensure!(
+        stop_intent(&record.session_id)?.is_none(),
+        "worker launch cancelled by a stop request"
+    );
+    anyhow::ensure!(
+        load_strict_unlocked(&record.session_id)?.is_none(),
+        "previous worker ownership remains"
+    );
+    anyhow::ensure!(
+        record.runner_identity.is_some(),
+        "new runner birth identity unavailable"
+    );
+    let control = crate::process::worker::control_socket_sibling(&record.socket_path);
+    anyhow::ensure!(
+        crate::process::worker::peer_pid_from_socket(&control).is_none(),
+        "worker control socket still has a live owner"
+    );
+    if control.try_exists()? {
+        std::fs::remove_file(&control)?;
+    }
+    let listener = tokio::net::UnixListener::bind(&control)?;
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o600))?;
+    if let Err(error) = save_unlocked(record) {
+        _ = std::fs::remove_file(&control);
+        return Err(error);
+    }
+    Ok(listener)
 }
 
 pub fn recover_worker(session_id: &str) -> Result<()> {
@@ -451,25 +857,29 @@ pub fn restart_marker_path(session_id: &str) -> Result<PathBuf> {
     crate::process::worker::restart_marker_path(&workers_dir()?, session_id)
 }
 
-pub fn mark_restart_pending(session_id: &str, generation: u64) {
-    let Ok(path) = restart_marker_path(session_id) else {
-        return;
-    };
-    // Published by rename so a claim can never see a half-written marker.
+pub fn mark_restart_pending(session_id: &str, generation: u64) -> Result<()> {
+    let _guard = try_registry_lock(session_id)?.ok_or(RegistryBusy)?;
+    write_restart_marker(session_id, generation)
+}
+
+fn write_restart_marker(session_id: &str, generation: u64) -> Result<()> {
+    let path = restart_marker_path(session_id)?;
     let staged = path.with_extension(format!("restart.tmp-{}", std::process::id()));
-    if let Err(error) = std::fs::write(&staged, generation.to_string()) {
+    let publish = || -> std::io::Result<()> {
+        std::fs::write(&staged, generation.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&staged, &path)
+    };
+    if let Err(error) = publish() {
         warn!(target: "acp.registry", session = %session_id, %error, "failed to write restart marker");
-        return;
+        _ = std::fs::remove_file(staged);
+        return Err(error.into());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Err(error) = std::fs::rename(&staged, &path) {
-        warn!(target: "acp.registry", session = %session_id, %error, "failed to write restart marker");
-        let _ = std::fs::remove_file(&staged);
-    }
+    Ok(())
 }
 
 pub fn peek_restart_marker(session_id: &str) -> Option<u64> {
@@ -480,23 +890,12 @@ pub fn peek_restart_marker(session_id: &str) -> Option<u64> {
 /// Renamed aside before reading, so a marker for a newer runner written in between survives.
 /// `None` when absent; `Some(None)` when it names no generation.
 pub fn claim_restart_marker(session_id: &str) -> Option<Option<u64>> {
-    let path = restart_marker_path(session_id).ok()?;
-    let claim = path.with_extension(format!("restart.claim-{}", std::process::id()));
-    std::fs::rename(&path, &claim).ok()?;
-    let generation = crate::process::worker::read_restart_marker(&claim);
-    let _ = std::fs::remove_file(&claim);
-    Some(generation)
+    try_registry_lock(session_id).ok()??.claim_restart()
 }
 
 /// A zero marker matches only a zero identity. The file is removed either way.
 pub fn take_restart_marker(session_id: &str, generation: u64) -> bool {
     claim_restart_marker(session_id).flatten() == Some(generation)
-}
-
-pub fn clear_restart_marker(session_id: &str) {
-    if let Ok(path) = restart_marker_path(session_id) {
-        let _ = std::fs::remove_file(&path);
-    }
 }
 
 pub fn save(record: &WorkerRecord) -> Result<()> {
@@ -517,7 +916,7 @@ fn save_unlocked(record: &WorkerRecord) -> Result<()> {
         .context("publishing worker record")
 }
 
-pub(crate) fn acquire_registry_lock(session_id: &str) -> Result<std::fs::File> {
+fn open_registry_lock(session_id: &str) -> Result<std::fs::File> {
     validate_session_id(session_id)?;
     let lock_path = workers_dir()?.join(format!("{session_id}.lock"));
     let lock_file = std::fs::OpenOptions::new()
@@ -530,12 +929,73 @@ pub(crate) fn acquire_registry_lock(session_id: &str) -> Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        lock_file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "setting owner-only permissions on registry lock {}",
+                    lock_path.display()
+                )
+            })?;
     }
+    Ok(lock_file)
+}
+
+pub fn acquire_registry_lock(session_id: &str) -> Result<std::fs::File> {
+    let lock_file = open_registry_lock(session_id)?;
     lock_file
         .lock_exclusive()
         .with_context(|| format!("locking worker registry entry {session_id}"))?;
     Ok(lock_file)
+}
+
+pub fn try_registry_lock(session_id: &str) -> Result<Option<RegistryGuard<'_>>> {
+    let file = open_registry_lock(session_id)?;
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(RegistryGuard {
+            session_id,
+            _file: file,
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub async fn registry_lock_until(
+    session_id: &str,
+    deadline: tokio::time::Instant,
+) -> Result<RegistryGuard<'_>> {
+    let file = open_registry_lock(session_id)?;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(RegistryBusy.into());
+        }
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {
+                return Ok(RegistryGuard {
+                    session_id,
+                    _file: file,
+                })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(RegistryBusy.into());
+                }
+                tokio::time::sleep_until(deadline.min(now + std::time::Duration::from_millis(2)))
+                    .await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn with_registry_admission<T>(
+    session_id: &str,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let _registry = try_registry_lock(session_id)?.ok_or(RegistryBusy)?;
+    operation()
 }
 
 pub(crate) fn with_registry_lock<T>(
@@ -575,7 +1035,7 @@ pub fn load(session_id: &str) -> Result<Option<WorkerRecord>> {
 /// Locked, strict read for destructive ownership decisions. Unlike [`load`],
 /// malformed or unreadable state remains an error instead of looking absent.
 pub fn load_strict(session_id: &str) -> Result<Option<WorkerRecord>> {
-    with_registry_lock(session_id, || load_strict_unlocked(session_id))
+    try_registry_lock(session_id)?.ok_or(RegistryBusy)?.record()
 }
 fn load_strict_unlocked(session_id: &str) -> Result<Option<WorkerRecord>> {
     let path = record_path(session_id)?;
@@ -586,6 +1046,53 @@ fn load_strict_unlocked(session_id: &str) -> Result<Option<WorkerRecord>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+pub fn remove_dead_logs() -> Result<usize> {
+    let dir = workers_dir()?;
+    let reading = || format!("reading {}", dir.display());
+    let mut logs = Vec::new();
+    let mut recorded = HashSet::new();
+    // Listed before the sessions are read: a session's row is stored before its log exists.
+    for entry in std::fs::read_dir(&dir).with_context(reading)? {
+        let name = entry.with_context(reading)?.file_name();
+        let Some((id, suffix)) = name.to_str().and_then(|name| name.split_once('.')) else {
+            continue;
+        };
+        if id.len() != 16 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            continue;
+        }
+        let rotated = suffix
+            .strip_prefix("log.")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if suffix == "json" {
+            recorded.insert(id.to_string());
+        } else if suffix == "log" || rotated {
+            logs.push((id.to_string(), dir.join(&name)));
+        }
+    }
+    if logs.is_empty() {
+        return Ok(0);
+    }
+    let owned = {
+        let _identity = crate::session::acquire_session_identity_lock()?;
+        let app_dir = crate::session::get_app_dir()?;
+        crate::session::sandbox_store_reclaim::owned_ids(&app_dir, &[])?
+    };
+    let mut removed = 0;
+    for (id, path) in logs {
+        if owned.contains(&id) || recorded.contains(&id) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                warn!(target: "acp.registry", path = %path.display(), %error, "failed to delete a dead session's log")
+            }
+        }
+    }
+    Ok(removed)
 }
 
 pub fn list() -> Result<Vec<WorkerRecord>> {
@@ -639,7 +1146,7 @@ fn retire_record_files(session_id: &str) -> Result<()> {
     std::fs::File::open(workers_dir()?)?.sync_all()?;
     let log = log_path_for(session_id)?;
     if matches!(std::fs::metadata(&log), Ok(metadata) if metadata.len() == 0) {
-        let _ = std::fs::remove_file(log);
+        _ = std::fs::remove_file(log);
     }
     Ok(())
 }
@@ -1039,7 +1546,7 @@ mod tests {
         struct Member(crate::process::PrimeProcessIdentity);
         impl Drop for Member {
             fn drop(&mut self) {
-                let _ = crate::process::fence_processes(
+                _ = crate::process::fence_processes(
                     std::slice::from_ref(&self.0),
                     std::time::Duration::ZERO,
                 );
@@ -1134,7 +1641,7 @@ mod tests {
             admit_resume(id, ResumeAuthority::Explicit, &Some(first.clone())).unwrap_err();
         assert!(!unsettled.is::<StopSuperseded>());
         let replacement = record.clone().with_generation(2);
-        assert!(register_runner(&replacement).is_err());
+        assert!(register_runner(&replacement, &try_registry_lock(id).unwrap().unwrap()).is_err());
         assert_eq!(
             crate::process::worker::peer_pid_from_socket(&control),
             Some(std::process::id())
@@ -1146,7 +1653,8 @@ mod tests {
         assert!(superseded.is::<StopSuperseded>());
         assert!(stop_requested(id));
         admit_resume(id, ResumeAuthority::Explicit, &Some(latest)).unwrap();
-        let listener = register_runner(&replacement).unwrap();
+        let listener =
+            register_runner(&replacement, &try_registry_lock(id).unwrap().unwrap()).unwrap();
         assert!(!stop_requested(id));
         assert_eq!(load(id).unwrap().unwrap().generation, 2);
         let newer = request_stop(&replacement).unwrap();
@@ -1219,7 +1727,7 @@ mod tests {
         impl Drop for OwnedGroup {
             fn drop(&mut self) {
                 crate::process::worker::kill_process_group(self.0.id());
-                let _ = self.0.wait();
+                _ = self.0.wait();
             }
         }
         for member in [false, true] {
@@ -1279,7 +1787,7 @@ mod tests {
             fn drop(&mut self) {
                 if let Some(mut leader) = self.0.take() {
                     crate::process::worker::kill_process_group(leader.id());
-                    let _ = leader.wait();
+                    _ = leader.wait();
                 }
             }
         }
@@ -1322,6 +1830,7 @@ mod tests {
                     is_record_live(&record),
                     "member {member}: a running runner is live"
                 );
+                assert!(retained_process_may_be_alive(&record));
 
                 drop(leader.stdin.take());
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -1336,6 +1845,10 @@ mod tests {
                 assert!(
                     !is_record_live(&record),
                     "member {member}: a zombie runner is not live"
+                );
+                assert!(
+                    !retained_process_may_be_alive(&record),
+                    "member {member}: a zombie runner cannot accept a retained attachment"
                 );
                 if member {
                     let fingerprint = record
@@ -1363,8 +1876,8 @@ mod tests {
 
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            _ = self.0.kill();
+            _ = self.0.wait();
         }
     }
 
@@ -1570,10 +2083,47 @@ mod tests {
 
     #[test]
     #[serial]
+    fn restart_publication_refuses_busy_registry_without_a_late_or_silent_write() {
+        with_temp_home(|| {
+            mark_restart_pending("busy-marker", 7).unwrap();
+            let registry = try_registry_lock("busy-marker").unwrap().unwrap();
+            let error = mark_restart_pending("busy-marker", 8).unwrap_err();
+            assert!(error.is::<RegistryBusy>());
+            assert_eq!(peek_restart_marker("busy-marker"), Some(7));
+            drop(registry);
+            assert_eq!(
+                peek_restart_marker("busy-marker"),
+                Some(7),
+                "a refused publisher cannot mutate after the flock is released"
+            );
+            mark_restart_pending("busy-marker", 8).unwrap();
+            assert_eq!(claim_restart_marker("busy-marker"), Some(Some(8)));
+            assert_eq!(peek_restart_marker("busy-marker"), None);
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn drained_runner_cannot_replace_the_new_runners_restart_marker() {
+        with_temp_home(|| {
+            let id = "build-mark";
+            let original = new_record(id, 4242, socket_path_for(id).unwrap()).with_generation(7);
+            let replacement = original.clone().with_generation(8);
+            save(&replacement).unwrap();
+            let registry = try_registry_lock(id).unwrap().unwrap();
+            registry.mark_restart_for(&replacement).unwrap();
+
+            assert!(registry.mark_restart_for(&original).is_err());
+            assert_eq!(peek_restart_marker(id), Some(8));
+        });
+    }
+
+    #[test]
+    #[serial]
     fn restart_marker_authority_is_bound_to_a_generation() {
         with_temp_home(|| {
             assert!(!take_restart_marker("m", 7), "no marker, nothing to take");
-            mark_restart_pending("m", 7);
+            mark_restart_pending("m", 7).unwrap();
             assert_eq!(peek_restart_marker("m"), Some(7));
             assert!(
                 !take_restart_marker("m", 8),
@@ -1581,16 +2131,16 @@ mod tests {
             );
             assert_eq!(peek_restart_marker("m"), None, "but it is still consumed");
 
-            mark_restart_pending("m", 7);
+            mark_restart_pending("m", 7).unwrap();
             assert!(take_restart_marker("m", 7));
             assert_eq!(peek_restart_marker("m"), None);
 
-            mark_restart_pending("m", 0);
+            mark_restart_pending("m", 0).unwrap();
             assert!(
                 !take_restart_marker("m", 7),
                 "a legacy marker grants nothing to a generation it did not name"
             );
-            mark_restart_pending("m", 0);
+            mark_restart_pending("m", 0).unwrap();
             assert!(
                 take_restart_marker("m", 0),
                 "a legacy marker restarts a legacy (pre-generation) runner"
@@ -1611,9 +2161,9 @@ mod tests {
             assert!(!path.exists(), "a claim leaves nothing behind");
             assert_eq!(claim_restart_marker("m"), None, "nothing left to claim");
 
-            mark_restart_pending("m", 8);
+            mark_restart_pending("m", 8).unwrap();
             let claimed = claim_restart_marker("m");
-            mark_restart_pending("m", 9);
+            mark_restart_pending("m", 9).unwrap();
             assert_eq!(claimed, Some(Some(8)));
             assert_eq!(peek_restart_marker("m"), Some(9));
             let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
@@ -1625,7 +2175,7 @@ mod tests {
                 leftovers.is_empty(),
                 "publication leaves no staging file: {leftovers:?}"
             );
-            clear_restart_marker("m");
+            assert_eq!(claim_restart_marker("m"), Some(Some(9)));
             assert!(!path.exists());
         });
     }
@@ -1779,5 +2329,48 @@ mod tests {
         remove_proxy_launch_config("sess-a", &own).unwrap();
         assert!(!own.exists());
         remove_proxy_launch_config("sess-a", &own).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn remove_dead_logs_deletes_only_the_logs_of_deleted_sessions() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let registry = |profile: &str| {
+            let dir = crate::session::get_profile_dir(profile).unwrap();
+            dir.join("sessions.json")
+        };
+        let work = r#"[{"id":"aaaaaaaaaaaaaaaa"}]"#;
+        let home = r#"[{"id":"bbbbbbbbbbbbbbbb","trashed_at":"2026-01-01T00:00:00Z"}]"#;
+        std::fs::write(registry("work"), work).unwrap();
+        std::fs::write(registry("home"), "[{").unwrap();
+        let files = [
+            ("dddddddddddddddd.log", false),
+            ("dddddddddddddddd.log.1", false),
+            ("dddddddddddddddd.log.2", false),
+            ("dddddddddddddddd.lock", true),
+            ("dddddddddddddddd.log.lock", true),
+            ("aaaaaaaaaaaaaaaa.log", true),
+            ("bbbbbbbbbbbbbbbb.log", true),
+            ("cccccccccccccccc.json", true),
+            ("cccccccccccccccc.log", true),
+            ("None.log", true),
+            ("feed.log", true),
+            ("__probe__copilot.log", true),
+        ];
+        let dir = workers_dir().unwrap();
+        for (name, _) in files {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+
+        assert!(remove_dead_logs().is_err());
+        for (name, _) in files {
+            assert!(dir.join(name).exists(), "{name}");
+        }
+
+        std::fs::write(registry("home"), home).unwrap();
+        assert_eq!(remove_dead_logs().unwrap(), 3);
+        for (name, survives) in files {
+            assert_eq!(dir.join(name).exists(), survives, "{name}");
+        }
     }
 }

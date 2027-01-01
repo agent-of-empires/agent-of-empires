@@ -3,9 +3,16 @@
 mod connection;
 mod jsonrpc;
 mod shared;
+#[cfg(test)]
+pub mod test_support;
+#[cfg(all(debug_assertions, not(test)))]
+pub mod test_support {
+    pub use super::shared::managed_runner;
+}
 
 use self::connection::{fanout_agent_stdout, handle_control_connection};
 use self::shared::RunnerShared;
+use crate::acp::control_protocol;
 use crate::process::worker::RunnerRecordState;
 use crate::process::worker_registry::{self, WorkerRecord};
 use crate::util::now_secs;
@@ -105,6 +112,13 @@ pub struct AcpRunnerArgs {
     /// Native row generation authorized at physical birth; distinct from runner epoch.
     #[arg(long)]
     pub lifecycle_generation: Option<u64>,
+    #[arg(long)]
+    pub establishment_attempt: crate::acp::establishment::AttemptId,
+    #[arg(long)]
+    pub establishment_producer: uuid::Uuid,
+    /// Native identity the launching daemon authorized this runner to share.
+    #[arg(long)]
+    pub transcript_cli_agent: Option<String>,
     /// Exact transient unit created by this launch, absent for an unscoped runner.
     #[arg(long)]
     pub systemd_scope: Option<String>,
@@ -135,10 +149,10 @@ pub struct AcpRunnerArgs {
 
 fn native_registration_guard(
     args: &AcpRunnerArgs,
-) -> Result<Option<(crate::session::Storage, crate::session::StorageFlock)>> {
-    let Some(expected_generation) = args.lifecycle_generation else {
-        return Ok(None);
-    };
+) -> Result<(crate::session::Storage, crate::session::StorageFlock)> {
+    let expected_generation = args
+        .lifecycle_generation
+        .ok_or(crate::acp::establishment::EstablishmentRefusal::NoSelection)?;
     anyhow::ensure!(
         !args.source_profile.is_empty(),
         "native runner has no source profile"
@@ -151,6 +165,18 @@ fn native_registration_guard(
         .find(|row| row.id == args.session_id)
         .ok_or(crate::session::SessionGone)?;
     row.ensure_startable()?;
+    let Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. }) =
+        &row.acp_establishment
+    else {
+        anyhow::bail!(crate::acp::establishment::EstablishmentRefusal::Unresolved);
+    };
+    anyhow::ensure!(
+        attempt.id == args.establishment_attempt
+            && attempt.producer == Some(args.establishment_producer)
+            && attempt.allows_effects()
+            && attempt.matches_pending(&row, &storage)?,
+        crate::acp::establishment::EstablishmentRefusal::Superseded
+    );
     anyhow::ensure!(
         row.lifecycle_generation == expected_generation
             && row.is_structured()
@@ -160,7 +186,7 @@ fn native_registration_guard(
             && !row.is_idle_dormant(),
         crate::session::LifecycleReservationError::Superseded
     );
-    Ok(Some((storage, lifecycle)))
+    Ok((storage, lifecycle))
 }
 
 pub async fn run(args: AcpRunnerArgs) -> Result<()> {
@@ -227,6 +253,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         },
     )
     .with_generation(args.generation);
+    record.control_protocol_version = Some(control_protocol::CONTROL_PROTOCOL_VERSION);
     record.scope = args
         .systemd_scope
         .as_ref()
@@ -257,8 +284,17 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         .map(serde_json::from_str)
         .transpose()
         .context("parsing execution")?;
-    let (control_listener, mut agent_child, agent_stdin, agent_stdout, agent_stderr) =
-        register_and_spawn_agent(&args, &record)?;
+    let shutdown_signal = wait_for_shutdown();
+    tokio::pin!(shutdown_signal);
+    let spawned = register_and_spawn_agent(&args, &record, shutdown_signal.as_mut()).await;
+    if !matches!(&spawned, Ok(Some(_))) {
+        remove_own_proxy_launch_config(&args);
+    }
+    let Some((control_listener, mut agent_child, agent_stdin, agent_stdout, agent_stderr)) =
+        spawned?
+    else {
+        return Ok(());
+    };
     let agent_started_at = std::time::Instant::now();
 
     // Drain stderr so the child cannot block on a full pipe.
@@ -276,10 +312,17 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         });
     }
 
-    let shared = Arc::new(RunnerShared::new(Some((args.session_id.clone(), our_pid))));
+    let mut shared = RunnerShared::new(Some((args.session_id.clone(), our_pid)));
+    shared.transcript_cli_agent = args.transcript_cli_agent.clone();
+    let shared = Arc::new(shared);
 
     // Shared, never split: closing stdin makes an ACP adapter exit.
     let agent_stdin = Arc::new(Mutex::new(agent_stdin));
+    #[cfg(any(test, debug_assertions))]
+    {
+        _ = test_support::managed_runner::OBSERVE_RUNNER
+            .try_with(|observer| observer.send((Arc::clone(&shared), Arc::clone(&agent_stdin))));
+    }
 
     let agent_stdout_task = tokio::spawn(fanout_agent_stdout(
         agent_stdout,
@@ -288,7 +331,6 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         args.session_id.clone(),
     ));
 
-    let shutdown_signal = wait_for_shutdown();
     let session_id = args.session_id.clone();
     let detached_since: Arc<DetachedSince> = Arc::new(AtomicU64::new(now_secs()));
     let (watchdog_tx, mut watchdog_rx) = tokio::sync::oneshot::channel::<WatchdogShutdown>();
@@ -345,75 +387,80 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
 
     let mut preserve_registry = false;
 
-    tokio::select! {
-        status = agent_child.wait() => {
-            let elapsed = agent_started_at.elapsed();
-            match status {
-                Ok(s) if elapsed < FAST_EXIT_THRESHOLD => warn!(
-                    target: "acp.runner",
-                    session = %session_id,
-                    status = ?s,
-                    elapsed_ms = elapsed.as_millis(),
-                    "agent exited within {}s of startup (likely a broken spawn); runner shutting down",
-                    FAST_EXIT_THRESHOLD.as_secs()
-                ),
-                Ok(s) => info!(
-                    target: "acp.runner",
-                    session = %session_id,
-                    status = ?s,
-                    "agent exited; runner shutting down"
-                ),
-                Err(e) => warn!(
-                    target: "acp.runner",
-                    session = %session_id,
-                    "agent wait error: {e}"
-                ),
-            }
-        }
-        _ = shutdown_signal => {
-            info!(
-                target: "acp.runner",
-                session = %session_id,
-                "shutdown signal received; terminating agent"
-            );
-            let _ = agent_child.start_kill();
-            let _ = agent_child.wait().await;
-        }
-        _ = shared.fatal_triggered() => {
-            warn!(
-                target: "acp.runner",
-                session = %session_id,
-                "fatal runner state detected; terminating agent"
-            );
-            let _ = agent_child.start_kill();
-            let _ = agent_child.wait().await;
-        }
-        reason = &mut watchdog_rx => {
-            if let Ok(reason) = reason {
-                // The replacement runner owns the registry and socket now.
-                if matches!(reason, WatchdogShutdown::Superseded) {
-                    preserve_registry = true;
+    {
+        let lifetime = async {
+            tokio::select! {
+                (status, elapsed) = async {
+                    let status = agent_child.wait().await;
+                    let elapsed = agent_started_at.elapsed();
+                    shared.wait_native_delivery().await;
+                    (status, elapsed)
+                } => {
+                    match status {
+                        Ok(s) if elapsed < FAST_EXIT_THRESHOLD => warn!(
+                            target: "acp.runner",
+                            session = %session_id,
+                            status = ?s,
+                            elapsed_ms = elapsed.as_millis(),
+                            "agent exited within {}s of startup (likely a broken spawn); runner shutting down",
+                            FAST_EXIT_THRESHOLD.as_secs()
+                        ),
+                        Ok(s) => info!(
+                            target: "acp.runner",
+                            session = %session_id,
+                            status = ?s,
+                            "agent exited; runner shutting down"
+                        ),
+                        Err(e) => warn!(
+                            target: "acp.runner",
+                            session = %session_id,
+                            "agent wait error: {e}"
+                        ),
+                    }
                 }
-                self_terminate_agent_tree(reason, &record, &mut agent_child).await;
+                _ = shutdown_signal.as_mut() => {
+                    info!(
+                        target: "acp.runner",
+                        session = %session_id,
+                        "shutdown signal received; terminating agent"
+                    );
+                    kill_and_reap_agent(&mut agent_child, &session_id).await;
+                }
+                _ = shared.fatal_triggered() => {
+                    warn!(
+                        target: "acp.runner",
+                        session = %session_id,
+                        "fatal runner state detected; terminating agent"
+                    );
+                    kill_and_reap_agent(&mut agent_child, &session_id).await;
+                }
+                reason = &mut watchdog_rx => {
+                    if let Ok(reason) = reason {
+                        // The replacement runner owns the registry and socket now.
+                        if matches!(reason, WatchdogShutdown::Superseded) {
+                            preserve_registry = true;
+                        }
+                        self_terminate_agent_tree(reason, &record, &mut agent_child).await;
+                    }
+                }
+                terminate_runner = accept_loop => {
+                    debug_assert!(terminate_runner);
+                    // The daemon may already have spawned a replacement; never unlink it.
+                    preserve_registry = true;
+                    kill_and_reap_agent(&mut agent_child, &session_id).await;
+                }
             }
-        }
-        terminate_runner = accept_loop => {
-            debug_assert!(terminate_runner);
-            // The daemon may already have spawned a replacement; never unlink it.
-            preserve_registry = true;
-            let _ = agent_child.start_kill();
-            let _ = agent_child.wait().await;
+        };
+        tokio::pin!(lifetime);
+        tokio::select! {
+            _ = &mut lifetime => {}
+            _ = shared.retire_native_waiters() => lifetime.await,
         }
     }
 
     watchdog_handle.abort();
     agent_stdout_task.abort();
-    // Not covered by the registry retire below when a replacement runner owns the session.
-    if let Some(config) = &args.proxy_launch_config {
-        if let Err(error) = worker_registry::remove_proxy_launch_config(&session_id, config) {
-            warn!(target: "acp.runner", session = %session_id, %error, "failed to remove proxy launch config");
-        }
-    }
+    remove_own_proxy_launch_config(&args);
     let cleanup_record = record.clone();
     let cleanup =
         tokio::task::spawn_blocking(move || worker_registry::cleanup_runtime(&cleanup_record))
@@ -428,6 +475,15 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // A cleanup error must not spare the group, so it is returned only if this process survives.
     crate::process::worker::kill_own_process_group_if_leader(our_pid);
     cleanup
+}
+
+fn remove_own_proxy_launch_config(args: &AcpRunnerArgs) {
+    // Registry retirement may already belong to a replacement runner.
+    if let Some(config) = &args.proxy_launch_config {
+        if let Err(error) = worker_registry::remove_proxy_launch_config(&args.session_id, config) {
+            warn!(target: "acp.runner", session = %args.session_id, %error, "failed to remove proxy launch config");
+        }
+    }
 }
 
 fn should_delete_record(cleanup: &Result<()>, preserve_registry: bool) -> bool {
@@ -456,7 +512,8 @@ async fn run_watchdog(
                 session = %session_id,
                 "detached past retention with no daemon; self-terminating"
             );
-            let _ = tx.send(WatchdogShutdown::DetachedRetentionExpired);
+            // A dropped receiver means the main loop is already shutting down.
+            _ = tx.send(WatchdogShutdown::DetachedRetentionExpired);
             return;
         }
 
@@ -472,7 +529,7 @@ async fn run_watchdog(
                     session = %session_id,
                     "registry record now owned by a different pid; superseded, self-terminating"
                 );
-                let _ = tx.send(WatchdogShutdown::Superseded);
+                _ = tx.send(WatchdogShutdown::Superseded);
                 return;
             }
             RunnerRecordState::Missing => {
@@ -489,11 +546,20 @@ async fn run_watchdog(
                         session = %session_id,
                         "registry record gone; abandoned, self-terminating"
                     );
-                    let _ = tx.send(WatchdogShutdown::RecordMissing);
+                    _ = tx.send(WatchdogShutdown::RecordMissing);
                     return;
                 }
             }
         }
+    }
+}
+
+async fn kill_and_reap_agent(agent_child: &mut Child, session_id: &str) {
+    if let Err(error) = agent_child.start_kill() {
+        warn!(target: "acp.runner", session = %session_id, %error, "agent kill failed");
+    }
+    if let Err(error) = agent_child.wait().await {
+        warn!(target: "acp.runner", session = %session_id, %error, "agent wait failed");
     }
 }
 
@@ -520,9 +586,12 @@ async fn self_terminate_agent_tree(
     if let Some(agent_pid) = agent_child.id() {
         use nix::sys::signal::{kill, Signal};
         use nix::unistd::Pid;
-        let _ = kill(Pid::from_raw(agent_pid as i32), Signal::SIGTERM);
+        _ = kill(Pid::from_raw(agent_pid as i32), Signal::SIGTERM);
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), agent_child.wait()).await;
+    // Only a grace period; native cleanup and the final group kill still run on timeout.
+    if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(2), agent_child.wait()).await {
+        warn!(target: "acp.runner", session = %session_id, %error, "agent wait failed during TERM grace period");
+    }
 
     let cleanup_record = record.clone();
     let cleanup_proven = loop {
@@ -553,34 +622,70 @@ async fn self_terminate_agent_tree(
         warn!(target: "acp.runner", session = %session_id, "settled runner record could not be retired");
     }
     // Kill only the runner's own group after retaining or retiring its evidence.
-    if !crate::process::worker::kill_own_process_group_if_leader(own_pid) {
-        let _ = agent_child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), agent_child.wait()).await;
+    if !crate::process::worker::kill_own_process_group_if_leader(own_pid)
+        && tokio::time::timeout(
+            Duration::from_secs(2),
+            kill_and_reap_agent(agent_child, session_id),
+        )
+        .await
+        .is_err()
+    {
+        warn!(target: "acp.runner", session = %session_id, "timed out reaping the agent after SIGKILL");
     }
 }
 
-fn register_and_spawn_agent(
+async fn register_and_spawn_agent(
     args: &AcpRunnerArgs,
     record: &WorkerRecord,
-) -> Result<(
-    tokio::net::UnixListener,
-    Child,
-    tokio::process::ChildStdin,
-    tokio::process::ChildStdout,
-    Option<tokio::process::ChildStderr>,
-)> {
-    // Stop commits either before registration or after the complete agent birth.
-    let _native_admission = native_registration_guard(args)?;
-    let listener =
-        worker_registry::register_runner(record).context("registering runner ownership")?;
-    match spawn_agent(args) {
-        Ok((child, stdin, stdout, stderr)) => Ok((listener, child, stdin, stdout, stderr)),
-        Err(error) => {
-            if let Err(delete_error) = worker_registry::delete(&args.session_id) {
-                warn!(target: "acp.runner", session = %args.session_id, error = %delete_error, "failed to delete worker record");
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<
+    Option<(
+        tokio::net::UnixListener,
+        Child,
+        tokio::process::ChildStdin,
+        tokio::process::ChildStdout,
+        Option<tokio::process::ChildStderr>,
+    )>,
+> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let registration = async {
+        // Stop commits before registration or after the complete native birth.
+        let _native_admission = native_registration_guard(args)?;
+        let listener = {
+            let registry = worker_registry::registry_lock_until(&record.session_id, deadline)
+                .await
+                .context("waiting for runner ownership admission")?;
+            worker_registry::register_runner(record, &registry)
+                .context("registering runner ownership")?
+        };
+        match spawn_agent(args) {
+            Ok((child, stdin, stdout, stderr)) => {
+                #[cfg(any(test, debug_assertions))]
+                let mut child = child;
+                #[cfg(any(test, debug_assertions))]
+                if let Err(error) =
+                    test_support::managed_runner::observe_native_spawn(args, record, &child)
+                {
+                    child
+                        .kill()
+                        .await
+                        .context("settling owned native after fixture birth observation failure")?;
+                    return Err(error);
+                }
+                Ok((listener, child, stdin, stdout, stderr))
             }
-            Err(error).with_context(|| format!("spawning agent {:?}", args.agent_argv))
+            Err(error) => {
+                if let Err(delete_error) = worker_registry::delete(&args.session_id) {
+                    warn!(target: "acp.runner", session = %args.session_id, error = %delete_error, "failed to delete worker record");
+                }
+                Err(error).with_context(|| format!("spawning agent {:?}", args.agent_argv))
+            }
         }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown => Ok(None),
+        result = registration => result.map(Some),
     }
 }
 
@@ -708,6 +813,7 @@ fn init_runner_logging(session_id: &str) -> Result<()> {
     );
     if let Some(c) = init.controller {
         crate::logging::install_controller(c);
+        crate::logging::log_started();
     }
     if let Some(w) = resolution.warning {
         tracing::warn!(target: "log.runtime", "{}", w);
@@ -717,33 +823,46 @@ fn init_runner_logging(session_id: &str) -> Result<()> {
 
 fn append_log_line(path: &Path, line: &str) {
     use std::io::Write;
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    else {
+    let Ok(mut f) = runner_log_options().open(path) else {
         return;
     };
     let ts =
         crate::time::Timestamp::now().to_rfc3339_opts(crate::time::SecondsFormat::Millis, true);
-    let _ = writeln!(f, "[{ts}] {line}");
+    _ = writeln!(f, "[{ts}] {line}");
 }
 
 fn open_log_file(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let file = runner_log_options()
         .open(path)
         .with_context(|| format!("opening runner log {}", path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "setting owner-only permissions on runner log {}",
+                    path.display()
+                )
+            })?;
     }
+    #[cfg(not(unix))]
+    drop(file);
     Ok(())
+}
+
+fn runner_log_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options
 }
 
 #[cfg(test)]
@@ -767,9 +886,10 @@ mod tests {
         let marker = project.path().join("agent-born");
         let mut row = Instance::new("native registration", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Running;
         row.lifecycle_generation = 5;
+        row.acp_session_id = Some("registration-native".into());
         let storage = Storage::new_unwatched("default").unwrap();
         storage
             .update(|rows, _| {
@@ -777,6 +897,8 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        let producer = uuid::Uuid::new_v4();
+        let attempt = super::test_support::arm_selected(&storage, &row.id, producer, None);
         let mut args = AcpRunnerArgs {
             socket: worker_registry::socket_path_for(&row.id).unwrap(),
             session_id: row.id.clone(),
@@ -786,10 +908,13 @@ mod tests {
             model: None,
             additional_dirs: Vec::new(),
             provider_env_keys: Vec::new(),
-            stored_acp_session_id: None,
+            stored_acp_session_id: row.acp_session_id.clone(),
             source_profile: "default".into(),
             generation: 97,
             lifecycle_generation: Some(5),
+            establishment_attempt: attempt.id,
+            establishment_producer: producer,
+            transcript_cli_agent: None,
             systemd_scope: None,
             prime_runtime: None,
             proxy: None,
@@ -798,7 +923,11 @@ mod tests {
             execution: None,
             proxy_launch_config: None,
             adapter_version_dir: None,
-            agent_argv: vec!["sh".into(), "-c".into(), "printf born > agent-born".into()],
+            agent_argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "printf '%s\\n' \"$$\" >> agent-born".into(),
+            ],
         };
         let record = WorkerRecord::new(
             row.id.clone(),
@@ -810,19 +939,24 @@ mod tests {
             None,
             Vec::new(),
             Vec::new(),
-            None,
+            row.acp_session_id.clone(),
             Some("default".into()),
         )
         .with_generation(args.generation);
         storage
             .update(|rows, _| {
                 rows[0].lifecycle_generation = 6;
+                rows[0].rebase_acp_generation(&storage)?;
                 rows[0].status = Status::Stopped;
                 rows[0].mark_idle_dormant();
                 Ok(())
             })
             .unwrap();
-        assert!(register_and_spawn_agent(&args, &record).is_err());
+        assert!(
+            register_and_spawn_agent(&args, &record, std::future::pending())
+                .await
+                .is_err()
+        );
         assert!(!marker.exists());
         assert!(worker_registry::load(&row.id).unwrap().is_none());
         assert!(!crate::process::worker::control_socket_sibling(&args.socket).exists());
@@ -831,26 +965,225 @@ mod tests {
         storage
             .update(|rows, _| {
                 rows[0].lifecycle_generation = 7;
+                rows[0].rebase_acp_generation(&storage)?;
                 rows[0].status = Status::Idle;
                 rows[0].idle_dormant_since = None;
                 Ok(())
             })
             .unwrap();
-        assert!(register_and_spawn_agent(&args, &record).is_err());
+        assert!(
+            register_and_spawn_agent(&args, &record, std::future::pending())
+                .await
+                .is_err()
+        );
         assert!(!marker.exists());
         args.lifecycle_generation = Some(7);
+        let current = storage
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|stored| stored.id == row.id)
+            .unwrap();
+        let recovery = crate::acp::establishment::EstablishmentRecovery {
+            expected: crate::acp::establishment::EstablishmentExpected::capture(&current, &storage)
+                .unwrap(),
+            action: crate::acp::establishment::EstablishmentRecoveryAction::Same,
+        };
+        let producer = uuid::Uuid::new_v4();
+        let current_attempt =
+            super::test_support::arm_selected(&storage, &row.id, producer, Some(&recovery));
+        args.establishment_attempt = current_attempt.id;
+        args.establishment_producer = producer;
         let stop_path = worker_registry::workers_dir()
             .unwrap()
             .join(format!("{}.stop", row.id));
         std::fs::write(&stop_path, b"undecodable stop intent").unwrap();
-        assert!(register_and_spawn_agent(&args, &record).is_err());
+        assert!(
+            register_and_spawn_agent(&args, &record, std::future::pending())
+                .await
+                .is_err()
+        );
         assert!(!marker.exists());
-        std::fs::remove_file(stop_path).unwrap();
+        std::fs::remove_file(&stop_path).unwrap();
+        let record_path = worker_registry::record_path(&row.id).unwrap();
+        let control_path = crate::process::worker::control_socket_sibling(&args.socket);
+        let unpublished = || {
+            assert!(!marker.exists());
+            assert!(!record_path.exists());
+            assert!(!control_path.exists());
+        };
 
+        // Every refusal is checked after the same pending operation acquires the entry.
+        for case in [
+            "stop",
+            "replacement",
+            "corrupt_stop",
+            "live_control",
+            "weak_birth",
+        ] {
+            let stop = if case == "stop" {
+                worker_registry::save(&record).unwrap();
+                let stop = worker_registry::request_stop(&record).unwrap();
+                worker_registry::retire_selected(&record).unwrap();
+                Some(stop)
+            } else {
+                None
+            };
+            let mut selected = record.clone();
+            if case == "weak_birth" {
+                selected.runner_identity = None;
+            }
+            let holder = worker_registry::acquire_registry_lock(&row.id).unwrap();
+            let startup = register_and_spawn_agent(&args, &selected, std::future::pending());
+            tokio::pin!(startup);
+            assert!(
+                matches!(
+                    futures_util::poll!(startup.as_mut()),
+                    std::task::Poll::Pending
+                ),
+                "{case}"
+            );
+            unpublished();
+            assert!(storage
+                .try_acquire_instance_lifecycle_lock(&row.id)
+                .unwrap()
+                .is_none());
+            drop(holder);
+            let replacement = record.clone().with_generation(record.generation + 1);
+            if case == "replacement" {
+                worker_registry::save(&replacement).unwrap();
+            } else if case == "corrupt_stop" {
+                std::fs::write(&stop_path, b"undecodable stop intent").unwrap();
+            }
+            let listener = (case == "live_control")
+                .then(|| tokio::net::UnixListener::bind(&control_path).unwrap());
+            let outcome = tokio::time::timeout(Duration::from_secs(5), startup.as_mut())
+                .await
+                .expect("registration refusal remains bounded");
+            assert!(outcome.is_err(), "{case} must refuse native birth");
+            assert!(!marker.exists(), "{case}");
+            assert!(storage
+                .try_acquire_instance_lifecycle_lock(&row.id)
+                .unwrap()
+                .is_some());
+            if case == "replacement" {
+                let current = worker_registry::load_strict(&row.id).unwrap().unwrap();
+                assert_eq!(
+                    serde_json::to_value(&current).unwrap(),
+                    serde_json::to_value(&replacement).unwrap()
+                );
+                worker_registry::retire_selected(&replacement).unwrap();
+            } else {
+                assert!(!record_path.exists(), "{case}");
+            }
+            if let Some(stop) = stop {
+                assert_eq!(
+                    worker_registry::stop_intent(&row.id).unwrap(),
+                    Some(stop.clone())
+                );
+                worker_registry::admit_resume(
+                    &row.id,
+                    worker_registry::ResumeAuthority::Explicit,
+                    &Some(stop),
+                )
+                .unwrap();
+            } else if case == "corrupt_stop" {
+                assert_eq!(
+                    std::fs::read(&stop_path).unwrap(),
+                    b"undecodable stop intent"
+                );
+                std::fs::remove_file(&stop_path).unwrap();
+            }
+            if listener.is_some() {
+                assert_eq!(
+                    crate::process::worker::peer_pid_from_socket(&control_path),
+                    Some(std::process::id())
+                );
+                drop(listener);
+                std::fs::remove_file(&control_path).unwrap();
+            }
+            unpublished();
+        }
+
+        for case in ["expiry", "cancel", "drop"] {
+            let holder = worker_registry::acquire_registry_lock(&row.id).unwrap();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            {
+                let startup = register_and_spawn_agent(&args, &record, shutdown.cancelled());
+                tokio::pin!(startup);
+                assert!(
+                    matches!(
+                        futures_util::poll!(startup.as_mut()),
+                        std::task::Poll::Pending
+                    ),
+                    "{case}"
+                );
+                unpublished();
+                assert!(storage
+                    .try_acquire_instance_lifecycle_lock(&row.id)
+                    .unwrap()
+                    .is_none());
+                if case == "cancel" {
+                    shutdown.cancel();
+                    assert!(
+                        tokio::time::timeout(Duration::from_secs(5), startup.as_mut())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .is_none()
+                    );
+                } else if case == "expiry" {
+                    let error = tokio::time::timeout(Duration::from_secs(5), startup.as_mut())
+                        .await
+                        .unwrap()
+                        .unwrap_err();
+                    assert!(error.is::<worker_registry::RegistryBusy>(), "{error:#}");
+                }
+            }
+            // No registration task remains to mutate after the holder releases.
+            assert!(storage
+                .try_acquire_instance_lifecycle_lock(&row.id)
+                .unwrap()
+                .is_some());
+            drop(holder);
+            unpublished();
+            drop(
+                worker_registry::try_registry_lock(&row.id)
+                    .unwrap()
+                    .unwrap(),
+            );
+            unpublished();
+        }
+
+        let holder = worker_registry::acquire_registry_lock(&row.id).unwrap();
+        let startup = register_and_spawn_agent(&args, &record, std::future::pending());
+        tokio::pin!(startup);
+        assert!(matches!(
+            futures_util::poll!(startup.as_mut()),
+            std::task::Poll::Pending
+        ));
+        unpublished();
+        assert!(storage
+            .try_acquire_instance_lifecycle_lock(&row.id)
+            .unwrap()
+            .is_none());
+        drop(holder);
         let (listener, mut child, stdin, stdout, stderr) =
-            register_and_spawn_agent(&args, &record).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), startup.as_mut())
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("same original registration completes");
+        let native_pid = child.id().unwrap();
         assert!(child.wait().await.unwrap().success());
-        assert_eq!(std::fs::read(marker).unwrap(), b"born");
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            format!("{native_pid}\n")
+        );
+        let published = worker_registry::load_strict(&row.id).unwrap().unwrap();
+        assert_eq!(published.pid, record.pid);
+        assert_eq!(published.generation, record.generation);
+        assert_eq!(published.runner_identity, record.runner_identity);
         drop((listener, stdin, stdout, stderr));
         worker_registry::retire_selected(&record).unwrap();
     }
@@ -883,7 +1216,11 @@ mod tests {
             if case == "untracked-prime" {
                 record.agent_key = "prime-agent".into();
             }
-            let _listener = worker_registry::register_runner(&record).unwrap();
+            let _listener = worker_registry::register_runner(
+                &record,
+                &worker_registry::try_registry_lock(id).unwrap().unwrap(),
+            )
+            .unwrap();
             let mut agent = Command::new("cat")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -944,8 +1281,8 @@ mod tests {
                     break status;
                 }
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    _ = child.kill();
+                    _ = child.wait();
                     panic!("expired runner did not exit");
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
