@@ -19,6 +19,7 @@ public final class AppModel: ObservableObject {
     private let controller: DaemonController?
     private let loginItem: LoginItemControlling
     private let probe = OnboardingProbe()
+    private let tailnetProbe: @Sendable () -> Bool
     private var timer: Timer?
     private var monitoringWindows = 0
     private var didAutoStart = false
@@ -34,8 +35,10 @@ public final class AppModel: ObservableObject {
 
     public init(
         controller: DaemonController? = nil,
-        loginItem: LoginItemControlling = SystemLoginItem()
+        loginItem: LoginItemControlling = SystemLoginItem(),
+        tailnetProbe: @escaping @Sendable () -> Bool = { Tailscale.isUsable() }
     ) {
+        self.tailnetProbe = tailnetProbe
         if let controller {
             self.controller = controller
         } else {
@@ -127,9 +130,9 @@ public final class AppModel: ObservableObject {
     }
 
     public func startDaemon() {
+        let tailnetProbe = tailnetProbe
         perform { controller in
-            let tailnet = Tailscale.isUsable()
-            let status = try controller.start(tailnet: tailnet)
+            let status = try controller.start(tailnetProbe: tailnetProbe)
             return (status, try? controller.version())
         }
     }
@@ -142,9 +145,9 @@ public final class AppModel: ObservableObject {
     }
 
     public func restartDaemon() {
+        let tailnetProbe = tailnetProbe
         perform { controller in
-            let tailnet = Tailscale.isUsable()
-            let status = try controller.restart(tailnet: tailnet)
+            let status = try controller.restart(tailnetProbe: tailnetProbe)
             return (status, try? controller.version())
         }
     }
@@ -194,6 +197,7 @@ public final class AppModel: ObservableObject {
                     self.statusGeneration += 1
                 }
                 if let version { self.version = version }
+                self.probeError = nil
                 if status.running {
                     self.serviceNotice = nil
                 }
