@@ -205,6 +205,12 @@ pub enum SuggestionFixOutcome {
     Notified(bool),
 }
 
+enum ProfileEnqueue {
+    Contended(String),
+    Notified(bool),
+    ProfileMismatch(String),
+}
+
 /// The plugin worker host, owned by the daemon for its lifetime.
 pub struct PluginHost {
     /// Tells this host's workers from those of another Daemon start.
@@ -212,7 +218,7 @@ pub struct PluginHost {
     api: Arc<HostApiState>,
     sandbox: Arc<dyn SandboxBackend>,
     workers_dir: PathBuf,
-    state: Mutex<WorkerTable>,
+    state: Arc<Mutex<WorkerTable>>,
     /// Worker concurrency cap: [`MAX_WORKERS`] outside tests.
     max_workers: usize,
     /// Missing when the automation ledger could not open or in reduced tests.
@@ -246,11 +252,11 @@ impl PluginHost {
             api: Arc::new(api),
             sandbox: Arc::new(NoSandbox),
             workers_dir,
-            state: Mutex::new(WorkerTable {
+            state: Arc::new(Mutex::new(WorkerTable {
                 running: HashMap::new(),
                 crashed: HashSet::new(),
                 next_supervisor_id: 1,
-            }),
+            })),
             max_workers: MAX_WORKERS,
             session_rpc,
             work,
@@ -548,7 +554,7 @@ impl PluginHost {
     pub async fn notify_worker(&self, plugin_id: &str, method: &str, params: Value) -> bool {
         let line = notification_line(method, params);
         let table = self.state.lock().await;
-        self.send_notification(&table, plugin_id, line, false)
+        Self::send_notification(&self.api, &table, plugin_id, line, false)
     }
 
     /// A profile mismatch returns the actual key without touching the worker.
@@ -560,31 +566,52 @@ impl PluginHost {
         profile: &str,
         refresh: bool,
     ) -> Result<Result<bool, String>> {
-        let line = notification_line(method, params);
+        let mut line = notification_line(method, params);
         if !self.api.profile().is_empty() {
             return Ok(if self.api.profile() == profile {
                 let table = self.state.lock().await;
-                Ok(self.send_notification(&table, plugin_id, line, refresh))
+                Ok(Self::send_notification(
+                    &self.api, &table, plugin_id, line, refresh,
+                ))
             } else {
                 Err(self.api.profile().to_owned())
             });
         }
+        let plugin_id: Arc<str> = plugin_id.into();
+        let profile: Arc<str> = profile.into();
         loop {
-            // Resolve after the wait, outside the lock. If the table was taken
-            // during lookup, wait again and discard the sampled Profile.
             drop(self.state.lock().await);
-            let actual = self.resolve_suggestions_profile().await?;
-            if actual != profile {
-                return Ok(Err(actual));
-            }
-            if let Ok(table) = self.state.try_lock() {
-                return Ok(Ok(self.send_notification(&table, plugin_id, line, refresh)));
+            let (api, state, plugin_id, profile) = (
+                self.api.clone(),
+                self.state.clone(),
+                plugin_id.clone(),
+                profile.clone(),
+            );
+            // Sample and try to send without an async handoff or I/O under the lock.
+            // Contention invalidates the sample.
+            match tokio::task::spawn_blocking(move || {
+                let actual = api.suggestions_profile();
+                if actual != *profile {
+                    return ProfileEnqueue::ProfileMismatch(actual);
+                }
+                match state.try_lock() {
+                    Ok(table) => ProfileEnqueue::Notified(Self::send_notification(
+                        &api, &table, &plugin_id, line, refresh,
+                    )),
+                    Err(_) => ProfileEnqueue::Contended(line),
+                }
+            })
+            .await?
+            {
+                ProfileEnqueue::Notified(sent) => return Ok(Ok(sent)),
+                ProfileEnqueue::ProfileMismatch(actual) => return Ok(Err(actual)),
+                ProfileEnqueue::Contended(unsent) => line = unsent,
             }
         }
     }
 
     fn send_notification(
-        &self,
+        api: &HostApiState,
         table: &WorkerTable,
         plugin_id: &str,
         line: String,
@@ -599,11 +626,11 @@ impl PluginHost {
         };
         // Mark before sending, so a report that races the notification clears it.
         if refresh {
-            self.api.mark_refreshing(plugin_id);
+            api.mark_refreshing(plugin_id);
         }
         let notified = tx.send(WorkerInput::Reliable(line)).is_ok();
         if refresh && !notified {
-            self.api.clear_refreshing(plugin_id);
+            api.clear_refreshing(plugin_id);
         }
         notified
     }
@@ -2283,6 +2310,55 @@ mod tests {
                 blocker.await.unwrap();
                 assert!(enqueue.await.unwrap().unwrap());
                 assert!(worker.try_recv().is_ok());
+            });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn suggestion_enqueue_discards_profile_sample_when_worker_table_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", tmp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", tmp.path().to_path_buf()),
+        ]);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                set_suggestions_default("current");
+                let host = dynamic_suggestion_host(tmp.path());
+                let mut worker = host.register_inbound_test_worker("acme.github").await;
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let (release, blocked) = std::sync::mpsc::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    let _ = blocked.recv();
+                });
+                ready.await.unwrap();
+                let mut enqueue = Box::pin(host.enqueue_notification(
+                    "acme.github",
+                    aoe_plugin_api::suggestions::SUGGESTIONS_REFRESH,
+                    json!({}),
+                    "current",
+                    true,
+                ));
+                assert!(futures_util::poll!(enqueue.as_mut()).is_pending());
+                let table = host
+                    .state
+                    .try_lock()
+                    .expect("lookup must not hold the table");
+                // The sentinel runs after the queued lookup, without polling enqueue.
+                let sampled = tokio::task::spawn_blocking(|| {});
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                sampled.await.unwrap();
+                set_suggestions_default("other");
+                drop(table);
+                assert_eq!(enqueue.await.unwrap(), Err("other".into()));
+                assert!(worker.try_recv().is_err());
+                assert!(host.refreshing_suggestions().is_empty());
             });
     }
 

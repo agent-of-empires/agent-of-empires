@@ -544,6 +544,17 @@ async fn assert_profile_conflict(path: &str, refused: axum::response::Response) 
 #[test]
 #[serial_test::serial]
 fn settings_actions_check_the_profile_used_by_blocking_work() {
+    const OTHER_PROVIDER_ERROR: &str = "Repair required for the other profile";
+
+    fn provider(body: &Value) -> &Value {
+        body["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["id"] == PROVIDER)
+            .unwrap()
+    }
+
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -557,8 +568,18 @@ fn settings_actions_check_the_profile_used_by_blocking_work() {
                 assert_eq!(body["profile"], "other");
                 body
             };
+            set_suggestion_test_profile("default");
+            let (status, _, default) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{default}");
+            assert_eq!(default["profile"], "default");
+            assert!(provider(&default).get("error").is_none());
+
             set_suggestion_test_profile("other");
             f.host.with_suggestions_db(|conn, profile| {
+                conn.execute(
+                    "INSERT INTO suggestion_providers (profile, provider_id, error, updated_at) VALUES (?1, ?2, ?3, 1)",
+                    [profile, PROVIDER, OTHER_PROVIDER_ERROR],
+                ).unwrap();
                 conn.execute(
                     "INSERT INTO suggestion_fixes (profile, provider_id, label, method) VALUES (?1, ?2, 'Repair other', 'suggestions.fix.other')",
                     [profile, PROVIDER],
@@ -641,6 +662,7 @@ fn settings_actions_check_the_profile_used_by_blocking_work() {
             ).await.unwrap();
             assert_eq!(status, StatusCode::OK);
             assert_eq!(raced["profile"], "other");
+            assert_eq!(provider(&raced)["error"], OTHER_PROVIDER_ERROR);
             assert_eq!(raced["providers"], before["providers"]);
             let after = snapshot().await;
             assert_eq!(after["prefs"], before["prefs"]);
@@ -671,14 +693,8 @@ fn settings_actions_check_the_profile_used_by_blocking_work() {
                     "show_source_ref": false, "provider_order": order,
                 })
             );
-            let provider = after["providers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|provider| provider["id"] == PROVIDER)
-                .unwrap();
-            assert_eq!(provider["enabled"], true);
-            assert_eq!(provider["sources"][0]["enabled"], false);
+            assert_eq!(provider(&after)["enabled"], true);
+            assert_eq!(provider(&after)["sources"][0]["enabled"], false);
         });
 }
 
