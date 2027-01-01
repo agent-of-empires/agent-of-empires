@@ -2274,10 +2274,14 @@ fn toast_new_switch_failure(
     let Some(newest) = &state.transcript.config_option_switch_failed else {
         return;
     };
-    let same = |p: &ConfigOptionSwitchFailure| {
-        (&p.config_id, &p.value, &p.reason) == (&newest.config_id, &newest.value, &newest.reason)
+    // Older failures that a reconnect brings are new here too.
+    let shown = |f: &ConfigOptionSwitchFailure| {
+        let same = |p: &ConfigOptionSwitchFailure| {
+            (&p.config_id, &p.value, &p.reason) == (&f.config_id, &f.value, &f.reason)
+        };
+        prior.iter().flat_map(|p| p.open()).any(same)
     };
-    if prior.iter().flat_map(|p| p.open()).any(same) {
+    if newest.open().all(shown) {
         return;
     }
     let labels = |failure: &ConfigOptionSwitchFailure| {
@@ -3865,18 +3869,19 @@ mod tests {
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 3)).await;
         assert!(state.toast.is_none(), "the same failure is not re-toasted");
 
-        let refused = |option: &str, earlier| ConfigOptionSwitchFailure {
-            config_id: option.into(),
+        // One that came before it while disconnected is still new.
+        let missed = ConfigOptionSwitchFailure {
+            config_id: "model".into(),
             value: "new".into(),
             reason: "not offered".into(),
-            earlier,
+            earlier: Vec::new(),
         };
-        acp.config_option_switch_failed = Some(refused("effort", vec![refused("model", vec![])]));
+        acp.config_option_switch_failed.as_mut().unwrap().earlier = vec![missed];
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 4)).await;
         let text = state.toast.take().expect("rejections toasted").text;
         let (names, _) = text.split_once(" could").unwrap();
         assert!(
-            names.contains("model") && names.contains("effort"),
+            names.contains("model") && names.contains("Ultracode"),
             "{text}"
         );
     }

@@ -2017,6 +2017,8 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
         ("reply", true, new, high, Some(refused), Some(refused)),
         ("update before", true, new, high, Some(refused), Some(refused)),
         ("update after", true, new, high, Some(refused), Some(refused)),
+        ("update after none", true, new, high, Some(refused), Some(refused)),
+        ("reply after update", true, new, high, Some(refused), Some(refused)),
         ("reply", false, new, high, Some("no effort setting"), None),
         ("reply", false, new, Some("default"), None, None),
         ("reply", false, None, high, None, None),
@@ -2025,7 +2027,8 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
     crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             for (place, refuse, model, picked, effort_notice, model_notice) in cases {
-                let (in_update, late) = (place != "reply", place == "update after");
+                let (in_update, late) = (place != "reply", place.starts_with("update after"));
+                let early = in_update && !late;
                 let directory = scope.tempdir();
                 let (opened, mut open) = mpsc::unbounded_channel();
                 let (mut config, peer) =
@@ -2063,6 +2066,10 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                 }
                 let notify = async || {
                     let mut options = start_options();
+                    if early {
+                        // History has the picked model, but the agent runs with another.
+                        options[0]["currentValue"] = "new".into();
+                    }
                     let mut mode = options[0].clone();
                     mode["id"] = "mode".into();
                     mode["category"] = "mode".into();
@@ -2084,7 +2091,12 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                         if !late {
                             notify().await;
                         }
-                        let result = serde_json::json!({"sessionId":"s-effort"});
+                        let mut result = serde_json::json!({"sessionId":"s-effort"});
+                        match place {
+                            "update after none" => result["configOptions"] = serde_json::json!([]),
+                            "reply after update" => result["configOptions"] = start_options(),
+                            _ => {}
+                        }
                         peer.send(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
                             .await;
                     }
@@ -2095,7 +2107,7 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                     notify().await;
                     while !matches!(
                         client.next_event().await.expect("the update"),
-                        Event::ConfigOptionsUpdated { .. }
+                        Event::ConfigOptionsUpdated { options } if !options.is_empty()
                     ) {}
                     assert!(release.release());
                 }
@@ -2115,17 +2127,19 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                     let shown = notices.get(option);
                     let as_expected = shown.is_some() == expected.is_some()
                         && shown.is_none_or(|reason| reason.contains(expected.unwrap()));
-                    assert!(as_expected, "{option}: {expected:?}, got {shown:?}");
+                    assert!(as_expected, "{place} {option}: {expected:?}, got {shown:?}");
                 }
                 if in_update {
-                    // What the agent runs with is shown. Its mode isn't touched, and only an
-                    // update after the reply decides what is shown of it.
+                    // Only what the agent said with the reply or later is shown as current.
                     let service = &client.app_state().session_service;
                     let fold = service.fold_control_state(&client.id).await.unwrap();
-                    let current = |id| fold.config_options.iter().find(|option| option.id == id);
-                    assert_eq!(current("effort").unwrap().current_value, "low");
-                    assert_eq!(current("model").unwrap().current_value, "old");
-                    assert_eq!(current("mode").is_some(), late);
+                    let shown = fold.config_options.iter().map(|o| o.current_value.as_str());
+                    let expected: &[&str] = match place {
+                        "update before" => &[],
+                        "reply after update" => &["old", "low"],
+                        _ => &["old", "low", "old"],
+                    };
+                    assert_eq!(shown.collect::<Vec<_>>(), expected, "{place}");
                     let methods = peer.requests();
                     let sets = methods.iter().filter(|m| m.contains("set_config_option"));
                     assert_eq!(sets.count(), 2);

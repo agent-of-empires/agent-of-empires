@@ -273,6 +273,11 @@ async fn keep_for_next_worker(
     selector: PersistedSelector,
     req: &SetConfigOptionRequest,
 ) -> Response {
+    // A start reads a blank one as no pick.
+    if req.value.is_empty() {
+        let text = "This choice is empty, so a start can't use it. It wasn't saved. Pick another.";
+        return (StatusCode::BAD_REQUEST, text).into_response();
+    }
     if selector == PersistedSelector::Model {
         // No agent could be started with it.
         if req.value.contains('\0') {
@@ -328,7 +333,7 @@ pub async fn acp_set_config_option(
     if let Some(resp) = cityhall_block(&state) {
         return resp;
     }
-    let Json(req) = match req {
+    let Json(mut req) = match req {
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
@@ -366,6 +371,11 @@ pub async fn acp_set_config_option(
             None => None,
         }
     };
+    let kept = selector.filter(|selector| *selector != PersistedSelector::Mode);
+    if kept.is_some() {
+        // A start trims the stored pick too.
+        req.value = req.value.trim().to_string();
+    }
     // The adapter rejects a bad effort only after the pick is stored, so an
     // unknown value must not get that far. No cached choices means accept.
     if selector == Some(PersistedSelector::ThoughtLevel) {
@@ -397,7 +407,6 @@ pub async fn acp_set_config_option(
         )
     };
     let mut sent = send().await;
-    let kept = selector.filter(|selector| *selector != PersistedSelector::Mode);
     let no_worker = matches!(sent, Err(SupervisorError::UnknownSession(_)));
     if let (Some(selector), true) = (kept, no_worker) {
         // A start reads the stored picks under this lock.
@@ -822,8 +831,12 @@ mod tests {
         let state = stopped_session("claude", vec![model]).await;
         let id = state.instances.read().await[0].id.clone();
         refuse_a_retry(&state, &id).await;
-        assert_eq!(pick(&state, "model", "a\0b").await, StatusCode::BAD_REQUEST);
-        assert_eq!(pick(&state, "model", "other").await, StatusCode::ACCEPTED);
+        for value in ["a\0b", "  "] {
+            assert_eq!(pick(&state, "model", value).await, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(pick(&state, "model", " other ").await, StatusCode::ACCEPTED);
+        let row = support::load_instances_from_disk_for_test("default").remove(0);
+        assert_eq!(row.agent_model.as_deref(), Some("other"));
         // The refused Retry can still be taken up after the pick.
         let next = RetryStartingGuard::prepare(&state, &id, RetryOrigin::Error).await;
         assert!(next.is_some());

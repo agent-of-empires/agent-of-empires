@@ -9,7 +9,7 @@ use crate::acp::state::{Event, StartupErrorDetail, UNKNOWN_EFFORT_ID};
 use agent_client_protocol::v1::schema::{
     ForkSessionRequest, ForkSessionResponse, InitializeResponse, LoadSessionRequest,
     LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, SessionConfigId,
-    SessionConfigOptionCategory, SessionId,
+    SessionId,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::Agent;
@@ -639,20 +639,18 @@ impl Session {
             Err(error) => Err(error),
         };
         let id = self.finish_establishment(result, failure).await?;
-        // The updates before the reply, all handled by now, can have the options that it lacks.
+        // A current update is newer than the reply. One before it only says which options exist,
+        // and only where the reply doesn't.
         let notified = self.shared.take_notified_options(&id);
-        if let (false, Some(notified)) = (offered, notified) {
-            // The reply decides about the mode.
-            let mode = Some(SessionConfigOptionCategory::Mode);
-            let mut options = notified.options;
-            options.retain(|option| option.category != mode);
-            let modes = self.channels.available_mode_ids.take();
-            self.channels = SessionChannels::new(None, Some(&options));
-            self.channels.available_mode_ids = modes;
-            // An update before the reply is history only, so a saved pick would still show.
-            if let (false, Some(event)) = (notified.current, config_options_event(Some(options))) {
-                self.emit_current(event).await;
+        if let Some(notified) = notified.filter(|update| update.current || !offered) {
+            let mut channels = SessionChannels::new(None, Some(&notified.options));
+            if !notified.current {
+                channels.forget_values();
             }
+            // The reply decides about the mode.
+            channels.available_mode_ids = self.channels.available_mode_ids.take();
+            channels.mode_config_option_id = self.channels.mode_config_option_id.take();
+            self.channels = channels;
         }
         if matches!(attempt.target, EstablishmentTarget::New) {
             if let (Some(mode), Some(option)) = (
@@ -888,16 +886,6 @@ impl Session {
             reason,
             ConfigOptionDispatchPurpose::Generic,
         );
-        self.emit_in(event, scope).await;
-    }
-
-    async fn emit_current(&self, event: Event) {
-        let control = self.control.as_ref();
-        let scope = control.and_then(|control| control.original_request_context());
-        self.emit_in(event, scope).await;
-    }
-
-    async fn emit_in(&self, event: Event, scope: Option<NativeRequestContext>) {
         let sender = if self.control.is_some() {
             self.shared.event_tx.with_context(scope.map(Arc::new))
         } else {
