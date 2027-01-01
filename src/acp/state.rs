@@ -716,6 +716,10 @@ fn deserialize_optional_receipt<'de, D: serde::Deserializer<'de>>(
 pub struct NativeEventContext([u8; 32]);
 
 impl NativeEventContext {
+    pub(crate) const fn retained_marker() -> Self {
+        Self([0; 32])
+    }
+
     pub fn capture(
         row: &crate::session::Instance,
         storage: &crate::session::Storage,

@@ -86,7 +86,8 @@ impl EventStore {
             prompt_observation: None,
             output_uncertainty: None,
             clear_after_seq: None,
-            native_autonomous: None,
+            native_autonomous: false,
+            connection_unavailable: false,
         };
         let bytes = match found {
             Some((rowid, seq, created_at, scope, qualification)) => {
@@ -99,7 +100,7 @@ impl EventStore {
                 meta.prompt_observation = metadata.prompt_observation;
                 meta.output_uncertainty = metadata.output_uncertainty;
                 meta.clear_after_seq = metadata.clear_after_seq;
-                meta.native_autonomous = metadata.native_autonomous;
+                meta.native_autonomous = metadata.native_autonomous.is_some();
                 meta.seq = Some(u64::try_from(seq)?);
                 meta.recorded_at = crate::time::Timestamp::from_millis(created_at);
                 let blob =
@@ -134,6 +135,8 @@ impl EventStore {
                 } else {
                     meta.ends_import =
                         !meta.invalid && matches_header(&source, &["AcpSessionAssigned"])?;
+                    meta.connection_unavailable =
+                        !meta.invalid && matches_header(&source, &["AcpConnectionUnavailable"])?;
                     if query.offset != 0 {
                         return Ok(RetainedSourceRead::InvalidCursor);
                     }

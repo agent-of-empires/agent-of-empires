@@ -9,6 +9,12 @@ use uuid::Uuid;
 #[serde(transparent)]
 pub struct AttemptId(Uuid);
 
+impl AttemptId {
+    pub(crate) const fn retained_marker() -> Self {
+        Self(Uuid::nil())
+    }
+}
+
 impl std::fmt::Display for AttemptId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(formatter)

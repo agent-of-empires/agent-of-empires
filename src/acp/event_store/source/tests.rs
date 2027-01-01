@@ -2,6 +2,34 @@ use super::*;
 use crate::acp::state::{Event, WorkflowLaunch};
 
 #[test]
+fn retained_source_marks_connection_unavailable_without_payload() {
+    let store = EventStore::open(std::path::Path::new(""), 0, Default::default()).unwrap();
+    let event = Event::AcpConnectionUnavailable {
+        source: crate::acp::state::AcpConnectionSource::Native,
+        cause: crate::acp::state::AcpConnectionCause::StdoutEof,
+        phase: crate::acp::state::AcpConnectionPhase::Established,
+        native_subject: None,
+    };
+    store
+        .record(
+            "connection",
+            1,
+            &event,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
+        .unwrap();
+    let RetainedSourceRead::Block { meta, bytes } = store
+        .retained_source("connection", &RetainedSourceQuery::default())
+        .unwrap()
+    else {
+        panic!("connection unavailable marker expected");
+    };
+    assert!(meta.omitted);
+    assert!(meta.connection_unavailable);
+    assert_eq!((meta.total_bytes, bytes.len()), (0, 0));
+}
+
+#[test]
 fn retained_source_reads_the_written_private_database() {
     for name in [":memory:", ""] {
         let store = EventStore::open(std::path::Path::new(name), 0, Default::default()).unwrap();

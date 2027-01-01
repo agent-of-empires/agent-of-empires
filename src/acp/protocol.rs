@@ -513,8 +513,10 @@ pub struct RetainedSourceMeta {
     pub output_uncertainty: Option<AcpPromptWindowId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clear_after_seq: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_autonomous: Option<Arc<crate::acp::event_sender::NativeAutonomousMetadata>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_autonomous: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connection_unavailable: bool,
 }
 
 /// `GET /api/sessions/{id}/acp/files` response.

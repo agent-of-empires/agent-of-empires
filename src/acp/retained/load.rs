@@ -78,7 +78,9 @@ pub fn read(
         let metadata = retained_metadata(&meta);
         if meta.omitted {
             body(response, &mut io::sink(), 0, runtime, cancellation)?;
-            let event = if meta.ends_import {
+            let event = if meta.connection_unavailable {
+                View::AcpConnectionUnavailable
+            } else if meta.ends_import {
                 View::AcpSessionAssigned
             } else {
                 View::Other
@@ -195,7 +197,9 @@ fn retained_metadata(meta: &RetainedSourceMeta) -> crate::acp::event_sender::Eve
         prompt_observation: meta.prompt_observation,
         output_uncertainty: meta.output_uncertainty,
         clear_after_seq: meta.clear_after_seq,
-        native_autonomous: meta.native_autonomous.clone(),
+        native_autonomous: meta.native_autonomous.then(|| {
+            Arc::new(crate::acp::event_sender::NativeAutonomousMetadata::retained_marker())
+        }),
         ..EventMetadata::history()
     }
 }
@@ -284,32 +288,9 @@ fn cancelled() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::control_protocol::{NativeAutonomousPhase, NativeAutonomousSource};
-    use crate::acp::event_sender::{NativeAutonomousIdentity, NativeAutonomousMetadata};
-    use crate::acp::state::NativeEventOrigin;
-    use std::sync::Arc;
 
     #[test]
     fn retained_metadata_carries_native_autonomous() {
-        let origin = NativeEventOrigin {
-            context: serde_json::from_value(serde_json::json!(vec![0u8; 32])).unwrap(),
-            generation: 1,
-            attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::nil())).unwrap(),
-            producer: uuid::Uuid::nil(),
-            owner: None,
-        };
-        let autonomous = Arc::new(NativeAutonomousMetadata {
-            identity: Arc::new(NativeAutonomousIdentity {
-                origin,
-                root_session_id: "root".into(),
-                run_id: uuid::Uuid::nil(),
-                ordinal: 1,
-                source: NativeAutonomousSource::QueuedMessage,
-            }),
-            phase: NativeAutonomousPhase::Started,
-            stop_reason: None,
-            qualified: true,
-        });
         let meta = RetainedSourceMeta {
             history_identity: "identity".into(),
             highest_seq: 1,
@@ -326,9 +307,10 @@ mod tests {
             prompt_observation: None,
             output_uncertainty: None,
             clear_after_seq: None,
-            native_autonomous: Some(Arc::clone(&autonomous)),
+            native_autonomous: true,
+            connection_unavailable: false,
         };
         let metadata = retained_metadata(&meta);
-        assert_eq!(metadata.native_autonomous, Some(autonomous));
+        assert!(metadata.native_autonomous.is_some());
     }
 }
