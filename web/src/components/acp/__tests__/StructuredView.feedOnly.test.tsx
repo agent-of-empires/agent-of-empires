@@ -427,8 +427,12 @@ describe("StructuredView Retry recovery", () => {
     "uncertain",
     "newer-refusal",
     "unknown-then-newer",
+    "refused-after-rows",
+    "refused-after-pin",
+    "refused-without-running",
+    "refused-between-rows",
   ] as const)(
-    "releases only the precise older successful Stop before a later observed transition: %s",
+    "uses an ordered retry transition only after the exact older Stop is accounted for: %s",
     async (order) => {
       const starting = {
         id: "s1",
@@ -518,8 +522,9 @@ describe("StructuredView Retry recovery", () => {
         acknowledge();
         expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
       }
-      await accept(running, 4n);
+      if (order !== "refused-without-running") await accept(running, 4n);
       expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+      if (order === "refused-between-rows") act(() => dashboard.refuseStopAttempt("s1", attempt));
       if (order === "receipt-between-rows") acknowledge();
       if (order === "pin-before-final") {
         act(() => dashboard.applySession({ ...oldStop, title: "Pinned" }));
@@ -545,7 +550,16 @@ describe("StructuredView Retry recovery", () => {
         act(() => dashboard.beginStopAttempt("s1"));
       }
       await accept(stopped, 6n);
-      if (order === "pin-after-final") {
+      if (order.startsWith("refused-")) {
+        if (order !== "refused-between-rows") {
+          expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+          if (order === "refused-after-pin") act(() => dashboard.applySession({ ...stopped, title: "Pinned" }));
+          act(() => dashboard.refuseStopAttempt("s1", attempt));
+          if (order === "refused-after-pin") expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+        }
+        expect(dashboard.stopAttemptsById.s1?.settled?.kind).toBe("refused");
+        await accept(stopped, 6n);
+      } else if (order === "pin-after-final") {
         act(() => dashboard.applySession({ ...oldStop, title: "Pinned" }));
         acknowledge();
         expect(dashboard.observedById.s1).toBeUndefined();
@@ -566,6 +580,9 @@ describe("StructuredView Retry recovery", () => {
         "pin-before-final",
         "pin-after-final",
         "unknown-then-newer",
+        "refused-after-rows",
+        "refused-after-pin",
+        "refused-between-rows",
       ].includes(order);
       if (attributable) {
         expect(screen.queryByTestId("startup-wait-line")).toBeNull();

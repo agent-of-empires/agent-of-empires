@@ -246,36 +246,38 @@ export function useRetryStop(
         priorSettlement: undefined,
         nonStoppedSeen,
       });
-    if (settlement?.kind === "refused") {
-      // A refused older request supplies no Stop evidence. Preserve the existing conservative
-      // transition rule: never borrow a Stopped row observed while it was outstanding.
-      releasePrior(
-        sessionStopped === false ||
-          (sessionStopped === undefined && observed.priorNonStoppedSeen === true && !observed.priorStoppedSeen),
-      );
-      return;
-    }
-    if (settlement?.kind === "superseded") {
-      if (sessionStopped === undefined) {
+    if (settlement) {
+      const witness = observed.priorNonStoppedRow;
+      if (sessionStopped === undefined && (settlement.kind === "superseded" || witness !== undefined)) {
+        // A metadata-only response cannot settle the transition. Wait for a full row.
         if (!observed.priorSettlement) setObserved({ ...observed, priorSettlement: settlement });
         return;
       }
-      const witness = observed.priorNonStoppedRow;
-      const receipt = settlement.receipt;
-      // The old successful Stop cannot own this later transition only when its receipt predates
-      // the accepted non-stopped row and the final row is a different, later Stop generation.
-      const predatesTransition =
+      const orderedTransition =
         witness !== undefined &&
-        receipt.cursor.epoch === runtimeEpoch &&
         witness.cursor.epoch === runtimeEpoch &&
-        receipt.cursor.revision < witness.cursor.revision &&
-        receipt.generation <= witness.generation &&
         stoppedGeneration !== undefined &&
-        stoppedGeneration > receipt.generation &&
         stoppedGeneration >= witness.generation &&
         sessionCursor !== undefined &&
         sessionCursor.epoch === runtimeEpoch &&
         sessionCursor.revision > witness.cursor.revision;
+      if (settlement.kind === "refused") {
+        // The exact refusal excludes the old request. Only the rows can prove a Stop.
+        releasePrior(
+          sessionStopped === false ||
+            orderedTransition ||
+            (sessionStopped === undefined && observed.priorNonStoppedSeen === true && !observed.priorStoppedSeen),
+        );
+        return;
+      }
+      // A successful older Stop may itself own the transition unless its receipt predates it.
+      const receipt = settlement.receipt;
+      const predatesTransition =
+        orderedTransition &&
+        receipt.cursor.epoch === runtimeEpoch &&
+        receipt.cursor.revision < witness.cursor.revision &&
+        receipt.generation <= witness.generation &&
+        stoppedGeneration > receipt.generation;
       releasePrior(sessionStopped === false || predatesTransition);
       return;
     }
