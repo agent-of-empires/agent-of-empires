@@ -73,7 +73,7 @@ describe("paneAgents resumed background reports", () => {
     expect(agent!.record!.error).toBe("current failure");
   });
 
-  it("keeps a current hand-back while running, during a terminal error, and when stopped", () => {
+  it("keeps a current hand-back while running and during a terminal error", () => {
     const read = (over: Partial<SubagentRecord>, rows: ActivityRow[] = [current]) => {
       const [agent] = paneAgents([], [roster(over)], [launch, ...rows]);
       return agent;
@@ -95,17 +95,20 @@ describe("paneAgents resumed background reports", () => {
       result: current.text,
       record: { error: "terminal diagnostic" },
     });
+  });
+
+  it.each([
+    ["live cancellation", "2026-01-01T00:05:00Z"],
+    ["cold snapshot without a cancellation timestamp", undefined],
+  ])("retains the hand-back and uses only the cancellation time from %s", (_label, idle_since) => {
     const stopped: ActivityRow = {
       ...current,
       id: "stopped-launch",
       kind: "tool_stopped",
       subagentReportId: undefined,
     };
-    expect(read({ stop_reason: "cancelled", idle_since: finishedAt }, [current, stopped])).toMatchObject({
-      status: "stopped",
-      result: current.text,
-      endedAt: finishedAt,
-    });
+    const [agent] = paneAgents([], [roster({ stop_reason: "cancelled", idle_since })], [launch, current, stopped]);
+    expect(agent).toMatchObject({ status: "stopped", result: current.text, endedAt: idle_since ?? null });
   });
 
   it("does not reuse the previous completion after cancellation clears its marker", () => {

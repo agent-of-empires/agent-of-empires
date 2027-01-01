@@ -200,7 +200,8 @@ export function fromInline(
   const reportText = report ? extractTaskResult(report) : "";
   let endedAt = settled ? (settled.at ?? lastEnd) : stale ? latest(roster?.idle_since, lastEnd) : undefined;
   if (running) endedAt = undefined;
-  else if (following && status === "stopped") endedAt = roster.idle_since ?? endedAt;
+  // A hand-back can precede cancellation, whose timestamp may be absent after reload.
+  else if (following && status === "stopped") endedAt = roster.idle_since;
   const error = settled?.kind === "tool_error" ? settled.text : undefined;
   return {
     id: tool.id,
