@@ -3133,6 +3133,23 @@ impl Instance {
     }
 }
 
+fn requires_resume_transcript(backend: Option<crate::agents::SessionCaptureBackend>) -> bool {
+    use crate::agents::SessionCaptureBackend::{Omp, Pi};
+    matches!(backend, Some(Pi | Omp))
+}
+
+fn resume_contract_for_agent(
+    agent: &AgentDef<'_>,
+) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
+    (
+        agent.session_support.is_some(),
+        agent
+            .session_support
+            .and_then(|support| support.capture)
+            .map(|capture| capture.backend),
+    )
+}
+
 /// The resume contract a recorded binding answers to: whether its identity
 /// declares resume, and the capture backend that identity names. `plugin_launch`
 /// says a declaration, not the built-in identity, produced the binding.
@@ -3142,21 +3159,16 @@ fn resume_contract(
     own_tool: &str,
     declared: Option<crate::plugin::agent_integration::DeclaredAgent>,
 ) -> (bool, Option<crate::agents::SessionCaptureBackend>) {
-    let contract = |agent: &AgentDef<'_>| {
-        (
-            agent.session_support.is_some(),
-            agent
-                .session_support
-                .and_then(|support| support.capture)
-                .map(|capture| capture.backend),
-        )
-    };
     let builtin = crate::agents::native_definition(&execution.agent);
     // A binding without a store is always a declaration's. One with a store stays with
     // the built-in reader unless a declaration that resumes its own launches made it.
     if execution.agent == own_tool {
         if let Some(answer) = declared
-            .map(|declared| declared.with_definition(contract).unwrap_or((false, None)))
+            .map(|declared| {
+                declared
+                    .with_definition(resume_contract_for_agent)
+                    .unwrap_or((false, None))
+            })
             .filter(|(resumes, _)| {
                 builtin.is_none() || execution.stores.is_empty() || (plugin_launch && *resumes)
             })
@@ -3164,7 +3176,7 @@ fn resume_contract(
             return answer;
         }
     }
-    builtin.map_or((false, None), contract)
+    builtin.map_or((false, None), resume_contract_for_agent)
 }
 
 fn name_refused_selector(agent: &AgentDef<'_>, error: anyhow::Error, word: &str) -> anyhow::Error {
@@ -3695,6 +3707,23 @@ impl Instance {
         resume_contract(execution, plugin_launch, &self.tool, self.declared_agent())
     }
 
+    pub(super) fn resume_requires_transcript(&self, binding: Option<&ConversationBinding>) -> bool {
+        // Guidance must work even when sandbox execution cannot be resolved.
+        let backend =
+            if let Some(execution) = binding.and_then(|binding| binding.execution.as_ref()) {
+                self.binding_resume_contract(execution, self.launch_declaration.is_some())
+                    .1
+            } else if let Some(declared) = self.declared_agent() {
+                declared
+                    .with_definition(resume_contract_for_agent)
+                    .and_then(|(_, backend)| backend)
+            } else {
+                self.status_agent()
+                    .and_then(|agent| resume_contract_for_agent(agent).1)
+            };
+        requires_resume_transcript(backend)
+    }
+
     pub fn asserted_resume_binding(
         &self,
         sid: &str,
@@ -3744,13 +3773,7 @@ impl Instance {
             "The plugin that launches this agent doesn't support resuming in Terminal view, so nothing was linked. To start fresh, run `aoe session set-session-id <session> \"\"`."
         );
         let mut transcript_path = None;
-        if matches!(
-            capture_backend,
-            Some(
-                crate::agents::SessionCaptureBackend::Pi
-                    | crate::agents::SessionCaptureBackend::Omp
-            )
-        ) {
+        if requires_resume_transcript(capture_backend) {
             let file = store.context("recovery requires --store with the exact transcript file")?;
             anyhow::ensure!(
                 file.is_absolute(),
@@ -4905,6 +4928,168 @@ sandbox = "pane_scoped"
         );
         let execution = prepared.execution.expect("the declared launch pins");
         assert_eq!(execution.program.file_name().unwrap(), "omp-next");
+    }
+
+    /// Installs an OMP-backed declaration for `example-helper` in the isolated
+    /// app directory, so the global registry resolves it.
+    fn install_declared_omp_plugin(command: &str) {
+        let manifest = r#"
+id = "acme.capture"
+name = "Capture"
+version = "1.0.0"
+api_version = 21
+[[agent_integrations]]
+tool = "example-helper"
+command = "example-helper"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "unsupported"
+"#
+        .replace(
+            r#"command = "example-helper""#,
+            &format!("command = {command:?}"),
+        );
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.capture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                "acme.capture".into(),
+                crate::session::PluginConfig {
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: Vec::new(),
+                        env_policy: None,
+                        run_files: Default::default(),
+                        takeover_policy: None,
+                        adapter_digests: Default::default(),
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn declared_omp_recovery_binds_its_own_store_transcript() {
+        let temp = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "example-helper",
+            "#!/bin/sh\nexit 0\n",
+        );
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let store = temp.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let header = format!("{}\n", serde_json::json!({"type": "session", "id": sid}));
+        let transcript = store.join("transcript.jsonl");
+        std::fs::write(&transcript, &header).unwrap();
+
+        let mut instance = Instance::new("declared-recovery", project.to_str().unwrap());
+        instance.tool = "example-helper".into();
+        instance.command = format!(
+            "example-helper --session-dir {}",
+            crate::session::environment::shell_escape(store.to_str().unwrap())
+        );
+        install_declared_omp_plugin(&instance.command);
+
+        let binding = instance
+            .asserted_resume_binding(sid, Some(&transcript))
+            .expect("a declared OMP tool accepts a transcript in its own store");
+        assert_eq!(binding.session_id, sid);
+        assert_eq!(
+            binding.transcript_path.as_deref(),
+            Some(transcript.canonicalize().unwrap().as_path())
+        );
+
+        // Only the Pi/OMP branch compares the transcript against the store.
+        let outside = temp.path().join("outside.jsonl");
+        std::fs::write(&outside, &header).unwrap();
+        let error = instance
+            .asserted_resume_binding(sid, Some(&outside))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("outside the configured store"),
+            "{error}"
+        );
+
+        use crate::session::ResumeAttemptPolicy::{
+            Allow, Automatic, ExplicitTerminalStart, HonorAutoResumeSetting,
+        };
+        crate::session::update_config(|config| config.session.auto_resume_on_restart = false)
+            .unwrap();
+        instance.agent_session_id = Some(sid.into());
+        instance.resume_probe_failed_sid = Some(sid.into());
+        for policy in [ExplicitTerminalStart, HonorAutoResumeSetting] {
+            let mut launch = instance.clone();
+            launch.apply_resume_policy(policy).unwrap();
+            assert!(launch.apply_fresh_launch_intent(), "{policy:?}");
+            assert!(launch.conversation_target().is_none());
+        }
+        for policy in [Automatic, Allow] {
+            let refusal = instance.check_resume_attempt(policy).unwrap_err();
+            assert_eq!(
+                refusal
+                    .downcast_ref::<crate::session::ManagedResumeRefused>()
+                    .unwrap()
+                    .0,
+                ManagedResumeCause::PreviousProbeFailed,
+            );
+        }
+
+        // A sandboxed session has no host execution identity to bind a store to.
+        instance.sandbox_info = Some(crate::session::instance::test_helpers::test_sandbox(
+            "declared-recovery",
+            None,
+        ));
+        assert!(instance
+            .asserted_resume_binding(sid, Some(&transcript))
+            .is_err());
+
+        instance.agent_session_id = Some(sid.into());
+        instance.resume_probe_failed_sid = Some(sid.into());
+        for recorded_binding in [None, Some(binding)] {
+            instance.agent_session_binding = recorded_binding;
+            let refusal = instance
+                .check_resume_attempt(crate::session::ResumeAttemptPolicy::Allow)
+                .unwrap_err();
+            let cause = refusal
+                .downcast_ref::<crate::session::ManagedResumeRefused>()
+                .unwrap()
+                .0;
+            assert_eq!(
+                cause,
+                ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
+            );
+            assert!(!cause
+                .message()
+                .contains("set-session-id <session> <native-id>"));
+        }
     }
 
     #[cfg(unix)]
