@@ -1,9 +1,9 @@
 // Stop and start a Session: each shows the new status before the Daemon answers.
 
 import { useCallback, useState } from "react";
-import { startSession, stopSessionWithReceipt } from "../../lib/api";
+import { startSession, stopSessionWithReceipt, type SessionMutation } from "../../lib/api";
 import { toastBus } from "../../lib/toastBus";
-import type { SessionMutation, SessionResponse, SessionStatus } from "../../lib/types";
+import type { SessionResponse, SessionStatus } from "../../lib/types";
 import type { StopRequest } from "../useSessions";
 
 interface Deps {
