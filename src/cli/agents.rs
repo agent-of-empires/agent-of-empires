@@ -109,15 +109,11 @@ fn agents_json() -> Vec<AgentJson> {
         let executable = shell_words::split(agent.command)
             .ok()
             .and_then(|words| {
-                words
-                    .into_iter()
-                    .find(|word| {
-                        !word
-                            .split_once('=')
-                            .is_some_and(|(key, _)| {
-                                crate::session::environment::is_valid_env_key(key)
-                            })
-                    })
+                words.into_iter().find(|word| {
+                    !word
+                        .split_once('=')
+                        .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
+                })
             })
             .unwrap_or_else(|| agent.command.to_string());
         let auth_state = agent
@@ -302,4 +298,3 @@ fn detect(args: &DetectArgs) -> Result<bool> {
     }
     Ok(detection.is_some())
 }
-

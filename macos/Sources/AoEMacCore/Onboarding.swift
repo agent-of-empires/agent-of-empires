@@ -241,7 +241,8 @@ public struct OnboardingProbe: @unchecked Sendable {
             tool: expanded,
             extraDirectories: extraDirectories(),
             pathEnvironment: pathEnvironment,
-            fileExists: { self.fileExists($0) && self.isExecutable($0) }
+            fileExists: { self.fileExists($0) && self.isExecutable($0) },
+            isExecutable: { _ in true }
         )
     }
 
