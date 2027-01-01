@@ -13,6 +13,7 @@ public enum OnboardingAction: Equatable, Sendable {
     case openURL(String)
     case openApplication(String)
     case openAgentSignIn(agent: String, command: String)
+    case restartDaemon
     case retry
 }
 
@@ -225,7 +226,7 @@ public struct OnboardingProbe: @unchecked Sendable {
         return directories
     }
 
-    private func locate(_ tool: String) -> URL? {
+    private func locate(_ tool: String, pathEnvironment override: String? = nil) -> URL? {
         let expanded: String
         if tool.hasPrefix("~/") {
             expanded = homeDirectory.appendingPathComponent(String(tool.dropFirst(2))).path
@@ -240,9 +241,48 @@ public struct OnboardingProbe: @unchecked Sendable {
         return BinaryLocator.locate(
             tool: expanded,
             extraDirectories: extraDirectories(),
-            pathEnvironment: pathEnvironment,
+            pathEnvironment: override ?? pathEnvironment,
             fileExists: { self.fileExists($0) && self.isExecutable($0) },
             isExecutable: { _ in true }
+        )
+    }
+
+    /// Splits leading `KEY=VALUE` words from a declared command.
+    private func splitAssignments(
+        _ words: [String]
+    ) -> (assignments: [(key: String, value: String)], words: [String]) {
+        var assignments: [(key: String, value: String)] = []
+        var index = 0
+        while index < words.count {
+            let parts = words[index].split(
+                separator: "=",
+                maxSplits: 1,
+                omittingEmptySubsequences: false
+            )
+            guard parts.count == 2,
+                  !parts[0].isEmpty,
+                  parts[0].allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else {
+                break
+            }
+            assignments.append((String(parts[0]), String(parts[1])))
+            index += 1
+        }
+        return (assignments, Array(words[index...]))
+    }
+
+    private func declaredWords(_ command: String) -> [String] {
+        command.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    }
+
+    private func declaredPath(_ words: [String]) -> String? {
+        splitAssignments(words).assignments.last(where: { $0.key == "PATH" })?.value
+    }
+
+    /// Resolves an Agent's executable with the declaration's own `PATH`.
+    private func locateExecutable(_ candidate: AgentCandidate) -> URL? {
+        locate(
+            executableName(candidate),
+            pathEnvironment: declaredPath(declaredWords(candidate.command))
         )
     }
 
@@ -315,7 +355,7 @@ public struct OnboardingProbe: @unchecked Sendable {
             )
         }
         let installed = loaded.compactMap { candidate -> (AgentCandidate, URL, AuthVerdict)? in
-            guard let executable = locate(executableName(candidate)) else { return nil }
+            guard let executable = locateExecutable(candidate) else { return nil }
             return (candidate, executable, authVerdict(candidate))
         }
         let signedIn = installed.filter { $0.2 == .signedIn }
@@ -346,7 +386,7 @@ public struct OnboardingProbe: @unchecked Sendable {
                 actionTitle: "Sign in",
                 action: .openAgentSignIn(
                     agent: candidate.displayName,
-                    command: signInCommand(candidate, executable: executable)
+                    command: signInCommand(candidate)
                 )
             )
         }
@@ -397,26 +437,19 @@ public struct OnboardingProbe: @unchecked Sendable {
         return candidate.signInCommand.split(separator: " ").map(String.init)
     }
 
-    private func signInCommand(_ candidate: AgentCandidate, executable: URL) -> String {
-        var prefix: [String] = []
-        var remaining = signInWords(candidate)
-        while let first = remaining.first {
-            let parts = first.split(
-                separator: "=",
-                maxSplits: 1,
-                omittingEmptySubsequences: false
-            )
-            guard parts.count == 2 else { break }
-            let key = String(parts[0])
-            guard !key.isEmpty,
-                  key.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else { break }
-            prefix.append("\(key)=\(shellQuote(String(parts[1])))")
-            remaining.removeFirst()
-        }
+    private func signInCommand(_ candidate: AgentCandidate) -> String {
+        let words = signInWords(candidate)
+        let (assignments, remaining) = splitAssignments(words)
+        let prefix = assignments.map { "\($0.key)=\(shellQuote($0.value))" }
         let name = remaining.first ?? executableName(candidate)
         let args = remaining.dropFirst()
-        let resolved = locate(name) ?? executable
-        var command = prefix + [shellQuote(resolved.path)]
+        let helperPath = declaredPath(words)
+            ?? declaredPath(declaredWords(candidate.command))
+        // Keep the declared helper name when it cannot be resolved: Terminal
+        // then tries its own PATH, and a missing helper never runs the Agent.
+        let commandWord = locate(name, pathEnvironment: helperPath)
+            .map { shellQuote($0.path) } ?? shellQuote(name)
+        var command = prefix + [commandWord]
         command.append(contentsOf: args.map(shellQuote))
         return command.joined(separator: " ")
     }
@@ -524,24 +557,24 @@ public struct OnboardingProbe: @unchecked Sendable {
             )
         }
         if daemonStatus.running {
+            if let routeWarning = daemonStatus.warnings.first(where: {
+                $0.contains("no longer routes to this dashboard")
+            }) {
+                return OnboardingItem(
+                    id: "tailscale",
+                    title: title,
+                    detail: "\(connected) \(routeWarning)",
+                    status: .needsSetup,
+                    actionTitle: "Restart",
+                    action: .restartDaemon
+                )
+            }
             let tailnetURL = daemonStatus.urls.first(where: {
                 $0.label == "tailnet" || $0.label == "tailscale" || $0.url.contains(".ts.net")
             })?.url
             let remoteMode = (daemonStatus.mode ?? "").contains("tailnet")
                 || (daemonStatus.mode ?? "").contains("funnel")
             if let url = tailnetURL ?? (remoteMode ? daemonStatus.phoneURL : nil) {
-                if let routeWarning = daemonStatus.warnings.first(where: {
-                    $0.contains("no longer routes to this dashboard")
-                }) {
-                    return OnboardingItem(
-                        id: "tailscale",
-                        title: title,
-                        detail: "\(connected) \(routeWarning) Press Restart to publish it again.",
-                        status: .needsSetup,
-                        actionTitle: "Check again",
-                        action: .retry
-                    )
-                }
                 return OnboardingItem(
                     id: "tailscale",
                     title: title,
@@ -552,7 +585,7 @@ public struct OnboardingProbe: @unchecked Sendable {
             return OnboardingItem(
                 id: "tailscale",
                 title: title,
-                detail: "\(connected) The Daemon is serving \(daemonStatus.mode ?? "local") mode, so your phone cannot reach it yet. Press Stop, then Start, to run it in tailnet mode.",
+                detail: "\(connected) The Daemon is serving \(daemonStatus.mode ?? "local") mode, so your phone cannot reach it yet. Press Stop, then Start, to run it in tailnet mode. If the login service runs this Daemon, run `aoe service uninstall` first.",
                 status: .needsSetup,
                 actionTitle: "Check again",
                 action: .retry

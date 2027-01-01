@@ -258,6 +258,8 @@ public final class AppModel: ObservableObject {
             if let error = TerminalLauncher.run(command: command) {
                 message = error
             }
+        case .restartDaemon:
+            restartDaemon()
         case .retry:
             refreshOnboarding()
         }

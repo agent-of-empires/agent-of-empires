@@ -20,7 +20,9 @@ enum TerminalLauncher {
                 [.posixPermissions: 0o755],
                 ofItemAtPath: url.path
             )
-            NSWorkspace.shared.open(url)
+            guard NSWorkspace.shared.open(url) else {
+                return "Could not open Terminal. Run this command yourself: \(command)"
+            }
             return nil
         } catch {
             return "Could not open Terminal. Run this command yourself: \(command)"
