@@ -27,7 +27,7 @@ import {
 } from "../lib/fileEditGuard";
 import { isImeComposing } from "../lib/ime";
 import { toastBus } from "../lib/toastBus";
-import { oneAtATime, overlapping } from "../lib/treeChanges";
+import { changedAt, oneAtATime, overlapping } from "../lib/treeChanges";
 import { BUTTON_GHOST_SM, BUTTON_SECONDARY_SM, INPUT } from "../lib/surfaces";
 import { useFilesIndex } from "./acp/useFilesIndex";
 import { Chevron } from "./diff/DiffFileRows";
@@ -114,7 +114,7 @@ function ProjectTree({
 }: Props & { sessionId: string }) {
   const { settings } = useWebSettings();
   const canEdit = settings.fileEditing && !readOnly;
-  const { root, rows, loaded, listedSince, truncated, status, setOpen, reveal, load, refresh, relocate } =
+  const { root, rows, loaded, listedSince, listingAt, truncated, status, setOpen, reveal, load, refresh, relocate } =
     useFileTree(sessionId);
   // Unopened folders are searched through the project index, which skips hidden and ignored files.
   const index = useFilesIndex(sessionId);
@@ -204,7 +204,9 @@ function ProjectTree({
     );
 
   const writable = (path: string) => canEdit && !isGitPath(path);
-  const writableRow = (row: TreeRow) => writable(row.path) && !row.unlisted;
+  // Listed before a change there was answered, a row may show what that change moved away or replaced.
+  const stale = (path: string) => changedAt(sessionId, path).some((at) => (listingAt(parentOf(path)) ?? -1) < at);
+  const writableRow = (row: TreeRow) => writable(row.path) && !row.unlisted && !stale(row.path);
 
   const startCreate = (kind: "file" | "dir", parent: string) => {
     if (parent) reveal(parent);
@@ -257,8 +259,16 @@ function ProjectTree({
     return other !== null;
   };
 
+  // Picked from a row a change has since replaced, as when a dialog stayed open across it.
+  const changedSincePicked = (path: string) => {
+    if (!stale(path)) return false;
+    toastBus.handler?.error(`${path} changed since you picked it. Check it and try again.`);
+    load(parentOf(path));
+    return true;
+  };
+
   const move = async (from: string, to: string) => {
-    if (!writable(from) || from === to || busy(from, to)) return;
+    if (!writable(from) || from === to || busy(from, to) || changedSincePicked(from)) return;
     const edits = unsavedEdits(from);
     if (edits === "saving" || (edits && !window.confirm(`Discard unsaved file changes in ${from}?`))) return;
     const consent = fileEditsConsent(sessionId, from);
@@ -321,7 +331,7 @@ function ProjectTree({
 
   const remove = async (row: TreeRow, asked: FileEditsConsent) => {
     setDeleting(null);
-    if (!writable(row.path) || busy(row.path)) return;
+    if (!writable(row.path) || busy(row.path) || changedSincePicked(row.path)) return;
     // A save may have started, or a draft changed, while the dialog was open.
     const late = unsavedEdits(row.path, asked);
     if (late === "saving" || (late && !window.confirm(`Discard unsaved file changes in ${row.path}?`))) return;

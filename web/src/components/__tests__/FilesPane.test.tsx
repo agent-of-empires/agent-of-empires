@@ -195,6 +195,45 @@ describe("FilesPane", () => {
     expect(await screen.findByRole("button", { name: "docs/new.txt" })).toBeTruthy();
   });
 
+  it("offers no action on a row a finished change has replaced while its folder lists again", async () => {
+    editingOn();
+    let roots = 0;
+    vi.mocked(api.listSessionDir).mockImplementation((_id, path) =>
+      path === "" && ++roots > 1
+        ? new Promise(() => {})
+        : Promise.resolve(
+            listing([
+              { name: "a", kind: "file" },
+              { name: "b", kind: "file" },
+            ]),
+          ),
+    );
+    const second = Promise.withResolvers<{ ok: boolean }>();
+    const move = vi
+      .spyOn(api, "moveSessionEntry")
+      .mockResolvedValueOnce({ ok: true })
+      .mockReturnValueOnce(second.promise);
+    const del = vi.spyOn(api, "deleteSessionEntry").mockResolvedValue({ ok: true });
+    render(<FilesPane sessionId="s39" onOpenFile={vi.fn()} />);
+    const rename = (row: string, to: string) => {
+      fireEvent.keyDown(screen.getByRole("button", { name: row }), { key: "F2" });
+      fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: to } });
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    };
+    await screen.findByRole("button", { name: "a" });
+    // `a → c` is answered while the root's new listing is held, so the old `a` row still shows; then `b → a`.
+    rename("a", "c");
+    await waitFor(() => expect(roots).toBeGreaterThan(1));
+    rename("b", "a");
+    await waitFor(() => expect(move).toHaveBeenCalledTimes(2));
+    fireEvent.keyDown(screen.getByRole("button", { name: "a" }), { key: "Delete" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await act(async () => second.resolve({ ok: true }));
+    fireEvent.keyDown(screen.getByRole("button", { name: "a" }), { key: "Delete" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(del).not.toHaveBeenCalled();
+  });
+
   it("queues a change behind the one before it, and refuses one on what that change moves in or away", async () => {
     editingOn();
     const first = Promise.withResolvers<{ ok: boolean }>();

@@ -221,8 +221,18 @@ export function useFileTree(sessionId: string) {
     [folders],
   );
 
+  /** When the folder's current listing was requested, or null while it has none. */
+  const listingAt = useCallback(
+    (dir: string) => {
+      const folder = folders.get(dir);
+      return typeof folder === "object" ? folder.at : null;
+    },
+    [folders],
+  );
+
   const root = folders.get("");
   return {
+    listingAt,
     /** Some loaded folder lists only its first entries, so the filter may miss a name. */
     truncated: [...folders.values()].some((folder) => typeof folder === "object" && folder.truncated),
     root: root === undefined ? "loading" : typeof root === "object" ? "ready" : root,
