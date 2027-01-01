@@ -260,6 +260,38 @@ while a new one was tested, or changed during a recording) or `speech_busy` (too
 are waiting). Three failures are named only in the body: `not_wav` (`415`),
 `speech_word_refused` (`400`) and `speech_store_failed` (`500`; for My words and suggestions the message names the file).
 
+## Voice
+
+The Daemon stores one GPT-Live connection for realtime voice sessions. The feature is off by
+default: turn on `voice.enabled` in the config (see [Configuration](guides/configuration.md#voice)).
+The provider, model, voice and API key are stored in `voice.json` in the app directory, readable
+by the owner only. No response carries the sign-in and no log line carries the key. Calls are
+not available yet: the SDP exchange and the call WebSocket are stubs.
+
+All routes refuse a read-only Daemon (`read_only`) and CityHall mode (`cityhall_mode`).
+While voice is off, the routes answer `voice_disabled` (`400`), except `DELETE /api/voice`
+and `POST /api/voice/sessions/{id}/end`, which still work so saved credentials can be removed
+and an active session can be ended.
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /api/voice` | `{"configured", "connection"}`. `connection` is `null` or `{"provider", "model", "voice", "signed_in"}`. |
+| `PUT /api/voice` | Body `{"provider": "gptlive", "model"?, "voice"?, "backend"?, "sign_in"?: {"kind": "key", "key"}}`. Without `sign_in`, the saved one is kept while the provider stays `gptlive`. The model is fixed to `gpt-live-1.2` for now; any other value is refused. Default voice: `marin`. The Daemon checks the key and model with OpenAI before saving: `{"connection", "seconds"}`. Needs an elevated session and voice on. |
+| `DELETE /api/voice` | Forgets the connection and ends every active voice session (`204`). Needs an elevated session; works while voice is off. |
+| `POST /api/voice/sessions` | Starts the single voice session for the served profile: `{"session_id", "state"}`. Needs an elevated session. A second start answers `voice_busy` (`429`). The session ends after 5 minutes without activity, when its WebSocket closes, when voice is turned off, or when the connection is forgotten. |
+| `GET /api/voice/sessions` | The served profile's session: `{"session_id", "state"}`, or `{"session_id": null, "state": "idle"}`. |
+| `POST /api/voice/sessions/{id}/sdp` | Stub. Always refuses with `voice_failed` (`502`): voice calls are not available yet. An unknown or stale id answers `404` `voice_session_not_found`. Needs an elevated session. |
+| `POST /api/voice/sessions/{id}/end` | Ends the session (`204`). An unknown or stale id answers `404` `voice_session_not_found`. Needs no elevation; works while voice is off. |
+| `GET /api/voice/sessions/{id}/ws` | Call WebSocket with the `aoe-auth` subprotocol. Refused unless the id is active and voice is on. Only one client can attach at a time; a second attachment answers `voice_busy` (`429`). In this slice it holds the socket and ends the session when it closes or ends; audio relay arrives later. An unknown or stale id answers `404` `voice_session_not_found`. |
+
+Voice failures carry an `AoE-Error-Code`: `voice_disabled` (`400`), `voice_not_configured` (`400`),
+`voice_session_not_found` (`404`), `voice_changed` (`409`, the connection changed while a new one
+was tested, or voice settings changed while a call was starting), `voice_busy` (`429`), and
+`voice_sign_in_refused`, `voice_unreachable`,
+`voice_failed` and `voice_sdp_exchange_failed` (`502`). The later tool features add
+`voice_tool_denied`, `voice_tool_confirmation_required` (`400`), `voice_tool_timeout` (`504`)
+and `voice_tool_rate_limited` (`429`).
+
 ## MCP server login
 
 These endpoints log the Daemon in to an http MCP server that asks for OAuth. An `sse` server, a stdio
@@ -871,6 +903,46 @@ is `200 {"ok": true}` with the mutation receipt headers.
 Nothing is written when a request is refused with a `4xx` status. A `500` or
 `503` can come after the move was written in full or in part, so read the
 Groups again before retrying.
+
+## GET /api/sessions/summary
+
+A read-only summary of live sessions from the same published runtime snapshot as
+`GET /api/sessions`. Archived and trashed sessions are always excluded; there
+are no query parameters. CityHall mode includes only structured sessions, just
+like its sessions list.
+
+```json
+{
+  "statuses": {"Running": 2, "Waiting": 1},
+  "pending_approvals": 1,
+  "last_activity": "2026-12-30T10:00:00+00:00",
+  "last_error": null,
+  "incomplete": false
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `statuses` | Counts by the observed PascalCase status names, such as `Running`, `Waiting` and `Stopped`. A missing key means zero. |
+| `pending_approvals` | Total projected pending approvals, excluding leftover structured requests from stopped workers. Outside CityHall mode, answered terminal approvals remain counted while the provider still reports them and the accepted decision can be retried; this is not strictly a count of unanswered decisions. |
+| `last_activity` | Greatest `last_accessed_at` among the live sessions, as an RFC3339 timestamp or `null` when none has one. Viewing and messaging advance it, including automated plugin messages, but agent output alone does not. It does not prove recent human activity. Timestamps are compared by instant, including their offsets. |
+| `last_error` | Non-null error from the most recently accessed live session that has one, cut to the first 200 Unicode characters without an ellipsis. Sessions without an access timestamp sort before dated sessions; ties keep the first row in canonical order. `null` when no live session has an error. |
+| `incomplete` | `true` when the published runtime health is not healthy. Counts and activity may reflect incomplete data; do not infer deletion or complete absence from them. |
+
+An empty live set returns `{"statuses":{},"pending_approvals":0,"last_activity":null,"last_error":null,"incomplete":false}`
+when runtime health is healthy. Health still determines `incomplete` when empty.
+The response carries `aoe-runtime-epoch` and `aoe-runtime-revision` for its
+snapshot and `Cache-Control: private, no-cache`.
+
+The normal [authentication](#authentication) rules apply, including in
+CityHall mode: use `Authorization: Bearer <token>` on a token-authenticated
+Daemon. A passphrase-gated Daemon also requires its login session and device
+binding; a bearer token does not bypass that wall. Session-scoped MCP and
+plugin credentials do not authenticate this REST endpoint.
+
+CityHall permits `GET /api/sessions/status/ws` for prompt status updates, but a
+slow poll of this summary is still needed: approvals and user activity can
+change without a status move. The WebSocket does not send summary frames.
 
 ## GET /api/sessions
 
@@ -1600,10 +1672,9 @@ The Daemon admits one lot at a time, bounds each `on_launch` hook to 30
 seconds, and returns a receipt with one outcome per selected target. A hook
 timeout fails that target without starting a replacement pane.
 Disconnecting does not cancel the accepted lot. A confirmed restart refers
-to the published launch generation and a live pane. If it started fresh
-after a failed resume, the receipt reports the prior session ID and the
-agent's declared recovery command when available. A session changed before
-admission is skipped.
+to the published launch generation and a live pane. A failed target can report
+a [managed-resume cause](#native-mutation-completion) as its code.
+A session changed before admission is skipped.
 A target refused because its lifecycle is busy has a definite failure, not
 an unconfirmed result. A lost receipt is not evidence that no sessions
 restarted. Inspect the same Daemon and profile before issuing another restart.
@@ -1615,6 +1686,23 @@ again right before. Returns `{"archived": [...], "failed": [...], "automatic": f
 that aren't archived, or not known to be; a session that is gone, or no longer unused, is in neither list.
 `automatic` is true when the Daemon archives unused sessions by itself.
 Read-only and CityHall Daemons refuse with `403`.
+
+## POST /api/acp/prune/plan and /api/acp/prune/apply
+
+Deletes old structured view history on request, behind `aoe acp prune`. Both take
+`{"before_ms"}`, a required integer: milliseconds since the Unix epoch, not in the
+future. Both require `aoe-runtime-epoch` and are only for the Daemon's owner on its local Unix socket. CityHall Daemons
+refuse both. A read-only Daemon answers `plan` and refuses `apply`.
+
+`plan` returns `{events, sessions, store_bytes, unused_bytes}`. `events` is
+approximate and `unused_bytes` is what shrinking the file could give back. `apply`
+deletes the events recorded before `before_ms`, in every profile, then shrinks the
+file. Each session keeps its last two turns and at least its last 1,000 events; a
+session AoE never ran a turn in keeps everything. It returns `{events, sessions,
+bytes_before, bytes_after, result}`, where `result` is `shrunk`, `not_shrunk` or
+`delete_failed`.
+Disconnecting does not cancel it. A lost reply means the result is unknown, and
+sending the request again is safe.
 
 ## POST /api/sessions/{id}/restart
 
@@ -1628,11 +1716,13 @@ The outgoing worker must exit before its replacement is admitted.
 
 `expected_terminal_profile` guards a plain restart: the request must carry
 `aoe-runtime-epoch`, and the session must still be a Terminal session in that
-source profile. It does not move the session. A guarded
-restart that starts fresh after a previous resume failed includes
-`outcome.prior_session_id`. When the agent declares a resume command, the outcome
-also carries `resume_command`, the command that reopens the prior conversation;
-otherwise the prior conversation remains in the agent's history.
+source profile. A worker Session has no terminal surface, so a guarded restart
+refuses it with `400` and `aoe-error-code: surface_unavailable` without changing
+the session. The guard does not move the session.
+
+A previous resume failure can refuse restart with `409 managed_resume_refused`
+and cause `previous_probe_failed` or `previous_probe_failed_in_sandbox_transcript`;
+see [session recovery policy](guides/session-resume.md#pinning-or-resetting-a-conversation).
 
 ```json
 { "command_override": "my-agent", "extra_args": "--verbose", "unsnooze": true }
@@ -1715,11 +1805,12 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | --- | --- | --- |
 | `200` | `{"sent": true}` | Keys delivered to the tmux pane |
 | `400` | `{"error": "message_empty"}` | `message` is empty or whitespace-only |
-| `400` | `{"error": "acp_mode_unsupported"}` | Session is structured-view/ACP mode and has no tmux pane |
+| `400` | `{"error": "surface_unavailable", "message": "..."}` | Session is structured-view/ACP mode and has no tmux pane |
 | `403` | `{"error": "read_only"}` | Server is in read-only mode |
 | `404` | `{"error": "not_found"}` | No session with that id |
 | `409` | `{"error": "session_not_running"}` | Session exists but the tmux pane is gone |
-| `409` | `{"error": "resume_failed", "message": "...", "resume_session_id": "..."}` | Auto-revive tried to resume a stored conversation, but the pane exited during the probe. The ID and failure marker are preserved in this call; the next default revival can start fresh. |
+| `409` | `{"error": "resume_failed", "message": "...", "resume_session_id": "..."}` | Auto-revive attempted the stored conversation, but the pane exited during the probe. The ID, binding, and durable failure marker are preserved. The exit does not prove that native history was missing or never loaded. |
+| `409` | `{"error": "managed_resume_refused", "message": "..."}` | A retained failed probe prevents revival. No new native invocation occurs, and no input is sent to another conversation. |
 | `409` | `{"error": "restored_shell_collision", "message": "..."}` | Automatic recovery could not safely free the managed tmux name. No input was sent. |
 | `409` | `{"error": "session_transient", "status": "..."}` | Session is mid-lifecycle and cannot accept input yet |
 | `409` | `{"error": "input_line_busy", "message": "..."}` | Claude Code's or Antigravity CLI's input box held text a person typed and had not sent for the whole 3 s wait, so nothing was typed. See below. |
@@ -1729,7 +1820,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | `409` | `{"error": "sandbox_login_required", "message", "tool", "profile"?, "command"?}` | Reviving a sandbox needs the sandbox login of its agent (`sandbox.shared_credential = "separate_login"`); `tool` is the one to log in. `profile` is the profile the session runs under (pass it as `-p <profile>`, or in the login request's `profile`); `command` only when the session runs its own command for the tool and `aoe sandbox login --tool <tool>` alone would log in another file than the launch waits for (pass it as `--command <command>`). Terminal sessions have no queue, so the message is not kept; send it again after `aoe sandbox login --tool <tool>` |
 | `500` | `{"error": "tmux_error"}` or `{"error": "internal"}` | Unexpected failure (logged server-side) |
 
-After a prior failed resume probe, a default restart or send-driven revival can start a new conversation and deliver input there. The old native transcript is not deleted, but its AoE association is abandoned. `/ensure` reports this as `resume_outcome: "fresh_after_failed_resume"` with `prior_session_id`, a message and, when the agent declares a resume command and the id is safe to show, `resume_command` (for example `/resume <id>`), rather than claiming a successful resume. See [session recovery policy](guides/session-resume.md#pinning-or-resetting-a-conversation) for explicit retry and direct CLI start behavior.
+After a failed resume probe, default start or restart, automatic recovery (including `/ensure`), and send-driven revival preserve the conversation rather than implicitly starting fresh. Retrying the same history requires a qualified identity assertion, except for manual retry of a persistent pin. Manual start or restart can honor `session.auto_resume_on_restart = false`; that setting does not authorize an automatic wake or send to substitute a fresh conversation. Choosing fresh does not replay a blocked message. See [session recovery policy](guides/session-resume.md#pinning-or-resetting-a-conversation).
 
 A structured-view prompt (`POST /api/sessions/{id}/acp/prompt`) that would revive a sandbox needing the login answers `409` with `{"error": "sandbox_login_required", "message", "tool", "profile"?, "command"?, "queued_id"}` instead (`profile` and `command` as in the `409` above): the prompt is kept in the session's queue under `queued_id` and delivered after the login, so do not send it again. The session also shows the instruction as its startup error until the login exists.
 
@@ -1970,6 +2061,11 @@ explicit user submission. Readiness itself remains unconfirmed.
 
 `409 managed_resume_refused` preserves the managed conversation. Its finite
 `aoe-managed-resume-cause` header supplies an application-owned recovery reason.
+`previous_probe_failed` identifies a retained failed target that was not retried.
+`previous_probe_failed_in_sandbox_transcript` identifies the same refusal for a
+sandboxed Pi or OMP transcript that cannot be rebound through AoE.
+`automatic_resume_disabled` identifies automatic recovery refused because
+`session.auto_resume_on_restart` is off.
 When `unsupported_managed_arguments` comes from a native session selector, the
 `aoe-managed-resume-argument` header names it, never its value, and the recovery
 message says to remove it. A missing, unknown, or repeated argument header keeps
@@ -2411,7 +2507,7 @@ an aoe session as a controlled subagent. A typical loop:
 3. Capture the trailing region of `content` as the agent's reply.
 
 This loop works for terminal-view sessions only. A structured-view
-session answers `send` with `400 acp_mode_unsupported`; drive it with
+session answers `send` with `400 surface_unavailable`; drive it with
 `POST /api/sessions/{id}/acp/prompt`.
 
 For long-running prompts in a terminal-view session, prefer polling status via

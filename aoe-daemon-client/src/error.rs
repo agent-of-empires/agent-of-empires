@@ -231,6 +231,32 @@ pub enum ApiErrorCode {
     /// The connection was replaced or forgotten while a new one was being tested.
     SpeechChanged,
     SpeechBusy,
+    /// Voice sessions are off by default; user must enable them first.
+    VoiceDisabled,
+    /// No API key configured for the voice provider.
+    VoiceNotConfigured,
+    /// A voice session already exists for this profile.
+    VoiceBusy,
+    /// No voice session with this id for this profile.
+    VoiceSessionNotFound,
+    /// The provider rejected the API key.
+    VoiceSignInRefused,
+    /// The provider is unreachable.
+    VoiceUnreachable,
+    /// The provider answered, but not in the expected shape.
+    VoiceFailed,
+    /// The stored voice connection was replaced meanwhile.
+    VoiceChanged,
+    /// SDP exchange with the provider failed.
+    VoiceSdpExchangeFailed,
+    /// Tool calls are not enabled yet.
+    VoiceToolDenied,
+    /// Tool call timed out.
+    VoiceToolTimeout,
+    /// Tool call requires user confirmation before proceeding.
+    VoiceToolConfirmationRequired,
+    /// Tool call exceeded rate limits.
+    VoiceToolRateLimited,
     /// Adding a device needs a passphrase, so each one has its own sign-in.
     DeviceCodeNeedsPassphrase,
     /// No address another device can open.
@@ -408,6 +434,19 @@ impl ApiErrorCode {
             Self::SpeechFailed => "speech_failed",
             Self::SpeechChanged => "speech_changed",
             Self::SpeechBusy => "speech_busy",
+            Self::VoiceDisabled => "voice_disabled",
+            Self::VoiceNotConfigured => "voice_not_configured",
+            Self::VoiceBusy => "voice_busy",
+            Self::VoiceSessionNotFound => "voice_session_not_found",
+            Self::VoiceSignInRefused => "voice_sign_in_refused",
+            Self::VoiceUnreachable => "voice_unreachable",
+            Self::VoiceFailed => "voice_failed",
+            Self::VoiceChanged => "voice_changed",
+            Self::VoiceSdpExchangeFailed => "voice_sdp_exchange_failed",
+            Self::VoiceToolDenied => "voice_tool_denied",
+            Self::VoiceToolTimeout => "voice_tool_timeout",
+            Self::VoiceToolConfirmationRequired => "voice_tool_confirmation_required",
+            Self::VoiceToolRateLimited => "voice_tool_rate_limited",
             Self::DeviceCodeNeedsPassphrase => "device_code_needs_passphrase",
             Self::DeviceCodeUnreachable => "device_code_unreachable",
             Self::DeviceCodeEnded => "device_code_ended",
@@ -538,9 +577,14 @@ impl ApiErrorCode {
             | Self::McpLoginInvalid
             | Self::PluginLinkInvalid
             | Self::SpeechAddressRefused
+            | Self::VoiceDisabled
+            | Self::VoiceNotConfigured
+            | Self::VoiceToolDenied
+            | Self::VoiceToolConfirmationRequired
             | Self::AmbiguousSession
             | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
+            | Self::VoiceSessionNotFound
             | Self::ProjectNotFound
             | Self::ProfileNotFound
             | Self::McpServerNotFound
@@ -551,12 +595,15 @@ impl ApiErrorCode {
             | Self::UnknownCommand
             | Self::UnknownSession => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
-            Self::McpLoginRateLimited | Self::SpeechBusy | Self::CleanupPlanCapacity => {
-                StatusCode::TOO_MANY_REQUESTS
-            }
-            Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded | Self::McpServerExists => {
-                StatusCode::CONFLICT
-            }
+            Self::McpLoginRateLimited
+            | Self::SpeechBusy
+            | Self::CleanupPlanCapacity
+            | Self::VoiceBusy
+            | Self::VoiceToolRateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::SmartRenameSkipped
+            | Self::McpServerNoLoginNeeded
+            | Self::McpServerExists
+            | Self::VoiceChanged => StatusCode::CONFLICT,
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
             | Self::PluginReservedNamespace
@@ -567,8 +614,12 @@ impl ApiErrorCode {
             | Self::McpAuthFailed
             | Self::SpeechSignInRefused
             | Self::SpeechUnreachable
-            | Self::SpeechFailed => StatusCode::BAD_GATEWAY,
-            Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
+            | Self::SpeechFailed
+            | Self::VoiceSignInRefused
+            | Self::VoiceUnreachable
+            | Self::VoiceFailed
+            | Self::VoiceSdpExchangeFailed => StatusCode::BAD_GATEWAY,
+            Self::SmartRenameTimeout | Self::VoiceToolTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed
             | Self::SandboxMigrationFailed
             | Self::QueueClearNotSaved
@@ -783,6 +834,19 @@ impl ApiErrorCode {
             b"speech_failed" => Self::SpeechFailed,
             b"speech_changed" => Self::SpeechChanged,
             b"speech_busy" => Self::SpeechBusy,
+            b"voice_disabled" => Self::VoiceDisabled,
+            b"voice_not_configured" => Self::VoiceNotConfigured,
+            b"voice_busy" => Self::VoiceBusy,
+            b"voice_session_not_found" => Self::VoiceSessionNotFound,
+            b"voice_sign_in_refused" => Self::VoiceSignInRefused,
+            b"voice_unreachable" => Self::VoiceUnreachable,
+            b"voice_failed" => Self::VoiceFailed,
+            b"voice_changed" => Self::VoiceChanged,
+            b"voice_sdp_exchange_failed" => Self::VoiceSdpExchangeFailed,
+            b"voice_tool_denied" => Self::VoiceToolDenied,
+            b"voice_tool_timeout" => Self::VoiceToolTimeout,
+            b"voice_tool_confirmation_required" => Self::VoiceToolConfirmationRequired,
+            b"voice_tool_rate_limited" => Self::VoiceToolRateLimited,
             b"device_code_needs_passphrase" => Self::DeviceCodeNeedsPassphrase,
             b"device_code_unreachable" => Self::DeviceCodeUnreachable,
             b"device_code_ended" => Self::DeviceCodeEnded,
@@ -810,6 +874,11 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
             b"omp_transcript_binding_required" => ManagedResumeCause::OmpTranscriptBindingRequired,
             b"codex_conversation_unverified" => ManagedResumeCause::CodexConversationUnverified,
             b"fork_parent_missing" => ManagedResumeCause::ForkParentMissing,
+            b"previous_probe_failed" => ManagedResumeCause::PreviousProbeFailed,
+            b"previous_probe_failed_in_sandbox_transcript" => {
+                ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
+            }
+            b"automatic_resume_disabled" => ManagedResumeCause::AutomaticResumeDisabled,
             _ => ManagedResumeCause::ExecutionContextUnattested,
         },
         _ => ManagedResumeCause::ExecutionContextUnattested,
@@ -936,6 +1005,12 @@ pub enum ManagedResumeCause {
     CodexConversationUnverified,
     #[error("the parent of a fork with no conversation of its own is missing")]
     ForkParentMissing,
+    #[error("the previous resume probe failed")]
+    PreviousProbeFailed,
+    #[error("the previous resume probe failed and the sandbox transcript cannot be rebound")]
+    PreviousProbeFailedInSandboxTranscript,
+    #[error("automatic resume is disabled")]
+    AutomaticResumeDisabled,
     #[error("native execution context cannot be attested")]
     ExecutionContextUnattested,
 }
@@ -951,6 +1026,11 @@ impl ManagedResumeCause {
             Self::OmpTranscriptBindingRequired => "omp_transcript_binding_required",
             Self::CodexConversationUnverified => "codex_conversation_unverified",
             Self::ForkParentMissing => "fork_parent_missing",
+            Self::PreviousProbeFailed => "previous_probe_failed",
+            Self::PreviousProbeFailedInSandboxTranscript => {
+                "previous_probe_failed_in_sandbox_transcript"
+            }
+            Self::AutomaticResumeDisabled => "automatic_resume_disabled",
             Self::ExecutionContextUnattested => "execution_context_unattested",
         }
     }
@@ -990,6 +1070,20 @@ impl ManagedResumeCause {
                 "Managed resume refused: this fork has no conversation of its own and\n",
                 "its parent conversation is gone. Restore the parent, then retry.\n",
                 fresh_recovery_footer!()
+            ),
+            Self::PreviousProbeFailed => recovery_message!(
+                "Managed resume refused: the previous resume probe failed.\n\
+                 A qualified persistent pin can be retried manually."
+            ),
+            Self::PreviousProbeFailedInSandboxTranscript => concat!(
+                "Managed resume refused: the previous resume probe failed.\n",
+                "AoE cannot rebind this sandbox transcript. The conversation was preserved.\n",
+                fresh_recovery_footer!()
+            ),
+            Self::AutomaticResumeDisabled => concat!(
+                "Managed resume refused: automatic resume is disabled by\n",
+                "session.auto_resume_on_restart. Enable it to allow automatic resume,\n",
+                "or start or restart the session manually."
             ),
             Self::ExecutionContextUnattested => recovery_message!(
                 "Managed resume refused: execution context cannot be attested.\n\
@@ -1099,6 +1193,12 @@ mod tests {
             ("pi_pinned_fork_unsupported", PiPinnedForkUnsupported),
             ("codex_conversation_unverified", CodexConversationUnverified),
             ("fork_parent_missing", ForkParentMissing),
+            (PreviousProbeFailed.as_str(), PreviousProbeFailed),
+            (
+                PreviousProbeFailedInSandboxTranscript.as_str(),
+                PreviousProbeFailedInSandboxTranscript,
+            ),
+            (AutomaticResumeDisabled.as_str(), AutomaticResumeDisabled),
             ("execution_context_unattested", ExecutionContextUnattested),
             ("secret-token", ExecutionContextUnattested),
             (
@@ -1357,6 +1457,19 @@ mod tests {
             SpeechFailed,
             SpeechChanged,
             SpeechBusy,
+            VoiceBusy,
+            VoiceChanged,
+            VoiceDisabled,
+            VoiceFailed,
+            VoiceNotConfigured,
+            VoiceSdpExchangeFailed,
+            VoiceSessionNotFound,
+            VoiceSignInRefused,
+            VoiceToolConfirmationRequired,
+            VoiceToolDenied,
+            VoiceToolRateLimited,
+            VoiceToolTimeout,
+            VoiceUnreachable,
             DeviceCodeNeedsPassphrase,
             DeviceCodeUnreachable,
             DeviceCodeEnded,

@@ -26,30 +26,21 @@ fn rename_instance_view_to_runtime(path: &Path) -> Result<()> {
         path.parent().expect("session file has a parent"),
         crate::session::STORAGE_LOCK_FILENAME,
     )?;
-    let Ok(content) = String::from_utf8(fs::read(path)?) else {
-        warn!(target: "migrations.v093", path = %path.display(), "Preserved unreadable session component; repair it and run aoe migrate");
+    let content = fs::read(path)?;
+    let Some(mut rows) = super::v094_handoff_native_history::read_sessions(&content, path, "v093")?
+    else {
         return Ok(());
     };
-    let has_view = serde_json::from_str::<Value>(&content)
-        .ok()
-        .and_then(|document| {
-            document
-                .as_array()
-                .map(|rows| rows.iter().any(|row| row.get("view").is_some()))
-        })
-        .unwrap_or(false);
-    if has_view {
-        crate::session::backup_before_migration(path)?;
-    }
-    let changed = sessions_file::heal_rows(path, &content, |row| {
-        if let Some(val) = row.remove("view") {
-            row.insert("runtime".to_string(), val);
-            true
-        } else {
-            false
+    let mut changed = 0;
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        if let Some(value) = row.remove("view") {
+            row.insert("runtime".to_string(), value);
+            changed += 1;
         }
-    })?;
+    }
     if changed > 0 {
+        crate::session::backup_before_migration(path)?;
+        crate::session::atomic_write(path, &serde_json::to_vec_pretty(&rows)?)?;
         info!(target: "migrations.v093", changed, path = %path.display(), "renamed instance view to runtime");
     }
     Ok(())
@@ -135,6 +126,24 @@ mod tests {
                 (None, None),
             ],
         );
+    }
+
+    #[test]
+    fn a_view_rename_cannot_erase_duplicate_keys_before_v094() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("sessions.json");
+        let row = serde_json::to_string(&crate::session::Instance::new("legacy", "/tmp/repo"))?;
+        let bytes = format!(
+            r#"[{{"view":"structured","extra":1,"extra":2,{}]"#,
+            &row[1..]
+        );
+        fs::write(&path, &bytes)?;
+
+        let error = rename_instance_view_to_runtime(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("duplicate object key \"extra\""));
+        assert_eq!(fs::read(&path)?, bytes.as_bytes());
+        assert!(crate::session::migration_backups(&path)?.is_empty());
+        Ok(())
     }
 
     #[test]
