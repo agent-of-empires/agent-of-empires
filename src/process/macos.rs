@@ -157,7 +157,7 @@ pub mod service {
         );
         let mut args = String::new();
         for arg in program_args(definition) {
-            let _ = writeln!(args, "    <string>{}</string>", xml_escape(&arg));
+            _ = writeln!(args, "    <string>{}</string>", xml_escape(&arg));
         }
         let mut variables = Vec::new();
         if let Some(path) = &definition.path_env {
@@ -171,7 +171,7 @@ pub mod service {
         } else {
             let mut block = String::from("  <key>EnvironmentVariables</key>\n  <dict>\n");
             for (key, value) in variables {
-                let _ = writeln!(
+                _ = writeln!(
                     block,
                     "    <key>{key}</key>\n    <string>{}</string>",
                     xml_escape(value)

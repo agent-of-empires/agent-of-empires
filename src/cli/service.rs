@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::serve::{daemon_status, DaemonStatus};
-use crate::process::service::{BuildNamespace, LoadFailure, ServiceBackend, ServiceDefinition};
+use crate::process::service::{BuildNamespace, ServiceBackend, ServiceDefinition};
 use crate::session::config::effective_profile;
 
 const SERVICE_LOG: &str = "service.log";
@@ -174,8 +174,10 @@ pub async fn run(profile: &str, command: ServiceCommands) -> Result<()> {
                 &default_profile,
                 &args,
                 daemon,
-                Some(reservation),
-                operation,
+                InstallGuards {
+                    reservation: Some(reservation),
+                    _operation: operation,
+                },
             )
         }
         ServiceCommands::Uninstall(args) => {
@@ -213,9 +215,18 @@ fn install_with(
         default_profile,
         args,
         daemon,
-        None,
-        operation,
+        InstallGuards {
+            reservation: None,
+            _operation: operation,
+        },
     )
+}
+
+/// Lock guards for the install steps, dropped in order: the lifecycle
+/// reservation first, then the service-operation lock.
+struct InstallGuards {
+    reservation: Option<crate::daemon::lifecycle::Transaction>,
+    _operation: ServiceOperationLock,
 }
 
 /// Serializes install and uninstall from identity resolution through manager
@@ -243,7 +254,7 @@ impl ServiceOperationLock {
 
 impl Drop for ServiceOperationLock {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.0);
+        _ = fs2::FileExt::unlock(&self.0);
     }
 }
 
@@ -278,9 +289,12 @@ fn install_with_reserved(
     default_profile: &str,
     args: &InstallArgs,
     daemon: DaemonStatus,
-    reservation: Option<crate::daemon::lifecycle::Transaction>,
-    _operation: ServiceOperationLock,
+    guards: InstallGuards,
 ) -> Result<()> {
+    let InstallGuards {
+        reservation,
+        _operation,
+    } = guards;
     ensure_install_profile(&paths.app_dir, profile)?;
     let namespace = paths.namespace;
     let record_path = paths.record_path();
@@ -390,10 +404,10 @@ fn install_with_reserved(
     if let Err(error) = write_atomic(&unit_path, rendered.as_bytes()) {
         match &existing_record {
             None => {
-                let _ = std::fs::remove_file(&record_path);
+                _ = std::fs::remove_file(&record_path);
             }
             Some(previous) => {
-                let _ = write_record(&record_path, previous);
+                _ = write_record(&record_path, previous);
             }
         }
         return Err(error);
@@ -422,10 +436,10 @@ fn install_with_reserved(
         if !login_start_remains && !job_remains {
             match &existing_record {
                 None => {
-                    let _ = rollback_fresh_install(backend, &unit_path, &record_path);
+                    _ = rollback_fresh_install(backend, &unit_path, &record_path);
                 }
                 Some(previous) if !previous.supervised => {
-                    let _ = write_record(&record_path, previous);
+                    _ = write_record(&record_path, previous);
                 }
                 Some(_) => {}
             }
@@ -436,6 +450,7 @@ fn install_with_reserved(
     Ok(())
 }
 
+#[cfg(test)]
 fn uninstall_with(
     backend: &dyn ServiceBackend,
     paths: &ServicePaths,
@@ -798,6 +813,8 @@ fn stable_install_path(exe: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+
+    use crate::process::service::LoadFailure;
 
     use super::*;
 

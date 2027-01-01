@@ -39,7 +39,7 @@ pub mod service {
             if byte.is_ascii_alphanumeric() || byte == b'_' {
                 out.push(byte as char);
             } else {
-                let _ = write!(out, "\\x{byte:02x}");
+                _ = write!(out, "\\x{byte:02x}");
             }
         }
         out
@@ -94,14 +94,14 @@ pub mod service {
             .collect();
         let mut environment = String::new();
         if let Some(path) = &definition.path_env {
-            let _ = writeln!(
+            _ = writeln!(
                 environment,
                 "Environment=\"PATH={}\"",
                 systemd_escape_value(path)
             );
         }
         if let Some(xdg) = &definition.xdg_config_home {
-            let _ = writeln!(
+            _ = writeln!(
                 environment,
                 "Environment=\"XDG_CONFIG_HOME={}\"",
                 systemd_escape_value(xdg)
