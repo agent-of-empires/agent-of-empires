@@ -546,19 +546,22 @@ function resumeDeferredPosts(
 const stillPending = (sessionId: string, id: string) =>
   !!cacheGet(sessionId)?.queuedPrompts.some((q) => q.id === id && q.pending);
 
-/** Resolves once row `id` is no longer pending here, or another tab marks it finished. */
+/** Resolves once row `id` is no longer pending here, another tab marks it finished, or its replay fails. */
 function leavesQueue(sessionId: string, id: string): Promise<void> {
-  if (!stillPending(sessionId, id) || queuedRowFinished(sessionId, id)) return Promise.resolve();
+  const settled = () => !stillPending(sessionId, id) || queuedRowFinished(sessionId, id) || failedPostIds.has(id);
+  if (settled()) return Promise.resolve();
   return new Promise((resolve) => {
     const done = () => {
       stop();
       unmark();
+      replayFailureWaiters.get(id)?.delete(done);
       resolve();
     };
     const stop = subscribeAcpState(sessionId, () => {
       if (!stillPending(sessionId, id)) done();
     });
     const unmark = onQueuedRowFinished(sessionId, id, done);
+    replayFailureWaiters.set(id, (replayFailureWaiters.get(id) ?? new Set()).add(done));
   });
 }
 
@@ -739,6 +742,8 @@ function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Pr
 
 // Ids of the rows whose last enqueue got no usable answer.
 const failedPostIds = new Set<string>();
+// Waits on a row's replay, woken when it fails; the row stays queued for Retry.
+const replayFailureWaiters = new Map<string, Set<() => void>>();
 
 /** "unresolved": it was removed while its POST was out, and nothing says yet whether it will still be sent. */
 type QueuePostResult =
@@ -821,6 +826,7 @@ async function postQueuedRow(
   if (saved === "refused" || saved === "unconfirmed") {
     if (entry.removed.has(row.id)) return posting.retired ? "cleared" : removeLate(false);
     failedPostIds.add(row.id);
+    for (const wake of [...(replayFailureWaiters.get(row.id) ?? [])]) wake();
     return "post_failed";
   }
   failedPostIds.delete(row.id);
@@ -897,7 +903,9 @@ function migrateQueue(
   if (rows.length === 0) return Promise.resolve();
   return postQueuedInOrder(sessionId, async (entry) => {
     for (const q of rows) {
-      if ((await postQueuedRow(sessionId, entry, q)) === "deferred") skipped.add(q.id);
+      const result = await postQueuedRow(sessionId, entry, q);
+      if (result === "deferred") skipped.add(q.id);
+      if (result === "post_failed") dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_POST_FAILED });
     }
   });
 }

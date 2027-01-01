@@ -1885,6 +1885,8 @@ describe("server queue", () => {
   let queuePostUncommitted: Promise<void> | null;
   /** A status: a proxy answers with it in place of the Daemon. */
   let dropQueuePostReply: boolean | number;
+  // Texts whose queue POST the Daemon refuses.
+  let queuePostRefused: Set<string>;
   // Holds a removal before it is applied.
   let queueRemovalHeld: Promise<void> | null;
   // One per request, then "ok". "lost" removes the row and loses the reply, "late" removes it
@@ -1934,6 +1936,7 @@ describe("server queue", () => {
     deliveredOnPost = new Set();
     queuePostUncommitted = null;
     dropQueuePostReply = false;
+    queuePostRefused = new Set();
     queueRemovalHeld = null;
     queueRemovalReplies = [];
     withdrawnRemovals = new Set();
@@ -1995,6 +1998,7 @@ describe("server queue", () => {
         }
         if (method === "POST") {
           const parsed = JSON.parse(body!) as { id: string; text: string };
+          if (queuePostRefused.has(parsed.text)) return new Response("the queue is full", { status: 409 });
           const saved = queue.get(parsed.id) ?? row(parsed.id, parsed.text);
           queue.set(parsed.id, saved);
           queuePostStarted?.();
@@ -2800,6 +2804,39 @@ describe("server queue", () => {
         expect(reloaded.result.current.state.queuedPrompts.some((q) => q.id === second.id)).toBe(false);
     },
   );
+
+  it("sends the row behind a held one whose replay fails after a view comes back, and keeps the failed one to retry", async () => {
+    serverBusy = true;
+    const id = "sess-reload-replay-fails";
+    const hook = await openSession(id);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => void vi.useRealTimers());
+    const { finish } = await holdFirstWhileSecondWaits(hook);
+    onTestFinished(() => finish());
+    hook.unmount();
+    const reloaded = await reload(id, 5000);
+    act(() => void reloaded.result.current.sendPrompt("third").catch(() => {}));
+    await act(() => flushAsync());
+    // The view goes, the hold runs out, and second waits for a view to replay it.
+    reloaded.unmount();
+    await vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 4000);
+    await act(() => flushAsync());
+    expect(timesPosted("third")).toBe(0);
+    queuePostRefused.add("second");
+    const page = await import("./useAcpSession");
+    const back = renderHook(() => page.useAcpSession(id), { wrapper: profileWrapper });
+    onTestFinished(() => back.unmount());
+    await flushAsync();
+    lastSocket().open();
+    await flushAsync();
+    lastSocket().message(currentControlSnapshot(back.result.current.state, { ready: true }));
+    await waitFor(() => expect(timesPosted("third")).toBe(1));
+    // Kept, not posted, for Retry.
+    expect(back.result.current.state.queuedPrompts.filter((q) => q.text === "second")).toMatchObject([
+      { pending: true },
+    ]);
+    await waitFor(() => expect(back.result.current.sendsHeld).toBe(false));
+  });
 
   it("holds a row behind a Send again place for as long as the place's upload may take", async () => {
     const id = "sess-place-upload";
