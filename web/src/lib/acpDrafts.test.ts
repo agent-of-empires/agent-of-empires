@@ -155,9 +155,11 @@ describe("text drafts", () => {
   it("keeps a write storage refuses for this page, and never reports it as saved", () => {
     setDraft("r", "old");
     loadDraft("r");
-    const refuse = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
-    });
+    const full = () =>
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new DOMException("full", "QuotaExceededError");
+      });
+    let refuse = full();
     expect(setDraft("r", "typed"), "refused").toBe(false);
     expect(loadDraft("r"), "what a view opens with").toBe("typed");
     expect(hasDraftText("r"), "the Draft button").toBe(true);
@@ -167,13 +169,20 @@ describe("text drafts", () => {
     expect(saveOwnDraft("r", "typed"), "after a reopen, the write is tried again").toBe(true);
     expect(agentComposeDrafts("r").read()).toEqual({ text: "typed", stored: true });
 
-    refuse.mockImplementation(() => {
-      throw new DOMException("full", "QuotaExceededError");
-    });
-    setDraft("r", "more");
+    refuse = full();
+    expect(setDraft("r", "more"), "refused again").toBe(false);
     loadDraft("r");
     clearSentDraft("r");
     expect(getDraft("r"), "Send clears what this tab stored").toBe("");
+
+    expect(setDraft("r", "mine"), "refused once more").toBe(false);
+    refuse.mockRestore();
+    localStorage.setItem("acp:draft:r", "theirs");
+    loadDraft("r");
+    expect(saveOwnDraft("r", "mine"), "a view's save of the same text").toBe(false);
+    expect(getDraft("r"), "another tab's later draft stays").toBe("theirs");
+    clearSentDraft("r");
+    expect(getDraft("r"), "and stays after a Send").toBe("theirs");
   });
 
   it("reports dictation that yielded to another tab as kept only here, and a discard's Undo brings it back only here", () => {

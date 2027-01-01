@@ -170,7 +170,9 @@ export function loadDraft(sessionId: string): string {
 export function saveOwnDraft(sessionId: string, text: string, late = false): boolean {
   const own = synced.get(sessionId);
   const stored = getDraft(sessionId);
-  if (stored !== (own ?? "") && (late || own === text)) {
+  // The refused text, unchanged, is no edit: once another tab stored a draft, it stays in this page.
+  const unchangedRefusal = refused.has(sessionId) && yielded.get(sessionId) === text;
+  if (stored !== (own ?? "") && (late || own === text || unchangedRefusal)) {
     if (!late) return !refused.has(sessionId);
     refused.delete(sessionId);
     if (text) yielded.set(sessionId, text);
