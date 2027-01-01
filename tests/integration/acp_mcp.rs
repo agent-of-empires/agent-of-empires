@@ -59,6 +59,7 @@ fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnC
         require_load: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
+        fork_children: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,

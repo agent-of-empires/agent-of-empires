@@ -460,14 +460,11 @@ pub(crate) async fn managed_background_original(
         .expect("actual Applied receipt");
     let native_session = receipt.session_id().expect("actual Native SID").to_owned();
     let task_transcript = if open_task.is_some() {
-        let home = client
-            .actual()
-            .native_store
-            .as_ref()
-            .filter(|binding| binding.agent == agent_key && binding.filesystem == "host")
-            .and_then(|binding| binding.stores.first())
-            .expect("the actual Claude task's original host store")
-            .clone();
+        let home = worker_registry::load_strict(&client.id)
+            .unwrap()
+            .unwrap()
+            .claude_home
+            .expect("the actual Claude task's recorded route");
         let project =
             home.join("projects")
                 .join(crate::session::capture::encode_claude_project_path(
@@ -723,8 +720,7 @@ async fn attach_resumes_tailing_a_background_agent_that_survived_the_restart() {
 }
 
 /// A task left open when the daemon restarted may have ended meanwhile:
-/// `attach` resumes its transcript tailer, which reads the end already on
-/// disk instead of leaving the session busy for good.
+/// `attach` uses the recorded route to resume tailing and report the task's real outcome.
 #[tokio::test]
 #[serial_test::serial]
 async fn attach_resumes_tailing_a_background_task_that_ended_during_the_restart() {
@@ -745,6 +741,14 @@ async fn attach_resumes_tailing_a_background_task_that_ended_during_the_restart(
                         fixture.client.recv().await.expect("real attached observer remains open");
                     }
                 }).await.expect("resumed first-I/O-backed task tailer observes the retained completion");
+                assert!(fixture.store.replay_from(&fixture.client.id, 0).unwrap().iter().any(|stored| {
+                    matches!(stored.event.as_ref(), Event::BackgroundTaskFinished {
+                        task_id,
+                        status: Some(crate::acp::state::BackgroundTaskStatus::Completed),
+                        ended_at: Some(_),
+                        ..
+                    } if task_id == "task-1")
+                }), "the recorded route must reveal the real task end, not a tracking failure");
                 assert_eq!(fixture.client.actual().connected_runner(), original);
                 assert_eq!(fixture.peer.requests().into_iter().filter(|method|
                     matches!(method.as_str(), "session/new" | "session/load" | "session/prompt")).collect::<Vec<_>>(), methods);

@@ -93,7 +93,7 @@ If neither checkout can be verified and you no longer need the session record or
 
 To discard an unused checkout left by a failed attachment, inspect the reported path, unlock it if AoE locked it (`git -C <main-repo> worktree unlock <checkout>`), then remove it with `git -C <main-repo> worktree remove <checkout>` without force. If the branch was already published, inspect it before opting to reuse it.
 
-Unless the session is already a workspace, its directory moves, so it is stopped for the move and restarted. A known conversation bound to the old directory blocks the move; other sessions may attempt to resume their stored ID, but continuity is not guaranteed. Attaching is refused mid-turn. AoE checks the planned placement before stopping the worker. If conversion later fails, AoE attempts to restore the worker only when the original checkout is still verified at its old path.
+Unless the session is already a workspace, its directory moves, so it is stopped for the move and restarted. A known conversation bound to the old directory blocks the move; other sessions may attempt to resume their stored ID, but continuity is not guaranteed. Attaching is refused mid-turn, and while a conversation change is unresolved, including for an existing workspace: open the session in the web dashboard, choose **Retry** if offered or **Start fresh**, then add the project again. AoE checks the planned placement before stopping the worker. If conversion later fails, AoE attempts to restore the worker only when the original checkout is still verified at its old path.
 
 Scratch sessions cannot accept attached repositories; they have no repository of their own.
 

@@ -117,6 +117,49 @@ async fn pause_assignment_for_test(
     ack
 }
 
+#[cfg(test)]
+static TURN_END_PAUSE: std::sync::Mutex<Option<AssignmentPause>> = std::sync::Mutex::new(None);
+
+/// Pauses the next turn-end write for `session_id` before it names the row's profile.
+#[cfg(test)]
+pub(super) fn turn_end_gate_for_test(session_id: &str) -> AssignmentListenerGate {
+    let (arrived, arrival) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let (applied, application) = tokio::sync::oneshot::channel();
+    *TURN_END_PAUSE.lock().unwrap() = Some(AssignmentPause {
+        session_id: session_id.to_owned(),
+        seq: None,
+        matches: |_| true,
+        arrived,
+        release: released,
+        applied,
+    });
+    AssignmentListenerGate {
+        arrived: arrival,
+        release,
+        applied: application,
+    }
+}
+
+#[cfg(test)]
+async fn pause_turn_end_for_test(id: &str) -> AssignmentApplicationAck {
+    let pause = {
+        let mut pending = TURN_END_PAUSE.lock().unwrap();
+        if pending.as_ref().is_some_and(|pause| pause.session_id == id) {
+            pending.take()
+        } else {
+            None
+        }
+    };
+    let Some(pause) = pause else {
+        return AssignmentApplicationAck(None);
+    };
+    let ack = AssignmentApplicationAck(Some(pause.applied));
+    _ = pause.arrived.send(());
+    _ = pause.release.await;
+    ack
+}
+
 /// Applies live status, unread and session-id observations.
 /// One line per lifecycle frame. Approval lines carry the call id, never the
 /// title: for Bash-style tools the title is the full command.
@@ -926,7 +969,7 @@ async fn listen_to_acp_events(
             _ => true,
         };
         let mut metadata_changed = false;
-        let (profile_to_save, unread_profile, idle_stamp, status_fence) = loop {
+        let (profile_to_save, unread, idle_stamp, status_fence) = loop {
             let mut instances = state.instances.write().await;
             let Some(inst) = instances.iter_mut().find(|i| i.id == frame.session_id) else {
                 continue 'frames;
@@ -966,9 +1009,7 @@ async fn listen_to_acp_events(
                         apply_retry_aware_status(&state, inst, frame.seq, policy, projected)
                     });
             let status_changed = old_status != inst.status;
-            let unread_profile =
-                should_mark_acp_unread(inst, old_status, crate::session::unread_enabled())
-                    .then(|| inst.source_profile.clone());
+            let unread = should_mark_acp_unread(inst, old_status, crate::session::unread_enabled());
             let profile_to_save = apply_acp_session_change(
                 inst,
                 &frame.session_id,
@@ -979,65 +1020,47 @@ async fn listen_to_acp_events(
             metadata_changed |= profile_to_save.is_some();
             let idle_stamp = inst
                 .last_idle_at
-                .filter(|_| inst.last_idle_at != idle_before)
-                .map(|at| (at, inst.source_profile.clone()));
-            let canonical_changed = metadata_changed || status_changed;
-            if canonical_changed {
+                .filter(|_| inst.last_idle_at != idle_before);
+            if metadata_changed || status_changed {
                 state.note_row_mutation();
             }
             let status_fence =
                 status_changed.then(|| status_fence.unwrap_or_else(PublicationFence::capture));
-            break (profile_to_save, unread_profile, idle_stamp, status_fence);
+            break (profile_to_save, unread, idle_stamp, status_fence);
         };
         // Turn-end helpers acquire the same per-session lock.
-        if unread_profile.is_some() {
+        if unread {
             drop(mutation_guard);
         }
 
-        // The turn just finished, so the row takes the automatic unread mark.
-        // This is the sole producer of it for a structured row. The tmux poll
-        // loop has no authority over a paneless one, which is why #3162 stopped
-        // it reporting phantom transitions for them and so left this gap; the
-        // TUI's passive path is gated off them to keep the boolean single-writer.
-        //
-        // The write has to be durable. `reload_state_instances_from_disk` rebases
-        // every row on the disk row on each 2s tick and `merge_runtime_fields`
-        // does not carry `unread`, so an in-memory-only mark is gone within two
-        // seconds. Memory is mirrored only after the write lands, the same
-        // ordering `flush_passive_transition_writes` uses (#2755) and for the
-        // same reason: a mark that exists only in daemon memory is served over
-        // `/api/sessions`, mirrored into the TUI, and then silently dropped by
-        // the next reload.
-        //
-        // Deliberately not folded into the `profile_to_save` save below:
-        // `derive_acp_session_change` yields nothing for `Event::Stopped`, so an
-        // identity change and a turn-end can never arrive on the same event and
-        // there is no atomicity to win.
-        //
-        // `persist_and_mirror_unread` owns the lock and commit-check ordering;
-        // see its docstring for why both are load-bearing.
-        //
-        // The idle stamp is durable so a daemon restart keeps the Last activity rank. It rides
-        // the unread write when there is one; otherwise its own write runs off the listener,
-        // safe in any order because it only moves forward. The reload overlay keeps the larger
-        // in-memory value until it lands.
+        // Structured turn ends persist unread before mirroring it; reloads otherwise erase it.
+        // The idle stamp shares that write, or advances independently for Last activity ranking.
+        // Resolve the current profile under the namespace guard so a rename cannot orphan either.
+        #[cfg(test)]
+        let _turn_end = if unread || idle_stamp.is_some() {
+            Some(pause_turn_end_for_test(&frame.session_id).await)
+        } else {
+            None
+        };
         let mut unread_persisted = false;
-        if let Some(profile) = unread_profile {
-            let lock = state.instance_lock(&frame.session_id).await;
-            unread_persisted = persist_and_mirror_unread(
-                &state.instances,
-                &lock,
-                state.file_watch.clone(),
-                &frame.session_id,
-                profile,
-                idle_stamp.map(|(at, _)| at),
-            )
-            .await;
-        } else if let Some((at, profile)) = idle_stamp {
-            tokio::spawn(persist_last_idle_at(
-                state.file_watch.clone(),
+        if unread {
+            let _namespace = state.profile_namespace.read().await;
+            if let Some(profile) = current_profile(&state.instances, &frame.session_id).await {
+                let lock = state.instance_lock(&frame.session_id).await;
+                unread_persisted = persist_and_mirror_unread(
+                    &state.instances,
+                    &lock,
+                    state.file_watch.clone(),
+                    &frame.session_id,
+                    profile,
+                    idle_stamp,
+                )
+                .await;
+            }
+        } else if let Some(at) = idle_stamp {
+            tokio::spawn(persist_idle_stamp(
+                state.clone(),
                 frame.session_id.clone(),
-                profile,
                 at,
             ));
         }
@@ -3228,6 +3251,22 @@ fn commit_status_intent(
     Some(prev)
 }
 
+/// The profile holding `id` now. Under the profile namespace read guard it cannot move.
+async fn current_profile(instances: &RwLock<Vec<Instance>>, id: &str) -> Option<String> {
+    let rows = instances.read().await;
+    rows.iter()
+        .find(|row| row.id == id)
+        .map(|row| row.source_profile.clone())
+}
+
+/// Stamp `at` on the profile holding `id` once a profile rename is out of the way.
+async fn persist_idle_stamp(state: Arc<AppState>, id: String, at: crate::time::Timestamp) {
+    let _namespace = state.profile_namespace.read().await;
+    if let Some(profile) = current_profile(&state.instances, &id).await {
+        persist_last_idle_at(state.file_watch.clone(), id, profile, at).await;
+    }
+}
+
 /// Write `at` into the row's `last_idle_at` on disk, never moving it back. Structured rows get no
 /// passive status patch, so without this a daemon restart drops the stamp.
 async fn persist_last_idle_at(
@@ -3510,6 +3549,8 @@ pub(super) fn apply_acp_session_change(
     );
     inst.acp_session_id = Some(new_id.clone());
     if assignment_scoped && inst.fork_pending.take().is_some() {
+        inst.fork_parent_session_id = None;
+        inst.fork_children = None;
         inst.import_pending = None;
     }
     if !assignment_scoped || !matches!(inst.resume_intent, crate::session::ResumeIntent::Default) {
@@ -3872,6 +3913,12 @@ mod tests {
                 let state = live.state.clone();
                 let id = live.id().to_owned();
                 let path = start_projection_resource(&mut live, false).await;
+                assert!(state
+                    .acp_event_store
+                    .unresolved_background_task_launches(&id)
+                    .unwrap()
+                    .iter()
+                    .any(|launch| launch.task_id == "projection-task"));
                 let started = state.session_service.fold_control_state(&id).await.unwrap();
                 assert_eq!(started.native_control_seq, 0, "no main turn was admitted");
                 assert!(started.sidebar_observation_seq > 0);
@@ -3903,6 +3950,12 @@ mod tests {
                     .unwrap()
                     .status = Status::Running;
                 finish_projection_resource(&mut live, &path, false).await;
+                assert!(state
+                    .acp_event_store
+                    .unresolved_background_task_launches(&id)
+                    .unwrap()
+                    .iter()
+                    .all(|launch| launch.task_id != "projection-task"));
                 let ended = state.session_service.fold_control_state(&id).await.unwrap();
                 assert_eq!(ended.native_control_seq, 0);
                 assert!(ended.sidebar_observation_seq > started.sidebar_observation_seq);
@@ -4034,13 +4087,15 @@ mod tests {
         let project = if agent {
             std::path::PathBuf::from(&workdir)
         } else {
-            let actual = live.client.actual();
-            let home = actual
-                .native_store
-                .as_ref()
-                .filter(|store| store.agent == "claude" && store.filesystem == "host")
-                .and_then(|store| store.stores.first())
-                .expect("the actual Claude Bash original declares its native store");
+            assert!(
+                live.client.actual().native_store.is_none(),
+                "opaque task routing must not require native-store proof"
+            );
+            let home = crate::process::worker_registry::load(live.id())
+                .unwrap()
+                .expect("the actual resource runner is recorded")
+                .claude_home
+                .expect("the actual runner records its launch-time task route");
             home.join("projects")
                 .join(crate::session::capture::encode_claude_project_path(
                     &workdir,
@@ -4110,17 +4165,36 @@ mod tests {
             serde_json::json!({"type":"assistant","message":{"stop_reason":"end_turn",
                 "content":[{"type":"text","text":"done"}]}})
         } else {
-            serde_json::json!({"type":"user","message":{"content":
-                "<task-notification>\n<task-id>projection-task</task-id>\n<tool-use-id>projection-tool</tool-use-id>\n<status>completed</status>\n</task-notification>"}})
+            serde_json::json!({"type":"queue-operation","operation":"enqueue",
+                "timestamp":crate::time::Timestamp::now().to_rfc3339(),"content":
+                "<task-notification>\n<task-id>projection-task</task-id>\n<tool-use-id>projection-tool</tool-use-id>\n<status>completed</status>\n</task-notification>"})
         };
         std::fs::write(path, format!("{line}\n")).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let event = live.client.next_event().await.unwrap();
-                if matches!(event, Event::BackgroundAgentCompleted { .. }) && agent
-                    || matches!(event, Event::BackgroundTaskFinished { .. }) && !agent
-                {
+                if agent && matches!(event, Event::BackgroundAgentCompleted { .. }) {
                     break;
+                }
+                if !agent {
+                    if let Event::BackgroundTaskFinished {
+                        task_id,
+                        status,
+                        ended_at,
+                        ..
+                    } = event
+                    {
+                        assert_eq!(task_id, "projection-task");
+                        assert_eq!(
+                            status,
+                            Some(crate::acp::state::BackgroundTaskStatus::Completed)
+                        );
+                        assert!(
+                            ended_at.is_some(),
+                            "the actual transcript supplied completion time"
+                        );
+                        break;
+                    }
                 }
             }
         })
@@ -4647,6 +4721,108 @@ mod tests {
             assert!(changes.try_recv().is_err(), "{want:?}: one change only");
             assert!(state.retry_starting.lock().unwrap().is_empty(), "{want:?}");
         }
+    }
+
+    /// A turn end's unread mark and idle stamp land under the new name of a profile renamed after
+    /// the listener applied the turn end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn a_turn_end_lands_under_a_profile_renamed_after_it() {
+        use axum::response::IntoResponse;
+        for unread in [true, false] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            crate::session::set_unread_enabled(unread);
+            let mut row = Instance::new("turn", "/tmp");
+            row.runtime = crate::session::View::Structured;
+            row.source_profile = "work".into();
+            row.status = Status::Running;
+            let id = row.id.clone();
+            let state = test_support::build_native_test_app_state(vec![row]).await;
+            let listener = tokio::spawn(acp_event_listener(state.clone()));
+            let gate = turn_end_gate_for_test(&id);
+            let stopped = crate::acp::Event::Stopped {
+                reason: "prompt_complete".into(),
+                initiator: None,
+            };
+            let frame = retry_status_frame(&id, 1, stopped, Some(Status::Idle));
+            state
+                .acp_events_tx
+                .send(frame)
+                .expect("listener is subscribed");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let arrived = tokio::time::timeout_at(deadline, gate.arrived).await;
+            arrived.expect("the turn end reached its write").unwrap();
+
+            let body = crate::daemon::RenameProfileBody {
+                new_name: "renamed".into(),
+            };
+            let path = axum::extract::Path("work".to_owned());
+            let state_arg = axum::extract::State(state.clone());
+            let renamed = crate::server::api::rename_profile(state_arg, path, Ok(axum::Json(body)));
+            assert!(renamed.await.into_response().status().is_success());
+            gate.release.send(()).unwrap();
+            loop {
+                let disk = test_support::load_instances_from_disk_for_test("renamed");
+                if disk[0].last_idle_at.is_some() && disk[0].unread == unread {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{unread}: never landed"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            listener.abort();
+        }
+        crate::session::set_unread_enabled(true);
+    }
+
+    /// The event log is not authority: a conversation id found only there is neither saved on
+    /// the row nor resumed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_logged_conversation_id_is_neither_saved_nor_resumed() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("logged only", "/tmp");
+        row.runtime = crate::session::View::Structured;
+        row.source_profile = "default".into();
+        let id = row.id.clone();
+        let state = test_support::build_native_test_app_state(vec![row]).await;
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "logged".into(),
+            connection_ready: true,
+            native_subject: None,
+        };
+        state
+            .acp_event_store
+            .record(&id, 1, &assigned, &EventMetadata::history())
+            .unwrap();
+        let listener = tokio::spawn(acp_event_listener(state.clone()));
+        let gate = pause_assignment_listener_for_test(&id, 1);
+        state
+            .acp_events_tx
+            .send(retry_status_frame(&id, 1, assigned, None))
+            .expect("listener is subscribed");
+        let timeout = std::time::Duration::from_secs(10);
+        let arrived = tokio::time::timeout(timeout, gate.arrived).await;
+        arrived
+            .expect("the assignment reached the listener")
+            .unwrap();
+        gate.release.send(()).unwrap();
+        let applied = tokio::time::timeout(timeout, gate.applied).await;
+        applied.expect("the assignment was handled").unwrap();
+        listener.abort();
+
+        let mut row = load_profile_row("default", &id).unwrap();
+        assert_eq!(row.acp_session_id, None);
+        assert!(row.acp_establishment.is_none());
+        assert!(state.instances.read().await[0].acp_session_id.is_none());
+        let storage = crate::session::Storage::open_unwatched("default").unwrap();
+        let refused = row.arm_acp_establishment(&storage, None).unwrap_err();
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&crate::acp::establishment::EstablishmentRefusal::NoSelection)
+        );
     }
 
     fn retry_status_frame(
@@ -6021,9 +6197,11 @@ mod tests {
         use crate::server::managed::with_managed;
         with_managed(|scope| {
             Box::pin(async move {
-                let live =
-                    test_support::managed_control_session(scope, "attested-reuse", "claude", None)
-                        .await;
+                let live = test_support::managed_control_session_with_pinned_adapter(
+                    scope,
+                    "attested-reuse",
+                )
+                .await;
                 let observed_store = live
                     .client
                     .establishment_projection()
@@ -6112,15 +6290,14 @@ mod tests {
             "fork",
             "import_new",
             "import_same",
+            "tool_swap",
         ] {
             with_managed(|scope| {
                 Box::pin(async move {
                     let mut publications = scope.state.acp_events_tx.subscribe();
-                    let live = test_support::managed_control_session(
+                    let live = test_support::managed_control_session_with_pinned_adapter(
                         scope,
                         "delayed-assignment",
-                        "claude",
-                        None,
                     )
                     .await;
                     let state = live.state.clone();
@@ -6199,6 +6376,15 @@ mod tests {
                             chosen.import_pending = Some(true);
                         }
                         "import_same" => chosen.import_pending = Some(true),
+                        "tool_swap" => {
+                            let mut parked = Instance::new("parked", &chosen.project_path);
+                            parked.tool = "codex".into();
+                            parked.acp_session_id = Some("codex-saved".into());
+                            parked.swap_tool("claude");
+                            chosen.prior_tool_session_ids = parked.prior_tool_session_ids;
+                            chosen.swap_tool("codex");
+                            assert_eq!(chosen.acp_session_id.as_deref(), Some("codex-saved"));
+                        }
                         _ => unreachable!(),
                     }
                     if case != "cleared" {
@@ -6285,6 +6471,13 @@ mod tests {
                         );
                         assert_eq!(candidate.fork_pending, chosen.fork_pending, "{case}");
                         assert_eq!(candidate.import_pending, chosen.import_pending, "{case}");
+                        if case == "tool_swap" {
+                            assert_eq!(candidate.tool, "codex");
+                            let parked =
+                                serde_json::to_value(&candidate.prior_tool_session_ids["claude"])
+                                    .unwrap();
+                            assert_eq!(parked["acp_session_id"].as_str(), Some(live.sid.as_str()));
+                        }
                         assert_eq!(
                             candidate.lifecycle_generation, chosen.lifecycle_generation,
                             "{case}"
@@ -6321,17 +6514,22 @@ mod tests {
                 let parent = uuid::Uuid::new_v4().to_string();
                 let child = uuid::Uuid::new_v4().to_string();
                 let source_sid = parent.clone();
-                let source_cwd = project.path().to_path_buf();
-                let source_transcripts = native_store.join("projects").join("managed-native");
-                std::fs::create_dir_all(&source_transcripts).unwrap();
-                let (source_config, _source_native) = scope.native_peer(
+                let source_cwd = project.path().canonicalize().unwrap();
+                let source_transcript = crate::session::capture::store::transcript_path(
+                    crate::session::capture::store::transcript_layout("claude").unwrap(),
+                    &native_store,
+                    source_cwd.to_str().unwrap(),
+                    &source_sid,
+                );
+                std::fs::create_dir_all(source_transcript.parent().unwrap()).unwrap();
+                let (source_config, _source_native) = scope.native_peer_with_pinned_adapter(
                     project.path().into(), "claude", "claude", move |request| {
                         Some(match request["method"].as_str().unwrap() {
                             "initialize" => serde_json::json!({"jsonrpc":"2.0","id":request["id"],
                                 "result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}),
                             "session/new" => {
                                 std::fs::write(
-                                    source_transcripts.join(format!("{source_sid}.jsonl")),
+                                    &source_transcript,
                                     format!("{}\n", serde_json::json!({
                                         "type":"system","subtype":"init","sessionId":source_sid,"cwd":source_cwd,
                                     })),
@@ -6346,9 +6544,34 @@ mod tests {
                 );
                 let original = scope.spawn(source_config, "attach-source").await.unwrap();
                 original.ready().await;
+                let parent_row = original.id.clone();
+                assert_eq!(
+                    load_profile_row("test", &parent_row).unwrap().proven_host_store(&parent),
+                    Some(native_store.canonicalize().unwrap()),
+                    "the managed source must really attest the store the child reads",
+                );
+                let parent_state = original.app_state();
+                let record_child = |session_id| {
+                    let subagent = serde_json::from_value(serde_json::json!({
+                        "session_id": session_id, "parent_session_id": parent, "state": "idle"
+                    })).unwrap();
+                    let event = Event::SubagentUpdated {
+                        subagent,
+                        at: crate::time::Timestamp::now(),
+                    };
+                    parent_state.acp_supervisor.append_block(&parent_row, 1, |seq| {
+                        parent_state.acp_event_store.record(
+                            &parent_row, seq, &event, &EventMetadata::history(),
+                        ).unwrap();
+                        ((), true)
+                    });
+                };
+                if fork {
+                    record_child("c1");
+                }
                 let selected = if fork { child.clone() } else { parent.clone() };
                 let (sent, mut prompts) = tokio::sync::mpsc::unbounded_channel();
-                let (config, native) = scope.native_peer(
+                let (config, native) = scope.native_peer_with_pinned_adapter(
                     project.path().into(), "claude", "claude", move |request| {
                         Some(match request["method"].as_str().unwrap() {
                             "initialize" => serde_json::json!({"jsonrpc":"2.0","id":request["id"],
@@ -6372,6 +6595,13 @@ mod tests {
                 let id = client.id.clone();
                 let owner = client.connected_runner();
                 assert_eq!(client.selected_native_session(), selected);
+                if fork {
+                    // A later child on the parent is not part of the captured fork roster.
+                    record_child("c2");
+                    let copied = client.app_state().acp_event_store
+                        .latest_subagents(&id, &selected).unwrap();
+                    assert_eq!(copied.iter().map(|child| child.session_id.as_str()).collect::<Vec<_>>(), ["c1"]);
+                }
                 use axum::response::IntoResponse;
                 let state = client.app_state();
                 let response = crate::server::api::acp_prompt(
@@ -6403,9 +6633,18 @@ mod tests {
                     for row in [&cached, &durable] {
                         assert_eq!(row.acp_session_id.as_deref(), Some(selected.as_str()), "round {round}");
                         assert!(row.fork_pending.is_none(), "never fork the parent twice");
+                        assert!(row.fork_parent_session_id.is_none() && row.fork_children.is_none());
                         assert!(row.import_pending.is_none(), "never seed imported history twice");
                     }
                     let history = state.acp_event_store.replay_from(&id, 0).unwrap();
+                    let copied: Vec<_> = history.iter().filter_map(|stored| match stored.event.as_ref() {
+                        Event::SubagentUpdated { subagent, .. } => Some((
+                            subagent.session_id.as_str(), subagent.parent_session_id.as_str(),
+                        )),
+                        _ => None,
+                    }).collect();
+                    let expected: &[(&str, &str)] = if fork { &[("c1", selected.as_str())] } else { &[] };
+                    assert_eq!(copied, expected, "round {round}: keep the original roster exactly once");
                     assert_eq!(history.iter().filter(|stored| matches!(stored.event.as_ref(),
                         Event::UserPromptSent { text, .. } if text == "original explicit request"
                     )).count(), 1, "round {round}: retain actual user request");

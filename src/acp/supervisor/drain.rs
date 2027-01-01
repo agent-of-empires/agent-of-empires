@@ -26,7 +26,7 @@ use super::{
     ResumeReservation, SeqMap, SharedSet, Supervisor, SupervisorError, WorkerKind, Workers,
     MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
 };
-use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
+use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, ForkRoster, SpawnConfig};
 use crate::acp::event_sender::{AcpEventData, EventScope, SdkEvent};
 use crate::acp::mcp_stamp::McpStamp;
 use crate::acp::runner_lifecycle::{
@@ -406,8 +406,9 @@ enum EscalatedExit {
 enum RestartDecision {
     Respawn(Box<SpawnConfig>),
     BudgetBurned,
-    /// An `Attached` connection died without a spawn config. Reconsider its
-    /// canonical selection through the reconciler's normal admission guards.
+    /// An `Attached` connection died without a spawn config, or a fork's died before its
+    /// assignment. Reconsider its canonical selection through the reconciler's normal
+    /// admission guards.
     LeaveToReconciler,
     /// The handle was removed (shutdown or delete).
     Gone,
@@ -646,13 +647,21 @@ impl<S: BroadcastSink> Drain<S> {
                                         });
                                     if certified {
                                         handle.native_session_id = Some(acp_session_id.clone());
+                                        if *connection_ready {
+                                            handle.adopted_fork = None;
+                                        }
                                         if let WorkerKind::Runner { spawn_config } =
                                             &mut handle.kind
                                         {
                                             spawn_config.stored_acp_session_id =
                                                 Some(acp_session_id.clone());
                                             spawn_config.seed_history_replay = false;
-                                            spawn_config.fork_from = None;
+                                            // A closed control channel can report the Applied
+                                            // identity without announcing a ready assignment.
+                                            if *connection_ready {
+                                                spawn_config.fork_from = None;
+                                                spawn_config.fork_children.clear();
+                                            }
                                             if *connection_ready
                                                 && spawn_config.require_load
                                                 && !McpStamp::reload_held(&self.session_id)
@@ -1450,10 +1459,12 @@ impl<S: BroadcastSink> Drain<S> {
                         crate::acp::establishment::EstablishmentRefusal::Superseded
                     );
                     handle.native_session_id = Some(assigned.to_owned());
+                    handle.adopted_fork = None;
                     if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                         spawn_config.stored_acp_session_id = Some(assigned.to_owned());
                         spawn_config.seed_history_replay = false;
                         spawn_config.fork_from = None;
+                        spawn_config.fork_children.clear();
                     }
                     return Ok(());
                 }
@@ -2124,7 +2135,13 @@ impl<S: BroadcastSink> Drain<S> {
                     }
                 }
             };
-            let stored_acp_session_id = record.stored_acp_session_id?;
+            let fork = self.pending_fork_roster(lease).await;
+            let stored_acp_session_id = match record.stored_acp_session_id {
+                Some(id) => id,
+                // The verified runner reports its fork result, not a cached registry ID.
+                None if fork.is_some() => String::new(),
+                None => return None,
+            };
             // Charge only a verified live runner, so a dead one pays just its respawn.
             if attempt == 1 && !self.admit_reattach(lease).await {
                 return None;
@@ -2136,6 +2153,7 @@ impl<S: BroadcastSink> Drain<S> {
                     loss.turn_in_flight,
                     resume_by,
                     lease.clone(),
+                    fork,
                 ),
             )
             .await
@@ -2161,6 +2179,33 @@ impl<S: BroadcastSink> Drain<S> {
             }
         }
         None
+    }
+
+    /// The fork's children still owed, until the assignment consumes the intent.
+    async fn pending_fork_roster(&self, lease: &Lease) -> Option<ForkRoster> {
+        let (from, children) = {
+            let workers = self.workers.lock().await;
+            let handle = workers
+                .get(&self.session_id)
+                .filter(|handle| handle.lease == *lease)?;
+            match &handle.kind {
+                WorkerKind::Runner { spawn_config } => (
+                    spawn_config.fork_from.clone()?,
+                    spawn_config.fork_children.clone(),
+                ),
+                _ => handle.adopted_fork.clone()?,
+            }
+        };
+        let sink = Arc::clone(&self.sink);
+        let id = self.session_id.clone();
+        let logged = tokio::task::spawn_blocking(move || sink.logged_subagent_parents(&id))
+            .await
+            .expect("read the fork's already logged children");
+        Some(ForkRoster {
+            from,
+            children,
+            logged,
+        })
     }
 
     /// Reattaches share the respawn budget, so a channel that keeps closing
@@ -2427,7 +2472,7 @@ impl<S: BroadcastSink> Drain<S> {
                 info!(
                     target: "acp.supervisor",
                     session = %session_id,
-                    "attached worker connection died; requeueing canonical admission"
+                    "worker connection died and cannot respawn in place; requeueing canonical admission"
                 );
                 let workers = self.workers.lock().await;
                 let lifecycle = lock_recover(&self.lifecycle);
@@ -2753,7 +2798,11 @@ impl<S: BroadcastSink> Drain<S> {
         if let Some((wrapper, base)) = &config.wrapper_substitution {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
         }
-        config.logged_subagents = self.sink.logged_subagent_ids(session_id);
+        config.logged_subagents = self
+            .sink
+            .logged_subagent_parents(session_id)
+            .into_keys()
+            .collect();
         // A respawn first catches up with the launch definition in force now; a change during
         // its start prepares it again once more.
         let mut readmission = Readmission::new(config.source_profile.clone(), None);
@@ -3612,6 +3661,10 @@ async fn try_restart_decision(
     );
     Ok(match &handle.kind {
         _ if count > MAX_RESPAWNS_IN_WINDOW => RestartDecision::BudgetBurned,
+        // It would fork the parent again, so a fresh launch pairs its transcript and children.
+        WorkerKind::Runner { spawn_config } if spawn_config.fork_from.is_some() => {
+            RestartDecision::LeaveToReconciler
+        }
         WorkerKind::Runner { spawn_config } => RestartDecision::Respawn(spawn_config.clone()),
         // Attached: the previous daemon owned the runner and there is no spawn
         // config here, so hand the session to the reconciler rather than park
@@ -5117,6 +5170,18 @@ mod tests {
             matches!(decision, Ok(RestartDecision::Fenced)),
             "missing ownership is not a user-stop receipt: {decision:?}"
         );
+
+        // A fork not assigned yet would fork its parent again, so it needs a fresh capture.
+        worker_registry::save(&worker_record("s-fork", std::process::id(), "/s".into())).unwrap();
+        let mut forking = runner_config("/s".into());
+        forking.fork_from = Some("parent".into());
+        let lease = sup.test_install_runner("s-fork", forking, None).await;
+        let decision =
+            try_restart_decision(&sup.workers, &sup.lifecycle, "s-fork", &lease, None).await;
+        assert!(
+            matches!(decision, Ok(RestartDecision::LeaveToReconciler)),
+            "got {decision:?}"
+        );
     }
 
     #[tokio::test]
@@ -6185,6 +6250,14 @@ exit 0
     }
 
     fn current_constructor_event(id: &str, event: Event) -> (RunnerIdentity, AcpEventData) {
+        constructor_event(id, event, None)
+    }
+
+    fn constructor_event(
+        id: &str,
+        event: Event,
+        fork_from: Option<&str>,
+    ) -> (RunnerIdentity, AcpEventData) {
         use crate::acp::establishment::{NativeCallbackOriginal, NativeConstructorObservation};
 
         let (storage, _) = seed_row(id);
@@ -6193,7 +6266,11 @@ exit 0
                 let row = &mut rows[0];
                 row.runtime = crate::session::View::Structured;
                 row.status = crate::session::Status::Starting;
-                row.acp_session_id = Some("stored-conversation".into());
+                if let Some(from) = fork_from {
+                    row.fork_pending = Some(from.into());
+                } else {
+                    row.acp_session_id = Some("stored-conversation".into());
+                }
                 let attempt = row.arm_acp_establishment(&storage, None)?;
                 let attempt = row.bind_acp_producer(&storage, &attempt, uuid::Uuid::new_v4())?;
                 Ok((row.clone(), attempt))
@@ -6240,6 +6317,126 @@ exit 0
             })
             .unwrap();
         (storage, profile)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_assignment_consumes_the_fork_intent() {
+        fork_assignment(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_adopted_fork_keeps_its_roster_until_the_assignment() {
+        fork_assignment(true).await;
+    }
+
+    async fn fork_assignment(adopted: bool) {
+        use crate::acp::establishment::{
+            NativeEstablishmentOutcome, NativeEstablishmentReceipt, NativeReplayClosure,
+        };
+
+        let (_home, _temp) = isolate_home();
+        let id = "fork-assignment";
+        let sid = "fork-native";
+        let from = "parent-native";
+        let (owner, data) = constructor_event(
+            id,
+            Event::AcpSessionAssigned {
+                acp_session_id: sid.into(),
+                connection_ready: true,
+                native_subject: None,
+            },
+            Some(from),
+        );
+        let profile = worker_registry::load_strict(id)
+            .unwrap()
+            .unwrap()
+            .source_profile
+            .unwrap();
+        let row = crate::session::Storage::open_unwatched(&profile)
+            .unwrap()
+            .load_instances_complete()
+            .unwrap()
+            .remove(0);
+        let attempt = row.acp_establishment.unwrap().attempt().unwrap().clone();
+        let receipt = Arc::new(NativeEstablishmentReceipt {
+            attempt: Arc::new(attempt),
+            owner,
+            store: None,
+            transcript_shared_with_cli: None,
+            outcome: NativeEstablishmentOutcome::Succeeded {
+                session_id: sid.into(),
+            },
+            replay: NativeReplayClosure {
+                notifications: 0,
+                closed: true,
+                lost: false,
+            },
+        });
+        let postimage = receipt.postimage(receipt.attempt.context).unwrap();
+        let (client, _events) = AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let client = client.with_test_applied_receipt(receipt, postimage);
+        let child = |id: &str, parent: &str| {
+            serde_json::from_value(serde_json::json!({
+                "session_id": id, "parent_session_id": parent, "state": "idle"
+            }))
+            .unwrap()
+        };
+        let children = vec![child("c1", from), child("c2", from)];
+        let kind = if adopted {
+            WorkerKind::Attached
+        } else {
+            let mut config = runner_config("/tmp/unused.sock".into());
+            config.fork_from = Some(from.into());
+            config.fork_children.clone_from(&children);
+            WorkerKind::Runner {
+                spawn_config: Box::new(config),
+            }
+        };
+        let (sink, store, _rx, _db) = channel_sink();
+        store
+            .record(
+                id,
+                1,
+                &Event::SubagentUpdated {
+                    subagent: child("c1", sid),
+                    at: crate::time::Timestamp::now(),
+                },
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
+        let sup = Supervisor::new(sink);
+        let lease = sup.test_install_handle(id, client, kind, Some(owner)).await;
+        if adopted {
+            sup.workers.lock().await.get_mut(id).unwrap().adopted_fork =
+                Some((from.into(), children));
+        }
+        // A first reattach that also loses control must not consume the roster.
+        let drain = recovery_test_drain(&sup, id);
+        for _ in 0..2 {
+            let roster = drain.pending_fork_roster(&lease).await.unwrap();
+            assert_eq!(roster.from, from);
+            assert_eq!(roster.children.len(), 2);
+            assert_eq!(roster.logged.get("c1").map(String::as_str), Some(sid));
+        }
+        super::super::with_publication_seq(&sup.next_seqs, id, |_| ());
+        let (_, _, outcome) = drain
+            .publish_owned(&drain.publication_authority(), &lease, data, None, None)
+            .await;
+        assert!(matches!(
+            outcome,
+            OwnedPublication::Published { current: true }
+        ));
+        assert!(drain.pending_fork_roster(&lease).await.is_none());
+        let workers = sup.workers.lock().await;
+        let handle = &workers[id];
+        assert_eq!(handle.native_session_id.as_deref(), Some(sid));
+        if let WorkerKind::Runner { spawn_config } = &handle.kind {
+            assert_eq!(spawn_config.stored_acp_session_id.as_deref(), Some(sid));
+            assert!(spawn_config.fork_from.is_none());
+            assert!(spawn_config.fork_children.is_empty());
+        }
     }
 
     /// A crash respawn after an archive or a purge launches no replacement.

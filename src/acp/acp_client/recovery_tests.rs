@@ -69,6 +69,127 @@ pub(super) async fn reconcile_until<T>(
     }
 }
 
+/// Lose the original control channel after it applies the real Fork but before
+/// it can publish readiness. The replacement reuses the same runner, seal, and
+/// child rows; it must not issue another Native constructor or copy the child twice.
+#[tokio::test]
+#[serial_test::serial]
+async fn reattach_publishes_the_pending_fork_children_before_the_assignment() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            use crate::acp::establishment::EstablishmentTarget;
+            use crate::acp::state::SubagentState;
+
+            let directory = scope.tempdir();
+            let (parent_config, _) = scope.native_peer(
+                directory.path().into(), "claude", "claude", |request| {
+                    let id = request.get("id")?;
+                    let result = match request["method"].as_str().unwrap() {
+                        "initialize" => json!({"protocolVersion":1,"agentCapabilities":{}}),
+                        "session/new" => json!({"sessionId":"recovery-fork-parent"}),
+                        method => panic!("unexpected parent operation: {method}"),
+                    };
+                    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+                },
+            );
+            let parent = scope.spawn(parent_config, "recovery-fork-parent").await.unwrap();
+            parent.ready().await;
+            let from = parent.selected_native_session();
+            let expected_from = from.clone();
+            let (gate, release, entered) = scope.gate();
+            scope.configure_sdk(SdkTestOptions {
+                establishment_usable: Some(gate),
+                ..Default::default()
+            });
+            let test_name = std::thread::current().name().unwrap().to_owned();
+            let inspection = scope.inspect_next_runner(&test_name);
+            let (mut config, peer) = scope.native_peer(
+                directory.path().into(),
+                "claude",
+                "claude",
+                move |request| {
+                    let id = request.get("id")?;
+                    let result = match request["method"].as_str().unwrap() {
+                        "initialize" => json!({
+                            "protocolVersion":1,
+                            "agentCapabilities":{"sessionCapabilities":{"fork":{}}}
+                        }),
+                        "session/fork" => {
+                            assert_eq!(request["params"]["sessionId"], expected_from);
+                            json!({"sessionId":"recovery-fork-native"})
+                        }
+                        "session/cancel" => return None,
+                        method => panic!("unexpected Native operation during recovery: {method}"),
+                    };
+                    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+                },
+            );
+            config.fork_children = vec![serde_json::from_value(json!({
+                "session_id":"c1", "parent_session_id":from, "state":"running"
+            }))
+            .unwrap()];
+            let mut child = scope.fork_after(parent, config, "recovery-fork").await;
+            bounded(entered).await.expect("the original Fork reaches Applied");
+            let original = child.actual();
+            let owner = original.connected_runner().unwrap();
+            let projection = original.establishment_projection().unwrap();
+            let receipt = projection.receipt_snapshot().unwrap();
+            let applied = projection.applied().unwrap();
+            assert_eq!(receipt.owner, owner);
+            assert_eq!(receipt.attempt.target, EstablishmentTarget::Fork { session_id: from });
+            assert!(!original.connection_ready());
+            let store = &scope.state.acp_event_store;
+            store.establishment_seal(&receipt).expect("the original Fork is sealed");
+            let history = store.replay_from(&child.id, 0).unwrap();
+            let copied: Vec<_> = history
+                .iter()
+                .filter(|stored| matches!(stored.event.as_ref(), Event::SubagentUpdated { subagent, .. }
+                    if subagent.session_id == "c1" && subagent.parent_session_id == "recovery-fork-native"
+                    && subagent.state == SubagentState::Idle && !subagent.cancel_capable))
+                .collect();
+            assert_eq!(copied.len(), 1, "one original child is durable");
+            let copied = copied[0];
+            assert_eq!(copied.metadata.native_origin.unwrap().attempt_id, receipt.attempt.id);
+            assert!(!history.iter().any(|stored| matches!(stored.event.as_ref(), Event::AcpSessionAssigned { .. })));
+
+            let closed = inspection.query("close-control").await;
+            assert!(closed["closed_attachment"].as_u64().is_some());
+            bounded(async {
+                while original.control_loss().is_none() || original.connection_unavailable().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            }).await;
+            assert!(release.release());
+            child.refresh_after_control_loss().await;
+            let recovered = child.actual();
+            assert!(!Arc::ptr_eq(&recovered, &original));
+            assert_eq!(recovered.connected_runner(), Some(owner));
+            let recovered_projection = recovered.establishment_projection().unwrap();
+            assert_eq!(recovered_projection.receipt_snapshot().as_deref(), Some(receipt.as_ref()));
+            let recovered_applied = recovered_projection.applied().unwrap();
+            assert_eq!(recovered_applied.as_ref(), applied.as_ref());
+            let storage = crate::session::Storage::open_reference(&receipt.attempt.profile).unwrap();
+            let row = storage.load_instances_complete().unwrap().into_iter()
+                .find(|row| row.id == child.id).unwrap();
+            assert!(applied.matches(&row, &storage).unwrap(), "reattach keeps the original durable revision");
+            bounded(original.observe_sdk_task()).await.unwrap();
+            bounded(scope.state.acp_supervisor.flush_session_events(&child.id))
+                .await
+                .unwrap();
+            let history = store.replay_from(&child.id, 0).unwrap();
+            assert_eq!(history.iter().filter(|stored| matches!(stored.event.as_ref(),
+                Event::SubagentUpdated { subagent, .. } if subagent.session_id == "c1")).count(), 1);
+            let ready: Vec<_> = history.iter().filter(|stored| matches!(stored.event.as_ref(),
+                Event::AcpSessionAssigned { acp_session_id, connection_ready: true, .. }
+                    if acp_session_id == "recovery-fork-native")).collect();
+            assert_eq!(ready.len(), 1);
+            assert!(copied.seq < ready[0].seq);
+            assert_eq!(peer.requests(), ["initialize", "session/fork"]);
+            child.shutdown().await.unwrap();
+        })
+    }).await;
+}
+
 #[derive(Clone)]
 struct OriginalPrompt {
     request: Value,

@@ -97,6 +97,9 @@ pub struct AcpRunnerArgs {
     /// replaces this registry field before exposing a newly established id.
     #[arg(long)]
     pub stored_acp_session_id: Option<String>,
+    /// Effective host route for background tailers, not proof for binding native IDs.
+    #[arg(long)]
+    pub claude_home: Option<PathBuf>,
     /// Profile the session was created under. Persisted on the
     /// `WorkerRecord` so reattached `terminal/create` requests re-resolve
     /// sandbox env against the same profile the session originally used.
@@ -253,6 +256,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         },
     )
     .with_generation(args.generation);
+    record.claude_home = args.claude_home.clone();
     record.control_protocol_version = Some(control_protocol::CONTROL_PROTOCOL_VERSION);
     record.scope = args
         .systemd_scope
@@ -909,6 +913,7 @@ mod tests {
             additional_dirs: Vec::new(),
             provider_env_keys: Vec::new(),
             stored_acp_session_id: row.acp_session_id.clone(),
+            claude_home: None,
             source_profile: "default".into(),
             generation: 97,
             lifecycle_generation: Some(5),

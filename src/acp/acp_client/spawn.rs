@@ -41,7 +41,7 @@ pub struct ProxySpec {
     pub bundled: Option<AgentSpec>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SpawnConfig {
     /// Registry key of the resolved ACP backend; selects the `AgentProfile`.
     pub agent_key: String,
@@ -97,6 +97,8 @@ pub struct SpawnConfig {
     /// Subagents the event log holds, read before each launch: a
     /// `session/load` replay leaves them as logged.
     pub logged_subagents: std::collections::HashSet<String>,
+    /// A fork's parent's subagents, shown once `session/fork` succeeds.
+    pub fork_children: Vec<crate::acp::state::SubagentRecord>,
     /// Exported as `AOE_ARTIFACT_DIR` to host agents (#2587).
     pub artifact_dir: Option<PathBuf>,
     /// `(wrapper, base)` when an `agent_detect_as` wrapper runs its base
@@ -424,6 +426,58 @@ fn apply_stdio_env(
         cmd.env("AOE_ACP_SOCKET", socket_path);
     }
     keys
+}
+
+/// Whether core's host launch proves the store its environment names. Check before injecting
+/// the managed CLI: an operator's CLI or adapter can read a different store.
+fn native_store_is_known(config: &SpawnConfig) -> bool {
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let Some(core) = registry.builtin_row(&config.agent_key).map(|row| &row.spec) else {
+        return false;
+    };
+    let adapter = core.adapter_ref();
+    if config.sandbox_info.is_some()
+        || config.proxy.is_some()
+        || config.spec != *core
+        || (matches!(&adapter, Some(crate::acp::adapters::AdapterRef::Core(_)))
+            && crate::acp::adapters::prebuilt_dir().is_some())
+    {
+        return false;
+    }
+    let mut cmd = std::process::Command::new(&config.spec.command);
+    cmd.env_clear();
+    apply_env_filter(&mut cmd, config, &[], inherited_host_env_pairs(config));
+    let agent_environment = super::runner::carrier_environment(config, false);
+    !adapter
+        .and_then(|adapter| adapter.agent_cli())
+        .is_some_and(|cli| {
+            agent_environment.iter().any(|(key, _)| *key == cli.env)
+                || effective_env_value(&cmd, &cli.env).is_some()
+        })
+}
+
+/// Capture host store provenance before injecting the managed CLI. A host whose
+/// adapter or CLI is opaque can still tail tasks, but cannot bind a native ID.
+pub(super) fn withhold_unproven_transcript_share(config: &mut SpawnConfig) -> bool {
+    let known = native_store_is_known(config);
+    if config.sandbox_info.is_none() && !known {
+        config.transcript_cli_agent = None;
+    }
+    known
+}
+
+/// The native store core's own host launch is proven to read, before managed CLI injection.
+pub fn host_store(config: &SpawnConfig) -> Option<PathBuf> {
+    if !native_store_is_known(config) {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(&config.spec.command);
+    cmd.env_clear();
+    apply_env_filter(&mut cmd, config, &[], inherited_host_env_pairs(config));
+    apply_claude_store_route(&mut cmd, config);
+    let agent_environment = super::runner::carrier_environment(config, false);
+    let mut stores = native_store_snapshot(config, &cmd, &agent_environment)?.stores;
+    stores.pop()
 }
 
 pub(super) fn native_store_snapshot(
@@ -1136,6 +1190,73 @@ mod tests {
         )
         .unwrap();
         assert_eq!(snapshot.exported_default_store, Some(false));
+    }
+
+    /// Only core's own launch proves the store its environment names.
+    #[test]
+    #[serial_test::serial]
+    fn host_store_is_unknown_unless_core_launches_its_own_adapter() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _unset = crate::session::test_support::EnvGuard::unset(&[
+            "AOE_ACP_ADAPTERS_DIR",
+            "CLAUDE_CODE_EXECUTABLE",
+        ]);
+        let home = dirs::home_dir().unwrap().canonicalize().unwrap();
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let core = SpawnConfig {
+            agent_key: "claude".into(),
+            spec: registry.get("claude").unwrap().clone(),
+            cwd: home.clone(),
+            ..Default::default()
+        };
+        assert_eq!(host_store(&core), Some(home.join(".claude")));
+        let shared = |config: &SpawnConfig| {
+            let mut config = config.clone();
+            config.transcript_cli_agent = Some("claude".into());
+            withhold_unproven_transcript_share(&mut config);
+            config.transcript_cli_agent.is_some()
+        };
+        assert!(shared(&core));
+
+        let mut overridden = core.clone();
+        overridden.spec.command = "/opt/wrapper".into();
+        assert_eq!(host_store(&overridden), None, "command override");
+        assert!(!shared(&overridden));
+        let mut proxied = core.clone();
+        proxied.proxy = Some(ProxySpec {
+            plugin_id: "aoe.proxy".into(),
+            command: "/opt/proxy".into(),
+            args: Vec::new(),
+            failure_policy: ProxyFailurePolicy::Refuse,
+            display_name: "Proxy".into(),
+            compat: Default::default(),
+            adapter: None,
+            bundled: None,
+        });
+        assert_eq!(host_store(&proxied), None, "proxy");
+        assert!(!shared(&proxied));
+        let cli = ("CLAUDE_CODE_EXECUTABLE".to_string(), "/opt/cli".to_string());
+        let mut configured = core.clone();
+        configured.host_environment = vec![cli.clone()];
+        assert_eq!(host_store(&configured), None, "configured CLI");
+        assert!(!shared(&configured));
+        let mut requested = core.clone();
+        requested.provider_env = vec![cli];
+        assert_eq!(host_store(&requested), None, "CLI from the request");
+        {
+            let _prebuilt =
+                crate::session::test_support::EnvGuard::set(&[("AOE_ACP_ADAPTERS_DIR", &home)]);
+            assert_eq!(host_store(&core), None, "prebuilt adapter");
+        }
+        crate::session::config::update_config(|config| {
+            config.session.inherit_host_environment = true;
+        })
+        .unwrap();
+        let _cli = crate::session::test_support::EnvGuard::set(&[(
+            "CLAUDE_CODE_EXECUTABLE",
+            "/opt/inherited/claude",
+        )]);
+        assert_eq!(host_store(&core), None, "inherited CLI");
     }
 
     #[test]

@@ -1116,15 +1116,16 @@ mod tests {
         serde_json::Value,
     ) {
         use crate::server::test_support::{
-            managed_control_session, managed_control_session_without_autonomous,
+            managed_control_session_with_pinned_adapter,
+            managed_control_session_without_autonomous_with_pinned_adapter,
         };
         crate::session::config::update_config(|config| config.acp.auto_stop_idle_secs = 60)
             .unwrap();
         crate::server::test_support::refresh_canonical_metadata_for_test(&scope.state).await;
         let mut live = if negotiated {
-            managed_control_session(scope, label, "claude", None).await
+            managed_control_session_with_pinned_adapter(scope, label).await
         } else {
-            managed_control_session_without_autonomous(scope, label).await
+            managed_control_session_without_autonomous_with_pinned_adapter(scope, label).await
         };
         let request = live.start_prompt("establish a real completed turn").await;
         (live, request)

@@ -169,6 +169,7 @@ async fn list_from_row(
         require_load: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
+        fork_children: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,

@@ -9,8 +9,9 @@
 // proxy hello; list every primitive the script emits, as core reads those instead of the agent's own data.
 
 import { createInterface } from "node:readline";
-import { readFileSync, existsSync, appendFileSync, writeFileSync } from "node:fs";
+import { readFileSync, existsSync, appendFileSync, writeFileSync, mkdirSync, realpathSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { dirname, join, resolve } from "node:path";
 
 // Write failures mean the peer is gone; an uncaught EPIPE would kill the agent mid-turn.
 const FAKE_DEBUG_PATH = process.env.FAKE_ACP_DEBUG_LOG;
@@ -52,6 +53,16 @@ process.on("SIGPIPE", () => {
 process.on("SIGHUP", () => {
   fakeDebug("SIGHUP received (ignored)");
 });
+function claudeTranscriptPath(cwd, sessionId) {
+  const store = process.env.CLAUDE_CONFIG_DIR || join(process.env.HOME, ".claude");
+  const project = realpathSync(cwd).replace(/[^a-zA-Z0-9-]/g, "-");
+  return join(resolve(store), "projects", project, `${sessionId}.jsonl`);
+}
+
+// A managed fixture's native resume must find the transcript before its argv counts as a launch.
+if (process.env.FAKE_ACP_CLAUDE_STORE === "1" && process.argv.includes("--resume")) {
+  readFileSync(claudeTranscriptPath(process.cwd(), process.argv[process.argv.indexOf("--resume") + 1]), "utf8");
+}
 fakeDebug(`fake-acp starting pid=${process.pid} argv=${JSON.stringify(process.argv)}`);
 
 const DEFAULT_TURN = {
@@ -579,6 +590,16 @@ async function handleRequest(msg) {
           return;
         }
         fakeDebug(`session/load accepted sessionId=${sessionId}`);
+      }
+      if (process.env.FAKE_ACP_CLAUDE_STORE === "1") {
+        const cwd = params?.cwd ?? process.cwd();
+        const transcript = claudeTranscriptPath(cwd, sessionId);
+        if (method === "session/load") {
+          readFileSync(transcript, "utf8");
+        } else {
+          mkdirSync(dirname(transcript), { recursive: true });
+          writeFileSync(transcript, `${JSON.stringify({ type: "system", subtype: "init", sessionId, cwd })}\n`);
+        }
       }
       if (method === "session/new") {
         fakeDebug(`session/new sessionId=${sessionId} mcpServers=${JSON.stringify(params?.mcpServers ?? [])}`);

@@ -117,7 +117,11 @@ test("peer rename surfaces within the watcher budget", async ({ page, spawnServe
 test("enabling structured view reaps owned panes and preserves an unverified tool", async ({ spawnServe }) => {
   // #1869: owned panes must not leave unreachable shells after the view switch.
   const title = "modeswitch";
-  const { serve, sessionId } = await startAcpSession(spawnServe, { title, tool: "claude" });
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title,
+    tool: "claude",
+    acpAdapterMode: "managed-claude",
+  });
   let session!: Record<string, unknown>;
   // Native readiness can precede publication of the session-list snapshot.
   await expect
@@ -143,7 +147,7 @@ test("enabling structured view reaps owned panes and preserves an unverified too
     })}\n`,
   );
   const disableRes = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp/disable`, { method: "POST" });
-  expect(disableRes.ok).toBe(true);
+  expect(disableRes.ok, `POST /acp/disable: ${disableRes.status} ${await disableRes.text()}`).toBe(true);
   await waitForView(serve.baseUrl, sessionId, "terminal");
 
   const id8 = sessionId.slice(0, 8);

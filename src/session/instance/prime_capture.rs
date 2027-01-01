@@ -634,6 +634,7 @@ impl Instance {
                     &sandbox.context("the fork has no sandbox")?.image,
                     crate::session::conversation_carry::selinux_relabel(self),
                     crate::session::conversation_carry::Existing::Keep,
+                    || Ok(()),
                 )?;
                 rebound.transcript_path = None;
             }

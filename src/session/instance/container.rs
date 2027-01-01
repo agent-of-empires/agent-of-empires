@@ -387,6 +387,20 @@ impl Instance {
         environment
     }
 
+    /// [`Self::resolved_host_environment`] as a launch under `profile`, whose list is
+    /// `environment`, starts from. What the row's own profile minted does not follow it there.
+    pub(crate) fn host_environment_under(
+        &self,
+        profile: &str,
+        environment: Vec<String>,
+    ) -> Vec<String> {
+        if crate::session::config::effective_profile(profile) == self.effective_profile() {
+            self.resolved_host_environment_from(environment)
+        } else {
+            environment
+        }
+    }
+
     /// Whether the next container launch must isolate the sandbox's shared store.
     pub fn sandbox_store_move_pending(&self) -> bool {
         self.is_sandboxed()

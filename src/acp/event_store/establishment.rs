@@ -898,13 +898,77 @@ impl EventStore {
         Ok(seal)
     }
 
+    /// A seal covers only the original replay. Check the pending snapshots against that
+    /// exact range, never the latest child with a matching ID elsewhere in history.
+    pub(crate) fn verify_fork_roster(
+        &self,
+        row: &crate::session::Instance,
+        seal: &EstablishmentSeal,
+    ) -> Result<()> {
+        use crate::acp::establishment::EstablishmentTarget;
+        use crate::acp::state::NativeEventOrigin;
+        let receipt = &seal.0.receipt;
+        let EstablishmentTarget::Fork { session_id: parent } = &receipt.attempt.target else {
+            return Ok(());
+        };
+        let Some(children) = row.fork_children.as_deref() else {
+            anyhow::ensure!(
+                row.fork_parent_session_id.is_none(),
+                EstablishmentRefusal::Unconfirmed
+            );
+            return Ok(());
+        };
+        if children.is_empty() {
+            return Ok(());
+        }
+        let fork = receipt
+            .session_id()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let origin = NativeEventOrigin::owned_attempt(&receipt.attempt, Some(receipt.owner))
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let (Some(first), Some(last)) = (seal.0.first_seq, seal.0.last_seq) else {
+            anyhow::bail!(EstablishmentRefusal::Unconfirmed);
+        };
+        let mut owed = std::collections::HashMap::with_capacity(children.len());
+        for child in children {
+            owed.entry(child.session_id.as_str()).or_insert(child);
+        }
+        for stored in self.replay_through(&row.id, first - 1, last)? {
+            if stored.metadata.native_origin != Some(origin) {
+                continue;
+            }
+            if let Event::SubagentUpdated { subagent, .. } = stored.event.as_ref() {
+                if let Some(child) = owed.get(subagent.session_id.as_str()) {
+                    let mut expected = (**child).clone();
+                    expected.settle_fork_copy(parent, fork);
+                    if *subagent == expected {
+                        owed.remove(subagent.session_id.as_str());
+                    }
+                }
+            }
+        }
+        anyhow::ensure!(owed.is_empty(), EstablishmentRefusal::Unconfirmed);
+        Ok(())
+    }
+
     /// Pending Fresh borrows only its sealed predecessor's store, never its authority.
+    /// A pending fork requires its own seal, including its copied roster.
     pub fn certified_attach_store(
         &self,
         row: &crate::session::Instance,
         storage: &crate::session::Storage,
         owner: &crate::acp::runner_lifecycle::RunnerIdentity,
     ) -> Result<Option<crate::session::ExecutionBinding>> {
+        self.certified_attach(row, storage, owner)
+            .map(|(store, _)| store)
+    }
+
+    pub(crate) fn certified_attach(
+        &self,
+        row: &crate::session::Instance,
+        storage: &crate::session::Storage,
+        owner: &crate::acp::runner_lifecycle::RunnerIdentity,
+    ) -> Result<(Option<crate::session::ExecutionBinding>, Option<String>)> {
         use crate::acp::establishment::{
             AcpEstablishment, AuthorityPhase, EstablishmentOrigin, EstablishmentTarget,
         };
@@ -914,6 +978,11 @@ impl EventStore {
             .ok_or(EstablishmentRefusal::Unconfirmed)?;
         let sealed_attempt_id = match authority {
             AcpEstablishment::Applied { attempt_id } => *attempt_id,
+            AcpEstablishment::Pending { attempt, .. }
+                if matches!(attempt.target, EstablishmentTarget::Fork { .. }) =>
+            {
+                attempt.id
+            }
             AcpEstablishment::Pending { attempt, .. }
                 if attempt.origin == EstablishmentOrigin::LiveFresh
                     && attempt.target == EstablishmentTarget::New
@@ -938,9 +1007,26 @@ impl EventStore {
                 && receipt.owner == *owner,
             EstablishmentRefusal::Unconfirmed
         );
-        match authority {
+        let sealed_fork = match authority {
             AcpEstablishment::Applied { .. } => {
                 receipt.current_applied_postimage(row, storage, owner)?;
+                None
+            }
+            AcpEstablishment::Pending { attempt, .. }
+                if matches!(attempt.target, EstablishmentTarget::Fork { .. }) =>
+            {
+                anyhow::ensure!(
+                    attempt.matches_pending(row, storage)?
+                        && receipt.attempt.matches_pending_source(row, storage)?,
+                    EstablishmentRefusal::Superseded
+                );
+                self.verify_fork_roster(row, &seal)?;
+                Some(
+                    receipt
+                        .session_id()
+                        .ok_or(EstablishmentRefusal::Unconfirmed)?
+                        .to_owned(),
+                )
             }
             AcpEstablishment::Pending { attempt, .. } => {
                 anyhow::ensure!(
@@ -949,10 +1035,11 @@ impl EventStore {
                         && receipt.postimage(attempt.source_context)?.choice == attempt.preimage,
                     EstablishmentRefusal::Superseded
                 );
+                None
             }
             _ => return Err(EstablishmentRefusal::Unconfirmed.into()),
-        }
-        Ok(receipt.store.clone())
+        };
+        Ok((receipt.store.clone(), sealed_fork))
     }
 
     fn read_establishment_seal(&self, session_id: &str) -> Result<EstablishmentSeal> {

@@ -890,10 +890,24 @@ async fn add_project_remote_requires_the_fence_and_never_replays_a_lost_receipt(
     let home = tempfile::tempdir()?;
     std::fs::create_dir(home.path().join("frontend"))?;
     let xdg = home.path().join(".config");
-    for (supports_attach, forbidden, expected) in [
-        (false, false, "upgrade the Daemon"),
-        (true, false, "outcome unconfirmed"),
-        (true, true, "Daemon policy refused project attachment"),
+    for (supports_attach, refusal, expected) in [
+        (false, None, "upgrade the Daemon"),
+        (true, None, "outcome unconfirmed"),
+        (
+            true,
+            Some((StatusCode::FORBIDDEN, "access_policy_denied")),
+            "Daemon policy refused project attachment",
+        ),
+        (
+            true,
+            Some((StatusCode::SERVICE_UNAVAILABLE, "session_changes_unsaved")),
+            "No project was attached",
+        ),
+        (
+            true,
+            Some((StatusCode::SERVICE_UNAVAILABLE, "internal")),
+            "outcome unconfirmed",
+        ),
     ] {
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let requests = captured.clone();
@@ -924,9 +938,9 @@ async fn add_project_remote_requires_the_fence_and_never_replays_a_lost_receipt(
             }))
             .route("/api/sessions/{id}/projects", post(move |axum::extract::Path(id): axum::extract::Path<String>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
                 requests.lock().unwrap().push((id, headers[RUNTIME_EPOCH_HEADER].clone(), body));
-                if forbidden {
-                    return Response::builder().status(StatusCode::FORBIDDEN)
-                        .header(agent_of_empires::daemon::ERROR_CODE_HEADER, "access_policy_denied")
+                if let Some((status, code)) = refusal {
+                    return Response::builder().status(status)
+                        .header(agent_of_empires::daemon::ERROR_CODE_HEADER, code)
                         .body(Body::from(r#"{"message":"private-daemon-path"}"#)).unwrap();
                 }
                 Response::builder().header(RUNTIME_EPOCH_HEADER, "epoch").header(RUNTIME_REVISION_HEADER, "2")
@@ -960,8 +974,13 @@ async fn add_project_remote_requires_the_fence_and_never_replays_a_lost_receipt(
         task.abort();
         assert_ne!(result.exit, 0);
         assert!(result.stderr.contains(expected), "{}", result.stderr);
-        if supports_attach && !forbidden {
+        if expected == "outcome unconfirmed" {
             assert!(result.stderr.contains("aoe session show --json selected"));
+        }
+        if expected == "No project was attached" {
+            assert!(result.stderr.contains("Retry"), "{}", result.stderr);
+            assert!(!result.stderr.contains("outcome unconfirmed"));
+            assert!(!result.stderr.contains("retained checkout"));
         }
         let progress = "Attaching 'frontend' to 'Shared'; this can take several minutes.";
         assert_eq!(

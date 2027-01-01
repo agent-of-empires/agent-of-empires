@@ -239,7 +239,7 @@ pub(crate) fn is_other_builtin_hook_path(
 }
 
 /// The HOME an agent launched with `env` sees: the list's own, else AoE's.
-fn agent_home(home: &Path, env: &[String]) -> PathBuf {
+pub(crate) fn agent_home(home: &Path, env: &[String]) -> PathBuf {
     crate::session::environment::resolve_host_environment_value(env, "HOME")
         .filter(|own| !own.is_empty())
         .map_or_else(|| home.to_path_buf(), PathBuf::from)

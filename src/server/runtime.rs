@@ -1207,6 +1207,81 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn acp_turn_end_reuses_status_projection_unless_it_marks_unread() {
+        use crate::acp::event_sender::{EventMetadata, EventScope};
+        use crate::acp::{protocol::AcpBroadcastFrame, Event};
+        use crate::server::acp_events::{acp_event_listener, turn_end_gate_for_test};
+        use crate::session::{Instance, Status, View};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let limit = Duration::from_secs(10);
+        for unread in [false, true] {
+            let mut row = Instance::new("turn", "/tmp");
+            row.runtime = View::Structured;
+            row.status = Status::Running;
+            let id = row.id.clone();
+            let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+            let listener = tokio::spawn(acp_event_listener(state.clone()));
+            let gate = turn_end_gate_for_test(&id);
+            let mut changes = state.status_tx.subscribe();
+            let frame = AcpBroadcastFrame::from_qualified(
+                id,
+                1,
+                Arc::new(Event::Stopped {
+                    reason: "prompt_complete".into(),
+                    initiator: None,
+                }),
+                &EventMetadata {
+                    scope: EventScope::SessionCurrent,
+                    ..EventMetadata::history()
+                },
+                None,
+                None,
+                Some(Status::Idle),
+            );
+            crate::session::set_unread_enabled(unread);
+            state.acp_events_tx.send(frame).unwrap();
+            tokio::time::timeout(limit, gate.arrived)
+                .await
+                .unwrap()
+                .unwrap();
+            crate::session::set_unread_enabled(true);
+            let change = changes
+                .try_recv()
+                .expect("status committed before the turn-end write");
+            let before = state
+                .runtime
+                .publish_after(&state, change.publication_fence)
+                .await
+                .unwrap();
+            assert_eq!(before.value.contents.sessions[0].status, "Idle");
+            assert!(!before.value.contents.sessions[0].unread);
+            let runs = state.runtime.projection_runs.load(Ordering::Relaxed);
+            gate.release.send(()).unwrap();
+            tokio::time::timeout(limit, gate.applied)
+                .await
+                .unwrap()
+                .unwrap();
+            let since = state
+                .runtime
+                .publish_requested
+                .lock()
+                .unwrap()
+                .take()
+                .expect("listener wake");
+            let after = state.runtime.publish_after(&state, since).await.unwrap();
+            assert_eq!(after.value.contents.sessions[0].unread, unread);
+            assert_eq!(
+                state.runtime.projection_runs.load(Ordering::Relaxed) - runs,
+                u64::from(unread)
+            );
+            listener.abort();
+            _ = listener.await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn an_older_queued_request_cannot_hide_a_newer_committed_change() {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut row = crate::session::Instance::new("shared", "/repo");

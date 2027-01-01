@@ -382,7 +382,7 @@ fn fixture_sessions(home: &Path) -> Vec<serde_json::Value> {
                 false,
                 false,
             );
-            value["view"] = serde_json::json!(View::Terminal);
+            value["runtime"] = serde_json::json!(View::Terminal);
             value["agent_session_id"] = serde_json::Value::Null;
             value
         },

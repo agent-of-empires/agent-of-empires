@@ -25,8 +25,10 @@ pub enum ForkSeed {
     },
     /// Structured fork: send ACP `session/fork` against
     /// `parent_acp_session_id`; the adapter mints the child id.
+    /// `parent_session_id` is the AoE row holding that conversation, when known.
     Structured {
         parent_acp_session_id: String,
+        parent_session_id: Option<String>,
         /// The sandboxed source's agent store, which only the Daemon sets.
         source_store: Option<std::path::PathBuf>,
     },

@@ -1045,9 +1045,49 @@ pub(crate) async fn managed_control_session_without_autonomous(
         "claude",
         None,
         (false, false),
-        None,
+        ManagedStoreFixture::Opaque(None),
     )
     .await
+}
+
+#[cfg(test)]
+pub(crate) async fn managed_control_session_with_pinned_adapter(
+    scope: &mut crate::server::managed::ManagedScope,
+    label: &str,
+) -> ManagedControlSession {
+    managed_control_session_with_features(
+        scope,
+        label,
+        "claude",
+        "claude",
+        None,
+        (false, true),
+        ManagedStoreFixture::Pinned,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn managed_control_session_without_autonomous_with_pinned_adapter(
+    scope: &mut crate::server::managed::ManagedScope,
+    label: &str,
+) -> ManagedControlSession {
+    managed_control_session_with_features(
+        scope,
+        label,
+        "claude",
+        "claude",
+        None,
+        (false, false),
+        ManagedStoreFixture::Pinned,
+    )
+    .await
+}
+
+#[cfg(test)]
+enum ManagedStoreFixture {
+    Opaque(Option<std::path::PathBuf>),
+    Pinned,
 }
 
 #[cfg(test)]
@@ -1067,7 +1107,7 @@ pub(crate) async fn managed_control_session_as(
         tool,
         options,
         (steering, true),
-        native_store,
+        ManagedStoreFixture::Opaque(native_store),
     )
     .await
 }
@@ -1080,10 +1120,15 @@ async fn managed_control_session_with_features(
     tool: &str,
     options: Option<serde_json::Value>,
     (steering, autonomous): (bool, bool),
-    native_store: Option<std::path::PathBuf>,
+    store_fixture: ManagedStoreFixture,
 ) -> ManagedControlSession {
     let project = scope.tempdir();
-    let native_store = native_store.unwrap_or_else(|| {
+    let pinned = matches!(&store_fixture, ManagedStoreFixture::Pinned);
+    let native_store = match store_fixture {
+        ManagedStoreFixture::Opaque(path) => path,
+        ManagedStoreFixture::Pinned => None,
+    }
+    .unwrap_or_else(|| {
         crate::session::get_app_dir()
             .unwrap()
             .join("managed-control-native-store")
@@ -1111,60 +1156,60 @@ async fn managed_control_session_with_features(
             {"id": "plan", "name": "Plan"}
         ]
     });
-    let (config, native) = scope.native_peer(
-        project.path().into(),
-        agent_key,
-        tool,
-        move |request| match request["method"].as_str().unwrap() {
-            "initialize" => {
-                let mut meta = serde_json::json!({"steering":{"supported":steering}});
-                if autonomous {
-                    meta["ompAutonomousTurns"] = serde_json::json!({"version":1});
+    let respond = move |request: &serde_json::Value| match request["method"].as_str().unwrap() {
+        "initialize" => {
+            let mut meta = serde_json::json!({"steering":{"supported":steering}});
+            if autonomous {
+                meta["ompAutonomousTurns"] = serde_json::json!({"version":1});
+            }
+            Some(serde_json::json!({
+                "jsonrpc":"2.0", "id":request["id"],
+                "result":{
+                    "protocolVersion":1,
+                    "agentCapabilities":{"loadSession":true},
+                    "_meta":meta
                 }
-                Some(serde_json::json!({
-                    "jsonrpc":"2.0", "id":request["id"],
-                    "result":{
-                        "protocolVersion":1,
-                        "agentCapabilities":{"loadSession":true},
-                        "_meta":meta
-                    }
-                }))
-            }
-            "session/new" | "session/load" => {
-                let sid = if request["method"] == "session/new" {
-                    serde_json::Value::String(response_sid.clone())
-                } else {
-                    request["params"]["sessionId"].clone()
-                };
-                Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],
+            }))
+        }
+        "session/new" | "session/load" => {
+            let sid = if request["method"] == "session/new" {
+                serde_json::Value::String(response_sid.clone())
+            } else {
+                request["params"]["sessionId"].clone()
+            };
+            Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],
                     "result":{"sessionId":sid,"configOptions":config_options,"modes":modes}}))
-            }
-            "session/set_mode" => {
-                modes["currentModeId"] = request["params"]["modeId"].clone();
-                Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{}}))
-            }
-            "session/set_config_option" => {
-                let selected = config_options
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|option| option["id"] == request["params"]["configId"])
-                    .expect("the actual Native peer accepts only its advertised options");
-                selected["currentValue"] = request["params"]["value"].clone();
-                Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],
+        }
+        "session/set_mode" => {
+            modes["currentModeId"] = request["params"]["modeId"].clone();
+            Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{}}))
+        }
+        "session/set_config_option" => {
+            let selected = config_options
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|option| option["id"] == request["params"]["configId"])
+                .expect("the actual Native peer accepts only its advertised options");
+            selected["currentValue"] = request["params"]["value"].clone();
+            Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],
                     "result":{"configOptions":config_options}}))
-            }
-            "session/prompt" => {
-                sent.send(request.clone()).unwrap();
-                None
-            }
-            "_session/steering" if steering => Some(serde_json::json!({
-                "jsonrpc":"2.0","id":request["id"],"result":{"outcome":"injected"}
-            })),
-            "session/cancel" => None,
-            other => panic!("unexpected Native method: {other}"),
-        },
-    );
+        }
+        "session/prompt" => {
+            sent.send(request.clone()).unwrap();
+            None
+        }
+        "_session/steering" if steering => Some(serde_json::json!({
+            "jsonrpc":"2.0","id":request["id"],"result":{"outcome":"injected"}
+        })),
+        "session/cancel" => None,
+        other => panic!("unexpected Native method: {other}"),
+    };
+    let (config, native) = if pinned {
+        scope.native_peer_with_pinned_adapter(project.path().into(), agent_key, tool, respond)
+    } else {
+        scope.native_peer(project.path().into(), agent_key, tool, respond)
+    };
     let mut client = scope.spawn(config, label).await.unwrap();
     client.ready().await;
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1462,10 +1507,21 @@ pub(crate) fn workspace_capturing_launcher() -> (
     crate::acp::supervisor::Launcher,
     Arc<std::sync::Mutex<Vec<Option<crate::session::WorkspaceInfo>>>>,
 ) {
+    capturing_launcher(|config| config.workspace_info.clone())
+}
+
+/// A launcher that records `pick` of each launch's config and fails the launch.
+#[cfg(test)]
+pub(crate) fn capturing_launcher<T: Send + 'static>(
+    pick: fn(&crate::acp::acp_client::SpawnConfig) -> T,
+) -> (
+    crate::acp::supervisor::Launcher,
+    Arc<std::sync::Mutex<Vec<T>>>,
+) {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = Arc::clone(&seen);
     let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, _id| {
-        recorded.lock().unwrap().push(config.workspace_info.clone());
+        recorded.lock().unwrap().push(pick(&config));
         Box::pin(async {
             Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
                 "test launcher".into(),

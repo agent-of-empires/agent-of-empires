@@ -81,6 +81,7 @@ pub(super) fn resolve_create_fork_seed(
     if structured {
         return Ok(crate::session::ForkSeed::Structured {
             parent_acp_session_id: parent_id.to_string(),
+            parent_session_id: None,
             source_store: None,
         });
     }
@@ -108,6 +109,21 @@ pub(super) fn fork_parent<'a>(
             .ok()
             .map(|(index, _)| &parents[index])
     }
+}
+
+/// The one host row of `profile`'s store holding structured conversation `parent_id`, for a
+/// fork on the host; `None` when no row or several rows hold it.
+pub(super) fn unique_structured_fork_source<'a>(
+    parent_id: &str,
+    profile: &str,
+    rows: &'a [crate::session::Instance],
+) -> Option<&'a crate::session::Instance> {
+    let mut sources = rows.iter().filter(|row| {
+        row.acp_session_id.as_deref() == Some(parent_id)
+            && row.effective_profile() == profile
+            && !row.is_sandboxed()
+    });
+    sources.next().filter(|_| sources.next().is_none())
 }
 
 fn elect_fork_parent<'a>(
@@ -204,6 +220,8 @@ struct StructuredForkSource {
     store: std::path::PathBuf,
     mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
     workspace: Option<crate::session::WorkspaceInfo>,
+    /// The picked row's id and profile.
+    row: (String, String),
 }
 
 fn non_blank(id: &Option<String>) -> Option<String> {
@@ -373,6 +391,7 @@ async fn sandboxed_fork_source(
                             store,
                             mcp_toggles: row.mcp_toggles.clone(),
                             workspace: row.workspace_info.clone(),
+                            row: (row.id.clone(), row.effective_profile()),
                         }),
                     }),
                     Err(reason) => {
@@ -593,7 +612,7 @@ pub(super) async fn resolve_canonical_fork_seed(
             "The source session has no valid conversation id to fork",
         )
     })?;
-    resolve_create_fork_seed(
+    let mut seed = resolve_create_fork_seed(
         parent_id,
         source.is_structured(),
         std::slice::from_ref(source),
@@ -604,7 +623,15 @@ pub(super) async fn resolve_canonical_fork_seed(
             "fork_unsupported",
             denied.user_message(&source.title, &source.id, &source.effective_profile()),
         )
-    })
+    })?;
+    if let crate::session::ForkSeed::Structured {
+        parent_session_id, ..
+    } = &mut seed
+    {
+        // Another profile's children are never read.
+        *parent_session_id = (source.effective_profile() == profile).then(|| source.id.clone());
+    }
+    Ok(seed)
 }
 
 /// The ACP registry key a create request resolves to: an explicit `agent_name`
@@ -2564,12 +2591,38 @@ pub(crate) async fn create_session_with(
                 }
             };
             match resolve_create_fork_seed(parent_id, structured, &parents) {
-                Ok(seed) => {
+                Ok(mut seed) => {
                     let inherited = |row: &crate::session::Instance| {
                         (row.mcp_toggles.clone(), row.workspace_info.clone())
                     };
                     (fork_toggles, fork_workspace) = if structured {
                         let rows = state.instances.read().await;
+                        if let crate::session::ForkSeed::Structured {
+                            parent_session_id, ..
+                        } = &mut seed
+                        {
+                            // Children come from the row whose conversation is copied, and
+                            // never from another profile's.
+                            *parent_session_id = match &sandboxed_source {
+                                Some(source) => {
+                                    let (id, profile) = &source.row;
+                                    (profile == validation_profile).then(|| id.clone())
+                                }
+                                None => unique_structured_fork_source(
+                                    parent_id,
+                                    validation_profile,
+                                    &rows,
+                                )
+                                .map(|row| row.id.clone()),
+                            };
+                            if parent_session_id.is_none() {
+                                tracing::warn!(
+                                    target: "session.create",
+                                    parent_acp_session_id = %parent_id,
+                                    "structured fork found no parent session row to copy from in its profile; it gets no copied subagent children"
+                                );
+                            }
+                        }
                         fork_parent(parent_id, true, &rows).map(inherited)
                     } else {
                         fork_parent(parent_id, false, &parents).map(inherited)

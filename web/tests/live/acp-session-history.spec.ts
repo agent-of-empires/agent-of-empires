@@ -217,6 +217,7 @@ test("view switch preserves the claude conversation in both directions", async (
   const replay = "round-trip transcript line qwerty";
   const serve = await spawnServe({
     acp: true,
+    acpAdapterMode: "managed-claude",
     extraEnv: { FAKE_ACP_LOAD_REPLAY: replay },
     seedFn: ({ home }) => {
       const projectDir = join(home, "kc-project");
@@ -281,7 +282,11 @@ test("view switch preserves the claude conversation in both directions", async (
 });
 
 test("switch to terminal resumes the claude conversation (keep context)", async ({ spawnServe }) => {
-  const { serve, sessionId } = await startAcpSession(spawnServe, { title: "acp-keep-context", tool: "claude" });
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "acp-keep-context",
+    tool: "claude",
+    acpAdapterMode: "managed-claude",
+  });
 
   let acpSessionId = "";
   await expect
@@ -294,14 +299,9 @@ test("switch to terminal resumes the claude conversation (keep context)", async 
       { timeout: 15_000, intervals: [100, 200, 400] },
     )
     .not.toBe("");
-  const session = (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId);
-  expect(typeof session?.project_path).toBe("string");
-  const cwd = realpathSync(session!.project_path as string);
-  seedTranscript(serve.home, cwd.replace(/[^a-zA-Z0-9-]/g, "-"), acpSessionId, cwd, "keep-context handoff");
-
   const disableRes = await postAcp(serve.baseUrl, sessionId, "/disable");
-  expect(disableRes.ok).toBeTruthy();
-  expect(((await disableRes.json()) as { view?: string }).view === "structured").toBe(false);
+  expect(disableRes.ok, disableRes.ok ? undefined : await disableRes.text()).toBe(true);
+  expect(await disableRes.json()).toMatchObject({ view: "terminal" });
 
   // The shim logs argv as JSON; `--resume <id>` rather than the fresh-start `--session-id <id>`.
   const fakeLog = join(serve.home, "fake-acp.log");

@@ -1170,8 +1170,16 @@ impl ConversationCarry {
 
     fn copy_planned(&self) -> Result<()> {
         if self.required && !self.session_ids.is_empty() {
-            self.execute()
+            let confirmed = self
+                .execute()
                 .context("could not carry the conversation to the new account")?;
+            for session_id in &self.session_ids {
+                anyhow::ensure!(
+                    confirmed.contains(session_id),
+                    "could not carry conversation {session_id}: no confirmed transcript in {}",
+                    self.source_root.display()
+                );
+            }
         } else {
             self.run();
         }
@@ -1329,6 +1337,7 @@ pub(crate) fn copy_sandboxed_fork_parent(
         source_image,
         relabel,
         Existing::ReplaceOlder,
+        || Ok(()),
     )?;
     execution.stores[0] = target;
     execution.exported_default_store = None;
@@ -1532,11 +1541,13 @@ pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
 }
 
 /// Put the newest file the agent keeps for `session_id` in `source_store` at the same path in
-/// the sandboxed fork `child`'s store, up to its last complete line.
+/// the sandboxed fork `child`'s store, up to its last complete line. A file already there is
+/// kept; otherwise `capture` runs just before the copy, so a file there implies it succeeded.
 pub fn copy_fork_conversation(
     source_store: &Path,
     child: &Instance,
     session_id: &str,
+    capture: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let (layout, child_store, image) = (|| -> Result<_> {
         let (agent, store) = fork_store(child).context("the fork has no sandbox store")?;
@@ -1559,6 +1570,7 @@ pub fn copy_fork_conversation(
         image,
         selinux_relabel(child),
         Existing::Keep,
+        capture,
     )
 }
 
@@ -1573,6 +1585,10 @@ pub(crate) enum Existing {
 /// Put the newest file `layout` names for `session_id` in `source_store` at the same path in
 /// `target_store`, up to its last complete line. A source AoE is denied is read by a container
 /// of `helper_image`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "source and target routes carry distinct proof inputs"
+)]
 pub(crate) fn copy_conversation(
     source_store: &Path,
     target_store: &Path,
@@ -1581,6 +1597,7 @@ pub(crate) fn copy_conversation(
     helper_image: &str,
     relabel: bool,
     existing: Existing,
+    capture: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     try_copy_conversation(
         source_store,
@@ -1590,6 +1607,7 @@ pub(crate) fn copy_conversation(
         helper_image,
         relabel,
         existing,
+        capture,
     )
     .map_err(|error| {
         if error.is::<ForkCopyRefusal>() {
@@ -1606,6 +1624,10 @@ pub(crate) fn selinux_relabel(instance: &Instance) -> bool {
         .selinux_relabel
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "source and target routes carry distinct proof inputs"
+)]
 fn try_copy_conversation(
     source_store: &Path,
     target_store: &Path,
@@ -1614,6 +1636,7 @@ fn try_copy_conversation(
     helper_image: &str,
     relabel: bool,
     existing: Existing,
+    capture: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     // The id names a file, and an ACP id can be any string.
     anyhow::ensure!(is_valid_session_id(session_id), ForkCopyRefusal::UnsafeId);
@@ -1625,6 +1648,7 @@ fn try_copy_conversation(
             return Ok(());
         }
     }
+    capture()?;
 
     let SourceFile {
         relative,
@@ -1891,10 +1915,9 @@ fn config_root(
     agent: &'static AgentDef<'static>,
     home: &Path,
 ) -> Option<PathBuf> {
-    let declared = resolve_config_or_warn(profile)
-        .session
-        .agent_config_dir_for(tool, home);
+    let config = resolve_config_or_warn(profile);
     if instance.is_sandboxed() {
+        let declared = config.session.agent_config_dir_for(tool, home);
         return container_config::sandbox_store_dir(
             agent.name,
             home,
@@ -1904,12 +1927,41 @@ fn config_root(
         .ok()
         .flatten();
     }
-    host_store(
-        agent.name,
-        declared.as_deref(),
-        &instance.resolved_host_environment(),
-    )
-    .ok()
+    let environment = instance.host_environment_under(profile, config.environment);
+    // `~/` follows the HOME the launch gives the agent, not the Daemon's.
+    let declared = config
+        .session
+        .agent_config_dir_for(tool, &crate::hooks::agent_home(home, &environment));
+    host_store(agent.name, declared.as_deref(), &environment).ok()
+}
+
+/// A profile swap copies the transcript to the store the incoming profile's launch reads.
+#[cfg(test)]
+#[test]
+#[serial_test::serial]
+fn a_profile_swap_resolves_each_store_under_its_own_home() {
+    let app = crate::session::test_support::isolate_app_dir();
+    let work_home = app.path().join("a");
+    let environment = serde_json::json!([format!("HOME={}", work_home.display())]);
+    let mut work = crate::session::ProfileConfig::default();
+    work.overrides.insert("environment".into(), environment);
+    crate::session::save_profile_config("work", &work).unwrap();
+    let (at_work, at_default) = (work_home.join(".claude"), app.path().join(".claude"));
+    for (from, to, source, target) in [
+        ("work", "default", &at_work, &at_default),
+        ("default", "work", &at_default, &at_work),
+    ] {
+        let mut row = Instance::new("swap", "/tmp");
+        row.source_profile = from.into();
+        let root = |profile| host_account_root(&row, profile, "claude").unwrap();
+        assert_eq!((&root(from), &root(to)), (source, target), "{from} to {to}");
+    }
+    let declared = serde_json::json!({ "agent_config_dir": { "claude": "~/acct" } });
+    work.overrides.insert("session".into(), declared);
+    crate::session::save_profile_config("work", &work).unwrap();
+    let row = Instance::new("swap", "/tmp");
+    let root = host_account_root(&row, "work", "claude").unwrap();
+    assert_eq!(root, work_home.join("acct"));
 }
 
 /// The config root `tool` reads for this host session, which identifies the account behind it.
@@ -2139,6 +2191,50 @@ mod tests {
             session_ids: session_ids.iter().map(|id| id.to_string()).collect(),
             required: false,
             reserved_only: false,
+        }
+    }
+
+    #[test]
+    fn a_required_planned_carry_confirms_every_conversation() {
+        let ids = [
+            "11111111-2222-4333-8444-555555555555",
+            "66666666-7777-4888-8999-000000000000",
+        ];
+        for required in [false, true] {
+            for available in 0..=ids.len() {
+                let directory = tempfile::tempdir().unwrap();
+                let source = directory.path().join("source");
+                let target = directory.path().join("target");
+                std::fs::create_dir(&source).unwrap();
+                for id in ids.iter().take(available) {
+                    seed_transcript(&source, "-work", id, "conversation\n");
+                }
+                let mut planned = carry(&source, &target, &ids);
+                if required {
+                    planned.require();
+                }
+                let result = planned.copy_planned();
+                assert_eq!(
+                    result.is_ok(),
+                    !required || available == ids.len(),
+                    "required={required}, available={available}: {result:?}"
+                );
+                for (index, id) in ids.iter().enumerate() {
+                    let transcript = target.join("projects/-work").join(format!("{id}.jsonl"));
+                    if index < available {
+                        assert_eq!(
+                            std::fs::read_to_string(transcript).unwrap(),
+                            "conversation\n",
+                            "required={required}, available={available}, id={id}"
+                        );
+                    } else {
+                        assert!(
+                            !transcript.exists(),
+                            "required={required}, available={available}, id={id}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2462,7 +2558,7 @@ esac
         }
         let restore = locked.map(|relative| lock(bin, source.join(relative)));
         let (child, store) = fork_child();
-        let result = copy_fork_conversation(&source, &child, FORK_SID);
+        let result = copy_fork_conversation(&source, &child, FORK_SID, || Ok(()));
         drop(restore);
 
         let mut wrong = Vec::new();
@@ -2542,7 +2638,16 @@ esac
         std::fs::create_dir_all(store).unwrap();
         let first = || {
             let existing = Existing::ReplaceOlder;
-            copy_conversation(&source, store, layout, FORK_SID, "none", false, existing)
+            copy_conversation(
+                &source,
+                store,
+                layout,
+                FORK_SID,
+                "none",
+                false,
+                existing,
+                || Ok(()),
+            )
         };
         std::thread::scope(|scope| {
             let forks: Vec<_> = (0..8).map(|_| scope.spawn(first)).collect();
@@ -2614,7 +2719,7 @@ esac
         std::fs::write(source.join("projects/escape.jsonl"), "secret\n").unwrap();
         let (child, store) = fork_child();
 
-        let error = copy_fork_conversation(&source, &child, "../escape").unwrap_err();
+        let error = copy_fork_conversation(&source, &child, "../escape", || Ok(())).unwrap_err();
         assert!(format!("{error:#}").contains("file name"), "{error:#}");
         assert!(contents(&store).is_empty());
     }
@@ -2632,7 +2737,7 @@ esac
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink("elsewhere", &link).unwrap();
 
-        let error = copy_fork_conversation(&source, &child, FORK_SID).unwrap_err();
+        let error = copy_fork_conversation(&source, &child, FORK_SID, || Ok(())).unwrap_err();
         assert!(format!("{error:#}").contains("already has"), "{error:#}");
     }
 

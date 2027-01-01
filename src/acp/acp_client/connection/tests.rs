@@ -199,7 +199,9 @@ async fn spawn_direct_connection(
         child: None,
         pending_responders: Arc::default(),
         resources,
-        mode: ConnectMode::Fresh,
+        mode: ConnectMode::Fresh {
+            fork_children: Vec::new(),
+        },
         ready_tx,
         profile: &crate::acp::agent_profiles::GEMINI,
         expected_agent: ExpectedAgent::Gemini,

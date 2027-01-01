@@ -1813,6 +1813,8 @@ fn commit_terminal_in(
         row.acp_establishment = None;
         row.import_pending = None;
         row.fork_pending = None;
+        row.fork_parent_session_id = None;
+        row.fork_children = None;
         row.acp_load_session_capable = None;
         row.status = Status::Stopped;
         row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, key.generation);
@@ -4178,7 +4180,7 @@ mod tests {
             std::fs::create_dir_all(&default_transcripts).unwrap();
             std::fs::write(default_transcripts.join(format!("{final_sid}.jsonl")), b"wrong store\n").unwrap();
             let mut news = 0;
-            let (config, native) = scope.native_peer(project.path().into(), "claude", "claude", move |request| {
+            let (config, native) = scope.native_peer_with_pinned_adapter(project.path().into(), "claude", "claude", move |request| {
                 let id = request.get("id")?;
                 match request["method"].as_str().unwrap() {
                     "initialize" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,

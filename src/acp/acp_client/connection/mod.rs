@@ -1003,7 +1003,7 @@ pub(super) async fn run_connection_task<W, R>(
                 ConnectMode::Resume { acp_session_id, .. } => {
                     Some(SessionId::from(acp_session_id.clone()))
                 }
-                ConnectMode::Fresh => None,
+                ConnectMode::Fresh { .. } => None,
             };
             Arc::new(SessionIngress::new(initial))
         });

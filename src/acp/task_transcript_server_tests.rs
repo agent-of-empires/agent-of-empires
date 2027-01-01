@@ -877,15 +877,16 @@ pub(crate) mod resource_test_support {
                 .receipt_snapshot()
                 .unwrap();
             let session_id = receipt.session_id().unwrap().to_owned();
+            assert!(
+                managed.actual().native_store.is_none(),
+                "opaque resource fixtures must not acquire native-store proof"
+            );
             let home = if agent_key == "claude" {
-                managed
-                    .actual()
-                    .native_store
-                    .as_ref()
-                    .filter(|binding| binding.agent == agent_key && binding.filesystem == "host")
-                    .and_then(|binding| binding.stores.first())
-                    .expect("the actual original declares its host Claude store")
-                    .clone()
+                crate::process::worker_registry::load(&managed.id)
+                    .unwrap()
+                    .expect("the actual resource runner is recorded")
+                    .claude_home
+                    .expect("the actual runner records its launch-time task route")
             } else {
                 workdir.path().to_path_buf()
             };

@@ -44,7 +44,8 @@ pub use agents::{
 pub use drain::container_remains;
 pub use launch::enabled_container;
 pub use launch::{
-    apply_declared_config_dir, declared_config_key, host_spawn_environment, with_durable_launch,
+    apply_declared_config_dir, declared_config_key, host_spawn_environment, record_fork_children,
+    with_durable_launch,
 };
 pub use sink::{BroadcastSink, ChannelSink, Persisted, WorkerPublication};
 
@@ -363,6 +364,9 @@ enum WorkerKind {
     Stdio,
 }
 
+/// A fork's parent session id and the children it still owes.
+type AdoptedFork = Option<(String, Vec<crate::acp::state::SubagentRecord>)>;
+
 #[derive(Clone)]
 pub(super) struct PendingContextReset {
     pub(super) profile: String,
@@ -393,6 +397,8 @@ pub struct WorkerHandle {
     /// attach, so a plugin change cannot make prompts disagree with the running adapter.
     /// `None` only for test fixtures, which resolve live.
     pinned: Option<Classified>,
+    /// An adopted fork's parent and children, kept until its assignment so a reattach still owes them.
+    adopted_fork: AdoptedFork,
 }
 
 /// A lifecycle snapshot enriched with the live worker's native session identity.
@@ -534,7 +540,7 @@ pub(crate) struct ConstructionFinish {
     context_reset: Option<PendingContextReset>,
     mode: Option<String>,
     respawn: bool,
-    attached: Option<(Option<String>, Classified)>,
+    attached: Option<(Option<String>, Classified, AdoptedFork)>,
     manual_rate_limit_resume: Option<crate::time::Timestamp>,
 }
 
@@ -911,6 +917,8 @@ pub struct SpawnRequest {
     pub stored_acp_session_id: Option<String>,
     /// Parent ACP session id to `session/fork` from.
     pub fork_from: Option<String>,
+    /// AoE session holding the `fork_from` conversation, whose subagent children the fork copies.
+    pub fork_parent_session_id: Option<String>,
     pub sandbox_continuation: SandboxContinuation,
     pub sandbox_info: Option<SandboxInfo>,
     /// `Instance.workspace_info`; a sandboxed workspace container mounts its main repos too.
@@ -1535,6 +1543,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         let handle = workers.get(session_id)?;
         if !lock_recover(&self.lifecycle).is_running(session_id)
             || handle.native_session_id.as_deref() != Some(acp_session_id)
+        {
+            return None;
+        }
+        // An unproven launch store only names a guess, which no terminal may bind.
+        if handle
+            .client
+            .establishment_projection()
+            .and_then(|projection| projection.receipt_snapshot())
+            .is_some_and(|receipt| receipt.transcript_shared_with_cli == Some(false))
         {
             return None;
         }

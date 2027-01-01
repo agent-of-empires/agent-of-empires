@@ -1792,6 +1792,10 @@ Folders are opened without following symlinks and checked through the opened han
 
 Both take `?scope=` for what the working tree is compared against: `branch` (the default) is the merge-base with the session's diff base branch, and `uncommitted` is HEAD. Any other value is a `400`. `/diff/file` also takes `?path=` and, for a workspace session, `?repo=`.
 
+## Project attachment
+
+`POST /api/sessions/{id}/projects` answers `503` with `AoE-Error-Code: session_changes_unsaved` when the selected Session has an unresolved conversation change. This refusal leaves the projects unchanged, including when adding to an existing workspace. Open the Session in the web dashboard, choose **Retry** if offered or **Start fresh**, then add the project again. A `503` without this code does not establish that the attachment was refused before any changes.
+
 ## POST /api/sessions/{id}/send
 
 Type a message into the agent and press Enter, the same way the TUI's

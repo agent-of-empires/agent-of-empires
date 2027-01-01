@@ -1012,6 +1012,8 @@ async fn edit_session(
         after.agent_session_binding = current.agent_session_binding.clone();
         after.resume_binding = current.resume_binding.clone();
         after.fork_pending = current.fork_pending.clone();
+        after.fork_parent_session_id = current.fork_parent_session_id.clone();
+        after.fork_children = current.fork_children.clone();
         after.import_pending = current.import_pending;
         let changes = [(current, after)];
         let (before, after) = (&changes[0].0, &changes[0].1);
@@ -1682,7 +1684,13 @@ fn attach_project_diagnostic(
 }
 
 fn attach_project_refusal(code: ApiErrorCode) -> axum::response::Response {
-    api_error_with_code_header(code, "Project attachment refused")
+    let message = match code {
+        ApiErrorCode::SessionChangesUnsaved => {
+            "No project was attached because this Session's conversation is not confirmed. Open the Session in the web dashboard, choose Retry if offered or Start fresh, then add the project again."
+        }
+        _ => "Project attachment refused",
+    };
+    api_error_with_code_header(code, message)
 }
 
 /// Resolve the request's `project` field to a host path: an absolute path is

@@ -105,6 +105,10 @@ pub struct WorkerRecord {
     pub additional_dirs: Vec<PathBuf>,
     pub provider_env_keys: Vec<String>,
     pub stored_acp_session_id: Option<String>,
+    /// Effective host route for background tailers only. It does not prove that the adapter
+    /// reads this store and must not authorize binding or copying native conversation IDs.
+    #[serde(default)]
+    pub claude_home: Option<PathBuf>,
     #[serde(default)]
     pub source_profile: Option<String>,
     #[serde(default)]
@@ -320,6 +324,7 @@ impl WorkerRecord {
             additional_dirs,
             provider_env_keys,
             stored_acp_session_id,
+            claude_home: None,
             source_profile,
             prime_runtime: None,
             generation: 0,
@@ -361,6 +366,7 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
         "additional_dirs": ["/extra"],
         "provider_env_keys": ["ANTHROPIC_API_KEY"],
         "stored_acp_session_id": "acp",
+        "claude_home": "/home/claude",
         "source_profile": "default",
         "prime_runtime": crate::process::prime::persisted_sample(),
         "generation": 5_000_000_000_u64,

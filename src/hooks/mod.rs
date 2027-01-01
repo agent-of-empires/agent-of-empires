@@ -63,8 +63,8 @@ pub use status_file::{
 #[cfg(test)]
 pub(crate) use targets::iter_all_hook_targets_in;
 pub(crate) use targets::{
-    has_aoe_marker, is_other_builtin_hook_path, iter_hook_targets, iter_hook_targets_in,
-    HookTarget, HookTargetKind,
+    agent_home, has_aoe_marker, is_other_builtin_hook_path, iter_hook_targets,
+    iter_hook_targets_in, HookTarget, HookTargetKind,
 };
 pub(crate) use trust::open_regular_for_write;
 pub use trust::{

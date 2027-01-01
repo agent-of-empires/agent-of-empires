@@ -627,6 +627,9 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
         return ResumeOutcome::Retry;
     }
     requeue_interrupted_monitor(&state, &id).await;
+    #[cfg(test)]
+    crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!("{id}#resume-guards"))
+        .await;
     let req = match prepare_launch(
         &state.session_service,
         &target,
@@ -750,6 +753,7 @@ async fn build_spawn_request(
         cwd,
         seed_history_replay,
         fork_from,
+        fork_parent_session_id,
         acp_mode_id,
         acp_effort,
         acp_model_config,
@@ -775,6 +779,7 @@ async fn build_spawn_request(
             PathBuf::from(&inst.project_path),
             inst.import_pending == Some(true),
             inst.fork_pending.clone(),
+            inst.fork_parent_session_id.clone(),
             inst.acp_mode_id.clone(),
             inst.acp_effort.clone(),
             inst.acp_model_config.clone(),
@@ -783,8 +788,7 @@ async fn build_spawn_request(
             inst.selected_claude_store_pin(),
             inst.clone(),
             // A view switch may have recorded the terminal conversation without seeing it.
-            target
-                .stored_acp_session_id
+            inst.acp_session_id
                 .as_ref()
                 .is_none_or(|stored| inst.agent_session_id.as_ref() == Some(stored))
                 && (inst.agent_session_id.is_some() || inst.pi_session_path.is_some()),
@@ -808,7 +812,7 @@ async fn build_spawn_request(
     let registry = supervisor.registry_snapshot().await;
     let sandbox_continuation = if instance.is_sandboxed()
         && seed_history_replay
-        && target.stored_acp_session_id.as_deref().is_some_and(|id| {
+        && instance.acp_session_id.as_deref().is_some_and(|id| {
             instance.agent_session_id.as_deref() == Some(id)
                 && instance.acp_transcript_cli_resumable(&registry, &agent)
         }) {
@@ -824,6 +828,7 @@ async fn build_spawn_request(
     .await
     .map_err(|_| PrepFailure::Raced)?;
     let account = super::launch_account(&instance);
+    let stored_acp_session_id = instance.acp_session_id.clone();
     let (sandbox_info, _exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
         native.clone(),
         instance,
@@ -897,8 +902,9 @@ async fn build_spawn_request(
         effort_explicit: acp_effort.is_some(),
         effort: acp_effort,
         model_config: acp_model_config,
-        stored_acp_session_id: target.stored_acp_session_id.clone(),
+        stored_acp_session_id,
         fork_from,
+        fork_parent_session_id,
         sandbox_continuation,
         sandbox_info,
         workspace_info,
@@ -1308,7 +1314,7 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_fixtures::test_state;
+    use super::super::test_fixtures::{structured_instance, test_state};
     use super::*;
     use std::time::Duration;
 
@@ -1488,6 +1494,30 @@ mod tests {
             .unwrap();
             assert_eq!(req.prior_conversation, expected, "{case}");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn build_spawn_request_does_not_restore_an_id_the_live_choice_dropped() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let mut row = structured_instance("cleared-resume", project.path().to_str().unwrap());
+        row.acp_session_id = Some("old".into());
+        let target = ResumeTarget::from_instance(&row);
+        assert_eq!(target.stored_acp_session_id.as_deref(), Some("old"));
+
+        row.acp_session_id = None;
+        row.resume_intent = crate::session::ResumeIntent::Cleared;
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let request = build_spawn_request(
+            &state.session_service,
+            &target,
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(request.stored_acp_session_id.is_none());
     }
 
     #[tokio::test]
@@ -2010,11 +2040,9 @@ while True:
     async fn a_drained_stale_host_worker_requires_both_save_evidence_and_sandbox_policy() {
         crate::server::managed::with_managed(|scope| {
             Box::pin(async move {
-                let mut live = crate::server::test_support::managed_control_session(
+                let mut live = crate::server::test_support::managed_control_session_with_pinned_adapter(
                     scope,
                     "stale-required",
-                    "claude",
-                    None,
                 )
                 .await;
                 let id = live.id().to_owned();

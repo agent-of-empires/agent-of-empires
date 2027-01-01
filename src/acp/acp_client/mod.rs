@@ -49,8 +49,8 @@ pub(crate) use update_events::native_compaction_cue;
 mod watchdog;
 
 pub use close::CloseSessionOutcome;
-pub(crate) use commands::ForceStopOutcome;
 pub use commands::PromptInput;
+pub(crate) use commands::{ForceStopOutcome, ForkRoster};
 pub use commands::{InitialPromptCancellation, PreparedInitialPrompt};
 pub use connection::CANCEL_ESCALATION_GRACE;
 pub use control::ControlLoss;
@@ -77,7 +77,7 @@ pub(crate) use spawn::{
     allowlisted_env_pairs_for, host_environment_denyreason, prepend_path_dirs,
     provider_env_denyreason,
 };
-pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
+pub use spawn::{host_store, ProxyFailurePolicy, ProxySpec, SpawnConfig};
 pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};
 
 use crate::acp::agent_compat::ExpectedAgent;
@@ -425,6 +425,7 @@ struct Launch {
     default_mode: Option<String>,
     default_model: Option<String>,
     mcp_servers: Vec<McpServer>,
+    /// Effective route for background tailers, not proof for binding native IDs.
     claude_home: Option<PathBuf>,
     cancellation: tokio_util::sync::CancellationToken,
     state: Arc<SessionState>,
@@ -645,7 +646,7 @@ impl PendingRunnerConnection {
         native_store: Option<crate::session::ExecutionBinding>,
         runner_exit: Option<RunnerExit>,
     ) -> Result<Self, AcpError> {
-        let newborn = matches!(launch.mode, ConnectMode::Fresh);
+        let newborn = matches!(launch.mode, ConnectMode::Fresh { .. });
         #[cfg(debug_assertions)]
         if newborn && take_injected_fresh_handshake_failure() {
             return Err(AcpError::Spawn(
@@ -1185,6 +1186,7 @@ impl AcpClient {
             return Err(AcpError::ProjectPathMissing { path: path.clone() });
         }
         check_admitted_plugin_adapter(&mut config)?;
+        let native_store_known = spawn::withhold_unproven_transcript_share(&mut config);
         inject_agent_cli_env(&mut config)?;
         let establishment = config
             .launch_lease
@@ -1249,13 +1251,15 @@ impl AcpClient {
         if cancellation.is_cancelled() {
             return Err(AcpError::Spawn("launch cancelled before spawning".into()));
         }
-        let launch = |sandbox, native_store: &Option<crate::session::ExecutionBinding>| Launch {
+        let launch = |sandbox, store_route: &Option<crate::session::ExecutionBinding>| Launch {
             projection: Arc::clone(&projection),
             native_scope: config
                 .launch_lease
                 .as_ref()
                 .and_then(|lease| lease.native_scope().ok().flatten()),
-            mode: ConnectMode::Fresh,
+            mode: ConnectMode::Fresh {
+                fork_children: config.fork_children.clone(),
+            },
             session_id: session_id.clone(),
             cwd: config.cwd.clone(),
             additional_dirs: config.additional_dirs.clone(),
@@ -1270,7 +1274,7 @@ impl AcpClient {
             default_mode: config.default_mode.clone(),
             default_model: config.default_model.clone(),
             mcp_servers: config.mcp_servers.clone(),
-            claude_home: native_store
+            claude_home: store_route
                 .as_ref()
                 .filter(|binding| binding.agent == "claude" && binding.filesystem == "host")
                 .and_then(|binding| binding.stores.first())
@@ -1305,7 +1309,7 @@ impl AcpClient {
                 return Err(AcpError::Spawn("launch cancelled before spawning".into()));
             }
             let runner_sandbox = sandbox.as_ref().map(|(handle, _)| handle);
-            let (runner_identity, native_store, runner_exit) =
+            let (runner_identity, store_route, runner_exit) =
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
             #[cfg(any(test, debug_assertions))]
@@ -1315,7 +1319,8 @@ impl AcpClient {
                 _ = entered.send(runner_identity);
                 _ = release.await;
             }
-            let launch = launch(sandbox, &native_store);
+            let launch = launch(sandbox, &store_route);
+            let native_store = store_route.filter(|_| native_store_known);
             let reattach = ReattachSpec {
                 socket_path: socket_path.clone(),
                 expected_owner: runner_identity,
@@ -1377,7 +1382,7 @@ impl AcpClient {
         .await
         .map_err(|error| AcpError::Spawn(error.to_string()))?
         .map_err(|error| AcpError::Spawn(error.to_string()))?;
-        let (mut child, native_store, prime_runtime, adapter_lease) = spawn_subprocess(&config)?;
+        let (mut child, store_route, prime_runtime, adapter_lease) = spawn_subprocess(&config)?;
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
         let child = Arc::new(Mutex::new(child));
         let agent = spawn::InProcAgent::hold(adapter_lease, &child);
@@ -1388,7 +1393,8 @@ impl AcpClient {
         let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
             return Err(AcpError::Spawn("agent has no stdio".into()));
         };
-        let launch = launch(sandbox, &native_store);
+        let launch = launch(sandbox, &store_route);
+        let native_store = store_route.filter(|_| native_store_known);
         let (label, install_binary) = (launch.session_id.0.clone(), launch.install_binary.clone());
         let (read_half, write_half) = tokio::io::split(batch::wrap(stdout, stdin));
         let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
@@ -1470,7 +1476,7 @@ impl AcpClient {
         clippy::too_many_arguments,
         reason = "Adoption takes an existing session identity alongside transport and launch context"
     )]
-    pub async fn attach(
+    pub(crate) async fn attach(
         socket_path: PathBuf,
         cwd: PathBuf,
         additional_dirs: Vec<PathBuf>,
@@ -1489,6 +1495,7 @@ impl AcpClient {
         degraded: bool,
         adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
         execution: Option<&agent_profiles::Execution>,
+        fork: Option<ForkRoster>,
     ) -> Result<Self, AcpError> {
         let state = Arc::<SessionState>::default();
         state.pin_presentations(execution);
@@ -1529,6 +1536,7 @@ impl AcpClient {
             in_flight_turn,
             unsuccessful_main,
             live_recovery: None,
+            fork,
         };
         Self::resume(spec, session_id, mode, deadline, launch_lease, native_store).await
     }
@@ -1785,12 +1793,13 @@ impl AcpClient {
     /// Dial the same runner again after [`Self::control_loss`]. Ready before
     /// the resume, whose replay the caller must drain; `AcpSessionAssigned`
     /// confirms it.
-    pub async fn reattach(
+    pub(crate) async fn reattach(
         &self,
         stored_acp_session_id: String,
         in_flight_turn: bool,
         deadline: tokio::time::Instant,
         launch_lease: crate::acp::runner_lifecycle::Lease,
+        fork: Option<ForkRoster>,
     ) -> Result<Self, AcpError> {
         let spec = *self.reattach.clone().ok_or(AcpError::NotRunning)?;
         let unsuccessful_main = spec.state.terminal_claim.failed();
@@ -1799,6 +1808,7 @@ impl AcpClient {
             in_flight_turn: in_flight_turn && !spec.state.terminal_claim.claimed(),
             unsuccessful_main,
             live_recovery: Some(deadline),
+            fork,
         };
         let mut client = Self::resume(
             spec,

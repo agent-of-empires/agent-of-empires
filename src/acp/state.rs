@@ -1628,6 +1628,28 @@ pub struct SubagentRecord {
     pub runs: u32,
 }
 
+impl SubagentRecord {
+    pub(crate) fn settle_fork_copy(&mut self, parent: &str, fork: &str) {
+        if self.parent_session_id == parent {
+            self.parent_session_id = fork.to_owned();
+        }
+        self.provenance = None;
+        self.settle_without_adapter();
+        if self.state == SubagentState::Unknown {
+            self.state = SubagentState::Idle;
+        }
+    }
+
+    /// A child whose adapter is gone: never cancellable, and one still working counts as cancelled.
+    pub fn settle_without_adapter(&mut self) {
+        self.cancel_capable = false;
+        if self.state.is_active() {
+            self.state = SubagentState::Idle;
+            self.stop_reason = Some("cancelled".into());
+        }
+    }
+}
+
 fn is_zero(n: &u32) -> bool {
     *n == 0
 }
