@@ -151,9 +151,7 @@ impl Instance {
                 StartOutcome::Indeterminate { cause } => {
                     return Ok(EnsureReadyOutcome::Indeterminate { cause });
                 }
-                StartOutcome::Resumed
-                | StartOutcome::Fresh
-                | StartOutcome::FreshAfterFailedResume { .. } => {}
+                StartOutcome::Resumed | StartOutcome::Fresh => {}
             }
             return Ok(match self.wait_for_pane_ready() {
                 Ok(()) => EnsureReadyOutcome::Started,
@@ -170,9 +168,7 @@ impl Instance {
                 StartOutcome::Indeterminate { cause } => {
                     return Ok(EnsureReadyOutcome::Indeterminate { cause });
                 }
-                StartOutcome::Resumed
-                | StartOutcome::Fresh
-                | StartOutcome::FreshAfterFailedResume { .. } => {}
+                StartOutcome::Resumed | StartOutcome::Fresh => {}
             }
             return Ok(match self.wait_for_pane_ready() {
                 Ok(()) => EnsureReadyOutcome::Respawned,
@@ -211,12 +207,8 @@ impl Instance {
         )
     }
 
-    fn pane_is_ready_before(
-        &self,
-        pane: &crate::tmux::PaneMetadata,
-        trust_hook_status: bool,
-        deadline: &crate::tmux::TmuxCommandDeadline,
-    ) -> Result<bool> {
+    /// Check liveness without requiring the foreground command to be an agent.
+    pub fn pane_is_live(&self, pane: &crate::tmux::PaneMetadata) -> Result<bool> {
         if pane.pane_dead {
             return Ok(false);
         }
@@ -224,6 +216,18 @@ impl Instance {
             self.unproven_native_birth_generation.is_none(),
             LaunchIndeterminateCause::OwnershipUnproven
         );
+        Ok(true)
+    }
+
+    fn pane_is_ready_before(
+        &self,
+        pane: &crate::tmux::PaneMetadata,
+        trust_hook_status: bool,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<bool> {
+        if !self.pane_is_live(pane)? {
+            return Ok(false);
+        }
         if self.expects_shell() || !self.launches_agent_for_terminal_pane() {
             return Ok(true);
         }
@@ -375,7 +379,7 @@ mod tests {
     #[test]
     fn test_ensure_pane_ready_bails_on_structured() {
         let mut inst = Instance::new("test", "/tmp/test");
-        inst.view = View::Structured;
+        inst.runtime = View::Structured;
         match inst.ensure_pane_ready() {
             Err(EnsureReadyError::StructuredView) => {}
             other => panic!("expected StructuredView, got {other:?}"),

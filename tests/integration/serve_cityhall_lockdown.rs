@@ -16,7 +16,7 @@ use tower::ServiceExt;
 fn structured_session(id: &str) -> Instance {
     let mut inst = Instance::new(id, "/tmp/aoe-cityhall-test");
     inst.id = id.to_string();
-    inst.view = View::Structured;
+    inst.runtime = View::Structured;
     inst
 }
 
@@ -292,6 +292,7 @@ async fn sensitive_routes_are_blocked() {
         (Method::GET, "/api/skills/claude-user/review", ""),
         (Method::GET, "/api/mcp/servers?agent=claude", ""),
         (Method::GET, "/api/mcp/toggles", ""),
+        (Method::GET, "/api/acp/launches", ""),
         (Method::GET, "/api/plugins", ""),
         (Method::GET, "/plugin-icons/x", ""),
         (Method::GET, "/api/plugins/commands", ""),
@@ -308,6 +309,116 @@ async fn sensitive_routes_are_blocked() {
     for (method, uri, body) in cases {
         assert_cityhall_blocked(method.clone(), uri, Body::from(*body)).await;
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn acp_metadata_is_limited_to_structured_targets_in_cityhall() {
+    use agent_of_empires::server::test_support::{build_test_app_state, RuntimeEnvGuard};
+
+    let mut env = RuntimeEnvGuard::read_lock();
+    let home = tempfile::tempdir().unwrap();
+    env.bind(home.path());
+    for cityhall in [true, false] {
+        let session = |id, view| {
+            let mut row = Instance::new(id, home.path().to_str().unwrap());
+            row.id = id.to_string();
+            row.runtime = view;
+            row
+        };
+        let rows = vec![
+            session("own", View::Structured),
+            session("foreign", View::Terminal),
+        ];
+        let app = if cityhall {
+            build_router_for_test(build_test_app_state_cityhall(rows))
+        } else {
+            build_router_for_test(build_test_app_state(rows))
+        };
+        for route in ["acp/install-info", "acp-default-model"] {
+            for id in ["own", "foreign", "missing"] {
+                let expected = match (cityhall, id) {
+                    (true, "foreign" | "missing") => StatusCode::FORBIDDEN,
+                    (false, "missing") => StatusCode::NOT_FOUND,
+                    _ => StatusCode::OK,
+                };
+                let uri = format!("/api/sessions/{id}/{route}");
+                let response = app
+                    .clone()
+                    .oneshot(request(Method::GET, &uri, Body::empty()))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), expected, "cityhall={cityhall} {uri}");
+                if expected == StatusCode::FORBIDDEN {
+                    assert_eq!(response.headers()["aoe-error-code"], "cityhall_mode");
+                    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"],
+                        "cityhall_mode"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn summary_counts_only_live_structured_sessions_in_cityhall() {
+    use agent_of_empires::server::test_support::{
+        build_test_app_state_with_policy_configured, RuntimeEnvGuard,
+    };
+    use agent_of_empires::time::Timestamp;
+
+    let mut env = RuntimeEnvGuard::read_lock();
+    let home = tempfile::tempdir().unwrap();
+    env.bind(home.path());
+    let accessed = Timestamp::parse_rfc3339("2026-12-30T10:00:00Z").unwrap();
+    let mut own = structured_session("own");
+    own.last_accessed_at = Some(accessed);
+    let mut archived = structured_session("archived");
+    archived.archived_at = Some(accessed);
+    let mut trashed = structured_session("trashed");
+    trashed.trashed_at = Some(accessed);
+    let state = build_test_app_state_with_policy_configured(
+        vec![own, plain_session("foreign"), archived, trashed],
+        Vec::new(),
+        Vec::new(),
+        Some("summary-token".into()),
+        |state| state.cityhall_mode = true,
+    );
+    let app = build_router_for_test(state);
+    let uri = "/api/sessions/summary";
+    let denied = app
+        .clone()
+        .oneshot(request(Method::GET, uri, Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let mut req = request(Method::GET, uri, Body::empty());
+    req.headers_mut()
+        .insert("authorization", "Bearer summary-token".parse().unwrap());
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let summary: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        summary["statuses"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|n| n.as_u64().unwrap())
+            .sum::<u64>(),
+        1
+    );
+    assert_eq!(summary["pending_approvals"], 0);
+    assert_eq!(summary["last_activity"], accessed.to_rfc3339());
+    assert!(summary["last_error"].is_null());
+    assert_eq!(summary["incomplete"], false);
 }
 
 #[tokio::test]

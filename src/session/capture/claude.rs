@@ -2,51 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
-use super::canonicalize_or_raw;
-
-/// Claude's per-project directory name: every char other than ASCII alphanumerics and `-` becomes `-`.
-pub fn encode_claude_project_path(project_path: &str) -> String {
-    project_path
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect()
-}
-
-/// The Claude config root the launched pane will read and write: the declared
-/// `session.agent_config_dir`, which wrappers export after AoE hands the launch
-/// its environment, then `CLAUDE_CONFIG_DIR` from the host environment or AoE's
-/// own, then `~/.claude`, as `crate::hooks::agent_settings_path_in` resolves it.
+/// [`super::store::host_store`] for Claude.
 pub fn claude_home_for_host_environment(
     declared: Option<&Path>,
     host_env: &[String],
 ) -> Result<PathBuf> {
-    let store =
-        super::store::declared_store("claude").context("Claude declares no native store")?;
-    let ambient = crate::hooks::resolve_config_dir_override(&store.config_dir_env, host_env)
-        .map(PathBuf::from);
-    let home = dirs::home_dir();
-    let inputs = super::store::StoreInputs {
-        recorded: None,
-        declared,
-        ambient: ambient.as_deref(),
-        home: home.as_deref(),
-        container: false,
-    };
-    Ok(super::store::resolve(store, &inputs, |path| Ok(path.to_path_buf()))?.dir)
-}
-
-/// Whether `store` is Claude's built-in `<home>/.claude` store.
-pub fn is_default_claude_store(store: &Path, home: &Path) -> bool {
-    super::store::declared_store("claude")
-        .is_some_and(|declared| super::store::is_default(declared, store, home))
+    super::store::host_store("claude", declared, host_env)
 }
 
 /// The store and export provenance pinned by a conversation binding.
@@ -98,36 +61,30 @@ pub fn claude_host_transcript_confirmed_absent(
         == Some(false)
 }
 
-/// [`claude_transcript_lookup_in`] in the store the host launch resolves; `None` when Claude's
-/// home doesn't resolve.
+/// [`super::store::host_transcript_lookup`] for Claude.
 pub fn claude_host_transcript_lookup(
     project_path: &str,
     session_id: &str,
     host_env: &[String],
     declared_config_dir: Option<&Path>,
 ) -> Option<bool> {
-    let claude_home = claude_home_for_host_environment(declared_config_dir, host_env).ok()?;
-    let canonical = canonicalize_or_raw(project_path);
-    claude_transcript_lookup_in(&claude_home, &canonical.to_string_lossy(), session_id)
+    super::store::host_transcript_lookup(
+        "claude",
+        project_path,
+        session_id,
+        host_env,
+        declared_config_dir,
+    )
 }
 
-/// Whether `<store>/projects/<cwd>/<id>.jsonl` is a file. Only a lookup that reports it missing
-/// is `Some(false)`; one that can't tell (permissions, I/O, a link loop) is `None`, so neither a
-/// fresh launch nor a confirmation rests on it.
+/// [`super::store::transcript_lookup`] in Claude's layout.
 pub fn claude_transcript_lookup_in(
     store: &Path,
     agent_cwd: &str,
     session_id: &str,
 ) -> Option<bool> {
-    let path = store
-        .join("projects")
-        .join(encode_claude_project_path(agent_cwd))
-        .join(format!("{session_id}.jsonl"));
-    match std::fs::metadata(path) {
-        Ok(metadata) => Some(metadata.is_file()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
-        Err(_) => None,
-    }
+    let layout = super::store::transcript_layout("claude")?;
+    super::store::transcript_lookup(layout, store, agent_cwd, session_id)
 }
 
 /// [`claude_transcript_lookup_in`] over every project directory: `/cd` moves a transcript to another
@@ -148,7 +105,7 @@ pub fn claude_transcript_lookup_in_store(
     };
     let launch_folder = store
         .join("projects")
-        .join(encode_claude_project_path(agent_cwd));
+        .join(super::store::encode_claude_project_path(agent_cwd));
     let leaf = format!("{session_id}.jsonl");
     let mut unreadable = false;
     for project in projects {
@@ -174,21 +131,8 @@ pub fn claude_transcript_lookup_in_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::capture::encode_claude_project_path;
     use std::time::Duration;
-
-    #[test]
-    fn encode_claude_project_path_replaces_non_alphanumerics() {
-        for (input, expected) in [
-            ("/Users/foo/bar", "-Users-foo-bar"),
-            ("my-project-123", "my-project-123"),
-            (
-                "/home/user/my project (copy)",
-                "-home-user-my-project--copy-",
-            ),
-        ] {
-            assert_eq!(encode_claude_project_path(input), expected);
-        }
-    }
 
     /// Only a lookup that reports the transcript missing is absence; one that can't tell, here a
     /// project dir linked to itself, is neither absent nor present.

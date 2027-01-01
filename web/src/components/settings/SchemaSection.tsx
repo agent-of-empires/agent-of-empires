@@ -1,6 +1,7 @@
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { CARD } from "../../lib/surfaces";
+import { unitScale } from "../../lib/numberUnits";
 import {
   SettingsPageContext,
   TERMINAL_APP_TITLE,
@@ -9,12 +10,13 @@ import {
   visibleFields,
 } from "../../lib/settingRow";
 import type { SettingsFieldDescriptor, SettingsValidation } from "../../lib/types";
-import { ChoiceField, ListField, NumberField, SliderField, TextField, ToggleField } from "./FormFields";
+import { ChoiceField, ListField, SliderField, TextField, ToggleField } from "./FormFields";
 import { choiceAsRadios, type ControlPlacement, type RowLabel } from "./rowLabel";
 import { CUSTOM_SETTINGS_WIDGETS } from "./customWidgetRegistry";
 import { SettingRow } from "./SettingRow";
 import { SettingsGroup } from "./SettingsGroup";
 import { useSettingsFolds, type FoldKind } from "./foldsContext";
+import { UnitNumberField } from "./UnitNumberField";
 import { CronField, DynamicSelectField, ObjectListField } from "./StructuredWidgets";
 
 /** Rows from one config section. */
@@ -85,6 +87,7 @@ const WIDE_CUSTOM_WIDGETS = new Set([
   "acp-defaults",
   "theme-name",
   "plugin-notifications",
+  "servers",
 ]);
 
 /** Composites the row names as a group: they have no single control for the label to focus. */
@@ -104,7 +107,7 @@ function placement(d: SettingsFieldDescriptor): ControlPlacement {
     case "toggle":
       return "toggle";
     case "number":
-      return "number";
+      return w.zero || (w.unit && unitScale(w.unit)) ? "unit" : "number";
     case "list":
     case "object_list":
       return "block";
@@ -161,13 +164,16 @@ function renderField(
       return <TextField key={d.field} {...common} value={str} onChange={(v) => save(v || null)} mono={widget.mono} />;
     case "number":
       return (
-        <NumberField
+        <UnitNumberField
           key={d.field}
           {...common}
           value={typeof raw === "number" ? raw : 0}
           onChange={save}
           min={widget.min}
           max={widget.max}
+          unit={widget.unit}
+          zero={widget.zero}
+          fill={widget.on_default ?? (typeof d.default === "number" ? d.default : undefined)}
         />
       );
     case "slider":
@@ -236,7 +242,7 @@ function renderField(
       if (!Widget) {
         return <UnsupportedCustomWidget key={d.field} d={d} id={widget.id} />;
       }
-      return <Widget key={d.field} descriptor={d} row={row} value={raw} save={save} />;
+      return <Widget key={d.field} descriptor={d} row={row} value={raw} values={values} save={save} />;
     }
   }
 }

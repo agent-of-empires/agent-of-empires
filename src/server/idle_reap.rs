@@ -66,10 +66,12 @@ pub(super) async fn reap_idle_sessions(
     for cand in candidates {
         let sem = sem.clone();
         let file_watch = state.file_watch.clone();
+        let push = state.push.clone();
         state.runtime.work.spawn("server.idle_reap", async move {
             let _permit = sem.acquire().await;
             let claim = {
                 let cand = cand.clone();
+                let push = push.clone();
                 let file_watch = file_watch.clone();
                 tokio::task::spawn_blocking(move || {
                     crate::session::idle_reap::claim_idle_stop(
@@ -78,15 +80,25 @@ pub(super) async fn reap_idle_sessions(
                         &cand.session_id,
                         now,
                         cand.threshold_secs,
+                        || {
+                            if let Some(push) = &push {
+                                push.expect_auto_stop(&cand.session_id);
+                            }
+                        },
                     )
                 })
                 .await
             };
             let instance = match claim {
                 Ok(Ok(Some(instance))) => instance,
-                // Not eligible anymore (peer reaper won, user woke it) or a
-                // storage error already logged downstream: nothing to do.
-                _ => return,
+                // Not eligible anymore: stopped by someone else, or woken.
+                Ok(Ok(None)) => return,
+                _ => {
+                    if let Some(push) = &push {
+                        push.take_auto_stop(&cand.session_id);
+                    }
+                    return;
+                }
             };
             let req = crate::session::stop::StopRequest {
                 session_id: cand.session_id.clone(),
@@ -141,5 +153,48 @@ pub(super) async fn reap_idle_sessions(
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::push::PushState;
+    use crate::server::test_support::{
+        build_test_app_state_configured, drain_runtime_work_for_test,
+        load_instances_from_disk_for_test, seed_instances_on_disk_for_test,
+    };
+    use crate::session::{Instance, Status};
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn only_a_stop_this_pass_made_is_marked_for_push() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::update_config(|c| c.session.auto_stop_idle_secs = 60).unwrap();
+        let mut row = Instance::new("idle", "/tmp");
+        row.source_profile = "default".into();
+        row.status = Status::Idle;
+        row.idle_entered_at =
+            Some(crate::time::Timestamp::now() - crate::time::Duration::seconds(120));
+        let id = row.id.clone();
+        seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let push = Arc::new(PushState::init(&app_dir).unwrap());
+        let state = build_test_app_state_configured(vec![row], |state| {
+            state.push = Some(push.clone());
+        });
+
+        // The second pass still reads Idle in memory and finds the row stopped on disk.
+        for marked in [true, false] {
+            reap_idle_sessions(&state, &mut None).await;
+            drain_runtime_work_for_test(&state).await;
+            let rows = load_instances_from_disk_for_test("default");
+            assert_eq!(rows[0].status, Status::Stopped);
+            assert_eq!(push.take_auto_stop(&id), marked);
+        }
     }
 }

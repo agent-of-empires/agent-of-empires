@@ -100,6 +100,12 @@ pub enum WsMessage {
     },
 }
 
+/// What the client of a `preview=1` stream sends when its user opens the session or leaves it.
+#[derive(Debug, serde::Serialize, Deserialize)]
+pub struct PreviewOpened {
+    pub opened: bool,
+}
+
 /// Handle to a running WebSocket reader task. Drop or call
 /// [`Self::shutdown`] to close the connection.
 pub struct WsHandle {
@@ -111,6 +117,7 @@ pub struct WsHandle {
     /// codebase (`state.shutdown`, tunnel watchdog) and avoids the
     /// `Option<Sender>` dance because cancellation is idempotent.
     shutdown: tokio_util::sync::CancellationToken,
+    opened: mpsc::UnboundedSender<bool>,
     /// Drop-cancel: restores the prior `mpsc::Sender`-drop semantics
     /// from before #1295. Without this, dropping a `WsHandle` without
     /// an explicit `shutdown().await` would leave `reader_loop` parked
@@ -128,6 +135,25 @@ pub struct WsHandle {
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 impl WsHandle {
+    /// Keeps the frame channel open until shutdown without yielding a frame.
+    #[cfg(any(test, debug_assertions))]
+    pub fn for_test() -> Self {
+        let (tx, rx) = mpsc::channel(1);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let token = shutdown.clone();
+        let task = tokio::spawn(async move {
+            token.cancelled().await;
+            drop(tx);
+        });
+        Self {
+            rx,
+            task,
+            _drop_guard: shutdown.clone().drop_guard(),
+            shutdown,
+            opened: mpsc::unbounded_channel().0,
+        }
+    }
+
     /// A handle fed by the test, with no socket behind it.
     #[cfg(any(test, debug_assertions))]
     pub fn for_test_with(rx: mpsc::Receiver<Result<WsMessage, WsError>>) -> Self {
@@ -137,6 +163,7 @@ impl WsHandle {
             task: tokio::spawn(async {}),
             _drop_guard: shutdown.clone().drop_guard(),
             shutdown,
+            opened: mpsc::unbounded_channel().0,
         }
     }
 
@@ -148,6 +175,11 @@ impl WsHandle {
     /// "empty" for a queued frame because tokio's cooperative budget ran out.
     pub fn try_recv(&mut self) -> Result<Result<WsMessage, WsError>, mpsc::error::TryRecvError> {
         self.rx.try_recv()
+    }
+
+    /// Tell the server when this stream turns from a preview into the open session, or back.
+    pub fn set_opened(&self, opened: bool) {
+        let _ = self.opened.send(opened);
     }
 
     /// Ask the reader task to send a Close frame and finish cleanly.
@@ -184,6 +216,7 @@ pub async fn connect(
 /// frames. A consumer that renders only the folded projections (the native
 /// structured view since Tier 1.3) passes `forward_frames: false` so the
 /// replayed events are not shipped on every open, except failed handoffs.
+/// The stream counts as a preview until [`WsHandle::set_opened`].
 pub async fn connect_with(
     endpoint: &DaemonEndpoint,
     session_id: &str,
@@ -191,7 +224,7 @@ pub async fn connect_with(
     forward_frames: bool,
 ) -> Result<WsHandle, WsError> {
     let query = format!(
-        "since={since}&frames={}&handoffs=1&protocol={RUNTIME_PROTOCOL_VERSION}",
+        "since={since}&frames={}&handoffs=1&preview=1&protocol={RUNTIME_PROTOCOL_VERSION}",
         u8::from(forward_frames)
     );
     open(endpoint, session_id, &query).await
@@ -277,11 +310,13 @@ where
     let (frame_tx, frame_rx) = mpsc::channel(64);
     let shutdown = tokio_util::sync::CancellationToken::new();
     let _drop_guard = shutdown.clone().drop_guard();
-    let task = tokio::spawn(reader_loop(stream, frame_tx, shutdown.clone()));
+    let (opened, opened_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(reader_loop(stream, frame_tx, shutdown.clone(), opened_rx));
     Ok(WsHandle {
         rx: frame_rx,
         task,
         shutdown,
+        opened,
         _drop_guard,
     })
 }
@@ -352,12 +387,19 @@ async fn reader_loop<S>(
     mut stream: WebSocketStream<S>,
     tx: mpsc::Sender<Result<WsMessage, WsError>>,
     shutdown: tokio_util::sync::CancellationToken,
+    mut opened: mpsc::UnboundedReceiver<bool>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     loop {
         tokio::select! {
             biased;
+            // Before the shutdown, so an opening right before it still arrives.
+            Some(opened) = opened.recv() => {
+                if let Ok(frame) = serde_json::to_string(&PreviewOpened { opened }) {
+                    let _ = stream.send(Message::text(frame)).await;
+                }
+            }
             _ = shutdown.cancelled() => {
                 let _ = stream
                     .send(Message::Close(Some(CloseFrame {
@@ -535,13 +577,10 @@ mod tests {
             axum::routing::get(move |uri: Uri, headers: HeaderMap, ws: WebSocketUpgrade| {
                 counter.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(uri.path(), "/sessions/s%2F1%3Fx%23%25/acp/ws");
-                assert_eq!(
-                    uri.query(),
-                    Some(
-                        format!("since=42&frames=0&handoffs=1&protocol={RUNTIME_PROTOCOL_VERSION}")
-                            .as_str()
-                    )
+                let query = format!(
+                    "since=42&frames=0&handoffs=1&preview=1&protocol={RUNTIME_PROTOCOL_VERSION}"
                 );
+                assert_eq!(uri.query(), Some(query.as_str()));
                 assert_eq!(
                     headers.get("authorization").unwrap(),
                     format!("Bearer {}", "b".repeat(64)).as_str()
@@ -567,18 +606,16 @@ mod tests {
 
         let hello = |version: u16| format!(r#"{{"kind":"protocol","version":{version}}}"#);
         let text = |frame: String| ServerMessage::Text(frame.into());
-        let v4_first_frame = r#"{"kind":"reduced_state","seq":1,"state":{}}"#.to_string();
+        let unversioned_first_frame = r#"{"kind":"reduced_state","seq":1,"state":{}}"#.to_string();
         for (first_frame, refused) in [
             (text(hello(RUNTIME_PROTOCOL_VERSION)), None),
             (
                 text(hello(RUNTIME_PROTOCOL_VERSION + 1)),
                 Some(Some(RUNTIME_PROTOCOL_VERSION + 1)),
             ),
-            (
-                text(hello(RUNTIME_PROTOCOL_VERSION - 1)),
-                Some(Some(RUNTIME_PROTOCOL_VERSION - 1)),
-            ),
-            (text(v4_first_frame), Some(None)),
+            // v1.31.0 snapshots lack connection_ready and may carry empty_output rows.
+            (text(hello(9)), Some(Some(9))),
+            (text(unversioned_first_frame), Some(None)),
             (
                 ServerMessage::Binary(hello(RUNTIME_PROTOCOL_VERSION).into_bytes().into()),
                 Some(None),

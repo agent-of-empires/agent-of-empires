@@ -71,10 +71,11 @@ export function TrashMenu({
     epoch: string | null;
     row: HTMLElement;
   }>();
+  const menuOpenerRef = useRef<HTMLElement | null>(null);
 
   // The Empty Trash confirm portals outside both refs and owns dismissal while it is up; the
   // row menu also portals, so it counts as inside.
-  useOutsideDismiss(open && !confirmEmpty, [ref, panelRef, menuRef], () => setOpen(false));
+  useOutsideDismiss(open && !confirmEmpty, [ref, panelRef, menuRef], () => setOpen(false), true);
 
   const sessionIds = (ws: Workspace) => ws.sessions.map((s) => s.id);
   const openWorkspace = (ws: Workspace) => {
@@ -206,7 +207,12 @@ export function TrashMenu({
                       onOpen={() => openWorkspace(ws)}
                       onRestore={(button) => restoreFrom(ws, button)}
                       onDelete={() => deleteWorkspace(ws)}
-                      onContextMenu={(x, y, row) => openMenu({ x, y, ws, epoch: runtimeEpoch, row })}
+                      onContextMenu={(x, y, row) => {
+                        // The row takes no focus itself: the button that had it, else the row's first.
+                        const focused = row.querySelector<HTMLElement>(":focus");
+                        menuOpenerRef.current = focused ?? row.querySelector("button");
+                        openMenu({ x, y, ws, epoch: runtimeEpoch, row });
+                      }}
                     />
                   ))}
               </div>
@@ -215,7 +221,13 @@ export function TrashMenu({
           document.body,
         )}
       {open && menu && (
-        <ContextMenu menu={menu} menuRef={menuRef} testId="sidebar-trash-context-menu">
+        <ContextMenu
+          menu={menu}
+          menuRef={menuRef}
+          testId="sidebar-trash-context-menu"
+          onClose={closeMenu}
+          returnFocusTo={menuOpenerRef}
+        >
           <MenuItem
             onClick={() => {
               closeMenu();

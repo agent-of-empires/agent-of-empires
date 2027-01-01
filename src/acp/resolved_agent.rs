@@ -3,7 +3,7 @@
 use super::acp_client::{provider_env_denyreason, ProxyFailurePolicy, ProxySpec};
 use super::adapters::{AgentCli, PluginAdapter};
 use super::agent_compat::DeclaredCompat;
-use super::agent_registry::AgentSpec;
+use super::agent_registry::{AgentSpec, LEGACY_AGENT};
 use super::install_hints::env_allowlist_for;
 use aoe_plugin_api::agent_integration::{
     AcpAdapter, AcpCompat, AcpDeclaration, AcpEnv, AcpFailurePolicy, AcpMode,
@@ -71,6 +71,12 @@ pub struct ResolvedAcpAgent {
     /// `crate::acp::agent_profiles::resolve_session` for when its execution fields apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_profile: Option<aoe_plugin_api::agent_integration::AgentProfileDeclaration>,
+    /// The adapter supports ACP `session/fork`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_fork: bool,
+    /// The adapter's session id is the id `paired_tool`'s CLI resumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transcript_shared_with_cli: bool,
 }
 
 impl ResolvedAcpAgent {
@@ -88,6 +94,9 @@ impl ResolvedAcpAgent {
             "claude-code" => (crate::acp::display_name_for(id), Some("claude")),
             _ => (crate::acp::display_name_for(id), Some(id)),
         };
+        let structured_fork = paired_tool
+            .and_then(crate::agents::native_definition)
+            .is_some_and(|def| def.structured_fork);
         ResolvedAcpAgent {
             id: id.into(),
             aliases: Vec::new(),
@@ -115,6 +124,8 @@ impl ResolvedAcpAgent {
             proxy: None,
             unavailable: None,
             declared_profile: None,
+            structured_fork,
+            transcript_shared_with_cli: paired_tool == Some("claude"),
         }
     }
 
@@ -224,6 +235,8 @@ impl ResolvedAcpAgent {
             }),
             unavailable: None,
             declared_profile: None,
+            structured_fork: false,
+            transcript_shared_with_cli: acp.transcript_shared_with_cli.unwrap_or(false),
         })
     }
 
@@ -256,8 +269,28 @@ impl ResolvedAcpAgent {
         (self.proxy.is_none() && self.unavailable.is_none()).then_some(&self.spec)
     }
 
+    /// Whether the adapter behind this row is the bundled one: a takeover may put a proxy in
+    /// front of it, but not change its command, arguments or install.
+    pub(crate) fn runs_bundled_adapter(&self) -> bool {
+        self.proxy.as_ref().is_none_or(|proxy| {
+            self.spec.plugin_adapter.is_none()
+                && proxy.bundled.as_ref().is_some_and(|bundled| {
+                    (&bundled.command, &bundled.args) == (&self.spec.command, &self.spec.args)
+                })
+        })
+    }
+
     pub fn answers_to(&self, name: &str) -> bool {
         self.id == name || self.aliases.iter().any(|alias| alias == name)
+    }
+
+    /// Every name [`super::AgentRegistry::resolved`] may find this row by.
+    pub fn launch_names(&self) -> impl Iterator<Item = &str> {
+        let tool = self.paired_tool.as_deref();
+        std::iter::once(self.id.as_str())
+            .chain(self.aliases.iter().map(String::as_str))
+            .chain(tool)
+            .chain((tool == Some(LEGACY_AGENT.1)).then_some(LEGACY_AGENT.0))
     }
 }
 

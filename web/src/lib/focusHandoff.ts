@@ -17,6 +17,8 @@ export function focusHandoffRef<E extends HTMLElement = HTMLButtonElement>(fallb
   let awaiting = false;
   // Set when the one that left was scrolled out of view, so that the page does not jump back to it.
   let preventScroll = false;
+  // The one that just took the focus from another; if it leaves in the same commit, the first one's answer holds.
+  let relay: E | null = null;
   const toFallback = () => {
     const el = fallback?.();
     el?.addEventListener("keydown", ignoreRepeat);
@@ -36,9 +38,11 @@ export function focusHandoffRef<E extends HTMLElement = HTMLButtonElement>(fallb
       mounted.delete(el);
       el.removeEventListener("keydown", ignoreRepeat);
       if (document.activeElement !== el) return;
-      preventScroll = !inView(el);
+      if (el !== relay) preventScroll = !inView(el);
       const [other] = mounted;
       if (other) {
+        relay = other;
+        queueMicrotask(() => (relay = null));
         handTo(other);
         return;
       }

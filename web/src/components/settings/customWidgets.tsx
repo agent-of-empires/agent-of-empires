@@ -14,6 +14,8 @@ export interface CustomWidgetProps {
   /** The row draws the label and plain line; the widget draws only its control. */
   row: RowLabel;
   value: unknown;
+  /** The whole section, for a widget that draws another of its fields too. */
+  values?: Record<string, unknown>;
   /** Returns the save result so a widget can gate side effects on success. */
   save: (value: unknown) => Promise<boolean> | unknown;
 }
@@ -187,6 +189,8 @@ const KNOWN_TARGETS: { value: string; group: string }[] = [
   { value: "session.rename", group: "Sessions" },
   { value: "session.status_change", group: "Sessions" },
   { value: "session.sync", group: "Sessions" },
+  { value: "voice.session", group: "Voice" },
+  { value: "voice.provider", group: "Voice" },
   { value: "file_watch.service", group: "File watch" },
   { value: "file_watch.subscriber", group: "File watch" },
   { value: "push.wake_fired", group: "Push" },

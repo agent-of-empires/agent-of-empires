@@ -61,7 +61,8 @@ pub struct AddArgs {
     /// Fork an existing session: resume its conversation context in a new,
     /// independent session that then diverges. Give the source session's id or
     /// title. Terminal fork; available for agents that support forking
-    /// (claude, codex, opencode, pi, prime-agent, omp).
+    /// (claude, codex, opencode, pi, prime-agent, omp, and plugin agents that
+    /// support it).
     #[arg(long = "fork-from")]
     fork_from: Option<String>,
 
@@ -524,7 +525,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         workspace: false,
         create_new_branch: args.create_branch,
         base_branch: args.base_branch,
-        sandbox,
+        sandbox: Some(sandbox),
         sandbox_image: args.sandbox_image,
         pull_latest_image: false,
         extra_args: args.extra_args.unwrap_or_default(),
