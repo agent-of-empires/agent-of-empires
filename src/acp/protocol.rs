@@ -556,6 +556,9 @@ pub struct TerminalSwitchRequest {
     /// Refuse with `plan_changed` unless a new switch would do exactly this.
     #[serde(default)]
     pub expected: Option<TerminalExpected>,
+    /// With `fresh`, keep native history even if the failed-resume marker has changed.
+    #[serde(default)]
+    pub preserve_native_history: bool,
 }
 
 /// `POST /api/sessions/{id}/acp/switch-agent` body.

@@ -250,7 +250,7 @@ impl Drop for FetchedPlugin {
                     drop(runtime.spawn_blocking(move || cleanup_staging(staging, operation)));
                 }
                 Err(_) => {
-                    let _ = cleanup_staging(staging, operation);
+                    _ = cleanup_staging(staging, operation);
                 }
             }
         }
@@ -621,6 +621,86 @@ pub(super) fn ls_remote_with_operation(
     reference: Option<&str>,
     operation: Arc<crate::session::StorageFlock>,
 ) -> Result<String> {
+    let target = reference.unwrap_or("HEAD");
+    let peeled = format!("{target}^{{}}");
+    let stdout = run_ls_remote_with_operation(url, &[target, &peeled], operation)?;
+    parse_ls_remote(&stdout, target)
+}
+
+/// A pinned candidate version matched to an existing remote release tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MatchedReleaseTag {
+    pub(super) version: String,
+    pub(super) tag: String,
+    pub(super) commit: String,
+}
+
+/// Release tag spellings that name `version`, ordered from most specific to
+/// shortest equivalent partial form (for example `0.30.0` -> `v0.30.0`,
+/// `0.30.0`, `v0.30`, `0.30`; `1.0.0` -> `v1.0.0`, `1.0.0`, `v1.0`, `1.0`,
+/// `v1`, `1`).
+fn candidate_tag_names(version: &str) -> Vec<String> {
+    let bare = version.trim();
+    let bare = bare.strip_prefix('v').unwrap_or(bare);
+    let mut forms = Vec::new();
+    let mut push = |bare_form: String| {
+        for tag in [format!("v{bare_form}"), bare_form] {
+            if !forms.contains(&tag) {
+                forms.push(tag);
+            }
+        }
+    };
+    push(bare.to_owned());
+    if let Some(parsed) = super::featured::parse_orderable_version(bare) {
+        if parsed.pre.is_empty() && parsed.build.is_empty() {
+            push(format!(
+                "{}.{}.{}",
+                parsed.major, parsed.minor, parsed.patch
+            ));
+            if parsed.patch == 0 {
+                push(format!("{}.{}", parsed.major, parsed.minor));
+                if parsed.minor == 0 {
+                    push(parsed.major.to_string());
+                }
+            }
+        }
+    }
+    forms
+}
+
+/// Resolve every version in `versions` (newest first) whose release tag
+/// (`v<version>`, `<version>`, or an equivalent partial form such as `v0.30`
+/// for `0.30.0`) exists on `url`, returning matches in candidate preference
+/// order.
+pub(super) fn ls_remote_matching_tags(
+    url: &str,
+    versions: &[String],
+    operation: Option<Arc<crate::session::StorageFlock>>,
+) -> Result<Vec<MatchedReleaseTag>> {
+    if versions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let operation = match operation {
+        Some(operation) => operation,
+        None => super::install::begin_operation()?,
+    };
+    let mut owned_patterns = Vec::new();
+    for version in versions {
+        for tag in candidate_tag_names(version) {
+            owned_patterns.push(format!("refs/tags/{tag}"));
+            owned_patterns.push(format!("refs/tags/{tag}^{{}}"));
+        }
+    }
+    let patterns: Vec<&str> = owned_patterns.iter().map(String::as_str).collect();
+    let stdout = run_ls_remote_with_operation(url, &patterns, operation)?;
+    Ok(pick_matching_tags(&stdout, versions))
+}
+
+fn run_ls_remote_with_operation(
+    url: &str,
+    patterns: &[&str],
+    operation: Arc<crate::session::StorageFlock>,
+) -> Result<String> {
     // Credential helpers and trusted transport configuration can write, even
     // for a reference listing. Share preparation's backend and exclusion.
     let sandbox = crate::session::Config::load()?
@@ -652,18 +732,17 @@ pub(super) fn ls_remote_with_operation(
     };
     let limit = staging.limit(STAGING_LIMIT);
     let result = super::execution::catch_panic(|| {
-        let target = reference.unwrap_or("HEAD");
-        let peeled = format!("{target}^{{}}");
-        let mut command = git_command(
-            &["ls-remote", "--", url, target, &peeled],
-            &staging.mount,
-            &staging,
-        );
+        let mut args = Vec::with_capacity(patterns.len() + 3);
+        args.push("ls-remote");
+        args.push("--");
+        args.push(url);
+        args.extend_from_slice(patterns);
+        let mut command = git_command(&args, &staging.mount, &staging);
         let output = super::execution::Budget::new().run(&mut command)?;
         if !output.status.success() {
             return Err(git_failure(&["ls-remote"], &output));
         }
-        parse_ls_remote(&String::from_utf8_lossy(&output.stdout), target)
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     });
     if super::execution::needs_recovery(&result) {
         super::install::log_recovery(&result);
@@ -674,17 +753,45 @@ pub(super) fn ls_remote_with_operation(
     result.map_err(|error| staging_limit_error(error, limit))
 }
 
-pub async fn latest_release_tag(owner: &str, repo: &str) -> Result<Option<String>> {
-    let client = GitHubClient::unauthenticated(GitHubClientConfig {
+fn github_client() -> Result<GitHubClient> {
+    GitHubClient::unauthenticated(GitHubClientConfig {
         api_base: github_api_base(),
         user_agent: DEFAULT_USER_AGENT.to_string(),
         timeout: Duration::from_secs(60),
-    })?;
+    })
+    .map_err(Into::into)
+}
+
+pub async fn latest_release_tag(owner: &str, repo: &str) -> Result<Option<String>> {
+    let client = github_client()?;
     match client.latest_release(owner, repo).await {
         Ok(release) => Ok(Some(release.tag_name)),
         Err(GitHubError::NotFound { .. }) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// First candidate in `candidates` that still has a published, non-prerelease
+/// GitHub release for `owner/repo`.
+pub(super) async fn first_published_release_tag(
+    owner: &str,
+    repo: &str,
+    candidates: Vec<MatchedReleaseTag>,
+) -> Result<Option<MatchedReleaseTag>> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let client = github_client()?;
+    for candidate in candidates {
+        match client.release_by_tag(owner, repo, &candidate.tag).await {
+            Ok(release) if !release.draft && !release.prerelease => {
+                return Ok(Some(candidate));
+            }
+            Ok(_) | Err(GitHubError::NotFound { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn is_full_commit_sha(s: &str) -> bool {
@@ -706,6 +813,38 @@ fn parse_ls_remote(out: &str, target: &str) -> Result<String> {
     first
         .map(str::to_owned)
         .ok_or_else(|| anyhow!("ref {target:?} not found on the remote"))
+}
+
+fn pick_matching_tags(out: &str, versions: &[String]) -> Vec<MatchedReleaseTag> {
+    let mut tags = std::collections::HashMap::<&str, &str>::new();
+    for line in out.lines() {
+        let Some((sha, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let sha = sha.trim();
+        let name = name.trim();
+        let Some(tag_ref) = name.strip_prefix("refs/tags/") else {
+            continue;
+        };
+        if let Some(tag) = tag_ref.strip_suffix("^{}") {
+            tags.insert(tag, sha);
+        } else {
+            tags.entry(tag_ref).or_insert(sha);
+        }
+    }
+    let mut matched = Vec::new();
+    for version in versions {
+        for candidate in candidate_tag_names(version) {
+            if let Some(sha) = tags.get(candidate.as_str()) {
+                matched.push(MatchedReleaseTag {
+                    version: version.clone(),
+                    tag: candidate,
+                    commit: (*sha).to_owned(),
+                });
+            }
+        }
+    }
+    matched
 }
 
 /// `core.autocrlf=false` keeps the checkout byte-identical so tree hashes match across platforms.
@@ -1040,11 +1179,7 @@ async fn download_release_binary(
         else {
             bail!("release binary runtime required");
         };
-        let client = GitHubClient::unauthenticated(GitHubClientConfig {
-            api_base: github_api_base(),
-            user_agent: DEFAULT_USER_AGENT.to_string(),
-            timeout: Duration::from_secs(60),
-        })?;
+        let client = github_client()?;
 
         let release = match fetched.requested_ref.as_deref() {
             Some(tag) => client
@@ -1225,7 +1360,7 @@ fn sha256_label(digest: &[u8]) -> String {
     let mut out = String::with_capacity(7 + digest.len() * 2);
     out.push_str("sha256:");
     for byte in digest {
-        let _ = write!(out, "{byte:02x}");
+        write!(out, "{byte:02x}").expect("writing hex to a String cannot fail");
     }
     out
 }
@@ -1542,6 +1677,69 @@ fn ensure_executable(tree: &Path, rel: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_matching_tags_prefers_peeled_commit_and_version_order() {
+        let ls_out = "\
+1111111111111111111111111111111111111111\trefs/tags/v0.29.0\n\
+2222222222222222222222222222222222222222\trefs/tags/0.30.0\n\
+3333333333333333333333333333333333333333\trefs/tags/0.30.0^{}\n";
+        let versions = vec!["0.30.0".to_string(), "0.29.0".to_string()];
+        assert_eq!(
+            pick_matching_tags(ls_out, &versions),
+            vec![
+                MatchedReleaseTag {
+                    version: "0.30.0".to_string(),
+                    tag: "0.30.0".to_string(),
+                    commit: "3333333333333333333333333333333333333333".to_string(),
+                },
+                MatchedReleaseTag {
+                    version: "0.29.0".to_string(),
+                    tag: "v0.29.0".to_string(),
+                    commit: "1111111111111111111111111111111111111111".to_string(),
+                },
+            ]
+        );
+        assert!(pick_matching_tags(ls_out, &["0.31.0".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn pick_matching_tags_matches_equivalent_partial_version_tags_only() {
+        assert_eq!(
+            candidate_tag_names("0.30.0"),
+            vec!["v0.30.0", "0.30.0", "v0.30", "0.30"]
+        );
+        assert_eq!(
+            candidate_tag_names("1.0.0"),
+            vec!["v1.0.0", "1.0.0", "v1.0", "1.0", "v1", "1"]
+        );
+        assert_eq!(candidate_tag_names("0.30.1"), vec!["v0.30.1", "0.30.1"]);
+        assert_eq!(
+            candidate_tag_names("0.30.0-rc.1"),
+            vec!["v0.30.0-rc.1", "0.30.0-rc.1"]
+        );
+
+        let ls_out = "\
+1111111111111111111111111111111111111111\trefs/tags/v0.30\n\
+2222222222222222222222222222222222222222\trefs/tags/v0.30.1\n\
+3333333333333333333333333333333333333333\trefs/tags/v0.30.0-rc.1\n\
+4444444444444444444444444444444444444444\trefs/tags/v1\n";
+        assert_eq!(
+            pick_matching_tags(ls_out, &["1.0.0".to_string(), "0.30.0".to_string()]),
+            vec![
+                MatchedReleaseTag {
+                    version: "1.0.0".to_string(),
+                    tag: "v1".to_string(),
+                    commit: "4444444444444444444444444444444444444444".to_string(),
+                },
+                MatchedReleaseTag {
+                    version: "0.30.0".to_string(),
+                    tag: "v0.30".to_string(),
+                    commit: "1111111111111111111111111111111111111111".to_string(),
+                },
+            ]
+        );
+    }
 
     fn path_without_native_tools(directory: &Path) -> crate::session::test_support::EnvGuard {
         let guard = crate::session::test_support::EnvGuard::read_lock();
@@ -2201,8 +2399,12 @@ mod tests {
                 let pause = pause_download.lock().unwrap().take();
                 async move {
                     if let Some((entered, release)) = pause {
-                        let _ = entered.send(());
-                        let _ = release.await;
+                        entered
+                            .send(())
+                            .expect("test must observe the paused download");
+                        release
+                            .await
+                            .expect("test must release the paused download");
                     }
                     download.lock().unwrap().clone()
                 }
@@ -2680,14 +2882,14 @@ pub mod test_gate {
 
         pub fn release(&mut self) {
             if let Some(release) = self.release.take() {
-                let _ = release.send(false);
+                _ = release.send(false);
             }
         }
 
         #[cfg(unix)]
         pub fn panic_on_release(&mut self) {
             if let Some(release) = self.release.take() {
-                let _ = release.send(true);
+                release.send(true).expect("test gate must still be waiting");
             }
         }
     }
@@ -2731,7 +2933,10 @@ pub mod test_gate {
                 .map(|index| hooks.remove(index))
         };
         if let Some(hook) = hook {
-            let _ = hook.entered.send(path.to_owned());
+            if hook.entered.send(path.to_owned()).is_err() {
+                // The gate was dropped; there is no test left to wait for.
+                return;
+            }
             if hook
                 .release
                 .recv_timeout(std::time::Duration::from_secs(30))

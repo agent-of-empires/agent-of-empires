@@ -1544,7 +1544,7 @@ mod tests {
                     .success(),
                 "agent survives {race}"
             );
-            let _ = crate::tmux::tmux_command()
+            _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &name])
                 .output();
         }

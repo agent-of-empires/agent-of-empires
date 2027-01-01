@@ -145,7 +145,7 @@ async fn handle(
             "login ended".into()
         },
     };
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Close(Some(close)))).await;
+    _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Close(Some(close)))).await;
 }
 
 async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>, q: AcpWsQuery) {
@@ -193,7 +193,7 @@ async fn serve(socket: &mut WebSocket, session_id: String, state: Arc<AppState>,
     };
     if reply_to_close {
         // Tungstenite queues the reply when the reader receives Close.
-        let _ = tokio::time::timeout(CLOSE_TIMEOUT, writer.flush()).await;
+        _ = tokio::time::timeout(CLOSE_TIMEOUT, writer.flush()).await;
     }
 }
 
@@ -246,7 +246,7 @@ async fn serve_outgoing(
     drain.handoffs = handoffs;
     let Some(replay_count) = drain_replay_into_socket(socket, drain, &mut folds, state).await
     else {
-        let _ = socket
+        _ = socket
             .send(Message::Close(Some(replay_incomplete_close())))
             .await;
         return;
@@ -367,9 +367,9 @@ async fn serve_outgoing(
                             "kind": "lagged",
                             "skipped": skipped,
                         });
-                        let _ = socket
-                            .send(Message::Text(gap.to_string().into()))
-                            .await;
+                        if socket.send(Message::Text(gap.to_string().into())).await.is_err() {
+                            break;
+                        }
                         // Rebuild both folds before a later Stop reaches missed terminals.
                         let folded = transcript.last_seq();
                         let mut rebuilt = AcpState::new(
@@ -445,7 +445,7 @@ async fn serve_outgoing(
 
     debug!(target: "acp.ws", session = %session_id, "agent ws disconnected");
     let close_frame = replay_incomplete.then(replay_incomplete_close);
-    let _ = socket.send(Message::Close(close_frame)).await;
+    _ = socket.send(Message::Close(close_frame)).await;
 }
 
 /// Close frame telling the client to reconnect and replay again.
@@ -889,14 +889,17 @@ async fn send_cursor_lost(
     since: u64,
     lowest: Option<u64>,
     highest: u64,
-) {
+) -> bool {
     let frame = serde_json::json!({
         "kind": "cursor_outside_retained_history",
         "since": since,
         "lowest_seq": lowest,
         "highest_seq": highest,
     });
-    let _ = socket.send(Message::Text(frame.to_string().into())).await;
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .is_ok()
 }
 
 /// Replay the retained history page by page, fold it into both projections, and (unless the
@@ -920,7 +923,9 @@ async fn drain_replay_into_socket(
         if let Some((lowest, highest)) = drain.cursor_lost.take() {
             loss_reported = true;
             forwarded_since_report = false;
-            send_cursor_lost(socket, since, lowest, highest).await;
+            if !send_cursor_lost(socket, since, lowest, highest).await {
+                return Some(sent);
+            }
         }
         for stored in to_forward {
             let frame = AcpBroadcastFrame::from_qualified(
@@ -949,7 +954,7 @@ async fn drain_replay_into_socket(
     if drain.incomplete {
         // The client's cursor follows the frames forwarded since the last loss notice.
         if forwarded_since_report {
-            send_cursor_lost(socket, since, None, drain.forwarded_through).await;
+            _ = send_cursor_lost(socket, since, None, drain.forwarded_through).await;
         }
         return None;
     }
@@ -1151,7 +1156,7 @@ async fn send_native_state(
     // any) until the observation settles against the captured owner.
     #[cfg(test)]
     if observation.is_contended() {
-        let _ = NATIVE_SETTLING.try_with(|notify| notify.notify_one());
+        _ = NATIVE_SETTLING.try_with(|notify| notify.notify_one());
     }
     let (native, establishment_revision) = owner
         .session_service
@@ -1403,7 +1408,7 @@ async fn send_transcript_delta(
 pub fn publish(state: &AppState, frame: AcpBroadcastFrame) {
     // Discard the receiver count; broadcast::Sender::send is best-effort
     // and ignores send-with-no-receivers.
-    let _ = state.acp_events_tx.send(frame);
+    _ = state.acp_events_tx.send(frame);
 }
 
 /// Push-notification trigger for "agent needs your approval." Called by the worker
@@ -2427,7 +2432,7 @@ mod tests {
         state.shutdown.cancel();
         drop(socket);
         server.abort();
-        let _ = server.await;
+        _ = server.await;
     }
 
     #[tokio::test]
@@ -2714,7 +2719,7 @@ mod tests {
                     }
                     drop(socket);
                     server.abort();
-                    let _ = server.await;
+                    _ = server.await;
                     if matches!(change, Change::Incarnation | Change::Profile) {
                         let disk = storage.clone();
                         let restore = row.clone();
@@ -2804,7 +2809,7 @@ mod tests {
                 let blocker = tokio::task::spawn_blocking(move || {
                     let _held = held_scope.fence.lock_observation().unwrap();
                     entered_tx.send(()).unwrap();
-                    let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+                    _ = released.recv_timeout(std::time::Duration::from_secs(10));
                 });
                 entered.await.unwrap();
                 let (mut socket, server) = connect_while_native_settles(state.clone(), &id).await;
@@ -2881,7 +2886,7 @@ mod tests {
                 assert!(!row.unread);
                 drop(socket);
                 server.abort();
-                let _ = server.await;
+                _ = server.await;
                 drop(replacement);
                 worker_registry::save(&original_record).unwrap();
                 drop(drain_pause);
@@ -3000,7 +3005,7 @@ mod tests {
                 );
                 drop(socket);
                 server.abort();
-                let _ = server.await;
+                _ = server.await;
                 drop(drain_pause);
             })
         })
@@ -3130,14 +3135,14 @@ mod tests {
                     // Settle the fault producer before restoring its certified preimage,
                     // including when a contention assertion failed before releasing it.
                     if let Some(release) = release.take() {
-                        let _ = release.send(());
+                        _ = release.send(());
                     }
                     if let Some(blocker) = blocker.take() {
-                        let _ = blocker.await;
+                        _ = blocker.await;
                     }
                     for server in servers {
                         server.abort();
-                        let _ = server.await;
+                        _ = server.await;
                     }
                     if uncertain_selection {
                         disk.update_complete(|rows, _| {
@@ -3285,7 +3290,7 @@ mod tests {
                 );
                 drop(socket);
                 server.abort();
-                let _ = server.await;
+                _ = server.await;
             })
         })
         .await;
@@ -3364,7 +3369,7 @@ mod tests {
             state.shutdown.cancel();
             drop(socket);
             server.abort();
-            let _ = server.await;
+            _ = server.await;
         }
     }
     // Reconnect cursors restrict transcript replay, not pending control state.
@@ -4203,7 +4208,7 @@ mod tests {
         state.shutdown.cancel();
         drop(socket);
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
@@ -4232,7 +4237,7 @@ mod tests {
         state.shutdown.cancel();
         drop(socket);
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
@@ -4311,7 +4316,7 @@ mod tests {
             state.shutdown.cancel();
             drop(socket);
             server.abort();
-            let _ = server.await;
+            assert!(server.await.unwrap_err().is_cancelled());
         }
     }
 
@@ -4423,7 +4428,7 @@ mod tests {
         state.shutdown.cancel();
         drop(socket);
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     /// Drain a 4-row history two rows at a time; `between` runs after each page snapshot.
@@ -4721,7 +4726,7 @@ mod tests {
             );
             drop(socket);
             server.abort();
-            let _ = server.await;
+            assert!(server.await.unwrap_err().is_cancelled());
         }
     }
 
@@ -4767,7 +4772,7 @@ mod tests {
         assert_eq!(transcript["rows"].as_array().unwrap().len(), 4);
         drop(socket);
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
@@ -4824,9 +4829,10 @@ mod tests {
                         let done =
                             drain_replay_into_socket(&mut socket, drain, &mut folds, &state).await;
                         assert!(done.is_none());
-                        let _ = socket
+                        socket
                             .send(Message::Close(Some(replay_incomplete_close())))
-                            .await;
+                            .await
+                            .unwrap();
                     })
                 }),
             );
@@ -4868,7 +4874,7 @@ mod tests {
                 "{kinds:?}"
             );
             server.abort();
-            let _ = server.await;
+            assert!(server.await.unwrap_err().is_cancelled());
         }
     }
 
@@ -4968,7 +4974,7 @@ mod tests {
             rows.push(state.acp_event_store.rows_read() - before);
             drop(socket);
             server.abort();
-            let _ = server.await;
+            assert!(server.await.unwrap_err().is_cancelled());
         }
         assert!(
             rows[1] <= 2 * CHECKPOINT_INTERVAL,
@@ -5166,7 +5172,7 @@ mod tests {
         .expect("expected a snapshot");
         drop(socket);
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
         (reduced.expect("reduced_state first"), snapshot, raw, kinds)
     }
 
@@ -5302,7 +5308,7 @@ mod tests {
             assert!(first["event"].get(live).is_some(), "{query}: {first}");
             drop(socket);
             server.abort();
-            let _ = server.await;
+            assert!(server.await.unwrap_err().is_cancelled());
         }
     }
 
@@ -5382,7 +5388,7 @@ mod tests {
             Some(CLOSE_CODE_TRY_AGAIN_LATER)
         );
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     /// The clear path reuses the tag helpers, so a drift here would silently fail to
@@ -6540,11 +6546,14 @@ mod tests {
         let current = RUNTIME_PROTOCOL_VERSION;
         let cases = [
             ("since=0&frames=0", false),
-            ("since=0&protocol=9", false),
+            (&format!("since=0&protocol={}", current - 1), false),
             (&format!("since=0&protocol={}", current + 1), false),
             (&format!("since=0&protocol={current}"), true),
             ("since=0&projection=web", false),
-            ("since=0&projection=web&protocol=9", false),
+            (
+                &format!("since=0&projection=web&protocol={}", current - 1),
+                false,
+            ),
             (&format!("since=0&projection=web&protocol={current}"), true),
         ];
         for (query, upgrades) in cases {

@@ -41,11 +41,14 @@ import {
   reportAcpInteraction,
   setSessionSnooze,
   WRITE_RECEIPT_DEADLINE_MS,
+  type RuntimeCursor,
   type ServerQueuedPrompt,
 } from "../lib/api";
 import { createActionBuffer } from "./acpSession/actionBuffer";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
+import { useRetryStop } from "./acpSession/useRetryStop";
+import type { SessionStopAttempt } from "./useSessions";
 import {
   cacheGet,
   cacheSet,
@@ -949,6 +952,11 @@ export function useAcpSession(
   snoozedUntil: string | null = null,
   /** The session list's `queued_count`; a change means another client may have changed the queue. */
   polledQueuedCount?: number,
+  sessionStopped?: boolean,
+  sessionRuntimeEpoch?: string | null,
+  sessionStopAttempt?: SessionStopAttempt,
+  sessionGeneration?: number,
+  sessionCursor?: RuntimeCursor,
 ) {
   sweepExpiredStorage();
   const [state, apply] = useReducer(reducer, sessionId, initialState);
@@ -957,6 +965,17 @@ export function useAcpSession(
   useLayoutEffect(() => {
     buffer.observeServerTurn(state.serverTurnActive);
   }, [buffer, state]);
+  // Retry settlement dispatches during render; do not drain the socket buffer there.
+  useRetryStop(
+    sessionId,
+    sessionStopped,
+    state,
+    apply,
+    sessionRuntimeEpoch,
+    sessionStopAttempt,
+    sessionGeneration,
+    sessionCursor,
+  );
   const queueClear = useSyncExternalStore(
     subscribeQueueClears,
     () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear ?? null)),

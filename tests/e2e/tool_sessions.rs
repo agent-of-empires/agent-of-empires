@@ -41,7 +41,7 @@ fn list_tmux_sessions_on(socket: &std::path::Path) -> Vec<String> {
 fn kill_lingering_tool_sessions_on(socket: &std::path::Path, prefix_marker: &str) {
     for name in list_tmux_sessions_on(socket) {
         if name.starts_with("aoe_dev_tool_") && name.contains(prefix_marker) {
-            let _ = Command::new("tmux")
+            _ = Command::new("tmux")
                 .arg("-S")
                 .arg(socket)
                 .args(["kill-session", "-t", &name])

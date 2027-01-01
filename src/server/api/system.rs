@@ -946,7 +946,7 @@ pub async fn update_settings(
         // So the list a Client reads next has the marks this setting gives. A tmux that hangs
         // doesn't hold up the answer.
         let look = crate::server::unused::look(&state);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), look).await;
+        _ = tokio::time::timeout(std::time::Duration::from_secs(2), look).await;
     }
     response
 }
@@ -1173,6 +1173,9 @@ async fn save_settings_patch(
                 })
                 .await;
             if let Ok((Ok((config, changed)), _)) = &ran {
+                if !config.voice.enabled {
+                    crate::server::voice::session::VoiceRegistry::instance().end_all();
+                }
                 // No-op and restart-only edits preserve temporary runtime filters.
                 if *changed {
                     if let Ok(app_dir) = crate::session::get_app_dir() {
@@ -2877,7 +2880,7 @@ fn settings_write_pause(slot: &std::sync::Mutex<Option<ProfileCommitPause>>, pro
         .unwrap()
         .take_if(|pause| pause.profile == profile);
     if let Some(pause) = pause {
-        let _ = pause.entered.send(());
+        _ = pause.entered.send(());
         pause
             .resume
             .recv_timeout(std::time::Duration::from_secs(10))
@@ -3130,7 +3133,7 @@ async fn commit_bound_profile(
                 } else { None }
             };
             if let Some(pause) = pause {
-                let _ = pause.entered.send(());
+                _ = pause.entered.send(());
                 pause.resume.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
             }
         }

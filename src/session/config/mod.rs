@@ -41,7 +41,8 @@ pub struct Config {
     pub skills: SkillsConfig,
     #[serde(default)]
     pub speech: SpeechConfig,
-
+    #[serde(default)]
+    pub voice: VoiceConfig,
     #[serde(default)]
     pub worktree: WorktreeConfig,
 
@@ -3466,6 +3467,21 @@ impl Default for SpeechConfig {
     }
 }
 
+/// Realtime duplex voice sessions: the feature switch (off by default).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "voice", category = "Voice")]
+pub struct VoiceConfig {
+    /// Enable the realtime voice sessions feature (calls are not available yet).
+    #[serde(default)]
+    #[setting(
+        label = "Enable voice sessions",
+        widget = "toggle",
+        global_only,
+        summary = "Realtime voice sessions. Calls are not available yet. Off by default."
+    )]
+    pub enabled: bool,
+}
+
 /// Anonymous, opt-in usage telemetry. Off by default; mirrors the privacy
 /// posture of [`UpdatesConfig`] (the only other outbound call in the tool).
 ///
@@ -4880,7 +4896,7 @@ impl Config {
             return Vec::new();
         };
         let mut ignored = Vec::new();
-        let _ = serde_ignored::deserialize::<_, _, Config>(toml::Value::Table(table), |path| {
+        _ = serde_ignored::deserialize::<_, _, Config>(toml::Value::Table(table), |path| {
             ignored.push(path.to_string());
         });
         ignored
@@ -5191,7 +5207,9 @@ const BOOTSTRAP_PROFILE: &str = "main";
 /// `profiles/` has no entries, this creates `main`. It is idempotent: calling
 /// it when `main` already exists just returns the name.
 fn ensure_bootstrap_profile() -> String {
-    let _ = super::get_profile_dir(BOOTSTRAP_PROFILE);
+    if let Err(error) = super::get_profile_dir(BOOTSTRAP_PROFILE) {
+        tracing::warn!(target: "session.profile", profile = BOOTSTRAP_PROFILE, %error, "could not bootstrap the default profile");
+    }
     BOOTSTRAP_PROFILE.to_string()
 }
 

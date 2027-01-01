@@ -462,7 +462,8 @@ impl ProjectsDialog {
             return;
         }
         self.more_open = open;
-        let _ = update_app_state(|state| state.projects_more_options = Some(open));
+        // The toggle still applies for this dialog if its saved preference is unavailable.
+        _ = update_app_state(|state| state.projects_more_options = Some(open));
     }
 
     /// Folded More options' one line: what is set, in the rows' order, then what follows the
@@ -561,7 +562,8 @@ impl ProjectsDialog {
                  session, branches, and the diff view) won't be available here."
             ),
         ));
-        let _ = update_app_state(|state| {
+        // Failure to remember this warning makes it show again next time.
+        _ = update_app_state(|state| {
             state.has_seen_non_git_project_warning = true;
         });
     }
