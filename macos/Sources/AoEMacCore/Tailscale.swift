@@ -35,6 +35,44 @@ public enum Tailscale {
         ) != nil
     }
 
+    /// Whether the Tailscale CLI exists and its backend is running, so
+    /// `--tailnet` can publish this Mac. A stopped or signed-out client must
+    /// not make every Daemon start fail.
+    public static func isUsable(
+        pathEnvironment: String? = ProcessInfo.processInfo.environment["PATH"],
+        fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:),
+        isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:),
+        runner: CommandRunning = SystemCommandRunner()
+    ) -> Bool {
+        guard
+            let cli = cliPath(
+                pathEnvironment: pathEnvironment,
+                fileExists: fileExists,
+                isExecutable: isExecutable
+            )
+        else {
+            return false
+        }
+        let environment = ChildEnvironment.localValue(
+            current: ["PATH": pathEnvironment ?? ""]
+        )
+        guard
+            let result = try? runner.run(
+                executable: cli,
+                arguments: ["status", "--json"],
+                stdin: nil,
+                environment: environment
+            ),
+            result.exitCode == 0,
+            let data = result.stdout.data(using: .utf8),
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let state = object["BackendState"] as? String
+        else {
+            return false
+        }
+        return state == "Running"
+    }
+
     /// Whether the Tailscale app bundle is installed. The app bundle's
     /// `Tailscale` helper is not named `tailscale`, so it cannot serve the
     /// child's `--tailnet` lookup.

@@ -53,10 +53,6 @@ public final class AppModel: ObservableObject {
         controller == nil
     }
 
-    public var tailnetAvailable: Bool {
-        Tailscale.isInstalled()
-    }
-
     public func startMonitoring() {
         monitoringWindows += 1
         guard timer == nil else { return }
@@ -114,8 +110,8 @@ public final class AppModel: ObservableObject {
     }
 
     public func startDaemon() {
-        let tailnet = tailnetAvailable
         perform { controller in
+            let tailnet = Tailscale.isUsable()
             let status = try controller.start(tailnet: tailnet)
             return (status, try? controller.version())
         }
@@ -129,8 +125,8 @@ public final class AppModel: ObservableObject {
     }
 
     public func restartDaemon() {
-        let tailnet = tailnetAvailable
         perform { controller in
+            let tailnet = Tailscale.isUsable()
             let status = try controller.restart(tailnet: tailnet)
             return (status, try? controller.version())
         }
@@ -179,7 +175,10 @@ public final class AppModel: ObservableObject {
                     }
                 case .failure(let error):
                     let text = error.localizedDescription
-                    if text.contains("login service is installed") {
+                    if case DaemonControllerError.statusUnavailable = error {
+                        self.status = .unknown
+                        self.probeError = text
+                    } else if text.contains("login service is installed") {
                         self.serviceNotice = text
                     } else {
                         self.message = text

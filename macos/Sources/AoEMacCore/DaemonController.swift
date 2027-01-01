@@ -193,12 +193,32 @@ public final class DaemonController: @unchecked Sendable {
     }
 
     public func stop() throws {
-        let current = try status()
-        guard current.running else { return }
-        let result = try run(["serve", "--stop"], stdin: nil)
-        guard result.exitCode == 0 else {
-            throw DaemonControllerError.stopFailed(detail: Self.detail(result))
+        try startLock.withLock {
+            let current = try status()
+            guard current.running else { return }
+            if serviceInstalled() {
+                throw DaemonControllerError.stopFailed(
+                    detail: "This Daemon is managed by the aoe login service. Check it with `aoe service status`, or remove it with `aoe service uninstall`."
+                )
+            }
+            let result = try run(["serve", "--stop"], stdin: nil)
+            guard result.exitCode == 0 else {
+                throw DaemonControllerError.stopFailed(detail: Self.detail(result))
+            }
         }
+    }
+
+    /// Whether a login service owns the Daemon lifecycle for this build. An
+    /// older CLI without `service status` reports no installed service.
+    private func serviceInstalled() -> Bool {
+        guard let result = try? run(["service", "status", "--json"], stdin: nil),
+              let data = result.stdout.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let installed = object["installed"] as? Bool
+        else {
+            return false
+        }
+        return installed
     }
 
     /// Restarts a running Daemon with its recorded launch options, or starts
