@@ -303,6 +303,13 @@ pub mod service {
                 ),
             }
         }
+
+        fn scheduled_at_login(&self, name: &str, _unit_path: &Path) -> Result<bool> {
+            let output = self
+                .runner
+                .run("systemctl", &["--user", "is-enabled", name])?;
+            Ok(output.success)
+        }
     }
 
     #[cfg(test)]
