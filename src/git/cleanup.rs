@@ -464,16 +464,27 @@ pub enum SandboxCleanup {
     Blocked(String),
 }
 
-/// Leaves the attached files at the root of a Workspace. No repository there shows a changed
-/// one, and the host removes the others.
-fn preclean_command(instance: &Instance) -> Vec<&'static str> {
-    let mut command = vec!["find", ".", "-mindepth", "1"];
-    if instance.workspace_info.is_some() {
-        command.extend(["!", "-path", "./.aoe-attachments"]);
-        command.extend(["!", "-path", "./.aoe-attachments/*"]);
+/// Empties only AoE's own worktrees in a Workspace. What else is at its root stays, as without a
+/// sandbox. `None` if nothing is left to empty.
+fn preclean_command(instance: &Instance) -> Option<Vec<String>> {
+    let mut folders = vec![".".to_string()];
+    if let Some(workspace) = &instance.workspace_info {
+        let managed = workspace.repos.iter().filter(|repo| repo.managed_by_aoe);
+        folders = managed
+            .map(|repo| Path::new(&repo.worktree_path))
+            .filter(|path| path.exists())
+            .filter_map(|path| path.strip_prefix(&instance.project_path).ok())
+            .map(|path| format!("./{}", path.display()))
+            .collect();
     }
-    command.push("-delete");
-    command
+    // Without a folder, `find` would empty the current one.
+    if folders.is_empty() {
+        return None;
+    }
+    let mut command = vec!["find".to_string()];
+    command.append(&mut folders);
+    command.extend(["-mindepth", "1", "-delete"].map(String::from));
+    Some(command)
 }
 
 pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
@@ -520,7 +531,11 @@ pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
             ));
         }
     }
-    match container.exec(&preclean_command(instance)) {
+    let Some(command) = preclean_command(instance) else {
+        return SandboxCleanup::Cleaned;
+    };
+    let command: Vec<&str> = command.iter().map(String::as_str).collect();
+    match container.exec(&command) {
         Ok(output) if output.status.success() => SandboxCleanup::Cleaned,
         Ok(output) => SandboxCleanup::Blocked(format!(
             "Worktree preclean in {:?} container {} at {} exited with {}. AoE did not remove the container or restart the sandbox.",
@@ -774,29 +789,35 @@ mod tests {
     }
 
     #[test]
-    fn the_preclean_leaves_a_workspaces_attached_files() {
+    fn the_preclean_empties_only_the_managed_worktrees_of_a_workspace() {
         let root = tempfile::TempDir::new().unwrap();
-        let attached = root.path().join(".aoe-attachments/1/q3.xlsx");
+        let at = |path: &str| root.path().join(path);
+        let files = ["api/a", "user/b", "final/q3", ".aoe-attachments/1/q3"];
         let mut instance = Instance::new("s", root.path().to_str().unwrap());
-        for in_workspace in [true, false] {
-            for folder in [attached.parent().unwrap(), &root.path().join("api/src")] {
-                std::fs::create_dir_all(folder).unwrap();
+        for in_workspace in [false, true] {
+            for file in files {
+                std::fs::create_dir_all(at(file).parent().unwrap()).unwrap();
+                std::fs::write(at(file), "filled in").unwrap();
             }
-            std::fs::write(&attached, "filled in").unwrap();
-            instance.workspace_info = in_workspace.then(|| crate::session::WorkspaceInfo {
-                branch: "work".into(),
-                workspace_dir: instance.project_path.clone(),
-                repos: Vec::new(),
-                created_at: crate::time::Timestamp::now(),
-                cleanup_on_delete: true,
+            instance.workspace_info = in_workspace.then(|| {
+                let repos = [("api", true), ("gone", true), ("user", false)];
+                let repos = repos.map(|(name, managed)| {
+                    serde_json::json!({"name": name, "source_path": "", "branch": "work",
+                        "worktree_path": at(name), "main_repo_path": "", "managed_by_aoe": managed})
+                });
+                let info = serde_json::json!({"branch": "work", "repos": repos,
+                    "workspace_dir": root.path(), "created_at": crate::time::Timestamp::now()});
+                serde_json::from_value(info).unwrap()
             });
-            let command = preclean_command(&instance);
-            let mut find = std::process::Command::new(command[0]);
+            let command = preclean_command(&instance).unwrap();
+            let mut find = std::process::Command::new(&command[0]);
             find.args(&command[1..]).current_dir(root.path());
             assert!(find.status().unwrap().success());
-            assert_eq!(attached.exists(), in_workspace);
-            assert!(!root.path().join("api").exists());
+            let left = files.map(|file| at(file).exists());
+            assert_eq!(left, [false, in_workspace, in_workspace, in_workspace]);
         }
+        std::fs::remove_dir(at("api")).unwrap();
+        assert!(preclean_command(&instance).is_none());
     }
 
     // Missing `.git` permits recursive sandbox cleanup only for an unshared root.
