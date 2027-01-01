@@ -41,14 +41,13 @@ public enum DeviceCodeState: Equatable, Sendable {
     case tooManyGuesses
     case ended
 
-    public init(json: String) {
+    public init?(json: String) {
         guard
             let data = json.data(using: .utf8),
             let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let state = object["state"] as? String
         else {
-            self = .ended
-            return
+            return nil
         }
         switch state {
         case "open":
@@ -66,10 +65,17 @@ public enum DeviceCodeState: Equatable, Sendable {
             self = .signedIn
         case "too_many_guesses":
             self = .tooManyGuesses
-        default:
+        case "ended":
             self = .ended
+        default:
+            return nil
         }
     }
+}
+
+public enum PairCloseOutcome: Equatable, Sendable {
+    case closed
+    case alreadyApproved(DeviceCodeState)
 }
 
 public enum PairingError: Error, LocalizedError {
@@ -120,15 +126,13 @@ public struct PairingClient: Sendable {
 
     public func status(id: String) throws -> DeviceCodeState {
         let result = try call(["pair", "status", id, "--json"])
-        if result.exitCode != 0 {
-            let detail = Self.detail(result)
-            let lowered = detail.lowercased()
-            if lowered.contains("ended") || lowered.contains("wrong") || lowered.contains("already used") {
-                return .ended
-            }
-            throw PairingError.commandFailed(detail: detail)
+        guard result.exitCode == 0 else {
+            throw PairingError.commandFailed(detail: Self.detail(result))
         }
-        return DeviceCodeState(json: result.stdout)
+        guard let state = DeviceCodeState(json: result.stdout) else {
+            throw PairingError.unexpectedAnswer
+        }
+        return state
     }
 
     public func allow(id: String) throws {
@@ -138,10 +142,23 @@ public struct PairingClient: Sendable {
         }
     }
 
-    public func close(id: String) throws {
+    public func close(id: String) throws -> PairCloseOutcome {
         let result = try call(["pair", "close", id, "--json"])
         guard result.exitCode == 0 else {
             throw PairingError.commandFailed(detail: Self.detail(result))
+        }
+        guard
+            let data = result.stdout.data(using: .utf8),
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let ok = object["ok"] as? Bool
+        else {
+            throw PairingError.unexpectedAnswer
+        }
+        if ok { return .closed }
+        switch object["state"] as? String {
+        case "allowed": return .alreadyApproved(.allowed)
+        case "signed_in": return .alreadyApproved(.signedIn)
+        default: throw PairingError.unexpectedAnswer
         }
     }
 

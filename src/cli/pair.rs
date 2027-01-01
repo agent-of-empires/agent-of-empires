@@ -28,7 +28,7 @@ pub enum PairCommand {
     Status(StatusArgs),
     /// Allow the device that claimed the code
     Allow(IdArgs),
-    /// End the code and refuse the device that claimed it
+    /// End the code and refuse the device that claimed it; an allowed code stays usable
     Close(IdArgs),
 }
 
@@ -77,21 +77,41 @@ fn local_client() -> Result<HttpClient> {
         .context("Could not reach the local Daemon")
 }
 
-async fn call(client: &HttpClient, method: Method, path: &str) -> Result<serde_json::Value> {
-    match client
+async fn call_coded(
+    client: &HttpClient,
+    method: Method,
+    path: &str,
+) -> std::result::Result<serde_json::Value, CodedError> {
+    client
         .mutate_coded_within(method, path, None, REQUEST_TIMEOUT)
         .await
-    {
-        Ok(value) => Ok(value),
-        Err(CodedError::Api { status, text, .. }) => {
+}
+
+fn coded_error(error: CodedError) -> anyhow::Error {
+    match error {
+        CodedError::Api { status, text, .. } => {
             let message = server_message(&text)
                 .unwrap_or_else(|| format!("The Daemon refused the request (HTTP {status})."));
-            bail!("{message}")
+            anyhow::anyhow!("{message}")
         }
-        Err(CodedError::Http(_)) => {
-            bail!("Could not reach the local Daemon. Start it with `aoe serve` and try again.")
-        }
+        CodedError::Http(_) => anyhow::anyhow!(
+            "Could not reach the local Daemon. Start it with `aoe serve` and try again."
+        ),
     }
+}
+
+async fn call(client: &HttpClient, method: Method, path: &str) -> Result<serde_json::Value> {
+    call_coded(client, method, path).await.map_err(coded_error)
+}
+
+fn is_ended(error: &CodedError) -> bool {
+    matches!(
+        error,
+        CodedError::Api {
+            code: Some(crate::daemon::ApiErrorCode::DeviceCodeEnded),
+            ..
+        }
+    )
 }
 
 async fn create(client: &HttpClient, args: CreateArgs) -> Result<()> {
@@ -129,7 +149,14 @@ fn create_text(made: &NewDeviceCode) -> String {
 
 async fn status(client: &HttpClient, args: StatusArgs) -> Result<()> {
     let id = path_segment(&args.id)?;
-    let value = call(client, Method::GET, &format!("{CODES}/{id}")).await?;
+    let value = match call_coded(client, Method::GET, &format!("{CODES}/{id}")).await {
+        Ok(value) => value,
+        Err(error) if args.json && is_ended(&error) => {
+            println!(r#"{{"state":"ended"}}"#);
+            return Ok(());
+        }
+        Err(error) => return Err(coded_error(error)),
+    };
     let status: DeviceCodeStatus =
         serde_json::from_value(value).context("The Daemon answered with an unexpected status")?;
     if args.json {
@@ -175,11 +202,25 @@ async fn allow(client: &HttpClient, args: IdArgs) -> Result<()> {
 
 async fn close(client: &HttpClient, args: IdArgs) -> Result<()> {
     let id = path_segment(&args.id)?;
-    let value = call(client, Method::DELETE, &format!("{CODES}/{id}")).await?;
+
+    // DELETE is idempotent and reports whether an already-approved code was
+    // left usable. A code that has already ended (or was removed before its
+    // reply arrived) is already closed, so treat DeviceCodeEnded as success.
+    let value = match call_coded(client, Method::DELETE, &format!("{CODES}/{id}")).await {
+        Ok(value) => value,
+        Err(error) if is_ended(&error) => serde_json::json!({ "ok": true }),
+        Err(error) => return Err(coded_error(error)),
+    };
+    let closed = value.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+
     if args.json {
         println!("{}", serde_json::to_string(&value)?);
-    } else {
+    } else if closed {
         println!("Closed the code.");
+    } else {
+        println!(
+            "The code was already approved and remains active; Close does not undo an approval."
+        );
     }
     Ok(())
 }

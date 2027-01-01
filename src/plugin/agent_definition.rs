@@ -17,6 +17,7 @@ use crate::agents::{
 /// Reference arrays owned separately from the declaration, without leaking a registry snapshot.
 pub(super) struct DefinitionData<'a> {
     aliases: Vec<&'a str>,
+    credential_files: Vec<&'a str>,
     ready_markers: Vec<&'a str>,
     environment: Vec<(&'a str, &'a str)>,
     launch_env: Vec<(&'a str, &'a str)>,
@@ -123,6 +124,19 @@ impl<'a> DefinitionData<'a> {
                 .iter()
                 .flat_map(|launch| launch.aliases.iter().map(String::as_str))
                 .collect(),
+            credential_files: entry
+                .profile
+                .as_ref()
+                .and_then(|profile| profile.sign_in.as_ref())
+                .and_then(|sign_in| sign_in.auth_state.as_ref())
+                .map(|auth_state| {
+                    auth_state
+                        .credential_files
+                        .iter()
+                        .map(String::as_str)
+                        .collect()
+                })
+                .unwrap_or_default(),
             ready_markers: entry
                 .launch
                 .iter()
@@ -304,6 +318,18 @@ impl<'a> DefinitionData<'a> {
             send_keys_enter_delay_ms: launch.send_keys_enter_delay_ms.unwrap_or(0),
             ready_markers: &self.ready_markers,
             install_hint: launch.install_hint.as_deref().unwrap_or(&entry.tool),
+            sign_in_command: entry
+                .profile
+                .as_ref()
+                .and_then(|profile| profile.sign_in.as_ref())
+                .map(|sign_in| sign_in.command.as_str()),
+            credential_files: &self.credential_files,
+            keychain_service: entry
+                .profile
+                .as_ref()
+                .and_then(|profile| profile.sign_in.as_ref())
+                .and_then(|sign_in| sign_in.auth_state.as_ref())
+                .and_then(|auth_state| auth_state.keychain_service.as_deref()),
             permission_response: entry.reply_fallback.as_ref().map(|_| PermissionResponse {
                 allow: &self.allow,
                 allow_always: self.always.as_deref(),

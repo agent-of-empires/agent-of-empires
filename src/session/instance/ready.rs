@@ -151,9 +151,7 @@ impl Instance {
                 StartOutcome::Indeterminate { cause } => {
                     return Ok(EnsureReadyOutcome::Indeterminate { cause });
                 }
-                StartOutcome::Resumed
-                | StartOutcome::Fresh
-                | StartOutcome::FreshAfterFailedResume { .. } => {}
+                StartOutcome::Resumed | StartOutcome::Fresh => {}
             }
             return Ok(match self.wait_for_pane_ready() {
                 Ok(()) => EnsureReadyOutcome::Started,
@@ -170,9 +168,7 @@ impl Instance {
                 StartOutcome::Indeterminate { cause } => {
                     return Ok(EnsureReadyOutcome::Indeterminate { cause });
                 }
-                StartOutcome::Resumed
-                | StartOutcome::Fresh
-                | StartOutcome::FreshAfterFailedResume { .. } => {}
+                StartOutcome::Resumed | StartOutcome::Fresh => {}
             }
             return Ok(match self.wait_for_pane_ready() {
                 Ok(()) => EnsureReadyOutcome::Respawned,

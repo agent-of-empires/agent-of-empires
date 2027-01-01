@@ -51,33 +51,35 @@ public struct SystemCommandRunner: CommandRunning {
         }
         try process.run()
 
-        // Read both pipes at the same time. Reading stdout to EOF first can
-        // deadlock when a verbose child fills the stderr pipe.
-        final class DataBox: @unchecked Sendable {
-            var data = Data()
+        // Drain both streams concurrently so a child writing heavily to one
+        // stream cannot fill that pipe's buffer and block before the other
+        // stream is read to EOF.
+        let outRead = outPipe.fileHandleForReading
+        let errRead = errPipe.fileHandleForReading
+        var outData = Data()
+        var errData = Data()
+        let drainQueue = DispatchQueue.global()
+        let drainGroup = DispatchGroup()
+        drainGroup.enter()
+        drainQueue.async {
+            outData = outRead.readDataToEndOfFile()
+            drainGroup.leave()
         }
-        let outBox = DataBox()
-        let errBox = DataBox()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
+        drainGroup.enter()
+        drainQueue.async {
+            errData = errRead.readDataToEndOfFile()
+            drainGroup.leave()
         }
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
+
         if let stdin, let inPipe, let data = stdin.data(using: .utf8) {
             inPipe.fileHandleForWriting.write(data)
         }
         try? inPipe?.fileHandleForWriting.close()
-        group.wait()
         process.waitUntilExit()
+        drainGroup.wait()
         return CommandResult(
-            stdout: String(decoding: outBox.data, as: UTF8.self),
-            stderr: String(decoding: errBox.data, as: UTF8.self),
+            stdout: String(decoding: outData, as: UTF8.self),
+            stderr: String(decoding: errData, as: UTF8.self),
             exitCode: process.terminationStatus
         )
     }
@@ -88,6 +90,7 @@ public enum DaemonControllerError: Error, LocalizedError {
     case stopFailed(detail: String)
     case restartFailed(detail: String)
     case daemonChanged
+    case statusUnavailable(detail: String)
     case commandFailed(program: String, detail: String)
 
     public var errorDescription: String? {
@@ -106,6 +109,10 @@ public enum DaemonControllerError: Error, LocalizedError {
                 : "The Daemon did not restart. \(detail)"
         case .daemonChanged:
             return "A different Daemon is running now. Refresh, then try again."
+        case .statusUnavailable(let detail):
+            return detail.isEmpty
+                ? "Could not read whether the Daemon is running."
+                : "Could not read whether the Daemon is running. \(detail)"
         case .commandFailed(let program, let detail):
             return detail.isEmpty
                 ? "Could not run \(program)."
@@ -118,7 +125,10 @@ public enum DaemonControllerError: Error, LocalizedError {
 /// argv: it goes over stdin through `--passphrase-stdin`.
 public enum DaemonLaunch {
     public static func arguments(tailnet: Bool) -> [String] {
-        var arguments = ["serve", "--no-open", "--auth", "passphrase", "--passphrase-stdin"]
+        var arguments = [
+            "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
+            "--passphrase-stdin",
+        ]
         if tailnet {
             arguments.append("--tailnet")
         }
@@ -143,6 +153,7 @@ public final class DaemonController: @unchecked Sendable {
     private let vault: PassphraseVault
     private let runner: CommandRunning
     private let environment: [String: String]
+    private let startLock = NSLock()
 
     public init(
         binary: URL,
@@ -163,8 +174,8 @@ public final class DaemonController: @unchecked Sendable {
     public func status() throws -> DaemonStatus {
         let result = try run(["serve", "--status"], stdin: nil)
         let parsed = DaemonStatusParser.parse(result.stdout + "\n" + result.stderr)
-        if result.exitCode != 0 && !parsed.running {
-            return .stopped
+        guard parsed.running || parsed.known else {
+            throw DaemonControllerError.statusUnavailable(detail: Self.detail(result))
         }
         return parsed
     }

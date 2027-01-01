@@ -96,6 +96,11 @@ pub(super) struct DeviceCodes {
     codes: Mutex<Vec<DeviceCode>>,
 }
 
+pub(super) enum CloseOutcome {
+    Closed,
+    AlreadyApproved(DeviceCodeStatus),
+}
+
 impl DeviceCodes {
     fn live(&self, now: Instant) -> MutexGuard<'_, Vec<DeviceCode>> {
         let mut codes = self
@@ -212,9 +217,21 @@ impl DeviceCodes {
 
     /// Ends the code: closed on the device that made it, or its claim refused there. An allowed one
     /// goes on, as that device may not know yet that its Allow arrived.
-    pub fn close(&self, id: &str, owner: Option<&str>, now: Instant) {
-        self.live(now)
-            .retain(|code| !code.is(id, owner) || code.is_allowed());
+    pub fn close(&self, id: &str, owner: Option<&str>, now: Instant) -> CloseOutcome {
+        let mut codes = self.live(now);
+        let Some(index) = codes.iter().position(|code| code.is(id, owner)) else {
+            return CloseOutcome::Closed;
+        };
+        let approved = match &codes[index].stage {
+            Stage::Allowed(_) => Some(DeviceCodeStatus::Allowed),
+            Stage::SignedIn { .. } => Some(DeviceCodeStatus::SignedIn),
+            _ => None,
+        };
+        if let Some(status) = approved {
+            return CloseOutcome::AlreadyApproved(status);
+        }
+        codes.remove(index);
+        CloseOutcome::Closed
     }
 
     /// Ends the open code of `session`, and the code that signed it in, now that it has signed out.
@@ -446,11 +463,21 @@ pub async fn close_handler(
     owner: Owner,
     Path(id): Path<String>,
 ) -> Response {
-    state
+    let outcome = state
         .login_manager
         .device_codes
         .close(&id, owner_id(&owner), Instant::now());
-    Json(serde_json::json!({ "ok": true })).into_response()
+    match outcome {
+        CloseOutcome::Closed => Json(serde_json::json!({ "ok": true })).into_response(),
+        CloseOutcome::AlreadyApproved(status) => {
+            let state = match status {
+                DeviceCodeStatus::Allowed => "allowed",
+                DeviceCodeStatus::SignedIn => "signed_in",
+                _ => unreachable!("close only reports approved statuses"),
+            };
+            Json(serde_json::json!({ "ok": false, "state": state })).into_response()
+        }
+    }
 }
 
 #[derive(Deserialize)]

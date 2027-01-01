@@ -142,3 +142,11 @@ status = "idle"
 [[agent_integrations.hooks.events]]
 event = "ElicitationResult"
 status = "running"
+
+[agent_integrations.profile.sign_in]
+command = "claude auth login"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[agent_integrations.profile.sign_in.auth_state]
+credential_files = [".claude/.credentials.json"]
+keychain_service = "Claude Code-credentials"

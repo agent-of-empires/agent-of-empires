@@ -189,6 +189,8 @@ const KNOWN_TARGETS: { value: string; group: string }[] = [
   { value: "session.rename", group: "Sessions" },
   { value: "session.status_change", group: "Sessions" },
   { value: "session.sync", group: "Sessions" },
+  { value: "voice.session", group: "Voice" },
+  { value: "voice.provider", group: "Voice" },
   { value: "file_watch.service", group: "File watch" },
   { value: "file_watch.subscriber", group: "File watch" },
   { value: "push.wake_fired", group: "Push" },

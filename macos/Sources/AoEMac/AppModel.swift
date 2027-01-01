@@ -8,6 +8,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var status: DaemonStatus = .stopped
     @Published private(set) var version: String?
     @Published private(set) var message: String?
+    @Published private(set) var probeError: String?
+    @Published private(set) var serviceNotice: String?
     @Published private(set) var busy = false
     @Published private(set) var loginItemState: LoginItemState = .notRegistered
     @Published private(set) var binaryPath: String?
@@ -31,6 +33,7 @@ final class AppModel: ObservableObject {
     private var pairTask: Task<Void, Never>?
     private var pairGeneration = 0
     private var activePairCode: PairCode?
+    private var onboardingNeedsRefresh = false
 
     init(
         controller: DaemonController? = nil,
@@ -112,7 +115,9 @@ final class AppModel: ObservableObject {
         guard let controller, !busy, !refreshing else { return }
         refreshing = true
         Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .utility) { () -> Result<(DaemonStatus, String?), Error> in
+            let result: Result<(DaemonStatus, String?), Error> = await Task.detached(
+                priority: .utility
+            ) {
                 do {
                     return .success((try controller.status(), try? controller.version()))
                 } catch {
@@ -128,15 +133,18 @@ final class AppModel: ObservableObject {
                 self.syncOwnership(status: status, version: version)
                 if status.running {
                     self.maybeAutoUpgrade()
+                    self.serviceNotice = nil
                 } else {
                     self.upgradePending = false
                 }
+                self.probeError = nil
             case .failure(let error):
-                self.status = .stopped
+                self.status = .unknown
+                self.probeError = error.localizedDescription
                 self.daemonOwnedByApp = false
                 self.upgradePending = false
-                self.message = error.localizedDescription
             }
+            self.refreshOnboarding()
         }
     }
 
@@ -239,6 +247,11 @@ final class AppModel: ObservableObject {
         }
         loginItemState = loginItem.state
     }
+    
+    /// Refreshes the login-item state when the app becomes active.
+    func refreshLoginItemState() {
+        loginItemState = loginItem.state
+    }
 
     private func perform(_ action: @escaping @Sendable (DaemonController) throws -> (DaemonStatus, String?, Bool)) {
         guard let controller, !busy else { return }
@@ -262,25 +275,39 @@ final class AppModel: ObservableObject {
                 self.upgradePending = false
                 if status.running {
                     self.syncOwnership(status: status, version: self.version)
+                    self.serviceNotice = nil
                 }
                 self.refreshOnboarding()
             case .failure(let error):
-                self.message = error.localizedDescription
+                let text = error.localizedDescription
+                if text.contains("login service is installed") {
+                    self.serviceNotice = text
+                } else {
+                    self.message = text
+                }
             }
         }
     }
 
     func refreshOnboarding() {
-        guard !onboardingRefreshing else { return }
+        if onboardingRefreshing {
+            onboardingNeedsRefresh = true
+            return
+        }
         onboardingRefreshing = true
         let probe = self.probe
+        let daemonStatus = self.status
         Task { @MainActor [weak self] in
-            let state = await Task.detached(priority: .utility) {
-                probe.inspect()
+            let probeState = await Task.detached(priority: .utility) {
+                probe.inspect(daemonStatus: daemonStatus)
             }.value
             guard let self else { return }
-            self.onboarding = state
+            self.onboarding = probeState
             self.onboardingRefreshing = false
+            if self.onboardingNeedsRefresh {
+                self.onboardingNeedsRefresh = false
+                self.refreshOnboarding()
+            }
         }
     }
 
@@ -292,15 +319,17 @@ final class AppModel: ObservableObject {
             if let url = URL(string: string) {
                 NSWorkspace.shared.open(url)
             }
-        case .openApplication(let name):
-            let url = URL(fileURLWithPath: "/Applications/\(name).app")
+        case .openApplication(let path):
+            let url = URL(fileURLWithPath: path)
             if FileManager.default.fileExists(atPath: url.path) {
                 NSWorkspace.shared.open(url)
             } else {
-                message = "Could not find \(name) in Applications."
+                message = "Could not find \(url.lastPathComponent). Open it yourself, then check again."
             }
         case .openAgentSignIn(_, let command):
             TerminalLauncher.run(command: command)
+        case .retry:
+            refreshOnboarding()
         }
     }
 
@@ -579,26 +608,59 @@ final class AppModel: ObservableObject {
         pairing = .closing(code, message: pending)
         let client = PairingClient(binary: controller.binary)
         Task { @MainActor [weak self] in
-            let closeError = await Self.closeError(client: client, id: code.id)
+            let result = await Self.closeOutcome(client: client, id: code.id)
             guard let self, generation == self.pairGeneration else { return }
-            if let closeError {
+            if let error = result.error {
                 // Keep the code so Close can try again.
-                self.pairing = .failed("Could not close the code. \(closeError)")
-            } else {
+                self.pairing = .failed("Could not close the code. \(error)")
+                return
+            }
+            switch result.outcome {
+            case .closed:
                 self.activePairCode = nil
                 self.pairing = .ended(done)
+            case .alreadyApproved(let state):
+                switch state {
+                case .allowed:
+                    self.pairing = .allowed(code)
+                case .signedIn:
+                    self.activePairCode = nil
+                    self.pairing = .signedIn
+                default:
+                    self.pairing = .unconfirmed(
+                        code,
+                        "The code was already approved and remains active; Close does not undo an approval."
+                    )
+                }
+            case .none:
+                self.pairing = .failed("Could not close the code.")
             }
         }
     }
 
-    private static func closeError(client: PairingClient, id: String) async -> String? {
-        await Task.detached(priority: .utility) { () -> String? in
+    private static func closeOutcome(
+        client: PairingClient,
+        id: String
+    ) async -> (outcome: PairCloseOutcome?, error: String?) {
+        await Task.detached(priority: .utility) { () -> (PairCloseOutcome?, String?) in
             do {
-                try client.close(id: id)
-                return nil
+                return (try client.close(id: id), nil)
             } catch {
-                return error.localizedDescription
+                return (nil, error.localizedDescription)
             }
         }.value
+    }
+
+    private static func closeError(client: PairingClient, id: String) async -> String? {
+        let result = await closeOutcome(client: client, id: id)
+        if let error = result.error { return error }
+        switch result.outcome {
+        case .closed:
+            return nil
+        case .alreadyApproved:
+            return "The code was already approved and remains active; Close does not undo an approval."
+        case .none:
+            return "The Daemon did not confirm the close."
+        }
     }
 }

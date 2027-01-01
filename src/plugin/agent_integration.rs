@@ -280,6 +280,7 @@ pub struct PluginAgent<'a> {
     pub command: &'a str,
     pub display_name: &'a str,
     pub icon: Option<&'a str>,
+    pub sign_in: Option<&'a aoe_plugin_api::agent_integration::AgentSignInDeclaration>,
 }
 
 fn unique_candidates<'a, 'b, 'c>(
@@ -388,6 +389,10 @@ fn plugin_agents<'a>(
                     command,
                     display_name: entry.display_name.as_deref().unwrap_or(&entry.tool),
                     icon: entry.icon.as_deref(),
+                    sign_in: entry
+                        .profile
+                        .as_ref()
+                        .and_then(|profile| profile.sign_in.as_ref()),
                 })
             })
     })
@@ -3968,6 +3973,7 @@ deny = [{ kind = "literal", value = "n" }]
             command,
             display_name: tool,
             icon: None,
+            sign_in: None,
         }
     }
 

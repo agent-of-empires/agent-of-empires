@@ -44,6 +44,9 @@ public enum BinaryLocator {
         pathEnvironment: String?,
         fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:)
     ) -> URL? {
+        if name.contains("/") {
+            return fileExists(name) ? URL(fileURLWithPath: name) : nil
+        }
         var directories = extraDirectories
         directories.append(contentsOf: (pathEnvironment ?? "")
             .split(separator: ":")
@@ -67,12 +70,20 @@ public enum ChildEnvironment {
 
     public static func value(current: [String: String]) -> [String: String] {
         var environment = current
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Resources/bin").path
+        let userEntries = [
+            home.appendingPathComponent(".local/bin").path,
+            home.appendingPathComponent(".opencode/bin").path,
+            bundled,
+        ]
         let existing = (current["PATH"] ?? "")
             .split(separator: ":")
             .map(String.init)
             .filter { !$0.isEmpty }
         var merged: [String] = []
-        for entry in extraPathEntries + existing where !merged.contains(entry) {
+        for entry in extraPathEntries + userEntries + existing where !merged.contains(entry) {
             merged.append(entry)
         }
         environment["PATH"] = merged.joined(separator: ":")

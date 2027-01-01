@@ -21,6 +21,11 @@ struct ContentView: View {
         }
         .frame(minWidth: 560, minHeight: 420)
         .onAppear { model.startMonitoring() }
+        .onReceive(
+            NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+        ) { _ in
+            model.refreshLoginItemState()
+        }
         .onDisappear { model.stopMonitoring() }
     }
 
@@ -61,7 +66,9 @@ struct ContentView: View {
 
     private func onboardingRow(_ item: OnboardingItem) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: item.status == .ready ? "checkmark.circle.fill" : "circle")
+            Image(systemName: item.status == .ready
+                ? "checkmark.circle.fill"
+                : (item.status == .unknown ? "questionmark.circle" : "circle"))
                 .foregroundStyle(item.status == .ready ? Color.green : Color.secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
@@ -84,8 +91,12 @@ struct ContentView: View {
                 Circle()
                     .fill(model.status.running ? Color.green : Color.secondary)
                     .frame(width: 10, height: 10)
-                Text(model.status.running ? "Daemon running" : "Daemon stopped")
-                    .font(.title2.bold())
+                Text(
+                    model.status.running
+                        ? "Daemon running"
+                        : (model.status.known ? "Daemon stopped" : "Daemon status unavailable")
+                )
+                .font(.title2.bold())
                 Spacer()
                 if model.busy {
                     ProgressView()
@@ -121,20 +132,40 @@ struct ContentView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            if !model.status.warnings.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(model.status.warnings, id: \.self) { warning in
+                        Text(warning)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
 
             HStack(spacing: 10) {
                 Button("Start") { model.startDaemon() }
-                    .disabled(model.status.running || model.busy || model.binaryMissing)
+                    .disabled(!model.status.known || model.status.running || model.busy || model.binaryMissing)
                 Button("Stop") { model.stopDaemon() }
                     .disabled(!model.status.running || !model.daemonOwnedByApp || model.busy)
                 Button("Restart") { model.restartDaemon() }
-                    .disabled(model.busy || model.binaryMissing || (model.status.running && !model.daemonOwnedByApp))
+                    .disabled(!model.status.known || model.busy || model.binaryMissing || (model.status.running && !model.daemonOwnedByApp))
                 Spacer()
             }
 
             if let message = model.message {
                 Text(message)
                     .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
+            if let probeError = model.probeError {
+                Text(probeError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
+            if let serviceNotice = model.serviceNotice {
+                Text(serviceNotice)
+                    .foregroundStyle(.orange)
                     .textSelection(.enabled)
             }
         }

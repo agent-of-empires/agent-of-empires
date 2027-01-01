@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tracing::info;
 
 use super::drain::PublicationWait;
-use super::sink::write_worker;
+use super::sink::{write_ordered_worker, write_worker};
 use super::{
     publish_next_persisted, with_publication_seq, BroadcastSink, Persisted, PromptDisposition,
     PublishedPrompt, SeqMap, Supervisor, WorkerKind,
@@ -13,6 +13,7 @@ use crate::acp::approvals::ApprovalDecision;
 use crate::acp::elicitations::ElicitationOutcome;
 use crate::acp::event_sender::{AcpEventData, EventScope};
 use crate::acp::event_store::{AttachmentBlob, UnresolvedBackgroundAgentLaunch};
+use crate::acp::runner_lifecycle::Lease;
 use crate::acp::state::{
     BackgroundAgentStatus, Event, PromptHandoffFailure, StartupCause, SubagentState,
 };
@@ -91,128 +92,128 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.publish_startup_error_with_cause(session_id, message, None);
     }
 
-    /// A retained runtime refused admission; this is not a native I/O/death
-    /// observation. Keep both native and worker exclusions through publication.
-    pub async fn publish_control_refusal(
+    /// Returns false for a stale refusal, and an error when persistence must be retried.
+    pub async fn try_publish_control_refusal(
         &self,
         session_id: &str,
         scope: &crate::acp::state::NativeObservationScope,
         refusal: crate::process::worker_registry::ControlAdmissionRefusal,
         originating_epoch: Option<u64>,
-    ) -> bool {
-        let session_id: Arc<str> = session_id.into();
-        let scope = Arc::new(scope.clone());
-        loop {
-            let workers = Arc::clone(&self.workers);
-            let lifecycle = Arc::clone(&self.lifecycle);
-            let next_seqs = Arc::clone(&self.next_seqs);
-            let sink = Arc::clone(&self.sink);
-            let session_id = Arc::clone(&session_id);
-            let scope = Arc::clone(&scope);
-            let Ok(result) = write_worker(
-                self.sink.as_ref(),
-                move || {
-                    let workers = workers
-                        .try_lock()
-                        .map_err(|_| PublicationWait::Workers(Arc::clone(&workers)))?;
-                    if workers.contains_key(session_id.as_ref()) {
-                        return Ok(false);
-                    }
-                    let lifecycle = super::try_lock_recover(&lifecycle)
-                        .ok_or_else(|| PublicationWait::Lifecycle(Arc::clone(&lifecycle)))?;
-                    let current = lifecycle.current_lease(&session_id);
-                    let epoch = match lifecycle.phase(&session_id) {
-                        crate::acp::runner_lifecycle::WorkerPhase::Absent => None,
-                        crate::acp::runner_lifecycle::WorkerPhase::Resuming => {
-                            let Some(lease) = current.as_ref().filter(|lease| {
-                                originating_epoch == Some(lease.epoch())
-                                    && lease.spawned_runner() == refusal.owner
-                                    && lease
-                                        .native_scope()
-                                        .ok()
-                                        .flatten()
-                                        .is_some_and(|native| native.context == scope.context)
-                            }) else {
-                                return Ok(false);
-                            };
-                            Some(lease.epoch())
-                        }
-                        _ => return Ok(false),
-                    };
-                    let _native = match scope.fence.try_lock_observation_matching(|_| true) {
-                        Ok(Some(guard)) => guard,
-                        Ok(None) => {
-                            return Err(PublicationWait::Observation(Arc::clone(&scope.fence)))
-                        }
-                        Err(_) => return Ok(false),
-                    };
-                    let registry =
-                        match crate::process::worker_registry::try_registry_lock(&session_id) {
-                            Ok(Some(registry)) => registry,
-                            Ok(None) => {
-                                return Err(PublicationWait::Registry(session_id.to_string()))
-                            }
-                            Err(_) => return Ok(false),
+        slot_epoch: u64,
+        registry_observed: bool,
+    ) -> Result<bool, super::SupervisorError> {
+        use super::SupervisorError;
+        use crate::acp::runner_lifecycle::WorkerPhase;
+
+        let workers = Arc::clone(&self.workers);
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let next_seqs = Arc::clone(&self.next_seqs);
+        let sink = Arc::clone(&self.sink);
+        let session_id = session_id.to_owned();
+        let scope = scope.clone();
+        write_worker(
+            self.sink.as_ref(),
+            move || {
+                let workers = workers
+                    .try_lock()
+                    .map_err(|_| SupervisorError::RegistryBusy)?;
+                if workers.contains_key(&session_id) {
+                    return Ok(false);
+                }
+                let lifecycle =
+                    super::try_lock_recover(&lifecycle).ok_or(SupervisorError::RegistryBusy)?;
+                let current = lifecycle.current_lease(&session_id);
+                if lifecycle.slot_epoch(&session_id) != slot_epoch
+                    || current
+                        .as_ref()
+                        .is_some_and(|lease| lease.cancellation().is_cancelled())
+                {
+                    return Ok(false);
+                }
+                let epoch = match lifecycle.phase(&session_id) {
+                    WorkerPhase::Absent if current.is_none() => None,
+                    WorkerPhase::Resuming => {
+                        let Some(lease) = current.filter(|lease| {
+                            originating_epoch == Some(lease.epoch())
+                                && lease.spawned_runner() == refusal.owner
+                                && lease
+                                    .native_scope()
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|native| native.context == scope.context)
+                        }) else {
+                            return Ok(false);
                         };
-                    if !registry.refusal_still_applies(&refusal) {
-                        return Ok(false);
+                        Some(lease.epoch())
                     }
-                    let observed = refusal.observation();
-                    let subject = crate::acp::state::NativeEventSubject {
-                        context: scope.context,
-                        owner: refusal.owner,
-                        kind: crate::acp::state::NativeSubjectEvent::AdmissionRefusal(refusal),
-                    };
-                    let event = Event::AcpConnectionUnavailable {
-                        source: observed.source,
-                        cause: observed.cause,
-                        phase: observed.phase,
-                        native_subject: Some(subject),
-                    };
-                    let mut data = AcpEventData::from_history(event);
-                    data.metadata.scope = EventScope::SessionCurrent;
-                    data.metadata.availability_denial = true;
-                    let seq = with_publication_seq(&next_seqs, &session_id, |seq| seq);
-                    drop(lifecycle);
-                    drop(workers);
-                    let persisted = match epoch {
-                        Some(epoch) => {
-                            sink.publish_replay_from_worker(
-                                &session_id,
-                                seq,
-                                &data,
-                                epoch,
-                                Some(subject),
-                                None,
-                            )
-                            .1
-                        }
-                        None => sink.publish_persisted(&session_id, seq, &data),
-                    };
-                    Ok(persisted)
-                },
-                #[cfg(any(test, debug_assertions))]
-                None,
-            )
-            .await
-            else {
-                return false;
-            };
-            match result {
-                Ok(persisted) => return persisted,
-                Err(wait) => {
-                    if !wait
-                        .settled(
-                            #[cfg(any(test, debug_assertions))]
+                    _ => return Ok(false),
+                };
+                let _native = match scope.fence.try_lock_observation_matching(|_| true) {
+                    Ok(Some(guard)) => guard,
+                    Ok(None) => return Err(SupervisorError::RegistryBusy),
+                    Err(_) => return Ok(false),
+                };
+                let registry = crate::process::worker_registry::try_registry_lock(&session_id)
+                    .map_err(|_| SupervisorError::NativeStoreUnavailable)?
+                    .ok_or(SupervisorError::RegistryBusy)?;
+                if registry
+                    .stop()
+                    .map_err(|_| SupervisorError::NativeStoreUnavailable)?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+                let applies = if registry_observed {
+                    registry.control_admission().err() == Some(refusal)
+                } else {
+                    registry.refusal_still_applies(&refusal)
+                };
+                if !applies {
+                    return Ok(false);
+                }
+                let observed = refusal.observation();
+                let subject = crate::acp::state::NativeEventSubject {
+                    context: scope.context,
+                    owner: refusal.owner,
+                    kind: crate::acp::state::NativeSubjectEvent::AdmissionRefusal(refusal),
+                };
+                let event = Event::AcpConnectionUnavailable {
+                    source: observed.source,
+                    cause: observed.cause,
+                    phase: observed.phase,
+                    native_subject: Some(subject),
+                };
+                let mut data = AcpEventData::from_history(event);
+                data.metadata.scope = EventScope::SessionCurrent;
+                data.metadata.availability_denial = true;
+                let seq = with_publication_seq(&next_seqs, &session_id, |seq| seq);
+                drop(lifecycle);
+                drop(workers);
+                let persisted = match epoch {
+                    Some(epoch) => {
+                        sink.publish_replay_from_worker(
+                            &session_id,
+                            seq,
+                            &data,
+                            epoch,
+                            Some(subject),
                             None,
                         )
-                        .await
-                    {
-                        return false;
+                        .1
                     }
+                    None => sink.publish_persisted(&session_id, seq, &data),
+                };
+                if persisted {
+                    Ok(true)
+                } else {
+                    Err(SupervisorError::NativeStoreUnavailable)
                 }
-            }
-        }
+            },
+            #[cfg(any(test, debug_assertions))]
+            None,
+        )
+        .await
+        .map_err(|_| SupervisorError::NativeStoreUnavailable)?
     }
 
     pub(super) async fn publish_initial_stopped(
@@ -463,12 +464,28 @@ impl<S: BroadcastSink> Supervisor<S> {
             .is_some_and(|(_, stored)| stored)
     }
 
-    pub fn publish_repaired_rate_limit_if_seq(
+    pub async fn publish_repaired_stop_if_seq(
+        &self,
+        session_id: &str,
+        reason: &str,
+        expected_seq: u64,
+        observed: Option<(&Lease, u64)>,
+    ) -> bool {
+        let data = AcpEventData::from_host(Event::Stopped {
+            reason: reason.into(),
+            initiator: None,
+        });
+        self.publish_repair_if_seq(session_id, data, expected_seq, observed, false)
+            .await
+    }
+
+    pub async fn publish_repaired_rate_limit_if_seq(
         &self,
         session_id: &str,
         info: crate::acp::state::RateLimitInfo,
         identity: Option<Arc<crate::acp::event_sender::NativeAutonomousIdentity>>,
         expected_seq: u64,
+        observed: Option<(&Lease, u64)>,
     ) -> bool {
         let mut data = AcpEventData::from_host(Event::RateLimit { info });
         if let Some(identity) = identity {
@@ -477,15 +494,81 @@ impl<S: BroadcastSink> Supervisor<S> {
             data.metadata.legacy_idle_quota =
                 Some(crate::acp::event_sender::LegacyIdleQuota::HostPark);
         }
-        self.sink
-            .queue_persisted(
-                session_id,
-                Arc::clone(&self.next_seqs),
-                data,
-                Some(expected_seq),
+        self.publish_repair_if_seq(session_id, data, expected_seq, observed, observed.is_none())
+            .await
+    }
+
+    async fn publish_repair_if_seq(
+        &self,
+        session_id: &str,
+        data: AcpEventData,
+        expected_seq: u64,
+        observed: Option<(&Lease, u64)>,
+        close_workerless_turn: bool,
+    ) -> bool {
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let seqs = Arc::clone(&self.next_seqs);
+        let sink = Arc::clone(&self.sink);
+        let session_id = session_id.to_owned();
+        let observed = observed.map(|(lease, admissions)| (lease.clone(), admissions));
+        let attempt = move || {
+            let Some(lifecycle) = super::try_lock_recover(&lifecycle) else {
+                return false;
+            };
+            let owns_repair = match &observed {
+                Some((lease, _)) => lifecycle
+                    .running(&session_id)
+                    .is_some_and(|(current, _)| current == *lease),
+                None => lifecycle.current_lease(&session_id).is_none(),
+            };
+            if !owns_repair {
+                return false;
+            }
+            let slot = super::sequence_slot(&seqs, &session_id);
+            let Some(mut current) = super::try_lock_recover(&slot.next) else {
+                return false;
+            };
+            if slot.retired.load(std::sync::atomic::Ordering::Acquire)
+                || *current != expected_seq
+                || observed.as_ref().is_some_and(|(lease, admissions)| {
+                    lease.has_unsettled_admission()
+                        || lease.admissions() != *admissions
+                        || lease.retirement().publication_pending()
+                })
+            {
+                return false;
+            }
+            let seq = slot.allocate(&mut current);
+            // With no worker to close the park, reserve its terminal under the same fence.
+            let terminal = close_workerless_turn.then(|| slot.allocate(&mut current));
+            drop(current);
+            drop(lifecycle);
+            sink.publish_persisted(&session_id, seq, &data)
+                && terminal.is_none_or(|seq| {
+                    sink.publish_persisted(
+                        &session_id,
+                        seq,
+                        &AcpEventData::from_host(Event::Stopped {
+                            reason: "rate_limited".into(),
+                            initiator: None,
+                        }),
+                    )
+                })
+        };
+        if close_workerless_turn {
+            write_ordered_worker(self.sink.as_ref(), attempt)
+                .await
+                .unwrap_or(false)
+        } else {
+            write_worker(
+                self.sink.as_ref(),
+                attempt,
+                #[cfg(any(test, debug_assertions))]
+                None,
             )
-            .wait()
-            .is_some_and(|(_, stored)| stored)
+            .await
+            .unwrap_or(false)
+        }
     }
 
     pub fn publish_agent_switched(
@@ -1231,6 +1314,37 @@ mod tests {
     use super::*;
     use crate::acp::approvals::Nonce;
     use crate::process::worker_registry;
+
+    #[tokio::test]
+    async fn workerless_quota_repair_leaves_the_turn_untouched_without_an_ordered_writer() {
+        #[derive(Default)]
+        struct InlineSink(std::sync::Mutex<Vec<Event>>);
+        impl BroadcastSink for InlineSink {
+            fn publish(&self, _: &str, _: u64, data: &AcpEventData) {
+                self.0.lock().unwrap().push(data.event.as_ref().clone());
+            }
+
+            fn publish_persisted(&self, id: &str, seq: u64, data: &AcpEventData) -> bool {
+                self.publish(id, seq, data);
+                true
+            }
+        }
+
+        let sink = Arc::new(InlineSink::default());
+        let supervisor = Supervisor::new(sink.clone());
+        assert!(
+            !supervisor
+                .publish_repaired_rate_limit_if_seq(
+                    "workerless",
+                    crate::acp::state::RateLimitInfo::undated(),
+                    None,
+                    0,
+                    None,
+                )
+                .await
+        );
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn tracking_cleanup_refuses_unreadable_durable_allocations() {
