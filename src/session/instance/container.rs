@@ -52,8 +52,7 @@ struct InitialSandboxPreparation {
     generation: u64,
 }
 
-// Creation opts in, but only the constructor can affirm absence. Nothing in this
-// table survives a daemon restart or authorizes a different lifecycle generation.
+// Only a live initial Create can opt in; each unlocked phase must prove absence.
 static INITIAL_SANDBOX_PREPARATIONS: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<InitialSandboxPreparation, bool>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -65,6 +64,32 @@ impl InitialSandboxPreparation {
             id: row.id.clone(),
             generation,
         })
+    }
+
+    fn active(store: &Storage, row: &Instance, generation: u64) -> Option<Self> {
+        let key = Self::new(store, row, generation)?;
+        INITIAL_SANDBOX_PREPARATIONS
+            .lock()
+            .contains_key(&key)
+            .then_some(key)
+    }
+
+    fn affirm_absence(&self, container: &DockerContainer) -> Option<PreGuestProof<'_>> {
+        if !matches!(container.exists_under_any_name(), Ok(false)) {
+            return None;
+        }
+        *INITIAL_SANDBOX_PREPARATIONS.lock().get_mut(self)? = true;
+        Some(PreGuestProof(self))
+    }
+}
+
+struct PreGuestProof<'a>(&'a InitialSandboxPreparation);
+
+impl Drop for PreGuestProof<'_> {
+    fn drop(&mut self) {
+        if let Some(proven) = INITIAL_SANDBOX_PREPARATIONS.lock().get_mut(self.0) {
+            *proven = false;
+        }
     }
 }
 
@@ -585,8 +610,8 @@ impl Instance {
                     self.save_built_container(store, launch_generation)?;
                 }
             }
-            _ if !container.has_aside() => {
-                self.save_built_container(store, launch_generation)?;
+            None if !container.has_aside() => {
+                self.save_built_container(store, None)?;
             }
             _ => {}
         }
@@ -650,6 +675,30 @@ impl Instance {
         let result = prepare(self);
         drop(guard);
         result
+    }
+
+    /// Force-pulling only touches the image. Let Stop in after proving the guest
+    /// absent, and revalidate the reservation before Create proceeds.
+    pub fn pull_before_initial_sandbox_launch(
+        &mut self,
+        store: &dyn SessionStore,
+        generation: u64,
+        runtime: &containers::ContainerRuntime,
+        pull: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let Some(preparation) =
+            InitialSandboxPreparation::active(store.storage(), self, generation)
+        else {
+            return pull();
+        };
+        let locks = self.reacquire_launch_locks_after_hooks(store, generation, Ok(()))?;
+        let container = DockerContainer::new(&self.id, "", runtime.clone());
+        let proof = preparation.affirm_absence(&container);
+        drop(locks);
+        let pulled = pull();
+        let ownership = self.reacquire_launch_locks_after_hooks(store, generation, Ok(()));
+        drop(proof);
+        pulled.and(ownership.map(|_| ()))
     }
 
     /// Read at the Stop mutation under the same lifecycle flock the initial
@@ -727,15 +776,11 @@ impl Instance {
         // that opted in. A failed runtime probe isn't absence evidence.
         let initial_preparation = launch_generation
             .filter(|_| {
-                !launch_config.profile.host_hooks.before_start.is_empty()
-                    && recorded.is_none()
-                    && self.sandbox_pin.is_none()
-                    && self.unsaved_container.is_none()
+                recorded.is_none() && self.sandbox_pin.is_none() && self.unsaved_container.is_none()
             })
             .and_then(|generation| {
-                InitialSandboxPreparation::new(store.storage(), self, generation)
+                InitialSandboxPreparation::active(store.storage(), self, generation)
             })
-            .filter(|key| INITIAL_SANDBOX_PREPARATIONS.lock().contains_key(key))
             .filter(|_| matches!(container.exists_under_any_name(), Ok(false)));
         container.recover_aside(recorded.as_deref())?;
         // Nothing runs in the container of a switch that was cut off.
@@ -804,6 +849,25 @@ impl Instance {
         let mut launch_locks = launch_generation
             .map(|generation| self.reacquire_launch_locks_after_hooks(store, generation, Ok(())))
             .transpose()?;
+        if let Some((generation, proof)) = launch_generation.zip(
+            initial_preparation
+                .as_ref()
+                .and_then(|phase| phase.affirm_absence(&container)),
+        ) {
+            drop(launch_locks.take());
+            let pulled = replacement_image();
+            launch_locks =
+                Some(self.reacquire_launch_locks_after_hooks(store, generation, Ok(()))?);
+            drop(proof);
+            pulled?;
+        }
+        let finish = |row: &Self, container: DockerContainer, created| {
+            if acp_workspace_guard && launch_generation.is_some() && !container.has_aside() {
+                // Stop must not acquire the lifecycle flock between guest creation and the pin.
+                row.save_built_container(store, launch_generation)?;
+            }
+            Ok((container, created))
+        };
         self.warn_legacy_agent_config_mounts(profile_config);
         let mut transition_lock = self.container_transition_lock()?;
         // Decided on the disk row, as below.
@@ -971,7 +1035,7 @@ impl Instance {
                     &profile_config.session,
                     launch_generation,
                 )?;
-                return Ok((container, false));
+                return finish(self, container, false);
             }
             container.ensure_replaceable()?;
             if acp_workspace_guard {
@@ -1053,7 +1117,7 @@ impl Instance {
                         &profile_config.session,
                         launch_generation,
                     )?;
-                    return Ok((container, false));
+                    return finish(self, container, false);
                 }
             }
         }
@@ -1082,11 +1146,9 @@ impl Instance {
             // Launch owns the lifecycle flock. Only this hook may let Stop in;
             // restoring the flock revalidates the original Launch reservation.
             let proof = initial_preparation
-                .filter(|_| matches!(container.exists_under_any_name(), Ok(false)))
-                .and_then(|key| {
-                    *INITIAL_SANDBOX_PREPARATIONS.lock().get_mut(&key)? = true;
-                    Some(InitialSandboxPreparationGuard(key))
-                });
+                .as_ref()
+                .filter(|_| !launch_config.profile.host_hooks.before_start.is_empty())
+                .and_then(|phase| phase.affirm_absence(&container));
             let minted = self.ensure_before_start_env(true, &launch_config, &mut scoped_hook);
             // Withdraw before any guest effect, even when hook restoration fails.
             drop(proof);
@@ -1166,7 +1228,7 @@ impl Instance {
             }
         }
 
-        Ok((container, created))
+        finish(self, container, created)
     }
 
     /// The mount that covers the workdir (the longest container path), with the

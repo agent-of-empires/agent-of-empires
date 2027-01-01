@@ -1843,6 +1843,112 @@ mod tests {
         (tmp, inst)
     }
 
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn trash_stops_a_renamed_pinned_guest_on_the_configured_endpoint() {
+        use crate::session::test_support::{
+            container_files_runtime, fake_sandbox_pin, isolate_app_dir, write_script,
+        };
+
+        let _app = isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        let _tmux = no_tmux_server();
+        let endpoint = "unix:///run/trash-renamed-guest-test.sock";
+        let id = "a".repeat(64);
+        for (present, ignore_stop, relocatable) in [
+            (true, false, true),
+            (true, true, true),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let case =
+                format!("present={present}, ignore_stop={ignore_stop}, relocatable={relocatable}");
+            let (tmp, mut inst) = sandboxed_trashed_instance();
+            let original = inst.project_path.clone();
+            if !relocatable {
+                inst.worktree_info = None;
+            }
+            // Neither the old name nor an AoE aside exists on the configured endpoint.
+            let (path, _) = container_files_runtime(&tmp.path().join("configured"), ":");
+            let _path = path
+                .and_set("DOCKER_HOST", endpoint)
+                .and_unset(&["DOCKER_CONTEXT"]);
+            let (mut pin, _) = fake_sandbox_pin(tmp.path(), &id, 0, "");
+            pin.runtime.endpoint = endpoint.into();
+            pin.runtime.routing = vec![
+                ("DOCKER_HOST".into(), Some(endpoint.into())),
+                ("DOCKER_CONTEXT".into(), None),
+            ];
+            // The saved client can see the renamed guest by exact ID. Model both the old
+            // presence-only probe and the stateful Stop so the test catches false success.
+            write_script(
+                &pin.runtime.program,
+                &format!(
+                    r#"[ "$DOCKER_HOST" = '{endpoint}' ] && [ -z "$DOCKER_CONTEXT" ] || exit 64
+case "$1" in --host={endpoint}) shift ;; esac
+missing() {{ echo 'Error response from daemon: No such container: {id}' >&2; exit 1; }}
+case "$*" in
+    'container inspect {id}')
+        [ -f renamed ] || missing
+        printf '[{{"Id":"{id}","Name":"/renamed","State":{{"Running":%s}}}}]\n' "$(cat renamed)" ;;
+    'container inspect -f {{{{.Id}}}}|{{{{json .State.Running}}}} {id}')
+        [ -f renamed ] || missing
+        printf '%s|%s\n' '{id}' "$(cat renamed)" ;;
+    'stop -t 5 {id}')
+        [ -f renamed ] || missing
+        [ ! -f ignore-stop ] || exit 0
+        printf false > renamed ;;
+    *) exit 64 ;;
+esac"#,
+                ),
+            );
+            let renamed = tmp.path().join("renamed");
+            if present {
+                std::fs::write(&renamed, "true").unwrap();
+            }
+            if ignore_stop {
+                std::fs::write(tmp.path().join("ignore-stop"), "").unwrap();
+            }
+            let sandbox = inst.sandbox_info.as_mut().unwrap();
+            sandbox.container_id = Some(id.clone());
+            sandbox.container_name = DockerContainer::generate_name(&inst.id);
+            inst.sandbox_pin = Some(pin.clone());
+            assert!(!pin.is_elsewhere(), "{case}: same endpoint");
+
+            let outcome = prepare_trashed_worktree(&mut inst);
+            match (present, ignore_stop, relocatable) {
+                (_, true, _) => assert_eq!(outcome.unwrap_err(), STOP_FAILED, "{case}"),
+                (true, false, true) => assert!(
+                    matches!(outcome, Ok(RelocateOutcome::KeptForContainer)),
+                    "{case}: {outcome:?}"
+                ),
+                (true, false, false) => assert!(
+                    matches!(outcome, Ok(RelocateOutcome::Skipped)),
+                    "{case}: {outcome:?}"
+                ),
+                (false, false, _) => assert!(
+                    matches!(outcome, Ok(RelocateOutcome::Relocated { .. })),
+                    "{case}: {outcome:?}"
+                ),
+            }
+            if present {
+                assert_eq!(
+                    std::fs::read_to_string(renamed).unwrap(),
+                    ignore_stop.to_string(),
+                    "{case}: the renamed guest was not stopped and verified"
+                );
+                assert_eq!(inst.sandbox_pin, Some(pin), "{case}: retains custody");
+                assert_eq!(inst.project_path, original, "{case}");
+            } else {
+                assert!(inst.sandbox_pin.is_none(), "{case}: confirmed absent");
+                assert!(!Path::new(&original).exists(), "{case}: moved checkout");
+            }
+        }
+    }
+
     /// The configured runtime has no container; the endpoint the pin records may.
     #[test]
     #[cfg(unix)]

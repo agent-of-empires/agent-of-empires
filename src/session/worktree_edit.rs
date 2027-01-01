@@ -437,8 +437,8 @@ pub fn stop_sandbox_container(
 /// Whether the recorded endpoint has a container, when asked to find out.
 pub(crate) type RecordedFound = crate::containers::error::Result<bool>;
 
-/// [`stop_sandbox_container`], then with `find` asks the recorded endpoint what it still has,
-/// inside the same [`RECORDED_STOP_BUDGET`].
+/// Stop the configured slot and the recorded guest, even if they share an endpoint.
+/// With `find`, report what remains on the recorded endpoint within the same stop budget.
 pub(crate) fn stop_sandbox_container_finding(
     session_id: &str,
     is_sandboxed: bool,
@@ -451,7 +451,7 @@ pub(crate) fn stop_sandbox_container_finding(
     let name = find.then(|| DockerContainer::generate_name(session_id));
     // Together, so a silent recorded endpoint does not add to the configured runtime's time.
     let (configured, pinned) = std::thread::scope(|scope| {
-        let pinned = scope.spawn(|| stop_recorded(pin, name));
+        let pinned = scope.spawn(|| stop_recorded(pin, name, true));
         let configured = stop_configured_container(session_id);
         let pinned = pinned
             .join()
@@ -464,12 +464,16 @@ pub(crate) fn stop_sandbox_container_finding(
 /// Stops the pinned container when the configured runtime does not reach it, within
 /// [`RECORDED_STOP_BUDGET`].
 pub(crate) fn stop_recorded_elsewhere(pin: Option<&SandboxPin>) -> anyhow::Result<()> {
-    stop_recorded(pin, None).map(drop)
+    stop_recorded(pin, None, false).map(drop)
 }
 
 /// The recorded side of a stop, and with `find` the search for a container there. Another thread
 /// does the work, so that finding the route counts against the budget too.
-fn stop_recorded(pin: Option<&SandboxPin>, find: Option<String>) -> anyhow::Result<RecordedFound> {
+fn stop_recorded(
+    pin: Option<&SandboxPin>,
+    find: Option<String>,
+    include_configured_endpoint: bool,
+) -> anyhow::Result<RecordedFound> {
     let Some(pin) = pin.cloned() else {
         return Ok(Ok(false));
     };
@@ -478,23 +482,21 @@ fn stop_recorded(pin: Option<&SandboxPin>, find: Option<String>) -> anyhow::Resu
     let (stopped, stop_result) = std::sync::mpsc::channel();
     let (found, find_result) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let (route, present) = match pin.stop_elsewhere_before(started, deadline) {
-            Ok(result) => {
-                let _ = stopped.send(Ok(()));
-                result
-            }
-            Err(error) => {
-                let _ = stopped.send(Err(error));
-                return;
-            }
-        };
-        let _ = found.send(match (present, find) {
-            // A container that stopped is there: asking again could outlast the budget.
-            (Some(true), _) => Ok(true),
-            (Some(false), Some(name)) => route.exists_under_any_name_before(&name, deadline),
-            // The configured Stop handles the ordinary slot, not a possibly renamed ID.
-            (None, Some(_)) => pin.exact_container_exists_before(&route, deadline),
-            _ => Ok(false),
+        let (present, search_route) =
+            match pin.stop_recorded_before(started, deadline, include_configured_endpoint) {
+                Ok(result) => {
+                    let _ = stopped.send(Ok(()));
+                    result
+                }
+                Err(error) => {
+                    let _ = stopped.send(Err(error));
+                    return;
+                }
+            };
+        let _ = found.send(match (search_route, find) {
+            (Some(route), Some(name)) => route.exists_under_any_name_before(&name, deadline),
+            // Use the stop observation; asking again could outlast the budget.
+            _ => Ok(present),
         });
     });
     let left = || deadline.saturating_duration_since(std::time::Instant::now());

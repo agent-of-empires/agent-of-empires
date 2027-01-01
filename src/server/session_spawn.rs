@@ -192,6 +192,7 @@ fn sandbox_readiness(
 
 /// Force-pulls `image` for a create that asked for the latest one; a cancel kills the pull.
 fn pull_latest(
+    runtime: &crate::containers::ContainerRuntime,
     image: &str,
     progress: Option<&crate::server::create_progress::CreateProgress>,
     cancel: &tokio_util::sync::CancellationToken,
@@ -199,11 +200,10 @@ fn pull_latest(
     if let Some(progress) = progress {
         progress.set_stage(crate::server::create_progress::CreateStage::PullingImage);
     }
-    let runtime = crate::containers::get_container_runtime();
     runtime
         .pull_image_until_cancelled(image, cancel)
         .map_err(create_pull_error)?;
-    crate::server::api::invalidate_sandbox_image_status(&runtime, image);
+    crate::server::api::invalidate_sandbox_image_status(runtime, image);
     Ok(())
 }
 
@@ -788,6 +788,11 @@ pub(crate) async fn spawn_structured_session(
             rollback(native, instance, provisioning_failed);
             return Err(error);
         }
+        // The on_create path can build a guest before the reserved constructor runs.
+        let initial_sandbox = generated_session_id
+            && instance.is_structured()
+            && instance.is_sandboxed()
+            && hook_plan.on_create().is_empty();
         let creation = match provision_error.or(validation_error) {
             Some(error) => Err(error),
             None => creation_guard
@@ -803,8 +808,17 @@ pub(crate) async fn spawn_structured_session(
                 .and_then(|()| {
                     creation_guard.phase(CreationPhase::CreateHooks);
                     if let Some(sandbox) = instance.sandbox_info.as_ref().filter(|_| pull_latest_image) {
-                        pull_latest(&sandbox.image, progress.as_deref(), &creation_guard.cancellation())?;
-                        // A cancel that lands as the pull exits must still stop the hooks.
+                        let image = sandbox.image.clone();
+                        let runtime = crate::containers::get_container_runtime();
+                        let cancel = creation_guard.cancellation();
+                        let pull = || pull_latest(&runtime, &image, progress.as_deref(), &cancel);
+                        if initial_sandbox {
+                            instance.with_initial_sandbox_preparation(store.storage(), generation, |instance| {
+                                instance.pull_before_initial_sandbox_launch(store, generation, &runtime, pull)
+                            })?;
+                        } else {
+                            pull()?;
+                        }
                         creation_guard.check()?;
                     }
                     if instance.sandbox_info.is_some() {
@@ -915,11 +929,7 @@ pub(crate) async fn spawn_structured_session(
                 &cancel,
             )
         };
-        let hooks = if generated_session_id
-            && instance.is_structured()
-            && instance.is_sandboxed()
-            && hook_plan.on_create().is_empty()
-        {
+        let hooks = if initial_sandbox {
             instance.with_initial_sandbox_preparation(store.storage(), generation, run_hooks)
         } else {
             run_hooks(&mut instance)

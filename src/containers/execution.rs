@@ -186,18 +186,24 @@ impl crate::session::SandboxPin {
         (elsewhere, runtime)
     }
 
-    /// Recorded Stop shares one reachability deadline across route resolution and the initial
-    /// probe. Once reached, Stop uses the remaining recorded budget. `None` means the configured
-    /// runtime owns Stop and uses its normal grace and timeout independently.
-    pub(crate) fn stop_elsewhere_before(
+    /// Stop the recorded guest within the shared recorded budget. The configured Stop handles
+    /// the ordinary name, not a possibly renamed immutable ID. Return whether the recorded guest
+    /// remains, plus the route for a name search if the guest was absent on another endpoint.
+    pub(crate) fn stop_recorded_before(
         &self,
         started: Instant,
         deadline: Instant,
-    ) -> anyhow::Result<(RuntimeExecutionSnapshot, Option<bool>)> {
+        include_configured_endpoint: bool,
+    ) -> anyhow::Result<(bool, Option<RuntimeExecutionSnapshot>)> {
         let reachability = deadline.min(started + RECORDED_PROBE_LIMIT);
         let (elsewhere, route) = self.resolve_before(Some(reachability));
         if !elsewhere {
-            return Ok((route, None));
+            if include_configured_endpoint && self.has_immutable_id() {
+                // Stop or verify the exact saved guest even when the configured slot is empty.
+                // If this pin cannot establish a trusted route, report a Stop failure.
+                return Ok((self.retry_stop_until(deadline)?, None));
+            }
+            return Ok((false, None));
         }
         let present = route.runtime().stop_using(
             &self.container_id,
@@ -205,7 +211,12 @@ impl crate::session::SandboxPin {
             Some(reachability),
             |args| route.command(args),
         )?;
-        Ok((route, Some(present)))
+        Ok((present, (!present).then_some(route)))
+    }
+
+    fn has_immutable_id(&self) -> bool {
+        self.runtime.kind != crate::session::ContainerRuntimeName::AppleContainer
+            && is_full_container_id(&self.container_id)
     }
 
     /// If this pin has an immutable ID, a name search on the same endpoint is not sufficient
@@ -216,12 +227,11 @@ impl crate::session::SandboxPin {
         deadline: Instant,
     ) -> super::error::Result<bool> {
         use super::error::DockerError;
-        use crate::session::ContainerRuntimeName::AppleContainer;
 
-        let id = &self.container_id;
-        if route.kind == AppleContainer || !is_full_container_id(id) {
+        if !self.has_immutable_id() {
             return Ok(false); // The caller still checks the names this legacy slot can use.
         }
+        let id = &self.container_id;
         let runtime = route.runtime();
         let output = runtime.base.probe_output_until(
             route.command(&[]).args(["container", "inspect", id]),
@@ -286,9 +296,11 @@ impl crate::session::SandboxPin {
     /// Resolve only the recorded stop. Do not select a name or the configured runtime.
     pub fn retry_stop(&self) -> anyhow::Result<()> {
         self.retry_stop_until(std::time::Instant::now() + RECORDED_STOP_BUDGET)
+            .map(drop)
     }
 
-    fn retry_stop_until(&self, deadline: std::time::Instant) -> anyhow::Result<()> {
+    /// True if the exact guest is still present (and was verified stopped).
+    fn retry_stop_until(&self, deadline: std::time::Instant) -> anyhow::Result<bool> {
         use crate::session::ContainerRuntimeName as Name;
         let manual = crate::session::SandboxCleanupBlocked::manual_recovery;
         anyhow::ensure!(self.supports_cleanup_retry(), manual());
@@ -437,7 +449,9 @@ impl crate::session::SandboxPin {
         );
         let mut recorded = self.runtime.clone();
         recorded.global_arguments.push("--remote=false".into());
-        recorded.stop_exact_container(&self.container_id, deadline, false)
+        recorded
+            .stop_exact_container(&self.container_id, deadline, false)
+            .map(drop)
     }
 }
 
@@ -682,12 +696,13 @@ const RUNTIME_ROUTING_KEYS: &[&str] = &[
 struct InvalidPodmanStore;
 
 impl RuntimeExecutionSnapshot {
+    /// True if the exact guest is present and stopped; false only on confirmed absence.
     fn stop_exact_container(
         &self,
         id: &str,
         deadline: std::time::Instant,
         allow_absence: bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         use crate::session::ContainerRuntimeName as Name;
         let manual = crate::session::SandboxCleanupBlocked::manual_recovery;
         let format = match self.kind {
@@ -724,12 +739,12 @@ impl RuntimeExecutionSnapshot {
             anyhow::ensure!(!runtime.base.is_not_found(&stderr), manual());
             Ok(())
         };
-        let running = || -> anyhow::Result<bool> {
+        let running = || -> anyhow::Result<Option<bool>> {
             let until = deadline.min(std::time::Instant::now() + RECORDED_PROBE_LIMIT);
             let output = probe(&["container", "inspect", "-f", format, id], until)?;
             if !output.status.success() {
                 verify_absence(&output)?;
-                return Ok(false);
+                return Ok(None);
             }
             reject_conflicting_diagnostic(&output.stderr)?;
             let inspected = std::str::from_utf8(&output.stdout).map_err(|_| manual())?;
@@ -739,12 +754,13 @@ impl RuntimeExecutionSnapshot {
                 .ok_or_else(manual)?;
             anyhow::ensure!(observed == id, manual());
             match running {
-                "true" => Ok(true),
-                "false" => Ok(false),
+                "true" => Ok(Some(true)),
+                "false" => Ok(Some(false)),
                 _ => Err(manual().into()),
             }
         };
-        if running()? {
+        let mut state = running()?;
+        if state == Some(true) {
             let output = probe(&["stop", "-t", RECORDED_STOP_GRACE, id], deadline)?;
             if !output.status.success() {
                 // The container may have gone away after inspect. Require exact evidence
@@ -754,9 +770,10 @@ impl RuntimeExecutionSnapshot {
             } else {
                 reject_conflicting_diagnostic(&output.stderr)?;
             }
-            anyhow::ensure!(!running()?, "the recorded sandbox is still running");
+            state = running()?;
+            anyhow::ensure!(state != Some(true), "the recorded sandbox is still running");
         }
-        Ok(())
+        Ok(state.is_some())
     }
 
     fn runtime(&self) -> ContainerRuntime {

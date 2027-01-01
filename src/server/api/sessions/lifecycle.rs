@@ -614,6 +614,8 @@ pub(super) async fn set_archived(
     body: UpdateArchiveBody,
     if_unused: Option<ArchivedBy>,
 ) -> axum::response::Response {
+    use crate::session::SandboxCleanupRecord;
+
     let namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -668,13 +670,18 @@ pub(super) async fn set_archived(
                 || row.has_fresh_lifecycle_reservation(now) {
                 return Err(LifecycleTargetError::Busy.into());
             }
+            let previous_generation = row.lifecycle_generation;
             if !body.archived {
+                if row.is_archived() {
+                    SandboxCleanupRecord::carry_through_archive_change(row, previous_generation);
+                }
                 row.unarchive();
                 return Ok(None);
             }
             let generation = row.try_acquire_lifecycle_reservation(
                 LifecycleOperation::Stop, Instance::LIFECYCLE_RESERVATION_TTL, now,
             )?;
+            SandboxCleanupRecord::carry_through_archive_change(row, previous_generation);
             row.archive();
             candidate = Some((generation, row.created_at));
             Ok(Some((generation, row.clone())))
@@ -2081,6 +2088,9 @@ async fn finish_structured_user_stop(
         worker_only,
         cancelled_before_guest_creation,
     } = committed;
+    if cancelled_before_guest_creation {
+        state.session_service.cancel_creation(id);
+    }
     let deadline = std::time::Duration::from_secs(5);
     let retirement = if worker_only {
         state
@@ -7392,9 +7402,39 @@ mod durable_stop_tests {
         assert!(retained.is_idle_dormant());
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FirstGuestCut {
+        BeforeStartHook,
+        MissingImagePull,
+        ForcePull,
+        GuestCreated,
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn structured_stop_before_first_guest_allows_public_start_but_legacy_debt_blocks() {
+        stop_at_first_guest_cut(FirstGuestCut::BeforeStartHook).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn structured_stop_cancels_the_first_missing_image_pull_and_allows_start() {
+        stop_at_first_guest_cut(FirstGuestCut::MissingImagePull).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn structured_stop_cancels_the_first_force_pull_and_allows_start() {
+        stop_at_first_guest_cut(FirstGuestCut::ForcePull).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn structured_stop_waits_for_the_first_guests_durable_pin() {
+        stop_at_first_guest_cut(FirstGuestCut::GuestCreated).await;
+    }
+
+    async fn stop_at_first_guest_cut(cut: FirstGuestCut) {
         use crate::server::test_support as support;
         use crate::session::test_support as session_support;
         use tokio::io::AsyncReadExt as _;
@@ -7434,18 +7474,52 @@ mod durable_stop_tests {
         let _adapter = session_support::stub_claude_adapter_on_agent_path();
         let project = tempfile::tempdir().unwrap();
         let gate_dir = tempfile::tempdir_in("/tmp").unwrap();
-        let gate_path = gate_dir.path().join("hook");
+        let gate_path = gate_dir.path().join("gate");
         let gate = tokio::net::UnixListener::bind(&gate_path).unwrap();
         let python = "import socket, sys; s = socket.socket(socket.AF_UNIX); \
-                      s.settimeout(30); s.connect(sys.argv[1]); s.sendall(b'R'); s.recv(1)";
+                      s.settimeout(60); s.connect(sys.argv[1]); s.sendall(b'R'); s.recv(1)";
         use crate::session::environment::shell_escape;
+        let hold = format!(
+            "python3 -c {} {}",
+            shell_escape(python),
+            shell_escape(&gate_path.to_string_lossy()),
+        );
+        let pull = matches!(
+            cut,
+            FirstGuestCut::MissingImagePull | FirstGuestCut::ForcePull
+        );
+        if cut != FirstGuestCut::BeforeStartHook {
+            let docker = runtime.path().join("bin/docker");
+            let real = runtime.path().join("inner/docker");
+            std::fs::create_dir(real.parent().unwrap()).unwrap();
+            std::fs::rename(&docker, &real).unwrap();
+            let real = shell_escape(&real.to_string_lossy());
+            let action = if pull { "pull" } else { "run" };
+            let effect = if pull {
+                "".into()
+            } else {
+                format!("{real} \"$@\" || exit $?")
+            };
+            session_support::write_script(
+                &docker,
+                &format!(
+                    "action=$1\ncase \"$1\" in --host=*) action=$2;; esac\n\
+                     if [ \"$action\" = {action} ]; then\n{effect}\nexec {hold}\nfi\n\
+                     exec {real} \"$@\""
+                ),
+            );
+        }
+        let missing_image = runtime.path().join("no-image");
+        if cut == FirstGuestCut::MissingImagePull {
+            std::fs::write(&missing_image, "").unwrap();
+        }
         crate::session::config::update_config(|config| {
             config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
-            config.host_hooks.before_start = vec![format!(
-                "python3 -c {} {}",
-                shell_escape(python),
-                shell_escape(&gate_path.to_string_lossy()),
-            )];
+            config.sandbox.default_image = Some("alpine:latest".into());
+            config.sandbox.allow_image_pull = true;
+            if cut == FirstGuestCut::BeforeStartHook {
+                config.host_hooks.before_start = vec![hold];
+            }
         })
         .unwrap();
         crate::session::config::update_app_state(|settings| {
@@ -7479,21 +7553,24 @@ mod durable_stop_tests {
         let state = support::build_test_app_state_with_launcher(vec![legacy.clone()], launcher);
         support::seed_native_rows_for_test(&state).await;
         let app = support::build_router_for_test(state.clone());
+        let mut commit = (cut == FirstGuestCut::GuestCreated)
+            .then(|| state.session_service.arm_creation_commit());
         let mut create = tokio::spawn(post(
             app.clone(),
             "/api/sessions",
             serde_json::json!({
                 "title": "first guest", "profile": "default", "path": project.path(),
                 "tool": "claude", "view": "structured", "sandbox": true, "sandbox_image": "alpine:latest",
+                "pull_latest_image": cut == FirstGuestCut::ForcePull,
             }),
         ));
-        let socket = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut socket = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             tokio::select! {
                 result = &mut create => {
                     let response = result.unwrap();
                     let status = response.status();
                     let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
-                    panic!("Create exited before the real before_start hook: {status}: {}", String::from_utf8_lossy(&body));
+                    panic!("Create exited before {cut:?}: {status}: {}", String::from_utf8_lossy(&body));
                 }
                 socket = async {
                     let (mut socket, _) = gate.accept().await.unwrap();
@@ -7503,7 +7580,7 @@ mod durable_stop_tests {
             }
         })
         .await
-        .expect("before_start hook never parked");
+        .unwrap_or_else(|_| panic!("Create never parked at {cut:?}"));
         let load = |id: &str| {
             support::load_instances_from_disk_for_test("default")
                 .into_iter()
@@ -7528,8 +7605,59 @@ mod durable_stop_tests {
             .container_id
             .is_none());
         let calls = runtime.path().join("calls");
+        let resources = runtime.path().join("resources");
         let before_stop = std::fs::read_to_string(&calls).unwrap();
-        assert!(before_stop.contains("container inspect"), "{before_stop}");
+        if let Some(commit) = commit.as_mut() {
+            let running = resources.join(&guest).join("running");
+            assert_eq!(std::fs::read_to_string(&running).unwrap(), "true");
+            let mut claims = state.session_service.watch_submission_claims();
+            let stop_app = app.clone();
+            let stop_uri = format!("/api/sessions/{id}/stop");
+            let stop =
+                tokio::spawn(async move { post(stop_app, &stop_uri, serde_json::json!({})).await });
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while claims.recv().await.expect("submission watcher closed") != id {}
+            })
+            .await
+            .expect("Stop never entered submission admission");
+            let store = Storage::open_unwatched("default").unwrap();
+            assert!(store
+                .try_acquire_instance_lifecycle_lock(id)
+                .unwrap()
+                .is_none());
+            drop(socket);
+            let stop = stop.await.unwrap();
+            assert!(
+                stop.status().is_success(),
+                "late Stop returned {}",
+                stop.status()
+            );
+            let stopped = load(id);
+            assert_eq!(stopped.status, Status::Stopped);
+            assert!(stopped.lifecycle_reservation.is_none() && stopped.sandbox_cleanup.is_none());
+            assert_eq!(stopped.sandbox_pin.unwrap().container_id, guest);
+            assert_eq!(std::fs::read_to_string(&running).unwrap(), "false");
+            let log = std::fs::read_to_string(&calls).unwrap();
+            let expected_stop = format!("--host=fake://first-guest stop -t 5 {guest}");
+            assert_eq!(
+                log.lines().filter(|line| *line == expected_stop).count(),
+                1,
+                "{log}"
+            );
+            let outcome = tokio::select! {
+                committing = commit.recv() => {
+                    let (committing_id, release) = committing.unwrap();
+                    assert_eq!(committing_id, id);
+                    release.send(()).unwrap();
+                    create.await
+                }
+                outcome = &mut create => outcome,
+            };
+            assert!(!outcome.unwrap().status().is_success());
+            assert_eq!(load(id).sandbox_pin.unwrap().container_id, guest);
+            assert!(workers.lock().unwrap().is_empty());
+            return;
+        }
         assert!(
             !before_stop.lines().any(|line| line.starts_with("run ")),
             "{before_stop}"
@@ -7544,8 +7672,9 @@ mod durable_stop_tests {
         let error = stop.headers().get(crate::daemon::ERROR_CODE_HEADER);
         assert!(
             status.is_success(),
-            "pre-guest Stop returned {status}: {error:?}"
+            "pre-guest Stop at {cut:?} returned {status}: {error:?}"
         );
+        assert!(before_stop.contains("container inspect"), "{before_stop}");
         let stopped = load(id);
         assert_eq!(stopped.status, Status::Stopped);
         assert!(stopped.is_idle_dormant() && stopped.lifecycle_reservation.is_none());
@@ -7555,15 +7684,35 @@ mod durable_stop_tests {
             initial.lifecycle_generation + 1
         );
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), before_stop);
-        let resources = runtime.path().join("resources");
         assert_eq!(std::fs::read_dir(&resources).unwrap().count(), 0);
 
-        // Close the socket so the original hook can finish, and wait for its launch
-        // to lose the generation before asking Start to build the first guest.
+        if pull {
+            // Stop must end the blocked CLI without the test releasing its gate.
+            let mut byte = [0];
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(10), socket.read(&mut byte))
+                    .await
+                    .expect("Stop did not cancel the held image pull")
+                    .unwrap();
+            assert_eq!(read, 0);
+        }
         drop(socket);
-        assert!(!create.await.unwrap().status().is_success());
-        assert_eq!(load(id).lifecycle_generation, stopped.lifecycle_generation);
+        let cancelled = create.await.unwrap();
+        assert_eq!(
+            cancelled.headers()[crate::daemon::ERROR_CODE_HEADER],
+            crate::daemon::ApiErrorCode::CreationCancelled.as_str(),
+        );
+        let after_create = load(id);
+        assert_eq!(
+            after_create.lifecycle_generation,
+            stopped.lifecycle_generation
+        );
+        assert!(after_create.sandbox_pin.is_none() && after_create.sandbox_cleanup.is_none());
+        assert_eq!(std::fs::read_dir(&resources).unwrap().count(), 0);
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), before_stop);
+        if cut == FirstGuestCut::MissingImagePull {
+            std::fs::remove_file(missing_image).unwrap();
+        }
         crate::session::config::update_config(|config| config.host_hooks.before_start.clear())
             .unwrap();
         let start = post(
@@ -7611,6 +7760,9 @@ mod durable_stop_tests {
             "true"
         );
         assert_eq!(workers.lock().unwrap().len(), 1);
+        if cut != FirstGuestCut::BeforeStartHook {
+            return;
+        }
 
         let old_guest = resources.join("legacy-guest");
         std::fs::create_dir(&old_guest).unwrap();

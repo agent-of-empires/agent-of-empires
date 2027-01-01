@@ -9358,6 +9358,154 @@ async fn archive_persists_under_the_lifecycle_lock() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn archive_and_unarchive_rotate_a_public_sandbox_cleanup_attempt() -> anyhow::Result<()> {
+    use crate::server::test_support as support;
+    use crate::session::test_support::{fake_retryable_docker_pin, isolate_app_dir};
+    use tower::ServiceExt as _;
+
+    let _home = isolate_app_dir();
+    let scratch = tempfile::tempdir()?;
+    let (pin, calls) = fake_retryable_docker_pin(scratch.path());
+    let mut row = Instance::new("Archive with cleanup", scratch.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.view = crate::session::View::Structured;
+    row.status = Status::Running;
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "container_name": "fixture", "container_id": pin.container_id,
+        "image": "fixture",
+    }))?);
+    row.sandbox_pin = Some(pin.clone());
+    let id = row.id.clone();
+    let state = support::build_test_app_state_with_policy(
+        vec![row],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    support::seed_native_rows_for_test(&state).await;
+    let app = support::build_router_for_test(state);
+    let request = |method: &'static str, action: &str, body: serde_json::Value| {
+        let app = app.clone();
+        let uri = format!("/api/sessions/{id}/{action}");
+        async move {
+            app.oneshot(
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let stored = || support::load_instances_from_disk_for_test("default").remove(0);
+    let stop = request("POST", "stop", serde_json::json!({})).await;
+    assert_eq!(stop.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stop.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    let stopped = stored();
+    let mut attempts = vec![stopped
+        .sandbox_cleanup
+        .as_ref()
+        .unwrap()
+        .attempt_id()
+        .to_owned()];
+    let prior = std::fs::read_to_string(&calls)?;
+    let archive_generation = stopped.lifecycle_generation + 1;
+
+    // Let any accidentally accepted old attempt succeed, so the stale assertions
+    // prove rejection even when the exact container can now be stopped.
+    std::fs::write(scratch.path().join("allow"), "")?;
+    for archived in [true, false] {
+        let response = request(
+            "PATCH",
+            "archive",
+            serde_json::json!({"archived": archived, "kill_pane": false}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let public: crate::daemon::SessionResponse = serde_json::from_slice(&body)?;
+        assert_eq!(public.id, id);
+        assert_eq!(public.archived_at.is_some(), archived);
+        let cleanup = public.sandbox_cleanup.expect("published cleanup warning");
+        assert_eq!(
+            cleanup.status,
+            crate::daemon::SandboxCleanupStatus::Retryable
+        );
+        assert!(!attempts.contains(&cleanup.attempt_id));
+        let durable = stored();
+        assert_eq!(durable.status, Status::Stopped);
+        assert_eq!(durable.is_archived(), archived);
+        assert_eq!(durable.lifecycle_generation, archive_generation);
+        assert_eq!(durable.project_path, stopped.project_path);
+        assert_eq!(durable.sandbox_pin.as_ref(), Some(&pin));
+        assert_eq!(
+            durable.sandbox_cleanup.as_ref().unwrap().attempt_id(),
+            cleanup.attempt_id
+        );
+        for attempt in &attempts {
+            let stale = request(
+                "POST",
+                "sandbox-cleanup/retry",
+                serde_json::json!({"attempt_id": attempt}),
+            )
+            .await;
+            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                stale.headers()[crate::daemon::ERROR_CODE_HEADER],
+                "lifecycle_superseded"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&calls)?, prior);
+        attempts.push(cleanup.attempt_id);
+    }
+
+    let start = request("POST", "start", serde_json::json!({})).await;
+    assert_eq!(start.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        start.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    assert_eq!(std::fs::read_to_string(&calls)?, prior);
+    let retry = request(
+        "POST",
+        "sandbox-cleanup/retry",
+        serde_json::json!({"attempt_id": attempts.last().unwrap()}),
+    )
+    .await;
+    assert_eq!(retry.status(), StatusCode::NO_CONTENT);
+    let settled = stored();
+    assert!(settled.sandbox_cleanup.is_none());
+    assert_eq!(settled.status, Status::Stopped);
+    assert_eq!(settled.lifecycle_generation, archive_generation);
+    assert_eq!(settled.sandbox_pin.as_ref(), Some(&pin));
+    let after = std::fs::read_to_string(&calls)?;
+    let operations = after.strip_prefix(&prior).expect("preserved runtime log");
+    let mut stops = operations.lines().filter(|line| line.contains(" stop "));
+    let expected_stop = format!(
+        "--host={} stop -t 5 {}",
+        pin.runtime.endpoint, pin.container_id
+    );
+    assert_eq!(stops.next(), Some(expected_stop.as_str()));
+    assert_eq!(stops.next(), None);
+    assert!(scratch.path().join("stopped").exists());
+    Ok(())
+}
+
 /// #5346: a stale client can archive a session after a peer completed its Trash. The locked
 /// canonical row refuses it and leaves the flags Trash preserves for restore; an active
 /// pinned row still archives and drops its pin.

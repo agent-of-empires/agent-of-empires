@@ -70,12 +70,12 @@ impl SandboxCleanupRecord {
         if row.is_trashed() {
             return None;
         }
-        self.bound_pin(row)
+        self.bound_pin(row, row.lifecycle_generation)
     }
 
-    fn bound_pin(&self, row: &Instance) -> Option<&SandboxPin> {
+    fn bound_pin(&self, row: &Instance, generation: u64) -> Option<&SandboxPin> {
         if self.manual_recovery
-            || row.lifecycle_generation != self.stopped_generation
+            || generation != self.stopped_generation
             || row.source_profile != self.profile
             || row.project_path != self.project_path
         {
@@ -92,13 +92,31 @@ impl SandboxCleanupRecord {
         if row
             .sandbox_cleanup
             .as_ref()
-            .and_then(|record| record.bound_pin(row))
+            .and_then(|record| record.bound_pin(row, row.lifecycle_generation))
             .is_none()
         {
             return;
         }
         if let Some(record) = row.sandbox_cleanup.as_mut() {
             record.stopped_generation = generation;
+            record.attempt_id = uuid::Uuid::new_v4().to_string();
+        }
+    }
+
+    /// Run under the lifecycle lock before changing the archive flag. Archive has
+    /// reserved a new generation; Unarchive keeps the current one. Neither may
+    /// mint retry authority from a row that was not already exactly bound.
+    pub fn carry_through_archive_change(row: &mut Instance, previous_generation: u64) {
+        let can_carry = row
+            .sandbox_cleanup
+            .as_ref()
+            .is_some_and(|record| record.bound_pin(row, previous_generation).is_some());
+        if let Some(record) = row.sandbox_cleanup.as_mut() {
+            if can_carry {
+                record.stopped_generation = row.lifecycle_generation;
+            } else {
+                record.require_manual_recovery();
+            }
             record.attempt_id = uuid::Uuid::new_v4().to_string();
         }
     }
@@ -254,6 +272,61 @@ mod tests {
                 ApiErrorCode::SandboxCleanupRecoveryRequired,
                 "{change}"
             );
+        }
+    }
+
+    #[test]
+    fn archive_change_keeps_mismatched_cleanup_manual() {
+        for change in [
+            "generation",
+            "path",
+            "profile",
+            "runtime",
+            "id",
+            "status",
+            "manual",
+        ] {
+            let mut row = stopped_sandbox();
+            let original = row.clone();
+            let old_attempt = row
+                .sandbox_cleanup
+                .as_ref()
+                .unwrap()
+                .attempt_id()
+                .to_owned();
+            match change {
+                "generation" => row.lifecycle_generation += 1,
+                "path" => row.project_path.push_str("-other"),
+                "profile" => row.source_profile.push_str("-other"),
+                "runtime" => {
+                    row.sandbox_pin.as_mut().unwrap().runtime.program = "/changed/docker".into()
+                }
+                "id" => {
+                    let id = "b".repeat(64);
+                    row.sandbox_info.as_mut().unwrap().container_id = Some(id.clone());
+                    row.sandbox_pin.as_mut().unwrap().container_id = id;
+                }
+                "status" => row.status = Status::Idle,
+                "manual" => row
+                    .sandbox_cleanup
+                    .as_mut()
+                    .unwrap()
+                    .require_manual_recovery(),
+                _ => unreachable!(),
+            }
+            // Unarchive has no generation bump of its own. The old token must
+            // still be rejected, and restoring the old metadata cannot grant retry.
+            let generation = row.lifecycle_generation;
+            SandboxCleanupRecord::carry_through_archive_change(&mut row, generation);
+            let record = row.sandbox_cleanup.as_ref().unwrap();
+            assert_ne!(record.attempt_id(), old_attempt, "{change}");
+            assert!(!record.matches_request(&row, &old_attempt), "{change}");
+            assert_eq!(
+                record.projection(&row).status,
+                SandboxCleanupStatus::Manual,
+                "{change}"
+            );
+            assert!(record.retry_pin(&original).is_none(), "{change}");
         }
     }
 
