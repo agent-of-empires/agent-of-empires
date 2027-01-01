@@ -2483,9 +2483,13 @@ mod tests {
             text: "text".into(),
             message_id: id.map(Into::into),
         };
-        let turn = Event::TurnStarted {
+        let turn = || Event::TurnStarted {
             generation: 1,
             ordinal: 1,
+        };
+        let thought = Event::AgentThoughtChunk {
+            text: "text".into(),
+            message_id: None,
         };
         for (seq, (event, latest)) in (1..).zip([
             (user_prompt("p1"), None),
@@ -2494,7 +2498,11 @@ mod tests {
             (stopped("prompt_complete"), Some("m2")),
             (user_prompt("p2"), None),
             (reply(Some("m3")), Some("m3")),
-            (turn, None),
+            (turn(), Some("m3")),
+            (Event::ConversationCompactionStarted, Some("m3")),
+            (Event::ConversationCompacted, Some("m3")),
+            (turn(), Some("m3")),
+            (thought, None),
             (reply(Some("m4")), Some("m4")),
             (reply(None), None),
         ]) {

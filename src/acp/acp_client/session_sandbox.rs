@@ -436,11 +436,17 @@ mod tests {
             SessionSandbox::from_info(&info, tmp.path(), tmp.path(), None).unwrap();
         let layout = store::transcript_layout("claude").unwrap();
         let earlier = concat!(
-            r#"{"type":"assistant","message":{"id":"msg_1"}}"#,
+            r#"{"message":{"id":"msg_1","content":[{"type":"text","text":"a"}]}}"#,
             "\n",
-            r#"{"type":"assistant","message":{"id":"msg_20"}}"#,
+            r#"{"message":{"id":"msg_20","content":[{"type":"text","text":"b"}]}}"#,
         );
-        let latest = r#"{"type":"assistant","message":{"id":"msg_2"}}"#;
+        let thinking = concat!(
+            r#"{"type":"data-flow-records","records":[{"response_id":"msg_2"}]}"#,
+            "\n",
+            r#"{"message":{"id":"msg_2","content":[{"type":"thinking","thinking":"c"}]}}"#,
+        );
+        let latest = r#"{"message":{"id":"msg_2","content":[{"type":"text","text":"c"}]}}"#;
+        let cut_off = &latest[..latest.len() - 6];
         for (case, written, exec_fails, saved) in [
             ("missing", None, false, false),
             ("empty", Some(("sid", "")), false, false),
@@ -451,6 +457,8 @@ mod tests {
                 false,
             ),
             ("without the reply", Some(("sid", earlier)), false, false),
+            ("only its thinking", Some(("sid", thinking)), false, false),
+            ("cut off", Some(("sid", cut_off)), false, false),
             ("saved", Some(("sid", latest)), false, true),
             ("exec fails", Some(("sid", latest)), true, false),
         ] {

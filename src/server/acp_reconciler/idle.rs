@@ -598,7 +598,7 @@ mod tests {
                 let line = |id| {
                     format!(
                         "{}\n",
-                        serde_json::json!({"type": "assistant", "message": {"id": id}})
+                        serde_json::json!({"message": {"id": id, "content": [{"type": "text", "text": id}]}})
                     )
                 };
                 std::fs::write(&transcript, line("msg_1")).unwrap();
