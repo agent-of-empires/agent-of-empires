@@ -131,7 +131,8 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
     if (!victim) return false;
     // Another tab can save it while the others are read, and then it may hold an only copy.
     const now = window.localStorage.getItem(victim[0]);
-    if (now !== null && now !== victim[1]) return evictOldestPersistedAcpState(currentKey);
+    if (now === null) return true;
+    if (now !== victim[1]) return evictOldestPersistedAcpState(currentKey);
     window.localStorage.removeItem(victim[0]);
     return true;
   } catch {

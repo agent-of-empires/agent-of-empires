@@ -581,19 +581,21 @@ describe("pending queued rows", () => {
   });
 
   it.each([
-    ["saves an only copy in", "race-old"],
-    ["removes", "race-new"],
-  ])("takes no other than it must when another tab %s the oldest one meanwhile", (how, left) => {
+    ["saves an only copy in", ["race-old"]],
+    ["removes, then saves,", ["race-new", "race-old"]],
+  ])("takes no other than it must when another tab %s the oldest one meanwhile", (_, left) => {
     writeEntry("race-old", undefined, Date.now() - 2000);
     writeEntry("race-new", undefined, Date.now() - 1000);
     const { getItem } = Storage.prototype;
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, k) {
-      if (k === key("race-new") && how === "removes") localStorage.removeItem(key("race-old"));
+      if (k === key("race-new") && left.length > 1) localStorage.removeItem(key("race-old"));
       else if (k === key("race-new")) writeEntry("race-old", rejected);
-      return getItem.call(this, k);
+      const found = getItem.call(this, k);
+      if (found === null && k === key("race-old")) writeEntry("race-old");
+      return found;
     });
     expect(evictOldestPersistedAcpState("")).toBe(true);
-    expect(Object.keys(localStorage)).toEqual([key(left)]);
+    expect(Object.keys(localStorage).sort()).toEqual(left.map(key));
   });
 
   it("keeps an edit that another tab saves while its transcript is evicted", async () => {
