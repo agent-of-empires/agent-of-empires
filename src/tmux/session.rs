@@ -1550,7 +1550,7 @@ impl Session {
     }
 
     /// Read a retained pane without acquiring the input authority required by live capture.
-    pub(crate) fn capture_observed_window_with_deadline(
+    pub fn capture_observed_window_with_deadline(
         &self,
         lines: usize,
         receipt: &crate::session::LegacyToolObservation,

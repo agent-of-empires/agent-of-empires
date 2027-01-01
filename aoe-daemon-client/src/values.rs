@@ -731,27 +731,6 @@ where
     deserializer.deserialize_any(Visitor)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn project_patch_serializes_mcp_toggle_sets_and_clears() {
-        let patch = ProjectPatch {
-            mcp_toggles: [
-                ("docs".to_string(), Some(false)),
-                ("gone".to_string(), None),
-            ]
-            .into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            serde_json::to_value(&patch).unwrap(),
-            serde_json::json!({"overrides": {"mcp_toggles": {"docs": false, "gone": null}}})
-        );
-    }
-}
-
 /// Explicit user intent. The selection token is not Native authority.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
@@ -817,4 +796,25 @@ pub struct SessionRecovery {
     pub actions: RecoveryActions,
     pub expected: String,
     pub observe_expected: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_patch_serializes_mcp_toggle_sets_and_clears() {
+        let patch = ProjectPatch {
+            mcp_toggles: [
+                ("docs".to_string(), Some(false)),
+                ("gone".to_string(), None),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&patch).unwrap(),
+            serde_json::json!({"overrides": {"mcp_toggles": {"docs": false, "gone": null}}})
+        );
+    }
 }

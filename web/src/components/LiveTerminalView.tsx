@@ -7,7 +7,7 @@ import { useMobileKeyBar } from "../lib/mobileKeyBar";
 import { visibleToolbarKeys } from "../lib/terminalToolbarKeys";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
-import { composeDraftKey, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
+import { composeDraftKey, markComposeDraftOpened, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
 
@@ -527,11 +527,14 @@ export function LiveTerminalView(props: Props) {
   // A queued paste goes out only once this tab owns the pane, possibly much later, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
     (text: string) => {
-      if (!composeCanSend || !(retryCompose ? submitRecoveryPaste(text) : submitPaste(text))) return false;
+      const sent = retryCompose
+        ? retryComposeAllowed && retryWriter && submitRecoveryPaste(text)
+        : !terminalReadOnly && active && submitPaste(text);
+      if (!sent) return false;
       invalidateRetainedImeContext(inputRef.current);
       return true;
     },
-    [composeCanSend, retryCompose, submitRecoveryPaste, submitPaste],
+    [retryCompose, retryComposeAllowed, retryWriter, terminalReadOnly, active, submitRecoveryPaste, submitPaste],
   );
   // Drop the hidden inputs' IME context on entering and leaving a password prompt, so none of it stays in the page.
   // Only the foreground terminal may reset App's proxy.
@@ -545,9 +548,10 @@ export function LiveTerminalView(props: Props) {
   const draftKey = composeDraftKey(session.id, surface, terminalIndex);
   const hasDraft = useComposeDraftSaved(draftKey);
   const openCompose = useCallback(() => {
+    markComposeDraftOpened(draftKey);
     setRetryCompose(null);
     flushSync(() => setComposeOpen(true));
-  }, []);
+  }, [draftKey]);
   const closeCompose = useCallback((refocusTerminal: boolean) => {
     // Focus first, inside the tap, so iOS keeps the keyboard up for the terminal.
     if (refocusTerminal && !policyRef.current.readOnly) inputRef.current?.focus();

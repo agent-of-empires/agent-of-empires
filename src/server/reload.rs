@@ -1639,6 +1639,7 @@ pub(super) fn merge_loaded_rows(
             } else {
                 if matches!(status_source, StatusSource::TmuxApplied) {
                     prior.agent_pane = std::mem::take(&mut row.agent_pane);
+                    prior.agent_pane_physical = row.agent_pane_physical.take();
                     prior.auxiliary = std::mem::take(&mut row.auxiliary);
                 }
                 merge_runtime_fields(prior, &mut row);

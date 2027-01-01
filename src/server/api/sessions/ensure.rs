@@ -851,6 +851,7 @@ pub(super) async fn agent_target_response(
                 tmux_session: Some(name.clone()),
                 legacy_tool: None,
             },
+            input_pane.as_ref(),
         )?;
         Ok((
             title,

@@ -1408,6 +1408,9 @@ pub struct Instance {
 
     #[serde(skip)]
     pub agent_pane: PaneObservation,
+    /// Exact daemon-local witness from the same sample as `agent_pane`.
+    #[serde(skip)]
+    pub agent_pane_physical: Option<std::sync::Arc<LegacyToolObservation>>,
     #[serde(skip)]
     pub auxiliary: Vec<AuxiliaryObservation>,
 

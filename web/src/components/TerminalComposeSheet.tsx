@@ -8,7 +8,6 @@ import { PANE_BACKDROP, SHEET, SHEET_HANDLE } from "../lib/surfaces";
 import {
   clearComposeDraftIfHeld,
   discardComposeDraft,
-  markComposeDraftOpened,
   readComposeDraft,
   setComposeDraft,
   setComposeDraftIfHeld,
@@ -149,10 +148,6 @@ export function TerminalComposeSheet({
     leave.current?.(true);
   };
   const swipe = useSwipeToClose(dialogRef, dismiss);
-
-  useEffect(() => {
-    if (!freshDraft) markComposeDraftOpened(draftKey);
-  }, [draftKey, freshDraft]);
 
   // With the opener's flushSync this runs inside the tap, so iOS raises the keyboard.
   useLayoutEffect(() => {

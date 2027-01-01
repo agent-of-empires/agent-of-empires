@@ -7,7 +7,12 @@ import { closeModals } from "../../hooks/useFocusTrap";
 import { usePhoneAppLinks } from "../../lib/phoneApp";
 import { startRecorder, type Recorder } from "../../lib/speechRecorder";
 import type { SpeechText } from "../../lib/api";
-import { composeDraftKey, getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
+import {
+  composeDraftKey,
+  getComposeDraft,
+  markComposeDraftOpened,
+  setComposeDraft,
+} from "../../lib/terminalComposeDrafts";
 
 vi.mock("../../lib/speechRecorder");
 // jsdom draws nothing and complains about it.
@@ -40,6 +45,7 @@ function renderSheet(draftKey: string, delivered = true, labelled = true) {
       onClose={onClose}
     />
   );
+  act(() => markComposeDraftOpened(draftKey));
   const utils = render(sheet(false));
   const text = labelled
     ? screen.getByLabelText<HTMLTextAreaElement>("Message")

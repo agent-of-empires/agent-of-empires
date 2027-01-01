@@ -134,8 +134,7 @@ export function readComposeDraft(key: string): { text: string; stored: boolean }
   return { text: getComposeDraft(key), stored: !unstored.has(key) };
 }
 
-/** Marks the draft as opened in the sheet, so an Undo from before then no longer applies. Dismisses that Undo's toast,
- *  another component's state, so call it from an effect. */
+/** Invalidate earlier Undo when the sheet opens. Call outside render because dismissing the toast can update another component. */
 export function markComposeDraftOpened(key: string): void {
   bump(key);
 }

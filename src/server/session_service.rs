@@ -34,7 +34,7 @@ pub(crate) struct RecoverySnapshot {
 impl RecoverySnapshot {
     pub(crate) fn matches(&self, row: &Instance) -> bool {
         self.row.source_profile == row.source_profile
-            && self.row.view == row.view
+            && self.row.runtime == row.runtime
             && self.row.created_at == row.created_at
             && self.row.lifecycle_generation == row.lifecycle_generation
             && self.row.conversation_state().matches_checkpoint(row)
@@ -42,7 +42,8 @@ impl RecoverySnapshot {
             && self.row.status == row.status
             && self.row.archived_at == row.archived_at
             && self.row.trashed_at == row.trashed_at
-            && self.row.agent_pane.physical == row.agent_pane.physical
+            && self.row.agent_pane == row.agent_pane
+            && self.row.agent_pane_physical == row.agent_pane_physical
             && self.row.pending_initial_turn == row.pending_initial_turn
             && self.row.queued_prompts == row.queued_prompts
             && self.row.command == row.command
@@ -1700,6 +1701,8 @@ impl SessionService {
                 initial_prompt,
             )
         };
+        let observation_deadline =
+            tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT;
         // Runtime-owned wake retains exclusion if its HTTP/plugin caller disappears.
         let _exclusion = (namespace, guard);
         let mut resume_reservation = resume_reservation;

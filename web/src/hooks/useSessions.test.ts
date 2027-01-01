@@ -136,14 +136,15 @@ describe("useSessions / pushed status", () => {
     expect(result.current.recoveryCurrentIds).toEqual(["original"]);
     act(() => result.current.refresh());
     await act(async () => resolvers[3]!(null));
+    await act(async () => resolvers[4]!(null)); // The retry also fails.
     expect(result.current.recoveryCurrentIds).toEqual([]);
     expect(result.current.sessions).toEqual([original]);
     act(() => result.current.refresh());
-    await act(async () => resolvers[4]!(envelope([original], 2n)));
+    await act(async () => resolvers[5]!(envelope([original], 2n)));
     expect(result.current.recoveryCurrentIds).toEqual([]);
     expect(result.current.error).toBe(false);
     act(() => result.current.refresh());
-    await act(async () => resolvers[5]!(envelope([original], 4n)));
+    await act(async () => resolvers[6]!(envelope([original], 4n)));
     expect(result.current.recoveryCurrentIds).toEqual(["original"]);
     expect(result.current.error).toBe(false);
   });

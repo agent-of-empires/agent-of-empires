@@ -13,7 +13,6 @@ import {
   type ActivityRow,
   type BackgroundAgent,
   type SessionRecovery,
-  type BackgroundShell,
 } from "../../lib/acpTypes";
 import {
   PENDING_DONE_KEY_PREFIX,

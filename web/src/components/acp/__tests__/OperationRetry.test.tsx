@@ -16,7 +16,7 @@ import {
   type Route,
 } from "../../../hooks/__tests__/acpHarness";
 import type * as AttachmentStore from "../../../lib/attachmentStore";
-import { deleteAttachments, listAttachmentSessionIds } from "../../../lib/attachmentStore";
+import { deleteAttachmentsUpTo, listAttachmentSessionIds } from "../../../lib/attachmentStore";
 import { getDraft, getDraftAttachments, setDraftAttachments } from "../../../lib/acpDrafts";
 import { canSubmitPromptIntent, nativeInputAvailable, type SessionRecovery } from "../../../lib/acpTypes";
 import { AcpRuntime, type AcpContext } from "../AcpRuntime";
@@ -102,7 +102,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   clearAcpCache();
-  await Promise.all((await listAttachmentSessionIds()).map((id) => deleteAttachments(id)));
+  await Promise.all((await listAttachmentSessionIds()).map((id) => deleteAttachmentsUpTo(id, [Infinity, ""])));
   localStorage.clear();
 });
 

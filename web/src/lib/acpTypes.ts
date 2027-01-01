@@ -740,9 +740,6 @@ export interface ReducedState {
   compacting: boolean;
   /** Absent on a daemon that predates session notices. */
   session_notices?: SessionNotice[];
-  /** Open background task ids; the daemon omits the field when none are open. */
-  background_tasks?: string[];
-  operation_error?: OperationErrorEvidence | null;
   recovery?: SessionRecovery | null;
   /** Current daemons send null to clear; absence belongs to an older wire. */
   integration_lost?: IntegrationLostReason | null;
@@ -1604,7 +1601,6 @@ export function emptyAcpState(): AcpState {
     nativeSnapshotSeq: null,
     originalDecisionNonces: [],
     promptWakeEligible: false,
-    inflightPromptIds: [],
     hostPromptIntent: null,
     establishmentRevision: null,
     preparedRetry: false,
@@ -2943,7 +2939,6 @@ export function normaliseTurnState(
     retrySame: false,
     promptWakeEligible: state.promptWakeEligible === true,
     turnActive: serverTurnActive,
-    originalDecisionNonces: [],
     oldestSeq,
     integrationLost: state.integrationLost ?? null,
     integrationLostSnapshotSeq:

@@ -120,10 +120,9 @@ pub fn project_recovery(
             "Repair authentication or provider settings in the agent. Same preserves the qualified selection and sends no previous input. Fresh explicitly abandons pending AoE input, never replays prior input, and retains native and transcript history. Omitting AoE restore flags does not prevent an undeclared wrapper from restoring its own history.".into()
         },
         observe_expected: row
-            .agent_pane
-            .physical
+            .agent_pane_physical
             .as_deref()
-            .filter(|_| !row.is_structured())
+            .filter(|_| !expected.is_empty() && !row.is_structured())
             .and_then(|physical| recovery_observation_selection(&expected, physical).ok()),
         actions,
         expected,
@@ -152,7 +151,7 @@ pub fn recovery_selection(row: &Instance, storage: &super::Storage) -> anyhow::R
                 &row.acp_session_id,
                 &row.fork_pending,
                 row.import_pending,
-                row.view,
+                row.runtime,
                 &row.project_path,
                 &row.agent_name,
                 &row.agent_provider,
@@ -220,9 +219,7 @@ impl std::io::Write for RecoveryDigest {
 
 pub fn terminal_recovery_observation(row: &Instance) -> RecoveryObservation<'_> {
     use super::{PanePresence, RuntimeEvidence};
-    let owned = row.agent_pane.state == PanePresence::Alive
-        && row.agent_pane.physical.is_some()
-        && row.agent_pane.legacy_tool.is_none();
+    let owned = row.agent_pane.state == PanePresence::Alive && row.agent_pane_physical.is_some();
     let runtime = match row.agent_pane.state {
         PanePresence::Alive if owned => RuntimeEvidence::PaneAlive,
         PanePresence::Dead => RuntimeEvidence::PaneExited { exit_code: None },
@@ -422,7 +419,6 @@ impl<'a> SessionProjection<'a> {
             base_branch_override: inst.base_branch_override.as_deref(),
             diff_base_generation: inst.diff_base_generation,
             workspace_repos: inst.all_repos(),
-            ignored_at: inst.ignored_at,
         }
     }
 

@@ -140,7 +140,7 @@ describe("LiveTerminalView Restart with the real hook", () => {
     ]);
     old.disconnect(1006);
     fireEvent(window, new Event("online"));
-    expect(screen.getByTestId("session-recovery-retry-operation")).toBeDisabled();
+    expect(screen.getByTestId("session-recovery-retry-operation")).toHaveProperty("disabled", true);
     expect(FakeWS.sockets).toHaveLength(1);
     expect(ensureSession).toHaveBeenCalledTimes(1);
   });
@@ -215,12 +215,16 @@ describe("LiveTerminalView Restart with the real hook", () => {
   });
 
   it("dials a new socket only after ensure resolves, and clears the exited strip once it opens", async () => {
-    render(<LiveTerminalView readOnly={false} session={makeSession({ id: "restart" })} />);
+    render(<TerminalView readOnly={false} session={makeSession({ id: "restart" })} />);
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
     FakeWS.sockets[0]!.disconnect(4001);
 
+    const ensured = Promise.withResolvers<{ ok: boolean; message: null }>();
+    ensureSession.mockReturnValueOnce(ensured.promise);
     fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
     await waitFor(() => expect(ensureSession).toHaveBeenCalledTimes(2));
+    expect(FakeWS.sockets).toHaveLength(1);
+    await act(async () => ensured.resolve({ ok: true, message: null }));
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
 
     const fresh = FakeWS.sockets[1]!;

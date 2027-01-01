@@ -406,6 +406,7 @@ describe("explicit retry composition", () => {
           promptCapabilities={{ image: true, audio: false, embeddedContext: false }}
           pendingAttachments={pendingAttachments}
           setPendingAttachments={setPendingAttachments}
+          clearSentAttachments={() => setPendingAttachments([])}
         />
       );
     }

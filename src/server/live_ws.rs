@@ -948,7 +948,7 @@ pub async fn live_terminal_ws(
     let work = state.runtime.work.clone();
 
     if query.observe {
-        let Some((name, inst)) = target else {
+        let Some((_, inst)) = target else {
             return axum::http::StatusCode::NOT_FOUND.into_response();
         };
         let (Some(expected), Some(observe_expected)) = (query.expected, query.observe_expected)
@@ -966,7 +966,10 @@ pub async fn live_terminal_ws(
             )
                 .into_response();
         }
-        let Some(physical) = inst.agent_pane.physical.clone() else {
+        let (Some(name), Some(physical)) = (
+            inst.agent_pane.tmux_session.clone(),
+            inst.agent_pane_physical.clone(),
+        ) else {
             return (axum::http::StatusCode::CONFLICT, "observation_unavailable").into_response();
         };
         let observation = tokio::task::spawn_blocking(move || {
@@ -3296,7 +3299,6 @@ mod tests {
         let storage = crate::session::Storage::new_unwatched("observe-error")?;
         let mut instance = crate::session::Instance::new("live observation", "/tmp");
         instance.source_profile = "observe-error".into();
-        instance.view = crate::session::View::Terminal;
         instance.status = crate::session::Status::Error;
         instance.archived_at = Some(crate::time::Timestamp::now());
         instance.last_error.set("RETAINED_DIAGNOSTIC");
@@ -3319,15 +3321,20 @@ mod tests {
         )?;
         let target = crate::tmux::test_helpers::only_pane_id(pane.name());
         crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
-        let physical = Arc::new(
-            crate::tmux::utils::observe_pane(
-                pane.name(),
-                &crate::tmux::TmuxCommandDeadline::new(),
-            )?
-            .expect("private pane observed")
-            .0,
-        );
-        let expected = crate::session::projection::recovery_selection(&instance, &storage)?;
+        let panes = crate::tmux::batch_pane_metadata()?;
+        crate::server::pane::sample_panes(&mut instance, &[], Some(&panes), None, None);
+        let physical = instance
+            .agent_pane_physical
+            .clone()
+            .expect("private pane observed");
+        let projected = crate::session::projection::current_recovery(
+            &instance,
+            &storage,
+            None,
+            Default::default(),
+            true,
+        )?
+        .expect("error recovery projected");
         let observation = Arc::new(TerminalObservation {
             name,
             fence: crate::session::NativeInputFence::capture_route(
@@ -3338,14 +3345,11 @@ mod tests {
                 true,
                 None,
             )?,
-            observe_expected: crate::session::projection::recovery_observation_selection(
-                &expected, &physical,
-            )?,
+            observe_expected: projected.observe_expected.expect("observer witness"),
             physical,
-            expected,
+            expected: projected.expected,
         });
         assert!(instance.native_input_fence(true).is_err());
-        instance.agent_pane.physical = Some(Arc::clone(&observation.physical));
         let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
         let shutdown = state.shutdown.clone();
         let router = axum::Router::new()

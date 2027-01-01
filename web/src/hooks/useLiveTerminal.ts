@@ -596,17 +596,17 @@ export function useLiveTerminal(
   }, [sessionId, wsPath, setState, read, setWindowInternal, closeAndRedial, cancelDeferredClaim]);
 
   const recoveryOnly = agent?.recoveryOnly === true;
-  useEffect(() => {
-    if (
-      previousRecoveryMode.current &&
-      !recoveryOnly &&
-      sessionId &&
-      !read().paneDead &&
-      (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED)
-    )
-      connectRef.current?.();
+  const reconnectAfterRecovery = useEffectEvent(() => {
+    const wasRecoveryOnly = previousRecoveryMode.current;
     previousRecoveryMode.current = recoveryOnly;
-  }, [recoveryOnly, sessionId, read]);
+    if (!wasRecoveryOnly || recoveryOnly || !sessionId || read().paneDead) return;
+    const ws = wsRef.current;
+    if (!ws || ws.readyState === WebSocket.CLOSED) connectRef.current?.();
+  });
+  // Returning to ordinary terminal mode restores its dial, without replacing an existing socket.
+  useEffect(() => {
+    reconnectAfterRecovery();
+  }, [recoveryOnly, sessionId]);
 
   /** Whether `message` was sent or queued for the owner confirmation. */
   const sendInput = useCallback(

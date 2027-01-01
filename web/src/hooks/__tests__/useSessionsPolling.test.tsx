@@ -510,7 +510,7 @@ describe("useSessions polling", () => {
             cursor: cursor(12n),
           }),
         );
-        vi.mocked(fetchSessions).mockResolvedValueOnce(null);
+        vi.mocked(fetchSessions).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
         await settle(GAP);
         expect(result.current.error).toBe(true);
         expect(isServerDown()).toBe(true);

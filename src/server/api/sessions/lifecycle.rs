@@ -4224,7 +4224,10 @@ fn admit_terminal_recovery(
         crate::session::LifecycleReservationError::Superseded
     );
     let mut current = row.clone();
-    current.agent_pane = observed.agent_pane.clone();
+    current.agent_pane.clone_from(&observed.agent_pane);
+    current
+        .agent_pane_physical
+        .clone_from(&observed.agent_pane_physical);
     current.last_error.clone_from(&observed.last_error);
     current.last_error_evidence = observed.last_error_evidence;
     if matches!(observed.status, Status::Running | Status::Waiting) {

@@ -176,13 +176,13 @@ describe("terminal shared recovery", () => {
   it("does not offer terminal retry without an existing writer, including on an observation socket", () => {
     const session = makeSession({ id: "closed-writer", status: "Error", recovery: recovery() });
     const view = render(<LiveTerminalView readOnly={false} recoveryCurrent session={session} />);
-    expect(screen.getByTestId("session-recovery-retry-operation")).toBeDisabled();
+    expect(screen.getByTestId("session-recovery-retry-operation")).toHaveProperty("disabled", true);
     fireEvent.click(screen.getByTestId("session-recovery-attach"));
     live.state.connected = true;
     live.state.ownerKnown = true;
     live.state.isOwner = true;
     view.rerender(<LiveTerminalView readOnly={false} recoveryCurrent session={session} />);
-    expect(screen.getByTestId("session-recovery-retry-operation")).toBeDisabled();
+    expect(screen.getByTestId("session-recovery-retry-operation")).toHaveProperty("disabled", true);
     expect(live.ensureSession).not.toHaveBeenCalled();
     expect(live.sendPaste).not.toHaveBeenCalled();
   });
