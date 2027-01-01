@@ -73,7 +73,7 @@ describe("DirectoryBrowser", () => {
     expect(browseFilesystem).toHaveBeenCalledExactlyOnceWith("/", 100, undefined, false);
     await act(async () => fireEvent.click(retry));
 
-    expect(browseFilesystem).toHaveBeenNthCalledWith(2, "/", 100, undefined, false);
+    expect(browseFilesystem.mock.calls.map(([path]) => path)).toEqual(["/", "/"]);
     expect(getHomePath).toHaveBeenCalledOnce();
     expect(screen.getByRole("option", { name: "folder" })).toBeTruthy();
   });
@@ -179,6 +179,43 @@ describe("DirectoryBrowser", () => {
       );
       expect(screen.getByRole("option", { name: "new-child" })).toBeTruthy();
       expect(getHomePath).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps Home and its filter when hidden folders change during a listing retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const homeBrowse = Promise.withResolvers<BrowseResult>();
+      const retryBrowse = Promise.withResolvers<BrowseResult>();
+      const home = "/home/user";
+      getHomePath.mockResolvedValue(home);
+      browseFilesystem
+        .mockResolvedValueOnce(response([dir("previous-child")]))
+        .mockReturnValueOnce(homeBrowse.promise)
+        .mockReturnValueOnce(retryBrowse.promise)
+        .mockResolvedValueOnce(response([dir(".project")]));
+      render(<DirectoryBrowser initialPath={`${home}/previous`} onSelect={vi.fn()} />);
+      await act(async () => {});
+      expect(screen.getByRole("option", { name: "previous-child" })).toBeTruthy();
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "~" })));
+      expect(browseFilesystem).toHaveBeenLastCalledWith(home, 100, undefined, false);
+
+      const filter = screen.getByPlaceholderText("Type to filter...");
+      fireEvent.change(filter, { target: { value: "project" } });
+      await act(async () => homeBrowse.resolve({ entries: [], has_more: false, ok: false }));
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry" })));
+      expect(browseFilesystem).toHaveBeenCalledTimes(3);
+
+      await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: "Show hidden folders" })));
+      expect(browseFilesystem).toHaveBeenNthCalledWith(4, home, 100, "project", true);
+      expect(browseFilesystem).toHaveBeenNthCalledWith(3, home, 100, "project", false);
+      await act(async () => retryBrowse.resolve(response([dir("stale-project")])));
+      expect(browseFilesystem).toHaveBeenCalledTimes(4);
+      expect(getHomePath).toHaveBeenCalledOnce();
+      expect(screen.getByRole("option", { name: ".project" })).toBeTruthy();
+      expect(screen.queryByRole("option", { name: "stale-project" })).toBeNull();
     } finally {
       vi.useRealTimers();
     }

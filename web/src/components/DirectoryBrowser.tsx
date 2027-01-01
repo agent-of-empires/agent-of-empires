@@ -27,6 +27,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
   const loadSeq = useRef(0);
   // Retain a failed target for Retry; the visible path only moves on success.
   const requestedTarget = useRef<BrowseTarget>("");
+  const homeLookupResolved = useRef(false);
   const requestedFilter = useRef("");
   // Debounced callbacks can run before React commits the successful path.
   const listedPath = useRef(initialPath || "");
@@ -47,6 +48,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
       const seq = loadSeq.current + 1;
       loadSeq.current = seq;
       requestedTarget.current = target;
+      homeLookupResolved.current = false;
       requestedFilter.current = options.filter ?? "";
       setLoading(true);
       setError(null);
@@ -54,7 +56,6 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
         clearFilterDebounce();
         setFilter("");
       }
-      let retryTarget = target;
       try {
         const path = typeof target === "string" ? target : await target;
         if (seq !== loadSeq.current) return false;
@@ -62,7 +63,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
           setError("Couldn't find your home folder. Press Retry to try again.");
           return false;
         }
-        retryTarget = path;
+        homeLookupResolved.current = typeof target !== "string";
         const resp = await browseFilesystem(path, limit, options.filter, options.showHidden ?? showHidden);
         if (seq !== loadSeq.current) return false;
         if (!resp.ok) {
@@ -74,6 +75,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
         setHasMore(resp.has_more);
         setEntryLimit(limit);
         listedPath.current = path;
+        requestedTarget.current = path;
         setCurrentPath(path);
         return true;
       } catch {
@@ -82,11 +84,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
         }
         return false;
       } finally {
-        if (seq === loadSeq.current) {
-          // Keep the lookup for option changes until the listing settles.
-          requestedTarget.current = retryTarget;
-          setLoading(false);
-        }
+        if (seq === loadSeq.current) setLoading(false);
       }
     },
     [clearFilterDebounce, showHidden],
@@ -280,7 +278,10 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
                   void navigate(target);
                 } else {
                   clearFilterDebounce();
-                  void loadPath(getHomePath(), BROWSE_PAGE_SIZE, { filter: filter.trim() });
+                  // If only the listing failed, reuse the lookup (including the startup fallback).
+                  void loadPath(homeLookupResolved.current ? target : getHomePath(), BROWSE_PAGE_SIZE, {
+                    filter: filter.trim(),
+                  });
                 }
               }}
               className="text-sm text-brand-600 hover:text-brand-500 cursor-pointer"
