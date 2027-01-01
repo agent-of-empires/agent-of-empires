@@ -561,7 +561,7 @@ mod tests {
         let (runtime, _calls) =
             crate::session::test_support::failing_container_runtime(home.path());
         let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-login-api");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let shared = crate::session::test_support::sandbox_needing_login(home.path(), &mut inst);
         let held_id = inst.id.clone();
         let blocked = inst.ensure_sandbox_login().unwrap_err();

@@ -669,6 +669,7 @@ pub fn launch_owed_handoff(
         launch_required: true,
         launch_started: false,
         selector_ended: false,
+        preserve_native_history: false,
         launch: None,
     }
 }

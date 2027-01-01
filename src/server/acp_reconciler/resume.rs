@@ -79,6 +79,15 @@ impl ResumeTarget {
         refusal: worker_registry::ControlAdmissionRefusal,
         origin: Option<&crate::acp::runner_lifecycle::Lease>,
     ) -> ResumeOutcome {
+        self.observed_refusal(refusal, origin, false)
+    }
+
+    fn observed_refusal(
+        &self,
+        refusal: worker_registry::ControlAdmissionRefusal,
+        origin: Option<&crate::acp::runner_lifecycle::Lease>,
+        registry_observed: bool,
+    ) -> ResumeOutcome {
         ResumeOutcome::Unavailable {
             scope: match origin {
                 Some(lease) => lease.native_scope().ok().flatten(),
@@ -86,6 +95,7 @@ impl ResumeTarget {
             },
             refusal,
             originating_epoch: origin.map(|lease| lease.epoch()),
+            registry_observed,
         }
     }
 
@@ -367,26 +377,21 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                         legacy = Some((attested, frontier));
                         Some(record)
                     } else {
-                        return target.unavailable(refusal, None);
+                        return target.observed_refusal(refusal, None, true);
                     }
                 } else {
-                    return target.unavailable(refusal, None);
+                    return target.observed_refusal(refusal, None, true);
                 }
             } else {
                 tracing::warn!(target: "acp.supervisor", session = %id, ?refusal,
                     "resume: retained runtime admission refused");
-                return target.unavailable(refusal, None);
+                return target.observed_refusal(refusal, None, true);
             }
         }
         Ok(Err(error)) if error.is::<worker_registry::RegistryBusy>() => {
             return ResumeOutcome::RegistryBusy;
         }
-        Ok(Err(_)) => {
-            return target.unavailable(
-                worker_registry::ControlAdmissionRefusal::unconfirmed(None),
-                None,
-            );
-        }
+        Ok(Err(_)) => return ResumeOutcome::Retry,
         Err(error) => {
             tracing::warn!(target: "acp.supervisor", session = %id, %error,
                 "resume: retained runtime admission probe failed");
@@ -441,7 +446,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
         Err(error) if error.is_registry_busy() => return ResumeOutcome::RegistryBusy,
         Err(SupervisorError::Acp(
             crate::acp::acp_client::AcpError::RetainedRuntimeUnavailable(refusal),
-        )) => return target.unavailable(*refusal, None),
+        )) => return target.observed_refusal(*refusal, None, true),
         Err(error @ SupervisorError::CapacityFull { .. }) => {
             return ResumeOutcome::CapacityDeferred {
                 message: error.to_string(),
@@ -562,7 +567,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                     Err(error) if error.is_registry_busy() => return ResumeOutcome::RegistryBusy,
                     Err(SupervisorError::Acp(
                         crate::acp::acp_client::AcpError::RetainedRuntimeUnavailable(refusal),
-                    )) => return target.unavailable(*refusal, None),
+                    )) => return target.observed_refusal(*refusal, None, true),
                     Err(error @ SupervisorError::CapacityFull { .. }) => {
                         return ResumeOutcome::CapacityDeferred {
                             message: error.to_string(),
@@ -1267,9 +1272,8 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
         else {
             continue;
         };
-        let drained = query_flushed(
-            supervisor,
-            &state.acp_event_store,
+        let drained = super::try_query_flushed(
+            state,
             &id,
             "draining stale worker live work",
             move |store, id| {
@@ -1314,7 +1318,7 @@ mod tests {
     async fn a_seed_without_owned_evidence_leaves_retry_starting() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("seed", "/tmp/aoe-5921-seed");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Error;
         let id = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
@@ -1358,7 +1362,7 @@ mod tests {
         let mut row = Instance::new("moved", "/tmp/aoe-account-moved");
         row.id = "sess-account-moved".to_string();
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.tool = "claude-a".into();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let target = ResumeTarget::from_instance(&row);
@@ -1391,12 +1395,12 @@ mod tests {
         let mut moved = Instance::new("renamed", "/tmp/aoe-2260-after-rename");
         moved.id = "sess-moved".to_string();
         moved.source_profile = "default".into();
-        moved.view = crate::session::View::Structured;
+        moved.runtime = crate::session::View::Structured;
         moved.acp_effort = Some("high".to_string());
         let mut unpinned = Instance::new("unpinned", "/tmp/aoe-effort-respawn");
         unpinned.id = "sess-unpinned".to_string();
         unpinned.source_profile = "default".into();
-        unpinned.view = crate::session::View::Structured;
+        unpinned.runtime = crate::session::View::Structured;
         crate::server::test_support::seed_instances_on_disk_for_test(
             "default",
             vec![moved.clone(), unpinned.clone()],
@@ -1466,7 +1470,7 @@ mod tests {
         ] {
             let mut inst = Instance::new(case, "/tmp/aoe-prior-conversation");
             inst.source_profile = "default".into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.acp_session_id = stored.map(Into::into);
             inst.agent_session_id = terminal.map(Into::into);
             crate::server::test_support::seed_instances_on_disk_for_test(
@@ -1496,7 +1500,7 @@ mod tests {
         );
         ws.id = "sess-ws-resume".to_string();
         ws.source_profile = "default".into();
-        ws.view = crate::session::View::Structured;
+        ws.runtime = crate::session::View::Structured;
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![ws.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![ws.clone()]);
 
@@ -1531,7 +1535,7 @@ mod tests {
         let sid = "11111111-1111-4111-8111-111111111111";
         let mut instance = Instance::new("legacy", project.path().to_str().unwrap());
         instance.id = "s-legacy-routing".into();
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.source_profile = profile.into();
         instance.agent_session_id = Some(sid.into());
         instance.agent_session_binding = Some(crate::session::ConversationBinding {
@@ -1617,7 +1621,7 @@ mod tests {
             row.source_profile = "default".into();
             row.tool = "claude".into();
             row.agent_name = Some("claude".into());
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.status = status;
             row.acp_session_id = Some("retained-v87-sid".into());
             crate::server::test_support::select_retained_for_test(&mut row);
@@ -1720,7 +1724,7 @@ mod tests {
             row.source_profile = "default".into();
             row.tool = "claude".into();
             row.agent_name = Some("claude".into());
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.status = crate::session::Status::Idle;
             row.acp_session_id = Some("v87-retained".into());
             crate::server::test_support::select_retained_for_test(&mut row);

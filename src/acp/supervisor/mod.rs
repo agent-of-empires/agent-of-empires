@@ -1454,6 +1454,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.lifecycle).current_lease(session_id)
     }
 
+    pub fn refusal_slot_epoch(&self, session_id: &str) -> u64 {
+        lock_recover(&self.lifecycle).slot_epoch(session_id)
+    }
+
     /// The exact pending launch may hold queue entries, not deliver Native input.
     pub fn pending_queue_start_phase(
         &self,

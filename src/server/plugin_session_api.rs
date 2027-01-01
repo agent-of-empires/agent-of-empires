@@ -1909,6 +1909,11 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
             "input_line_busy",
             "the agent's input box holds text someone has not sent; retry once it is sent or cleared",
         ),
+        SendKeysError::InputLineUnreadable => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "input_line_unreadable",
+            crate::tmux::InputLine::UNREADABLE_MESSAGE,
+        ),
         SendKeysError::AgentBlocked => DispatchError::with_kind(
             codes::FAILED_PRECONDITION,
             "agent_blocked",
@@ -2023,7 +2028,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("plugin-stopped-capacity", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = Status::Stopped;
         row.lifecycle_generation = 27;
         row.idle_dormant_since = Some(crate::time::Timestamp::now());
@@ -2658,7 +2663,7 @@ mod tests {
                 let mut inst = Instance::new("shelved", "/tmp/aoe-msg-project");
                 inst.id = format!("{want}-{structured}");
                 if structured {
-                    inst.view = crate::session::View::Structured;
+                    inst.runtime = crate::session::View::Structured;
                     inst.agent_name = Some("aoe-no-such-agent-msg".to_string());
                 }
                 shelve(&mut inst);
@@ -3008,7 +3013,7 @@ mod tests {
     async fn message_send_refused_before_publish_keeps_the_pending_turn() {
         let mut parked = Instance::new("parked", "/tmp/aoe-msg-project");
         parked.id = "sess-msg-pending".to_string();
-        parked.view = crate::session::View::Structured;
+        parked.runtime = crate::session::View::Structured;
         parked.agent_name = Some("aoe-no-such-agent-msg".to_string());
         crate::server::test_support::select_retained_for_test(&mut parked);
         let seeded = crate::session::PendingInitialTurn {
@@ -3133,6 +3138,7 @@ mod tests {
             ),
             (SendKeysError::NotRunning, "session_not_running"),
             (SendKeysError::InputLineBusy, "input_line_busy"),
+            (SendKeysError::InputLineUnreadable, "input_line_unreadable"),
             (SendKeysError::AgentBlocked, "agent_blocked"),
             (
                 SendKeysError::FirstRunDialog(
@@ -3360,7 +3366,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut foreign = Instance::new("other-owned", "/tmp/aoe-3685-plugin");
         foreign.id = "sess-3685".into();
-        foreign.view = crate::session::View::Structured;
+        foreign.runtime = crate::session::View::Structured;
         foreign.created_by_plugin = Some("other-plugin".into());
         let (deps, state, _dir) = test_deps(vec![foreign]);
 
@@ -3418,7 +3424,7 @@ mod tests {
         for (label, park) in parks {
             let mut parked = Instance::new("parked-owned", "/tmp/aoe-3686-plugin");
             parked.id = "sess-3686".to_string();
-            parked.view = crate::session::View::Structured;
+            parked.runtime = crate::session::View::Structured;
             crate::server::test_support::select_retained_for_test(&mut parked);
             parked.agent_name = Some("aoe-no-such-agent-3686".to_string());
             parked.created_by_plugin = Some("cron".to_string());
@@ -3482,7 +3488,7 @@ mod tests {
 
             let mut resting = Instance::new("parked-owned", "/tmp/aoe-4120-plugin");
             resting.id = "sess-resting".to_string();
-            resting.view = crate::session::View::Structured;
+            resting.runtime = crate::session::View::Structured;
             resting.agent_name = Some("aoe-no-such-agent-4120".to_string());
             resting.created_by_plugin = Some("cron".to_string());
             park(&mut resting);
@@ -3529,7 +3535,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut resting = Instance::new("parked-owned", "/tmp/aoe-4120-plugin");
         resting.id = "sess-resting".to_string();
-        resting.view = crate::session::View::Structured;
+        resting.runtime = crate::session::View::Structured;
         resting.agent_name = Some("aoe-no-such-agent-4120".to_string());
         resting.created_by_plugin = Some("cron".to_string());
         resting.status = Status::Idle;
@@ -3629,7 +3635,7 @@ mod tests {
             let id = format!("sess-hook-msg-{n}");
             let mut row = Instance::new("login", project.to_str().unwrap());
             row.id = id.clone();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             crate::server::test_support::select_retained_for_test(&mut row);
             crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
             let (deps, _state, _dir) = test_deps_native(vec![row]).await;
@@ -3666,7 +3672,7 @@ mod tests {
         let id = "sess-hook-msg-fails".to_string();
         let mut row = Instance::new("login", project.to_str().unwrap());
         row.id = id.clone();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut row);
         crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
         let (deps, _state, _dir) = test_deps_native(vec![row]).await;
@@ -3733,7 +3739,7 @@ exit 1
         let id = "sess-login-msg";
         let mut row = Instance::new("login", project.path().to_str().unwrap());
         row.id = id.to_string();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut row);
         row.source_profile = "test".into();
         let crate::session::ResumeIntent::Use(sid) = row.resume_intent.clone() else {
@@ -3843,7 +3849,7 @@ exit 1
         let _home = crate::session::test_support::isolate_app_dir();
         let mut row = Instance::new("login", "/tmp/aoe-login-unsaved");
         row.id = "sess-unsaved".to_string();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         let (deps, state, _dir) = test_deps(vec![row]);
         let profile = state.instances.read().await[0].source_profile.clone();
         crate::server::test_support::seed_instances_on_disk_for_test(
@@ -4025,7 +4031,7 @@ exit 1
             let id = format!("sess-login-pending-{n}");
             let mut row = Instance::new("login", "/tmp/aoe-login-pending");
             row.id = id.clone();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             crate::server::test_support::select_retained_for_test(&mut row);
             row.created_by_plugin = Some("cron".to_string());
             row.pending_initial_turn = Some(crate::session::PendingInitialTurn {
@@ -4100,7 +4106,7 @@ exit 1
             .map(|n| {
                 let mut row = Instance::new("login", "/tmp/aoe-login-cap");
                 row.id = format!("sess-login-cap-{n}");
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 crate::server::test_support::select_retained_for_test(&mut row);
                 row.created_by_plugin = Some("cron".to_string());
                 row.mark_idle_dormant();
@@ -4175,7 +4181,7 @@ exit 1
     fn structured(id: &str) -> Instance {
         let mut inst = Instance::new("structured", "/tmp/aoe-last-turn-project");
         inst.id = id.to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.agent_name = Some("claude".to_string());
         inst
     }

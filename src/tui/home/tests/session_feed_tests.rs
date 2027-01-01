@@ -7,7 +7,7 @@ fn structured_row(env: &mut TestEnv, status: Status) -> String {
     let mut inst = Instance::new("acp-session", "/tmp/repo");
     inst.source_profile = "test".to_string();
     inst.tool = "claude".into();
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     inst.status = status;
     let id = inst.id.clone();
     env.view.add_instance(inst);
@@ -65,7 +65,7 @@ fn local_row(env: &mut TestEnv, title: &str, path: &str) -> Instance {
     let mut inst = Instance::new(title, path);
     inst.source_profile = "test".to_string();
     inst.tool = "claude".into();
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     inst.status = Status::Idle;
     env.view.add_instance(inst.clone());
     inst
@@ -117,7 +117,7 @@ fn session_dialogs_follow_their_original_identity_across_snapshots() {
             let mut env = create_test_env_with_sessions(2);
             for instance in env.view.cloned_instances() {
                 env.view.mutate_instance(&instance.id, |row| {
-                    row.view = crate::session::View::Terminal;
+                    row.runtime = crate::session::View::Terminal;
                     row.tool = "claude".into();
                     row.worktree_info = Some(crate::session::WorktreeInfo {
                         branch: "fixture".into(),
@@ -771,7 +771,7 @@ fn canonical_status_changes_never_persist_from_the_tui() {
     ] {
         let mut env = create_test_env_empty();
         let id = structured_row(&mut env, Status::Idle);
-        env.view.mutate_instance(&id, |row| row.view = view);
+        env.view.mutate_instance(&id, |row| row.runtime = view);
         seed_profile("test", &env.view.cloned_instances());
         let mut observed = update(&env.view, &id, Status::Running);
         observed.view = view;
@@ -841,7 +841,7 @@ fn terminal_status_converges_in_one_feed_apply_without_a_local_probe() {
     // Seed the row stale the way a live Running terminal looks before the
     // daemon reports the stop.
     env.view.mutate_instance(&id, |instance| {
-        instance.view = crate::session::View::Terminal;
+        instance.runtime = crate::session::View::Terminal;
         instance.status = Status::Running;
         instance.last_error.set("stale local probe error");
         instance.pane_dead_observed = false;
@@ -1137,8 +1137,6 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
                 revision: 3
             },
             outcome: RestartOutcome {
-                prior_session_id: None,
-                resume_command: None,
                 lifecycle_generation: 5,
                 profile: receipt_profile.into(),
                 target: Some(TerminalTarget {
@@ -1427,7 +1425,7 @@ fn canonical_revision_reloads_renames_moves_and_view_changes() {
     renamed.title = "renamed".into();
     renamed.group_path = "moved/group".into();
     renamed.tool = "codex".into();
-    renamed.view = crate::session::View::Terminal;
+    renamed.runtime = crate::session::View::Terminal;
     renamed.base_branch_override = Some("upstream/main".into());
     renamed.worktree_info = Some(crate::session::WorktreeInfo {
         branch: "feature".into(),
@@ -1451,7 +1449,7 @@ fn canonical_revision_reloads_renames_moves_and_view_changes() {
     assert_eq!(applied.title, "renamed");
     assert_eq!(applied.group_path, "moved/group");
     assert_eq!(applied.tool, "codex");
-    assert!(applied.view.is_terminal(), "view change is absorbed");
+    assert!(applied.runtime.is_terminal(), "view change is absorbed");
     assert_eq!(
         applied.base_branch_override.as_deref(),
         Some("upstream/main")
@@ -1559,7 +1557,7 @@ fn failed_snapshot_reload_retries_without_publication() {
         if change == "add" {
             let mut peer = Instance::new("peer", "/tmp/peer");
             peer.source_profile = "test".into();
-            peer.view = crate::session::View::Structured;
+            peer.runtime = crate::session::View::Structured;
             durable_rows.push(peer);
         }
         if change == "remove" {
@@ -2169,17 +2167,104 @@ fn diff_admission_fixture() -> (TestEnv, String, tempfile::TempDir) {
         None,
     );
     diff.land_scan(std::time::Duration::from_secs(10));
-    assert!(env
-        .view
-        .diff_view
-        .insert(diff)
-        .get_current_diff()
-        .unwrap()
+    diff.load_selected();
+    diff.land_file(std::time::Duration::from_secs(10));
+    assert!(
+        env.view.diff_view.insert(diff).diff_cache[std::path::Path::new("draft.txt")]
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.old_line_num.is_some() && line.content.trim() == "changed")
+    );
+    (env, id, temporary)
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn an_uncached_selection_lands_through_render_and_poll() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let timeout = Duration::from_secs(10);
+    let retry = Duration::from_millis(1);
+    let markdown = "# Landed heading\n";
+    let (mut env, _id, repo) = diff_admission_fixture();
+    let notes = repo.path().join("notes.md");
+    std::fs::write(&notes, "# Title\n").unwrap();
+    let diff = env.view.diff_view.as_mut().unwrap();
+    diff.refresh_files();
+    diff.land_scan(timeout);
+    std::fs::remove_file(&notes).unwrap();
+    nix::unistd::mkfifo(&notes, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let plain = repo.path().join("plain");
+    std::fs::write(&plain, markdown).unwrap();
+
+    let (shown, render_returned) = thread::scope(|scope| {
+        let (render_done, wait_for_render) = mpsc::channel();
+        let render_deadline = Instant::now() + timeout;
+        let producer = scope.spawn(move || {
+            // Release even if a synchronous read prevents render from returning.
+            let render_returned = wait_for_render
+                .recv_timeout(render_deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+            let deadline = Instant::now() + timeout;
+            let writer = loop {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(nix::libc::O_NONBLOCK)
+                    .open(&notes)
+                {
+                    Err(err)
+                        if err.raw_os_error() == Some(nix::libc::ENXIO)
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(retry);
+                    }
+                    result => break result,
+                }
+            };
+            // Replace the path before the FIFO reader can start its second (Markdown) read.
+            std::fs::rename(&plain, &notes).unwrap();
+            writer
+                .expect("could not open FIFO writer")
+                .write_all(markdown.as_bytes())
+                .unwrap();
+            render_returned
+        });
+
+        env.view
+            .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), None);
+        let shown = render_home_to_string(&mut env.view, 120, 40);
+        let _ = render_done.send(());
+        (shown, producer.join().unwrap())
+    });
+    assert!(
+        render_returned,
+        "render blocked until FIFO release:\n{shown}"
+    );
+    assert!(shown.contains("Loading diff..."), "{shown}");
+    assert!(env.view.diff_view.as_ref().unwrap().loading.is_some());
+
+    let deadline = Instant::now() + timeout;
+    while !env.view.poll_diff() {
+        assert!(Instant::now() < deadline, "the read never landed");
+        thread::sleep(retry);
+    }
+    let diff = env.view.diff_view.as_ref().unwrap();
+    let path = std::path::Path::new("notes.md");
+    assert!(diff.diff_cache[path]
         .hunks
         .iter()
         .flat_map(|hunk| &hunk.lines)
-        .any(|line| line.old_line_num.is_some() && line.content.trim() == "changed"));
-    (env, id, temporary)
+        .any(|line| line.new_line_num.is_some() && line.content == markdown));
+    assert_eq!(diff.file_contents_cache[path].new_content, markdown);
+    let shown = render_home_to_string(&mut env.view, 120, 40);
+    assert!(shown.contains("Landed heading"), "{shown}");
+    assert!(!shown.contains("# Landed heading"), "{shown}");
 }
 
 #[test]

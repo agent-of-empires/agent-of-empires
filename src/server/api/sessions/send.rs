@@ -29,6 +29,8 @@ pub(crate) enum SendKeysError {
     Blocked(crate::session::StartBlocked),
     /// The agent's input box held a person's unsent text for the whole wait.
     InputLineBusy,
+    /// The agent's input box could not be read.
+    InputLineUnreadable,
     /// The agent is showing a dialog of its own, drawn over that input box.
     AgentBlocked,
     /// Claude Code is on a first-run question, where Enter exits it.
@@ -560,6 +562,9 @@ async fn send_terminal_message_inner(
             match waited {
                 crate::tmux::InputLineWait::Cleared => {}
                 crate::tmux::InputLineWait::Busy => return Err(anyhow::Error::new(InputLineBusy)),
+                crate::tmux::InputLineWait::InputUnreadable => {
+                    return Err(anyhow::Error::new(InputLineUnreadable))
+                }
                 crate::tmux::InputLineWait::Blocked(blocker) => return Err(blocker.into()),
                 // The pane went unreadable, so nothing shows it is free of a dialog. Same
                 // refusal the readiness wait gives a pane it cannot reach.
@@ -621,6 +626,8 @@ async fn send_terminal_message_inner(
             SendKeysError::NotRunning
         } else if error.is::<InputLineBusy>() {
             SendKeysError::InputLineBusy
+        } else if error.is::<InputLineUnreadable>() {
+            SendKeysError::InputLineUnreadable
         } else if let Some(blocker) = error.downcast_ref::<TerminalPromptBlocker>() {
             match blocker {
                 TerminalPromptBlocker::DeclaredBlock => SendKeysError::AgentBlocked,
@@ -649,6 +656,10 @@ struct IgnoredSession;
 #[error("The agent's input box holds unsent text")]
 struct InputLineBusy;
 
+#[derive(Debug, thiserror::Error)]
+#[error("The agent's input box could not be read")]
+struct InputLineUnreadable;
+
 /// How long a send waits for a person's draft to clear before refusing.
 const INPUT_LINE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -663,6 +674,10 @@ impl IntoResponse for TerminalSendError {
             SendKeysError::InputLineBusy => crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::InputLineBusy,
                 crate::tmux::InputLine::BUSY_MESSAGE,
+            ),
+            SendKeysError::InputLineUnreadable => crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::InputLineUnreadable,
+                crate::tmux::InputLine::UNREADABLE_MESSAGE,
             ),
             SendKeysError::AgentBlocked => crate::server::api::api_error_with_code_header(
                 crate::daemon::ApiErrorCode::AgentBlocked,
@@ -679,11 +694,10 @@ impl IntoResponse for TerminalSendError {
                 })),
             )
                 .into_response(),
-            SendKeysError::StructuredView => (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "acp_mode_unsupported"})),
-            )
-                .into_response(),
+            SendKeysError::StructuredView => crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::SurfaceUnavailable,
+                "This Session runs in Structured view only and has no terminal, so the message was not sent.",
+            ),
             SendKeysError::Ignored => crate::server::api::api_error(
                 StatusCode::CONFLICT,
                 "ignored",
@@ -1145,6 +1159,17 @@ mod send_output_tests {
         assert_eq!(
             response.headers()[crate::daemon::ERROR_CODE_HEADER],
             "input_line_busy"
+        );
+        let response = TerminalSendError {
+            error: SendKeysError::InputLineUnreadable,
+            typed: false,
+            committed_cursor: None,
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "input_line_unreadable"
         );
 
         let response = TerminalSendError {

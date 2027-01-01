@@ -2400,10 +2400,18 @@ impl<S: BroadcastSink> Supervisor<S> {
             gate = lease.retirement().claim_deferred_gate() => gate,
         });
         let admission = lease.admission();
+        let admit = || {
+            with_durable_row(
+                admission.clone(),
+                session_id.to_owned(),
+                DurableRowAdmission::DeferredLaunch,
+                || Ok(()),
+            )
+        };
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
-            result = admit_durable_launch(admission.as_ref(), session_id) => result?,
+            result = admit() => result?,
         }
         if let Some(Pending::Registration { connection, .. }) = reservation.deferred.as_mut() {
             let attested = tokio::select! {
@@ -2468,10 +2476,15 @@ impl<S: BroadcastSink> Supervisor<S> {
                 },
             )));
         }
+        #[cfg(any(test, debug_assertions))]
+        crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
+            "{session_id}#deferred-install"
+        ))
+        .await;
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
-            result = admit_durable_launch(admission.as_ref(), session_id) => result?,
+            result = admit() => result?,
         }
         self.finish_construction(session_id, reservation).await?;
         Ok(true)
@@ -3913,35 +3926,40 @@ async fn capture_attach_store(
     let journal = journal.ok_or(EstablishmentRefusal::Unconfirmed)?;
     let captured = admission.clone();
     let id = session_id.to_owned();
-    with_durable_row(Some(admission), session_id.to_owned(), false, move || {
-        let validate = || -> anyhow::Result<Option<crate::session::ExecutionBinding>> {
-            let row = captured
-                .store
-                .load()?
-                .into_iter()
-                .find(|row| row.id == id)
-                .ok_or(EstablishmentRefusal::Superseded)?;
-            let scope = captured
-                .native_scope
-                .as_ref()
-                .ok_or(EstablishmentRefusal::Unconfirmed)?;
-            anyhow::ensure!(
-                row.lifecycle_generation == captured.generation
-                    && crate::acp::state::NativeEventContext::capture(
-                        &row,
-                        captured.store.storage(),
-                    )? == scope.context
-                    && scope
-                        .choice
-                        .as_ref()
-                        .is_some_and(|choice| choice.matches(&row)),
-                EstablishmentRefusal::Superseded
-            );
-            journal.certified_attach_store(&row, captured.store.storage(), &owner)
-        };
-        validate()
-            .map_err(|error| AcpError::Spawn(format!("attach store certification: {error:#}")))
-    })
+    with_durable_row(
+        Some(admission),
+        session_id.to_owned(),
+        DurableRowAdmission::Attach,
+        move || {
+            let validate = || -> anyhow::Result<Option<crate::session::ExecutionBinding>> {
+                let row = captured
+                    .store
+                    .load()?
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .ok_or(EstablishmentRefusal::Superseded)?;
+                let scope = captured
+                    .native_scope
+                    .as_ref()
+                    .ok_or(EstablishmentRefusal::Unconfirmed)?;
+                anyhow::ensure!(
+                    row.lifecycle_generation == captured.generation
+                        && crate::acp::state::NativeEventContext::capture(
+                            &row,
+                            captured.store.storage(),
+                        )? == scope.context
+                        && scope
+                            .choice
+                            .as_ref()
+                            .is_some_and(|choice| choice.matches(&row)),
+                    EstablishmentRefusal::Superseded
+                );
+                journal.certified_attach_store(&row, captured.store.storage(), &owner)
+            };
+            validate()
+                .map_err(|error| AcpError::Spawn(format!("attach store certification: {error:#}")))
+        },
+    )
     .await
 }
 
@@ -3959,7 +3977,13 @@ async fn admit_durable_attach(
     admission: Option<&super::LaunchAdmission>,
     session_id: &str,
 ) -> Result<(), SupervisorError> {
-    with_durable_row(admission.cloned(), session_id.to_owned(), false, || Ok(())).await
+    with_durable_row(
+        admission.cloned(),
+        session_id.to_owned(),
+        DurableRowAdmission::Attach,
+        || Ok(()),
+    )
+    .await
 }
 
 /// The blocking producer owns the native birth check, child spawn and publication.
@@ -3968,36 +3992,66 @@ pub async fn with_durable_launch<T: Send + 'static>(
     session_id: String,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
-    with_durable_row(admission, session_id, true, operation).await
+    with_durable_row(
+        admission,
+        session_id,
+        DurableRowAdmission::Launch,
+        operation,
+    )
+    .await
+}
+
+enum DurableRowAdmission {
+    Attach,
+    Launch,
+    DeferredLaunch,
 }
 
 async fn with_durable_row<T: Send + 'static>(
     admission: Option<super::LaunchAdmission>,
     session_id: String,
-    starts_process: bool,
+    mode: DurableRowAdmission,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
     let Some(mut admission) = admission else {
         return operation().map_err(SupervisorError::Acp);
     };
+    let nonblocking = matches!(mode, DurableRowAdmission::DeferredLaunch);
     let namespace = match admission.namespace.take() {
+        Some(namespace) if nonblocking => Some(
+            namespace
+                .try_read_owned()
+                .map_err(|_| SupervisorError::RegistryBusy)?,
+        ),
         Some(namespace) => Some(namespace.read_owned().await),
         None => None,
     };
     tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        let _lock = admission
-            .store
-            .storage()
-            .acquire_instance_lifecycle_lock(&session_id)
-            .map_err(|error| admission_error(error, &session_id))?;
-        let stored = admission
-            .store
-            .load()
-            .map_err(|error| admission_error(error, &session_id))?
-            .into_iter()
-            .find(|row| row.id == session_id);
-        match stored {
+        let storage = admission.store.storage();
+        let _lock = if nonblocking {
+            storage
+                .try_acquire_instance_lifecycle_lock(&session_id)
+                .map_err(|error| admission_error(error, &session_id))?
+                .ok_or(SupervisorError::RegistryBusy)?
+        } else {
+            storage
+                .acquire_instance_lifecycle_lock(&session_id)
+                .map_err(|error| admission_error(error, &session_id))?
+        };
+        let rows = if nonblocking {
+            admission
+                .store
+                .try_load()
+                .map_err(|error| admission_error(error, &session_id))?
+                .ok_or(SupervisorError::RegistryBusy)?
+        } else {
+            admission
+                .store
+                .load()
+                .map_err(|error| admission_error(error, &session_id))?
+        };
+        match rows.into_iter().find(|row| row.id == session_id) {
             None => Err(SupervisorError::SessionGone(session_id)),
             Some(row) => {
                 row.ensure_startable().map_err(SupervisorError::Blocked)?;
@@ -4030,7 +4084,7 @@ async fn with_durable_row<T: Send + 'static>(
                         return Err(SupervisorError::spawn_cancelled(session_id));
                     }
                 }
-                if starts_process {
+                if !matches!(mode, DurableRowAdmission::Attach) {
                     crate::session::config::enforce_sandbox(row.is_sandboxed())
                         .map_err(|error| admission_error(error, &session_id))?;
                 }
@@ -5621,7 +5675,7 @@ pub(super) mod tests {
         let mut row =
             crate::session::Instance::new("stalled-handshake", project.path().to_str().unwrap());
         row.id = "stalled-handshake".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.resume_intent = crate::session::ResumeIntent::Use(uuid::Uuid::new_v4().to_string());
         let storage = crate::session::Storage::new_unwatched(&row.source_profile)?;
         storage.update(|rows, _| {
@@ -5963,7 +6017,7 @@ time.sleep(60)
         let mut row = crate::session::Instance::new(id, "/tmp");
         row.id = id.into();
         row.tool = tool.into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.sandbox_info = Some(sandbox_info());
         row.sandbox_store_generation =
             crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
@@ -6563,7 +6617,7 @@ time.sleep(60)
         );
         let mut inst = crate::session::Instance::new("s-archived", "/tmp");
         inst.id = "s-archived".into();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.acp_session_id = Some("native-archived-handshake".into());
         inst.resume_intent = crate::session::ResumeIntent::Use("native-archived-handshake".into());
         let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
@@ -9324,7 +9378,7 @@ time.sleep(60)
             crate::session::Instance::new("setup-retry", project.path().to_str().unwrap());
         row.id = "setup-retry".into();
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.tool = "zeta".into();
         row.agent_name = Some("zeta".into());
         row.acp_session_id = Some("retained-after-install".into());

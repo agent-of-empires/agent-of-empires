@@ -163,7 +163,7 @@ fn check_selection(row: &Instance, body: &SetSessionIdBody) -> Result<()> {
         row.title == body.expected_title
             && row.created_at.to_rfc3339() == body.expected_created_at
             && row.lifecycle_generation == body.expected_generation
-            && row.view == body.expected_view,
+            && row.runtime == body.expected_view,
         crate::session::LifecycleReservationError::Superseded
     );
     Ok(())
@@ -194,7 +194,7 @@ pub(crate) async fn set_session_id_for_test(
                 expected_title: row.title,
                 expected_created_at: row.created_at.to_rfc3339(),
                 expected_generation: row.lifecycle_generation,
-                expected_view: row.view,
+                expected_view: row.runtime,
                 session_id,
                 store,
             },
@@ -496,7 +496,7 @@ mod session_mutation_tests {
                     expected_title: row.title.clone(),
                     expected_created_at: row.created_at.to_rfc3339(),
                     expected_generation: row.lifecycle_generation,
-                    expected_view: row.view,
+                    expected_view: row.runtime,
                     session_id: if store.is_some() {
                         SID_B.into()
                     } else {
@@ -553,7 +553,7 @@ mod session_mutation_tests {
                     expected_title: row.title.clone(),
                     expected_created_at: row.created_at.to_rfc3339(),
                     expected_generation: row.lifecycle_generation,
-                    expected_view: row.view,
+                    expected_view: row.runtime,
                     session_id: String::new(),
                     store: None,
                 }),
@@ -605,7 +605,7 @@ mod session_mutation_tests {
             expected_title: row.title.clone(),
             expected_created_at: row.created_at.to_rfc3339(),
             expected_generation: 1,
-            expected_view: row.view,
+            expected_view: row.runtime,
             session_id: String::new(),
             store: None,
         };
@@ -666,7 +666,7 @@ mod session_mutation_tests {
         let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
         let profile = "repair-unborn-handoff";
         let mut row = Instance::new("handoff", temp.path().to_str().unwrap());
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.source_profile = profile.into();
         row.lifecycle_generation = 1;
         row.terminal_scopes = Some(Vec::new());
@@ -698,6 +698,7 @@ mod session_mutation_tests {
             launch_started: false,
             launch: None,
             selector_ended: false,
+            preserve_native_history: false,
         }));
         storage
             .update(|rows, _| {
@@ -745,7 +746,7 @@ mod session_mutation_tests {
                 .update(|rows, _| {
                     let row = &mut rows[0];
                     let conversation = serde_json::to_value(row.conversation_state())?;
-                    row.view = crate::session::View::Terminal;
+                    row.runtime = crate::session::View::Terminal;
                     let handoff = row.terminal_handoff.as_mut().unwrap();
                     handoff.stage = stage;
                     handoff.launch = Some(serde_json::from_value(serde_json::json!({
@@ -843,7 +844,7 @@ mod session_mutation_tests {
         let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
 
         let mut inst = Instance::new("acp_session", "/tmp/x");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let (storage, id) = seed("acp-reject", inst);
 
         let _err = set_session_id(
