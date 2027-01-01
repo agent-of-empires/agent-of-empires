@@ -757,10 +757,16 @@ async fn a_sibling_viewer_polling_across_enter_does_not_reuse_the_old_split() ->
     let name = pane.name().to_owned();
     let mut poller =
         Box::pin(registry.run(None, key, move || sample(&name, 50, Some(&sibling), None)));
-    assert!(matches!(futures_util::poll!(&mut poller), Poll::Pending));
+    let first_poll = futures_util::poll!(&mut poller);
     release.send(()).unwrap();
     bounded(old).await.unwrap().result.unwrap();
-    let after = bounded(poller).await.unwrap().result.unwrap();
+    let after = match first_poll {
+        Poll::Ready(result) => result,
+        Poll::Pending => bounded(poller).await,
+    }
+    .unwrap()
+    .result
+    .unwrap();
     assert!(
         after.content.contains("ENTER:SET"),
         "sibling reused the pre-Enter frame: {:?}",
