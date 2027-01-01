@@ -182,7 +182,6 @@ impl Item {
     }
 }
 
-#[cfg(not(test))]
 fn read_failed(error: DaemonClientError) -> String {
     tracing::warn!(target: "tui.settings", error = %error, "suggestion settings read failed");
     match error {
@@ -194,7 +193,6 @@ fn read_failed(error: DaemonClientError) -> String {
     }
 }
 
-#[cfg(not(test))]
 async fn execute(request: &Request) -> Response {
     let unreachable = |error: &dyn std::fmt::Display| {
         tracing::warn!(target: "tui.settings", error = %error, "no daemon for suggestion settings");
@@ -207,13 +205,18 @@ async fn execute(request: &Request) -> Response {
         Ok(located) => located,
         Err(error) => return unreachable(&error),
     };
-    let client = match located.daemon_client() {
+    let base_url = located.base_url.clone();
+    let auth = match crate::acp::client::HttpClient::new(located) {
+        Ok(auth) => auth,
+        Err(error) => return unreachable(&error),
+    };
+    let client = match auth.single_attempt_daemon_client().await {
         Ok(client) => client,
         Err(error) => return unreachable(&error),
     };
     execute_at(
         request,
-        &located.base_url,
+        &base_url,
         async {
             match &request.change {
                 Some(Change::Prefs(body)) => client.set_suggestion_prefs(body).await.map(|()| true),
@@ -1068,6 +1071,80 @@ mod tests {
     use std::time::{Duration, Instant};
 
     type Sent = Receiver<(Option<String>, Option<Change>)>;
+
+    #[derive(serde::Deserialize)]
+    struct SettingsRead {
+        expected_profile: String,
+    }
+
+    fn authenticated_settings_routes(
+        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> axum::Router {
+        use axum::{
+            extract::{Query, State},
+            http::StatusCode,
+            routing::{get, patch},
+            Json,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        axum::Router::new()
+            .route("/api/suggestions", get(|State(writes): State<Arc<AtomicUsize>>, Query(read): Query<SettingsRead>| async move {
+                if read.expected_profile != "work" {
+                    return Err(StatusCode::CONFLICT);
+                }
+                Ok(Json(json!({"profile": "work", "providers": [], "items": [],
+                    "prefs": {"homepage": writes.load(Ordering::SeqCst) == 0}})))
+            }))
+            .route("/api/suggestions/prefs", patch(|State(writes): State<Arc<AtomicUsize>>, Json(body): Json<Value>| async move {
+                if body != json!({"expected_profile": "work", "homepage": false}) {
+                    return StatusCode::BAD_REQUEST;
+                }
+                writes.fetch_add(1, Ordering::SeqCst);
+                StatusCode::SERVICE_UNAVAILABLE
+            }))
+            .with_state(writes)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn passphrase_settings_reads_and_submits_an_uncertain_write_once() {
+        use crate::acp::client::passphrase_session::test_daemon::{TestDaemon, PASSPHRASE};
+        use crate::session::test_support::EnvGuard;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let fixture = TestDaemon::start_with_authenticated_routes(
+            PASSPHRASE,
+            authenticated_settings_routes(writes.clone()),
+        )
+        .await;
+        let selected = fixture.endpoint.base_url.as_str();
+        let _env = EnvGuard::set(&[("AOE_DAEMON_URL", selected), ("AOE_DAEMON_TOKEN", "")]);
+        let mut request = Request {
+            profile: "work".into(),
+            daemon: None,
+            change: None,
+        };
+        let initial = execute(&request).await.result.unwrap().unwrap();
+        assert_eq!(initial.daemon.as_deref(), Some(selected));
+        assert!(initial.prefs.homepage);
+
+        request.daemon = initial.daemon;
+        request.change = Some(Change::Prefs(
+            json!({"expected_profile": "work", "homepage": false}),
+        ));
+        let response = execute(&request).await;
+        assert_eq!(response.outcome, WriteOutcome::Uncertain);
+        assert!(!response.result.unwrap().unwrap().prefs.homepage);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.logins(), 1);
+    }
 
     /// A loaded pane whose Daemon records each request and refuses it.
     fn pane() -> (SuggestionsSettings, Sent) {

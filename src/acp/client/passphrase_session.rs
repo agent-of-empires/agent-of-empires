@@ -625,9 +625,10 @@ mod tests {
 pub mod test_daemon {
     use std::sync::{Arc, Mutex};
 
-    use axum::extract::State;
+    use axum::extract::{Request, State};
     use axum::http::{HeaderMap, StatusCode};
-    use axum::response::IntoResponse;
+    use axum::middleware::{self, Next};
+    use axum::response::{IntoResponse, Response};
     use axum::routing::{get, post};
     use axum::{Json, Router};
 
@@ -652,13 +653,27 @@ pub mod test_daemon {
 
     impl TestDaemon {
         pub async fn start(passphrase: &str) -> Self {
+            Self::start_with_authenticated_routes(passphrase, Router::new()).await
+        }
+
+        pub async fn start_with_authenticated_routes(passphrase: &str, routes: Router) -> Self {
             let inner = Arc::new(Mutex::new(Inner::default()));
+            // Axum's route_layer requires at least one route.
+            let routes = if routes.has_routes() {
+                routes.route_layer(middleware::from_fn_with_state(
+                    inner.clone(),
+                    require_session,
+                ))
+            } else {
+                routes
+            };
             let router = Router::new()
                 .route("/api/login", post(login))
                 .route("/api/sessions", get(list))
                 .route("/api/runtime", get(profile_metadata))
                 .route("/api/profiles", get(profile_metadata))
-                .with_state(inner.clone());
+                .with_state(inner.clone())
+                .merge(routes);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -717,26 +732,32 @@ pub mod test_daemon {
         (StatusCode::NO_CONTENT, headers)
     }
 
+    fn has_valid_session(inner: &Mutex<Inner>, headers: &HeaderMap) -> bool {
+        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        let inner = inner.lock().unwrap();
+        inner.valid.as_ref().is_some_and(|(cookie, binding)| {
+            header("cookie") == Some(cookie.as_str())
+                && header("x-aoe-device-binding") == Some(binding.as_str())
+        })
+    }
+
+    async fn require_session(
+        State(inner): State<Arc<Mutex<Inner>>>,
+        request: Request,
+        next: Next,
+    ) -> Response {
+        if !has_valid_session(&inner, request.headers()) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        next.run(request).await
+    }
+
     async fn profile_metadata(
         State(inner): State<Arc<Mutex<Inner>>>,
         uri: axum::http::Uri,
         headers: HeaderMap,
     ) -> impl IntoResponse {
-        let header = |name: &str| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        };
-        let authorized = match (
-            &inner.lock().unwrap().valid,
-            header("cookie"),
-            header("x-aoe-device-binding"),
-        ) {
-            (Some((c, b)), Some(cookie), Some(binding)) => *c == cookie && *b == binding,
-            _ => false,
-        };
-        if !authorized {
+        if !has_valid_session(&inner, &headers) {
             return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({})));
         }
         let body = if uri.path() == "/api/profiles" {
