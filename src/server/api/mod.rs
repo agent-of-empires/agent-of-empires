@@ -383,6 +383,23 @@ pub(crate) fn text_error_with_code_header(
     response
 }
 
+pub(crate) fn set_managed_resume_cause(
+    response: &mut axum::response::Response,
+    cause: crate::daemon::ManagedResumeCause,
+) {
+    use axum::http::HeaderValue;
+    response.headers_mut().insert(
+        crate::daemon::MANAGED_RESUME_CAUSE_HEADER,
+        HeaderValue::from_static(cause.as_str()),
+    );
+    if let crate::daemon::ManagedResumeCause::UnsupportedManagedArguments(Some(selector)) = cause {
+        response.headers_mut().insert(
+            crate::daemon::MANAGED_RESUME_ARGUMENT_HEADER,
+            HeaderValue::from_static(selector),
+        );
+    }
+}
+
 fn insert_code_header(response: &mut axum::response::Response, code: crate::daemon::ApiErrorCode) {
     let (name, value) = code.header()[0];
     if let Ok(value) = axum::http::HeaderValue::from_str(value) {

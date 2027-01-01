@@ -535,7 +535,7 @@ impl Instance {
                 true
             };
             if is_new {
-                let session = tmux::Session::from_name(session.name());
+                let session = tmux::Session::for_container_terminal(&session);
                 session.create_with_size_env_and_container_env(
                     &self.project_path,
                     Some(&cmd),

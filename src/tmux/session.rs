@@ -21,6 +21,7 @@ use crate::util::truncate_id;
 
 pub struct Session {
     name: String,
+    kind: crate::tmux::SessionKind,
 }
 
 struct NativeSwitchClient {
@@ -467,6 +468,7 @@ impl Session {
     pub fn new(id: &str, title: &str) -> Result<Self> {
         Ok(Self {
             name: Self::resolve_name(id, title),
+            kind: crate::tmux::SessionKind::Agent,
         })
     }
 
@@ -474,6 +476,15 @@ impl Session {
     pub fn from_name(name: &str) -> Self {
         Self {
             name: name.to_string(),
+            kind: crate::tmux::SessionKind::Agent,
+        }
+    }
+
+    /// Reuse the protected pane launch path for a typed paired container terminal.
+    pub(crate) fn for_container_terminal(session: &super::ContainerTerminalSession) -> Self {
+        Self {
+            name: session.name().to_owned(),
+            kind: crate::tmux::SessionKind::ContainerTerminal,
         }
     }
 
@@ -717,7 +728,7 @@ impl Session {
             ],
         );
         append_session_setup_args(&mut args, &target, &config, None);
-        crate::tmux::append_session_kind_args(&mut args, &target, crate::tmux::SessionKind::Agent);
+        crate::tmux::append_session_kind_args(&mut args, &target, self.kind);
         if let Some(source) = extra_env.iter().find_map(|mutation| match mutation {
             PaneEnvMutation::Set { key, value } if key == crate::hooks::SESSION_SOURCE_ENV => {
                 uuid::Uuid::parse_str(value).ok().map(|_| value)
@@ -4714,6 +4725,21 @@ mod tests {
             .create_with_size(&dir, Some("sleep 30"), None, "default")
             .expect("create the paired terminal");
 
+        let container = crate::tmux::ContainerTerminalSession::new(&id, title)
+            .expect("container paired terminal");
+        let _container_guard = TmuxTestSession::from_name(container.name());
+        Session::for_container_terminal(&container)
+            .create_with_size_env_and_container_env(
+                &dir,
+                Some("sleep 30"),
+                None,
+                "default",
+                &[],
+                &[],
+                None,
+            )
+            .expect("create the container paired terminal through the protected launch path");
+
         let tool = crate::tmux::ToolSession::new(&id, title, "lazygit");
         let _tool_guard = TmuxTestSession::from_name(tool.session_name());
         tool.create_with_size(&dir, "sleep 30", None, "default", &id, "lazygit")
@@ -4727,6 +4753,10 @@ mod tests {
         assert_eq!(
             scan.get(terminal.name()).and_then(|s| s.kind),
             Some(crate::tmux::SessionKind::Terminal),
+        );
+        assert_eq!(
+            scan.get(container.name()).and_then(|s| s.kind),
+            Some(crate::tmux::SessionKind::ContainerTerminal),
         );
         assert_eq!(
             scan.get(tool.session_name()).and_then(|s| s.kind),
@@ -6077,9 +6107,7 @@ mod tests {
 
         wait_for_pane_command(&agent_pane, "sleep");
 
-        let session = Session {
-            name: session_name.clone(),
-        };
+        let session = Session::from_name(&session_name);
 
         // With no window 0, a `:0.0` target resolves to the active window --
         // the shell opened above -- so `capture_pane` reads the wrong pane or,

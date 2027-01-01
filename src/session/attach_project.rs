@@ -2223,7 +2223,7 @@ pub fn resume_after_conversion(
                         None,
                         false,
                         super::ResumeLaunchOptions {
-                            resume_policy: super::ResumeAttemptPolicy::HonorAutoResumeSetting,
+                            resume_policy: super::ResumeAttemptPolicy::Automatic,
                             restart: true,
                             discard_sandbox_container: false,
                             conversation_carry: None,

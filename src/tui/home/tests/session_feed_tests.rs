@@ -1137,8 +1137,6 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
                 revision: 3
             },
             outcome: RestartOutcome {
-                prior_session_id: None,
-                resume_command: None,
                 lifecycle_generation: 5,
                 profile: receipt_profile.into(),
                 target: Some(TerminalTarget {
@@ -2169,17 +2167,104 @@ fn diff_admission_fixture() -> (TestEnv, String, tempfile::TempDir) {
         None,
     );
     diff.land_scan(std::time::Duration::from_secs(10));
-    assert!(env
-        .view
-        .diff_view
-        .insert(diff)
-        .get_current_diff()
-        .unwrap()
+    diff.load_selected();
+    diff.land_file(std::time::Duration::from_secs(10));
+    assert!(
+        env.view.diff_view.insert(diff).diff_cache[std::path::Path::new("draft.txt")]
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.old_line_num.is_some() && line.content.trim() == "changed")
+    );
+    (env, id, temporary)
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn an_uncached_selection_lands_through_render_and_poll() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let timeout = Duration::from_secs(10);
+    let retry = Duration::from_millis(1);
+    let markdown = "# Landed heading\n";
+    let (mut env, _id, repo) = diff_admission_fixture();
+    let notes = repo.path().join("notes.md");
+    std::fs::write(&notes, "# Title\n").unwrap();
+    let diff = env.view.diff_view.as_mut().unwrap();
+    diff.refresh_files();
+    diff.land_scan(timeout);
+    std::fs::remove_file(&notes).unwrap();
+    nix::unistd::mkfifo(&notes, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let plain = repo.path().join("plain");
+    std::fs::write(&plain, markdown).unwrap();
+
+    let (shown, render_returned) = thread::scope(|scope| {
+        let (render_done, wait_for_render) = mpsc::channel();
+        let render_deadline = Instant::now() + timeout;
+        let producer = scope.spawn(move || {
+            // Release even if a synchronous read prevents render from returning.
+            let render_returned = wait_for_render
+                .recv_timeout(render_deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+            let deadline = Instant::now() + timeout;
+            let writer = loop {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(nix::libc::O_NONBLOCK)
+                    .open(&notes)
+                {
+                    Err(err)
+                        if err.raw_os_error() == Some(nix::libc::ENXIO)
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(retry);
+                    }
+                    result => break result,
+                }
+            };
+            // Replace the path before the FIFO reader can start its second (Markdown) read.
+            std::fs::rename(&plain, &notes).unwrap();
+            writer
+                .expect("could not open FIFO writer")
+                .write_all(markdown.as_bytes())
+                .unwrap();
+            render_returned
+        });
+
+        env.view
+            .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), None);
+        let shown = render_home_to_string(&mut env.view, 120, 40);
+        _ = render_done.send(());
+        (shown, producer.join().unwrap())
+    });
+    assert!(
+        render_returned,
+        "render blocked until FIFO release:\n{shown}"
+    );
+    assert!(shown.contains("Loading diff..."), "{shown}");
+    assert!(env.view.diff_view.as_ref().unwrap().loading.is_some());
+
+    let deadline = Instant::now() + timeout;
+    while !env.view.poll_diff() {
+        assert!(Instant::now() < deadline, "the read never landed");
+        thread::sleep(retry);
+    }
+    let diff = env.view.diff_view.as_ref().unwrap();
+    let path = std::path::Path::new("notes.md");
+    assert!(diff.diff_cache[path]
         .hunks
         .iter()
         .flat_map(|hunk| &hunk.lines)
-        .any(|line| line.old_line_num.is_some() && line.content.trim() == "changed"));
-    (env, id, temporary)
+        .any(|line| line.new_line_num.is_some() && line.content == markdown));
+    assert_eq!(diff.file_contents_cache[path].new_content, markdown);
+    let shown = render_home_to_string(&mut env.view, 120, 40);
+    assert!(shown.contains("Landed heading"), "{shown}");
+    assert!(!shown.contains("# Landed heading"), "{shown}");
 }
 
 #[test]

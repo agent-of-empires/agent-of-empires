@@ -279,13 +279,18 @@ impl ManagedClient {
             .any(|row| row.id == self.id));
     }
 
-    /// Preserve the real checkpoint before a deliberate SDK-only shutdown stimulus.
-    pub(crate) async fn prepare_for_sdk_shutdown(&self) -> anyhow::Result<()> {
+    /// Preserve the original checkpoint before a test interrupts its owner.
+    pub(crate) async fn prepare_retirement_checkpoint(&self) -> anyhow::Result<()> {
         let _operation = self.retirement.operation.lock().await;
         anyhow::ensure!(
             self.retirement.prepare().await?.is_some(),
-            "SDK-only shutdown requires its still-owned checkpoint"
+            "retirement requires its still-owned checkpoint"
         );
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_for_sdk_shutdown(&self) -> anyhow::Result<()> {
+        self.prepare_retirement_checkpoint().await?;
         self.lease.cancellation().cancel();
         Ok(())
     }

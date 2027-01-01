@@ -1046,12 +1046,20 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
         (false, false, "omp_transcript_binding_required"),
         (false, true, "omp_transcript_binding_required"),
         (true, false, "omp_transcript_binding_required"),
+        (false, true, "previous_probe_failed"),
+        (false, true, "previous_probe_failed_in_sandbox_transcript"),
+        (true, false, "automatic_resume_disabled"),
         (false, false, "secret-token"),
     ] {
         let expected = match cause {
             "wrapper_contract_required" => ManagedResumeCause::WrapperContractRequired,
             "pi_transcript_binding_required" => ManagedResumeCause::PiTranscriptBindingRequired,
             "omp_transcript_binding_required" => ManagedResumeCause::OmpTranscriptBindingRequired,
+            "previous_probe_failed" => ManagedResumeCause::PreviousProbeFailed,
+            "previous_probe_failed_in_sandbox_transcript" => {
+                ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
+            }
+            "automatic_resume_disabled" => ManagedResumeCause::AutomaticResumeDisabled,
             _ => ManagedResumeCause::ExecutionContextUnattested,
         };
         let handler = move |req: Request<Incoming>| async move {
@@ -1102,6 +1110,14 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
             assert_eq!(message, expected.message());
             assert!(!format!("{error:?}").contains("secret"));
             assert!(!message.contains("secret"), "{message}");
+            if expected == ManagedResumeCause::PreviousProbeFailedInSandboxTranscript {
+                assert!(
+                    message.contains("set-session-id <session> \"\""),
+                    "{message}"
+                );
+                assert!(!message.contains("<native-id>"), "{message}");
+                assert!(!message.contains("--store"), "{message}");
+            }
             if expected == ManagedResumeCause::WrapperContractRequired {
                 assert!(message.contains("session.agent_execution_as"), "{message}");
                 assert!(message.contains("session.agent_config_dir"), "{message}");

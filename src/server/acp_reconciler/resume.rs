@@ -1888,6 +1888,7 @@ while True:
                 let owner = live.state.acp_supervisor.current_native_availability(&id)
                     .await.unwrap().owner.unwrap();
                 let paused = live.client.pause_drain().await;
+                live.client.prepare_retirement_checkpoint().await.unwrap();
                 let guard = crate::process::test_support::RunnerProcessGuard::capture(owner.pid, owner.birth_fingerprint).unwrap();
                 guard.kill().expect("retire only this fixture's captured private Native owner");
                 tokio::time::timeout(Duration::from_secs(10), async {
@@ -1947,6 +1948,7 @@ while True:
                 let owner = live.state.acp_supervisor.current_native_availability(&id)
                     .await.unwrap().owner.unwrap();
                 let paused = live.client.pause_drain().await;
+                live.client.prepare_retirement_checkpoint().await.unwrap();
                 let guard = crate::process::test_support::RunnerProcessGuard::capture(owner.pid, owner.birth_fingerprint).unwrap();
                 guard.kill().expect("retire only this fixture's captured private Native owner");
                 tokio::time::timeout(Duration::from_secs(10), async {
