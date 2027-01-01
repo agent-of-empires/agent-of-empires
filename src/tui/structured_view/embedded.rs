@@ -196,7 +196,7 @@ impl RetainedView {
             }
             .await
             .map_err(|error: crate::acp::client::HttpError| error.to_string());
-            let _ = tx.send(read);
+            _ = tx.send(read);
         }));
         false
     }
@@ -995,7 +995,9 @@ mod retained_tests {
             assert!(!painted.contains(original.to_str().unwrap()), "{painted}");
         }
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "fixture server failed: {error}");
+        }
     }
 
     #[test]
@@ -1620,7 +1622,9 @@ mod retained_tests {
                 assert!(!painted.contains(marker));
             }
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "fixture server failed: {error}");
+            }
         }
     }
 
@@ -1768,7 +1772,9 @@ mod retained_tests {
                 .collect();
             assert!(painted.contains(expected));
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "fixture server failed: {error}");
+            }
         }
     }
 
@@ -1903,7 +1909,9 @@ mod retained_tests {
             axum::serve(listener, replacement_app).await.unwrap();
         });
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "fixture server failed: {error}");
+        }
         state.acp_event_store.delete_session(&id);
         for seq in 1..=2 {
             state
@@ -2006,7 +2014,12 @@ mod retained_tests {
             .contains("BACKFILLED"));
         assert_eq!(full_reads.load(Ordering::SeqCst), previous_reads + 1);
         replacement.abort();
-        let _ = replacement.await;
+        if let Err(error) = replacement.await {
+            assert!(
+                error.is_cancelled(),
+                "replacement fixture server failed: {error}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2086,6 +2099,8 @@ mod retained_tests {
         assert!(failed.message.contains("503"), "{}", failed.message);
         assert!(prepared_text(&mut failed, 60).lines.is_empty());
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "fixture server failed: {error}");
+        }
     }
 }

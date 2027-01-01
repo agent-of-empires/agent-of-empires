@@ -145,7 +145,7 @@ fn run_dismiss_request(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let source = source.clone();
     tokio::spawn(async move {
-        let _ = tx.send(source.dismiss(&digest).await);
+        _ = tx.send(source.dismiss(&digest).await);
     });
     rx
 }
@@ -160,7 +160,7 @@ fn run_pull_request(
     let source = source.clone();
     tokio::spawn(async move {
         let answer = source.run(&image, request, flight).await;
-        let _ = tx.send(answer);
+        _ = tx.send(answer);
     });
     rx
 }
@@ -332,11 +332,11 @@ impl Drop for IgnoreSignalsGuard {
 
         if let Some(prev) = self.prev_sigint.take() {
             // SAFETY: restoring a saved disposition only mutates process-wide signal state.
-            let _ = unsafe { sigaction(Signal::SIGINT, &prev) };
+            _ = unsafe { sigaction(Signal::SIGINT, &prev) };
         }
         if let Some(prev) = self.prev_sigquit.take() {
             // SAFETY: see above.
-            let _ = unsafe { sigaction(Signal::SIGQUIT, &prev) };
+            _ = unsafe { sigaction(Signal::SIGQUIT, &prev) };
         }
     }
 }
@@ -623,7 +623,7 @@ impl App {
             .name("aoe-tool-detection".into())
             .spawn(move || {
                 let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
-                let _ = tx.send(DetectedTools { tools });
+                _ = tx.send(DetectedTools { tools });
             }) {
             Ok(thread) => {
                 self.tool_detection = Some(ToolDetection {
@@ -1295,9 +1295,7 @@ impl App {
                                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                                     )
                                 {
-                                    if let Some(view) = self.home.structured_preview.as_mut() {
-                                        let _ = view.handle_event(Event::Mouse(mouse)).await;
-                                    }
+                                    self.route_structured_event(Event::Mouse(mouse)).await;
                                     if !self.needs_redraw {
                                         self.draw(terminal)?;
                                     }
@@ -1328,9 +1326,7 @@ impl App {
                                     )
                                     && !mouse.modifiers.contains(KeyModifiers::SHIFT)
                                 {
-                                    if let Some(view) = self.home.structured_preview.as_mut() {
-                                        let _ = view.handle_event(Event::Mouse(mouse)).await;
-                                    }
+                                    self.route_structured_event(Event::Mouse(mouse)).await;
                                     if !self.needs_redraw {
                                         self.draw(terminal)?;
                                     }
@@ -1559,7 +1555,7 @@ impl App {
                                     self.open_structured_view(&session_id).await?;
                                 }
                                 if let Some(session_id) = self.pending_view_switch.take() {
-                                    self.perform_view_switch(&session_id, terminal).await;
+                                    self.perform_view_switch(&session_id, terminal).await?;
                                 }
                                 if let Some(session_id) = self.pending_smart_rename.take() {
                                     self.perform_smart_rename(&session_id);
@@ -2020,7 +2016,7 @@ impl App {
                     }
                 }
             }
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
     }
 
@@ -2371,7 +2367,7 @@ impl App {
         let handle = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
             let result = handle.block_on(perform_update(&method, &version, None));
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
     }
 
@@ -2456,7 +2452,7 @@ impl App {
                 let result = handle.block_on(crate::update::install::perform_update(
                     &method, &version, None,
                 ));
-                let _ = tx.send(result);
+                _ = tx.send(result);
             });
         }
         Ok(())
@@ -2722,25 +2718,7 @@ impl App {
             .is_some_and(|v| v.is_active())
         {
             self.pull.other_key(done_drawn);
-            let result = self
-                .home
-                .structured_preview
-                .as_mut()
-                .expect("checked is_some above")
-                .handle_event(crossterm::event::Event::Key(key))
-                .await;
-            match result {
-                Ok(true) => {
-                    if let Some(v) = self.home.structured_preview.as_mut() {
-                        v.deactivate();
-                    }
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    self.close_embedded_structured();
-                    self.set_status(format!("structured view: {e}"));
-                }
-            }
+            self.route_structured_event(Event::Key(key)).await;
             return Ok(());
         }
         // Enter returned while the mount it asked for connects: Home would read
@@ -2847,7 +2825,7 @@ impl App {
 
         // Drained after the key: `execute_action` may have just stashed them.
         if let Some(session_id) = self.pending_view_switch.take() {
-            self.perform_view_switch(&session_id, terminal).await;
+            self.perform_view_switch(&session_id, terminal).await?;
         }
 
         if let Some(session_id) = self.pending_structured_view_open.take() {
@@ -2877,17 +2855,21 @@ impl App {
     }
 
     /// Switch views against the located runtime without changing daemon exposure.
-    async fn perform_view_switch(&mut self, session_id: &str, terminal: &mut Terminal<TuiBackend>) {
+    async fn perform_view_switch(
+        &mut self,
+        session_id: &str,
+        terminal: &mut Terminal<TuiBackend>,
+    ) -> Result<()> {
         use crate::acp::client::{locate_daemon, HttpClient};
 
         let Some(inst) = self.home.get_instance(session_id) else {
-            return;
+            return Ok(());
         };
         let to_structured = !inst.is_structured();
         let title = inst.title.clone();
 
         self.set_status("Connecting to the daemon…");
-        let _ = self.draw(terminal);
+        self.draw(terminal)?;
         let endpoint = match locate_daemon().await {
             Ok(endpoint) => endpoint,
             Err(e) => {
@@ -2899,14 +2881,14 @@ impl App {
                     .unwrap_or("unknown error")
                     .to_string();
                 self.set_status(format!("view switch failed: {first}"));
-                return;
+                return Ok(());
             }
         };
         let http = match HttpClient::new(endpoint) {
             Ok(h) => h,
             Err(e) => {
                 self.set_status(format!("view switch failed: {e}"));
-                return;
+                return Ok(());
             }
         };
         let result = if to_structured {
@@ -2919,6 +2901,7 @@ impl App {
             Ok(()) => format!("\"{title}\" switched to the terminal view"),
             Err(e) => format!("view switch failed: {e}"),
         });
+        Ok(())
     }
 
     /// Enter the structured view against the located runtime.
@@ -2983,6 +2966,20 @@ impl App {
         self.home.exit_live_send_if_active();
         if let Some(v) = self.home.structured_preview.as_mut() {
             v.activate();
+        }
+    }
+
+    async fn route_structured_event(&mut self, event: Event) {
+        let Some(view) = &mut self.home.structured_preview else {
+            return;
+        };
+        match view.handle_event(event).await {
+            Ok(true) => view.deactivate(),
+            Ok(false) => {}
+            Err(error) => {
+                self.close_embedded_structured();
+                self.set_status(format!("structured view: {error}"));
+            }
         }
     }
 
@@ -3318,7 +3315,7 @@ impl App {
                 }
                 _ = tx.closed() => return,
             };
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
         self.structured_mount = Some((session_id.to_owned(), rx));
     }
@@ -3583,7 +3580,7 @@ impl App {
         let (result, receiver) = tokio::sync::oneshot::channel();
         self.dashboard_launch = Some(receiver);
         tokio::spawn(async move {
-            let _ = result.send(request.run(profile, epoch).await);
+            _ = result.send(request.run(profile, epoch).await);
         });
     }
 
@@ -3728,7 +3725,7 @@ impl App {
                     tracing::warn!(target: "tui.home", %error, "daemon restart failed");
                     format!("{error:#}")
                 });
-            let _ = done.send(restarted);
+            _ = done.send(restarted);
         });
         self.home.set_offline_attention(
             crate::tui::dialogs::DaemonAttention::Restarting,
@@ -3807,7 +3804,7 @@ impl App {
                 tracing::warn!(target: "tui.home", %error, "dashboard stop failed");
                 "Stop did not complete. Inspect `aoe serve --status` before reconnecting or retrying.".to_owned()
             });
-            let _ = result.send(stopped);
+            _ = result.send(stopped);
         });
     }
 
@@ -4517,7 +4514,7 @@ mod tests {
                     .append(true)
                     .open(&failure)
                 {
-                    let _ = writeln!(output, "panic: {info}");
+                    _ = writeln!(output, "panic: {info}");
                 }
             }));
             let _home = crate::session::test_support::isolate_app_dir_at(&directory.join("home"));
@@ -4880,7 +4877,7 @@ mod tests {
             "typed while pending"
         );
         server.abort();
-        let _ = server.await;
+        _ = server.await;
     }
 
     #[cfg(unix)]
@@ -6753,7 +6750,8 @@ mod tests {
         answer: impl Into<PullAnswer>,
     ) -> bool {
         let (request, _, tx) = sent.lock().unwrap().remove(index);
-        let _ = tx.send(answer.into());
+        tx.send(answer.into())
+            .expect("pull answer receiver is live");
         assert_eq!(app.pull_rx.as_ref().map(|(r, _)| *r), Some(request));
         app.poll_pull()
     }
@@ -6782,10 +6780,11 @@ mod tests {
         });
         let answer = |app: &mut App, report: PullReport, flight: Option<u64>| {
             let (_, _, tx) = sent.lock().unwrap().remove(0);
-            let _ = tx.send(PullAnswer {
+            tx.send(PullAnswer {
                 flight,
                 ..report.into()
-            });
+            })
+            .expect("pull answer receiver is live");
             app.poll_pull()
         };
         let requests = || {
@@ -7892,7 +7891,9 @@ mod tests {
         assert!(app.home.retained_reader_focused());
         assert_eq!(app.home.retained_scroll_offset, 7);
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "fixture server failed: {error}");
+        }
     }
 
     /// A failed replacement must not consume the previous view's draft.
@@ -8472,9 +8473,9 @@ mod tests {
         impl Drop for ChildGuard {
             fn drop(&mut self) {
                 if matches!(self.0.try_wait(), Ok(None)) {
-                    let _ = self.0.kill();
+                    _ = self.0.kill();
                 }
-                let _ = self.0.wait();
+                _ = self.0.wait();
             }
         }
 
@@ -8532,7 +8533,13 @@ mod tests {
             };
             let app_dir = crate::session::get_app_dir().unwrap();
             std::fs::write(app_dir.join("serve.mode"), "local").unwrap();
-            let _ = std::fs::remove_file(app_dir.join("serve.url"));
+            if let Err(error) = std::fs::remove_file(app_dir.join("serve.url")) {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound,
+                    "clear the previous fixture URL: {error}"
+                );
+            }
             let owned = state.starts_with("owned-");
             let mut view = if owned {
                 app.home.dashboard_launch =
@@ -8862,7 +8869,9 @@ mod tests {
         let producer = tokio::spawn(async move {
             for _ in 0..5 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
-                let _ = tx.send(wheel());
+                if tx.send(wheel()).is_err() {
+                    break;
+                }
             }
         });
         let (n, def) = coalesce_preview_wheel(
@@ -8881,6 +8890,8 @@ mod tests {
         );
         assert!(def.is_none());
         producer.abort();
-        let _ = producer.await;
+        if let Err(error) = producer.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
     }
 }

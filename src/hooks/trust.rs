@@ -790,7 +790,7 @@ mod tests {
         let target = path.clone();
         std::thread::spawn(move || {
             let result = write_declared_trust_in_place(&target, &staged_trust(), "/repo");
-            let _ = done.send(result.map_err(|e| format!("{e:#}")));
+            _ = done.send(result.map_err(|e| format!("{e:#}")));
         });
 
         let result = finished

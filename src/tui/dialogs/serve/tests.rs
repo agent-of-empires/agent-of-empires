@@ -2,8 +2,13 @@ use super::*;
 use std::sync::mpsc;
 
 fn remove_app_file(name: &str) {
-    if let Ok(app) = crate::session::get_app_dir() {
-        let _ = std::fs::remove_file(app.join(name));
+    let app = crate::session::get_app_dir().expect("fixture app dir");
+    if let Err(error) = std::fs::remove_file(app.join(name)) {
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "clear fixture file {name}: {error}"
+        );
     }
 }
 
@@ -846,9 +851,9 @@ impl TestDaemon {
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
+            _ = self.child.kill();
         }
-        let _ = self.child.wait();
+        _ = self.child.wait();
     }
 }
 
@@ -1789,7 +1794,7 @@ fn c_or_a_click_copies_the_link_only_while_its_row_shows() {
     let (to_clipboard, clipboard) = mpsc::channel();
     let submitter = jobs.with_handler(move |job, _, _| match job {
         Job::Copy(label, value) => {
-            let _ = to_clipboard.send(value);
+            to_clipboard.send(value).expect("test reads copied link");
             JobResult::CopyFeedback(format!("{label}: Copied"))
         }
         _ => JobResult::Failed("only a copy was expected".to_owned()),

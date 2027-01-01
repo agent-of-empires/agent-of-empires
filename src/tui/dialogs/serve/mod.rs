@@ -272,7 +272,7 @@ impl ServeLaunchRequest {
                     Ok(observation) => observation,
                     Err(error) => {
                         if let Err(failure) = &mut result {
-                            let _ = std::fmt::Write::write_fmt(
+                            _ = std::fmt::Write::write_fmt(
                                 &mut failure.message,
                                 format_args!("\nCould not verify the rotated passphrase: {error}"),
                             );
