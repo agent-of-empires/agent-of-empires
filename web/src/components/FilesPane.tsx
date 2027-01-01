@@ -329,10 +329,10 @@ function ProjectTree({
     );
   };
 
-  const askDelete = (row: TreeRow) => {
+  const askDelete = (row: TreeRow, picked: number) => {
     const edits = unsavedEdits(row.path);
     if (edits !== "saving")
-      setDeleting({ row, unsaved: edits, consent: fileEditsConsent(sessionId, row.path), picked: answeredSoFar() });
+      setDeleting({ row, unsaved: edits, consent: fileEditsConsent(sessionId, row.path), picked });
   };
 
   const remove = async (row: TreeRow, asked: FileEditsConsent, picked: number) => {
@@ -395,13 +395,16 @@ function ProjectTree({
     } else if (writableRow(row) && e.key === "F2")
       setEditing({ kind: "rename", path: row.path, picked: answeredSoFar() });
     // A Mac laptop's delete key sends Backspace; Cmd+Backspace deletes, as in Finder.
-    else if (writableRow(row) && (e.key === "Delete" || (e.key === "Backspace" && e.metaKey))) askDelete(row);
+    else if (writableRow(row) && (e.key === "Delete" || (e.key === "Backspace" && e.metaKey)))
+      askDelete(row, answeredSoFar());
     else return;
     e.preventDefault();
   };
 
   const openMenu = (x: number, y: number, row: TreeRow) => {
     const folder = row.kind === "dir" ? row.path : parentOf(row.path);
+    // Picked when the menu opened: a change may land while it stays open.
+    const picked = answeredSoFar();
     setMenu({
       x,
       y,
@@ -411,8 +414,8 @@ function ProjectTree({
         ? [
             { label: "New file", run: () => startCreate("file", folder) },
             { label: "New folder", run: () => startCreate("dir", folder) },
-            { label: "Rename", run: () => setEditing({ kind: "rename", path: row.path, picked: answeredSoFar() }) },
-            { label: "Delete", run: () => askDelete(row), danger: true },
+            { label: "Rename", run: () => setEditing({ kind: "rename", path: row.path, picked }) },
+            { label: "Delete", run: () => askDelete(row, picked), danger: true },
           ]
         : undefined,
     });

@@ -234,29 +234,37 @@ describe("FilesPane", () => {
     expect(del).not.toHaveBeenCalled();
   });
 
-  it("sends no delete from a dialog left open across a change on its entry, also once its folder lists again", async () => {
-    editingOn();
-    let roots = 0;
-    vi.mocked(api.listSessionDir).mockImplementation(async (_id, path) =>
-      listing(path === "" && ++roots > 1 ? [{ name: "c", kind: "file" }] : [{ name: "a", kind: "file" }]),
-    );
-    const moved = Promise.withResolvers<{ ok: boolean }>();
-    vi.spyOn(api, "moveSessionEntry").mockReturnValueOnce(moved.promise);
-    const del = vi.spyOn(api, "deleteSessionEntry").mockResolvedValue({ ok: true });
-    const error = vi.fn();
-    toastBus.handler = { error } as unknown as ToastApi;
-    render(<FilesPane sessionId="s42" onOpenFile={vi.fn()} />);
-    fireEvent.keyDown(await screen.findByRole("button", { name: "a" }), { key: "F2" });
-    fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "c" } });
-    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
-    // Picked while `a → c` has no answer yet, confirmed once it has and the root listed `c`.
-    fireEvent.keyDown(screen.getByRole("button", { name: "a" }), { key: "Delete" });
-    await act(async () => moved.resolve({ ok: true }));
-    await screen.findByRole("button", { name: "c" });
-    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
-    expect(error).toHaveBeenCalledWith("a changed since you picked it. Check it and try again.");
-    expect(del).not.toHaveBeenCalled();
-  });
+  it.each([
+    ["a dialog", false],
+    ["a menu", true],
+  ])(
+    "sends no delete from %s left open across a change on its entry, also once its folder lists again",
+    async (_, menu) => {
+      editingOn();
+      let roots = 0;
+      vi.mocked(api.listSessionDir).mockImplementation(async (_id, path) =>
+        listing(path === "" && ++roots > 1 ? [{ name: "c", kind: "file" }] : [{ name: "a", kind: "file" }]),
+      );
+      const moved = Promise.withResolvers<{ ok: boolean }>();
+      vi.spyOn(api, "moveSessionEntry").mockReturnValueOnce(moved.promise);
+      const del = vi.spyOn(api, "deleteSessionEntry").mockResolvedValue({ ok: true });
+      const error = vi.fn();
+      toastBus.handler = { error } as unknown as ToastApi;
+      render(<FilesPane sessionId={menu ? "s43" : "s42"} onOpenFile={vi.fn()} />);
+      fireEvent.keyDown(await screen.findByRole("button", { name: "a" }), { key: "F2" });
+      fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "c" } });
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+      // Picked while `a → c` has no answer yet, confirmed once it has and the root listed `c`.
+      if (menu) fireEvent.contextMenu(screen.getByRole("button", { name: "a" }));
+      else fireEvent.keyDown(screen.getByRole("button", { name: "a" }), { key: "Delete" });
+      await act(async () => moved.resolve({ ok: true }));
+      await screen.findByRole("button", { name: "c" });
+      if (menu) fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+      fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+      expect(error).toHaveBeenCalledWith("a changed since you picked it. Check it and try again.");
+      expect(del).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps a folder's actions after a change inside it", async () => {
     editingOn();
