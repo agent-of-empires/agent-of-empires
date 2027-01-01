@@ -2011,19 +2011,21 @@ async fn a_confirmed_mode_is_applied_only_when_the_adapter_accepts_it() {
 #[serial_test::serial]
 async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
     let (new, high, refused) = (Some("new"), Some("high"), "not offered");
-    // (options only in an update, refuses, model, picked, effort notice, model notice)
+    // (where the options are, refuses, model, picked, effort notice, model notice)
     let cases = [
-        (false, true, None, high, Some(refused), None),
-        (false, true, new, high, Some(refused), Some(refused)),
-        (true, true, new, high, Some(refused), Some(refused)),
-        (false, false, new, high, Some("no effort setting"), None),
-        (false, false, new, Some("default"), None, None),
-        (false, false, None, high, None, None),
-        (false, true, None, None, None, None),
+        ("reply", true, None, high, Some(refused), None),
+        ("reply", true, new, high, Some(refused), Some(refused)),
+        ("update before", true, new, high, Some(refused), Some(refused)),
+        ("update after", true, new, high, Some(refused), Some(refused)),
+        ("reply", false, new, high, Some("no effort setting"), None),
+        ("reply", false, new, Some("default"), None, None),
+        ("reply", false, None, high, None, None),
+        ("reply", true, None, None, None, None),
     ];
     crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
-            for (in_update, refuse, model, picked, effort_notice, model_notice) in cases {
+            for (place, refuse, model, picked, effort_notice, model_notice) in cases {
+                let (in_update, late) = (place != "reply", place == "update after");
                 let directory = scope.tempdir();
                 let (opened, mut open) = mpsc::unbounded_channel();
                 let (mut config, peer) =
@@ -2052,23 +2054,35 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                 config.default_effort = picked.or(high).map(Into::into);
                 config.default_effort_explicit = picked.is_some();
                 config.default_mode = Some("plan".into());
+                let (gate, release, reached) = scope.gate();
+                if late {
+                    scope.configure_sdk(SdkTestOptions {
+                        establishment_usable: Some(gate),
+                        ..Default::default()
+                    });
+                }
+                let notify = async || {
+                    let mut options = start_options();
+                    let mut mode = options[0].clone();
+                    mode["id"] = "mode".into();
+                    mode["category"] = "mode".into();
+                    options.as_array_mut().unwrap().push(mode);
+                    for (session, options) in [
+                        ("s-effort", options),
+                        ("s-other", serde_json::json!([])),
+                    ] {
+                        peer.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update",
+                            "params":{"sessionId":session,"update":{
+                                "sessionUpdate":"config_option_update",
+                                "configOptions":options}}}))
+                            .await;
+                    }
+                };
                 let (client, ()) = tokio::join!(scope.spawn(config, "s-effort"), async {
                     if in_update {
                         let id = open.recv().await.unwrap();
-                        let mut options = start_options();
-                        let mut mode = options[0].clone();
-                        mode["id"] = "mode".into();
-                        mode["category"] = "mode".into();
-                        options.as_array_mut().unwrap().push(mode);
-                        for (session, options) in [
-                            ("s-effort", options),
-                            ("s-other", serde_json::json!([])),
-                        ] {
-                            peer.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update",
-                                "params":{"sessionId":session,"update":{
-                                    "sessionUpdate":"config_option_update",
-                                    "configOptions":options}}}))
-                                .await;
+                        if !late {
+                            notify().await;
                         }
                         let result = serde_json::json!({"sessionId":"s-effort"});
                         peer.send(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
@@ -2076,6 +2090,15 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                     }
                 });
                 let mut client = client.unwrap();
+                if late {
+                    reached.await.unwrap();
+                    notify().await;
+                    while !matches!(
+                        client.next_event().await.expect("the update"),
+                        Event::ConfigOptionsUpdated { .. }
+                    ) {}
+                    assert!(release.release());
+                }
                 client.ready().await;
                 client.actual().send_prompt("hello", &[]).await.unwrap();
                 let mut notices = std::collections::BTreeMap::new();
@@ -2095,13 +2118,14 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                     assert!(as_expected, "{option}: {expected:?}, got {shown:?}");
                 }
                 if in_update {
-                    // What the agent runs with is shown, and its mode isn't touched.
+                    // What the agent runs with is shown. Its mode isn't touched, and only an
+                    // update after the reply decides what is shown of it.
                     let service = &client.app_state().session_service;
                     let fold = service.fold_control_state(&client.id).await.unwrap();
                     let current = |id| fold.config_options.iter().find(|option| option.id == id);
                     assert_eq!(current("effort").unwrap().current_value, "low");
                     assert_eq!(current("model").unwrap().current_value, "old");
-                    assert!(current("mode").is_none());
+                    assert_eq!(current("mode").is_some(), late);
                     let methods = peer.requests();
                     let sets = methods.iter().filter(|m| m.contains("set_config_option"));
                     assert_eq!(sets.count(), 2);

@@ -101,6 +101,13 @@ const UNOWNED_WINDOW_MS: i64 = 60_000;
 /// Windows whose receipt time is remembered, as their names are agent text.
 const MAX_WINDOW_TIMES: usize = 64;
 
+/// What a `config_option_update` during a start had.
+pub(super) struct NotifiedOptions {
+    /// It was published as current, not as history only.
+    pub(super) current: bool,
+    pub(super) options: Vec<SessionConfigOption>,
+}
+
 pub(super) struct Shared {
     pub(super) event_tx: EventSender,
     pub(super) state: Arc<SessionState>,
@@ -163,7 +170,7 @@ pub(super) struct Shared {
     compaction: std::sync::Mutex<CompactionTracker>,
     pub(super) tool_context_cache: ToolContextCache,
     /// Each session's latest `config_option_update`, for a session response without options.
-    notified_options: std::sync::Mutex<Option<HashMap<SessionId, Vec<SessionConfigOption>>>>,
+    notified_options: std::sync::Mutex<Option<HashMap<SessionId, NotifiedOptions>>>,
     /// Card headers for calls whose envelope carries none.
     pub(super) tool_presentations: Arc<crate::acp::agent_profiles::ToolPresentations>,
     /// Merged snapshot per subagent session; see `subagents.rs`.
@@ -935,8 +942,8 @@ impl Shared {
         *self.notified_options.lock().expect("notified options") = Some(HashMap::new());
     }
 
-    /// The options that updates before the session reply had for `id`. No more are kept after this.
-    pub(super) fn take_notified_options(&self, id: &SessionId) -> Option<Vec<SessionConfigOption>> {
+    /// The options that the last update had for `id`. No more are kept after this.
+    pub(super) fn take_notified_options(&self, id: &SessionId) -> Option<NotifiedOptions> {
         let mut notified = self.notified_options.lock().expect("notified options");
         notified.take()?.remove(id)
     }
@@ -974,8 +981,11 @@ impl Shared {
             if let SessionUpdate::ConfigOptionUpdate(change) = &update.notification.update {
                 let mut notified = self.notified_options.lock().expect("notified options");
                 if let Some(notified) = notified.as_mut() {
-                    let id = update.notification.session_id.clone();
-                    notified.insert(id, change.config_options.clone());
+                    let options = NotifiedOptions {
+                        current: update.current_scope.is_some() || update.metadata_scope.is_some(),
+                        options: change.config_options.clone(),
+                    };
+                    notified.insert(update.notification.session_id.clone(), options);
                 }
             }
             (update, local_prompt_signals)

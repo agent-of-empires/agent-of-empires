@@ -641,15 +641,16 @@ impl Session {
         let id = self.finish_establishment(result, failure).await?;
         // The updates before the reply, all handled by now, can have the options that it lacks.
         let notified = self.shared.take_notified_options(&id);
-        if let (false, Some(mut options)) = (offered, notified) {
+        if let (false, Some(notified)) = (offered, notified) {
             // The reply decides about the mode.
             let mode = Some(SessionConfigOptionCategory::Mode);
+            let mut options = notified.options;
             options.retain(|option| option.category != mode);
             let modes = self.channels.available_mode_ids.take();
             self.channels = SessionChannels::new(None, Some(&options));
             self.channels.available_mode_ids = modes;
-            // That update was stored as history only, so a saved pick would still show as current.
-            if let Some(event) = config_options_event(Some(options)) {
+            // An update before the reply is history only, so a saved pick would still show.
+            if let (false, Some(event)) = (notified.current, config_options_event(Some(options))) {
                 self.emit_current(event).await;
             }
         }
