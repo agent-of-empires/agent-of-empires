@@ -2,6 +2,7 @@ import type { Page, Route } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
 import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped, toolCallStarted } from "./helpers/acpMock";
+import { pickPhoneView } from "./helpers/phoneViews";
 import { clickSidebarSession } from "./helpers/sidebar";
 
 test.use({ viewport: { width: 1280, height: 800 }, hasTouch: false });
@@ -63,6 +64,31 @@ test("a kept view hidden behind another Session stops loading media until it is 
   await expect.poll(sessionsAsked).toEqual([mock.sessionId, other, mock.sessionId]);
   await servePng(held[2]!.route);
   await expect(shownImage).toBeVisible();
+});
+
+test("a phone conversation hidden behind the Terminal stops loading media until it is shown again", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  const mock = await mockAcpSession(page, {
+    title: "media-phone",
+    initialEvents: [...imageCall([400, 300]), stopped()],
+  });
+  await page.route("**/api/sessions/*/terminal*", (route) => route.fulfill({ status: 200, body: "" }));
+  const held = await holdMedia(page);
+  await openStructuredSession(page, mock);
+  await expect.poll(() => held.length).toBe(1);
+
+  const abandoned = page.waitForEvent("requestfailed", (request) => request === held[0]!.route.request());
+  await pickPhoneView(page, "Terminal");
+  await abandoned;
+  await expect(page.getByTestId("mobile-paired-layer")).toBeVisible();
+  expect(held).toHaveLength(1);
+
+  await pickPhoneView(page, "Agent");
+  await expect.poll(() => held.length).toBe(2);
+  await servePng(held[1]!.route);
+  await expect(page.getByAltText("tool output image (image/png)")).toBeVisible();
 });
 
 test("a short image above the reader fails, retries and loads without moving the text", async ({ page }) => {

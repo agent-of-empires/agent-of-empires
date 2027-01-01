@@ -201,6 +201,7 @@ export function MobileMainPane({
                 <StructuredView
                   active={active}
                   selected={selected}
+                  transcriptShown={active}
                   feedOnly={session.view !== "structured"}
                   paneApprovals={session.pending_approvals}
                   sessionId={session.id}

@@ -7,7 +7,7 @@ import { openInNewTab } from "../../lib/openInNewTab";
 import { ExpandableImage } from "./artifactMedia";
 import { CopyRow } from "./CopyRow";
 import { SAFE_LINK_SCHEMES, SAFE_MEDIA_SCHEMES, safeUri } from "./ToolCardChrome";
-import { TranscriptSelectedContext } from "./transcriptSelected";
+import { TranscriptShownContext } from "./transcriptShown";
 
 /** Structured completion payload rendered under any tool card, or with `bare`
  *  inside a card body that already supplies the box. A block with no usable
@@ -75,12 +75,12 @@ function StoredMediaView({
   children: (src: string) => ReactNode;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const selected = useContext(TranscriptSelectedContext);
+  const shown = useContext(TranscriptShownContext);
   const [loaded, setLoaded] = useState<{ src: string } | "failed" | "missing" | null>(null);
 
   useEffect(() => {
     const el = box.current;
-    if (!selected || loaded !== null || !el) return;
+    if (!shown || loaded !== null || !el) return;
     const abandoned = new AbortController();
     const request = async () => {
       try {
@@ -113,7 +113,7 @@ function StoredMediaView({
       observer.disconnect();
       abandoned.abort();
     };
-  }, [selected, loaded, url, mimeType]);
+  }, [shown, loaded, url, mimeType]);
 
   const src = typeof loaded === "object" ? loaded?.src : undefined;
   // `min-h-11` holds one line of label or Try again, which can be taller than the image itself.

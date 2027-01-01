@@ -77,7 +77,7 @@ import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
 import { unansweredPromptId } from "./signInSteps";
-import { TranscriptSelectedContext } from "./transcriptSelected";
+import { TranscriptShownContext } from "./transcriptShown";
 import { useTranscriptScroll } from "./useTranscriptScroll";
 import { WorkingSpinner } from "./WorkingSpinner";
 import type { ShellMode } from "../PairedTerminal";
@@ -90,6 +90,9 @@ interface Props {
   active?: boolean;
   /** False for a non-selected retained view: no chime. Stays true while the stack is covered. */
   selected?: boolean;
+  /** False while none of the transcript can be seen, so it loads no media. Defaults to `selected`, because a desktop
+   *  pane that clears `active` can cover only part of it. */
+  transcriptShown?: boolean;
   /** `SessionResponse.acp_worker_state`, polled. */
   acpWorkerState: WorkerState;
   /** Whether rate-limit auto-resume is on for this session's profile. */
@@ -218,7 +221,7 @@ export function StructuredView(props: Props) {
                     readOnly: !!props.serverReadOnly || !!props.trashedAt || !!props.archivedAt,
                   }}
                 >
-                  <TranscriptSelectedContext.Provider value={props.selected ?? true}>
+                  <TranscriptShownContext.Provider value={props.transcriptShown ?? props.selected ?? true}>
                     <AcpChrome
                       view={props}
                       ctx={ctx}
@@ -227,7 +230,7 @@ export function StructuredView(props: Props) {
                       toolDensity={toolDensity}
                       onToggleToolDensity={toggleToolDensity}
                     />
-                  </TranscriptSelectedContext.Provider>
+                  </TranscriptShownContext.Provider>
                 </BackgroundAgentsContext.Provider>
               )}
             </AcpRuntime>
