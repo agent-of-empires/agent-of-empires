@@ -19,15 +19,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::RwLock;
 
 use super::push_send::PUSH_TTL_SECS;
+use crate::session::status_change::PublicationFence;
 pub use crate::session::status_change::StatusChange;
 
 /// Publish once after the authoritative status commit; unchanged rows emit nothing.
+/// Returns the broadcast's commit fence for other consumers publishing the same change.
 pub fn publish_status_change(
     status_tx: &tokio::sync::broadcast::Sender<StatusChange>,
     inst: &crate::session::Instance,
     old: Status,
-) {
-    publish_committed(status_tx, inst, old, false, false);
+) -> Option<PublicationFence> {
+    publish_committed(status_tx, inst, old, false, false)
 }
 
 /// [`publish_status_change`] for a deferred boot seed ([`StatusChange::boot_seed`]).
@@ -35,8 +37,8 @@ pub fn publish_boot_seed(
     status_tx: &tokio::sync::broadcast::Sender<StatusChange>,
     inst: &crate::session::Instance,
     old: Status,
-) {
-    publish_committed(status_tx, inst, old, false, true);
+) -> Option<PublicationFence> {
+    publish_committed(status_tx, inst, old, false, true)
 }
 
 /// [`publish_status_change`] for a failed Retry's rollback to the status it replaced.
@@ -44,8 +46,8 @@ pub fn publish_retry_rollback(
     status_tx: &tokio::sync::broadcast::Sender<StatusChange>,
     inst: &crate::session::Instance,
     old: Status,
-) {
-    publish_committed(status_tx, inst, old, true, false);
+) -> Option<PublicationFence> {
+    publish_committed(status_tx, inst, old, true, false)
 }
 
 fn publish_committed(
@@ -54,10 +56,11 @@ fn publish_committed(
     old: Status,
     restores_prior: bool,
     boot_seed: bool,
-) {
+) -> Option<PublicationFence> {
     if inst.status == old {
-        return;
+        return None;
     }
+    let publication_fence = PublicationFence::capture();
     publish(
         status_tx,
         StatusChange {
@@ -67,10 +70,12 @@ fn publish_committed(
             old,
             new: inst.status,
             at: Timestamp::now(),
+            publication_fence,
             restores_prior,
             boot_seed,
         },
     );
+    Some(publication_fence)
 }
 
 /// Re-arms push's error dwell for a row already in Error: a failed Retry's rollback put that
@@ -90,6 +95,7 @@ pub fn publish_new_failure(
             old: Status::Error,
             new: Status::Error,
             at: Timestamp::now(),
+            publication_fence: PublicationFence::capture(),
             restores_prior: false,
             boot_seed: false,
         },
@@ -4593,6 +4599,7 @@ mod tests {
                 old: Status::Running,
                 new: Status::Waiting,
                 at: Timestamp::now(),
+                publication_fence: PublicationFence::capture(),
                 restores_prior: false,
                 boot_seed: false,
             },
@@ -4611,6 +4618,7 @@ mod tests {
                 old: Status::Waiting,
                 new: Status::Running,
                 at: Timestamp::now(),
+                publication_fence: PublicationFence::capture(),
                 restores_prior: false,
                 boot_seed: false,
             },
@@ -4628,6 +4636,7 @@ mod tests {
             old,
             new,
             at: Timestamp::now(),
+            publication_fence: PublicationFence::capture(),
             restores_prior: false,
             boot_seed: false,
         };
@@ -4912,6 +4921,7 @@ mod tests {
             old,
             new,
             at: Timestamp::now(),
+            publication_fence: PublicationFence::capture(),
             restores_prior,
             boot_seed: false,
         };
@@ -4970,6 +4980,7 @@ mod tests {
                     old: Status::Running,
                     new,
                     at: Timestamp::now(),
+                    publication_fence: PublicationFence::capture(),
                     restores_prior: false,
                     boot_seed: true,
                 },
