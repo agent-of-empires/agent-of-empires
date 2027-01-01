@@ -1068,7 +1068,7 @@ impl Drop for Staged<'_> {
                 .require_current_file(&self.relative, &self.file)
                 .is_ok()
         {
-            let _ = self.root.remove_file(&self.relative);
+            _ = self.root.remove_file(&self.relative);
         }
     }
 }

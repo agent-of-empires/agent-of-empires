@@ -1708,7 +1708,7 @@ async fn report_connection_error(
             })
             .await;
     } else if super::errors::is_fork_refusal(e) {
-        let _ = event_tx
+        _ = event_tx
             .send(Event::AgentStartupError {
                 message: public_message,
                 cause: Some(StartupCause::ForkRefused),

@@ -2132,7 +2132,7 @@ fn run_proof_helper(
         .context("the source helper's optional proof capability is unavailable")?;
     let status = crate::process::wait_with_timeout(&mut helper, HELPER_TIMEOUT)?;
     if status.is_none() {
-        let _ = runtime.remove(&name, true);
+        _ = runtime.remove(&name, true);
     }
     anyhow::ensure!(
         status.is_some_and(|s| s.success()),
