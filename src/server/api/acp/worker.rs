@@ -622,6 +622,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         Err(crate::acp::supervisor::RestartClaimConflict::Restart) => {
             return (
                 StatusCode::CONFLICT,
+                crate::daemon::ApiErrorCode::RestartInProgress.header(),
                 "restart_in_progress: a restart is already in progress for this session",
             )
                 .into_response();
@@ -4550,6 +4551,7 @@ mod tests {
         .await
         .into_response();
         assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+        assert_eq!(duplicate.headers()["AoE-Error-Code"], "restart_in_progress");
         let body = axum::body::to_bytes(duplicate.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -4568,6 +4570,10 @@ mod tests {
             .expect("replacement launch observes shutdown")
             .expect("restart handler panicked");
         assert_eq!(restart_response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            restart_response.headers()["AoE-Error-Code"],
+            "spawn_cancelled"
+        );
         let body = axum::body::to_bytes(restart_response.into_body(), usize::MAX)
             .await
             .unwrap();
