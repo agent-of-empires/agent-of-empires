@@ -337,7 +337,7 @@ mod tests {
             pullable: &[],
             calls: RefCell::default(),
         };
-        let _ = ensure_sandbox_image(&source, "ghcr.io/example/custom:1", true);
+        ensure_sandbox_image(&source, "ghcr.io/example/custom:1", true).unwrap_err();
         assert_eq!(
             source.calls.borrow().len(),
             2,
@@ -348,7 +348,7 @@ mod tests {
         // An explicit pin of the very same tag is not the automatic image.
         let automatic = automatic_sandbox_image();
         source.calls.borrow_mut().clear();
-        let _ = ensure_sandbox_image(&source, automatic, false);
+        ensure_sandbox_image(&source, automatic, false).unwrap_err();
         assert_eq!(
             source.calls.borrow().len(),
             2,
@@ -359,7 +359,7 @@ mod tests {
         // No default configured: a session request naming the automatic tag, stored as a bare
         // string, falls back like the unset default does.
         source.calls.borrow_mut().clear();
-        let _ = ensure_sandbox_image(&source, automatic, true);
+        ensure_sandbox_image(&source, automatic, true).unwrap_err();
         let calls = source.calls.borrow();
         match AUTOMATIC.minor.as_deref() {
             Some(minor) => {

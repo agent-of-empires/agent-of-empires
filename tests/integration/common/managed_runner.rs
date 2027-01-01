@@ -483,12 +483,12 @@ pub async fn child_if_requested(test_name: &str) -> bool {
             // also let the real actor perform native cleanup before this test exits.
             let pid = nix::unistd::Pid::from_raw(std::process::id() as i32);
             nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
-            let _ = actor.await;
+            _ = actor.await;
             panic!("private runner inspection stopped: {result:?}");
         }
     }
     inspection.abort();
-    let _ = inspection.await;
+    _ = inspection.await;
     true
 }
 

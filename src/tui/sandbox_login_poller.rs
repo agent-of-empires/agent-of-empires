@@ -85,7 +85,7 @@ impl QuitClock {
     /// already neither waits nor starts the clock.
     fn wait(&self, done: &mpsc::Receiver<()>) {
         if !matches!(done.try_recv(), Err(TryRecvError::Disconnected)) {
-            let _ = done.recv_timeout(self.remaining());
+            _ = done.recv_timeout(self.remaining());
         }
     }
 }
@@ -209,7 +209,7 @@ impl SandboxLoginPoller {
             .spawn(run)
         {
             tracing::warn!(target: "tui.sandbox_login", error = %e, "login thread spawn failed");
-            let _ = failed.send(LoginEvent::StartFailed {
+            _ = failed.send(LoginEvent::StartFailed {
                 message: format!("could not start the login worker: {e}"),
                 failure: StartFailure::Retry,
             });
@@ -226,7 +226,7 @@ impl SandboxLoginPoller {
     }
 
     pub fn submit(&self, code: LoginCode) {
-        let _ = self.commands.send(Command::Submit(code));
+        _ = self.commands.send(Command::Submit(code));
     }
 
     /// Cancel without waiting: the thread kills the helper and cleans up on its own. The
@@ -246,7 +246,7 @@ impl SandboxLoginPoller {
     fn request_cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.token.cancel();
-        let _ = self.commands.send(Command::Cancel);
+        _ = self.commands.send(Command::Cancel);
     }
 
     pub fn try_recv(&self) -> Result<LoginEvent, TryRecvError> {
@@ -311,7 +311,7 @@ fn run(
     {
         Ok(runtime) => runtime,
         Err(e) => {
-            let _ = events.send(LoginEvent::StartFailed {
+            _ = events.send(LoginEvent::StartFailed {
                 message: format!("could not start the login worker: {e}"),
                 failure: StartFailure::Retry,
             });
@@ -356,7 +356,7 @@ async fn drive(
         Ok(helper) => helper,
         Err(error) => {
             if !cancelled.load(Ordering::SeqCst) {
-                let _ = events.send(LoginEvent::StartFailed {
+                _ = events.send(LoginEvent::StartFailed {
                     message: start_message(&error),
                     failure: StartFailure::of(&error),
                 });
@@ -368,9 +368,15 @@ async fn drive(
         helper.cancel().await;
         return;
     }
-    let _ = events.send(LoginEvent::Started {
-        url: helper.url().to_string(),
-    });
+    if events
+        .send(LoginEvent::Started {
+            url: helper.url().to_string(),
+        })
+        .is_err()
+    {
+        helper.cancel().await;
+        return;
+    }
     let code = match early_code {
         Some(code) => code,
         None => tokio::select! {
@@ -382,7 +388,7 @@ async fn drive(
                 }
             },
             ended = helper.ended() => {
-                let _ = events.send(LoginEvent::Ended { message: ended_message(&ended) });
+                _ = events.send(LoginEvent::Ended { message: ended_message(&ended) });
                 helper.cancel().await;
                 return;
             }
@@ -405,12 +411,12 @@ async fn drive(
     };
     match outcome {
         Ok(()) => {
-            let _ = events.send(LoginEvent::LoggedIn);
+            _ = events.send(LoginEvent::LoggedIn);
         }
         Err(error) => {
             // A rejected code leaves the client running; the CLI cancels here too.
             helper.cancel().await;
-            let _ = events.send(LoginEvent::Ended {
+            _ = events.send(LoginEvent::Ended {
                 message: ended_message(&error),
             });
         }
@@ -492,7 +498,9 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let (argv, shared, cleanup) = (fake.argv(true), fake.shared.clone(), fake.cleanup());
         let poller = SandboxLoginPoller::spawn_with(async move {
-            let _ = released.await;
+            released
+                .await
+                .expect("release the helper start after cancellation");
             LoginHelper::start_with(&LOGIN, argv, shared, cleanup, HelperTimeouts::default()).await
         });
         poller.request_cancel();
@@ -523,7 +531,7 @@ mod tests {
                 HelperTimeouts::default(),
                 &|spawn| {
                     let helper = starting.admit(spawn)?;
-                    let _ = started_tx.send(());
+                    started_tx.send(()).expect("test waits for helper start");
                     Ok(helper)
                 },
             )
@@ -563,7 +571,9 @@ mod tests {
         let (shared, cleanup) = (fake.shared.clone(), fake.cleanup());
         let poller = SandboxLoginPoller::spawn_registered(move |starting| async move {
             // The image pull of a real start.
-            let _ = released.await;
+            released
+                .await
+                .expect("release helper admission after cancellation");
             LoginHelper::start_with_admission(
                 &LOGIN,
                 vec!["sleep".into(), "3600".into()],
@@ -572,7 +582,9 @@ mod tests {
                 HelperTimeouts::default(),
                 &|spawn| {
                     let helper = starting.admit(spawn)?;
-                    let _ = spawned_tx.send(());
+                    spawned_tx
+                        .send(())
+                        .expect("test observes unexpected helper spawn");
                     Ok(helper)
                 },
             )

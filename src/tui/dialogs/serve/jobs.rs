@@ -234,7 +234,7 @@ impl ServeJobs {
                     };
                     if !request.control.cancel.is_cancelled() {
                         let result = handler(request.job, &request.control, &runtime);
-                        let _ = request.result.send((request.attempt, result));
+                        _ = request.result.send((request.attempt, result));
                     }
                     worker_shared
                         .mailbox
