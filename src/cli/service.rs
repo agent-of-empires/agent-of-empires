@@ -72,6 +72,9 @@ struct ServiceRecord {
     /// Whether the manager owns the Daemon lifecycle. A `--no-start` definition
     /// is staged only and does not block Client autostart.
     supervised: bool,
+    /// Distinguishes this install attempt from a later retry of the same identity.
+    #[serde(default)]
+    attempt: String,
 }
 
 struct ServicePaths {
@@ -292,7 +295,8 @@ fn install_with_reserved(
     backend.check_job_origin(&name, &unit_path, args.adopt)?;
     let rendered = backend.render(&definition);
     write_atomic(&unit_path, rendered.as_bytes())?;
-    let mut record = ServiceRecord {
+    let attempt = uuid::Uuid::new_v4().to_string();
+    let record = ServiceRecord {
         schema: RECORD_SCHEMA,
         platform: backend.platform_name().to_string(),
         namespace: namespace.as_str().to_string(),
@@ -306,6 +310,7 @@ fn install_with_reserved(
         } else {
             true
         },
+        attempt: attempt.clone(),
     };
     write_record(&record_path, &record)?;
     drop(reservation);
@@ -320,22 +325,26 @@ fn install_with_reserved(
         return Ok(());
     }
     if let Err(error) = backend.load(&name, &unit_path, args.adopt) {
-        // Keep the definition for a retry. A fresh reservation that never
-        // became supervised releases Client autostart; a prior service keeps
-        // its ownership because the manager may still run it. Leave a newer
-        // install's record alone.
+        // Keep the definition for a retry. A prior service keeps its
+        // ownership. A fresh attempt releases Client autostart only after the
+        // manager's login link is removed; otherwise keep supervision so a
+        // Client cannot start a competing Daemon. Leave a newer attempt alone.
         if !earlier_supervised {
             let current = read_record(&record_path, backend, namespace)?;
-            let still_ours = current.as_ref().is_some_and(|current| {
-                current.name == record.name
-                    && current.unit_path == record.unit_path
-                    && current.binary == record.binary
-                    && current.profile == record.profile
-                    && current.supervised
-            });
-            if still_ours {
-                record.supervised = false;
-                write_record(&record_path, &record)?;
+            let ours = current
+                .as_ref()
+                .is_some_and(|current| current.attempt == record.attempt && current.supervised);
+            if ours
+                && backend
+                    .stop_and_disable(&name, &unit_path, args.adopt)
+                    .is_ok()
+            {
+                if let Some(mut current) =
+                    current.filter(|current| current.attempt == record.attempt)
+                {
+                    current.supervised = false;
+                    write_record(&record_path, &current)?;
+                }
             }
         }
         return Err(error);
@@ -618,10 +627,14 @@ fn read_record(
             path.display()
         )
     })?;
-    if record.schema != RECORD_SCHEMA
-        || record.platform != backend.platform_name()
-        || record.namespace != namespace.as_str()
-    {
+    if record.schema != RECORD_SCHEMA {
+        bail!(
+            "The login service record at {} has an unsupported schema ({}). Your Sessions are safe. Remove the file or run `aoe service install` again.",
+            path.display(),
+            record.schema
+        );
+    }
+    if record.platform != backend.platform_name() || record.namespace != namespace.as_str() {
         return Ok(None);
     }
     Ok(Some(record))
