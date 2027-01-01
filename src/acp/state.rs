@@ -4793,15 +4793,23 @@ mod tests {
         };
         let failed_origin = origin(1);
         let mut failed_metadata = current_session_metadata();
+        failed_metadata.scope = crate::acp::event_sender::EventScope::OperationCurrent;
         failed_metadata.native_origin = Some(failed_origin);
+        failed_metadata.operation = Some(crate::acp::protocol::AcpOperationMetadata {
+            correlation: crate::acp::establishment::NativeOperationCorrelation::new(None),
+            outcome: None,
+        });
         failed_metadata.output_uncertainty = Some(crate::acp::protocol::AcpPromptWindowId::new());
         let mut state = AcpState::default();
         state
             .apply_scoped_event(1, &prompt("first"), &current_session_metadata())
             .unwrap();
         state
+            .apply_scoped_event(2, &Event::ThinkingStarted, &failed_metadata)
+            .unwrap();
+        state
             .apply_scoped_event(
-                2,
+                3,
                 &Event::PromptRuntimeError {
                     message: "request failed".into(),
                     evidence: None,
@@ -4820,7 +4828,7 @@ mod tests {
         let mut same_metadata = current_session_metadata();
         same_metadata.native_origin = Some(failed_origin);
         restored
-            .apply_scoped_event(3, &observed_channel_ready("same"), &same_metadata)
+            .apply_scoped_event(4, &observed_channel_ready("same"), &same_metadata)
             .unwrap();
         assert!(restored.operation_diagnostic.is_some());
 
@@ -4828,7 +4836,7 @@ mod tests {
         replacement_metadata.native_origin = Some(origin(2));
         restored
             .apply_scoped_event(
-                4,
+                5,
                 &observed_channel_ready("replacement"),
                 &replacement_metadata,
             )
