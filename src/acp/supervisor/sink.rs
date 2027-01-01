@@ -1054,7 +1054,7 @@ impl Persister {
                     }
                     Some(result)
                 });
-                let _ = done.send(outcome);
+                _ = done.send(outcome);
             }
             Job::Worker(publication) => publication.run(),
             Job::Clear(clear) => {

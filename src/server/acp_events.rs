@@ -5286,7 +5286,7 @@ mod tests {
         .await
         .expect("real listener consumed the earlier broadcast");
         listener.abort();
-        let _ = listener.await;
+        _ = listener.await;
 
         while let Ok(frame) = raw.try_recv() {
             if frame.session_id == id
