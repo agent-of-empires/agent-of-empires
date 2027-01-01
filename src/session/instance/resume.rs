@@ -950,6 +950,10 @@ impl Instance {
         }
     }
 
+    pub fn has_forced_fresh_launch(&self) -> bool {
+        self.force_fresh_next_launch
+    }
+
     pub(super) fn apply_fresh_launch_intent(&mut self) -> bool {
         if std::mem::take(&mut self.force_fresh_next_launch) && self.resume_intent.is_default() {
             self.resume_intent = ResumeIntent::Cleared;

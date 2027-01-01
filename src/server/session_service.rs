@@ -55,7 +55,7 @@ impl RecoverySnapshot {
             && self.row.capture_started_at == row.capture_started_at
             && self.row.tool == row.tool
             && self.row.project_path == row.project_path
-            && self.row.force_fresh_next_launch == row.force_fresh_next_launch
+            && self.row.has_forced_fresh_launch() == row.has_forced_fresh_launch()
             && self.row.lifecycle_reservation == row.lifecycle_reservation
             && self.row.terminal_handoff.is_some() == row.terminal_handoff.is_some()
             && same_recovery_sandbox(self.row.sandbox_info.as_ref(), row.sandbox_info.as_ref())

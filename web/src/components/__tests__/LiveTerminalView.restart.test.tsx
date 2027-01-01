@@ -140,9 +140,19 @@ describe("LiveTerminalView Restart with the real hook", () => {
     view.rerender(<TerminalView session={failed} readOnly={false} recoveryCurrent />);
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(old.controls().filter(({ type }) => type === "paste")).toEqual([
-      { type: "paste", text: "new explicit operation", submit: true, recovery_expected: "exact-pane" },
+      {
+        type: "paste",
+        text: "new explicit operation",
+        submit: true,
+        recovery_expected: "exact-pane",
+        recovery_request_id: expect.any(Number),
+      },
     ]);
+    expect(draft.value).toBe("new explicit operation");
     old.disconnect(1006);
+    await screen.findByText(/Delivery not confirmed/);
+    expect(draft.value).toBe("new explicit operation");
+    expect(draft.readOnly).toBe(true);
     fireEvent(window, new Event("online"));
     expect(screen.getByTestId("session-recovery-retry-operation")).toHaveProperty("disabled", true);
     expect(FakeWS.sockets).toHaveLength(1);
