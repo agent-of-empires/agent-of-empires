@@ -1523,13 +1523,14 @@ fn projection_fingerprint(rows: &[Instance], cache: &RuntimeReadCache) -> u64 {
             })
             .collect()
     };
-    let _ = write!(
+    write!(
         out,
         "{:?}{:?}{:?}",
         projected(rows),
         cache.inventory,
         projected(&cache.alias_only_instances)
-    );
+    )
+    .expect("formatting into a hash writer is infallible");
     cache.health.enumeration_failed.hash(&mut out.0);
     let mut unreadable: Vec<_> = cache.health.unreadable_profiles.iter().collect();
     unreadable.sort();
@@ -1706,6 +1707,7 @@ pub(super) fn merge_loaded_rows(
                     old: prior.status,
                     new: row.status,
                     at: now,
+                    publication_fence: crate::session::status_change::PublicationFence::capture(),
                     restores_prior: false,
                     boot_seed: false,
                 });

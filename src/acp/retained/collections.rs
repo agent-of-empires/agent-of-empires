@@ -153,7 +153,7 @@ impl<T: Keyed> KeyMap<T> {
 }
 impl<T> Drop for KeyMap<T> {
     fn drop(&mut self) {
-        let _ = self.context.store.clear_entries(self.collection);
+        _ = self.context.store.clear_entries(self.collection);
     }
 }
 struct KeyIter<T> {
@@ -522,7 +522,7 @@ impl Outputs<Disk> for DiskOutputs {
 }
 impl Drop for DiskOutputs {
     fn drop(&mut self) {
-        let _ = self.context.store.truncate(self.collection, 0);
+        _ = self.context.store.truncate(self.collection, 0);
     }
 }
 
@@ -542,7 +542,7 @@ struct ChangeRows {
 }
 impl Drop for ChangeRows {
     fn drop(&mut self) {
-        let _ = self.arena.context.store.truncate(self.collection, 0);
+        _ = self.arena.context.store.truncate(self.collection, 0);
     }
 }
 pub struct DiskChanges {

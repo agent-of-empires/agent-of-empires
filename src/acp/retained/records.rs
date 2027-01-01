@@ -414,7 +414,7 @@ impl RowArena {
 impl Drop for RowArena {
     fn drop(&mut self) {
         for collection in self.collections {
-            let _ = self.context.store.truncate(collection, 0);
+            _ = self.context.store.truncate(collection, 0);
         }
     }
 }

@@ -129,11 +129,11 @@ impl<B: ratatui::backend::Backend> Drop for TerminalGuard<B> {
         if let Some(clipboard) = &self.clipboard {
             clipboard.stop();
         }
-        let _ = disable_raw_mode();
+        _ = disable_raw_mode();
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         drop(self.terminal.take());
         let title = host_title::take_emitted().then_some(host_title::FALLBACK_TITLE);
-        let _ = terminal_output::restore_after_exit(self.disable_mouse, title, deadline);
+        _ = terminal_output::restore_after_exit(self.disable_mouse, title, deadline);
     }
 }
 
@@ -199,14 +199,14 @@ pub(crate) async fn migrate_for_startup(
         tokio::select! {
             result = &mut migration_handle => {
                 let mut console = console.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = spinner.finish(&mut io::stdout(), &mut console);
+                _ = spinner.finish(&mut io::stdout(), &mut console);
                 drop(console);
                 break result?;
             }
             _ = tick.tick() => {
                 let width = crate::terminal::get_size().map_or(80, |(w, _)| w as usize);
                 let mut console = console.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = spinner.draw(&mut io::stdout(), &mut console, frame, width);
+                _ = spinner.draw(&mut io::stdout(), &mut console, frame, width);
                 frame += 1;
             }
         }

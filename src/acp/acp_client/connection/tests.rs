@@ -77,7 +77,13 @@ async fn carried_prompts_stay_ordered_and_owned_until_dispatch() {
         .await
         .expect("prompt dispatch or adopted-turn queue barrier");
         actor.task.abort();
-        let _ = actor.task.await;
+        assert_completed_or_cancelled(actor.task.await);
+    }
+}
+
+fn assert_completed_or_cancelled<T>(result: Result<T, tokio::task::JoinError>) {
+    if let Err(error) = result {
+        assert!(error.is_cancelled(), "{error}");
     }
 }
 
@@ -218,7 +224,7 @@ async fn spawn_direct_connection(
             initialized.await.expect("proxy hello validated before EOF");
             agent_write.lock().await.shutdown().await.unwrap();
             connection_state.wait_unavailable().await;
-            let _ = allow.send(());
+            _ = allow.send(());
         })
         .await
         .expect("validated proxy reaches the closed transport");
@@ -537,7 +543,7 @@ async fn a_running_background_job_holds_later_turns_until_it_ends() {
             assert_eq!(early.expect(case), "prompt_orphaned", "{case}");
         }
         actor.task.abort();
-        let _ = actor.task.await;
+        assert_completed_or_cancelled(actor.task.await);
     }
 }
 
@@ -669,7 +675,7 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
         .await
         .expect("approval requested");
         request.abort();
-        let _ = request.await;
+        assert_completed_or_cancelled(request.await);
         let tool = transcript
             .rows()
             .iter()

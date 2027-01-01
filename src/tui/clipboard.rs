@@ -107,7 +107,7 @@ impl Executor {
                     pending
                 };
                 let result = output(pending.file, pending.timeout, &worker.cancel);
-                let _ = pending.reply.send(result);
+                _ = pending.reply.send(result);
             })?;
         Ok(Self {
             shared,
@@ -141,7 +141,7 @@ impl Drop for Executor {
     fn drop(&mut self) {
         self.shared.stop();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            _ = thread.join();
         }
     }
 }
@@ -249,14 +249,14 @@ impl CopyReport {
             Osc52Outcome::Emitted => {}
             Osc52Outcome::SkippedForSize => {
                 use std::fmt::Write;
-                let _ = write!(
+                _ = write!(
                     message,
                     " OSC 52 skipped: payload exceeds {OSC52_MAX_BYTES} bytes."
                 );
             }
             Osc52Outcome::Failed(error) => {
                 use std::fmt::Write;
-                let _ = write!(message, " OSC 52 failed: {error}.");
+                _ = write!(message, " OSC 52 failed: {error}.");
             }
         }
         message
@@ -463,7 +463,7 @@ mod tests {
         struct ReleaseGate(File);
         impl Drop for ReleaseGate {
             fn drop(&mut self) {
-                let _ = self.0.write_all(b"release\n");
+                _ = self.0.write_all(b"release\n");
             }
         }
 
@@ -530,8 +530,10 @@ mod tests {
                 reaped_before_release,
                 Ok(nix::sys::wait::WaitStatus::StillAlive)
             ) {
-                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
-                let _ = nix::sys::wait::waitpid(pid, None);
+                // Cleanup after the test has already caught a live helper. The worker may
+                // reap it before either call below.
+                _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+                _ = nix::sys::wait::waitpid(pid, None);
             }
             drop(release);
             worker.join().unwrap();
@@ -565,7 +567,7 @@ mod tests {
         struct ReleaseGate(File);
         impl Drop for ReleaseGate {
             fn drop(&mut self) {
-                let _ = writeln!(self.0, "release");
+                _ = writeln!(self.0, "release");
             }
         }
         let mut release = ReleaseGate(
@@ -626,7 +628,7 @@ mod tests {
         let (finished, stopped) = std::sync::mpsc::channel();
         let joining = std::thread::spawn(move || {
             drop(executor);
-            let _ = finished.send(());
+            _ = finished.send(());
         });
         let prompt_stop = stopped.recv_timeout(Duration::from_secs(2));
         if prompt_stop.is_err() {

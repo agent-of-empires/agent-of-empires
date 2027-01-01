@@ -1658,8 +1658,8 @@ mod tests {
             .context("event listener subscribes")?;
             holder = Some(tokio::task::spawn_blocking(move || {
                 storage.update(|_, _| {
-                    let _ = entered_tx.send(());
-                    let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                    _ = entered_tx.send(());
+                    _ = release_rx.recv_timeout(Duration::from_secs(10));
                     Ok(())
                 })
             }));
@@ -1729,7 +1729,7 @@ mod tests {
         .catch_unwind()
         .await;
 
-        let _ = release_tx.send(());
+        _ = release_tx.send(());
         let held = match holder {
             Some(holder) => Some(holder.await),
             None => None,
@@ -1775,7 +1775,7 @@ mod tests {
         .catch_unwind()
         .await;
         listener.abort();
-        let _ = listener.await;
+        _ = listener.await;
 
         let response = match handled {
             Some(Ok(response)) => {
@@ -1888,7 +1888,7 @@ mod tests {
             let listener =
                 tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
             let mut changes = state.status_tx.subscribe();
-            let _ = if endpoint == "spawn" {
+            _ = if endpoint == "spawn" {
                 spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
                     .await
                     .into_response()
@@ -2197,10 +2197,9 @@ mod tests {
                         _ => {
                             // What the launch does past its preparation is covered elsewhere.
                             drop(gate);
-                            let _ =
-                                tokio::time::timeout(std::time::Duration::from_secs(10), launch)
-                                    .await
-                                    .expect("the launch finishes");
+                            _ = tokio::time::timeout(std::time::Duration::from_secs(10), launch)
+                                .await
+                                .expect("the launch finishes");
                             at_gate
                         }
                     }

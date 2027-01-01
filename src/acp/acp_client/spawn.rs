@@ -738,7 +738,7 @@ pub(super) async fn kill_agent(
     agent: &mut tokio::process::Child,
 ) -> Option<std::process::ExitStatus> {
     signal_group(agent);
-    let _ = agent.kill().await;
+    _ = agent.kill().await;
     agent.try_wait().ok().flatten()
 }
 
@@ -799,7 +799,7 @@ impl Drop for InProcAgent {
                 return;
             }
             signal_group(&child);
-            let _ = child.start_kill();
+            _ = child.start_kill();
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let lease = self.lease.take();
@@ -888,9 +888,7 @@ mod tests {
         }
 
         // #1089: a renamed project path is typed, not a bare ENOENT.
-        let missing =
-            std::env::temp_dir().join(format!("aoe-test-missing-cwd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&missing);
+        let missing = empty.path().join("missing");
         let mut config = env_test_spawn_config(missing.clone());
         config.spec.command = "/bin/true".into();
         match spawn_subprocess(&config) {

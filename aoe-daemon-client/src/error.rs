@@ -151,6 +151,8 @@ pub enum ApiErrorCode {
     RenameBranchNotTied,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
+    /// A declared input-line rule could not read the terminal agent's input box.
+    InputLineUnreadable,
     /// The terminal agent is showing a dialog of its own instead of accepting input.
     AgentBlocked,
     /// Claude Code is asking whether to trust the Session's folder.
@@ -373,6 +375,7 @@ impl ApiErrorCode {
             Self::RenameBranchNotManaged => "rename_branch_not_managed",
             Self::RenameBranchNotTied => "rename_branch_not_tied",
             Self::InputLineBusy => "input_line_busy",
+            Self::InputLineUnreadable => "input_line_unreadable",
             Self::AgentBlocked => "agent_blocked",
             Self::AgentFolderNotTrusted => "agent_folder_not_trusted",
             Self::AgentFolderTrustRefused => "agent_folder_trust_refused",
@@ -501,6 +504,7 @@ impl ApiErrorCode {
             | Self::RenameBranchShared
             | Self::RenameBranchProtected
             | Self::InputLineBusy
+            | Self::InputLineUnreadable
             | Self::AgentBlocked
             | Self::AgentFolderNotTrusted
             | Self::AgentFolderTrustRefused
@@ -773,6 +777,7 @@ impl ApiErrorCode {
             b"rename_branch_not_managed" => Self::RenameBranchNotManaged,
             b"rename_branch_not_tied" => Self::RenameBranchNotTied,
             b"input_line_busy" => Self::InputLineBusy,
+            b"input_line_unreadable" => Self::InputLineUnreadable,
             b"agent_blocked" => Self::AgentBlocked,
             b"agent_folder_not_trusted" => Self::AgentFolderNotTrusted,
             b"agent_folder_trust_refused" => Self::AgentFolderTrustRefused,
@@ -874,6 +879,11 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
             b"omp_transcript_binding_required" => ManagedResumeCause::OmpTranscriptBindingRequired,
             b"codex_conversation_unverified" => ManagedResumeCause::CodexConversationUnverified,
             b"fork_parent_missing" => ManagedResumeCause::ForkParentMissing,
+            b"previous_probe_failed" => ManagedResumeCause::PreviousProbeFailed,
+            b"previous_probe_failed_in_sandbox_transcript" => {
+                ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
+            }
+            b"automatic_resume_disabled" => ManagedResumeCause::AutomaticResumeDisabled,
             _ => ManagedResumeCause::ExecutionContextUnattested,
         },
         _ => ManagedResumeCause::ExecutionContextUnattested,
@@ -1000,6 +1010,12 @@ pub enum ManagedResumeCause {
     CodexConversationUnverified,
     #[error("the parent of a fork with no conversation of its own is missing")]
     ForkParentMissing,
+    #[error("the previous resume probe failed")]
+    PreviousProbeFailed,
+    #[error("the previous resume probe failed and the sandbox transcript cannot be rebound")]
+    PreviousProbeFailedInSandboxTranscript,
+    #[error("automatic resume is disabled")]
+    AutomaticResumeDisabled,
     #[error("native execution context cannot be attested")]
     ExecutionContextUnattested,
 }
@@ -1015,6 +1031,11 @@ impl ManagedResumeCause {
             Self::OmpTranscriptBindingRequired => "omp_transcript_binding_required",
             Self::CodexConversationUnverified => "codex_conversation_unverified",
             Self::ForkParentMissing => "fork_parent_missing",
+            Self::PreviousProbeFailed => "previous_probe_failed",
+            Self::PreviousProbeFailedInSandboxTranscript => {
+                "previous_probe_failed_in_sandbox_transcript"
+            }
+            Self::AutomaticResumeDisabled => "automatic_resume_disabled",
             Self::ExecutionContextUnattested => "execution_context_unattested",
         }
     }
@@ -1054,6 +1075,20 @@ impl ManagedResumeCause {
                 "Managed resume refused: this fork has no conversation of its own and\n",
                 "its parent conversation is gone. Restore the parent, then retry.\n",
                 fresh_recovery_footer!()
+            ),
+            Self::PreviousProbeFailed => recovery_message!(
+                "Managed resume refused: the previous resume probe failed.\n\
+                 A qualified persistent pin can be retried manually."
+            ),
+            Self::PreviousProbeFailedInSandboxTranscript => concat!(
+                "Managed resume refused: the previous resume probe failed.\n",
+                "AoE cannot rebind this sandbox transcript. The conversation was preserved.\n",
+                fresh_recovery_footer!()
+            ),
+            Self::AutomaticResumeDisabled => concat!(
+                "Managed resume refused: automatic resume is disabled by\n",
+                "session.auto_resume_on_restart. Enable it to allow automatic resume,\n",
+                "or start or restart the session manually."
             ),
             Self::ExecutionContextUnattested => recovery_message!(
                 "Managed resume refused: execution context cannot be attested.\n\
@@ -1163,6 +1198,12 @@ mod tests {
             ("pi_pinned_fork_unsupported", PiPinnedForkUnsupported),
             ("codex_conversation_unverified", CodexConversationUnverified),
             ("fork_parent_missing", ForkParentMissing),
+            (PreviousProbeFailed.as_str(), PreviousProbeFailed),
+            (
+                PreviousProbeFailedInSandboxTranscript.as_str(),
+                PreviousProbeFailedInSandboxTranscript,
+            ),
+            (AutomaticResumeDisabled.as_str(), AutomaticResumeDisabled),
             ("execution_context_unattested", ExecutionContextUnattested),
             ("secret-token", ExecutionContextUnattested),
             (
@@ -1346,6 +1387,7 @@ mod tests {
             GroupSessionsRequired,
             SessionNotRunning,
             InputLineBusy,
+            InputLineUnreadable,
             AgentBlocked,
             AgentFolderNotTrusted,
             AgentFolderTrustRefused,

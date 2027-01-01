@@ -191,7 +191,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
             crate::daemon::DaemonClientError::ResponseTooLarge { .. }
         ));
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 }
 
@@ -234,7 +234,7 @@ async fn row_replay_keeps_later_pages_after_retention_gap() {
             .collect::<Vec<_>>()
     );
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]

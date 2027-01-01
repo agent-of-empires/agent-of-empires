@@ -249,12 +249,14 @@ impl State {
                 let pending = self.pending.take().expect("completed frame");
                 self.completed = Some(pending.id);
                 #[cfg(debug_assertions)]
-                let _ = ACK.compare_exchange(
-                    pending.acknowledgement,
-                    u64::MAX,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
+                {
+                    _ = ACK.compare_exchange(
+                        pending.acknowledgement,
+                        u64::MAX,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
                 Ok(true)
             }
             Err(error) if is_backpressure(&error) => {
@@ -300,7 +302,7 @@ impl State {
         bytes.extend_from_slice(b"\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m");
         self.recovery = Some((bytes, 0));
         request_redraw();
-        let _ = self.recover(
+        _ = self.recover(
             deadline.min(Instant::now() + Duration::from_millis(10)),
             None,
         );
@@ -500,7 +502,7 @@ fn restore_after_exit_in(
                 #[cfg(test)]
                 EXIT_CONTENDED.with(|observer| {
                     if let Some(observer) = observer.borrow_mut().take() {
-                        let _ = observer.send(());
+                        _ = observer.send(());
                     }
                 });
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -755,7 +757,7 @@ thread_local! {
 fn observe_blocked_output() {
     BLOCKED_OUTPUT.with(|observer| {
         if let Some(observer) = observer.borrow_mut().take() {
-            let _ = observer.send(());
+            _ = observer.send(());
         }
     });
 }

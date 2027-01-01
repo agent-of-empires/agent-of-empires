@@ -1197,11 +1197,7 @@ impl HomeView {
             self.diff_area = self.active_diff_area(area);
         }
         if let Some(ref mut diff) = self.diff_view {
-            // Compute diff for selected file if not cached
-            let _ = diff.get_current_diff();
-            if diff.selected_file_is_markdown() {
-                let _ = diff.get_current_file_contents();
-            }
+            diff.load_selected();
 
             // No list/preview divider exists while the diff takeover owns the screen;
             // clear it so a stale value can't hit-test as draggable.
@@ -2152,7 +2148,10 @@ impl HomeView {
     }
 
     /// One list row, with `attention` counted once for the frame.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each row needs its own selection and match state plus the shared frame layout and attention counts."
+    )]
     fn render_list_line(
         &self,
         item: &Item,

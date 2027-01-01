@@ -129,7 +129,7 @@ impl ListStack for Lists<'_> {
 }
 impl Drop for Lists<'_> {
     fn drop(&mut self) {
-        let _ = self.store.truncate(self.collection, 0);
+        _ = self.store.truncate(self.collection, 0);
     }
 }
 
@@ -191,7 +191,7 @@ impl Table<TextRef> for Parts<'_> {
 }
 impl Drop for Parts<'_> {
     fn drop(&mut self) {
-        let _ = self.store.truncate(self.collection, 0);
+        _ = self.store.truncate(self.collection, 0);
     }
 }
 
@@ -514,7 +514,7 @@ impl Drop for Document<'_> {
     fn drop(&mut self) {
         let end = self.end.or_else(|| self.source.store.collection().ok());
         if let Some(end) = end {
-            let _ = self.source.store.clear_collections(self.start, end);
+            _ = self.source.store.clear_collections(self.start, end);
         }
     }
 }

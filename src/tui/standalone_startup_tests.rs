@@ -25,11 +25,11 @@ struct StartupChild {
 impl Drop for StartupChild {
     fn drop(&mut self) {
         if !matches!(self.process.try_wait(), Ok(Some(_))) {
-            let _ = self.process.kill();
+            _ = self.process.kill();
         }
-        let _ = self.process.wait();
+        _ = self.process.wait();
         if let Some(stderr) = self.stderr.take() {
-            let _ = stderr.join();
+            _ = stderr.join();
         }
     }
 }

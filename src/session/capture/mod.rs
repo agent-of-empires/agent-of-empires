@@ -313,7 +313,7 @@ fn capture_stdout(
         let result = stdout_pipe
             .take(max_stdout_bytes.saturating_add(1) as u64)
             .read_to_end(&mut buf);
-        let _ = stdout_tx.send((buf, result));
+        _ = stdout_tx.send((buf, result));
     });
 
     let status = loop {
@@ -322,15 +322,15 @@ fn capture_stdout(
             Ok(None) => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    _ = child.kill();
+                    _ = child.wait();
                     return Err(anyhow::anyhow!("{} timed out", label));
                 }
                 std::thread::sleep(Duration::from_millis(50).min(deadline - now));
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                _ = child.kill();
+                _ = child.wait();
                 return Err(anyhow::anyhow!("Failed to wait on {}: {}", label, error));
             }
         }

@@ -204,7 +204,7 @@ async fn retained_queue_drain_retry_preserves_merged_ids_without_duplicate_rows(
     assert_eq!(result.prompt_ids, [vec!["queued-second", "queued-third"]]);
     assert!(!result.incomplete);
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -333,7 +333,7 @@ async fn retained_blocks_preserve_groups_output_precedence_and_elicitation_remov
         [("orphan".into(), "latest orphan output".into())]
     );
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -399,7 +399,7 @@ async fn retained_read_rejects_content_changes_between_byte_blocks() {
     assert_eq!(next.highest, 2);
     assert!(next.rows.iter().any(|row| row.1 == "retained-2"));
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -463,7 +463,7 @@ async fn retained_read_preserves_later_content_after_pinned_sequence_gaps() {
         ["message-18", "message-19", "message-20"]
     );
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -524,7 +524,7 @@ async fn persisted_attachment_objects_and_sequences_keep_prompt_and_completeness
         assert_eq!(result.attachments, [2]);
     }
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -650,7 +650,7 @@ async fn malformed_incompatibility_does_not_stop_a_retained_tool() {
         );
     }
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -772,7 +772,7 @@ async fn retained_loader_rejects_coherent_successful_blocks_with_distinct_identi
         .downcast_ref::<crate::acp::client::HttpError>()
         .is_none());
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -987,7 +987,7 @@ async fn malformed_retained_events_preserve_valid_output_and_report_incompletene
         ));
     }
     server.abort();
-    let _ = server.await;
+    _ = server.await;
     assert!(
         observations
             .iter()

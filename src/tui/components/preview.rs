@@ -144,7 +144,10 @@ impl PreviewLayout {
 pub struct Preview;
 
 impl Preview {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The terminal pane needs its capture, visibility, and activation context together."
+    )]
     pub fn render_terminal_preview(
         frame: &mut Frame,
         area: Rect,
@@ -271,7 +274,10 @@ impl Preview {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The preview combines session metadata and cached output with independently chosen layout settings."
+    )]
     pub fn render_with_cache(
         frame: &mut Frame,
         area: Rect,

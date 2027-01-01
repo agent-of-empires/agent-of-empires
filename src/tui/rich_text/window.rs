@@ -392,7 +392,7 @@ impl<'a> Index<'a> {
 impl Drop for Index<'_> {
     fn drop(&mut self) {
         if let Some(end) = self.end.or_else(|| self.store.collection().ok()) {
-            let _ = self.store.clear_collections(self.start, end);
+            _ = self.store.clear_collections(self.start, end);
         }
     }
 }

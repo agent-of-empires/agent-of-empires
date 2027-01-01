@@ -70,11 +70,12 @@ mod tests {
                         let (result, ()) = tokio::join!(
                             biased;
                             send(b"READY=1\n"),
-                            async { let _ = started.send(()); }
+                            // If entry times out, the test drops this receiver then drains the worker.
+                            async { _ = started.send(()); }
                         );
                         result
                     });
-                let _ = sent.send(result);
+                _ = sent.send(result);
             });
             let entry = entered.recv_timeout(Duration::from_secs(5));
             drop(entered);

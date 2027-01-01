@@ -5618,7 +5618,7 @@ async fn a_prompt_whose_container_vanishes_before_the_send_is_queued() {
     struct ReleaseInspect(std::path::PathBuf);
     impl Drop for ReleaseInspect {
         fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "");
+            _ = std::fs::write(&self.0, "");
         }
     }
     for fail_write in [true, false] {
@@ -5846,7 +5846,7 @@ struct KillPane(crate::tmux::Session);
 
 impl Drop for KillPane {
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        _ = self.0.kill();
     }
 }
 
@@ -5886,7 +5886,7 @@ struct PaneApprovalFixture {
 
 impl Drop for PaneApprovalFixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(crate::hooks::hook_base_path().join(&self.id));
+        _ = std::fs::remove_dir_all(crate::hooks::hook_base_path().join(&self.id));
     }
 }
 
@@ -6481,7 +6481,7 @@ async fn pane_approval_takes_one_decision_and_delivers_its_wake_key() {
     // reply, sees the report still naming the prompt, and reports the failed
     // delivery rather than a settled prompt the provider may still be waiting on.
     let restarted = super::super::PaneApprovals::default();
-    let _ = fixture.pane.as_ref().unwrap().0.kill();
+    fixture.pane.as_ref().unwrap().0.kill().unwrap();
     assert!(matches!(
         super::super::pane_answer(
             &instance,

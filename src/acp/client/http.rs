@@ -1370,7 +1370,7 @@ impl HttpClient {
             let endpoint = self.endpoint.clone();
             let cache = self.passphrase_session.clone();
             let cleanup = tokio::task::spawn_blocking(move || cache.invalidate(&endpoint));
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), cleanup).await;
+            _ = tokio::time::timeout(std::time::Duration::from_millis(100), cleanup).await;
         }
     }
 
@@ -1925,7 +1925,7 @@ const CAUSE_LIMIT: usize = 1024;
 /// oversized body must not hold up the error.
 async fn bounded_text(mut res: reqwest::Response) -> String {
     let mut body = Vec::new();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         while body.len() < CAUSE_LIMIT {
             match res.chunk().await {
                 Ok(Some(chunk)) => {
@@ -2222,7 +2222,9 @@ mod tests {
                 .await
                 .unwrap_err();
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "{error}");
+            }
             assert_eq!(error.to_string(), message, "{code:?}");
         }
     }
@@ -2258,7 +2260,9 @@ mod tests {
             "{error:?}"
         );
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -2417,7 +2421,9 @@ mod tests {
             })
             .await;
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "{error}");
+            }
             let error = error.unwrap();
             match (status, code, &error) {
                 (502, "preview_failed", HttpError::PluginPreviewFailed(cause)) => {
@@ -2519,7 +2525,10 @@ mod tests {
             });
             let client =
                 HttpClient::new(endpoint(&format!("http://{address}"), Some("secret"))).unwrap();
-            let _ = client.prompt("session", "hello", None, false, origin).await;
+            let result = client.prompt("session", "hello", None, false, origin).await;
+            assert!(
+                matches!(result, Err(HttpError::Server { status, .. }) if status == StatusCode::INTERNAL_SERVER_ERROR)
+            );
             let request = server.await.unwrap();
             let sent = request
                 .lines()

@@ -373,7 +373,7 @@ fn run(
                             }
                             crate::tui::clipboard::finalize_export(file)
                         })();
-                        let _ = copy.reply.send(result);
+                        _ = copy.reply.send(result);
                         if matches!(flow, Flow::Reload) {
                             break;
                         }

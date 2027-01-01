@@ -645,7 +645,7 @@ fn exit_restores_modes_after_render_panic_or_poisoned_partial_frame() {
                 let _held = output.lock().unwrap();
                 panic!("interrupted pending output");
             }
-            let _ = frame_in(&output, |_| {
+            _ = frame_in(&output, |_| {
                 let mut writer = Output::default();
                 writer.write_all(b"UNPAINTED-END").unwrap();
                 writer.flush().unwrap();
@@ -731,7 +731,7 @@ fn osc_shutdown_cancels_mutex_preamble_and_partial_payload_without_false_receipt
                     writer.write_all(b"PAYLOAD")
                 },
             );
-            let _ = finished.send(result);
+            _ = finished.send(result);
         });
         let mut received = Vec::new();
         if phase == "payload" {

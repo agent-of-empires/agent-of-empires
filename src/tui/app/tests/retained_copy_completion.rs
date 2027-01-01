@@ -108,7 +108,7 @@ async fn retained_admitted_copy_reports_completion_after_presentation_invalidati
     impl Drop for Release {
         fn drop(&mut self) {
             if let Some(release) = self.0.take() {
-                let _ = release.send(());
+                _ = release.send(());
             }
         }
     }
@@ -320,5 +320,5 @@ async fn retained_admitted_copy_reports_completion_after_presentation_invalidati
     assert_eq!(std::fs::read(&sink).unwrap(), CONTENT.as_bytes());
     drop(app);
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }

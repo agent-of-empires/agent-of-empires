@@ -48,7 +48,7 @@ async fn wait_for_theme(
             }
             if let Some(worker) = view.worker.as_ref() {
                 let mut signal = worker.results.clone();
-                let _ = signal.changed().await;
+                _ = signal.changed().await;
             } else {
                 tokio::time::sleep_until(view.next_read).await;
             }
@@ -257,7 +257,7 @@ async fn retained_reader_recovers_discovery_and_uses_pre_trash_roots() {
     assert!(!preserved.contains("REPLACEMENT-CONTENT"));
     drop(view);
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -307,7 +307,7 @@ async fn retained_empty_history_still_discloses_known_loss() {
     assert!(!text.contains("history is incomplete"), "{text}");
     drop(view);
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -429,7 +429,7 @@ async fn mounted_reader_acquires_backfilled_stop_and_same_bounds_replacement() {
     assert!(!copied.contains("BEFORE-TEARDOWN"));
     drop(view);
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -533,7 +533,7 @@ async fn recorded_times_survive_retained_paint_and_copy_without_labeling_imports
     assert!(!copied.contains(&imported_label));
     drop(view);
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -569,7 +569,7 @@ async fn obsolete_initial_read_is_cancelled_without_publishing_a_snapshot() {
     );
     assert!(results.borrow().is_none());
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -651,7 +651,7 @@ async fn dropping_a_mounted_reader_cancels_an_in_flight_reload() {
     );
     assert!(Arc::ptr_eq(results.borrow().as_ref().unwrap(), &previous));
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -745,7 +745,7 @@ async fn selection_copy_rebuilds_an_evicted_width_without_losing_offscreen_conte
     assert_eq!(copied, expected);
     drop(view);
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -776,7 +776,7 @@ async fn stable_gaps_and_unrelated_writes_do_not_reload_retained_content() {
             let query = axum::extract::Query::<crate::acp::protocol::RetainedSourceQuery>::try_from_uri(request.uri()).unwrap().0;
             if query.after == 0 && query.seq.is_none() { reads.fetch_add(1, Ordering::SeqCst); }
             let response = next.run(request).await;
-            if query.after == u64::MAX { let _ = probes.try_send(()); }
+            if query.after == u64::MAX { _ = probes.try_send(()); }
             response
         },
     ));
@@ -829,7 +829,7 @@ async fn stable_gaps_and_unrelated_writes_do_not_reload_retained_content() {
     assert!(!view.message.contains("incomplete"));
     drop(view);
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -911,7 +911,7 @@ async fn persisted_attachment_forms_render_and_copy_the_same_prompt_and_count() 
     }
     assert_eq!(copies[0], copies[1]);
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -1041,7 +1041,7 @@ async fn failed_reader_backs_off_until_a_usable_window_resets_retry_cadence() {
     assert!(painted(&terminal).contains("LAST-READABLE-WINDOW"));
     assert!(view.message.contains("Transcript read failed"));
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[cfg(unix)]
@@ -1168,7 +1168,7 @@ async fn dropping_retained_view_keeps_original_helper_owned_before_newer_live_co
     assert_eq!(copied.matches("ORIGINAL-RETAINED-COPY").count(), 1);
     assert!(copied.ends_with("NEWER-LIVE-COPY"));
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -1299,7 +1299,7 @@ async fn source_replacement_cancels_already_prepared_copy_before_clipboard_admis
     assert_eq!(*written.lock().unwrap(), ["CLIPBOARD-BARRIER", expected]);
     drop(view);
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[tokio::test]
@@ -1462,5 +1462,5 @@ async fn oversized_tool_output_copies_exactly_after_width_eviction() {
     assert_eq!(copied, format!("{first}\n{second}\n").repeat(8) + END);
     drop(view);
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }

@@ -269,7 +269,7 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         );
         // Keep the size owner alive until the TUI identifies it and renders the notice.
         h.wait_for_timeout("Web dashboard took control", Duration::from_secs(10));
-        let _ = ws.close(None).await;
+        _ = ws.close(None).await;
     });
 }
 
