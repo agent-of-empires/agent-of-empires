@@ -19,7 +19,7 @@ const SAVE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 const REPLY_RECORDS_SCRIPT: &str = r#"c=$(printenv "$1")
 [ -n "$c" ] || c=$HOME/$2
 for f in "$c/$3"/*/"$4"; do
-  [ -f "$f" ] && grep -F -- "$5" "$f"
+  [ -f "$f" ] && n=$(grep -n -m 1 -F -- "$5" "$f") && tail -n "+${n%%:*}" "$f"
 done
 exit 0
 "#;
