@@ -14,8 +14,21 @@ export function overlapping(sessionId: string, paths: readonly string[]): string
   return null;
 }
 
-/** When the Daemon answered each of a Session's changes, with the paths it touched. */
-const answered = new Map<string, { paths: readonly string[]; at: number }[]>();
+/** When the Daemon answered each of a Session's changes, in which order, and the paths it touched. */
+const answered = new Map<string, { paths: readonly string[]; at: number; seq: number }[]>();
+let answers = 0;
+
+/** How many changes the Daemon has answered so far: a pick records it to know what was answered after. */
+export function answeredSoFar(): number {
+  return answers;
+}
+
+/** Whether a change on `path` or a folder holding it was answered after `seen` answers. */
+export function changedSince(sessionId: string, path: string, seen: number): boolean {
+  return (answered.get(sessionId) ?? []).some(
+    (change) => change.seq > seen && change.paths.some((other) => isWithin(other, path)),
+  );
+}
 
 /**
  * When the Daemon answered changes on `path` or a folder holding it: a listing of its folder from before may show what
@@ -45,7 +58,7 @@ export function oneAtATime<R>(
   const before = lastChange.get(sessionId) ?? Promise.resolve();
   const answer = before.then(request);
   const run = answer.then((result) => {
-    answered.set(sessionId, [...(answered.get(sessionId) ?? []), { paths, at: Date.now() }]);
+    answered.set(sessionId, [...(answered.get(sessionId) ?? []), { paths, at: Date.now(), seq: ++answers }]);
     return apply(result);
   });
   void run

@@ -27,7 +27,7 @@ import {
 } from "../lib/fileEditGuard";
 import { isImeComposing } from "../lib/ime";
 import { toastBus } from "../lib/toastBus";
-import { changedAt, oneAtATime, overlapping } from "../lib/treeChanges";
+import { answeredSoFar, changedAt, changedSince, oneAtATime, overlapping } from "../lib/treeChanges";
 import { BUTTON_GHOST_SM, BUTTON_SECONDARY_SM, INPUT } from "../lib/surfaces";
 import { useFilesIndex } from "./acp/useFilesIndex";
 import { Chevron } from "./diff/DiffFileRows";
@@ -61,7 +61,7 @@ interface Props {
 /** What App hands the tree on desktop and phone alike. */
 export type FileTreeProps = Omit<Props, "sessionId">;
 
-type Editing = { kind: "file" | "dir"; parent: string } | { kind: "rename"; path: string };
+type Editing = { kind: "file" | "dir"; parent: string } | { kind: "rename"; path: string; picked: number };
 
 // Marks a tree drag; a separate type keeps drops of outside files and text out.
 const DRAG_TYPE = "application/x-aoe-project-path";
@@ -69,7 +69,7 @@ const DRAG_TYPE = "application/x-aoe-project-path";
  * The entry this page is dragging. A drop names no entry itself, since another page can build any payload; it carries
  * this drag's random token, which no other page knows.
  */
-let dragging: { sessionId: string; path: string; token: string } | null = null;
+let dragging: { sessionId: string; path: string; token: string; picked: number } | null = null;
 const ROW =
   "w-full flex items-center gap-1.5 pr-3 py-1 max-md:py-2.5 text-left font-mono md:text-meta max-md:text-[13px]";
 const indent = (depth: number) => ({ paddingLeft: `${depth * 16 + 12}px` });
@@ -136,7 +136,12 @@ function ProjectTree({
   const [menu, setMenu] = useState<PathMenuState | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
   const [editing, setEditing] = useState<Editing | null>(null);
-  const [deleting, setDeleting] = useState<{ row: TreeRow; unsaved: boolean; consent: FileEditsConsent } | null>(null);
+  const [deleting, setDeleting] = useState<{
+    row: TreeRow;
+    unsaved: boolean;
+    consent: FileEditsConsent;
+    picked: number;
+  } | null>(null);
   // A pending name entry, delete confirmation or menu ends when editing stops being allowed, and stays ended.
   const [editAllowed, setEditAllowed] = useState(canEdit);
   if (editAllowed !== canEdit) {
@@ -259,16 +264,16 @@ function ProjectTree({
     return other !== null;
   };
 
-  // Picked from a row a change has since replaced, as when a dialog stayed open across it.
-  const changedSincePicked = (path: string) => {
-    if (!stale(path)) return false;
+  // Picked from a row a change has since replaced, or changed while a dialog, rename or drag was open.
+  const changedSincePicked = (path: string, picked: number) => {
+    if (!stale(path) && !changedSince(sessionId, path, picked)) return false;
     toastBus.handler?.error(`${path} changed since you picked it. Check it and try again.`);
     load(parentOf(path));
     return true;
   };
 
-  const move = async (from: string, to: string) => {
-    if (!writable(from) || from === to || busy(from, to) || changedSincePicked(from)) return;
+  const move = async (from: string, to: string, picked: number) => {
+    if (!writable(from) || from === to || busy(from, to) || changedSincePicked(from, picked)) return;
     const edits = unsavedEdits(from);
     if (edits === "saving" || (edits && !window.confirm(`Discard unsaved file changes in ${from}?`))) return;
     const consent = fileEditsConsent(sessionId, from);
@@ -301,7 +306,7 @@ function ProjectTree({
     if (edit.kind === "rename") {
       // A name with a folder in it, or a leading "/", is a path from the project root, so renaming can also move.
       const fromRoot = value.trim().startsWith("/") || name.includes("/");
-      return move(edit.path, fromRoot ? name : joinPath(parentOf(edit.path), name));
+      return move(edit.path, fromRoot ? name : joinPath(parentOf(edit.path), name), edit.picked);
     }
     const path = joinPath(edit.parent, name);
     if (busy(path)) return;
@@ -326,12 +331,13 @@ function ProjectTree({
 
   const askDelete = (row: TreeRow) => {
     const edits = unsavedEdits(row.path);
-    if (edits !== "saving") setDeleting({ row, unsaved: edits, consent: fileEditsConsent(sessionId, row.path) });
+    if (edits !== "saving")
+      setDeleting({ row, unsaved: edits, consent: fileEditsConsent(sessionId, row.path), picked: answeredSoFar() });
   };
 
-  const remove = async (row: TreeRow, asked: FileEditsConsent) => {
+  const remove = async (row: TreeRow, asked: FileEditsConsent, picked: number) => {
     setDeleting(null);
-    if (!writable(row.path) || busy(row.path) || changedSincePicked(row.path)) return;
+    if (!writable(row.path) || busy(row.path) || changedSincePicked(row.path, picked)) return;
     // A save may have started, or a draft changed, while the dialog was open.
     const late = unsavedEdits(row.path, asked);
     if (late === "saving" || (late && !window.confirm(`Discard unsaved file changes in ${row.path}?`))) return;
@@ -386,7 +392,8 @@ function ProjectTree({
     else if (e.key === "ArrowUp") focus(i - 1);
     else if (row.kind === "dir" && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
       setOpen(row.path, e.key === "ArrowRight");
-    } else if (writableRow(row) && e.key === "F2") setEditing({ kind: "rename", path: row.path });
+    } else if (writableRow(row) && e.key === "F2")
+      setEditing({ kind: "rename", path: row.path, picked: answeredSoFar() });
     // A Mac laptop's delete key sends Backspace; Cmd+Backspace deletes, as in Finder.
     else if (writableRow(row) && (e.key === "Delete" || (e.key === "Backspace" && e.metaKey))) askDelete(row);
     else return;
@@ -404,7 +411,7 @@ function ProjectTree({
         ? [
             { label: "New file", run: () => startCreate("file", folder) },
             { label: "New folder", run: () => startCreate("dir", folder) },
-            { label: "Rename", run: () => setEditing({ kind: "rename", path: row.path }) },
+            { label: "Rename", run: () => setEditing({ kind: "rename", path: row.path, picked: answeredSoFar() }) },
             { label: "Delete", run: () => askDelete(row), danger: true },
           ]
         : undefined,
@@ -436,7 +443,11 @@ function ProjectTree({
             dragging = null;
             if (dragged?.sessionId !== sessionId || e.dataTransfer.getData(DRAG_TYPE) !== dragged.token) return;
             if (isWithin(dragged.path, folder)) return;
-            void move(dragged.path, joinPath(folder, dragged.path.slice(dragged.path.lastIndexOf("/") + 1)));
+            void move(
+              dragged.path,
+              joinPath(folder, dragged.path.slice(dragged.path.lastIndexOf("/") + 1)),
+              dragged.picked,
+            );
           },
         }
       : canEdit
@@ -498,7 +509,7 @@ function ProjectTree({
           const token = Math.random().toString(36).slice(2);
           e.dataTransfer.setData(DRAG_TYPE, token);
           e.dataTransfer.effectAllowed = "move";
-          dragging = { sessionId, path: row.path, token };
+          dragging = { sessionId, path: row.path, token, picked: answeredSoFar() };
         }}
         onDragEnd={() => (dragging = null)}
         {...dropProps(row.kind === "dir" ? row.path : parentOf(row.path), row)}
@@ -627,7 +638,7 @@ function ProjectTree({
           path={deleting.row.path}
           folder={deleting.row.kind === "dir"}
           unsaved={deleting.unsaved}
-          onConfirm={() => void remove(deleting.row, deleting.consent)}
+          onConfirm={() => void remove(deleting.row, deleting.consent, deleting.picked)}
           onCancel={() => setDeleting(null)}
         />
       )}
