@@ -58,6 +58,10 @@ pub enum ContextMenuAction {
     ToggleHidden,
     /// Restore a trashed session.
     Restore,
+    Recovery,
+    ObserveExisting,
+    RetryOperation,
+    StopExisting,
     RetryTrash,
     /// Set the session's own `mcp.access` layer to the level the row names.
     SetMcpAccess(aoe_daemon_client::McpAccess),
@@ -278,6 +282,42 @@ impl ContextMenuDialog {
             self.source_links.push(ContextSourceLink { url, plugin_id });
             self.items
                 .push((ContextMenuAction::OpenSource(index), label));
+        }
+        self
+    }
+
+    pub fn with_recovery(
+        mut self,
+        recovery: Option<&crate::session::SessionRecovery>,
+        current: bool,
+        controls_available: bool,
+    ) -> Self {
+        let Some(recovery) = recovery else {
+            return self;
+        };
+        self.items.push((
+            ContextMenuAction::Recovery,
+            "Recovery diagnostic and choices".to_owned(),
+        ));
+        if current && recovery.actions.attach {
+            self.items.push((
+                ContextMenuAction::ObserveExisting,
+                "Observe existing runtime / transcript".to_owned(),
+            ));
+        }
+        if current && controls_available {
+            if recovery.actions.retry_operation {
+                self.items.push((
+                    ContextMenuAction::RetryOperation,
+                    "Retry operation with explicit input".to_owned(),
+                ));
+            }
+            if recovery.actions.stop {
+                self.items.push((
+                    ContextMenuAction::StopExisting,
+                    "Stop owned runtime".to_owned(),
+                ));
+            }
         }
         self
     }

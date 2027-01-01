@@ -489,13 +489,14 @@ async fn apply_ws_message(
             seq,
             state: reduced,
             unchanged,
+            recovery_present,
         }) => {
             let was_active = state.transcript.turn_active;
             let prior_host_intent = state.transcript.host_prompt_intent;
             let prior_failure = state.transcript.config_option_switch_failed.clone();
             if state
                 .transcript
-                .apply_reduced_state(seq, *reduced, &unchanged)
+                .apply_reduced_state(seq, *reduced, &unchanged, recovery_present)
             {
                 state.interaction_changed();
             }
@@ -2754,6 +2755,7 @@ pub(crate) fn approval_update_for_test(nonce: &str, seq: u64) -> WsMessage {
     WsMessage::ReducedState {
         seq,
         unchanged: Vec::new(),
+        recovery_present: false,
         state: Box::new(crate::acp::state::AcpState {
             pending_approvals: vec![crate::acp::approvals::Approval {
                 nonce: crate::acp::approvals::Nonce(nonce.into()),
@@ -4194,6 +4196,7 @@ mod tests {
                 seq,
                 state: Box::new(acp.clone()),
                 unchanged: Vec::new(),
+                recovery_present: false,
             })
         };
         let mut state = test_state();
@@ -4420,6 +4423,7 @@ mod tests {
                 state
             }),
             unchanged: Vec::new(),
+            recovery_present: false,
         })
     }
 
@@ -4650,6 +4654,7 @@ mod tests {
                 seq,
                 state: Box::new(reduced),
                 unchanged,
+                recovery_present: false,
             })
         };
         let mut state = test_state();

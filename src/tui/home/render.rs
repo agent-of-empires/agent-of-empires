@@ -1089,6 +1089,19 @@ impl HomeView {
     ) {
         self.painted_confirmation = None;
         self.painted_rows = None;
+        if let Some(dialog) = &mut self.restart_dialog {
+            let transport_available = self
+                .selected_session
+                .as_deref()
+                .is_some_and(|id| self.session_feed.can_submit(id));
+            let current_recovery = self
+                .selected_session
+                .as_deref()
+                .and_then(|id| self.session_feed.applied_session(id))
+                .and_then(|row| row.recovery.as_ref())
+                .filter(|_| self.session_feed.current_observation_applied());
+            dialog.set_current_recovery(current_recovery, transport_available);
+        }
         // Hidden bars and takeover views must not retain clickable regions.
         self.footer_buttons.clear();
         self.tips_badge_rect = None;
@@ -2869,7 +2882,13 @@ impl HomeView {
         }) else {
             return;
         };
-        let output = preview::PreviewLayout::compute(rect, compact, false, info_height).output;
+        let recovery = terminal_focused
+            .then(|| self.session_feed.applied_session(&id))
+            .flatten()
+            .and_then(|row| row.recovery.as_ref());
+        let output = preview::PreviewLayout::compute(rect, compact, false, info_height)
+            .with_recovery(recovery)
+            .output;
         self.apply_split_capture(output.width, output.height, select);
         select(self).ensure_parsed();
         let cache = match (terminal_focused, container) {
@@ -2892,6 +2911,10 @@ impl HomeView {
                 frame,
                 rect,
                 inst,
+                self.session_feed
+                    .applied_session(&id)
+                    .and_then(|row| row.recovery.as_ref()),
+                self.session_feed.current_observation_applied(),
                 cached,
                 scroll_offset,
                 theme,
@@ -3315,6 +3338,11 @@ impl HomeView {
                 show_info,
                 preview::agent_info_height(inst),
             )
+            .with_recovery(
+                self.session_feed
+                    .applied_session(id)
+                    .and_then(|row| row.recovery.as_ref()),
+            )
             .output;
             if output.width == 0 || output.height == 0 {
                 continue;
@@ -3708,7 +3736,15 @@ impl HomeView {
             }
         };
         let show_info = self.show_preview_info;
-        let output = preview::PreviewLayout::compute(inner, compact, show_info, info_height).output;
+        let agent_preview = matches!(self.view_mode, ViewMode::Structured);
+        let output = preview::PreviewLayout::compute(inner, compact, show_info, info_height)
+            .with_recovery(
+                agent_preview
+                    .then(|| self.session_feed.applied_session(&id))
+                    .flatten()
+                    .and_then(|row| row.recovery.as_ref()),
+            )
+            .output;
         self.refresh_hover_capture(&id, &pane, output);
         let Some(inst) = self.get_instance(&id) else {
             return true;
@@ -3720,11 +3756,15 @@ impl HomeView {
             .map_or(0, |text| text.lines.len());
         let scroll = passive_capture_scroll_offset(lines, output.height as usize, cache.cursor);
         let cached = CachedPreview::new(cache.parsed_text.as_ref(), cache.is_pending_for(&id));
-        if matches!(self.view_mode, ViewMode::Structured) {
+        if agent_preview {
             Preview::render_with_cache(
                 frame,
                 inner,
                 inst,
+                self.session_feed
+                    .applied_session(&id)
+                    .and_then(|row| row.recovery.as_ref()),
+                self.session_feed.current_observation_applied(),
                 cached,
                 scroll,
                 theme,
@@ -3993,7 +4033,13 @@ impl HomeView {
             return;
         }
 
-        if selected_stopped {
+        if selected_stopped
+            && self
+                .selected_session
+                .as_deref()
+                .and_then(|id| self.session_feed.applied_session(id))
+                .is_none_or(|row| row.recovery.is_none())
+        {
             self.render_stopped_preview(frame, inner, theme);
             self.paint_preview_selection(frame, theme);
             return;
@@ -4100,6 +4146,11 @@ impl HomeView {
                                 show_info,
                                 preview::agent_info_height(inst),
                             )
+                            .with_recovery(
+                                self.session_feed
+                                    .applied_session(&inst.id)
+                                    .and_then(|row| row.recovery.as_ref()),
+                            )
                             .output
                         })
                         .unwrap_or(inner);
@@ -4127,6 +4178,10 @@ impl HomeView {
                                 frame,
                                 inner,
                                 inst,
+                                self.session_feed
+                                    .applied_session(id)
+                                    .and_then(|row| row.recovery.as_ref()),
+                                self.session_feed.current_observation_applied(),
                                 CachedPreview::new(
                                     self.preview_cache.parsed_text.as_ref(),
                                     self.preview_cache.is_pending_for(id),
@@ -4807,6 +4862,21 @@ impl HomeView {
     /// (the transcript lives in the `aoe serve` daemon), so explain how to open the real
     /// view instead of leaving ` Output ` blank.
     fn render_structured_preview(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let recovery = self
+            .selected_session
+            .as_deref()
+            .and_then(|id| self.session_feed.applied_session(id))
+            .and_then(|row| row.recovery.as_ref());
+        let layout = preview::PreviewLayout::compute(area, false, false, 0).with_recovery(recovery);
+        if let (Some(banner), Some(recovery)) = (layout.recovery, recovery) {
+            preview::render_session_recovery(
+                frame,
+                banner,
+                recovery,
+                self.session_feed.current_observation_applied(),
+                theme,
+            );
+        }
         let inst = self
             .selected_session
             .as_ref()
@@ -4828,7 +4898,7 @@ impl HomeView {
         };
         render_placeholder(
             frame,
-            area,
+            layout.output,
             theme,
             Placeholder {
                 heading: "Structured view",
