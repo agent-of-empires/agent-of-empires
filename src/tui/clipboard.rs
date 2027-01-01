@@ -266,6 +266,22 @@ pub fn copy_to_clipboard(text: &str) -> String {
     copy_to_clipboard_with_ticket(text).0
 }
 
+pub(super) fn is_latest_ticket(ticket: u64) -> bool {
+    let Some(shared) = ACTIVE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .upgrade()
+    else {
+        return false;
+    };
+    let latest = shared
+        .queue
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .latest;
+    latest == ticket
+}
+
 pub(super) fn copy_to_clipboard_with_ticket(text: &str) -> (String, Option<u64>) {
     let result = (|| {
         let ticket = reserve()?;

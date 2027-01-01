@@ -1670,6 +1670,9 @@ impl App {
                 self.home.clipboard_feedback(ticket, message);
                 refresh_needed = true;
             }
+            if self.home.expire_superseded_path_copy() {
+                refresh_needed = true;
+            }
 
             // Drag scrolling uses diffed repaint, not a full terminal clear.
             needs_full_refresh |= self.home.tick_preview_autoscroll();

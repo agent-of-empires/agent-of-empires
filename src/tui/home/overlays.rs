@@ -469,6 +469,13 @@ impl HomeView {
         failed
     }
 
+    pub(in crate::tui) fn expire_superseded_path_copy(&mut self) -> bool {
+        let Some(view) = self.diff_view.as_mut() else {
+            return false;
+        };
+        view.reconcile_superseded_path_copy()
+    }
+
     pub(in crate::tui) fn clipboard_feedback(&mut self, ticket: u64, message: String) {
         if let Some(view) = self.diff_view.as_mut() {
             if view.finish_path_copy(ticket, &message) {
