@@ -101,7 +101,7 @@ fn respond(
     let mut etag = String::with_capacity(hash.len() * 2 + 4);
     etag.push_str("W/\"");
     for b in hash {
-        let _ = write!(etag, "{:02x}", b);
+        write!(etag, "{:02x}", b).expect("formatting into a String is infallible");
     }
     etag.push('"');
     let cache_control = cache_control_for(path).to_string();

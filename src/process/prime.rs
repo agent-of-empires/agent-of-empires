@@ -346,8 +346,17 @@ impl PrimeRuntime {
         })();
         if let Err(error) = result {
             drop(child.stdin.take());
-            let _ = child.kill();
-            let _ = child.wait();
+            // EOF can race the kill; only a reaped setup process can no longer commit.
+            if let Err(kill_error) = child.kill() {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    return Err(error.context(format!(
+                        "Prime guest setup termination unproven: {kill_error}"
+                    )));
+                }
+            }
+            if let Err(wait_error) = child.wait() {
+                return Err(error.context(format!("Prime guest setup reap unproven: {wait_error}")));
+            }
             if ready {
                 let mut rollback = self.guest_control("rollback")?;
                 rollback.arg(&self.directory).arg(&token);
@@ -1402,8 +1411,8 @@ exit 42
     #[cfg(target_os = "linux")]
     impl Drop for CleanupProbe {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            _ = self.0.kill();
+            _ = self.0.wait();
         }
     }
 
@@ -1443,7 +1452,7 @@ exit 42
                 let result = std::io::BufReader::new(stdout)
                     .read_line(&mut ready)
                     .map(|_| ready);
-                let _ = tx.send(result);
+                tx.send(result).expect("test must receive probe readiness");
             });
             assert_eq!(
                 rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(),
@@ -1653,14 +1662,14 @@ printf '{"failed":[]}\n'
             struct Release(std::path::PathBuf);
             impl Drop for Release {
                 fn drop(&mut self) {
-                    let _ = std::fs::write(&self.0, b"");
+                    _ = std::fs::write(&self.0, b"");
                 }
             }
             let prime = PrimeRuntime::new(program, root.path().into(), None).unwrap();
             struct PrivateRoot(std::path::PathBuf);
             impl Drop for PrivateRoot {
                 fn drop(&mut self) {
-                    let _ = std::fs::remove_dir_all(&self.0);
+                    _ = std::fs::remove_dir_all(&self.0);
                 }
             }
             let _private_root = PrivateRoot(prime.directory.clone());
@@ -1751,8 +1760,8 @@ printf '{"failed":[]}\n'
         struct Waiter(std::process::Child);
         impl Drop for Waiter {
             fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                _ = self.0.kill();
+                _ = self.0.wait();
             }
         }
         let root = tempfile::tempdir().unwrap();

@@ -213,7 +213,7 @@ impl LifecycleFeed {
         let (changes, result) = f(&mut tracker);
         for change in changes {
             // No subscriber (no plugin host) is fine.
-            let _ = self.tx.send(change);
+            _ = self.tx.send(change);
         }
         result
     }

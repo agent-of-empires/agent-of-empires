@@ -450,12 +450,12 @@ pub(crate) fn write_atomic(dir: BorrowedFd<'_>, name: &str, bytes: &[u8]) -> Res
     })();
     if let Err(e) = written {
         // Best-effort cleanup so a failed write does not leave the tmp around.
-        let _ = unlinkat(dir, tmp.as_str(), UnlinkatFlags::NoRemoveDir);
+        _ = unlinkat(dir, tmp.as_str(), UnlinkatFlags::NoRemoveDir);
         return Err(e);
     }
     if let Err(e) = renameat(dir, tmp.as_str(), dir, name) {
         // Best-effort cleanup so a failed rename does not leave the tmp around.
-        let _ = unlinkat(dir, tmp.as_str(), UnlinkatFlags::NoRemoveDir);
+        _ = unlinkat(dir, tmp.as_str(), UnlinkatFlags::NoRemoveDir);
         return Err(e).with_context(|| format!("renameat {tmp} -> {name}"));
     }
     Ok(())
@@ -558,8 +558,10 @@ pub(crate) fn remove_instance_dir(instance_id: &str) -> Result<()> {
                 // Gone, or a hostile symlink: unlink whatever is at the path
                 // so a future open succeeds. Without `RemoveDir` that removes
                 // the symlink itself, never its target.
-                let _ = unlinkat(base, instance_id, UnlinkatFlags::NoRemoveDir);
-                return Ok(());
+                return match unlinkat(base, instance_id, UnlinkatFlags::NoRemoveDir) {
+                    Ok(()) | Err(Errno::ENOENT) => Ok(()),
+                    Err(e) => Err(e).with_context(|| format!("unlinkat cleanup {instance_id}")),
+                };
             }
             Err(e) => return Err(e).with_context(|| format!("openat cleanup {instance_id}")),
         };

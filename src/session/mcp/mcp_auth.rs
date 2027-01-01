@@ -167,7 +167,7 @@ pub(super) fn hex(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         use std::fmt::Write;
-        let _ = write!(hex, "{byte:02x}");
+        _ = write!(hex, "{byte:02x}");
     }
     hex
 }
