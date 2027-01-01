@@ -3598,6 +3598,7 @@ fn plugin_command_available(
         command,
         display_name: binary,
         icon: None,
+        sign_in: None,
     };
     plugin_agents_available(&[agent], login_shell, cancel, false).contains(binary)
 }
@@ -4457,6 +4458,7 @@ pub(crate) mod tests {
                 command: "TOKEN=local login-agent",
                 display_name: "session-agent",
                 icon: None,
+                sign_in: None,
             },
             crate::plugin::agent_integration::PluginAgent {
                 plugin: "plugin-b",
@@ -4464,6 +4466,7 @@ pub(crate) mod tests {
                 command: "TOKEN=other login-agent --ignored",
                 display_name: "worker-agent",
                 icon: None,
+                sign_in: None,
             },
         ];
         std::fs::remove_file(home.path().join("probes")).ok();
@@ -4521,6 +4524,7 @@ pub(crate) mod tests {
                 command: "direct-agent",
                 display_name: "direct-agent",
                 icon: None,
+                sign_in: None,
             },
             crate::plugin::agent_integration::PluginAgent {
                 plugin: "plugin",
@@ -4528,6 +4532,7 @@ pub(crate) mod tests {
                 command: "login-agent",
                 display_name: "login-agent",
                 icon: None,
+                sign_in: None,
             },
         ];
         let expected = HashSet::from(["direct-agent".to_owned()]);

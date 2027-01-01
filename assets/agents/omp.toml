@@ -113,3 +113,7 @@ sandbox = "pane_scoped"
 [agent_integrations.reply_fallback]
 allow = [{ kind = "named", value = "Enter" }]
 deny = [{ kind = "named", value = "Down" }, { kind = "named", value = "Enter" }]
+
+[agent_integrations.profile.sign_in]
+command = "omp"
+api_key_env = "OMP_API_KEY"

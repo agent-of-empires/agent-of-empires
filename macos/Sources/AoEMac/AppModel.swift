@@ -8,6 +8,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var status: DaemonStatus = .stopped
     @Published private(set) var version: String?
     @Published private(set) var message: String?
+    @Published private(set) var probeError: String?
+    @Published private(set) var serviceNotice: String?
     @Published private(set) var busy = false
     @Published private(set) var loginItemState: LoginItemState = .notRegistered
     @Published private(set) var binaryPath: String?
@@ -27,6 +29,7 @@ final class AppModel: ObservableObject {
     private var pairTask: Task<Void, Never>?
     private var pairGeneration = 0
     private var activePairCode: PairCode?
+    private var onboardingNeedsRefresh = false
 
     init(
         controller: DaemonController? = nil,
@@ -93,7 +96,9 @@ final class AppModel: ObservableObject {
         guard let controller, !busy, !refreshing else { return }
         refreshing = true
         Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .utility) { () -> Result<(DaemonStatus, String?), Error> in
+            let result: Result<(DaemonStatus, String?), Error> = await Task.detached(
+                priority: .utility
+            ) {
                 do {
                     return .success((try controller.status(), try? controller.version()))
                 } catch {
@@ -105,11 +110,16 @@ final class AppModel: ObservableObject {
             switch result {
             case .success(let (status, version)):
                 self.status = status
-                self.version = version
+                if let version { self.version = version }
+                self.probeError = nil
+                if status.running {
+                    self.serviceNotice = nil
+                }
             case .failure(let error):
-                self.status = .stopped
-                self.message = error.localizedDescription
+                self.status = .unknown
+                self.probeError = error.localizedDescription
             }
+            self.refreshOnboarding()
         }
     }
 
@@ -149,13 +159,22 @@ final class AppModel: ObservableObject {
         }
         loginItemState = loginItem.state
     }
+    
+    /// Refreshes the login-item state when the app becomes active.
+    func refreshLoginItemState() {
+        loginItemState = loginItem.state
+    }
 
-    private func perform(_ action: @escaping @Sendable (DaemonController) throws -> (DaemonStatus, String?)) {
+    private func perform(
+        _ action: @escaping @Sendable (DaemonController) throws -> (DaemonStatus, String?)
+    ) {
         guard let controller, !busy else { return }
         busy = true
         message = nil
         Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .userInitiated) { () -> Result<(DaemonStatus, String?), Error> in
+            let result: Result<(DaemonStatus, String?), Error> = await Task.detached(
+                priority: .userInitiated
+            ) {
                 do {
                     return .success(try action(controller))
                 } catch {
@@ -168,24 +187,40 @@ final class AppModel: ObservableObject {
             case .success(let (status, version)):
                 self.status = status
                 if let version { self.version = version }
+                if status.running {
+                    self.serviceNotice = nil
+                }
                 self.refreshOnboarding()
             case .failure(let error):
-                self.message = error.localizedDescription
+                let text = error.localizedDescription
+                if text.contains("login service is installed") {
+                    self.serviceNotice = text
+                } else {
+                    self.message = text
+                }
             }
         }
     }
 
     func refreshOnboarding() {
-        guard !onboardingRefreshing else { return }
+        if onboardingRefreshing {
+            onboardingNeedsRefresh = true
+            return
+        }
         onboardingRefreshing = true
         let probe = self.probe
+        let daemonStatus = self.status
         Task { @MainActor [weak self] in
-            let state = await Task.detached(priority: .utility) {
-                probe.inspect()
+            let probeState = await Task.detached(priority: .utility) {
+                probe.inspect(daemonStatus: daemonStatus)
             }.value
             guard let self else { return }
-            self.onboarding = state
+            self.onboarding = probeState
             self.onboardingRefreshing = false
+            if self.onboardingNeedsRefresh {
+                self.onboardingNeedsRefresh = false
+                self.refreshOnboarding()
+            }
         }
     }
 
@@ -197,15 +232,17 @@ final class AppModel: ObservableObject {
             if let url = URL(string: string) {
                 NSWorkspace.shared.open(url)
             }
-        case .openApplication(let name):
-            let url = URL(fileURLWithPath: "/Applications/\(name).app")
+        case .openApplication(let path):
+            let url = URL(fileURLWithPath: path)
             if FileManager.default.fileExists(atPath: url.path) {
                 NSWorkspace.shared.open(url)
             } else {
-                message = "Could not find \(name) in Applications."
+                message = "Could not find \(url.lastPathComponent). Open it yourself, then check again."
             }
         case .openAgentSignIn(_, let command):
             TerminalLauncher.run(command: command)
+        case .retry:
+            refreshOnboarding()
         }
     }
 
