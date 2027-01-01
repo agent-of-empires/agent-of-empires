@@ -392,18 +392,10 @@ impl EventStore {
         (!dropped).then_some(plan)
     }
 
-    /// The title of the Session's pending approval, else its latest tool call, for the
-    /// sidebar activity line. `None` when the log has neither.
+    /// The latest tool-call title for the sidebar activity line, after the last clear or
+    /// agent switch. `None` when no tool started after it. Pending approvals are added by
+    /// the session list from its live approval list.
     pub fn latest_activity(&self, session_id: &str) -> Option<String> {
-        if let Some(title) = self
-            .pending_approval_requests(session_id)
-            .into_iter()
-            .next()
-            .map(|approval| approval.tool_call.name)
-            .filter(|title| !title.trim().is_empty())
-        {
-            return Some(title);
-        }
         // Project the two fields in SQL so larger tool payloads are never decoded on this path.
         let (conn, table) = {
             let conn = self.reader();
@@ -438,16 +430,15 @@ impl EventStore {
              WHERE session_id = ?1 AND discriminant = 'ToolCallStarted'
                AND seq > {reset_seq}
              ORDER BY seq DESC LIMIT 1"
-        ));
+        ))?;
         // An update can only win if it follows the latest start.
-        let after = started.as_ref().map_or(0, |(seq, _)| *seq as i64);
         let updated = conn
             .query_row(
                 &format!(
                     "SELECT seq, json_extract(event_json, '$.ToolCallUpdated.title')
                      FROM {table}
                      WHERE session_id = ?1 AND discriminant = 'ToolCallUpdated'
-                       AND seq > {reset_seq} AND seq > ?2
+                       AND seq > ?2
                        AND json_extract(event_json, '$.ToolCallUpdated.title') IS NOT NULL
                        AND json_extract(event_json, '$.ToolCallUpdated.tool_call_id') =
                            COALESCE((
@@ -458,7 +449,7 @@ impl EventStore {
                            ), json_extract(event_json, '$.ToolCallUpdated.tool_call_id'))
                      ORDER BY seq DESC LIMIT 1"
                 ),
-                params![session_id, after],
+                params![session_id, started.0 as i64],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)? as u64,
@@ -470,11 +461,9 @@ impl EventStore {
             .ok()
             .flatten()
             .and_then(|(seq, title)| title.map(|title| (seq, title)));
-        let (_, title) = match (started, updated) {
-            (Some(started), Some(updated)) if updated.0 > started.0 => updated,
-            (Some(started), _) => started,
-            (None, Some(updated)) => updated,
-            (None, None) => return None,
+        let (_, title) = match updated {
+            Some(updated) if updated.0 > started.0 => updated,
+            _ => started,
         };
         let title = title.trim();
         (!title.is_empty()).then(|| title.to_string())
@@ -2746,8 +2735,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_activity_follows_tool_titles_and_a_pending_approval() {
-        use crate::acp::approvals::{Approval, Nonce};
+    fn latest_activity_follows_tool_titles_and_resets() {
         use crate::acp::state::ToolCall;
         let tool = |id: &str, name: &str| ToolCall {
             id: id.into(),
@@ -2761,6 +2749,16 @@ mod tests {
             tool_presentation: None,
             diffs: Vec::new(),
         };
+        let update = |id: &str, title: Option<&str>| Event::ToolCallUpdated {
+            tool_call_id: id.into(),
+            title: title.map(str::to_string),
+            args_preview: None,
+            prompt: None,
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id: None,
+            tool_presentation: None,
+        };
         let (_tmp, store) = open_store(1000);
         assert!(store.latest_activity("s").is_none());
         record_from(
@@ -2772,40 +2770,12 @@ mod tests {
             }],
         );
         assert_eq!(store.latest_activity("s").as_deref(), Some("Read"));
-        record_from(
-            &store,
-            "s",
-            2,
-            [Event::ToolCallUpdated {
-                tool_call_id: "t1".into(),
-                title: Some("Reading package.json".into()),
-                args_preview: None,
-                prompt: None,
-                started_at: None,
-                diffs: None,
-                parent_tool_call_id: None,
-                tool_presentation: None,
-            }],
-        );
+        record_from(&store, "s", 2, [update("t1", Some("Reading package.json"))]);
         assert_eq!(
             store.latest_activity("s").as_deref(),
             Some("Reading package.json")
         );
-        record_from(
-            &store,
-            "s",
-            3,
-            [Event::ToolCallUpdated {
-                tool_call_id: "t1".into(),
-                title: None,
-                args_preview: Some("{\"path\":\"package.json\"}".into()),
-                prompt: None,
-                started_at: None,
-                diffs: None,
-                parent_tool_call_id: None,
-                tool_presentation: None,
-            }],
-        );
+        record_from(&store, "s", 3, [update("t1", None)]);
         assert_eq!(
             store.latest_activity("s").as_deref(),
             Some("Reading package.json")
@@ -2814,20 +2784,25 @@ mod tests {
             &store,
             "s",
             4,
-            [Event::ApprovalRequested {
-                approval: Approval {
-                    nonce: Nonce("n1".into()),
-                    tool_call: tool("t2", "Bash"),
-                    destructive: false,
-                    options: Vec::new(),
-                    choice: false,
-                    plan: None,
-                    requested_at: Timestamp::now(),
-                    resolved: None,
-                },
+            [Event::AgentSwitched {
+                from: "claude".into(),
+                to: "codex".into(),
+                reason: "user".into(),
             }],
         );
-        assert_eq!(store.latest_activity("s").as_deref(), Some("Bash"));
+        assert!(store.latest_activity("s").is_none());
+        record_from(
+            &store,
+            "s",
+            5,
+            [Event::ToolCallStarted {
+                tool_call: tool("t2", "Bash"),
+            }],
+        );
+        record_from(&store, "s", 6, [update("t2", Some("cargo test"))]);
+        assert_eq!(store.latest_activity("s").as_deref(), Some("cargo test"));
+        record_from(&store, "s", 7, [Event::SessionCleared]);
+        assert!(store.latest_activity("s").is_none());
     }
 
     #[test]

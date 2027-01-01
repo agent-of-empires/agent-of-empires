@@ -200,6 +200,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
     lastError: model.lastError,
     structured: model.structuredError,
   });
+  const unreadMeaning = meaningText(MARK_MEANING.unread);
   // Only a recorded error's first line is a detail; the glyph's aria-label doesn't carry it.
   const errorLine = tooltip.detail;
   const statusWord = STATUS_WORD[model.status] ?? model.status;
@@ -263,13 +264,16 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           <div className="flex items-start gap-2">
             {model.isUnread && (
               <span className="flex shrink-0 items-center self-start text-[17px] md:text-body before:content-['\200b']">
-                <span
-                  aria-label="Unread"
-                  data-testid="sidebar-unread-dot"
-                  className="text-sm leading-none font-mono text-status-unread"
-                >
-                  ●
-                </span>
+                <Tooltip text={unreadMeaning}>
+                  <span
+                    role="img"
+                    aria-label="Unread"
+                    data-testid="sidebar-unread-dot"
+                    className="text-sm leading-none font-mono text-status-unread"
+                  >
+                    ●
+                  </span>
+                </Tooltip>
               </span>
             )}
             {errorLine && (
@@ -291,6 +295,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                       // and Error already say it in the glyph's meaning, so only other attention adds a line.
                       [
                         errorLine,
+                        model.isUnread ? unreadMeaning : null,
                         model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
                           ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
                           : null,

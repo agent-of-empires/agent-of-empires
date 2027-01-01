@@ -11366,6 +11366,10 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
         response[0].pending_approvals.is_empty(),
         "a pending approval on a non-running worker must not be projected"
     );
+    assert_eq!(
+        response[0].activity, None,
+        "an orphaned approval must not supply activity"
+    );
 
     workers.insert(
         id.clone(),
@@ -11390,6 +11394,7 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
             retry: false,
         }]
     );
+    assert_eq!(response[0].activity.as_deref(), Some("shell"));
 }
 
 // A worktree session's project_path is its checkout, so the override must be keyed by the main repo.

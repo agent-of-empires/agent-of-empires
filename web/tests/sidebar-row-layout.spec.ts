@@ -64,6 +64,8 @@ test.describe("on a phone", () => {
     expect(wrapped.overflow).toBeLessThanOrEqual(1);
 
     const build = row("Build");
+    await expect(build.getByRole("img", { name: "Unread" })).toBeVisible();
+    await expect(build).toHaveAccessibleName(/^Unread\s+Build\b.*\bRunning\b/);
     await expect(build.getByTestId("sidebar-unread-dot")).toBeVisible();
     await expect(build.getByTestId("sidebar-row-status-line")).toContainText("Running");
     await expect(build.getByTestId("sidebar-row-status-line")).toContainText("· aoe-ui-worker");
@@ -137,4 +139,30 @@ test("desktop keeps the name on one truncated line and draws the activity under 
   const activityBox = (await activity.boundingBox())!;
   expect(activityBox.y).toBeGreaterThanOrEqual(nameBox.y + nameBox.height - 1);
   await expect(row("Quiet").getByTestId("sidebar-row-activity")).toHaveCount(0);
+});
+
+test("an unread row labels its dot and explains Unread on hover and keyboard focus", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await installSidebarMocks(page, {
+    sessions: [
+      {
+        id: "unread",
+        title: "Unread task",
+        project_path: "/repo/shop",
+        fields: { status: "Running", unread: true },
+      },
+    ],
+  });
+  await page.goto("/");
+  const row = page.getByTestId("sidebar-session-row").filter({ hasText: "Unread task" });
+  const dot = row.getByRole("img", { name: "Unread" });
+  await expect(dot).toBeVisible();
+  await dot.hover();
+  await expect(page.getByRole("tooltip")).toContainText("Unread: activity you haven't opened yet");
+  await page.mouse.move(0, 0);
+  for (let i = 0; i < 20 && !(await row.evaluate((el) => el === document.activeElement)); i++) {
+    await page.keyboard.press("Tab");
+  }
+  await expect(row).toBeFocused();
+  await expect(page.getByRole("tooltip")).toContainText("Unread: activity you haven't opened yet");
 });
