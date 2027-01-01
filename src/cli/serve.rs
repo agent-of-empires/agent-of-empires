@@ -800,6 +800,7 @@ pub async fn lock_for_startup(
                 return Err(daemon_running_error(pid));
             }
             validate_launch_args(profile, args).await?;
+            preflight_tailnet_replacement(args, &launch).await?;
             let (launch, passphrase) = tokio::task::spawn_blocking(move || {
                 let passphrase = recall_serve_passphrase(&launch)?;
                 Ok::<_, anyhow::Error>((launch, passphrase))
@@ -1039,8 +1040,9 @@ async fn rollback_daemon() -> Result<()> {
     validate_launch_args(&launch.profile, &args).await?;
     match daemon_status() {
         DaemonStatus::Verified(pid) => {
-            managed_launch(pid)?;
+            let running = managed_launch(pid)?;
             check_serve_lock(pid)?;
+            preflight_tailnet_replacement(&args, &running).await?;
             stop_daemon_locked(&transaction, AfterStop::Replacement, true).await?;
         }
         DaemonStatus::Unverified => bail!("Cannot verify the existing daemon; refusing rollback"),
@@ -1131,6 +1133,17 @@ fn tailnet_route(requested: u16, urls: &[ServeUrl]) -> Option<(u16, String)> {
         port => port,
     };
     Some((port, host.to_owned()))
+}
+
+async fn preflight_tailnet_replacement(args: &ServeArgs, running: &ServeLaunch) -> Result<()> {
+    if args.tailnet {
+        let route = running
+            .tailnet
+            .then(|| tailnet_route(running.port, &read_serve_urls()))
+            .flatten();
+        crate::server::tunnel::preflight_tailnet_port(route).await?;
+    }
+    Ok(())
 }
 
 /// The URL a browser on this machine can open: the "localhost" alternate, or a
@@ -2055,6 +2068,37 @@ fn rollback_args(launch: &ServeLaunch, passphrase: Option<String>) -> Result<Ser
     Ok(args)
 }
 
+/// Verifies no other or ambiguous daemon owns `serve.pid`, and retires a stale
+/// self-PID record under the caller's held lifecycle and serve-state locks so
+/// the detached child does not mistake its still-live parent for another daemon.
+fn prepare_detached_handoff_pid(
+    transaction: &crate::daemon::lifecycle::Transaction,
+    status: DaemonStatus,
+    self_pid: u32,
+) -> Result<()> {
+    match status {
+        DaemonStatus::Verified(existing) if existing != self_pid => {
+            bail!("aoe serve daemon already running (PID {existing}); not starting another");
+        }
+        DaemonStatus::Unverified => {
+            bail!("Cannot verify the existing daemon; refusing to start another");
+        }
+        DaemonStatus::Verified(_) => {
+            let _lifetime = transaction
+                .try_lifetime()?
+                .context("A daemon still owns its lifetime; refusing to clear stale serve.pid")?;
+            let pid_file = launch_file("serve.pid")?;
+            if pid_file.read()?.as_deref().and_then(parse_positive_pid)
+                == i32::try_from(self_pid).ok()
+            {
+                pid_file.remove()?;
+            }
+            Ok(())
+        }
+        DaemonStatus::Absent => Ok(()),
+    }
+}
+
 async fn start_daemon(
     profile: &str,
     args: &ServeArgs,
@@ -2069,9 +2113,8 @@ async fn start_daemon(
     let profile = resolved_profile.as_deref().unwrap_or(profile);
 
     let _state_lock = lock_serve_state()?;
-    if let Some(existing) = tokio::task::spawn_blocking(daemon_pid).await? {
-        bail!("aoe serve daemon already running (PID {existing}); not starting another");
-    }
+    let status = tokio::task::spawn_blocking(daemon_status).await?;
+    prepare_detached_handoff_pid(transaction, status, std::process::id())?;
     let socket_path = crate::daemon::host_transport::local_socket_path()?;
     crate::daemon::host_transport::ensure_socket_path_fits(&socket_path)?;
     let endpoint = crate::acp::client::discovery::local_unix_endpoint(socket_path);
@@ -4208,6 +4251,17 @@ mod tests {
             (b"aoe --profile work serve --daemon", true),
             (b"aoe --profile=work serve --daemon", true),
             (b"aoe --no-autostart serve --daemon", true),
+            (b"/usr/local/bin/aoe\0daemon\0start\0", true),
+            (b"agent-of-empires daemon start", true),
+            (b"aoe --profile work daemon start", true),
+            (b"aoe daemon --profile work start", true),
+            (b"aoe daemon stop", false),
+            (b"aoe daemon status", false),
+            (b"aoe daemon restart", false),
+            (b"aoe daemon", false),
+            (b"aoe daemon --profile start stop", false),
+            (b"aoe --profile daemon start", false),
+            (b"/tmp/aoe-helper daemon start", false),
             (b"aoe update", false),
             (b"aoe --profile serve update", false),
             (b"aoe --some-option serve update", false),
@@ -4244,6 +4298,15 @@ mod tests {
             ),
             (&[b"/x/aoe-darwin-arm64", b"serve", b"--daemon"], false),
             (&[b"/x/aoe-darwin-arm64", b"serve"], false),
+            (
+                &[
+                    b"/x/aoe-darwin-arm64",
+                    b"daemon",
+                    b"start",
+                    b"--daemon-child",
+                ],
+                false,
+            ),
             (
                 &[
                     b"/x/aoe-darwin-arm64",
@@ -5331,6 +5394,49 @@ mod tests {
                     "{name}: discovery"
                 );
             }
+        }
+
+        #[test]
+        #[serial]
+        fn detached_handoff_retires_only_proven_stale_self_pid() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let pid_path = pid_file_path().unwrap();
+            let transaction = crate::daemon::lifecycle::Transaction::try_acquire().unwrap();
+            let _state_lock = lock_serve_state().unwrap();
+            let self_pid = std::process::id();
+            let other_pid = self_pid.saturating_add(1);
+
+            std::fs::write(&pid_path, other_pid.to_string()).unwrap();
+            assert!(prepare_detached_handoff_pid(
+                &transaction,
+                DaemonStatus::Verified(other_pid),
+                self_pid
+            )
+            .is_err());
+            assert!(pid_path.exists());
+
+            std::fs::write(&pid_path, "not-a-pid").unwrap();
+            assert!(
+                prepare_detached_handoff_pid(&transaction, DaemonStatus::Unverified, self_pid)
+                    .is_err()
+            );
+            assert!(pid_path.exists());
+
+            std::fs::write(&pid_path, self_pid.to_string()).unwrap();
+            let lifetime = transaction.lifetime().unwrap();
+            assert!(prepare_detached_handoff_pid(
+                &transaction,
+                DaemonStatus::Verified(self_pid),
+                self_pid
+            )
+            .is_err());
+            assert!(pid_path.exists());
+            drop(lifetime);
+
+            prepare_detached_handoff_pid(&transaction, DaemonStatus::Verified(self_pid), self_pid)
+                .unwrap();
+            assert!(!pid_path.exists());
+            prepare_detached_handoff_pid(&transaction, DaemonStatus::Absent, self_pid).unwrap();
         }
 
         #[test]

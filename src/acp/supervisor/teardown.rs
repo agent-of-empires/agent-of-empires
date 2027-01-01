@@ -667,6 +667,12 @@ impl RetirementResources {
         }
     }
 
+    pub(super) fn publication_pending(&self) -> bool {
+        self.pending_publications
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+    }
+
     /// Observe the drain's current item, not the next one it might receive.
     pub(super) async fn wait_for_pending_publication(&self) {
         let completed = self.publication_completed.notified();
@@ -3808,7 +3814,7 @@ mod tests {
         identity: RunnerIdentity,
         agent: &str,
     ) -> (Lease, tempfile::TempDir) {
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.acp_session_id = Some("native".into());
         let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
         let attempt = row.arm_acp_establishment(&storage, None).unwrap();
@@ -4607,7 +4613,7 @@ mod tests {
         let mut row = crate::session::Instance::new(id, "/tmp/idle-preserves-restart");
         row.id = id.to_owned();
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = crate::session::Status::Idle;
         let stamp = crate::time::Timestamp::now();
         row.idle_dormant_since = Some(stamp);
@@ -5181,7 +5187,7 @@ mod tests {
         let mut row = crate::session::Instance::new(id, "/tmp/idle-busy-activity");
         row.id = id.to_owned();
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = crate::session::Status::Idle;
         let stamp = crate::time::Timestamp::now();
         row.idle_dormant_since = Some(stamp);

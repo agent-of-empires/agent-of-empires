@@ -1708,6 +1708,77 @@ async fn barriers_wait_for_updates_applied_by_the_crate() {
             }).await.expect("actual SDK replay and prompt barriers settle in order");
         })).await;
 }
+
+/// A resume keeps what the agent says after its replay, even with no prompt yet, and none
+/// of the replay (#8560).
+#[tokio::test]
+#[serial_test::serial]
+async fn a_resume_stores_the_agents_own_turn_and_none_of_the_replay() {
+    use crate::server::managed::{with_managed, ManagedScope};
+    use serde_json::json;
+    let update = |update| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":update}});
+    let says = move |text: &str| {
+        update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}))
+    };
+    let usage =
+        move |used: u64| update(json!({"sessionUpdate":"usage_update","used":used,"size":1000}));
+    for (agent, stored) in [
+        ("codex", vec!["after the load", "after the prompt"]),
+        // It can replay after its reply, so nothing before the first prompt is trusted.
+        ("gemini", vec!["after the prompt"]),
+    ] {
+        with_managed(|scope| Box::pin(async move {
+            let directory = scope.tempdir();
+            let (load_id, mut load_requested) = mpsc::unbounded_channel();
+            let peer = |scope: &mut ManagedScope| {
+                let load_id = load_id.clone();
+                scope.native_peer(directory.path().into(), agent, agent, move |request| {
+                    let id = request.get("id")?;
+                    let result = match request["method"].as_str().unwrap() {
+                        "initialize" => json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+                        "session/load" => {
+                            load_id.send(id.clone()).unwrap();
+                            return None;
+                        }
+                        "session/prompt" => json!({"stopReason":"end_turn"}),
+                        _ => json!({"sessionId":"s"}),
+                    };
+                    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+                })
+            };
+            let (config, _) = peer(scope);
+            let original = scope.spawn(config, "resume-prime").await.unwrap();
+            original.ready().await;
+            let (config, native) = peer(scope);
+            let mut client = scope.retained_after(original, config, "resumed").await;
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let id = load_requested.recv().await.unwrap();
+                native.send(says("replayed")).await;
+                native.send(json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                let mut said = Vec::new();
+                for (used, text) in [(1, "after the load"), (2, "after the prompt")] {
+                    if used == 2 {
+                        client.ready().await;
+                        client.send_prompt("go on", &[]).await.unwrap();
+                        while !matches!(client.next_event().await.unwrap(), Event::Stopped { .. }) {}
+                    }
+                    native.send(says(text)).await;
+                    native.send(usage(used)).await;
+                    loop {
+                        match client.next_event().await.unwrap() {
+                            Event::AgentMessageChunk { text, .. } => said.push(text),
+                            Event::UsageUpdated { usage } if usage.used == used => break,
+                            _ => {}
+                        }
+                    }
+                }
+                assert_eq!(said, stored, "{agent}");
+                client.shutdown().await.unwrap();
+            }).await.expect("the resumed session reports each usage update");
+        })).await;
+    }
+}
+
 async fn send_adopted_backlog(
     native: &crate::server::managed::NativePeer,
     prompt_id: &serde_json::Value,

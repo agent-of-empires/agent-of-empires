@@ -228,11 +228,31 @@ impl ControlStateCache {
         session_id: &str,
         frontier: u64,
     ) -> Result<OriginalDecisions> {
+        self.read_original_decisions(session_id, frontier, true)
+            .await
+    }
+
+    pub async fn try_original_decisions(
+        &self,
+        session_id: &str,
+        frontier: u64,
+    ) -> Result<OriginalDecisions> {
+        self.read_original_decisions(session_id, frontier, false)
+            .await
+    }
+
+    async fn read_original_decisions(
+        &self,
+        session_id: &str,
+        frontier: u64,
+        wait: bool,
+    ) -> Result<OriginalDecisions> {
         let mut decisions = self
             .project_original_requests(
                 session_id,
                 frontier,
                 None,
+                wait,
                 |event, decisions: &mut OriginalDecisions| match event {
                     Event::ApprovalRequested { approval } => {
                         decisions.nonces.push(approval.nonce.clone());
@@ -256,8 +276,10 @@ impl ControlStateCache {
         frontier: u64,
         event: &Arc<Event>,
     ) -> Result<bool> {
-        self.project_original_requests(session_id, frontier, Some(event), |_, live| *live = true)
-            .await
+        self.project_original_requests(session_id, frontier, Some(event), true, |_, live| {
+            *live = true
+        })
+        .await
     }
 
     async fn project_original_requests<T: Default + Send + 'static>(
@@ -265,14 +287,20 @@ impl ControlStateCache {
         session_id: &str,
         frontier: u64,
         event: Option<&Arc<Event>>,
+        wait: bool,
         project: impl Fn(&Event, &mut T) + Send + 'static,
     ) -> Result<T> {
+        use crate::process::worker_registry::RegistryBusy;
         let Some(responders) = self.original_responders(session_id) else {
             return Ok(T::default());
         };
         let slot = self.slot(session_id);
         let publications: Vec<_> = {
-            let responders = responders.lock().await;
+            let responders = if wait {
+                responders.lock().await
+            } else {
+                responders.try_lock().map_err(|_| RegistryBusy)?
+            };
             responders
                 .values()
                 .filter(|responder| responder.is_live())
@@ -294,11 +322,17 @@ impl ControlStateCache {
             let mut output = T::default();
             for publication in publications {
                 let _guard = loop {
-                    match publication.publication_guard() {
+                    let guard = if wait {
+                        publication.publication_guard()
+                    } else {
+                        publication.try_publication_guard()
+                    };
+                    match guard {
                         Ok(guard) => break Some(guard),
-                        Err(error)
-                            if error.is::<crate::process::worker_registry::RegistryBusy>() =>
-                        {
+                        Err(error) if error.is::<RegistryBusy>() => {
+                            if !wait {
+                                return Err(error);
+                            }
                             drop(crate::process::worker_registry::acquire_registry_lock(
                                 &session_id,
                             )?);
@@ -314,7 +348,11 @@ impl ControlStateCache {
                     Event::ElicitationRequested { elicitation } => &elicitation.nonce,
                     _ => continue,
                 };
-                let map = responders.blocking_lock();
+                let map = if wait {
+                    responders.blocking_lock()
+                } else {
+                    responders.try_lock().map_err(|_| RegistryBusy)?
+                };
                 let still_bound = {
                     let bound = lock_slot(&slot);
                     !slot.retired.load(std::sync::atomic::Ordering::Acquire)
@@ -729,6 +767,19 @@ impl ControlStateCache {
         let slot = self.slot(session_id);
         let _flight = lock(&slot.rung_flight);
         super::transcript_rung::build(store, session_id, &slot.gate)
+    }
+
+    /// [`EventStore::prune_before`] while no transcript rung is being built. Blocking.
+    pub fn prune(
+        &self,
+        store: &EventStore,
+        session_id: &str,
+        before_ms: i64,
+        deleted: &mut u64,
+    ) -> anyhow::Result<()> {
+        let slot = self.slot(session_id);
+        let _flight = lock(&slot.rung_flight);
+        store.prune_before(session_id, before_ms, deleted)
     }
 
     /// An append failure is not durable history. Retain only its original,
@@ -1419,7 +1470,7 @@ mod tests {
             ),
         ] {
             let mut row = Instance::new("recover", home.path().to_str().unwrap());
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.source_profile = "default".into();
             row.resume_intent = intent;
             let fresh = matches!(&row.resume_intent, ResumeIntent::Default).then(|| {
@@ -1490,7 +1541,7 @@ mod tests {
         let storage = Storage::new_unwatched("default").unwrap();
         let cache = ControlStateCache::new();
         let mut row = Instance::new("recover", home.path().to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.source_profile = "default".into();
         row.resume_intent = ResumeIntent::Use("saved".into());
         let attempt = row.arm_acp_establishment(&storage, None).unwrap();
@@ -1530,7 +1581,7 @@ mod tests {
 
         for (birth, can_retry) in [(birth, false), (previous_boot, true)] {
             let mut row = Instance::new("recover", home.path().to_str().unwrap());
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.source_profile = "default".into();
             row.resume_intent = ResumeIntent::Use("saved".into());
             let attempt = row.arm_acp_establishment(&storage, None).unwrap();

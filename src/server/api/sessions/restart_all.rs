@@ -180,6 +180,7 @@ async fn target_outcome(response: axum::response::Response) -> RestartAllTargetO
             ApiErrorCode::StaleTarget
                 | ApiErrorCode::SessionArchived
                 | ApiErrorCode::SessionTrashed
+                | ApiErrorCode::SurfaceUnavailable
         )
     ) || status == StatusCode::NOT_FOUND
     {
@@ -207,8 +208,6 @@ async fn target_outcome(response: axum::response::Response) -> RestartAllTargetO
         {
             return Restarted {
                 generation: outcome.lifecycle_generation,
-                prior_session_id: outcome.prior_session_id,
-                resume_command: outcome.resume_command,
             };
         }
     } else if let Some(
@@ -222,7 +221,15 @@ async fn target_outcome(response: axum::response::Response) -> RestartAllTargetO
     ) = code
     {
         return Failed {
-            code: code.as_str().into(),
+            code: match code {
+                ApiErrorCode::ManagedResumeRefused(
+                    cause @ (crate::daemon::ManagedResumeCause::PreviousProbeFailed
+                    | crate::daemon::ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
+                    | crate::daemon::ManagedResumeCause::AutomaticResumeDisabled),
+                ) => cause.as_str(),
+                _ => code.as_str(),
+            }
+            .into(),
             resume_session_id: None,
         };
     }
@@ -233,6 +240,23 @@ async fn target_outcome(response: axum::response::Response) -> RestartAllTargetO
 mod tests {
     use super::*;
     use crate::server::api::sessions::lifecycle::launch_hook_gate::{arm, Stage};
+
+    #[tokio::test]
+    async fn restart_all_reports_an_ambiguous_probe_as_a_refusal() {
+        let cause = crate::daemon::ManagedResumeCause::PreviousProbeFailed;
+        let mut response =
+            api_error_with_code_header(ApiErrorCode::ManagedResumeRefused(cause), cause.message());
+        response.headers_mut().insert(
+            crate::daemon::MANAGED_RESUME_CAUSE_HEADER,
+            axum::http::HeaderValue::from_static(cause.as_str()),
+        );
+
+        assert!(matches!(
+            target_outcome(response).await,
+            RestartAllTargetOutcome::Failed { code, resume_session_id: None }
+                if code == "previous_probe_failed"
+        ));
+    }
 
     #[test]
     fn restart_all_selects_only_eligible_terminal_sessions() {
@@ -252,7 +276,7 @@ mod tests {
         archived.archive();
         let mut trashed = row.clone();
         trashed.trash();
-        row.view = crate::daemon::View::Structured;
+        row.runtime = crate::daemon::View::Structured;
         assert!(!eligible(&archived));
         assert!(!eligible(&trashed));
         assert!(!eligible(&row));
@@ -323,5 +347,14 @@ mod tests {
         assert_eq!(saved[0].lifecycle_generation, generation + 1);
         assert_eq!(saved[1].lifecycle_generation, busy_generation);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn surface_refusal_is_skipped_in_batch_outcome() {
+        let response = api_error_with_code_header(ApiErrorCode::SurfaceUnavailable, "no terminal");
+        assert!(matches!(
+            target_outcome(response).await,
+            RestartAllTargetOutcome::Skipped
+        ));
     }
 }
