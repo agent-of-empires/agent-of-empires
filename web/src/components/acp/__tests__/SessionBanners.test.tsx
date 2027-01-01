@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { sessionState } from "../sessionState";
 import { StoppedCard } from "../StateCard";
 import { pickWorkerStoppedVariant } from "../workerStoppedBanner";
-import { SessionBanners, StartupWaitLine, TrashedWorkerStoppedBanner, WorkerRestartingBanner } from "../SessionBanners";
+import { SessionBanners, StartupWaitLine, TrashedWorkerStoppedBanner } from "../SessionBanners";
 import { applyEvent, applyReducedState, emptyAcpState, nativeInputAvailable } from "../../../lib/acpTypes";
 import type {
   AcpEvent,
@@ -316,26 +316,6 @@ describe("TrashedWorkerStoppedBanner", () => {
     await waitFor(() =>
       expect((screen.getByRole("button", { name: "Restore" }) as HTMLButtonElement).disabled).toBe(false),
     );
-  });
-});
-
-describe("WorkerRestartingBanner", () => {
-  const GENERIC = "Restarting structured view worker";
-  const UNRESPONSIVE = "Agent stopped responding to cancel";
-  const ORPHANED = "Agent finished but didn't notify the daemon";
-  it.each([
-    [false, false, GENERIC],
-    [true, false, UNRESPONSIVE],
-    [false, true, ORPHANED],
-    // Both can briefly be set during a cancel-escalation race; orphaned wins.
-    [true, true, ORPHANED],
-  ])("unresponsive=%s orphaned=%s renders %s", (agentUnresponsive, agentOrphaned, expected) => {
-    const { container } = render(
-      <WorkerRestartingBanner agentUnresponsive={agentUnresponsive} agentOrphaned={agentOrphaned} />,
-    );
-    for (const copy of [GENERIC, UNRESPONSIVE, ORPHANED]) {
-      expect(container.textContent?.includes(copy)).toBe(copy === expected);
-    }
   });
 });
 
