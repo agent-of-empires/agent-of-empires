@@ -758,7 +758,7 @@ std::thread_local! {
 #[cfg(test)]
 fn signal_install_wait(lock: &'static str) {
     if let Some(waiter) = INSTALL_WAIT.take() {
-        let _ = waiter.send(lock);
+        _ = waiter.send(lock);
     }
 }
 
@@ -1857,7 +1857,7 @@ mod tests {
         }
         impl Drop for ReleaseFixture {
             fn drop(&mut self) {
-                let _ = std::fs::write(&self.release, b"");
+                _ = std::fs::write(&self.release, b"");
                 if let Ok(pid) = std::fs::read_to_string(&self.pid_file) {
                     if let Ok(pid) = pid.trim().parse::<u32>() {
                         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1980,7 +1980,7 @@ chmod +x node_modules/.bin/codex-acp
         if outcome.is_err() {
             // Complete both fixture jobs before restoring the environment, even on red.
             std::fs::write(&release, b"").unwrap();
-            let _ = wanted.await;
+            _ = wanted.await;
         }
         outcome
             .expect("a wanted install should proceed without waiting for the abandoned npm timeout")
@@ -2084,7 +2084,7 @@ chmod +x node_modules/.bin/codex-acp
                 (&installing, &abandoned, &node, &cancel);
             let first = scope.spawn(move || {
                 INSTALL_WAIT.set(Some(entered_tx));
-                let _ = abandoned_tx.send(install_lock_test_version(
+                _ = abandoned_tx.send(install_lock_test_version(
                     serial,
                     first_build,
                     node_ref,
@@ -2099,7 +2099,7 @@ chmod +x node_modules/.bin/codex-acp
             let (wanted_tx, wanted_rx) = mpsc::channel();
             let (wanted_build, wanted_token) = (&wanted, &wanted_cancel);
             let second = scope.spawn(move || {
-                let _ = wanted_tx.send(install_lock_test_version(
+                _ = wanted_tx.send(install_lock_test_version(
                     serial,
                     wanted_build,
                     node_ref,
@@ -2152,7 +2152,7 @@ chmod +x node_modules/.bin/codex-acp
             let (serial, build_ref, node_ref, token) = (&installing, &build, &node, &cancel);
             let worker = scope.spawn(move || {
                 INSTALL_WAIT.set(Some(entered_tx));
-                let _ = result_tx.send(install_lock_test_version(
+                _ = result_tx.send(install_lock_test_version(
                     serial, build_ref, node_ref, token,
                 ));
             });
