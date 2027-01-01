@@ -129,6 +129,12 @@ pub enum LiveServerMessage {
     /// The Daemon could not confirm delivery of all bytes in an input frame.
     #[serde(rename = "input_unconfirmed")]
     InputUnconfirmed,
+    /// Outcome of a recovery paste, correlated on the requesting socket.
+    #[serde(rename = "recovery_paste_result")]
+    RecoveryPasteResult {
+        request_id: u32,
+        outcome: RecoveryPasteOutcome,
+    },
     /// An OSC 52 copy from the pane, for the viewer's own clipboard.
     #[serde(rename = "clipboard")]
     Clipboard {
@@ -148,6 +154,15 @@ pub enum LiveServerMessage {
         #[cfg_attr(debug_assertions, ts(optional))]
         agent_launch_at: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(debug_assertions, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryPasteOutcome {
+    Confirmed,
+    Refused,
+    Unconfirmed,
 }
 
 /// Client to daemon. Binary messages are pane input and carry no envelope.
@@ -189,6 +204,12 @@ pub enum LiveClientMessage {
         text: String,
         #[serde(default)]
         submit: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(debug_assertions, ts(optional = nullable))]
+        recovery_expected: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(debug_assertions, ts(optional = nullable))]
+        recovery_request_id: Option<u32>,
     },
 }
 
@@ -203,6 +224,7 @@ pub fn typescript_declarations() -> String {
         LivePaneMeta::decl(&cfg),
         LiveTransportReason::decl(&cfg),
         LiveOwnerKind::decl(&cfg),
+        RecoveryPasteOutcome::decl(&cfg),
         LiveServerMessage::decl(&cfg),
         LiveClientMessage::decl(&cfg),
     ];
@@ -363,6 +385,8 @@ mod tests {
                 LiveClientMessage::Paste {
                     text: "x".into(),
                     submit: true,
+                    recovery_expected: None,
+                    recovery_request_id: None,
                 },
                 serde_json::json!({"type": "paste", "text": "x", "submit": true}),
             ),

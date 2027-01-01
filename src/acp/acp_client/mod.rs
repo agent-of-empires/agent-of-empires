@@ -55,6 +55,7 @@ pub use commands::{InitialPromptCancellation, PreparedInitialPrompt};
 pub use connection::CANCEL_ESCALATION_GRACE;
 pub use control::ControlLoss;
 pub use delete::DeleteSessionOutcome;
+pub(crate) use errors::public_diagnostic;
 pub use errors::{is_authentication_failure, AcpError, IncompatibleAgentError};
 pub use list::probe_option_catalog;
 pub use list::{list_native_sessions, ListSessionsError};

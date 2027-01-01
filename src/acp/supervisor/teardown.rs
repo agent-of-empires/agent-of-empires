@@ -1108,6 +1108,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             .collect()
     }
 
+    pub fn restart_request_is_active(&self, session_id: &str) -> bool {
+        lock_recover(&self.restart_requests).contains_key(session_id)
+    }
+
     pub fn capture_handoff_retirement(
         &self,
         session_id: &str,

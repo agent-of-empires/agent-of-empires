@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { useSnapshotStore } from "./useSnapshotStore";
 import { hiddenLongEnough, listen, RESUME_DIAL_GRACE_MS } from "./domEvents";
 import { getOrCreateDeviceBindingSecret } from "../lib/deviceBinding";
@@ -7,7 +7,7 @@ import { buttonMouseBytes, wheelMouseBytes } from "../lib/liveMouse";
 import { createFrameInflater, supportsFrameDeflate, type FrameInflater } from "../lib/frameStream";
 import { MAX_RETRIES, retryDelayMs } from "../lib/wsBackoff";
 import { reportTelemetrySeen } from "../lib/api";
-import type { LiveClientMessage, LivePane0, LiveServerMessage } from "../lib/generated/liveWire";
+import type { LiveClientMessage, LivePane0, LiveServerMessage, RecoveryPasteOutcome } from "../lib/generated/liveWire";
 
 export type { LiveCursor, LivePane0 as LivePaneRect } from "../lib/generated/liveWire";
 
@@ -20,6 +20,8 @@ const MAX_PENDING_INPUT_BYTES = 64 * 1024;
 const REDIAL_CLOSE_TIMEOUT_MS = 2000;
 // A resumed socket silent for this long is dead, whatever its readyState claims.
 const RESUME_PROBE_MS = 3000;
+// An old daemon may not answer, and a silent socket can remain OPEN.
+const RECOVERY_PASTE_TIMEOUT_MS = 30_000;
 
 export interface LiveStats {
   frames: number;
@@ -89,7 +91,7 @@ export function useLiveTerminal(
   /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
   onGridTransport?: () => void,
   onInputFailure?: (reason: InputFailure) => void,
-  agent?: { errorHeld: boolean; starting: boolean; launchAt?: string },
+  agent?: { errorHeld: boolean; starting: boolean; launchAt?: string; recoveryOnly?: boolean },
 ) {
   const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
   const handleClipboard = useEffectEvent((text: string, launchAt?: string) => {
@@ -99,6 +101,12 @@ export function useLiveTerminal(
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
   const handleInputFailure = useEffectEvent((reason: InputFailure) => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
+  const recoveryRequestId = useRef(0);
+  const recoveryPaste = useRef<{
+    ws: WebSocket;
+    id: number;
+    finish: (outcome: RecoveryPasteOutcome) => void;
+  } | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
@@ -125,10 +133,14 @@ export function useLiveTerminal(
     claimAfterResizeRef.current = undefined;
     pendingClaimRef.current = null;
   }, []);
-  const sessionId = agent?.errorHeld && !state.paneDead ? null : targetId;
+  const sessionId = agent?.errorHeld && !agent.recoveryOnly && !state.paneDead ? null : targetId;
+  const recoveryWriterRef = useRef<WebSocket | null>(null);
+  const [canRetryExistingWriter, setCanRetryExistingWriter] = useState(false);
+  const previousRecoveryMode = useRef(false);
   const agentRef = useRef(agent);
   const readOnlyRef = useRef(readOnly);
   useLayoutEffect(() => {
+    const wasRecoveryOnly = agentRef.current?.recoveryOnly;
     agentRef.current = agent;
     const listed = agent?.launchAt;
     const replaced =
@@ -137,6 +149,17 @@ export function useLiveTerminal(
       (state.launchAtDial || state.transport) &&
       listed !== state.launchAtDial &&
       (!state.transport || listed !== state.agentLaunchAt);
+    if (!agent?.recoveryOnly || replaced || !state.connected || !state.isOwner) {
+      recoveryWriterRef.current = null;
+    } else if (
+      !wasRecoveryOnly &&
+      !readOnlyRef.current &&
+      ownerKnownRef.current &&
+      wsRef.current?.readyState === WebSocket.OPEN
+    ) {
+      recoveryWriterRef.current = wsRef.current;
+    }
+    setCanRetryExistingWriter(recoveryWriterRef.current !== null);
     readOnlyRef.current = readOnly || !!agent?.errorHeld || !!replaced;
     if (readOnlyRef.current) {
       pendingInputRef.current = [];
@@ -144,7 +167,16 @@ export function useLiveTerminal(
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
     }
-  }, [readOnly, agent, state.connected, state.launchAtDial, state.transport, state.agentLaunchAt, cancelDeferredClaim]);
+  }, [
+    readOnly,
+    agent,
+    state.connected,
+    state.launchAtDial,
+    state.transport,
+    state.agentLaunchAt,
+    state.isOwner,
+    cancelDeferredClaim,
+  ]);
 
   const sendIfOpen = useCallback((data: string | ArrayBufferView<ArrayBuffer>) => {
     const ws = wsRef.current;
@@ -196,6 +228,7 @@ export function useLiveTerminal(
     if (!sessionId) {
       pendingInputRef.current = [];
       ownerKnownRef.current = false;
+      setState(() => INITIAL_STATE);
       return;
     }
 
@@ -232,7 +265,7 @@ export function useLiveTerminal(
       probeTimer = setTimeout(() => {
         probeTimer = null;
         probedSocket = null;
-        if (disposed || wsRef.current !== ws) return;
+        if (disposed || wsRef.current !== ws || agentRef.current?.recoveryOnly) return;
         // A redial already waited for this socket's close and settled its claim; the verdict is moot.
         if (redialRef.current === ws) return;
         if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
@@ -259,7 +292,7 @@ export function useLiveTerminal(
     };
 
     function connect() {
-      if (disposed) return;
+      if (disposed || agentRef.current?.recoveryOnly) return;
       dialedAt = Date.now();
       // A dial that answers this resume keeps its grace open for the resume's later events.
       if (resumeRedial === resumeEpoch) resumeWindowEnd = Date.now() + RESUME_DIAL_GRACE_MS;
@@ -367,6 +400,11 @@ export function useLiveTerminal(
           if (msg.grid) handleGridTransport();
           return;
         }
+        if (msg.type === "recovery_paste_result") {
+          const pending = recoveryPaste.current;
+          if (pending?.ws === ws && pending.id === msg.request_id) pending.finish(msg.outcome);
+          return;
+        }
         if (msg.type === "input_unconfirmed") {
           handleInputFailure("unconfirmed");
           return;
@@ -443,6 +481,8 @@ export function useLiveTerminal(
       };
 
       ws.onclose = (event: CloseEvent) => {
+        const pending = recoveryPaste.current;
+        if (pending?.ws === ws) pending.finish("unconfirmed");
         if (disposed || wsRef.current !== ws) return;
         cancelDeferredClaim();
         discardPendingInput();
@@ -461,7 +501,7 @@ export function useLiveTerminal(
           ownerKind: null,
           paneDead,
         }));
-        if (paneDead) {
+        if (agentRef.current?.recoveryOnly || paneDead) {
           retryCountRef.current = MAX_RETRIES;
         } else if (redial) {
           connect();
@@ -490,7 +530,7 @@ export function useLiveTerminal(
     // asks an OPEN socket to prove itself and replaces a CONNECTING one outright.
     const tryAutoReconnect = (resumed = false) => {
       // A pending redial reconnects from its socket's onclose, after the server releases the old claim.
-      if (redialRef.current) return;
+      if (redialRef.current || agentRef.current?.recoveryOnly) return;
       if (read().paneDead && (agentRef.current?.errorHeld || agentRef.current?.starting)) return;
       const ws = wsRef.current;
       const readyState = ws?.readyState;
@@ -550,6 +590,7 @@ export function useLiveTerminal(
 
     return () => {
       disposed = true;
+      recoveryPaste.current?.finish("unconfirmed");
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
       disposeInflater();
@@ -569,6 +610,19 @@ export function useLiveTerminal(
       connectRef.current = null;
     };
   }, [sessionId, wsPath, setState, read, setWindowInternal, closeAndRedial, cancelDeferredClaim]);
+
+  const recoveryOnly = agent?.recoveryOnly === true;
+  const reconnectAfterRecovery = useEffectEvent(() => {
+    const wasRecoveryOnly = previousRecoveryMode.current;
+    previousRecoveryMode.current = recoveryOnly;
+    if (!wasRecoveryOnly || recoveryOnly || !sessionId || read().paneDead) return;
+    const ws = wsRef.current;
+    if (!ws || ws.readyState === WebSocket.CLOSED) connectRef.current?.();
+  });
+  // Returning to ordinary terminal mode restores its dial, without replacing an existing socket.
+  useEffect(() => {
+    reconnectAfterRecovery();
+  }, [recoveryOnly, sessionId]);
 
   /** Whether `message` was sent or queued for the owner confirmation. */
   const sendInput = useCallback(
@@ -618,6 +672,38 @@ export function useLiveTerminal(
   const submitPaste = useCallback(
     (text: string) => sendNow(encodeControl({ type: "paste", text, submit: true })),
     [sendNow],
+  );
+
+  // Recovery may use only the already-owned writer; never open, claim, or queue for it.
+  const submitRecoveryPaste = useCallback(
+    (text: string, expected: string) => {
+      const ws = recoveryWriterRef.current;
+      if (
+        !agentRef.current?.recoveryOnly ||
+        recoveryPaste.current ||
+        !ws ||
+        ws !== wsRef.current ||
+        ws.readyState !== WebSocket.OPEN ||
+        !ownerKnownRef.current ||
+        !read().isOwner
+      )
+        return false;
+      const id = (recoveryRequestId.current = (recoveryRequestId.current + 1) >>> 0);
+      // The dashboard also runs on browsers without Promise.withResolvers.
+      return new Promise<RecoveryPasteOutcome>((resolve) => {
+        const finish = (outcome: RecoveryPasteOutcome) => {
+          clearTimeout(timeout);
+          recoveryPaste.current = null;
+          resolve(outcome);
+        };
+        const timeout = setTimeout(() => finish("unconfirmed"), RECOVERY_PASTE_TIMEOUT_MS);
+        recoveryPaste.current = { ws, id, finish };
+        ws.send(
+          encodeControl({ type: "paste", text, submit: true, recovery_expected: expected, recovery_request_id: id }),
+        );
+      });
+    },
+    [read],
   );
 
   /** Like `sendData`, but never queued (`sendNow`): a key whose effect stacks, such as a mode-cycling Shift+Tab. */
@@ -714,6 +800,7 @@ export function useLiveTerminal(
 
   const redialNow = useCallback(
     (claim: boolean) => {
+      if (agentRef.current?.recoveryOnly) return;
       const ws = wsRef.current;
       // Only a tap arms a claim, so a Reconnect or a resume redial leaves one it did not ask for alone.
       if (claim) claimOnOpenRef.current = true;
@@ -758,6 +845,8 @@ export function useLiveTerminal(
     sendData,
     sendPaste,
     submitPaste,
+    submitRecoveryPaste,
+    canRetryExistingWriter,
     sendKeysNow,
     forwardWheel,
     forwardButton,

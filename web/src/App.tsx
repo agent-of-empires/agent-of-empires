@@ -756,6 +756,7 @@ function AppContent({
     applySession,
     applySessionMutation,
     observedById,
+    recoveryCurrentIds,
     stoppedById,
     stopAttemptsById,
     beginStopAttempt,
@@ -3228,6 +3229,7 @@ function AppContent({
                     <TerminalSessionStack
                       readOnly={caps.readOnly}
                       onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
+                      recoveryCurrentIds={recoveryCurrentIds}
                       activeSessionId={activeSessionId!}
                       missingCreating={missingCreating}
                       sessions={sessions.filter((session) => session.view !== "structured")}
@@ -3533,6 +3535,7 @@ function AppContent({
           onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
           onSessionMutation={applySessionMutation}
           readOnly={caps.readOnly}
+          recoveryCurrentIds={recoveryCurrentIds}
           view={rightPanelView}
           pluginPanes={pluginPanes}
           onBackToAgent={() => handlePickView("agent")}
