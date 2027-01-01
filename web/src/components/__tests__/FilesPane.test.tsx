@@ -182,6 +182,19 @@ describe("FilesPane", () => {
     expect(api.listSessionDir).not.toHaveBeenCalledWith("s36", "link/a");
   });
 
+  it("finds a file created by a typed path in a folder never opened", async () => {
+    editingOn();
+    vi.spyOn(api, "createSessionEntry").mockResolvedValue({ ok: true });
+    render(<FilesPane sessionId="s38" onOpenFile={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "New file" }));
+    indexed = ["docs/guide.md", "docs/new.txt"];
+    fireEvent.change(screen.getByRole("textbox", { name: "File name" }), { target: { value: "docs/new.txt" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "File name" }), { key: "Enter" });
+    await waitFor(() => expect(api.createSessionEntry).toHaveBeenCalled());
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "new.txt" } });
+    expect(await screen.findByRole("button", { name: "docs/new.txt" })).toBeTruthy();
+  });
+
   it("queues a change behind the one before it, and refuses one on what that change moves in or away", async () => {
     editingOn();
     const first = Promise.withResolvers<{ ok: boolean }>();

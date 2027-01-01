@@ -283,6 +283,8 @@ function ProjectTree({
     return oneAtATime(sessionId, [path], async () => {
       const result = await createSessionEntry(sessionId, path, edit.kind);
       load(parentOf(path));
+      // Its folder may be one the tree never listed, so only the index shows it to the filter.
+      if (result.ok) reloadIndexes();
       open?.(result.ok ? path : null);
       if (!result.ok) return fail("create", "created", path, result);
     });
