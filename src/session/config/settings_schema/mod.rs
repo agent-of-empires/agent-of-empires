@@ -283,17 +283,10 @@ pub(crate) fn assert_select_options<T: serde::de::DeserializeOwned>(
     let mut expected: Vec<String> = if let Some(variants) = variants {
         variants.iter().map(|value| (*value).to_string()).collect()
     } else if type_name::<T>() == type_name::<String>() && path == "logging.default_level" {
-        [
-            LogLevel::Trace,
-            LogLevel::Debug,
-            LogLevel::Info,
-            LogLevel::Warn,
-            LogLevel::Error,
-        ]
-        .map(LogLevel::as_str)
-        .into_iter()
-        .map(str::to_string)
-        .collect()
+        LogLevel::ALL
+            .iter()
+            .map(|level| level.as_str().to_string())
+            .collect()
     } else if type_name::<T>() == type_name::<FunnelPort>() {
         // FunnelPort's custom Deserialize uses deserialize_any instead of deserialize_enum.
         FunnelPort::ALL
@@ -478,15 +471,28 @@ mod select_domain_tests {
     use super::*;
 
     #[test]
-    #[should_panic(expected = "declared Select options differ from the backing type's domain")]
-    fn logging_select_rejects_a_missing_level() {
-        let widget = WidgetKind::Select {
-            options: ["debug", "info", "warn", "error"]
-                .into_iter()
-                .map(|value| SelectOption::new(value, value))
-                .collect(),
+    fn logging_select_requires_every_level() {
+        use crate::session::config::LoggingConfig;
+
+        let field = LoggingConfig::settings_descriptors()
+            .into_iter()
+            .find(|field| field.field == "default_level")
+            .expect("logging.default_level descriptor");
+        let WidgetKind::Select { options } = field.widget else {
+            panic!("logging.default_level must be a Select");
         };
-        assert_select_options(&String::new(), &widget, "logging.default_level");
+        let default = LoggingConfig::default().default_level;
+        for (index, omitted) in options.iter().enumerate() {
+            let mut incomplete = options.clone();
+            incomplete.remove(index);
+            let widget = WidgetKind::Select {
+                options: incomplete,
+            };
+            let result = std::panic::catch_unwind(|| {
+                assert_select_options(&default, &widget, "logging.default_level");
+            });
+            assert!(result.is_err(), "accepted without {}", omitted.value);
+        }
     }
 
     #[test]
