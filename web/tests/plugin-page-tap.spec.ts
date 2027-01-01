@@ -9,6 +9,12 @@ import { mockSessionShellApis, mockStaticApis } from "./helpers/apiMocks";
 import { PLUGIN_PAGE_CSP } from "./helpers/pluginPageCsp";
 import { mockSessionsList } from "./helpers/sessions";
 
+declare global {
+  interface Window {
+    asked: boolean[];
+  }
+}
+
 // With the service worker on, WebKit stops answering once page routes fake the API.
 test.use({ serviceWorkers: "block" });
 test.skip(({ browserName }) => browserName !== "webkit", "Only WebKit forgets the tap.");
@@ -45,7 +51,7 @@ for (const [name, script, tapped] of [
     // A page may copy only during a tap; WebKit looks for that one where it looks for the microphone's.
     await page.addInitScript(() => {
       const asked: boolean[] = [];
-      Object.assign(window, { asked });
+      window.asked = asked;
       Object.defineProperty(navigator, "mediaDevices", {
         value: {
           getUserMedia: () => {
@@ -78,7 +84,7 @@ for (const [name, script, tapped] of [
     );
     await page.goto(`/plugins/${PAGE.plugin_id}/${PAGE.id}`);
     await page.frameLocator("[data-testid=plugin-page-frame]").getByRole("button", { name: "Speak" }).click();
-    const asked = () => page.evaluate(() => (window as unknown as { asked: boolean[] }).asked);
+    const asked = () => page.evaluate(() => window.asked);
     await expect.poll(async () => (await asked()).length).toBe(1);
     expect(await asked()).toEqual([tapped]);
   });

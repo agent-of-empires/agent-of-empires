@@ -11,7 +11,6 @@ import {
   type AcpEvent,
   type AcpState,
   type ActivityRow,
-  type BackgroundAgent,
 } from "../../lib/acpTypes";
 import {
   PENDING_DONE_KEY_PREFIX,
@@ -38,7 +37,7 @@ const key = (id: string) => STORAGE_KEY_PREFIX + id;
 const CURRENT = key("sess-current");
 const DAY_MS = 86_400_000;
 
-function writeEntry(id: string, state: Record<string, unknown> = { ...emptyAcpState() }, savedAt = Date.now()) {
+function writeEntry(id: string, state: object = emptyAcpState(), savedAt = Date.now()) {
   localStorage.setItem(key(id), JSON.stringify({ savedAt, state }));
 }
 
@@ -58,12 +57,12 @@ describe("loadPersistedState", () => {
     "nativeSnapshotSeq",
     "promptWakeEligible",
     "connectionUnavailableNotice",
-  ])("backfills %s missing from an older entry", (field) => {
+  ] satisfies (keyof AcpState)[])("backfills %s missing from an older entry", (field) => {
     const legacy: Record<string, unknown> = { ...emptyAcpState() };
     delete legacy[field];
     writeEntry("legacy", legacy);
     expect(loadPersistedState("legacy")).toMatchObject({
-      [field]: (emptyAcpState() as unknown as Record<string, unknown>)[field],
+      [field]: emptyAcpState()[field],
     });
   });
 
@@ -205,7 +204,21 @@ describe("cacheSet persistence throttle", () => {
     const spy = setItem();
     const { result } = renderHook(() => useBackgroundAgents("thr"));
     act(() => cacheSet("thr", withSeq(1)));
-    act(() => cacheSet("thr", { ...withSeq(2), backgroundAgents: [{ id: "a" } as unknown as BackgroundAgent] }));
+    const launched = applyEvent(withSeq(1), {
+      session_id: "thr",
+      seq: 2,
+      event: {
+        BackgroundAgentLaunched: {
+          agent_id: "a",
+          tool_call_id: "tool-a",
+          description: "Inspect",
+          prompt: "Inspect the project",
+          model: "sonnet",
+          started_at: "2026-01-01T00:00:00Z",
+        },
+      },
+    });
+    act(() => cacheSet("thr", launched));
     expect(result.current).toHaveLength(1);
     expect(cacheGet("thr")?.lastSeq).toBe(2);
     expect(spy).not.toHaveBeenCalled();
@@ -249,8 +262,8 @@ describe("cacheSet persistence throttle", () => {
     vi.setSystemTime(1_000_000);
     cacheSet("tabs", withSeq(1));
     vi.setSystemTime(1_000_500);
-    const queued = [{ id: "q1", text: "hello" }] as unknown as AcpState["queuedPrompts"];
-    writeEntry("tabs", { ...withSeq(2), queuedPrompts: queued }, 1_000_500);
+    const queuedPrompts: AcpState["queuedPrompts"] = [{ id: "q1", text: "hello", queuedAt: "2026-01-01T00:00:00Z" }];
+    writeEntry("tabs", { ...withSeq(2), queuedPrompts }, 1_000_500);
     vi.setSystemTime(1_002_000);
     flushPersist("tabs");
     expect(stored("tabs")?.lastSeq).toBe(2);
@@ -636,7 +649,7 @@ describe("Not sent and Not confirmed rows", () => {
       ...emptyAcpState(),
       lastSeq: 9,
       activity: [server("a1"), server("p1", "user_prompt")],
-    } as unknown as Record<string, unknown>);
+    });
     const reloaded = await reload();
     expect(reloaded.loadPersistedState("labelled-landed")?.optimisticRows).toEqual([]);
     expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-landed:p1")).toBeNull();
@@ -707,7 +720,7 @@ describe("Not sent and Not confirmed rows", () => {
       const landed = (state: AcpState, promptSeq: number) =>
         reducer(state, { kind: "transcript_patch", row: { ...server("p1", "user_prompt"), promptSeq } });
       localStorage.setItem(entry, JSON.stringify({ savedAt, row: labelled("p1", "notSent") }));
-      writeEntry(id, { ...emptyAcpState(), lastSeq: 9, activity } as unknown as Record<string, unknown>);
+      writeEntry(id, { ...emptyAcpState(), lastSeq: 9, activity });
       const first = await reload();
       first.cacheSet(id, landed(first.loadPersistedState(id)!, 5));
       expect(JSON.parse(localStorage.getItem(entry)!).savedAt).toBe(savedAt);
@@ -750,7 +763,7 @@ describe("Not sent and Not confirmed rows", () => {
     for (const other of [true, false]) {
       cacheSet("dismissed", before);
       cacheSet("dismissed", dismissed);
-      if (other) writeEntry("dismissed", before as unknown as Record<string, unknown>);
+      if (other) writeEntry("dismissed", before);
       const reloaded = await reload();
       expect(reloaded.loadPersistedState("dismissed")?.dismissedLabels).toEqual(["p1@4"]);
       reloaded.clearAcpCache("dismissed");

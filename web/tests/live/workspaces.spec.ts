@@ -209,12 +209,12 @@ test("attaching a project over the daemon converts the session into a workspace"
   const appDir = appDirFor(serve.home, serve.env.XDG_CONFIG_HOME!, resolveAoeBinary());
   expect(existsSync(join(appDir, "attached-repos"))).toBe(false);
 
-  const widened = (await listSessions(serve.baseUrl)).find((s) => s.id === id) as unknown as {
-    workspace_repos: { name: string }[];
-    project_path: string;
-  };
-  expect(widened.workspace_repos.map((r) => r.name)).toEqual(["backend", "frontend"]);
-  expect(widened.project_path).toBe(workspaceDir);
+  const widened = (await listSessions(serve.baseUrl)).find((s) => s.id === id);
+  expect(widened?.workspace_repos).toEqual([
+    expect.objectContaining({ name: "backend" }),
+    expect.objectContaining({ name: "frontend" }),
+  ]);
+  expect(widened?.project_path).toBe(workspaceDir);
 
   const dupe = await attach(serve, id, { project: join(serve.home, "frontend") });
   expect(dupe.status).toBe(400);

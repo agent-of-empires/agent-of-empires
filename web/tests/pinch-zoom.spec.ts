@@ -19,14 +19,12 @@ test.describe("Terminal pinch zoom (mobile)", () => {
   }
 
   async function wsCount(page: Page) {
-    return page.evaluate(() => (window as unknown as { __WS_COUNT__: number }).__WS_COUNT__);
+    return page.evaluate(() => window.__WS_COUNT__);
   }
 
   async function fontSizeWrites(page: Page) {
     return page.evaluate(() =>
-      (window as unknown as { __LS_WRITES__: string[] }).__LS_WRITES__.filter(
-        (w) => w.includes("mobileFontSize") || w.includes("desktopFontSize"),
-      ),
+      window.__LS_WRITES__.filter((w) => w.includes("mobileFontSize") || w.includes("desktopFontSize")),
     );
   }
 
@@ -57,7 +55,7 @@ test.describe("Terminal pinch zoom (mobile)", () => {
     const wsBefore = await wsCount(page);
     // Clear the write log from the seed/initial settings.
     await page.evaluate(() => {
-      (window as unknown as { __LS_WRITES__: string[] }).__LS_WRITES__ = [];
+      window.__LS_WRITES__ = [];
     });
 
     // A vertical two-finger pan is scroll mode, not pinch: no font-size write.

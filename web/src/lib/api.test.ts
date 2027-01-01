@@ -66,6 +66,25 @@ const skill = {
   content: "",
 };
 const preview = { kind: "consent_required", dismissed: false, consent: { id: "p" } };
+const pluginDetail = { source: "gh:a/b", manifest: null, manifest_error: null, release_tags: [] };
+const installConsent = {
+  id: "p",
+  version: "1.0.0",
+  source: "gh:a/b",
+  notice: "",
+  unverified: false,
+  validation: "community",
+  capabilities: [],
+  ui: [],
+  agent_integrations: [],
+  build_steps: [],
+  sandbox_report_dir: "",
+  fingerprint: "f",
+};
+const pluginJob = {
+  job: { id: "j", kind: "install", target: "p", status: { state: "running" }, started_at: 1, finished_at: null },
+  log: { path: "install.log", exists: true, tail: "", lines_returned: 0, truncated: false },
+};
 
 describe("project container override serialization", () => {
   it.each([true, false, undefined])("serializes %s without turning inherit into false", async (override) => {
@@ -818,7 +837,7 @@ const requestCases: RequestCase[] = [
   [
     "GET /api/plugins/details?source=gh%3Aa%2Fb",
     () => api.fetchPluginDetails("gh:a/b"),
-    { respond: json({ source: "gh:a/b" }), result: { kind: "ok", detail: { source: "gh:a/b" } } },
+    { respond: json(pluginDetail), result: { kind: "ok", detail: pluginDetail } },
   ],
   [
     "GET /api/plugins/acme.plugin/update/preview",
@@ -830,8 +849,8 @@ const requestCases: RequestCase[] = [
     () => api.previewPluginInstall("gh:a/b"),
     {
       body: { source: "gh:a/b" },
-      respond: json({ fingerprint: "f" }),
-      result: { kind: "ok", consent: { fingerprint: "f" } },
+      respond: json(installConsent),
+      result: { kind: "ok", consent: installConsent },
     },
   ],
   [
@@ -856,7 +875,7 @@ const requestCases: RequestCase[] = [
   [
     "GET /api/plugins/jobs/j%2F1?tail=200",
     () => api.fetchPluginJob("j/1"),
-    { respond: json({ job: { id: "j" } }), result: { kind: "ok", job: { job: { id: "j" } } } },
+    { respond: json(pluginJob), result: { kind: "ok", job: pluginJob } },
   ],
   [
     "POST /api/plugins/p/update/dismiss",
@@ -956,8 +975,7 @@ describe("settings saves", () => {
   it.each(typed)("%s tells a rejected, an uncertain and a committed save apart", async (_name, save) => {
     const listener = vi.fn();
     const off = onSettingsChanged(listener);
-    const errorBody = (status: number, error: string) =>
-      ({ ok: false, status, json: async () => ({ error, message: "" }) }) as unknown as Response;
+    const errorBody = (status: number, error: string) => json({ error, message: "" }, status);
     try {
       fetchSpy.mockImplementation(async () => errorBody(400, "update_failed"));
       expect(await save()).toBe("rejected");
@@ -989,9 +1007,7 @@ describe("settings saves", () => {
     await api.updateProfileSettings("p", { a: 1 });
     expect(stamp()).toBe(`${tab}.${Number(first) + 1}`);
 
-    fetchSpy.mockImplementation(
-      async () => ({ ok: false, status: 409, json: async () => ({ error: "stale_write" }) }) as unknown as Response,
-    );
+    fetchSpy.mockImplementation(async () => json({ error: "stale_write" }, 409));
     expect(await api.updateSettings({ a: 1 })).toBe("rejected");
   });
 
@@ -1496,9 +1512,25 @@ describe("fetchLogs", () => {
   });
 });
 
+it("rejects a plugin install preview without the consent fields", async () => {
+  fetchSpy.mockResolvedValueOnce(json({ fingerprint: "f" }));
+  expect(await api.previewPluginInstall("gh:a/b")).toEqual({
+    kind: "error",
+    message: "Install preview failed (HTTP 200).",
+  });
+});
+
 describe("installAcpAgent", () => {
   it("POSTs and returns the parsed body", async () => {
-    const body = { session_id: "s-1", package: "p", success: true, exit_code: 0, stdout: "", stderr: "" };
+    const body = {
+      session_id: "s-1",
+      package: "p",
+      success: true,
+      exit_code: 0,
+      stdout: "",
+      stderr: "",
+      recovered_sessions: 0,
+    };
     fetchSpy.mockResolvedValueOnce(json(body));
     expect(await api.installAcpAgent("weird/id")).toEqual(body);
     expect(lastCall()).toMatchObject({ url: "/api/sessions/weird%2Fid/acp/install-agent", init: { method: "POST" } });
@@ -1760,7 +1792,7 @@ describe("createSession", () => {
         { error: "hooks_need_trust", commands: { on_create: ["npm ci"] }, review_fingerprint: "fp" },
         {
           kind: "hooks_need_trust",
-          review: { error: "hooks_need_trust", commands: { on_create: ["npm ci"] }, review_fingerprint: "fp" },
+          review: { commands: { on_create: ["npm ci"] }, review_fingerprint: "fp" },
         },
       ],
       [

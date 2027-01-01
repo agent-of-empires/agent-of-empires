@@ -19,6 +19,22 @@ import {
   structuredScript,
 } from "./structuredScript";
 
+declare global {
+  interface Window {
+    __reactCommits: number;
+    __longTasks: number[];
+    __eventDurations: number[];
+    __REACT_DEVTOOLS_GLOBAL_HOOK__: {
+      supportsFiber: boolean;
+      renderers: Map<number, unknown>;
+      inject: () => number;
+      onCommitFiberRoot: () => void;
+      onCommitFiberUnmount: () => void;
+      onScheduleFiberRoot: () => void;
+    };
+  }
+}
+
 const RUNS = Number(process.env.PERF_RUNS) || 5;
 const TYPED_BURST = "x".repeat(10);
 const MAX_TYPING_BURSTS = 400;
@@ -77,25 +93,24 @@ async function waitForQuiet(page: Page): Promise<void> {
 
 async function installProbes(page: Page) {
   await page.addInitScript(() => {
-    const w = window as unknown as Record<string, unknown>;
-    w.__reactCommits = 0;
-    w.__longTasks = [] as number[];
-    w.__eventDurations = [] as number[];
-    w.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+    window.__reactCommits = 0;
+    window.__longTasks = [];
+    window.__eventDurations = [];
+    window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
       supportsFiber: true,
       renderers: new Map(),
       inject: () => 1,
       onCommitFiberRoot: () => {
-        (w.__reactCommits as number)++;
+        window.__reactCommits++;
       },
       onCommitFiberUnmount: () => {},
       onScheduleFiberRoot: () => {},
     };
     new PerformanceObserver((list) => {
-      for (const e of list.getEntries()) (w.__longTasks as number[]).push(e.duration);
+      for (const e of list.getEntries()) window.__longTasks.push(e.duration);
     }).observe({ type: "longtask", buffered: true });
     new PerformanceObserver((list) => {
-      for (const e of list.getEntries()) (w.__eventDurations as number[]).push(e.duration);
+      for (const e of list.getEntries()) window.__eventDurations.push(e.duration);
     }).observe({ type: "event", durationThreshold: 16, buffered: true } as PerformanceObserverInit);
   });
 }
@@ -133,10 +148,9 @@ for (let run = 1; run <= RUNS; run++) {
     await page.waitForTimeout(1_000);
 
     await page.evaluate(() => {
-      const w = window as unknown as Record<string, unknown>;
-      w.__reactCommits = 0;
-      w.__longTasks = [];
-      w.__eventDurations = [];
+      window.__reactCommits = 0;
+      window.__longTasks = [];
+      window.__eventDurations = [];
     });
     const before = await cdpMetrics(cdp);
     releaseTurn(serve);
@@ -165,11 +179,10 @@ for (let run = 1; run <= RUNS; run++) {
     const after = await cdpMetrics(cdp);
 
     const probe = await page.evaluate(() => {
-      const w = window as unknown as Record<string, number[] | number>;
       return {
-        commits: w.__reactCommits as number,
-        longTasks: (w.__longTasks as number[]).filter((d) => d > 50).length,
-        maxEvent: Math.max(0, ...(w.__eventDurations as number[])),
+        commits: window.__reactCommits,
+        longTasks: window.__longTasks.filter((d) => d > 50).length,
+        maxEvent: Math.max(0, ...window.__eventDurations),
         domNodes: document.getElementsByTagName("*").length,
       };
     });

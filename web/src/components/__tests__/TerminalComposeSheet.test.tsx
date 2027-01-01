@@ -2,7 +2,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
-import { toastBus, type ToastApi } from "../../lib/toastBus";
+import { toastBus } from "../../lib/toastBus";
+import { makeToast } from "./toastFixture";
 import { closeModals } from "../../hooks/useFocusTrap";
 import { usePhoneAppLinks } from "../../lib/phoneApp";
 import { startRecorder, type Recorder } from "../../lib/speechRecorder";
@@ -112,7 +113,7 @@ describe("TerminalComposeSheet", () => {
       undo = onAction;
       return () => {};
     });
-    toastBus.handler = { infoAction } as unknown as ToastApi;
+    toastBus.handler = makeToast({ infoAction });
     const sheet = renderSheet("discard");
     expect(screen.getByRole("button", { name: "Discard draft" })).toHaveProperty("disabled", true);
     const draft = "first line\n  second line  ";
@@ -138,7 +139,7 @@ describe("TerminalComposeSheet", () => {
       dismissed.push(dismiss);
       return dismiss;
     });
-    toastBus.handler = { infoAction } as unknown as ToastApi;
+    toastBus.handler = makeToast({ infoAction });
     const first = renderSheet("stale-undo");
     first.type("draft A");
     fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
@@ -166,7 +167,7 @@ describe("TerminalComposeSheet", () => {
   it.each(["Send", "Discard draft"])(
     "%s from a sheet left open in another tab keeps the newer draft that tab saved",
     (action) => {
-      toastBus.handler = { infoAction: vi.fn(() => () => {}) } as unknown as ToastApi;
+      toastBus.handler = makeToast();
       setComposeDraft("two-tabs", "older");
       const sheet = renderSheet("two-tabs");
       expect(sheet.text.value).toBe("older");
@@ -281,7 +282,12 @@ describe("TerminalComposeSheet", () => {
   it.each(["elsewhere", "in the form"])("speech set up %s counts over an answer from before it", async (where) => {
     const reads: ((connection: object | null) => Promise<void>)[] = [];
     vi.spyOn(window, "fetch").mockImplementation(async (_url, init) => {
-      if (init?.method === "PUT") return Response.json({ connection: { provider: "own" }, seconds: 1 });
+      if (init?.method === "PUT") {
+        return Response.json({
+          connection: { provider: "own", address: "desk", model: "whisper", signed_in: false, live_drafts: false },
+          seconds: 1,
+        });
+      }
       const answer = Promise.withResolvers<Response>();
       reads.push((connection) =>
         act(async () => answer.resolve(Response.json({ connection, local_server: null, cloud_providers: [] }))),
@@ -316,7 +322,7 @@ describe("TerminalComposeSheet", () => {
 
   it("says so when another Session hides the sheet between the arrow and the final text", async () => {
     const error = vi.fn();
-    toastBus.handler = { error } as unknown as ToastApi;
+    toastBus.handler = makeToast({ error });
     const final = Promise.withResolvers<SpeechText>();
     vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
       onDraft("fix the work tree");

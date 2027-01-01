@@ -1,25 +1,29 @@
 import { test, expect } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 
+declare global {
+  interface Window {
+    __swMessageListeners?: number;
+  }
+}
+
 // Where focus goes once a linked toast (#5344) is opened from the keyboard.
 
 async function countSwListeners(page: Page) {
   await page.addInitScript(() => {
     // Counts the ToastProvider's service-worker listener, so a test can wait until a push would
     // be heard instead of racing the effect that adds it.
-    const sw = navigator.serviceWorker as unknown as EventTarget & { __messageListeners?: number };
+    const sw = navigator.serviceWorker;
     const add = sw.addEventListener.bind(sw);
     sw.addEventListener = ((type: string, ...rest: [EventListenerOrEventListenerObject, AddEventListenerOptions?]) => {
-      if (type === "message") sw.__messageListeners = (sw.__messageListeners ?? 0) + 1;
+      if (type === "message") window.__swMessageListeners = (window.__swMessageListeners ?? 0) + 1;
       return add(type, ...rest);
     }) as typeof sw.addEventListener;
   });
 }
 
 async function swListening(page: Page) {
-  await page.waitForFunction(
-    () => ((navigator.serviceWorker as unknown as { __messageListeners?: number }).__messageListeners ?? 0) > 0,
-  );
+  await page.waitForFunction(() => (window.__swMessageListeners ?? 0) > 0);
 }
 
 async function pushSessionToast(page: Page) {

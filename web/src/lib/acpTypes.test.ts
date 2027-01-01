@@ -370,9 +370,15 @@ describe("applyEvent control state", () => {
     expect(applyReducedState(omitted, noLoss, [], 3).integrationLost).toBeNull();
   });
   it("reads a snapshot elicitation without a mode as a form", () => {
-    const legacy = { nonce: "e-old", message: "Pick", questions: [], resolved: null };
-    const reduced = { pending_approvals: [], pending_elicitations: [legacy] } as unknown as ReducedState;
-    expect(applyReducedState(emptyAcpState(), reduced).pendingElicitations).toEqual([{ ...legacy, mode: "form" }]);
+    const legacy = {
+      nonce: "e-old",
+      message: "Pick",
+      questions: [],
+      requested_at: "2026-01-01T00:00:00Z",
+      resolved: null,
+    };
+    const snapshot: ReducedState = { ...reduced(false), pending_elicitations: [legacy] };
+    expect(applyReducedState(emptyAcpState(), snapshot).pendingElicitations).toEqual([{ ...legacy, mode: "form" }]);
   });
 });
 
@@ -592,26 +598,11 @@ describe("background agents from reduced_state (#6787)", () => {
     started_at: "2026-01-01T00:00:00Z",
     ...over,
   });
-  const snapshot = (background_agents?: BackgroundAgentWire[], subagents?: SubagentRecord[]) =>
-    ({
-      agent: "claude",
-      model: null,
-      mode: "default",
-      current_plan: null,
-      in_flight_tool: null,
-      pending_approvals: [],
-      pending_elicitations: [],
-      thinking: null,
-      rate_limit: null,
-      available_commands: [],
-      available_modes: [],
-      current_mode_id: null,
-      turn_active: false,
-      cancelling: false,
-      compacting: false,
-      background_agents,
-      subagents,
-    }) as unknown as ReducedState;
+  const snapshot = (background_agents?: BackgroundAgentWire[], subagents?: SubagentRecord[]): ReducedState => ({
+    ...reduced(false),
+    background_agents,
+    subagents,
+  });
   const launched = (id: string): AcpEvent => ({
     BackgroundAgentLaunched: {
       agent_id: id,

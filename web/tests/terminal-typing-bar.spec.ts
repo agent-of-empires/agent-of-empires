@@ -6,6 +6,12 @@ import { test, expect } from "./helpers/mockedTest";
 import { openLiveSession } from "./helpers/liveTerminal";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
 
+declare global {
+  interface Window {
+    openLive: () => void;
+  }
+}
+
 test.use({ ...devices["iPhone 13"] });
 
 const INPUT = 'textarea[aria-label="Live terminal input"]';
@@ -54,7 +60,7 @@ async function holdLiveOpen(page: Page) {
         if (!String(url).includes("live-ws")) return;
         let onopen: ((this: WebSocket, ev: Event) => unknown) | null = null;
         Object.defineProperty(this, "onopen", { configurable: true, get: () => onopen, set: (fn) => (onopen = fn) });
-        (window as unknown as { openLive: () => void }).openLive = () => onopen?.call(this, new Event("open"));
+        window.openLive = () => onopen?.call(this, new Event("open"));
       }
     };
   });
@@ -72,7 +78,7 @@ async function holdLiveOpen(page: Page) {
   await expect.poll(() => resizes().length).toBeGreaterThan(0);
   return {
     firstResize: resizes()[0]!,
-    openLive: () => page.evaluate(() => (window as unknown as { openLive: () => void }).openLive()),
+    openLive: () => page.evaluate(() => window.openLive()),
   };
 }
 

@@ -15,11 +15,11 @@ import {
   trashSessions,
   workspaceCleanupDefaults,
 } from "../trashActions";
-import type { SessionResponse, Workspace } from "../types";
+import type { SessionResponse } from "../types";
+import { session, workspace } from "../../hooks/__tests__/fixtures";
 
-const snap = (id: string) => ({ id, title: id }) as unknown as SessionResponse;
-const ws = (id: string, sessionIds: string[]) =>
-  ({ id, sessions: sessionIds.map((sid) => ({ id: sid })) }) as unknown as Workspace;
+const snap = (id: string) => session({ id, title: id });
+const ws = (id: string, sessionIds: string[]) => workspace(id, "/repo", sessionIds.map(snap));
 const trashMock = vi.mocked(trashSession);
 const restoreMock = vi.mocked(restoreSession);
 const deleteMock = vi.mocked(deleteWorkspace);
@@ -89,7 +89,7 @@ describe("deleteWorkspaceSessions (#2536)", () => {
     ok: true as const,
     ...over,
   });
-  const sessions = (...ids: string[]) => ids.map((id) => ({ id }) as unknown as SessionResponse);
+  const sessions = (...ids: string[]) => ids.map(snap);
   const deps = () => ({
     setStatus: vi.fn(),
     clearDeleting: vi.fn(),
@@ -170,12 +170,17 @@ describe("deleteWorkspaceSessions (#2536)", () => {
 
 describe("workspaceCleanupDefaults (#3167)", () => {
   const s = (over: Partial<SessionResponse>, worktree = false, branch = false, sandbox = false): SessionResponse =>
-    ({
+    session({
       has_cleanable_worktree: false,
       is_sandboxed: false,
-      cleanup_defaults: { delete_worktree: worktree, delete_branch: branch, delete_sandbox: sandbox },
+      cleanup_defaults: {
+        delete_worktree: worktree,
+        delete_branch: branch,
+        delete_sandbox: sandbox,
+        delete_to_trash: false,
+      },
       ...over,
-    }) as unknown as SessionResponse;
+    });
   const flags = (delete_worktree: boolean, delete_branch: boolean, delete_sandbox: boolean) => ({
     delete_worktree,
     delete_branch,
@@ -203,7 +208,7 @@ describe("workspaceCleanupDefaults (#3167)", () => {
 
 describe("sessionsSharingWorktree (#4084)", () => {
   const at = (id: string, project_path: string, has_cleanable_worktree = false) =>
-    ({ id, project_path, has_cleanable_worktree }) as unknown as SessionResponse;
+    session({ id, project_path, has_cleanable_worktree });
 
   it("finds unselected sessions in or under a worktree the selection would clean up", () => {
     const owner = at("owner", "/wt/feat/", true);

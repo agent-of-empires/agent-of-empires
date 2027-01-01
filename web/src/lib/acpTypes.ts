@@ -247,9 +247,11 @@ export interface UrlElicitation extends ElicitationBase {
 
 export type Elicitation = FormElicitation | UrlElicitation;
 
+type WireElicitation = Elicitation | (Omit<FormElicitation, "mode"> & { mode?: undefined });
+
 /** Older peers and caches send forms without a `mode`. */
-export function withElicitationMode(e: Elicitation): Elicitation {
-  return (e as Partial<Elicitation>).mode ? e : ({ ...e, mode: "form" } as Elicitation);
+export function withElicitationMode(e: WireElicitation): Elicitation {
+  return e.mode === undefined ? { ...e, mode: "form" } : e;
 }
 
 export type ElicitationOutcome = "Accepted" | "Declined" | "Cancelled";
@@ -682,7 +684,7 @@ export interface ReducedState {
   current_plan: Plan | null;
   in_flight_tool: ToolCall | null;
   pending_approvals: Approval[];
-  pending_elicitations: Elicitation[];
+  pending_elicitations: WireElicitation[];
   thinking: { started_at: string } | null;
   rate_limit: RateLimitInfo | null;
   /** Canonical quota park projection; null/omitted means unknown, never confirmed absence. */

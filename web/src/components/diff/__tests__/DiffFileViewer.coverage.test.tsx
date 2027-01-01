@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { DiffFileViewer } from "../DiffFileViewer";
 import type { RichFileContentsResponse } from "../../../lib/types";
 import type { UseDiffCommentsResult } from "../../../hooks/useDiffComments";
+import { stubWideResizeObserver } from "./resizeObserver";
 
 const mock = vi.hoisted(() => ({
   contents: undefined as RichFileContentsResponse | undefined,
@@ -114,7 +115,12 @@ const baseContents: RichFileContentsResponse = {
 function commentsStore(): UseDiffCommentsResult {
   return {
     comments: [],
-    addComment: vi.fn(),
+    count: 0,
+    addComment: vi.fn<UseDiffCommentsResult["addComment"]>((draft) => ({
+      ...draft,
+      id: "c1",
+      createdAt: "2026-01-01T00:00:00Z",
+    })),
     updateComment: vi.fn(),
     deleteComment: vi.fn(),
     clearAfterSend: false,
@@ -123,26 +129,15 @@ function commentsStore(): UseDiffCommentsResult {
     outroDraft: "",
     setIntroDraft: vi.fn(),
     setOutroDraft: vi.fn(),
-    clearAll: vi.fn(),
-  } as unknown as UseDiffCommentsResult;
+    clearComments: vi.fn(),
+  };
 }
 
 beforeEach(() => {
   window.localStorage.clear();
   mock.contents = baseContents;
   mock.anchored = [];
-  class WideRO {
-    cb: ResizeObserverCallback;
-    constructor(cb: ResizeObserverCallback) {
-      this.cb = cb;
-    }
-    observe() {
-      this.cb([{ contentRect: { width: 1000 } } as ResizeObserverEntry], this as unknown as ResizeObserver);
-    }
-    unobserve() {}
-    disconnect() {}
-  }
-  vi.stubGlobal("ResizeObserver", WideRO);
+  stubWideResizeObserver();
 });
 
 afterEach(() => {

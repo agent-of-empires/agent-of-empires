@@ -10,6 +10,12 @@ import { installTerminalSpies, mockTerminalApis } from "./helpers/terminal-mocks
 import { lastResizeCols } from "./helpers/liveTerminal";
 import type { Page } from "@playwright/test";
 
+declare global {
+  interface Window {
+    __frameReports: Record<string, unknown>[];
+  }
+}
+
 const PAGE = {
   plugin_id: "acme.kit",
   id: "board",
@@ -152,14 +158,11 @@ async function mockLifecycle(page: Page): Promise<string[]> {
   return calls;
 }
 
+// Playwright runs the push probe inside the service worker.
+declare const registration: ServiceWorkerRegistration;
+
 const latestReport = (page: Page, kind: string) =>
-  page.evaluate(
-    (k) =>
-      (window as typeof window & { __frameReports: { kind?: string }[] }).__frameReports
-        .filter((m) => m?.kind === k)
-        .at(-1),
-    kind,
-  );
+  page.evaluate((k) => window.__frameReports.findLast((message) => message.kind === k), kind);
 
 async function searchPalette(page: Page, query: string) {
   const polled = page.waitForResponse("**/api/plugins/ui-state");
@@ -178,9 +181,13 @@ test.describe("Plugin pages (#4460)", () => {
     await page.addInitScript(() => {
       // The sandboxed plugin frame has an opaque origin and no storage.
       if (window.origin !== "null") localStorage.setItem("aoe_auth_token", "secret-token");
-      const w = window as typeof window & { __frameReports: unknown[] };
-      w.__frameReports = [];
-      window.addEventListener("message", (e) => w.__frameReports.push(e.data));
+      window.__frameReports = [];
+      window.addEventListener("message", (e) => {
+        const message: unknown = e.data;
+        if (typeof message === "object" && message !== null && "kind" in message) {
+          window.__frameReports.push(message);
+        }
+      });
     });
   });
 
@@ -624,9 +631,9 @@ test.describe("Plugin pages (#4460)", () => {
     await page.goto("/plugins/acme.kit/board");
     const latest = (kind: string) => latestReport(page, kind);
     await expect.poll(() => latest("results")).toBeTruthy();
-    const results = (await latest("results")) as unknown as Record<string, Record<string, unknown>>;
-    expect(results.ready).toEqual({ aoeBridge: 1, id: 1, result: null, tapNonce: expect.any(String) });
-    expect(results.pushes).toEqual([
+    const results = await latest("results");
+    expect(results?.ready).toEqual({ aoeBridge: 1, id: 1, result: null, tapNonce: expect.any(String) });
+    expect(results?.pushes).toEqual([
       {
         aoeBridge: 1,
         event: "context",
@@ -649,18 +656,20 @@ test.describe("Plugin pages (#4460)", () => {
       },
       { aoeBridge: 1, event: "theme", data: { appearance: "light", cssVars: { "--color-surface-900": "#ffffff" } } },
     ]);
-    expect(results.sessions.result).toEqual([summary]);
-    expect(results.uiState.result).toEqual({ entries: [], notifications: [], pages: [WRITE_PAGE] });
-    expect(results.action).toEqual({ aoeBridge: 1, id: 4, result: { baselineRevision: 3 } });
+    expect(results?.sessions).toEqual(expect.objectContaining({ result: [summary] }));
+    expect(results?.uiState).toEqual(
+      expect.objectContaining({ result: { entries: [], notifications: [], pages: [WRITE_PAGE] } }),
+    );
+    expect(results?.action).toEqual({ aoeBridge: 1, id: 4, result: { baselineRevision: 3 } });
     expect(actionBodies).toEqual([
       {
         url: "/api/plugins/acme.kit/action",
         body: { method: "move", params: { to: "done" }, session_id: "sess-a" },
       },
     ]);
-    expect(results.unknown).toMatchObject({ id: 5, error: { code: "unknown_method" } });
-    expect(results.archive).toEqual({ aoeBridge: 1, id: 6, result: null });
-    expect(results.trash).toEqual({ aoeBridge: 1, id: 7, result: null });
+    expect(results?.unknown).toMatchObject({ id: 5, error: { code: "unknown_method" } });
+    expect(results?.archive).toEqual({ aoeBridge: 1, id: 6, result: null });
+    expect(results?.trash).toEqual({ aoeBridge: 1, id: 7, result: null });
     expect(lifecycle).toEqual([
       'PATCH /api/sessions/sess-a/archive {"archived":true,"kill_pane":true}',
       'POST /api/sessions/sess-a/trash {"kill_pane":true}',
@@ -879,7 +888,7 @@ test.describe("Plugin pages (#4460)", () => {
     await page.keyboard.type("draft");
     await expect.poll(() => Buffer.concat(live.liveInput).toString()).toBe("draft");
     await live.pushLiveFrame({ content: `$ draft\n${"\n".repeat(23)}`, rows: 24, history: 0 });
-    const sockets = await page.evaluate(() => (window as typeof window & { __WS_COUNT__: number }).__WS_COUNT__);
+    const sockets = await page.evaluate(() => window.__WS_COUNT__);
 
     const pageBox = async () => (await page.getByTestId("plugin-page-frame").boundingBox())!;
     const paneBox = async () => (await page.getByTestId("plugin-page-split-session").boundingBox())!;
@@ -947,7 +956,7 @@ test.describe("Plugin pages (#4460)", () => {
     await page.locator("[data-live-terminal]").first().click();
     await page.keyboard.type("ed");
     await expect.poll(() => Buffer.concat(live.liveInput).toString()).toBe("drafted");
-    expect(await page.evaluate(() => (window as typeof window & { __WS_COUNT__: number }).__WS_COUNT__)).toBe(sockets);
+    expect(await page.evaluate(() => window.__WS_COUNT__)).toBe(sockets);
   });
 
   test("beside a wide sidebar, the split keeps its session usable with Panels open and at its smallest", async ({
@@ -1175,9 +1184,9 @@ test.describe("Plugin pages (#4460)", () => {
 
     await page.goto("/plugins/acme.kit/board");
     await expect.poll(() => latestReport(page, "results")).toBeTruthy();
-    const results = (await latestReport(page, "results")) as unknown as Record<string, unknown>;
-    expect(results.archive).toMatchObject({ id: 6, error: { code: "capability_denied" } });
-    expect(results.trash).toMatchObject({ id: 7, error: { code: "capability_denied" } });
+    const results = await latestReport(page, "results");
+    expect(results?.archive).toMatchObject({ id: 6, error: { code: "capability_denied" } });
+    expect(results?.trash).toMatchObject({ id: 7, error: { code: "capability_denied" } });
     expect(lifecycle).toEqual([]);
   });
 
@@ -1206,11 +1215,7 @@ test.describe("Plugin pages (#4460)", () => {
     });
 
     await page.goto("/plugins/acme.kit/board");
-    await page.waitForFunction(() =>
-      (window as typeof window & { __frameReports: { kind?: string }[] }).__frameReports.some(
-        (m) => m?.kind === "other-sent",
-      ),
-    );
+    await page.waitForFunction(() => window.__frameReports.some((m) => m.kind === "other-sent"));
     expect(await page.evaluate(() => (window as typeof window & { __bridgePosts: unknown[] }).__bridgePosts)).toEqual(
       [],
     );
@@ -1232,11 +1237,7 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
 
   const linkReports = (page: Page) =>
     page.evaluate(() =>
-      (
-        window as typeof window & { __frameReports: { kind?: string; event?: string; link?: string | null }[] }
-      ).__frameReports
-        .filter((m) => m?.kind === "link")
-        .map(({ event, link }) => `${event}:${link}`),
+      window.__frameReports.filter((m) => m.kind === "link").map(({ event, link }) => `${event}:${link}`),
     );
 
   test("a deep-linked page gets the URL's link over the bridge only when it opted in and the value is safe", async ({
@@ -1260,12 +1261,10 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
       await expect.poll(() => linkReports(page)).toEqual([want]);
       // The dashboard URL holds `?link=`; the page must not read it from the referrer.
       const referrers = await page.evaluate(() =>
-        (window as typeof window & { __frameReports: { kind?: string; value?: string }[] }).__frameReports
-          .filter((m) => m?.kind === "referrer")
-          .map((m) => m.value),
+        window.__frameReports.filter((m) => m.kind === "referrer").map((m) => m.value),
       );
       expect(referrers).toEqual([""]);
-      await page.evaluate(() => ((window as typeof window & { __frameReports: unknown[] }).__frameReports.length = 0));
+      await page.evaluate(() => (window.__frameReports.length = 0));
     }
   });
 
@@ -1282,16 +1281,13 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
     const worker = context.serviceWorkers()[0]!;
     const pushAndTap = (seq: number) =>
       worker.evaluate(async (seq) => {
-        const sw = self as unknown as ServiceWorkerGlobalScope;
         const done: Promise<unknown>[] = [];
         const fire = (type: string, fields: object) =>
-          sw.dispatchEvent(
-            Object.assign(new Event(type), { waitUntil: (p: Promise<unknown>) => done.push(p) }, fields),
-          );
+          dispatchEvent(Object.assign(new Event(type), { waitUntil: (p: Promise<unknown>) => done.push(p) }, fields));
         // Headless Chromium shows no notifications.
         let data: unknown;
-        sw.registration.showNotification = async (_title, options) => void (data = options?.data);
-        const url = `${sw.location.origin}/plugins/acme.kit/board?link=ab12`;
+        registration.showNotification = async (_title, options) => void (data = options?.data);
+        const url = `${location.origin}/plugins/acme.kit/board?link=ab12`;
         fire("push", { data: { json: () => ({ title: "Approve?", url, tag: "ab12", seq, toast: false }) } });
         await Promise.all(done);
         fire("notificationclick", { notification: { data, close() {} } });
@@ -1302,7 +1298,7 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
     await pushAndTap(1);
     await expect.poll(() => linkReports(page)).toEqual(["context:ab12"]);
     // The plugin page moves on by itself, which the dashboard's URL does not show.
-    await page.evaluate(() => ((window as typeof window & { __frameReports: unknown[] }).__frameReports.length = 0));
+    await page.evaluate(() => (window.__frameReports.length = 0));
     await pushAndTap(2);
     await expect.poll(() => linkReports(page)).toEqual(["context:ab12"]);
   });

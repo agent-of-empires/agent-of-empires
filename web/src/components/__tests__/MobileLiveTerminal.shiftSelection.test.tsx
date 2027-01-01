@@ -25,7 +25,7 @@ beforeEach(() => {
     let left = x;
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
       const len = n.textContent!.length;
-      if (left <= len) return { offsetNode: n, offset: left } as unknown as CaretPosition;
+      if (left <= len) return { offsetNode: n, offset: left, getClientRect: () => null };
       left -= len;
     }
     return null;

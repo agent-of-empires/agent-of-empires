@@ -4,7 +4,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 
 import { SessionConfigControls, type ModelDefaultTarget } from "./SessionConfigControls";
 import type { AcpState, ConfigOptionDescriptor } from "../../lib/acpTypes";
-import { toastBus, type ToastApi } from "../../lib/toastBus";
+import { toastBus } from "../../lib/toastBus";
+import { makeToast } from "../__tests__/toastFixture";
 
 const defaults = vi.hoisted(() => ({ loadSessionModelDefault: vi.fn(), saveAgentModelDefault: vi.fn() }));
 vi.mock("../../lib/agentModelDefault", () => defaults);
@@ -173,12 +174,12 @@ describe("model default", () => {
   const open = vi.fn();
   const target: ModelDefaultTarget = { sessionId: "s1", agent: "claude", open };
   const LABEL = "Default for new Claude Code Sessions in Structured view";
-  const toasts = { infoAction: vi.fn(), error: vi.fn(), action: vi.fn() };
+  const toasts = { infoAction: vi.fn(() => vi.fn()), error: vi.fn(), action: vi.fn() };
   let resolveLoad: (value: unknown) => void = () => {};
 
   async function mountWithDefault(loaded: unknown, extra: Partial<Parameters<typeof SessionConfigControls>[0]> = {}) {
     defaults.loadSessionModelDefault.mockReturnValue(new Promise((r) => (resolveLoad = r)));
-    toastBus.handler = toasts as unknown as ToastApi;
+    toastBus.handler = makeToast(toasts);
     const view = render(
       <SessionConfigControls
         configOptions={[MODEL]}

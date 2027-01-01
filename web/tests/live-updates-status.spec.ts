@@ -4,6 +4,12 @@ import { mockSessionShellApis, mockStaticApis } from "./helpers/apiMocks";
 import { mockSessionsList, sessionResponse } from "./helpers/sessions";
 import { DELAYED_AFTER_MS } from "../src/hooks/useLiveUpdatesStatus";
 
+declare global {
+  interface Window {
+    __liveUpdatesEvidence?: Evidence;
+  }
+}
+
 const TEXT = "Live updates are delayed";
 // The dashboard's grace before saying so, plus room for the poll and a render.
 const SHOWN_WITHIN = DELAYED_AFTER_MS + 5_000;
@@ -14,8 +20,8 @@ type Evidence = { t: number; event: string; socket?: number; code?: number }[];
  *  appears or goes, so a failure can say which happened. Test-side only: the shipped app has no hook for it. */
 async function recordEvidence(page: Page) {
   await page.addInitScript(() => {
-    const log: { t: number; event: string; socket?: number; code?: number }[] = [];
-    (window as unknown as { __liveUpdatesEvidence: typeof log }).__liveUpdatesEvidence = log;
+    const log: Evidence = [];
+    window.__liveUpdatesEvidence = log;
     const note = (event: string, extra: { socket?: number; code?: number } = {}) =>
       log.push({ t: Math.round(performance.now()), event, ...extra });
     // Playwright's routeWebSocket installs its own WebSocket class, before or after this script; wrap whichever
@@ -87,9 +93,7 @@ async function streamRefused(page: Page, sessions: ReturnType<typeof sessionResp
 test.describe("Live updates delayed", () => {
   test.afterEach(async ({ page }, testInfo) => {
     if (testInfo.status === testInfo.expectedStatus) return;
-    const evidence = await page
-      .evaluate(() => (window as unknown as { __liveUpdatesEvidence?: Evidence }).__liveUpdatesEvidence ?? null)
-      .catch(() => null);
+    const evidence = await page.evaluate(() => window.__liveUpdatesEvidence ?? null).catch(() => null);
     await testInfo.attach("live-updates-evidence", {
       body: JSON.stringify(evidence, null, 2),
       contentType: "application/json",

@@ -9,6 +9,12 @@ import {
 } from "./helpers/acpMock";
 import { waitForInitialPin } from "./helpers/pin";
 
+declare global {
+  interface Window {
+    takeTops: () => number[];
+  }
+}
+
 async function openHistory(page: Page, title: string) {
   const history = Array.from({ length: 120 }, (_, i) => `history line ${i}`).join("\n\n");
   const mock = await mockAcpSession(page, { title, initialEvents: [agentMessageChunk(history), stopped()] });
@@ -48,13 +54,13 @@ test("neither the agent's own turn nor a reload moves a reader who scrolled up",
   // Every position the transcript takes: after a load, the restore can cover up a jump two frames later.
   await page.addInitScript(() => {
     const tops: number[] = [];
-    Object.assign(window, { takeTops: () => tops.splice(0) });
+    window.takeTops = () => tops.splice(0);
     const record = ({ target }: Event) => {
       if (target instanceof HTMLElement && target.dataset.testid === "acp-viewport") tops.push(target.scrollTop);
     };
     document.addEventListener("scroll", record, true);
   });
-  const takeTops = () => page.evaluate(() => (window as unknown as { takeTops: () => number[] }).takeTops());
+  const takeTops = () => page.evaluate(() => window.takeTops());
   const twoFrames = () =>
     page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
   const { mock, viewport } = await openHistory(page, "story-keep-place");

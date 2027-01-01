@@ -6,6 +6,12 @@ import { mockStaticApis, mockSessionShellApis } from "./helpers/apiMocks";
 import { mockSessionsList } from "./helpers/sessions";
 import type { Locator, Page } from "@playwright/test";
 
+declare global {
+  interface Window {
+    loadMark?: boolean;
+  }
+}
+
 const page = (id: string, title: string) => ({
   plugin_id: "acme.kit",
   id,
@@ -241,13 +247,13 @@ test.describe("TopBar plugin strip", () => {
     await p.setViewportSize({ width: 390, height: 844 });
     await p.goto("/session/sess-a");
     await p.evaluate(() => {
-      (window as unknown as { loadMark: boolean }).loadMark = true;
+      window.loadMark = true;
     });
     await p.getByTestId("topbar-plugin-more").click();
     const menu = p.getByTestId("topbar-plugin-more-menu");
     await menu.getByRole("link", { name: "33 need you" }).click();
     await expect(p).toHaveURL("/plugins/acme.kit/board");
     await expect(menu).toHaveCount(0);
-    expect(await p.evaluate(() => (window as unknown as { loadMark?: boolean }).loadMark)).toBe(true);
+    expect(await p.evaluate(() => window.loadMark)).toBe(true);
   });
 });

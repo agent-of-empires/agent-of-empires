@@ -70,12 +70,18 @@ const PAGE_SEARCH = /^\/api\/plugins\/[^/]+\/pages\/[^/]+\/search$/;
 const SELF_REPORTED_ACTIONS =
   /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt|acp\/approvals\/[^/]+|queue\/[^/]+(\/keep)?)|groups\/hide|daemon\/restart|push\/(subscribe|unsubscribe|test)|speech(\/(transcriptions|words|suggestions))?)$/;
 
+declare global {
+  interface Window {
+    __aoeFetchPatched?: boolean;
+  }
+}
+
 /** Install a global fetch wrapper (idempotent) that attaches same-origin auth headers (iOS PWA relaunch drops `?token=`), adopts rotated `X-Aoe-Token`, routes 401/403 auth failures, and toasts 5xx and network failures. 4xx stays silent since many endpoints use it for validation. */
 export function installFetchErrorToasts(): void {
-  if ((window as unknown as { __aoeFetchPatched?: boolean }).__aoeFetchPatched) {
+  if (window.__aoeFetchPatched) {
     return;
   }
-  (window as unknown as { __aoeFetchPatched?: boolean }).__aoeFetchPatched = true;
+  window.__aoeFetchPatched = true;
   installPageLifecycleTracking();
 
   const original = window.fetch.bind(window);

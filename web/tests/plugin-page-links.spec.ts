@@ -7,6 +7,12 @@ import { mockSessionShellApis, mockStaticApis } from "./helpers/apiMocks";
 import { DASHBOARD_CSP, PLUGIN_LINK_PAGE_CSP } from "./helpers/pluginPageCsp";
 import { mockSessionsList } from "./helpers/sessions";
 
+declare global {
+  interface Window {
+    saw: (message: unknown) => Promise<void>;
+  }
+}
+
 // With the service worker on, WebKit stops answering once page routes fake the API.
 test.use({ serviceWorkers: "block" });
 
@@ -96,8 +102,7 @@ onload = () => {
   await page.exposeFunction("saw", (what: unknown) => void seen.push(what));
   await page.addInitScript(() => {
     if (window !== top) return;
-    const { saw } = window as unknown as { saw: (what: unknown) => void };
-    addEventListener("message", (e) => saw(e.data));
+    addEventListener("message", (e) => void window.saw(e.data));
     // Posted too, so a load comes after what the frame reported before it.
     document.addEventListener("load", (e) => e.target instanceof HTMLIFrameElement && postMessage("load", "*"), true);
   });

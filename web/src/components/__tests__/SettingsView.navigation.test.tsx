@@ -242,10 +242,26 @@ describe("SettingsView navigation", () => {
   });
 
   it("reads the installed plugins again on return to their page, and not for another page", async () => {
-    const plugin = { id: "acme.kit", name: "Acme Kit", version: "1.0.0", enabled: true, granted: true };
+    const plugin: PluginView = {
+      id: "acme.kit",
+      name: "Acme Kit",
+      version: "1.0.0",
+      description: "",
+      icon: null,
+      icon_asset_url: null,
+      enabled: true,
+      builtin: false,
+      validation: "local",
+      source: null,
+      capabilities: [],
+      ui_contributions: [],
+      granted: true,
+      needs_reapproval: false,
+      revision: null,
+    };
     vi.mocked(fetchPlugins).mockClear();
     vi.mocked(fetchPlugins).mockResolvedValueOnce({
-      plugins: [{ ...plugin, capabilities: [], ui_contributions: [] } as unknown as PluginView],
+      plugins: [plugin],
       load_errors: [],
     });
     const view = (tab: string) => (

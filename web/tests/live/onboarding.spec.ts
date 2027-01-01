@@ -70,19 +70,11 @@ test.describe("telemetry signals", () => {
         "(pointer: coarse)": true,
         "(min-width: 768px)": false,
       };
-      window.matchMedia = ((query: string) =>
-        query in forced
-          ? ({
-              matches: forced[query],
-              media: query,
-              onchange: null,
-              addListener: () => {},
-              removeListener: () => {},
-              addEventListener: () => {},
-              removeEventListener: () => {},
-              dispatchEvent: () => false,
-            } as unknown as MediaQueryList)
-          : orig(query)) as typeof window.matchMedia;
+      window.matchMedia = (query) => {
+        const result = orig(query);
+        if (query in forced) Object.defineProperty(result, "matches", { value: forced[query] });
+        return result;
+      };
     });
     try {
       const desktopPage = await desktopCtx.newPage();

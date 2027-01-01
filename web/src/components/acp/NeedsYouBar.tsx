@@ -5,7 +5,9 @@ import { needsYouItems } from "./needsYou";
 import { NeedsYouSheet } from "./NeedsYouSheet";
 
 interface Props {
-  ctx: AcpContext;
+  ctx: Pick<AcpContext, "snapshotSeen" | "resolveApproval" | "resolveElicitation"> & {
+    state: Pick<AcpContext["state"], "pendingApprovals" | "pendingElicitations">;
+  };
   canDecide: (nonce: string) => boolean;
   /** Puts the caret in the composer after Keep planning declines a plan. */
   onKeepPlanning: () => void;

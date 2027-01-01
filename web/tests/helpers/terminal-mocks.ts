@@ -3,6 +3,13 @@ import type { LiveClientMessage, LiveServerMessage } from "../../src/lib/generat
 import { RUNTIME_PROTOCOL_VERSION } from "../../src/lib/generated/runtimeProtocol";
 import { sessionResponse } from "./sessions";
 
+declare global {
+  interface Window {
+    __WS_COUNT__: number;
+    __LS_WRITES__: string[];
+  }
+}
+
 export interface MockHandle {
   wsMessages: Buffer[];
   /** Everything sent on the live-ws route, input bytes and JSON control. */
@@ -256,18 +263,18 @@ export async function mockTerminalApis(
 export async function installTerminalSpies(page: Page) {
   await page.addInitScript(() => {
     const Orig = window.WebSocket;
-    (window as unknown as { __WS_COUNT__: number }).__WS_COUNT__ = 0;
+    window.__WS_COUNT__ = 0;
     window.WebSocket = class extends Orig {
       constructor(url: string | URL, protocols?: string | string[]) {
         super(url, protocols);
-        (window as unknown as { __WS_COUNT__: number }).__WS_COUNT__ += 1;
+        window.__WS_COUNT__ += 1;
       }
-    } as typeof WebSocket;
+    };
 
-    (window as unknown as { __LS_WRITES__: string[] }).__LS_WRITES__ = [];
+    window.__LS_WRITES__ = [];
     const origSetItem = Storage.prototype.setItem;
     Storage.prototype.setItem = function (key: string, value: string) {
-      (window as unknown as { __LS_WRITES__: string[] }).__LS_WRITES__.push(`${key}=${value}`);
+      window.__LS_WRITES__.push(`${key}=${value}`);
       return origSetItem.call(this, key, value);
     };
   });

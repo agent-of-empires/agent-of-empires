@@ -195,7 +195,7 @@ function frameAt(row: string, cursor = true, wrapAt?: number): LiveFrame {
     mouse: false,
     mouseSgr: false,
     wrapped: wrapAt ? [1] : [],
-  } as unknown as LiveFrame;
+  };
 }
 
 describe("LiveTerminalView Compose at a password prompt", () => {

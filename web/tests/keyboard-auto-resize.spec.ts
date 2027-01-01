@@ -3,6 +3,12 @@ import { openLiveSession } from "./helpers/liveTerminal";
 import { devices, type Page } from "@playwright/test";
 import { mockTerminalApis, type MockHandle } from "./helpers/terminal-mocks";
 
+declare global {
+  interface Window {
+    __fullH?: number;
+  }
+}
+
 // #1432: the soft keyboard shrinks the mobile terminal visually but never resizes tmux (that flashed and clipped
 // scrollback). Rows latch to the no-keyboard height and the prompt stays in view. iOS Safari
 // pads by the live occlusion; where 100dvh shrinks natively the live view adds no inset.
@@ -40,8 +46,8 @@ async function setKeyboard(page: Page, opts: { open: boolean; px?: number; pwa?:
     ({ open, px, pwa }) => {
       const vv = window.visualViewport;
       if (!vv) return;
-      const fullH = (window as unknown as { __fullH?: number }).__fullH ?? window.innerHeight;
-      (window as unknown as { __fullH?: number }).__fullH = Math.max(fullH, window.innerHeight);
+      const fullH = window.__fullH ?? window.innerHeight;
+      window.__fullH = Math.max(fullH, window.innerHeight);
 
       if (open) {
         const newVvH = fullH - px!;

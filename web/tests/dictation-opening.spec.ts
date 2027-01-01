@@ -4,6 +4,12 @@ import { test, expect } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
 import { iPhone13 } from "./helpers/viewports";
 
+declare global {
+  interface Window {
+    seen: { steps: string[]; tracks: MediaStreamTrack[]; sounds: AudioContext[] };
+  }
+}
+
 // With the service worker on, WebKit stops answering once page routes fake the API.
 test.use({ ...iPhone13, serviceWorkers: "block" });
 
@@ -15,7 +21,9 @@ function phone(kinds: Kind[]) {
   const seen = { steps: [] as string[], tracks: [] as MediaStreamTrack[], sounds: [] as AudioContext[] };
   let kind: Kind = "works";
   // On the window, as WebKit can drop what is set on an object that only its own wrapper holds.
-  Object.assign(window, { seen, media: navigator.mediaDevices, kept: [] as unknown[] });
+  const kept: (AudioContext | AudioNode)[] = [];
+  window.seen = seen;
+  Object.assign(window, { media: navigator.mediaDevices, kept });
   window.AudioContext = class extends Sound {
     constructor() {
       super();
@@ -47,7 +55,7 @@ function phone(kinds: Kind[]) {
     tone.connect(out);
     tone.start();
     seen.tracks.push(...out.stream.getTracks());
-    (window as unknown as { kept: unknown[] }).kept.push(context, tone, out);
+    kept.push(context, tone, out);
     return out.stream;
   };
 }
@@ -70,9 +78,7 @@ for (const kinds of [
     await page.getByRole("textbox", { name: "Message" }).tap();
     const seen = () =>
       page.evaluate(() => {
-        const { steps, tracks, sounds } = (
-          window as unknown as { seen: { steps: string[]; tracks: MediaStreamTrack[]; sounds: AudioContext[] } }
-        ).seen;
+        const { steps, tracks, sounds } = window.seen;
         return {
           order: steps.slice(steps.indexOf("microphone")).join(),
           on: tracks.filter((track) => track.readyState === "live").length,

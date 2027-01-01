@@ -57,6 +57,20 @@ const asPayload = (value: unknown): Payload | null =>
 
 const readPayload = (res: Response): Promise<Payload | null> => res.json().then(asPayload, () => null);
 
+const isStringList = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string");
+
+const isNullableString = (value: unknown): value is string | null => value === null || typeof value === "string";
+
+const everyRow = (value: unknown, matches: (row: Payload) => boolean): boolean =>
+  Array.isArray(value) &&
+  value.every((item: unknown) => {
+    const row = asPayload(item);
+    return row !== null && matches(row);
+  });
+
+const isUiSlot = (row: Payload): boolean => typeof row.slot === "string" && typeof row.id === "string";
+
 interface Reply {
   ok: boolean;
   status: number;
@@ -68,8 +82,7 @@ type Failure = { kind: "error"; message: string };
 
 async function send(url: string, init?: RequestInit): Promise<Reply> {
   const res = await fetch(url, init);
-  const payload = (await res.json().catch(() => null)) as Payload | null;
-  return { ok: res.ok, status: res.status, payload };
+  return { ok: res.ok, status: res.status, payload: await readPayload(res) };
 }
 
 async function fetchOk(url: string, init?: RequestInit): Promise<boolean> {
@@ -921,7 +934,7 @@ export interface PluginView {
   granted: boolean;
   needs_reapproval: boolean;
   /** The installed commit or file hash, null when none is recorded. A reinstall can change it but not `version`. */
-  revision: string | null;
+  revision?: string | null;
 }
 
 export interface PluginListResponse {
@@ -1060,6 +1073,31 @@ export interface PluginDetail {
 
 export type PluginDetailResult = { kind: "ok"; detail: PluginDetail } | { kind: "error"; message: string };
 
+function isPluginDetail(payload: Payload): payload is Payload & PluginDetail {
+  const manifest = asPayload(payload.manifest);
+  return (
+    typeof payload.source === "string" &&
+    isNullableString(payload.manifest_error) &&
+    isStringList(payload.release_tags) &&
+    (payload.manifest === null ||
+      (manifest !== null &&
+        typeof manifest.id === "string" &&
+        typeof manifest.name === "string" &&
+        typeof manifest.version === "string" &&
+        typeof manifest.description === "string" &&
+        typeof manifest.api_version === "number" &&
+        isStringList(manifest.capabilities) &&
+        everyRow(manifest.ui_contributions, isUiSlot) &&
+        everyRow(
+          manifest.screenshots,
+          (image) =>
+            typeof image.src === "string" && typeof image.alt === "string" && typeof image.caption === "string",
+        ) &&
+        isNullableString(manifest.icon) &&
+        isNullableString(manifest.icon_asset_url)))
+  );
+}
+
 /** Fetch a plugin source's detail (manifest + release tags) for the modal.
  *  Only gh:owner/repo sources are supported server-side. */
 export async function fetchPluginDetails(source: string): Promise<PluginDetailResult> {
@@ -1067,7 +1105,7 @@ export async function fetchPluginDetails(source: string): Promise<PluginDetailRe
     return await kindRequest(
       `/api/plugins/details?source=${encodeURIComponent(source)}`,
       { headers: ACCEPT_JSON },
-      (p) => (typeof p.source === "string" ? { kind: "ok" as const, detail: p as unknown as PluginDetail } : null),
+      (p) => (isPluginDetail(p) ? { kind: "ok" as const, detail: p } : null),
       "Details failed",
     );
   } catch {
@@ -1332,6 +1370,23 @@ export interface PluginInstallConsent {
   fingerprint: string;
 }
 
+function isPluginInstallConsent(payload: Payload): payload is Payload & PluginInstallConsent {
+  return (
+    typeof payload.id === "string" &&
+    typeof payload.version === "string" &&
+    typeof payload.source === "string" &&
+    typeof payload.notice === "string" &&
+    typeof payload.unverified === "boolean" &&
+    typeof payload.validation === "string" &&
+    isStringList(payload.capabilities) &&
+    everyRow(payload.ui, (row) => isUiSlot(row) && (row.terminal === undefined || typeof row.terminal === "string")) &&
+    everyRow(payload.agent_integrations, (row) => typeof row.tool === "string") &&
+    isStringList(payload.build_steps) &&
+    typeof payload.sandbox_report_dir === "string" &&
+    typeof payload.fingerprint === "string"
+  );
+}
+
 export type PluginInstallPreviewResult =
   | { kind: "ok"; consent: PluginInstallConsent }
   | { kind: "error"; message: string };
@@ -1343,10 +1398,7 @@ export async function previewPluginInstall(source: string): Promise<PluginInstal
     return await kindRequest(
       "/api/plugins/install/preview",
       jsonInit("POST", { source }, ACCEPT_JSON),
-      (p) =>
-        typeof p.fingerprint === "string"
-          ? { kind: "ok" as const, consent: p as unknown as PluginInstallConsent }
-          : null,
+      (p) => (isPluginInstallConsent(p) ? { kind: "ok" as const, consent: p } : null),
       "Install preview failed",
     );
   } catch {
@@ -1407,6 +1459,29 @@ export interface PluginJob {
 
 export type PluginJobResult = { kind: "ok"; job: PluginJob } | { kind: "error"; status: number; message: string };
 
+function isPluginJob(payload: Payload): payload is Payload & PluginJob {
+  const job = asPayload(payload.job);
+  const log = asPayload(payload.log);
+  const status = asPayload(job?.status);
+  return (
+    job !== null &&
+    log !== null &&
+    typeof job.id === "string" &&
+    (job.kind === "install" || job.kind === "update" || job.kind === "uninstall") &&
+    typeof job.target === "string" &&
+    (status?.state === "running" ||
+      status?.state === "succeeded" ||
+      (status?.state === "failed" && typeof status.error === "string")) &&
+    typeof job.started_at === "number" &&
+    (job.finished_at === null || typeof job.finished_at === "number") &&
+    typeof log.path === "string" &&
+    typeof log.exists === "boolean" &&
+    typeof log.tail === "string" &&
+    typeof log.lines_returned === "number" &&
+    typeof log.truncated === "boolean"
+  );
+}
+
 /** Fetch a lifecycle job's status plus a tail of its log. Polled by the
  *  progress modal until the job reaches a terminal state. The HTTP `status` is
  *  preserved so the caller can tell a terminal 404 (the job is gone, e.g. after
@@ -1418,8 +1493,8 @@ export async function fetchPluginJob(jobId: string, tail = 200): Promise<PluginJ
     }).catch(() => null);
     if (!reply) return { kind: "error", status: 0, message: "Network error." };
     const { ok, status, payload } = reply;
-    if (ok && typeof payload?.job === "object" && payload.job !== null) {
-      return { kind: "ok", job: payload as unknown as PluginJob };
+    if (ok && payload && isPluginJob(payload)) {
+      return { kind: "ok", job: payload };
     }
     return { kind: "error", status, message: stringField(payload, "message") ?? `Job status failed (HTTP ${status}).` };
   } catch {
@@ -1595,15 +1670,37 @@ export async function mintPluginPageTicket(url: string): Promise<string | null> 
   return ticket ? `${url}?ticket=${ticket}` : url;
 }
 
+function isPluginList(payload: Payload): payload is Payload & PluginListResponse {
+  return (
+    isStringList(payload.load_errors) &&
+    everyRow(
+      payload.plugins,
+      (row) =>
+        typeof row.id === "string" &&
+        typeof row.name === "string" &&
+        typeof row.version === "string" &&
+        typeof row.description === "string" &&
+        isNullableString(row.icon) &&
+        isNullableString(row.icon_asset_url) &&
+        typeof row.enabled === "boolean" &&
+        typeof row.builtin === "boolean" &&
+        typeof row.validation === "string" &&
+        isNullableString(row.source) &&
+        isStringList(row.capabilities) &&
+        everyRow(row.ui_contributions, isUiSlot) &&
+        typeof row.granted === "boolean" &&
+        typeof row.needs_reapproval === "boolean" &&
+        (row.revision === undefined || isNullableString(row.revision)),
+    )
+  );
+}
+
 export async function setPluginEnabled(id: string, enabled: boolean): Promise<PluginToggleResult> {
   try {
     return await kindRequest(
       `/api/plugins/${encodeURIComponent(id)}/enabled`,
       jsonInit("POST", { enabled }),
-      (p) =>
-        Array.isArray(p.plugins) && Array.isArray(p.load_errors)
-          ? { kind: "ok" as const, data: p as unknown as PluginListResponse }
-          : null,
+      (p) => (isPluginList(p) ? { kind: "ok" as const, data: p } : null),
       (status) => `Failed to ${enabled ? "enable" : "disable"} plugin (${status}).`,
     );
   } catch {
@@ -2788,8 +2885,27 @@ export async function installAcpAgent(sessionId: string): Promise<InstallAgentRe
     const code = stringField(payload, "error");
     throw new InstallAgentError(rawMessage(payload) || code || `Server returned ${status}`, code);
   }
-  if (!payload) throw new Error("Server returned an invalid or empty response");
-  return payload as unknown as InstallAgentResponse;
+  if (
+    !payload ||
+    typeof payload.session_id !== "string" ||
+    typeof payload.package !== "string" ||
+    typeof payload.success !== "boolean" ||
+    (payload.exit_code !== null && typeof payload.exit_code !== "number") ||
+    typeof payload.stdout !== "string" ||
+    typeof payload.stderr !== "string" ||
+    typeof payload.recovered_sessions !== "number"
+  ) {
+    throw new Error("Server returned an invalid or empty response");
+  }
+  return {
+    session_id: payload.session_id,
+    package: payload.package,
+    success: payload.success,
+    exit_code: payload.exit_code,
+    stdout: payload.stdout,
+    stderr: payload.stderr,
+    recovered_sessions: payload.recovered_sessions,
+  };
 }
 
 /** How to install a session's ACP adapter, from `GET /acp/install-info`. */
@@ -3390,11 +3506,6 @@ export async function login(passphrase: string): Promise<{ ok: boolean; error?: 
 
 export { passkeysSupported } from "./passkeySupport";
 
-interface PasskeyCeremony<Options> {
-  transaction_id: string;
-  options: { publicKey: Options };
-}
-
 type PasskeyResult = { ok: boolean; error?: string; cancelled?: boolean };
 
 /** Start a ceremony, let the browser run it, and finish it. `finishExtra` adds fields to the finish request. */
@@ -3408,20 +3519,20 @@ async function runPasskeyCeremony<Options>(
 ): Promise<PasskeyResult> {
   const start = await send(startUrl, jsonInit("POST", startBody));
   if (!start.ok) return { ok: false, error: rawMessage(start.payload) ?? `${failure} (${start.status})` };
-  const ceremony = start.payload as unknown as PasskeyCeremony<Options>;
+  const transactionId = stringField(start.payload, "transaction_id");
+  const options = asPayload(start.payload?.options)?.publicKey;
+  if (!transactionId || !asPayload(options)) return { ok: false, error: failure };
   let credential: unknown;
   try {
-    const result = await prompt(ceremony.options.publicKey);
+    // The browser's JSON parser validates the WebAuthn options.
+    const result = await prompt(options as Options);
     if (!result) return { ok: false, cancelled: true };
     credential = (result as PublicKeyCredential).toJSON();
   } catch (err) {
     if (err instanceof DOMException && err.name === "NotAllowedError") return { ok: false, cancelled: true };
     return { ok: false, error: err instanceof Error ? err.message : failure };
   }
-  const finish = await send(
-    finishUrl,
-    jsonInit("POST", { transaction_id: ceremony.transaction_id, credential, ...finishExtra }),
-  );
+  const finish = await send(finishUrl, jsonInit("POST", { transaction_id: transactionId, credential, ...finishExtra }));
   return finish.ok ? { ok: true } : { ok: false, error: rawMessage(finish.payload) ?? `${failure} (${finish.status})` };
 }
 
@@ -4925,7 +5036,24 @@ function startResult(status: number, text: string): StartResult {
     return { kind: "already_started", sessionId: str(body.session_id) ?? "" };
   }
   if (status === 409 && code === "hooks_need_trust") {
-    return { kind: code, review: body as unknown as StartHooksReview };
+    const commands = asPayload(body.commands);
+    const fingerprint = str(body.review_fingerprint);
+    if (commands && fingerprint) {
+      return {
+        kind: code,
+        review: {
+          commands: {
+            ...(isStringList(commands.on_create) ? { on_create: commands.on_create } : {}),
+            ...(isStringList(commands.on_launch) ? { on_launch: commands.on_launch } : {}),
+            ...(isStringList(commands.on_destroy) ? { on_destroy: commands.on_destroy } : {}),
+          },
+          ...(typeof body.needs_mcp_trust === "boolean" ? { needs_mcp_trust: body.needs_mcp_trust } : {}),
+          ...(isStringList(body.mcp_summaries) ? { mcp_summaries: body.mcp_summaries } : {}),
+          review_fingerprint: fingerprint,
+        },
+      };
+    }
+    return { kind: "error", error: "The server returned an invalid hooks review." };
   }
   if (status === 409 && code === "trust_changed") return { kind: "trust_changed" };
   if (status === 409 && code === "stale_suggestion") return { kind: "stale" };
@@ -5201,11 +5329,34 @@ export async function fetchSpeechModels(): Promise<string[] | null> {
 
 /** Tests the connection; the Daemon saves it only when it works. */
 export function connectSpeech(request: SpeechConnectRequest): Promise<SpeechConnectResult> {
-  return askSpeech("/api/speech", jsonInit("PUT", request));
+  return askSpeech("/api/speech", jsonInit("PUT", request), (payload) => {
+    const connection = asPayload(payload?.connection);
+    if (
+      !connection ||
+      typeof connection.provider !== "string" ||
+      typeof connection.address !== "string" ||
+      typeof connection.model !== "string" ||
+      typeof connection.signed_in !== "boolean" ||
+      typeof connection.live_drafts !== "boolean" ||
+      typeof payload?.seconds !== "number"
+    ) {
+      return null;
+    }
+    return {
+      connection: {
+        provider: connection.provider,
+        address: connection.address,
+        model: connection.model,
+        signed_in: connection.signed_in,
+        live_drafts: connection.live_drafts,
+      },
+      seconds: payload.seconds,
+    };
+  });
 }
 
 export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
-  return askSpeech("/api/speech", { method: "DELETE" });
+  return askSpeech("/api/speech", { method: "DELETE" }, () => ({}));
 }
 
 /** The Daemon words what went wrong with speech, the same for every Client. */
@@ -5236,11 +5387,26 @@ export interface SavedWord {
   new: boolean;
 }
 
-async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
-  const reply = await askSpeech<SpeechWords>("/api/speech/words", init);
-  if (!reply.ok || Array.isArray(reply.words)) return reply;
-  // An older Daemon answers an unknown path with the dashboard's page.
-  return { ok: false, code: "no_words", message: "This Daemon does not have My words." };
+function isSpeechWords(payload: Payload | null): payload is Payload & SpeechWords {
+  if (
+    !payload ||
+    typeof payload.hinted !== "number" ||
+    !everyRow(payload.words, (row) => typeof row.word === "string" && isStringList(row.heard))
+  ) {
+    return false;
+  }
+  const saved = asPayload(payload.saved);
+  return (
+    payload.saved === undefined || (saved !== null && typeof saved.id === "string" && typeof saved.new === "boolean")
+  );
+}
+
+function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
+  return askSpeech("/api/speech/words", init, (payload) => (isSpeechWords(payload) ? payload : null), {
+    ok: false,
+    code: "no_words",
+    message: "This Daemon does not have My words.",
+  });
 }
 
 let lastAsked: Promise<unknown> = Promise.resolve();
@@ -5345,10 +5511,22 @@ export interface SpeechSuggestions {
   dismissed: SpeechFix[];
 }
 
-async function askSuggestions(init: RequestInit): Promise<({ ok: true } & SpeechSuggestions) | SpeechRefusal> {
-  const reply = await askSpeech<SpeechSuggestions>("/api/speech/suggestions", init);
-  if (!reply.ok || (Array.isArray(reply.waiting) && Array.isArray(reply.dismissed))) return reply;
-  return { ok: false, code: "no_suggestions", message: "This Daemon does not suggest words." };
+function isSpeechSuggestions(payload: Payload | null): payload is Payload & SpeechSuggestions {
+  const isFix = (row: Payload) => typeof row.heard === "string" && typeof row.wanted === "string";
+  return (
+    payload !== null &&
+    typeof payload.on === "boolean" &&
+    everyRow(payload.waiting, (row) => isFix(row) && typeof row.times === "number") &&
+    everyRow(payload.dismissed, isFix)
+  );
+}
+
+function askSuggestions(init: RequestInit): Promise<({ ok: true } & SpeechSuggestions) | SpeechRefusal> {
+  return askSpeech("/api/speech/suggestions", init, (payload) => (isSpeechSuggestions(payload) ? payload : null), {
+    ok: false,
+    code: "no_suggestions",
+    message: "This Daemon does not suggest words.",
+  });
 }
 
 export const fetchSpeechSuggestions = () => inTurn(askSuggestions, {});
@@ -5358,7 +5536,7 @@ export const changeSpeechSuggestions = (change: { on: boolean } | { dismiss: Spe
 
 /** The fixes in one sent message. A failure only means that they do not count. */
 export const sendSpeechFixes = (fixes: SpeechFix[]) =>
-  askSpeech<object>("/api/speech/suggestions", jsonInit("POST", { fixes }));
+  askSpeech("/api/speech/suggestions", jsonInit("POST", { fixes }), () => ({}));
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 
@@ -5377,18 +5555,27 @@ function hintHeader(hints: string[]): string {
 
 /** `hints` are words to expect, such as names. The Daemon refuses it once `provider` is not the connected one. */
 export function transcribeSpeech(wav: Blob, hints: string[], provider: string): Promise<SpeechText> {
-  return askSpeech("/api/speech/transcriptions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "audio/wav",
-      "AoE-Speech-Hints": hintHeader(hints),
-      "AoE-Speech-Provider": provider,
+  return askSpeech(
+    "/api/speech/transcriptions",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "audio/wav",
+        "AoE-Speech-Hints": hintHeader(hints),
+        "AoE-Speech-Provider": provider,
+      },
+      body: wav,
     },
-    body: wav,
-  });
+    (payload) => (typeof payload?.text === "string" ? { text: payload.text } : null),
+  );
 }
 
-async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
+async function askSpeech<T extends object>(
+  url: string,
+  init: RequestInit,
+  parse: (payload: Payload | null) => T | null,
+  invalid: SpeechRefusal = { ok: false, code: null, message: null },
+): Promise<({ ok: true } & T) | SpeechRefusal> {
   try {
     const reply = await fetch(url, init);
     const body: unknown = await reply.json().catch((error: Error) => {
@@ -5397,8 +5584,11 @@ async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true
       // The deadline passed or the connection broke while the body was read.
       throw error;
     });
-    const payload = (body as Payload | null) ?? {};
-    if (reply.ok) return { ok: true, ...(payload as unknown as T) };
+    const payload = asPayload(body);
+    if (reply.ok) {
+      const result = parse(payload);
+      return result ? { ok: true, ...result } : invalid;
+    }
     // A 4xx is a refusal, whatever became of its body. A 5xx can come from a proxy after the Daemon did the work.
     const unnamed = reply.status < 500 ? "refused" : null;
     const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? unnamed;

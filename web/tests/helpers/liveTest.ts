@@ -9,6 +9,12 @@ import { attachServeDiagnostics } from "./acp";
 import { collectPageErrors } from "./pageErrors";
 import { startCoverage, stopAndWriteCoverage } from "./coverageCapture";
 
+declare global {
+  interface Window {
+    __reportCspViolation: (violation: string) => Promise<number>;
+  }
+}
+
 export type ServeOptions = Omit<SpawnOptions, "workerIndex" | "parallelIndex">;
 
 type LiveFixtures = {
@@ -167,9 +173,7 @@ export const test = base.extend<LiveFixtures>({
       document.addEventListener(
         "securitypolicyviolation",
         (ev) => {
-          void (window as unknown as { __reportCspViolation: (v: string) => void }).__reportCspViolation(
-            `${ev.violatedDirective} ${ev.blockedURI}`,
-          );
+          void window.__reportCspViolation(`${ev.violatedDirective} ${ev.blockedURI}`);
         },
         true,
       );
