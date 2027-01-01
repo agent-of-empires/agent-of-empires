@@ -280,3 +280,55 @@ fn verify(
 fn cancelled() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "retained read cancelled")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::control_protocol::{NativeAutonomousPhase, NativeAutonomousSource};
+    use crate::acp::event_sender::{NativeAutonomousIdentity, NativeAutonomousMetadata};
+    use crate::acp::state::NativeEventOrigin;
+    use std::sync::Arc;
+
+    #[test]
+    fn retained_metadata_carries_native_autonomous() {
+        let origin = NativeEventOrigin {
+            context: serde_json::from_value(serde_json::json!(vec![0u8; 32])).unwrap(),
+            generation: 1,
+            attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::nil())).unwrap(),
+            producer: uuid::Uuid::nil(),
+            owner: None,
+        };
+        let autonomous = Arc::new(NativeAutonomousMetadata {
+            identity: Arc::new(NativeAutonomousIdentity {
+                origin,
+                root_session_id: "root".into(),
+                run_id: uuid::Uuid::nil(),
+                ordinal: 1,
+                source: NativeAutonomousSource::QueuedMessage,
+            }),
+            phase: NativeAutonomousPhase::Started,
+            stop_reason: None,
+            qualified: true,
+        });
+        let meta = RetainedSourceMeta {
+            history_identity: "identity".into(),
+            highest_seq: 1,
+            lowest_seq: Some(1),
+            seq: Some(1),
+            total_bytes: 0,
+            offset: 0,
+            omitted: true,
+            invalid: false,
+            recorded_at: None,
+            ends_import: false,
+            scope: Some(crate::acp::protocol::AcpEventScope::HistoryOnly),
+            operation: None,
+            prompt_observation: None,
+            output_uncertainty: None,
+            clear_after_seq: None,
+            native_autonomous: Some(Arc::clone(&autonomous)),
+        };
+        let metadata = retained_metadata(&meta);
+        assert_eq!(metadata.native_autonomous, Some(autonomous));
+    }
+}

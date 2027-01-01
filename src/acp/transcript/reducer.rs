@@ -758,7 +758,6 @@ impl<B: Backend> Core<B> {
             }
             View::AgentSwitched { from, to, reason } => {
                 let mut changes = self.sweep_open_tools(seq, true, ToolSweep::All)?;
-                self.turn_active = false;
                 let id = self
                     .backend
                     .text(&[Part::Literal("agent-switched-"), Part::Number(seq)])?;
