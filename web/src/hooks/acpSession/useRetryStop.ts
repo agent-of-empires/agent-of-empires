@@ -79,8 +79,11 @@ export function useRetryStop(
           stopAttemptId: stopAttempt?.id ?? 0,
           locallyRetired: undefined,
           stoppedGeneration: undefined,
+          pendingRevision: state.establishmentRevision,
+          // The accepted Stop generation still belongs to this episode while the row is unknown.
+          // A later definitive row must match before the recovery can spend it.
           recovery:
-            observed.stoppedGeneration !== undefined && stoppedGeneration === observed.stoppedGeneration
+            observed.stoppedGeneration !== undefined
               ? { stoppedGeneration: observed.stoppedGeneration, revision: state.establishmentRevision }
               : undefined,
         });

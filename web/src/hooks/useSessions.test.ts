@@ -128,8 +128,14 @@ describe("useSessions / pushed status", () => {
 
   it("accepts a covering stopped row only for the same lifecycle generation", async () => {
     const { result, resolvers, row, envelope } = mountWithReads();
-    const starting = { ...row("a", "Stopped"), acp_worker_state: "resuming" as const, lifecycle_generation: 1 };
-    const stopped = { ...row("a", "Stopped"), acp_worker_state: "absent" as const, lifecycle_generation: 2 };
+    const starting = {
+      ...row("a", "Stopped"),
+      acp_worker_state: "resuming" as const,
+      lifecycle_generation: 1,
+      profile: "default",
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    const stopped = { ...starting, acp_worker_state: "absent" as const, lifecycle_generation: 2 };
     await act(async () => resolvers[0]!(envelope([starting], 1n)));
     let attempt = 0;
     act(() => {
@@ -150,7 +156,7 @@ describe("useSessions / pushed status", () => {
         cursor: cursor(5n),
       }),
     );
-    expect(result.current.stopAttemptsById.a?.confirmed).toBe(false);
+    expect(result.current.stopAttemptsById.a).toBeUndefined();
   });
 
   it.each([
@@ -210,13 +216,59 @@ describe("useSessions / pushed status", () => {
       expect(result.current.stopAttemptsById.a?.confirmed).toBe(true);
     } else {
       expect(result.current.stopAttemptsById.a?.confirmed).not.toBe(true);
+      if (["generation", "identity", "profile", "running", "epoch", "refused"].includes(change)) {
+        expect(result.current.stopAttemptsById.a).toBeUndefined();
+      }
+      if (change === "newer-attempt") expect(result.current.stopAttemptsById.a!.id).toBeGreaterThan(attempt);
       if (change === "running" || change === "unknown") {
         act(() => result.current.refresh());
         await act(async () => resolvers[3]!(envelope([stopped], 6n)));
-        expect(result.current.stopAttemptsById.a?.confirmed).toBe(change === "unknown");
+        if (change === "unknown") expect(result.current.stopAttemptsById.a?.confirmed).toBe(true);
+        else expect(result.current.stopAttemptsById.a).toBeUndefined();
       }
     }
   });
+
+  it.each(["running", "unknown", "profile", "identity", "missing-identity"] as const)(
+    "settles a successful Stop when a covering row beats its response: %s",
+    async (change) => {
+      const { result, resolvers, row, envelope } = mountWithReads();
+      const stopped = {
+        ...row("a", "Stopped"),
+        acp_worker_state: "absent" as const,
+        lifecycle_generation: 2,
+        created_at: "2026-01-01T00:00:00Z",
+        profile: "default",
+      };
+      await act(async () => resolvers[0]!(envelope([{ ...stopped, lifecycle_generation: 1 }], 1n)));
+      let attempt = 0;
+      act(() => {
+        attempt = result.current.beginStopAttempt("a");
+        result.current.refresh();
+      });
+      const covering =
+        change === "running"
+          ? { ...stopped, status: "Running" as const }
+          : change === "unknown"
+            ? { ...stopped, acp_worker_state: "stopping" as const }
+            : change === "profile"
+              ? { ...stopped, profile: "new" }
+              : change === "identity"
+                ? { ...stopped, created_at: "2026-02-01T00:00:00Z" }
+                : { ...stopped, created_at: "" };
+      await act(async () => resolvers[1]!(envelope([covering], 4n)));
+      act(() => result.current.completeStopAttempt("a", attempt, { session: stopped, cursor: cursor(3n) }));
+      if (change === "unknown" || change === "missing-identity") {
+        expect(result.current.stopAttemptsById.a?.receipt?.generation).toBe(2);
+        expect(result.current.stopAttemptsById.a?.confirmed).toBe(false);
+        act(() => result.current.refresh());
+        await act(async () => resolvers[2]!(envelope([stopped], 5n)));
+        expect(result.current.stopAttemptsById.a?.confirmed).toBe(true);
+      } else {
+        expect(result.current.stopAttemptsById.a).toBeUndefined();
+      }
+    },
+  );
 
   it("keeps a newer Restore receipt over a late Retry without fencing unrelated rows", async () => {
     const { result, resolvers, row, envelope } = mountWithReads();

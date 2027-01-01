@@ -96,14 +96,23 @@ function coverStopReceipt(
     (held && outranks(held, cursor))
   )
     return pending;
+  if (stopped === false) return undefined;
+  // An incomplete observation cannot establish a lifecycle change or confirm this receipt.
   if (
-    stopped === false ||
+    !Number.isSafeInteger(row.lifecycle_generation) ||
+    typeof row.created_at !== "string" ||
+    row.created_at.length === 0 ||
+    typeof row.profile !== "string" ||
+    row.profile.length === 0
+  )
+    return pending;
+  if (
     row.lifecycle_generation !== receipt.generation ||
     row.created_at !== receipt.createdAt ||
     row.profile !== receipt.profile
   ) {
-    // This attempt cannot borrow a different lifecycle, even if a later row is Stopped.
-    return { id: pending.id, runtimeEpoch: pending.runtimeEpoch, confirmed: false };
+    // This successful attempt is settled, not pending, and cannot confirm the replacement.
+    return undefined;
   }
   return stopped === true && row.acp_worker_state === "absent" ? confirmedStop(pending) : pending;
 }
@@ -806,7 +815,7 @@ export function useSessions() {
     return attempt;
   }, []);
 
-  // Only a definitive refusal can release pending evidence. A lost or malformed receipt cannot.
+  // A definite refusal settles this attempt without proving a Stop. A lost response cannot.
   const refuseStopAttempt = useCallback((id: string, attempt: number) => {
     setState((prev) => {
       const pending = prev.stopAttemptsById[id];
@@ -832,16 +841,41 @@ export function useSessions() {
           observed?.epoch !== prev.epoch ||
           observed.revision < mutation.cursor.revision ||
           !current ||
-          // A covering read may have beaten the response. It must still be the same lifecycle generation.
-          (observed.revision > mutation.cursor.revision &&
-            (!Number.isSafeInteger(mutation.session.lifecycle_generation) ||
-              current.lifecycle_generation !== mutation.session.lifecycle_generation ||
-              current.created_at !== mutation.session.created_at ||
-              current.profile !== mutation.session.profile)) ||
           stoppedObservation(mutation.session, mutation.cursor, undefined) !== true
         )
           return prev;
         const held = pushedRef.current.get(id);
+        const identifiedReceipt =
+          mutation.session.acp_worker_state === "absent" &&
+          Number.isSafeInteger(mutation.session.lifecycle_generation) &&
+          typeof mutation.session.created_at === "string" &&
+          mutation.session.created_at.length > 0 &&
+          typeof mutation.session.profile === "string" &&
+          mutation.session.profile.length > 0
+            ? {
+                cursor: mutation.cursor,
+                generation: mutation.session.lifecycle_generation,
+                createdAt: mutation.session.created_at,
+                profile: mutation.session.profile,
+              }
+            : undefined;
+        // A covering read may beat the Stop response. Settle the successful receipt against
+        // that row now, using precisely the same fence as a later covering poll.
+        if (observed.revision > mutation.cursor.revision) {
+          const receipt = pending.receipt ?? identifiedReceipt;
+          if (receipt) {
+            const covered = coverStopReceipt({ ...pending, receipt }, current, observed, prev.stoppedById[id], held);
+            return { ...prev, stopAttemptsById: { ...prev.stopAttemptsById, [id]: covered } };
+          }
+          // Preserve the existing conservative fallback for a legacy/incomplete response.
+          if (
+            !Number.isSafeInteger(mutation.session.lifecycle_generation) ||
+            current.lifecycle_generation !== mutation.session.lifecycle_generation ||
+            current.created_at !== mutation.session.created_at ||
+            current.profile !== mutation.session.profile
+          )
+            return prev;
+        }
         if (prev.stoppedById[id] === true && stoppedObservation(mutation.session, mutation.cursor, held) === true)
           return {
             ...prev,
@@ -849,26 +883,10 @@ export function useSessions() {
           };
         // A status-only push may fence the successful receipt. Keep only a fully identified stopped
         // constructor candidate, never confirm it from the push itself or an unknown outcome.
-        if (
-          !pending.receipt &&
-          held &&
-          outranks(held, mutation.cursor) &&
-          mutation.session.acp_worker_state === "absent" &&
-          Number.isSafeInteger(mutation.session.lifecycle_generation) &&
-          typeof mutation.session.created_at === "string" &&
-          mutation.session.created_at.length > 0 &&
-          typeof mutation.session.profile === "string" &&
-          mutation.session.profile.length > 0
-        ) {
-          const receipt = {
-            cursor: mutation.cursor,
-            generation: mutation.session.lifecycle_generation,
-            createdAt: mutation.session.created_at,
-            profile: mutation.session.profile,
-          };
+        if (!pending.receipt && held && outranks(held, mutation.cursor) && identifiedReceipt) {
           return {
             ...prev,
-            stopAttemptsById: { ...prev.stopAttemptsById, [id]: { ...pending, receipt } },
+            stopAttemptsById: { ...prev.stopAttemptsById, [id]: { ...pending, receipt: identifiedReceipt } },
           };
         }
         return prev;

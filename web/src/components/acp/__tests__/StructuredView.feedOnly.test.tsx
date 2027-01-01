@@ -331,6 +331,83 @@ describe("StructuredView Retry recovery", () => {
     view.unmount();
   });
 
+  it("retires a Retry for a later external Stop after an earlier successful Stop was superseded", async () => {
+    const starting = {
+      id: "s1",
+      status: "Stopped",
+      acp_worker_state: "resuming",
+      lifecycle_generation: 1,
+      created_at: "2026-01-01T00:00:00Z",
+      profile: "default",
+    } as SessionResponse;
+    const stopped = { ...starting, acp_worker_state: "absent", lifecycle_generation: 2 } as SessionResponse;
+    const running = {
+      ...starting,
+      status: "Running",
+      acp_worker_state: "running",
+      lifecycle_generation: 3,
+    } as SessionResponse;
+    let envelope: api.SessionsEnvelope = {
+      sessions: [starting],
+      workspace_ordering: [],
+      cursor: { epoch: "boot", revision: 1n },
+    };
+    const list = vi.spyOn(api, "fetchSessions").mockImplementation(async () => envelope);
+    retryFixture = {
+      ...emptyAcpState(),
+      sessionAssigned: true,
+      nativeSnapshotSeq: 1,
+      restartInFlight: true,
+      retriedError: "startup failed",
+    };
+    onTestFinished(() => {
+      cleanup();
+      retryFixture = undefined;
+      list.mockRestore();
+    });
+    let dashboard!: ReturnType<typeof useSessions>;
+    function Owner({ show }: { show: boolean }) {
+      dashboard = useSessions();
+      const session = dashboard.sessions[0];
+      return show && session ? (
+        <StructuredView
+          {...baseProps}
+          startedBefore
+          canRestartAgent
+          acpWorkerState={session.acp_worker_state ?? "absent"}
+          sessionStopped={dashboard.stoppedById[session.id]}
+          sessionGeneration={session.lifecycle_generation}
+          sessionRuntimeEpoch={dashboard.runtimeEpoch}
+          sessionStopAttempt={dashboard.stopAttemptsById[session.id]}
+        />
+      ) : null;
+    }
+    const view = render(<Owner show={false} />);
+    await act(async () => {});
+    let attempt = 0;
+    act(() => {
+      attempt = dashboard.beginStopAttempt("s1");
+      dashboard.applyPushedStatus("s1", "Running", { epoch: "boot", revision: 4n });
+    });
+    act(() =>
+      dashboard.completeStopAttempt("s1", attempt, { session: stopped, cursor: { epoch: "boot", revision: 2n } }),
+    );
+    expect(dashboard.stopAttemptsById.s1?.receipt?.generation).toBe(2);
+    envelope = { ...envelope, sessions: [running], cursor: { epoch: "boot", revision: 5n } };
+    await act(async () => dashboard.refresh());
+    view.rerender(<Owner show />);
+    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+    envelope = {
+      ...envelope,
+      sessions: [{ ...stopped, lifecycle_generation: 4 }],
+      cursor: { epoch: "boot", revision: 6n },
+    };
+    await act(async () => dashboard.refresh());
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+    expect(screen.getByText("claude is stopped")).toBeTruthy();
+    expect(dashboard.stopAttemptsById.s1).toBeUndefined();
+  });
+
   it("retires a fast local Stop with no intervening non-Stopped poll, but not a previous attempt", () => {
     retryFixture = {
       ...emptyAcpState(),
@@ -619,64 +696,82 @@ describe("StructuredView Retry recovery", () => {
     expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
   });
 
-  it.each(["same", "generation", "constructor"])(
-    "restores presentation from a late pending receipt and spends Stop evidence only for %s lifecycle",
-    (change) => {
-      retryFixture = {
-        ...emptyAcpState(),
-        sessionAssigned: true,
-        nativeSnapshotSeq: 1,
-        promptWakeEligible: true,
-        restartInFlight: true,
-        retriedError: "startup failed",
-      };
-      onTestFinished(() => {
-        retryFixture = undefined;
-      });
-      const props = {
-        ...baseProps,
-        startedBefore: true,
-        canRestartAgent: true,
-        sessionRuntimeEpoch: "A",
-        sessionGeneration: 7,
-      };
-      const { rerender } = render(<StructuredView {...props} acpWorkerState="running" sessionStopped={false} />);
+  it.each([
+    "same",
+    "generation",
+    "constructor",
+    "unknown-same",
+    "unknown-generation",
+    "unknown-constructor",
+    "unknown-settle-first",
+  ])("restores presentation from a late pending receipt and spends Stop evidence only for %s lifecycle", (change) => {
+    retryFixture = {
+      ...emptyAcpState(),
+      sessionAssigned: true,
+      nativeSnapshotSeq: 1,
+      promptWakeEligible: true,
+      restartInFlight: true,
+      retriedError: "startup failed",
+    };
+    onTestFinished(() => {
+      retryFixture = undefined;
+    });
+    const props = {
+      ...baseProps,
+      startedBefore: true,
+      canRestartAgent: true,
+      sessionRuntimeEpoch: "A",
+      sessionGeneration: 7,
+    };
+    const { rerender } = render(<StructuredView {...props} acpWorkerState="running" sessionStopped={false} />);
+    rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped />);
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+    if (change.startsWith("unknown-")) {
+      // Metadata update temporarily removes the last full-row observation.
+      rerender(<StructuredView {...props} acpWorkerState="absent" />);
+    }
+    const snapshot = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: true }, 2);
+    snapshot.state.establishment_revision = Array<number>(32).fill(1);
+    act(() => retryDispatch!(snapshot));
+    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+    act(() => retryDispatch!({ kind: "restart_failed", epoch: 0, message: "old failure" }));
+    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+    expect(screen.queryByText("old failure")).toBeNull();
+    expect(document.getElementById("composer-reason-s1")?.textContent).toBe("Sends when claude is ready.");
+
+    if (change === "generation" || change === "unknown-generation") {
+      rerender(<StructuredView {...props} sessionGeneration={8} acpWorkerState="absent" sessionStopped />);
+    } else if (change === "constructor" || change === "unknown-constructor") {
+      const replacement = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: true }, 3);
+      replacement.state.establishment_revision = Array<number>(32).fill(2);
+      act(() => retryDispatch!(replacement));
+      if (change === "unknown-constructor")
+        rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped />);
+    } else if (change === "unknown-same") {
       rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped />);
-      expect(screen.queryByTestId("startup-wait-line")).toBeNull();
-      const snapshot = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: true }, 2);
-      snapshot.state.establishment_revision = Array<number>(32).fill(1);
-      act(() => retryDispatch!(snapshot));
+    }
+    // Losing the channel is not a receipt retiring its constructor.
+    act(() => retryDispatch!({ kind: "native_authority_pending" }));
+    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+    const settled = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: false }, 4);
+    settled.state.establishment_revision = null;
+    act(() => retryDispatch!(settled));
+    if (change === "unknown-settle-first") {
       expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
-      act(() => retryDispatch!({ kind: "restart_failed", epoch: 0, message: "old failure" }));
+      rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped />);
+    }
+    if (change === "same" || change === "unknown-same" || change === "unknown-settle-first") {
+      expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+      expect(screen.getByText("claude is stopped")).toBeTruthy();
+      act(() => retryDispatch!({ kind: "restart_started", epoch: 1, retriedError: "stale ACK" }));
+      expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+    } else {
       expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
-      expect(screen.queryByText("old failure")).toBeNull();
-      expect(document.getElementById("composer-reason-s1")?.textContent).toBe("Sends when claude is ready.");
-
-      if (change === "generation") {
-        rerender(<StructuredView {...props} sessionGeneration={8} acpWorkerState="absent" sessionStopped />);
-      } else if (change === "constructor") {
-        const replacement = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: true }, 3);
-        replacement.state.establishment_revision = Array<number>(32).fill(2);
-        act(() => retryDispatch!(replacement));
-      }
-      // Losing the channel is not a receipt retiring its constructor.
-      act(() => retryDispatch!({ kind: "native_authority_pending" }));
-      expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
-      const settled = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: false }, 4);
-      settled.state.establishment_revision = null;
-      act(() => retryDispatch!(settled));
-      if (change === "same") {
-        expect(screen.queryByTestId("startup-wait-line")).toBeNull();
-        expect(screen.getByText("claude is stopped")).toBeTruthy();
-        act(() => retryDispatch!({ kind: "restart_started", epoch: 1, retriedError: "stale ACK" }));
-        expect(screen.queryByTestId("startup-wait-line")).toBeNull();
-      } else {
-        expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
-        expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
-      }
-    },
-  );
+      expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+    }
+  });
 
   it.each([false, true])(
     "remembers a live row through an older Stop refusal and an unknown observation: %s",
