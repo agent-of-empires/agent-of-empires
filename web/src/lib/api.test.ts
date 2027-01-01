@@ -14,6 +14,11 @@ vi.mock("./logger", async (importOriginal) => ({
 
 const fetchSpy = vi.fn<typeof fetch>();
 
+it("keeps a lost Stop response uncertain", async () => {
+  fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
+  expect(await api.stopSessionWithReceipt("s1")).toBeNull();
+});
+
 beforeEach(() => {
   fetchSpy.mockReset();
   vi.mocked(reportError).mockClear();
@@ -607,6 +612,32 @@ const requestCases: RequestCase[] = [
     "POST /api/sessions/s1/stop",
     () => api.stopSessionWithReceipt("s1"),
     { respond: runtimeJson({ id: "another-session" }), result: null },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    {
+      respond: new Response("unrelated body", { status: 409, headers: { "AoE-Error-Code": "lifecycle_locked" } }),
+      result: { refused: true },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: json({ error: "lifecycle_locked" }, 409), result: null },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    {
+      respond: new Response("lifecycle_locked", { status: 500, headers: { "AoE-Error-Code": "lifecycle_locked" } }),
+      result: null,
+    },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: new Response("invalid JSON", { status: 200 }), result: null },
   ],
   [
     "POST /api/sessions/s1/start",

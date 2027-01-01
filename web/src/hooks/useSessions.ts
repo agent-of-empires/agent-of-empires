@@ -752,6 +752,15 @@ export function useSessions() {
     return attempt;
   }, []);
 
+  // Only a definitive refusal can release pending evidence. A lost or malformed receipt cannot.
+  const refuseStopAttempt = useCallback((id: string, attempt: number) => {
+    setState((prev) => {
+      const pending = prev.stopAttemptsById[id];
+      if (pending?.id !== attempt || pending.confirmed) return prev;
+      return { ...prev, stopAttemptsById: { ...prev.stopAttemptsById, [id]: undefined } };
+    });
+  }, []);
+
   const completeStopAttempt = useCallback(
     (id: string, attempt: number, mutation: SessionMutation | null) => {
       if (!mutation || mutation.session.id !== id || mutation.cursor.revision === 0n) return;
@@ -794,6 +803,7 @@ export function useSessions() {
     stopAttemptsById: state.stopAttemptsById,
     beginStopAttempt,
     completeStopAttempt,
+    refuseStopAttempt,
     runtimeEpoch: state.epoch,
     workspaceOrdering,
     repositoryOrder,

@@ -760,6 +760,7 @@ function AppContent({
     stopAttemptsById,
     beginStopAttempt,
     completeStopAttempt,
+    refuseStopAttempt,
     runtimeEpoch,
     refresh: refreshSessions,
     retry: retrySessions,
@@ -1973,7 +1974,8 @@ function AppContent({
     setSessionStatus(sessionId, "Stopped");
 
     const result = await stopSessionWithReceipt(sessionId);
-    if (!result) {
+    if (!result || "refused" in result) {
+      if (result && stoppingSession.view === "structured") refuseStopAttempt(sessionId, attempt);
       setSessionStatus(sessionId, "Error");
       toastBus.handler?.error("Failed to stop session");
       refreshSessions();
@@ -1982,7 +1984,7 @@ function AppContent({
     toastBus.handler?.info("Session stopped");
     completeStopAttempt(sessionId, attempt, result.mutation);
     refreshSessions();
-  }, [stoppingSession, setSessionStatus, beginStopAttempt, completeStopAttempt, refreshSessions]);
+  }, [stoppingSession, setSessionStatus, beginStopAttempt, completeStopAttempt, refuseStopAttempt, refreshSessions]);
 
   const switchViewSession = switchViewTarget
     ? (workspaces.flatMap((w) => w.sessions).find((s) => s.id === switchViewTarget.sessionId) ?? null)

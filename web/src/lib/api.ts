@@ -4096,10 +4096,15 @@ export async function restoreSession(id: string): Promise<SessionMutation | null
  *  preserved with status `Stopped` and can be resumed later. NOT a delete. */
 export async function stopSessionWithReceipt(
   id: string,
-): Promise<{ session: SessionResponse; mutation: SessionMutation | null } | null> {
+): Promise<{ session: SessionResponse; mutation: SessionMutation | null } | { refused: true } | null> {
   try {
     const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/stop`, jsonInit("POST"));
-    if (!response.ok) return null;
+    if (!response.ok) {
+      // Only the structured Stop path can use this code as a pre-admission refusal.
+      return response.status === 409 && response.headers.get("AoE-Error-Code") === "lifecycle_locked"
+        ? { refused: true }
+        : null;
+    }
     const session = (await response.json()) as SessionResponse;
     if (session?.id !== id) return null;
     const cursor = runtimeCursor(response);
@@ -4110,7 +4115,8 @@ export async function stopSessionWithReceipt(
 }
 
 export async function stopSession(id: string): Promise<SessionResponse | null> {
-  return (await stopSessionWithReceipt(id))?.session ?? null;
+  const result = await stopSessionWithReceipt(id);
+  return result && "session" in result ? result.session : null;
 }
 
 /** A 409 code for a start refused because the session is archived or trashed. */

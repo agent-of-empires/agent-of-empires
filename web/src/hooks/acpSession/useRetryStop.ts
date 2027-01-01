@@ -14,6 +14,8 @@ interface RetryEpisode {
   priorStoppedSeen?: boolean;
   locallyRetired?: string;
   stoppedGeneration?: number;
+  // Preserve the last pending constructor across revocation before the Stop row arrives.
+  pendingRevision?: EstablishmentRevision;
   recovery?: {
     stoppedGeneration: number | undefined;
     revision: EstablishmentRevision;
@@ -39,6 +41,13 @@ export function useRetryStop(
     sessionStopped === true && typeof sessionGeneration === "number" && Number.isSafeInteger(sessionGeneration)
       ? sessionGeneration
       : undefined;
+  const currentPendingRevision =
+    state.nativeSnapshotSeq !== null && state.promptWakeEligible && state.establishmentRevision !== null
+      ? state.establishmentRevision
+      : undefined;
+  const currentSettled =
+    state.nativeSnapshotSeq !== null && !state.promptWakeEligible && state.establishmentRevision === null;
+  const pendingRevision = currentPendingRevision ?? (currentSettled ? undefined : observed?.pendingRevision);
   if (sameSession && observed.locallyRetired !== undefined) {
     // A current pending Native receipt can arrive after the row that appeared to retire Retry.
     // Keep only the local diagnostic, never restore its old acknowledgement epoch.
@@ -113,17 +122,13 @@ export function useRetryStop(
         return;
       }
       if (held && state.nativeSnapshotSeq === null) return;
-      if (
-        state.nativeSnapshotSeq !== null &&
-        stoppedGeneration !== undefined &&
-        state.promptWakeEligible &&
-        revision !== null
-      ) {
+      if (pendingRevision !== undefined) {
+        if (stoppedGeneration === undefined) return;
         if (!held)
           setObserved({
             ...observed,
             cancelledBy: stopAttempt.id,
-            recovery: { stoppedGeneration, revision },
+            recovery: { stoppedGeneration, revision: pendingRevision },
           });
         return;
       }
@@ -153,6 +158,7 @@ export function useRetryStop(
       nonStoppedSeen: sessionStopped === false && stopAttempt?.confirmed !== false,
       stopAttemptId: stopAttempt?.id ?? 0,
       priorPendingStopId: stopAttempt?.confirmed === false ? stopAttempt.id : undefined,
+      pendingRevision: currentPendingRevision,
     });
     return;
   }
@@ -191,9 +197,18 @@ export function useRetryStop(
     // receipt for the same stopped generation can spend this held Stop evidence.
     return;
   }
+  if (JSON.stringify(observed.pendingRevision) !== JSON.stringify(pendingRevision)) {
+    setObserved({ ...observed, pendingRevision });
+    return;
+  }
   // An older Stop can still commit after the user retries. Its own non-Stopped → Stopped
   // transition belongs to the old attempt, not to this Retry.
   if (observed.priorPendingStopId !== undefined) {
+    // The failed request was removed without supplying any Stop evidence.
+    if (!stopAttempt) {
+      setObserved({ ...observed, priorPendingStopId: undefined, nonStoppedSeen: sessionStopped === false });
+      return;
+    }
     if (sessionStopped === true && !observed.priorStoppedSeen) {
       setObserved({ ...observed, priorStoppedSeen: true });
       return;
@@ -215,7 +230,7 @@ export function useRetryStop(
     stopAttempt.runtimeEpoch === runtimeEpoch &&
     stopAttempt.id > observed.stopAttemptId;
   if (sessionStopped === true && (observed.nonStoppedSeen || confirmedStop)) {
-    if (state.nativeSnapshotSeq !== null && state.promptWakeEligible && state.establishmentRevision !== null) {
+    if (pendingRevision !== undefined) {
       // The Stop row is real, but its constructor still owns wake. Bind the proof
       // before a disconnect can revoke the current Native receipt.
       const localStopId =
@@ -228,7 +243,7 @@ export function useRetryStop(
         cancelledBy: localStopId,
         recovery: {
           stoppedGeneration,
-          revision: state.establishmentRevision,
+          revision: pendingRevision,
           stopAttemptId: localStopId,
         },
       });
