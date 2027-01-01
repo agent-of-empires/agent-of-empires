@@ -37,7 +37,7 @@ pub(super) struct PreparedLaunch {
     pub(super) sandbox_launch: Option<super::SandboxLaunch>,
     /// The takeover declaration the launch branch taken runs, recorded on commit.
     pub(super) launch_declaration: Option<super::LaunchDeclaration>,
-    /// Relocated and store-adopted conversations require durable confirmation.
+    /// Intentional replacement, relocation and store adoption require durable confirmation.
     pub(super) require_conversation_publication: bool,
 }
 
@@ -1258,6 +1258,7 @@ impl Instance {
         };
         let expected_prior_omp_generation = self.omp_capture_generation.clone();
         let prior_probe_failed_sid = self.resume_probe_failed_sid.clone();
+        let selects_fresh = self.resume_intent == ResumeIntent::Cleared;
         let preparation = (|| -> Result<_> {
             if matches!(self.resume_intent, ResumeIntent::Default) {
                 if let Some(observation) = self.capture_freshest_conversation_in(stores) {
@@ -1371,11 +1372,12 @@ impl Instance {
                 &self.resolved_host_environment(),
             ));
         }
-        let require_conversation_publication = execution
-            .as_ref()
-            .is_some_and(|execution| execution.binding.agent == "opencode")
-            && !fork_mints_child
-            && self.stored_fork_child().is_some();
+        let require_conversation_publication = selects_fresh
+            || (execution
+                .as_ref()
+                .is_some_and(|execution| execution.binding.agent == "opencode")
+                && !fork_mints_child
+                && self.stored_fork_child().is_some());
         Ok(PreparedLaunch {
             command,
             is_existing,
@@ -2038,7 +2040,10 @@ impl Instance {
         Ok(prefix)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Host launch assembly uses the selected agent, execution, identity, and capture state separately"
+    )]
     fn build_host_command_with_identity_extension_in(
         &mut self,
         stores: CaptureStorage<'_>,
@@ -3923,7 +3928,7 @@ command = "prime-agent"
                 "echo spawned >> '{}'; exec sleep 60",
                 dispatches.display()
             ));
-            let _ = pending
+            _ = pending
                 .spawn_prepared_launch(None, &storage, prepared)
                 .unwrap_or_else(|failure| panic!("{:#}", failure.error));
             wait_for_pane_command(&only_pane_id(&name), "sleep");

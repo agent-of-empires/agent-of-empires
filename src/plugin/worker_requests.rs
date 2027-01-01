@@ -109,7 +109,10 @@ impl CallTicket {
     }
 
     pub fn set_queued_to(&self, channel: tokio::sync::mpsc::UnboundedSender<WorkerInput>) {
-        let _ = self.queued_to.set(channel);
+        assert!(
+            self.queued_to.set(channel).is_ok(),
+            "a request is queued to at most one worker"
+        );
     }
 }
 

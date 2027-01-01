@@ -27,7 +27,7 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
     // Best-effort overwrite: if a prior migration left a `.legacy`, drop it
     // first so the rename can succeed.
     if dst.exists() {
-        let _ = fs::remove_file(&dst);
+        _ = fs::remove_file(&dst);
     }
     fs::rename(&src, &dst)?;
     info!(

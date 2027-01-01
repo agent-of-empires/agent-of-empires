@@ -546,7 +546,10 @@ fn install_env_vars(path: PathBuf, temp: Option<TempDir>) -> AppDirGuard {
         .expect("create isolated XDG data directory before exposing HOME");
     // Only the vars this target actually mutates are handed to the guard; a var that is never
     // written needs no restore.
-    #[allow(unused_mut)]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        expect(unused_mut, reason = "Only Linux and macOS add XDG overrides")
+    )]
     let mut pairs: Vec<(&'static str, PathBuf)> = vec![("HOME", path.clone())];
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -576,6 +579,17 @@ pub fn project_dir(temp: &Path) -> String {
     let dir = temp.join("project");
     std::fs::create_dir_all(&dir).unwrap();
     dir.display().to_string()
+}
+
+/// Reset an optional fixture file without swallowing failures that leave stale test state.
+#[cfg(test)]
+pub(crate) fn remove_fixture_file_if_present(path: impl AsRef<Path>) {
+    let path = path.as_ref();
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("remove fixture {}: {error}", path.display()),
+    }
 }
 
 /// Writes `profile`'s config with these custom agents, each running `<name>-cmd`.
@@ -669,6 +683,7 @@ pub fn launch_owed_handoff(
         launch_required: true,
         launch_started: false,
         selector_ended: false,
+        preserve_native_history: false,
         launch: None,
     }
 }
@@ -872,7 +887,7 @@ pub struct BlockedFolder(pub PathBuf);
 impl Drop for BlockedFolder {
     fn drop(&mut self) {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
     }
 }
 
@@ -1127,7 +1142,7 @@ mod tests {
                         EnvGuard::read_lock()
                     };
                     observed_tx.send(std::env::var_os("PATH")).unwrap();
-                    let _ = release_rx.recv();
+                    _ = release_rx.recv();
                 });
                 let contended = waiting_rx.recv_timeout(Duration::from_secs(30));
                 drop(writer);

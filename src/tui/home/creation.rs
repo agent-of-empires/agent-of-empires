@@ -27,7 +27,7 @@ impl HomeView {
         skip_on_create: bool,
     ) {
         // The form shows its own refusal; only the recovery dialog keeps the request.
-        let _ = self.submit_creation(CreationRequest {
+        _ = self.submit_creation(CreationRequest {
             data,
             trust_hooks,
             trust_review,

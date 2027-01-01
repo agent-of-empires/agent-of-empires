@@ -164,7 +164,7 @@
             aoe-clippy = craneLib.cargoClippy (commonArgsDev // {
               cargoArtifacts = cargoArtifactsDev;
               # --all-targets skips e2e (`test = false`); ci.yml lints it.
-              cargoClippyExtraArgs = "--package agent-of-empires --package aoe-core --package aoe-daemon-client --all-targets -- --deny warnings";
+              cargoClippyExtraArgs = "--workspace --all-targets -- --deny warnings";
             });
 
             aoe-fmt = craneLib.cargoFmt {

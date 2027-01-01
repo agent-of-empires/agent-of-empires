@@ -911,8 +911,8 @@ impl Instance {
     }
 
     /// What the agent's input box in `pane` holds, read through its detection manifest. A pane
-    /// that cannot be captured within `deadline`, or an agent with no `[input_line]` table, is
-    /// `Unknown`.
+    /// that cannot be captured within `deadline` is `Unreadable` when a rule exists.
+    /// An agent with no `[input_line]` table is `Unknown`.
     pub fn input_line_in(
         &self,
         session: &tmux::Session,
@@ -924,7 +924,7 @@ impl Instance {
             return tmux::InputLine::Unknown;
         }
         let Ok(capture) = session.try_capture_pane_in_with(pane, 0, deadline) else {
-            return tmux::InputLine::Unknown;
+            return tmux::InputLine::Unreadable;
         };
         #[cfg(any(test, debug_assertions))]
         tmux::test_helpers::after_input_captured(pane);
@@ -934,6 +934,11 @@ impl Instance {
     /// What the input box in `capture`, a coloured capture of the agent's pane, holds.
     pub fn input_line_of(&self, capture: &str) -> tmux::InputLine {
         tmux::detect::input_line(&self.input_line_tool(), capture)
+    }
+
+    /// Whether this agent declares an input-line rule.
+    pub fn has_input_line_rule(&self) -> bool {
+        tmux::detect::has_input_line(&self.input_line_tool())
     }
 
     fn input_line_tool(&self) -> std::borrow::Cow<'_, str> {
@@ -949,8 +954,8 @@ impl Instance {
         }
     }
 
-    /// Polls [`Self::input_line_in`] until the box reads empty; once a draft is seen, only an
-    /// empty read that completes before `budget` runs out passes. `blocked` decides on the plain
+    /// Polls [`Self::input_line_in`] until the box reads empty; once a draft or an unreadable
+    /// rule-backed capture is seen, only an empty read within the budget passes. `blocked` decides on the plain
     /// screen each read came from, and a match ends the wait as [`tmux::InputLineWait::Blocked`]
     /// before the box's own state. `None` is a caller with nothing to match, and then no screen
     /// is read for it.
@@ -965,6 +970,14 @@ impl Instance {
         #[cfg(any(test, debug_assertions))]
         tmux::test_helpers::record_input_wait_deadline(pane, deadline);
         let mut drafted = false;
+        let mut unreadable = false;
+        let refusal = |drafted: bool, unreadable: bool| {
+            if unreadable && !drafted {
+                tmux::InputLineWait::InputUnreadable
+            } else {
+                tmux::InputLineWait::Busy
+            }
+        };
         // The first read always gets a full command timeout, so a zero budget still reads once.
         let mut read = tmux::TmuxCommandDeadline::new();
         loop {
@@ -972,8 +985,13 @@ impl Instance {
             let has_rule = tmux::detect::has_input_line(&tool);
             // An agent with no input-line rule needs no capture of its own, but a caller's
             // blockers do, so only such a caller pays for one.
-            let capture = (has_rule || blocked.is_some())
-                .then(|| session.try_capture_pane_in_with(pane, 0, &read));
+            let capture = (has_rule || blocked.is_some()).then(|| {
+                #[cfg(any(test, debug_assertions))]
+                if tmux::test_helpers::input_capture_fails(pane) {
+                    anyhow::bail!("input capture failed in test");
+                }
+                session.try_capture_pane_in_with(pane, 0, &read)
+            });
             let (line, screen) = match capture {
                 Some(Ok(capture)) => {
                     #[cfg(any(test, debug_assertions))]
@@ -985,12 +1003,16 @@ impl Instance {
                     };
                     (line, Some(capture))
                 }
-                // An unreadable pane can't rule out a dialog. A read the budget cut off after a draft
-                // ends as busy below.
+                // A rule-backed capture failure must be followed by a readable empty
+                // box within the budget. A caller's dialog checks still run on every
+                // readable capture before that box can clear.
+                Some(Err(_)) if has_rule => (tmux::InputLine::Unreadable, None),
+                // With no input-line rule, a caller looking for a dialog still refuses
+                // an unreadable pane as before.
                 Some(Err(_))
                     if blocked.is_some() && (!drafted || std::time::Instant::now() < deadline) =>
                 {
-                    return tmux::InputLineWait::Unreadable
+                    return tmux::InputLineWait::Unreadable;
                 }
                 Some(Err(_)) => (tmux::InputLine::Unknown, None),
                 None => (tmux::InputLine::Unknown, None),
@@ -1004,14 +1026,17 @@ impl Instance {
             }
             match line {
                 tmux::InputLine::Empty => {
-                    return if !drafted || std::time::Instant::now() < deadline {
+                    return if (!drafted && !unreadable) || std::time::Instant::now() < deadline {
                         tmux::InputLineWait::Cleared
                     } else {
-                        tmux::InputLineWait::Busy
+                        refusal(drafted, unreadable)
                     };
                 }
-                tmux::InputLine::Unknown if !drafted => return tmux::InputLineWait::Cleared,
+                tmux::InputLine::Unknown if !drafted && !unreadable => {
+                    return tmux::InputLineWait::Cleared;
+                }
                 tmux::InputLine::Unknown => {}
+                tmux::InputLine::Unreadable => unreadable = true,
                 tmux::InputLine::Draft => {
                     #[cfg(any(test, debug_assertions))]
                     if !drafted {
@@ -1022,11 +1047,11 @@ impl Instance {
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                return tmux::InputLineWait::Busy;
+                return refusal(drafted, unreadable);
             }
             std::thread::sleep(left.min(std::time::Duration::from_millis(200)));
             if std::time::Instant::now() >= deadline {
-                return tmux::InputLineWait::Busy;
+                return refusal(drafted, unreadable);
             }
             read = tmux::TmuxCommandDeadline::until(deadline);
         }
@@ -1203,7 +1228,8 @@ impl Instance {
     /// [`Self::detect_pane_now`] of `pane` and what its input box holds, both from one capture,
     /// so a frame change can't pair one screen's status with another's box, plus that capture's
     /// text so a caller can match it for anything else. A failed capture is retried once, and all
-    /// three are read from the one that succeeds. The box is read from the capture's visible
+    /// three are read from the one that succeeds. An ambiguous retry does not erase the first
+    /// failure for an input-line rule. The box is read from the capture's visible
     /// rows, as [`Self::input_line_in`] reads it: one left in the scrollback is no box.
     pub fn detect_pane_and_input_line_now(
         &self,
@@ -1222,7 +1248,9 @@ impl Instance {
         let lines = plan
             .as_ref()
             .map_or(0, |plan| plan.capture_policy().scope.lines());
-        let Some(capture) = (0..2).find_map(|_| readiness_capture(session, pane, lines)) else {
+        let first = readiness_capture(session, pane, lines);
+        let retried = first.is_none();
+        let Some(capture) = first.or_else(|| readiness_capture(session, pane, lines)) else {
             // Without a manifest, or with an integration owning it, the status never reads the
             // screen, so it is decided as usual; any other status is unreadable.
             let needs_no_screen = plan.is_none()
@@ -1236,7 +1264,12 @@ impl Instance {
             } else {
                 Some((None, CAPTURE_FAILED_RULE))
             };
-            return (status, tmux::InputLine::Unknown, None);
+            let input = if tmux::detect::has_input_line(&self.input_line_tool()) {
+                tmux::InputLine::Unreadable
+            } else {
+                tmux::InputLine::Unknown
+            };
+            return (status, input, None);
         };
         #[cfg(any(test, debug_assertions))]
         tmux::test_helpers::after_screen_captured(pane);
@@ -1253,7 +1286,14 @@ impl Instance {
         let input = if !tmux::detect::has_input_line(&self.input_line_tool()) {
             tmux::InputLine::Unknown
         } else {
-            visible.map_or(tmux::InputLine::Unknown, |rows| self.input_line_of(rows))
+            let input =
+                visible.map_or(tmux::InputLine::Unreadable, |rows| self.input_line_of(rows));
+            // A retry can prove a draft or an empty box, but ambiguity cannot undo a failed read.
+            if retried && input == tmux::InputLine::Unknown {
+                tmux::InputLine::Unreadable
+            } else {
+                input
+            }
         };
         let dead = tmux::utils::is_pane_dead_at(pane);
         let status = self.owned_frame_status(dead).or_else(|| {

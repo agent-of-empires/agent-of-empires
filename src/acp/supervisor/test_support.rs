@@ -143,6 +143,19 @@ impl<S: BroadcastSink> Supervisor<S> {
             .expect("admit")
     }
 
+    pub fn test_with_lifecycle_lock(&self, f: impl FnOnce()) {
+        let _lifecycle = lock_recover(&self.lifecycle);
+        f();
+    }
+
+    pub fn test_abandon_attach(&self, session_id: &str) {
+        let mut lifecycle = lock_recover(&self.lifecycle);
+        let lease = lifecycle
+            .admit(session_id, ResumeKind::Attach)
+            .expect("admit attach");
+        assert!(lifecycle.abandon(&lease));
+    }
+
     pub fn test_set_max_concurrent_workers(&mut self, limit: u32) {
         self.max_concurrent_workers = limit;
     }
@@ -849,8 +862,8 @@ pub struct RecordedChild(pub std::process::Child);
 
 impl Drop for RecordedChild {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        _ = self.0.kill();
+        _ = self.0.wait();
     }
 }
 
@@ -1068,11 +1081,11 @@ impl Drop for HeldChild {
     fn drop(&mut self) {
         match self {
             Self::Retained(child) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                _ = child.kill();
+                _ = child.wait();
             }
             Self::Constructor(Some(child)) => {
-                let _ = child.start_kill();
+                _ = child.start_kill();
             }
             Self::Constructor(None) => {}
         }
@@ -1222,13 +1235,13 @@ with s:
         if !matches!(&ready, Ok(Ok(Some(line))) if line == "ready") {
             match &mut child {
                 HeldChild::Retained(child) => {
-                    let _ = child.kill();
+                    _ = child.kill();
                     child
                         .wait()
                         .expect("reap original child before publication");
                 }
                 HeldChild::Constructor(Some(child)) => {
-                    let _ = child.kill().await;
+                    _ = child.kill().await;
                     child
                         .wait()
                         .await
@@ -1323,7 +1336,7 @@ with s:
     pub async fn cleanup_constructor(&mut self, lease: &Lease) {
         match &mut self.child {
             HeldChild::Constructor(Some(child)) => {
-                let _ = child.kill().await;
+                _ = child.kill().await;
                 child
                     .wait()
                     .await
@@ -1710,7 +1723,7 @@ for line in sys.stdin:
 
     pub async fn settle<S: BroadcastSink>(&self, supervisor: &Supervisor<S>, id: &str) {
         // A captured signal is fallback cleanup; the qualified wait below proves settlement.
-        let _ = supervisor
+        _ = supervisor
             .shutdown_and_wait(id, std::time::Duration::from_secs(5))
             .await;
         let native = {
@@ -1718,7 +1731,7 @@ for line in sys.stdin:
             native.as_ref().map(|(pid, birth, process)| {
                 if original_process_present(*pid, crate::process::process_birth_fingerprint(birth))
                 {
-                    let _ = process.signal(libc::SIGKILL);
+                    _ = process.signal(libc::SIGKILL);
                 }
                 (*pid, crate::process::process_birth_fingerprint(birth))
             })
@@ -1760,7 +1773,7 @@ for line in sys.stdin:
 impl Drop for ScriptedAcpAgent {
     fn drop(&mut self) {
         if let Some((_, _, process)) = self.native.lock().unwrap().as_ref() {
-            let _ = process.signal(libc::SIGKILL);
+            _ = process.signal(libc::SIGKILL);
         }
         for lease in self.leases.lock().unwrap().iter() {
             if let Some(owner) = lease.spawned_runner() {

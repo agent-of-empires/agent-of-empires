@@ -1511,7 +1511,8 @@ impl HomeView {
                         }
                         ReorderOutcome::AtEdge => {}
                         ReorderOutcome::Stale => {
-                            let _ = self.refresh_after_stale_move();
+                            // Refresh is local and reports the stale move itself.
+                            _ = self.refresh_after_stale_move();
                         }
                     },
                     NamespaceOutcome::ArchivedUnused(outcome) => self.unused_archived(outcome),

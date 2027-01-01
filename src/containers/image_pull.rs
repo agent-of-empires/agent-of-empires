@@ -483,7 +483,7 @@ mod tests {
     fn within<T: Send + 'static>(what: &str, wait: impl FnOnce() -> T + Send + 'static) -> T {
         let (done, result) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = done.send(wait());
+            _ = done.send(wait());
         });
         result
             .recv_timeout(DEADLINE)

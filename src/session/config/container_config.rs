@@ -4604,10 +4604,22 @@ mod tests {
 
         // Create worktree
         let worktree_path = dir.path().join(name);
-        let _ = std::process::Command::new("git")
-            .args(["worktree", "add", worktree_path.to_str().unwrap(), "HEAD"])
+        let output = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "--detach",
+                worktree_path.to_str().unwrap(),
+                "HEAD",
+            ])
             .current_dir(&bare_path)
-            .output();
+            .output()
+            .expect("run git worktree add");
+        assert!(
+            output.status.success(),
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
 
         let main_repo_path = dir.path().to_path_buf();
         (dir, main_repo_path, worktree_path)
@@ -4691,39 +4703,37 @@ mod tests {
         // Bare layout: the worktree's `.git` is a writable pointer file, so the
         // file, the admin dir's pointers and its config.worktree are overlaid.
         let (_bare_dir, bare_root, worktree) = setup_bare_repo_with_worktree();
-        if worktree.exists() {
-            let (volumes, _) = compute_volume_paths(&worktree, worktree.to_str().unwrap()).unwrap();
-            let repo = git2::Repository::open(&worktree).unwrap();
-            let root = bare_root.canonicalize().unwrap();
-            let rel = |p: &Path| {
-                p.canonicalize()
-                    .unwrap()
-                    .strip_prefix(&root)
-                    .unwrap()
-                    .to_owned()
-            };
-            let (common, admin) = (rel(repo.commondir()), rel(repo.path()));
-            let wt = rel(&worktree);
-            let base = format!(
-                "/workspace/{}",
-                bare_root.file_name().unwrap().to_string_lossy()
-            );
-            let mut want = expect(&format!("{base}/{}", common.display()), &main_files);
-            want.extend(expect(
-                &format!("{base}/{}", admin.display()),
-                &["config.worktree", "commondir", "gitdir"],
-            ));
-            want.push(format!("{base}/{}/.git", wt.display()));
-            want.push(format!("{base}/.git"));
-            want.sort();
-            assert_eq!(overlays_of(&volumes, std::slice::from_ref(&worktree)), want);
+        let (volumes, _) = compute_volume_paths(&worktree, worktree.to_str().unwrap()).unwrap();
+        let repo = git2::Repository::open(&worktree).unwrap();
+        let root = bare_root.canonicalize().unwrap();
+        let rel = |p: &Path| {
+            p.canonicalize()
+                .unwrap()
+                .strip_prefix(&root)
+                .unwrap()
+                .to_owned()
+        };
+        let (common, admin) = (rel(repo.commondir()), rel(repo.path()));
+        let wt = rel(&worktree);
+        let base = format!(
+            "/workspace/{}",
+            bare_root.file_name().unwrap().to_string_lossy()
+        );
+        let mut want = expect(&format!("{base}/{}", common.display()), &main_files);
+        want.extend(expect(
+            &format!("{base}/{}", admin.display()),
+            &["config.worktree", "commondir", "gitdir"],
+        ));
+        want.push(format!("{base}/{}/.git", wt.display()));
+        want.push(format!("{base}/.git"));
+        want.sort();
+        assert_eq!(overlays_of(&volumes, std::slice::from_ref(&worktree)), want);
 
-            // The bare-backed root's own `.git` pointer is protected too.
-            let mut root_want = expect(&format!("{base}/{}", common.display()), &main_files);
-            root_want.push(format!("{base}/.git"));
-            root_want.sort();
-            assert_eq!(overlays_of(&volumes, &[]), root_want);
-        }
+        // The bare-backed root's own `.git` pointer is protected too.
+        let mut root_want = expect(&format!("{base}/{}", common.display()), &main_files);
+        root_want.push(format!("{base}/.git"));
+        root_want.sort();
+        assert_eq!(overlays_of(&volumes, &[]), root_want);
 
         // A repo a workspace mount covers without a volume of its own.
         let ws = TempDir::new().unwrap();
@@ -5594,7 +5604,7 @@ mod tests {
                 match &before {
                     Some(content) => fs::write(&shared, content).unwrap(),
                     None => {
-                        let _ = fs::remove_file(&shared);
+                        crate::session::test_support::remove_fixture_file_if_present(&shared);
                     }
                 }
                 prepare_owned_fixture_from(
@@ -8454,9 +8464,6 @@ volume_ignores = ["target", "node_modules"]
 
         for (name, expect_err) in [("wt:x", true), ("wt", false)] {
             let (_dir, main_repo_path, worktree_path) = setup_bare_repo_with_named_worktree(name);
-            if !worktree_path.exists() {
-                return; // git worktree add failed, skip
-            }
             let config_dir = main_repo_path.join(".agent-of-empires");
             fs::create_dir_all(&config_dir).unwrap();
             fs::write(

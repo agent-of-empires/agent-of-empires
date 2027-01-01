@@ -28,6 +28,47 @@ use crate::tui::hyperlink::HyperlinkBackend;
 use crate::update::{check_for_update, UpdateInfo};
 use crate::util::open_url::open_url;
 
+const PREVIEW_WHEEL_DRAIN_WINDOW: Duration = Duration::from_millis(2);
+
+/// Coalesce consecutive wheel events matching `(kind, col, row, modifiers)` up
+/// to `max_batch` within one fixed `drain_window` deadline. Returns
+/// `(batched_count, deferred_result)` so non-matching events and I/O errors are
+/// never lost or reordered.
+async fn coalesce_preview_wheel<S>(
+    stream: &mut S,
+    kind: MouseEventKind,
+    col: u16,
+    row: u16,
+    modifiers: KeyModifiers,
+    max_batch: usize,
+    drain_window: Duration,
+) -> (usize, Option<std::io::Result<Event>>)
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + drain_window;
+    let mut count = 1usize;
+    let mut deferred = None;
+    while count < max_batch {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(Event::Mouse(m))))
+                if m.kind == kind
+                    && m.column == col
+                    && m.row == row
+                    && m.modifiers == modifiers =>
+            {
+                count += 1;
+            }
+            Ok(Some(res)) => {
+                deferred = Some(res);
+                break;
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    (count, deferred)
+}
+
 /// Gap between periodic update re-check evaluations, keeping the config read off the ~20Hz loop.
 const UPDATE_CHECK_THROTTLE_GAP: Duration = Duration::from_secs(60);
 
@@ -97,7 +138,7 @@ fn run_dismiss_request(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let source = source.clone();
     tokio::spawn(async move {
-        let _ = tx.send(source.dismiss(&digest).await);
+        _ = tx.send(source.dismiss(&digest).await);
     });
     rx
 }
@@ -112,7 +153,7 @@ fn run_pull_request(
     let source = source.clone();
     tokio::spawn(async move {
         let answer = source.run(&image, request, flight).await;
-        let _ = tx.send(answer);
+        _ = tx.send(answer);
     });
     rx
 }
@@ -287,11 +328,11 @@ impl Drop for IgnoreSignalsGuard {
 
         if let Some(prev) = self.prev_sigint.take() {
             // SAFETY: restoring a saved disposition only mutates process-wide signal state.
-            let _ = unsafe { sigaction(Signal::SIGINT, &prev) };
+            _ = unsafe { sigaction(Signal::SIGINT, &prev) };
         }
         if let Some(prev) = self.prev_sigquit.take() {
             // SAFETY: see above.
-            let _ = unsafe { sigaction(Signal::SIGQUIT, &prev) };
+            _ = unsafe { sigaction(Signal::SIGQUIT, &prev) };
         }
     }
 }
@@ -301,6 +342,32 @@ fn skip_predraw_cursor_hide(live_send_active: bool, has_overlay: bool) -> bool {
 }
 
 impl App {
+    async fn coalesce_if_preview(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+        deferred_event: &mut Option<std::io::Result<Event>>,
+    ) -> usize {
+        if !self
+            .home
+            .can_coalesce_preview_wheel(mouse.column, mouse.row)
+        {
+            return 1;
+        }
+        let stream = self.event_stream.as_mut().expect("event_stream missing");
+        let (n, deferred) = coalesce_preview_wheel(
+            stream,
+            mouse.kind,
+            mouse.column,
+            mouse.row,
+            mouse.modifiers,
+            crate::tui::home::PREVIEW_WHEEL_MAX_BATCH,
+            PREVIEW_WHEEL_DRAIN_WINDOW,
+        )
+        .await;
+        *deferred_event = deferred;
+        n
+    }
+
     fn set_status(&mut self, text: impl Into<String>) {
         self.update_status = Some(UpdateStatus::transient(text.into()));
     }
@@ -546,7 +613,7 @@ impl App {
             .name("aoe-tool-detection".into())
             .spawn(move || {
                 let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
-                let _ = tx.send(DetectedTools { tools });
+                _ = tx.send(DetectedTools { tools });
             }) {
             Ok(thread) => {
                 self.tool_detection = Some(ToolDetection {
@@ -685,7 +752,9 @@ impl App {
         crossterm::terminal::disable_raw_mode()?;
         // Popped and repushed around the child so tmux sees a clean terminal.
         #[cfg(unix)]
-        let _ = crossterm::execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+        {
+            _ = crossterm::execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+        }
         crossterm::execute!(
             terminal.backend_mut(),
             crossterm::terminal::LeaveAlternateScreen,
@@ -715,10 +784,12 @@ impl App {
             crossterm::cursor::Hide
         )?;
         #[cfg(unix)]
-        let _ = crossterm::execute!(
-            terminal.backend_mut(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
-        );
+        {
+            _ = crossterm::execute!(
+                terminal.backend_mut(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+            );
+        }
         self.sync_mouse_capture(terminal)?;
         // Attach may have overwritten the host tab via the pane's OSC 0.
         self.host_title.invalidate();
@@ -868,6 +939,8 @@ impl App {
         let mut last_telemetry_seen = std::time::Instant::now();
         // Previous iteration's deadline; a `continue` path can skip its repaint.
         let mut unpainted_deadline: Option<std::time::Instant> = None;
+        // Preserves a non-matching event (or I/O error) read while coalescing a wheel burst.
+        let mut deferred_event: Option<std::io::Result<Event>> = None;
 
         loop {
             // Paint the redraw now: clearing alone leaves a blank screen until the
@@ -906,7 +979,12 @@ impl App {
             unpainted_deadline = embedded_deadline;
 
             tokio::select! {
-                event = self.event_stream.as_mut().expect("event_stream missing").next() => {
+                event = async {
+                    match deferred_event.take() {
+                        Some(res) => Some(res),
+                        None => self.event_stream.as_mut().expect("event_stream missing").next().await,
+                    }
+                } => {
                     // Keys reach the view before the next draw, so no dialog is promoted here.
                     self.home.apply_session_feed_before_input();
                     self.home.enforce_trash_read_only();
@@ -1102,9 +1180,7 @@ impl App {
                                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                                     )
                                 {
-                                    if let Some(view) = self.home.structured_preview.as_mut() {
-                                        let _ = view.handle_event(Event::Mouse(mouse)).await;
-                                    }
+                                    self.route_structured_event(Event::Mouse(mouse)).await;
                                     if !self.needs_redraw {
                                         self.draw(terminal)?;
                                     }
@@ -1135,9 +1211,7 @@ impl App {
                                     )
                                     && !mouse.modifiers.contains(KeyModifiers::SHIFT)
                                 {
-                                    if let Some(view) = self.home.structured_preview.as_mut() {
-                                        let _ = view.handle_event(Event::Mouse(mouse)).await;
-                                    }
+                                    self.route_structured_event(Event::Mouse(mouse)).await;
                                     if !self.needs_redraw {
                                         self.draw(terminal)?;
                                     }
@@ -1299,10 +1373,18 @@ impl App {
                             };
                             let handled = match mouse.kind {
                                 MouseEventKind::ScrollUp if hit_scroll_target => {
-                                    self.home.handle_scroll_up(mouse.column, mouse.row)
+                                    let count = self
+                                        .coalesce_if_preview(mouse, &mut deferred_event)
+                                        .await;
+                                    self.home
+                                        .handle_scroll_up_n(mouse.column, mouse.row, count)
                                 }
                                 MouseEventKind::ScrollDown if hit_scroll_target => {
-                                    self.home.handle_scroll_down(mouse.column, mouse.row)
+                                    let count = self
+                                        .coalesce_if_preview(mouse, &mut deferred_event)
+                                        .await;
+                                    self.home
+                                        .handle_scroll_down_n(mouse.column, mouse.row, count)
                                 }
                                 MouseEventKind::Drag(MouseButton::Left) => {
                                     self.home.handle_drag_move(mouse.column, mouse.row)
@@ -1496,7 +1578,7 @@ impl App {
             }
 
             needs_full_refresh |= self.home.apply_session_feed();
-            needs_full_refresh |= self.home.poll_diff_scan();
+            needs_full_refresh |= self.home.poll_diff();
             needs_full_refresh |= self.poll_dashboard_launch();
             needs_full_refresh |= self.poll_dashboard_stop();
             needs_full_refresh |= self.poll_daemon_restart();
@@ -1812,7 +1894,7 @@ impl App {
                     }
                 }
             }
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
     }
 
@@ -2163,7 +2245,7 @@ impl App {
         let handle = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
             let result = handle.block_on(perform_update(&method, &version, None));
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
     }
 
@@ -2246,7 +2328,7 @@ impl App {
                 let result = handle.block_on(crate::update::install::perform_update(
                     &method, &version, None,
                 ));
-                let _ = tx.send(result);
+                _ = tx.send(result);
             });
         }
         Ok(())
@@ -2527,25 +2609,7 @@ impl App {
             .is_some_and(|v| v.is_active())
         {
             self.pull.other_key(done_drawn);
-            let result = self
-                .home
-                .structured_preview
-                .as_mut()
-                .expect("checked is_some above")
-                .handle_event(crossterm::event::Event::Key(key))
-                .await;
-            match result {
-                Ok(true) => {
-                    if let Some(v) = self.home.structured_preview.as_mut() {
-                        v.deactivate();
-                    }
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    self.close_embedded_structured();
-                    self.set_status(format!("structured view: {e}"));
-                }
-            }
+            self.route_structured_event(Event::Key(key)).await;
             return Ok(());
         }
         // Enter returned while the mount it asked for connects: Home would read
@@ -2687,12 +2751,12 @@ impl App {
         use crate::acp::client::{locate_daemon, HttpClient};
 
         let Some(inst) = self.home.get_instance(session_id) else {
-            return;
+            return Ok(());
         };
         let title = inst.title.clone();
 
         self.set_status("Connecting to the daemon…");
-        let _ = self.draw(terminal);
+        self.draw(terminal)?;
         let endpoint = match locate_daemon().await {
             Ok(endpoint) => endpoint,
             Err(e) => {
@@ -2704,14 +2768,14 @@ impl App {
                     .unwrap_or("unknown error")
                     .to_string();
                 self.set_status(format!("view switch failed: {first}"));
-                return;
+                return Ok(());
             }
         };
         let http = match HttpClient::new(endpoint) {
             Ok(h) => h,
             Err(e) => {
                 self.set_status(format!("view switch failed: {e}"));
-                return;
+                return Ok(());
             }
         };
         let result = if to_structured {
@@ -2726,6 +2790,7 @@ impl App {
             Ok(()) => format!("\"{title}\" switched to the terminal view"),
             Err(e) => format!("view switch failed: {e}"),
         });
+        Ok(())
     }
 
     /// Enter the structured view against the located runtime.
@@ -2790,6 +2855,20 @@ impl App {
         self.home.exit_live_send_if_active();
         if let Some(v) = self.home.structured_preview.as_mut() {
             v.activate();
+        }
+    }
+
+    async fn route_structured_event(&mut self, event: Event) {
+        let Some(view) = &mut self.home.structured_preview else {
+            return;
+        };
+        match view.handle_event(event).await {
+            Ok(true) => view.deactivate(),
+            Ok(false) => {}
+            Err(error) => {
+                self.close_embedded_structured();
+                self.set_status(format!("structured view: {error}"));
+            }
         }
     }
 
@@ -3048,7 +3127,7 @@ impl App {
                 }
                 _ = tx.closed() => return,
             };
-            let _ = tx.send(result);
+            _ = tx.send(result);
         });
         self.structured_mount = Some((session_id.to_owned(), rx));
     }
@@ -3313,7 +3392,7 @@ impl App {
         let (result, receiver) = tokio::sync::oneshot::channel();
         self.dashboard_launch = Some(receiver);
         tokio::spawn(async move {
-            let _ = result.send(request.run(profile, epoch).await);
+            _ = result.send(request.run(profile, epoch).await);
         });
     }
 
@@ -3458,7 +3537,7 @@ impl App {
                     tracing::warn!(target: "tui.home", %error, "daemon restart failed");
                     format!("{error:#}")
                 });
-            let _ = done.send(restarted);
+            _ = done.send(restarted);
         });
         self.home.set_offline_attention(
             crate::tui::dialogs::DaemonAttention::Restarting,
@@ -3537,7 +3616,7 @@ impl App {
                 tracing::warn!(target: "tui.home", %error, "dashboard stop failed");
                 "Stop did not complete. Inspect `aoe serve --status` before reconnecting or retrying.".to_owned()
             });
-            let _ = result.send(stopped);
+            _ = result.send(stopped);
         });
     }
 
@@ -6150,7 +6229,8 @@ mod tests {
         answer: impl Into<PullAnswer>,
     ) -> bool {
         let (request, _, tx) = sent.lock().unwrap().remove(index);
-        let _ = tx.send(answer.into());
+        tx.send(answer.into())
+            .expect("pull answer receiver is live");
         assert_eq!(app.pull_rx.as_ref().map(|(r, _)| *r), Some(request));
         app.poll_pull()
     }
@@ -6179,10 +6259,11 @@ mod tests {
         });
         let answer = |app: &mut App, report: PullReport, flight: Option<u64>| {
             let (_, _, tx) = sent.lock().unwrap().remove(0);
-            let _ = tx.send(PullAnswer {
+            tx.send(PullAnswer {
                 flight,
                 ..report.into()
-            });
+            })
+            .expect("pull answer receiver is live");
             app.poll_pull()
         };
         let requests = || {
@@ -7276,7 +7357,9 @@ mod tests {
         assert!(app.home.retained_reader_focused());
         assert_eq!(app.home.retained_scroll_offset, 7);
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "fixture server failed: {error}");
+        }
     }
 
     /// A failed replacement must not consume the previous view's draft.
@@ -7856,9 +7939,9 @@ mod tests {
         impl Drop for ChildGuard {
             fn drop(&mut self) {
                 if matches!(self.0.try_wait(), Ok(None)) {
-                    let _ = self.0.kill();
+                    _ = self.0.kill();
                 }
-                let _ = self.0.wait();
+                _ = self.0.wait();
             }
         }
 
@@ -7916,7 +7999,13 @@ mod tests {
             };
             let app_dir = crate::session::get_app_dir().unwrap();
             std::fs::write(app_dir.join("serve.mode"), "local").unwrap();
-            let _ = std::fs::remove_file(app_dir.join("serve.url"));
+            if let Err(error) = std::fs::remove_file(app_dir.join("serve.url")) {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound,
+                    "clear the previous fixture URL: {error}"
+                );
+            }
             let owned = state.starts_with("owned-");
             let mut view = if owned {
                 app.home.dashboard_launch =
@@ -8146,6 +8235,129 @@ mod tests {
             app.home.tick_dialog();
             assert!(app.home.pending_dashboard_launch.is_none());
             drop(transaction);
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesce_preview_wheel_batches_and_preserves_non_matching_and_errors() {
+        let m = |kind, column, modifiers| {
+            Ok(Event::Mouse(crossterm::event::MouseEvent {
+                kind,
+                column,
+                row: 10,
+                modifiers,
+            }))
+        };
+        let win = Duration::from_millis(20);
+        let none = KeyModifiers::NONE;
+
+        let mut capped =
+            futures_util::stream::iter((0..11).map(|_| m(MouseEventKind::ScrollUp, 50, none)));
+        assert_eq!(
+            coalesce_preview_wheel(&mut capped, MouseEventKind::ScrollUp, 50, 10, none, 8, win)
+                .await
+                .0,
+            8
+        );
+        assert_eq!(capped.collect::<Vec<_>>().await.len(), 4);
+
+        let moved_ev = m(MouseEventKind::ScrollUp, 51, none).unwrap();
+        let mut with_moved = futures_util::stream::iter(vec![
+            m(MouseEventKind::ScrollUp, 50, none),
+            Ok(moved_ev.clone()),
+        ]);
+        let (n, def) = coalesce_preview_wheel(
+            &mut with_moved,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            none,
+            8,
+            win,
+        )
+        .await;
+        assert_eq!((n, def.unwrap().unwrap()), (2, moved_ev));
+
+        let shifted = m(MouseEventKind::ScrollUp, 50, KeyModifiers::SHIFT).unwrap();
+        let mut with_mod = futures_util::stream::iter(vec![
+            m(MouseEventKind::ScrollUp, 50, none),
+            Ok(shifted.clone()),
+        ]);
+        let (n, def) = coalesce_preview_wheel(
+            &mut with_mod,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            none,
+            8,
+            win,
+        )
+        .await;
+        assert_eq!((n, def.unwrap().unwrap()), (2, shifted));
+
+        let mut with_err = futures_util::stream::iter(vec![
+            m(MouseEventKind::ScrollUp, 50, none),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "tty gone",
+            )),
+        ]);
+        let (n, def) = coalesce_preview_wheel(
+            &mut with_err,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            none,
+            8,
+            win,
+        )
+        .await;
+        assert_eq!(
+            (n, def.unwrap().unwrap_err().kind()),
+            (2, std::io::ErrorKind::BrokenPipe)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coalesce_preview_wheel_uses_single_fixed_deadline() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let wheel = || {
+            Ok(Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 50,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        let mut stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let producer = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                if tx.send(wheel()).is_err() {
+                    break;
+                }
+            }
+        });
+        let (n, def) = coalesce_preview_wheel(
+            &mut stream,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            KeyModifiers::NONE,
+            8,
+            Duration::from_millis(2),
+        )
+        .await;
+        assert!(
+            (2..5).contains(&n),
+            "single 2ms deadline should batch >=1 extra notch and close before 5ms burst: {n}"
+        );
+        assert!(def.is_none());
+        producer.abort();
+        if let Err(error) = producer.await {
+            assert!(error.is_cancelled(), "{error}");
         }
     }
 }
