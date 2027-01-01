@@ -40,6 +40,7 @@ import {
   reportAcpInteraction,
   setSessionSnooze,
   WRITE_RECEIPT_DEADLINE_MS,
+  type RuntimeCursor,
   type ServerQueuedPrompt,
 } from "../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
@@ -953,10 +954,20 @@ export function useAcpSession(
   sessionRuntimeEpoch?: string | null,
   sessionStopAttempt?: SessionStopAttempt,
   sessionGeneration?: number,
+  sessionCursor?: RuntimeCursor,
 ) {
   sweepExpiredStorage();
   const [state, dispatch] = useReducer(reducer, sessionId, initialState);
-  useRetryStop(sessionId, sessionStopped, state, dispatch, sessionRuntimeEpoch, sessionStopAttempt, sessionGeneration);
+  useRetryStop(
+    sessionId,
+    sessionStopped,
+    state,
+    dispatch,
+    sessionRuntimeEpoch,
+    sessionStopAttempt,
+    sessionGeneration,
+    sessionCursor,
+  );
   const queueClear = useSyncExternalStore(
     subscribeQueueClears,
     () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear ?? null)),

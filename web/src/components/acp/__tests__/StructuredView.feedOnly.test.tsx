@@ -24,7 +24,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
     const [retryState, dispatch] = useReducer(reducer, retryFixture ?? emptyAcpState());
     const state = retryFixture ? retryState : (sessionState ?? emptyAcpState());
     retryDispatch = retryFixture ? dispatch : undefined;
-    useRetryStop(args[0], args[5], state, dispatch, args[6], args[7], args[8]);
+    useRetryStop(args[0], args[5], state, dispatch, args[6], args[7], args[8], args[9]);
     return {
       state,
       status: "open",
@@ -269,6 +269,7 @@ describe("StructuredView Retry recovery", () => {
           acpWorkerState={session.acp_worker_state ?? "absent"}
           sessionStopped={dashboard.stoppedById[session.id]}
           sessionGeneration={session.lifecycle_generation}
+          sessionCursor={dashboard.observedById[session.id]}
           sessionRuntimeEpoch={dashboard.runtimeEpoch}
           sessionStopAttempt={dashboard.stopAttemptsById[session.id]}
         />
@@ -314,7 +315,12 @@ describe("StructuredView Retry recovery", () => {
       dashboard.refuseStopAttempt("s1", newerAttempt);
       dashboard.setSessionStatus("s1", "Error");
     });
-    expect(dashboard.stopAttemptsById.s1).toBeUndefined();
+    expect(dashboard.stopAttemptsById.s1).toEqual({
+      id: newerAttempt,
+      runtimeEpoch: "boot",
+      confirmed: false,
+      settled: { kind: "refused" },
+    });
     expect(waiting()).toBe("Sends when claude is ready.");
     expect(elapsed()).toBe("0:07");
     expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
@@ -377,6 +383,7 @@ describe("StructuredView Retry recovery", () => {
           acpWorkerState={session.acp_worker_state ?? "absent"}
           sessionStopped={dashboard.stoppedById[session.id]}
           sessionGeneration={session.lifecycle_generation}
+          sessionCursor={dashboard.observedById[session.id]}
           sessionRuntimeEpoch={dashboard.runtimeEpoch}
           sessionStopAttempt={dashboard.stopAttemptsById[session.id]}
         />
@@ -405,8 +412,169 @@ describe("StructuredView Retry recovery", () => {
     await act(async () => dashboard.refresh());
     expect(screen.queryByTestId("startup-wait-line")).toBeNull();
     expect(screen.getByText("claude is stopped")).toBeTruthy();
-    expect(dashboard.stopAttemptsById.s1).toBeUndefined();
+    expect(dashboard.stopAttemptsById.s1?.settled?.kind).toBe("superseded");
   });
+
+  it.each([
+    "receipt-before-running",
+    "receipt-between-rows",
+    "receipt-after-rows",
+    "pin-before-final",
+    "pin-after-final",
+    "same-stop",
+    "later-receipt",
+    "later-generation",
+    "uncertain",
+    "newer-refusal",
+    "unknown-then-newer",
+  ] as const)(
+    "releases only the precise older successful Stop before a later observed transition: %s",
+    async (order) => {
+      const starting = {
+        id: "s1",
+        status: "Stopped",
+        acp_worker_state: "resuming",
+        lifecycle_generation: 1,
+        created_at: "2026-01-01T00:00:00Z",
+        profile: "default",
+      } as SessionResponse;
+      const running = {
+        ...starting,
+        status: "Running",
+        acp_worker_state: "running",
+        lifecycle_generation: 3,
+      } as SessionResponse;
+      const stopped = {
+        ...starting,
+        status: "Stopped",
+        acp_worker_state: "absent",
+        lifecycle_generation: order === "later-generation" ? 5 : 4,
+      } as SessionResponse;
+      const oldStop = {
+        ...stopped,
+        lifecycle_generation: order === "same-stop" || order === "later-generation" ? 4 : 2,
+      };
+      const stopCursor = {
+        epoch: "boot",
+        revision: order === "same-stop" ? 6n : order === "later-receipt" ? 5n : 2n,
+      };
+      let envelope: api.SessionsEnvelope = {
+        sessions: [starting],
+        workspace_ordering: [],
+        cursor: { epoch: "boot", revision: 1n },
+      };
+      const list = vi.spyOn(api, "fetchSessions").mockImplementation(async () => envelope);
+      retryFixture = {
+        ...emptyAcpState(),
+        sessionAssigned: true,
+        nativeSnapshotSeq: 1,
+        restartInFlight: true,
+        retriedError: "startup failed",
+      };
+      onTestFinished(() => {
+        cleanup();
+        retryFixture = undefined;
+        list.mockRestore();
+      });
+      let dashboard!: ReturnType<typeof useSessions>;
+      function Owner({ show }: { show: boolean }) {
+        dashboard = useSessions();
+        const session = dashboard.sessions[0];
+        return show && session ? (
+          <StructuredView
+            {...baseProps}
+            startedBefore
+            canRestartAgent
+            acpWorkerState={session.acp_worker_state ?? "absent"}
+            sessionStopped={dashboard.stoppedById[session.id]}
+            sessionGeneration={session.lifecycle_generation}
+            sessionCursor={dashboard.observedById[session.id]}
+            sessionRuntimeEpoch={dashboard.runtimeEpoch}
+            sessionStopAttempt={dashboard.stopAttemptsById[session.id]}
+          />
+        ) : null;
+      }
+      const view = render(<Owner show={false} />);
+      await act(async () => {});
+      let attempt = 0;
+      act(() => {
+        attempt = dashboard.beginStopAttempt("s1");
+      });
+      view.rerender(<Owner show />);
+      expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+      const acknowledge = () =>
+        act(() =>
+          dashboard.completeStopAttempt(
+            "s1",
+            attempt,
+            order === "uncertain" ? null : { session: oldStop, cursor: stopCursor },
+          ),
+        );
+      const accept = async (session: SessionResponse, revision: bigint) => {
+        envelope = { ...envelope, sessions: [session], cursor: { epoch: "boot", revision } };
+        await act(async () => dashboard.refresh());
+      };
+      if (order === "receipt-before-running") {
+        acknowledge();
+        expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+      }
+      await accept(running, 4n);
+      expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+      if (order === "receipt-between-rows") acknowledge();
+      if (order === "pin-before-final") {
+        act(() => dashboard.applySession({ ...oldStop, title: "Pinned" }));
+        acknowledge();
+        expect(dashboard.observedById.s1?.revision).toBe(4n);
+        expect(dashboard.stoppedById.s1).toBeUndefined();
+        expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+      }
+      if (order === "newer-refusal") {
+        act(() => {
+          const newer = dashboard.beginStopAttempt("s1");
+          dashboard.refuseStopAttempt("s1", newer);
+        });
+      }
+      if (order === "unknown-then-newer") {
+        await accept({ ...stopped, acp_worker_state: "stopping" }, 5n);
+        acknowledge();
+        expect(dashboard.stopAttemptsById.s1?.receipt).toBeDefined();
+        await accept({ ...stopped, acp_worker_state: "stopping" }, 5n);
+        expect(dashboard.stopAttemptsById.s1?.settled?.kind).toBe("superseded");
+        expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+        act(() => dashboard.beginStopAttempt("s1"));
+      }
+      await accept(stopped, 6n);
+      if (order === "pin-after-final") {
+        act(() => dashboard.applySession({ ...oldStop, title: "Pinned" }));
+        acknowledge();
+        expect(dashboard.observedById.s1?.revision).toBe(6n);
+        expect(dashboard.stoppedById.s1).toBeUndefined();
+        expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+        await accept(stopped, 6n);
+      } else if (
+        !["receipt-before-running", "receipt-between-rows", "pin-before-final", "unknown-then-newer"].includes(order)
+      ) {
+        expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+        acknowledge();
+      }
+      const attributable = [
+        "receipt-before-running",
+        "receipt-between-rows",
+        "receipt-after-rows",
+        "pin-before-final",
+        "pin-after-final",
+        "unknown-then-newer",
+      ].includes(order);
+      if (attributable) {
+        expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+        expect(screen.getByText("claude is stopped")).toBeTruthy();
+        expect((screen.getByRole("button", { name: "Start" }) as HTMLButtonElement).disabled).toBe(false);
+      } else {
+        expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+        expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+      }
+    },
+  );
 
   it("retires a fast local Stop with no intervening non-Stopped poll, but not a previous attempt", () => {
     retryFixture = {
@@ -798,9 +966,10 @@ describe("StructuredView Retry recovery", () => {
         rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped sessionStopAttempt={previous} />);
       rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopAttempt={previous} />);
       expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
-      rerender(<StructuredView {...props} acpWorkerState="absent" />);
+      const refused = { ...previous, settled: { kind: "refused" as const } };
+      rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopAttempt={refused} />);
       expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
-      rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped />);
+      rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped sessionStopAttempt={refused} />);
       if (oldStopped) expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
       else {
         expect(screen.queryByTestId("startup-wait-line")).toBeNull();
@@ -808,6 +977,29 @@ describe("StructuredView Retry recovery", () => {
       }
     },
   );
+
+  it("does not mistake an absent attempt marker for a definite older Stop refusal", () => {
+    retryFixture = {
+      ...emptyAcpState(),
+      sessionAssigned: true,
+      nativeSnapshotSeq: 1,
+      restartInFlight: true,
+      retriedError: "startup failed",
+    };
+    onTestFinished(() => {
+      retryFixture = undefined;
+    });
+    const props = { ...baseProps, startedBefore: true, canRestartAgent: true, sessionRuntimeEpoch: "A" };
+    const previous = { id: 1, runtimeEpoch: "A", confirmed: false };
+    const { rerender } = render(<StructuredView {...props} acpWorkerState="resuming" sessionStopAttempt={previous} />);
+    rerender(
+      <StructuredView {...props} acpWorkerState="running" sessionStopped={false} sessionStopAttempt={previous} />,
+    );
+    rerender(<StructuredView {...props} acpWorkerState="absent" />);
+    rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped />);
+    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+  });
 
   it.each([false, true])("releases a refused older Stop without borrowing its receipt: stopped row %s", (stopped) => {
     retryFixture = {
@@ -825,11 +1017,16 @@ describe("StructuredView Retry recovery", () => {
     const { rerender } = render(
       <StructuredView {...props} acpWorkerState="resuming" sessionStopped={false} sessionStopAttempt={previous} />,
     );
-    rerender(<StructuredView {...props} acpWorkerState="resuming" sessionStopped={stopped} />);
+    const refused = { ...previous, settled: { kind: "refused" as const } };
+    rerender(
+      <StructuredView {...props} acpWorkerState="resuming" sessionStopped={stopped} sessionStopAttempt={refused} />,
+    );
     expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
     // Observe the actual live row after failure, then a later durable Stop.
-    rerender(<StructuredView {...props} acpWorkerState="running" sessionStopped={false} />);
-    rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped />);
+    rerender(
+      <StructuredView {...props} acpWorkerState="running" sessionStopped={false} sessionStopAttempt={refused} />,
+    );
+    rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped sessionStopAttempt={refused} />);
     expect(screen.queryByTestId("startup-wait-line")).toBeNull();
     expect(screen.getByText("claude is stopped")).toBeTruthy();
   });

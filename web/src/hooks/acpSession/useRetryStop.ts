@@ -1,5 +1,6 @@
 import { useState, type Dispatch } from "react";
 import type { AcpState, EstablishmentRevision } from "../../lib/acpTypes";
+import type { RuntimeCursor } from "../../lib/api";
 import { cancelledRetry, canRetireRetry, type Action } from "./reducer";
 import type { SessionStopAttempt } from "../useSessions";
 
@@ -13,6 +14,8 @@ interface RetryEpisode {
   priorPendingStopId?: number;
   priorStoppedSeen?: boolean;
   priorNonStoppedSeen?: boolean;
+  priorNonStoppedRow?: { cursor: RuntimeCursor; generation: number };
+  priorSettlement?: SessionStopAttempt["settled"];
   locallyRetired?: string;
   stoppedGeneration?: number;
   // Preserve the last pending constructor across revocation before the Stop row arrives.
@@ -33,6 +36,7 @@ export function useRetryStop(
   runtimeEpoch?: string | null,
   stopAttempt?: SessionStopAttempt,
   sessionGeneration?: number,
+  sessionCursor?: RuntimeCursor,
 ) {
   const [observed, setObserved] = useState<RetryEpisode | null>(null);
   const retrying = sessionId !== null && state.restartInFlight && state.retriedError !== null;
@@ -41,6 +45,16 @@ export function useRetryStop(
   const stoppedGeneration =
     sessionStopped === true && typeof sessionGeneration === "number" && Number.isSafeInteger(sessionGeneration)
       ? sessionGeneration
+      : undefined;
+  const pendingStop =
+    stopAttempt?.confirmed === false && stopAttempt.settled === undefined && stopAttempt.runtimeEpoch === runtimeEpoch;
+  const nonStoppedRow =
+    sessionStopped === false &&
+    sessionCursor &&
+    sessionCursor.epoch === runtimeEpoch &&
+    typeof sessionGeneration === "number" &&
+    Number.isSafeInteger(sessionGeneration)
+      ? { cursor: sessionCursor, generation: sessionGeneration }
       : undefined;
   const currentPendingRevision =
     state.nativeSnapshotSeq !== null && state.promptWakeEligible && state.establishmentRevision !== null
@@ -101,6 +115,7 @@ export function useRetryStop(
       state.restartEpoch === observed.epoch + 1 &&
       cancelledRetry(state) &&
       stopAttempt &&
+      !stopAttempt.settled &&
       stopAttempt.runtimeEpoch !== null &&
       stopAttempt.runtimeEpoch === runtimeEpoch &&
       stopAttempt.id > observed.stopAttemptId &&
@@ -165,10 +180,11 @@ export function useRetryStop(
       sessionId,
       epoch: state.restartEpoch,
       runtimeEpoch,
-      nonStoppedSeen: sessionStopped === false && stopAttempt?.confirmed !== false,
+      nonStoppedSeen: sessionStopped === false && !pendingStop,
       stopAttemptId: stopAttempt?.id ?? 0,
-      priorPendingStopId: stopAttempt?.confirmed === false ? stopAttempt.id : undefined,
-      priorNonStoppedSeen: stopAttempt?.confirmed === false && sessionStopped === false,
+      priorPendingStopId: pendingStop ? stopAttempt?.id : undefined,
+      priorNonStoppedSeen: pendingStop && sessionStopped === false,
+      priorNonStoppedRow: pendingStop ? nonStoppedRow : undefined,
       pendingRevision: currentPendingRevision,
     });
     return;
@@ -215,31 +231,88 @@ export function useRetryStop(
   // An older Stop can still commit after the user retries. Its own non-Stopped → Stopped
   // transition belongs to the old attempt, not to this Retry.
   if (observed.priorPendingStopId !== undefined) {
-    // The failed request was removed without supplying any Stop evidence.
-    if (!stopAttempt) {
+    const samePrior =
+      stopAttempt !== undefined &&
+      stopAttempt.id === observed.priorPendingStopId &&
+      stopAttempt.runtimeEpoch === runtimeEpoch;
+    const settlement = (samePrior ? stopAttempt?.settled : undefined) ?? observed.priorSettlement;
+    const releasePrior = (nonStoppedSeen: boolean) =>
       setObserved({
         ...observed,
         priorPendingStopId: undefined,
+        priorStoppedSeen: undefined,
         priorNonStoppedSeen: undefined,
-        nonStoppedSeen:
-          sessionStopped === false ||
-          (sessionStopped === undefined && observed.priorNonStoppedSeen === true && !observed.priorStoppedSeen),
+        priorNonStoppedRow: undefined,
+        priorSettlement: undefined,
+        nonStoppedSeen,
       });
+    if (settlement?.kind === "refused") {
+      // A refused older request supplies no Stop evidence. Preserve the existing conservative
+      // transition rule: never borrow a Stopped row observed while it was outstanding.
+      releasePrior(
+        sessionStopped === false ||
+          (sessionStopped === undefined && observed.priorNonStoppedSeen === true && !observed.priorStoppedSeen),
+      );
+      return;
+    }
+    if (settlement?.kind === "superseded") {
+      if (sessionStopped === undefined) {
+        if (!observed.priorSettlement) setObserved({ ...observed, priorSettlement: settlement });
+        return;
+      }
+      const witness = observed.priorNonStoppedRow;
+      const receipt = settlement.receipt;
+      // The old successful Stop cannot own this later transition only when its receipt predates
+      // the accepted non-stopped row and the final row is a different, later Stop generation.
+      const predatesTransition =
+        witness !== undefined &&
+        receipt.cursor.epoch === runtimeEpoch &&
+        witness.cursor.epoch === runtimeEpoch &&
+        receipt.cursor.revision < witness.cursor.revision &&
+        receipt.generation <= witness.generation &&
+        stoppedGeneration !== undefined &&
+        stoppedGeneration > receipt.generation &&
+        stoppedGeneration >= witness.generation &&
+        sessionCursor !== undefined &&
+        sessionCursor.epoch === runtimeEpoch &&
+        sessionCursor.revision > witness.cursor.revision;
+      releasePrior(sessionStopped === false || predatesTransition);
+      return;
+    }
+    if (samePrior && stopAttempt?.confirmed && sessionStopped === false) {
+      // This definite older Stop is already behind a fresh live row.
+      releasePrior(true);
       return;
     }
     if (sessionStopped === true && !observed.priorStoppedSeen) {
-      setObserved({ ...observed, priorStoppedSeen: true, priorNonStoppedSeen: undefined });
+      // Keep the witness until the precise older request is classified.
+      setObserved({ ...observed, priorStoppedSeen: true });
       return;
     }
-    if (observed.priorStoppedSeen && sessionStopped === false) {
-      setObserved({ ...observed, priorPendingStopId: undefined, priorNonStoppedSeen: undefined, nonStoppedSeen: true });
+    if (
+      sessionStopped === false &&
+      (!observed.priorNonStoppedSeen ||
+        observed.priorStoppedSeen ||
+        (nonStoppedRow !== undefined &&
+          (!observed.priorNonStoppedRow ||
+            observed.priorNonStoppedRow.cursor.revision !== nonStoppedRow.cursor.revision ||
+            observed.priorNonStoppedRow.generation !== nonStoppedRow.generation)))
+    ) {
+      setObserved({
+        ...observed,
+        priorStoppedSeen: false,
+        priorNonStoppedSeen: true,
+        priorNonStoppedRow: nonStoppedRow ?? observed.priorNonStoppedRow,
+      });
       return;
     }
-    if (sessionStopped === false && !observed.priorNonStoppedSeen) {
-      setObserved({ ...observed, priorNonStoppedSeen: true });
+    // A missing, uncertain or differently settled attempt cannot release the old fence.
+    if (
+      !stopAttempt?.confirmed ||
+      stopAttempt.runtimeEpoch !== runtimeEpoch ||
+      stopAttempt.id <= observed.priorPendingStopId
+    )
       return;
-    }
-    if (!stopAttempt.confirmed || stopAttempt.id <= observed.priorPendingStopId) return;
   }
   if (sessionStopped === false && !observed.nonStoppedSeen) {
     setObserved({ ...observed, nonStoppedSeen: true });
@@ -256,7 +329,10 @@ export function useRetryStop(
       // The Stop row is real, but its constructor still owns wake. Bind the proof
       // before a disconnect can revoke the current Native receipt.
       const localStopId =
-        stopAttempt && stopAttempt.runtimeEpoch === runtimeEpoch && stopAttempt.id > observed.stopAttemptId
+        stopAttempt &&
+        !stopAttempt.settled &&
+        stopAttempt.runtimeEpoch === runtimeEpoch &&
+        stopAttempt.id > observed.stopAttemptId
           ? stopAttempt.id
           : undefined;
       setObserved({

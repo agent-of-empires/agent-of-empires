@@ -3190,6 +3190,7 @@ function AppContent({
                           startedBefore={hasStartedBefore(session)}
                           sessionStopped={stoppedById[session.id]}
                           sessionGeneration={session.lifecycle_generation}
+                          sessionCursor={observedById[session.id]}
                           sessionRuntimeEpoch={runtimeEpoch}
                           sessionStopAttempt={stopAttemptsById[session.id]}
                           acpProvider={session.acp_provider ?? null}
@@ -3560,6 +3561,7 @@ function AppContent({
           missingCreating={missingCreating}
           sessions={sessions}
           stoppedById={stoppedById}
+          observedById={observedById}
           runtimeEpoch={runtimeEpoch}
           stopAttemptsById={stopAttemptsById}
           webSettings={webSettings}

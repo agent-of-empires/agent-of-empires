@@ -21,7 +21,7 @@ import type { useDiffComments } from "../hooks/useDiffComments";
 import type { SessionStopAttempt } from "../hooks/useSessions";
 import type { WebSettings } from "../hooks/useWebSettings";
 import type { FileRef } from "../lib/fileRef";
-import type { ServerAbout, SessionMutation } from "../lib/api";
+import type { RuntimeCursor, ServerAbout, SessionMutation } from "../lib/api";
 import type { Surface } from "../lib/sessionSurface";
 import { autoResumeSettingsHref } from "../lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "../lib/agentModelDefault";
@@ -76,6 +76,7 @@ interface Props {
   sessions: SessionResponse[];
   /** Durable Stop observations from useSessions, not the optimistic sidebar status. */
   stoppedById?: Readonly<Record<string, boolean | undefined>>;
+  observedById?: Readonly<Record<string, RuntimeCursor | undefined>>;
   runtimeEpoch?: string | null;
   stopAttemptsById?: Readonly<Record<string, SessionStopAttempt | undefined>>;
   webSettings: Pick<
@@ -143,6 +144,7 @@ export function MobileMainPane({
   missingCreating,
   sessions,
   stoppedById,
+  observedById,
   runtimeEpoch,
   stopAttemptsById,
   webSettings,
@@ -231,6 +233,7 @@ export function MobileMainPane({
                   startedBefore={hasStartedBefore(session)}
                   sessionStopped={stoppedById?.[session.id]}
                   sessionGeneration={session.lifecycle_generation}
+                  sessionCursor={observedById?.[session.id]}
                   sessionRuntimeEpoch={runtimeEpoch}
                   sessionStopAttempt={stopAttemptsById?.[session.id]}
                   acpProvider={session.acp_provider ?? null}

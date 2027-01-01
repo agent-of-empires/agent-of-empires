@@ -20,6 +20,7 @@ import {
 
 import { type PromptSendOutcome, useAcpSession } from "../../hooks/useAcpSession";
 import type { SessionStopAttempt } from "../../hooks/useSessions";
+import type { RuntimeCursor } from "../../lib/api";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   attachmentWritesSettled,
@@ -60,6 +61,7 @@ interface Props {
   acpWorkerState?: "absent" | "resuming" | "running" | "stopping";
   sessionStopped?: boolean;
   sessionGeneration?: number;
+  sessionCursor?: RuntimeCursor;
   sessionRuntimeEpoch?: string | null;
   sessionStopAttempt?: SessionStopAttempt;
   /** Snoozed sessions auto-wake on send; archived ones refuse it. */
@@ -208,6 +210,7 @@ export function AcpRuntime({
   acpWorkerState = "running",
   sessionStopped,
   sessionGeneration,
+  sessionCursor,
   sessionRuntimeEpoch,
   sessionStopAttempt,
   archivedAt = null,
@@ -226,6 +229,7 @@ export function AcpRuntime({
     sessionRuntimeEpoch,
     sessionStopAttempt,
     sessionGeneration,
+    sessionCursor,
   );
   const agentProfile = useAgentProfile();
   const { pendingAttachments, setPendingAttachments, clearSentAttachments, pendingAttachmentsRef, hydratedRef } =

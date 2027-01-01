@@ -60,22 +60,37 @@ export interface SharedRead {
   sort?: SidebarView["sort"];
 }
 
+interface StopReceipt {
+  cursor: RuntimeCursor;
+  generation: number;
+  createdAt: string;
+  profile: string;
+}
+
 /** A locally initiated Stop, not itself proof until a current full-row receipt confirms it. */
 export interface SessionStopAttempt {
   id: number;
   runtimeEpoch: string | null;
   confirmed: boolean;
-  /** A successful Stop fenced by a newer status push, awaiting a covering full row. */
-  receipt?: {
-    cursor: RuntimeCursor;
-    generation: number;
-    createdAt: string;
-    profile: string;
-  };
+  /** A successful Stop awaiting a covering full row. */
+  receipt?: StopReceipt;
+  /** Metadata changed while this Stop was outstanding. Only a full read can establish order. */
+  awaitingRead?: boolean;
+  /** A settled attempt cannot confirm a Stop of the current lifecycle. Keep its exact identity. */
+  settled?: { kind: "refused" } | { kind: "superseded"; receipt: StopReceipt };
 }
 
 function confirmedStop(attempt: SessionStopAttempt): SessionStopAttempt {
   return { id: attempt.id, runtimeEpoch: attempt.runtimeEpoch, confirmed: true };
+}
+
+function supersededStop(attempt: SessionStopAttempt, receipt: StopReceipt): SessionStopAttempt {
+  return {
+    id: attempt.id,
+    runtimeEpoch: attempt.runtimeEpoch,
+    confirmed: false,
+    settled: { kind: "superseded", receipt },
+  };
 }
 
 function coverStopReceipt(
@@ -89,6 +104,7 @@ function coverStopReceipt(
   if (
     !pending ||
     pending.confirmed ||
+    pending.settled ||
     !receipt ||
     pending.runtimeEpoch !== cursor.epoch ||
     receipt.cursor.epoch !== cursor.epoch ||
@@ -96,7 +112,7 @@ function coverStopReceipt(
     (held && outranks(held, cursor))
   )
     return pending;
-  if (stopped === false) return undefined;
+  if (stopped === false) return supersededStop(pending, receipt);
   // An incomplete observation cannot establish a lifecycle change or confirm this receipt.
   if (
     !Number.isSafeInteger(row.lifecycle_generation) ||
@@ -112,7 +128,7 @@ function coverStopReceipt(
     row.profile !== receipt.profile
   ) {
     // This successful attempt is settled, not pending, and cannot confirm the replacement.
-    return undefined;
+    return supersededStop(pending, receipt);
   }
   return stopped === true && row.acp_worker_state === "absent" ? confirmedStop(pending) : pending;
 }
@@ -759,20 +775,23 @@ export function useSessions() {
 
   const applySession = useCallback((session: SessionResponse) => {
     setState((prev) => {
-      const observedById = { ...prev.observedById };
-      delete observedById[session.id];
+      const pending = prev.stopAttemptsById[session.id];
       return {
         ...prev,
+        stopAttemptsById:
+          pending && !pending.confirmed && !pending.settled
+            ? { ...prev.stopAttemptsById, [session.id]: { ...pending, awaitingRead: true } }
+            : prev.stopAttemptsById,
         sessions: prev.sessions.map((s) => (s.id === session.id ? mergeSession(session, s) : s)),
-        observedById,
-        // A legacy mutation answer has no cursor and cannot attest the lifecycle of the current Worker.
+        // Keep the accepted cursor floor even when this metadata answer cannot attest the Worker.
+        // A delayed versioned response must not install a row older than that floor.
         stoppedById: { ...prev.stoppedById, [session.id]: undefined },
       };
     });
   }, []);
 
   const applySessionMutation = useCallback(
-    ({ session, cursor }: SessionMutation) => {
+    ({ session, cursor }: SessionMutation, stopId?: number) => {
       const floor = floorGet.current;
       if (abandonedEpochs.current.has(cursor.epoch) || (floor && floor.epoch !== cursor.epoch)) return;
       if (!floor || cursor.revision > floor.revision) floorGet.current = cursor;
@@ -784,6 +803,21 @@ export function useSessions() {
         if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
         // A mutation response cannot resurrect an id absent from the canonical list.
         if (!prev.sessions.some((s) => s.id === session.id)) return prev;
+        const pending = prev.stopAttemptsById[session.id];
+        if (
+          stopId !== undefined &&
+          (pending?.id !== stopId ||
+            pending.settled ||
+            (pending.awaitingRead && prev.stoppedById[session.id] === undefined))
+        ) {
+          // A replaced Stop cannot install a row. Its receipt may also predate an unversioned Pin.
+          // Keep the cursor floor, but wait for a full read before attesting the worker again.
+          return {
+            ...prev,
+            observedById: { ...prev.observedById, [session.id]: cursor },
+            stoppedById: { ...prev.stoppedById, [session.id]: undefined },
+          };
+        }
         return {
           ...prev,
           sessions: prev.sessions.map((s) =>
@@ -819,15 +853,21 @@ export function useSessions() {
   const refuseStopAttempt = useCallback((id: string, attempt: number) => {
     setState((prev) => {
       const pending = prev.stopAttemptsById[id];
-      if (pending?.id !== attempt || pending.confirmed) return prev;
-      return { ...prev, stopAttemptsById: { ...prev.stopAttemptsById, [id]: undefined } };
+      if (pending?.id !== attempt || pending.confirmed || pending.settled) return prev;
+      return {
+        ...prev,
+        stopAttemptsById: {
+          ...prev.stopAttemptsById,
+          [id]: { id: pending.id, runtimeEpoch: pending.runtimeEpoch, confirmed: false, settled: { kind: "refused" } },
+        },
+      };
     });
   }, []);
 
   const completeStopAttempt = useCallback(
     (id: string, attempt: number, mutation: SessionMutation | null) => {
       if (!mutation || mutation.session.id !== id || mutation.cursor.revision === 0n) return;
-      applySessionMutation(mutation);
+      applySessionMutation(mutation, attempt);
       setState((prev) => {
         const pending = prev.stopAttemptsById[id];
         const observed = prev.observedById[id];
@@ -835,6 +875,7 @@ export function useSessions() {
         if (
           pending?.id !== attempt ||
           pending.confirmed ||
+          pending.settled ||
           pending.runtimeEpoch === null ||
           pending.runtimeEpoch !== prev.epoch ||
           mutation.cursor.epoch !== prev.epoch ||
@@ -864,7 +905,13 @@ export function useSessions() {
         if (observed.revision > mutation.cursor.revision) {
           const receipt = pending.receipt ?? identifiedReceipt;
           if (receipt) {
-            const covered = coverStopReceipt({ ...pending, receipt }, current, observed, prev.stoppedById[id], held);
+            const candidate = { ...pending, receipt };
+            // A metadata answer or pushed status may make the current row incomplete even though
+            // its cursor floor is known. Wait for a covering full row instead of comparing it.
+            const covered =
+              prev.stoppedById[id] === undefined
+                ? candidate
+                : coverStopReceipt(candidate, current, observed, prev.stoppedById[id], held);
             return { ...prev, stopAttemptsById: { ...prev.stopAttemptsById, [id]: covered } };
           }
           // Preserve the existing conservative fallback for a legacy/incomplete response.
@@ -881,9 +928,13 @@ export function useSessions() {
             ...prev,
             stopAttemptsById: { ...prev.stopAttemptsById, [id]: confirmedStop(pending) },
           };
-        // A status-only push may fence the successful receipt. Keep only a fully identified stopped
-        // constructor candidate, never confirm it from the push itself or an unknown outcome.
-        if (!pending.receipt && held && outranks(held, mutation.cursor) && identifiedReceipt) {
+        // A status-only push or a legacy metadata answer may fence the successful receipt.
+        // Keep only a fully identified candidate, never confirm it from an unknown observation.
+        if (
+          !pending.receipt &&
+          identifiedReceipt &&
+          (prev.stoppedById[id] === undefined || (held && outranks(held, mutation.cursor)))
+        ) {
           return {
             ...prev,
             stopAttemptsById: { ...prev.stopAttemptsById, [id]: { ...pending, receipt: identifiedReceipt } },

@@ -37,7 +37,7 @@ import type {
   PluginPrompt,
   PoolExhausted,
 } from "../../lib/types";
-import type { SessionMutation } from "../../lib/api";
+import type { RuntimeCursor, SessionMutation } from "../../lib/api";
 import { AccessRequestCard } from "./AccessRequestCard";
 import { PluginPromptCard } from "./PluginPromptCard";
 import { ApprovalCard } from "./ApprovalCard";
@@ -129,6 +129,7 @@ interface Props {
   /** Durable Stop from a cursor-fenced server row, not the sidebar's optimistic status. */
   sessionStopped?: boolean;
   sessionGeneration?: number;
+  sessionCursor?: RuntimeCursor;
   sessionRuntimeEpoch?: string | null;
   sessionStopAttempt?: SessionStopAttempt;
   acpProvider: string | null;
@@ -205,6 +206,7 @@ export function StructuredView(props: Props) {
               acpWorkerState={acpWorkerState}
               sessionStopped={props.sessionStopped}
               sessionGeneration={props.sessionGeneration}
+              sessionCursor={props.sessionCursor}
               sessionRuntimeEpoch={props.sessionRuntimeEpoch}
               sessionStopAttempt={props.sessionStopAttempt}
               archivedAt={archivedAt}
