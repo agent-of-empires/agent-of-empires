@@ -1702,13 +1702,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             .is_some_and(|client| client.has_native_save_evidence())
     }
 
-    /// Host evidence or the sandbox's last answer. With neither, asks the sandbox so that a
-    /// later idle pass has one.
+    /// Without evidence, asks the sandbox so that a later idle pass has an answer.
     pub async fn has_idle_save_evidence(&self, lease: &Lease, activity_seq: u64) -> bool {
         let Some(client) = self.leased_client(lease).await else {
             return false;
         };
-        let saved = client.has_native_save_evidence() || client.sandbox_saved(activity_seq);
+        let saved = client.has_idle_save_evidence(activity_seq);
         if !saved {
             client.check_sandbox_save(activity_seq);
         }
@@ -2502,11 +2501,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                                     .is_some_and(|record| owner.owns_record(record))
                             })
                             && !handle.client.has_pending_decisions()
-                            && (handle.client.has_native_save_evidence()
-                                || fence.dormancy_stamp.is_some()
-                                    && fence
-                                        .activity_seq
-                                        .is_some_and(|seq| handle.client.sandbox_saved(seq)))
+                            && match fence.dormancy_stamp.and(fence.activity_seq) {
+                                Some(seq) => handle.client.has_idle_save_evidence(seq),
+                                None => handle.client.has_native_save_evidence(),
+                            }
                     }))
                 || (requires_saved
                     && (observed.has_unsettled_admission()

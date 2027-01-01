@@ -398,7 +398,7 @@ impl SessionResources {
     }
 }
 
-/// The next runner launch records no store and reattaches into this sandbox.
+/// The next runner launch is treated as sandboxed here and records no store.
 #[cfg(any(test, debug_assertions))]
 pub static TEST_LAUNCH_SANDBOX: std::sync::Mutex<Option<(SessionSandbox, SandboxPathMap)>> =
     std::sync::Mutex::new(None);
@@ -1318,9 +1318,10 @@ impl AcpClient {
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
             #[cfg(any(test, debug_assertions))]
-            let test_sandbox = TEST_LAUNCH_SANDBOX.lock().unwrap().take();
-            #[cfg(any(test, debug_assertions))]
-            let native_store = native_store.filter(|_| test_sandbox.is_none());
+            let (sandbox, native_store) = match TEST_LAUNCH_SANDBOX.lock().unwrap().take() {
+                Some(test_sandbox) => (Some(test_sandbox), None),
+                None => (sandbox, native_store),
+            };
             #[cfg(any(test, debug_assertions))]
             let gate = { OWNED_REGISTRATION_GATE.lock().unwrap().take() };
             #[cfg(any(test, debug_assertions))]
@@ -1342,11 +1343,6 @@ impl AcpClient {
                 degraded: config.degraded.is_some(),
                 adapter_compat: launch.adapter_compat.clone(),
                 state: launch.state.clone(),
-            };
-            #[cfg(any(test, debug_assertions))]
-            let reattach = ReattachSpec {
-                sandbox: test_sandbox.or(reattach.sandbox),
-                ..reattach
             };
             let mut pending = PendingRunnerConnection::new(
                 socket_path,
@@ -1701,7 +1697,12 @@ impl AcpClient {
         })
     }
 
-    pub fn sandbox_saved(&self, activity_seq: u64) -> bool {
+    /// Host evidence, or the sandbox's answer for this conversation and activity.
+    pub(crate) fn has_idle_save_evidence(&self, activity_seq: u64) -> bool {
+        self.has_native_save_evidence() || self.sandbox_saved(activity_seq)
+    }
+
+    fn sandbox_saved(&self, activity_seq: u64) -> bool {
         let Some(receipt) = self.applied_receipt() else {
             return false;
         };
@@ -1711,7 +1712,20 @@ impl AcpClient {
             .is_some_and(|(id, seq)| receipt.session_id() == Some(id) && *seq == activity_seq)
     }
 
+    /// A running check holds its own handle on the answer.
+    pub fn sandbox_check_running(&self) -> bool {
+        Arc::strong_count(&self.sandbox_save) > 1
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_note_sandbox_save(&self, conversation_id: &str, activity_seq: u64) {
+        *self.sandbox_save.lock().unwrap() = Some((conversation_id.into(), activity_seq));
+    }
+
     pub(crate) fn check_sandbox_save(&self, activity_seq: u64) {
+        if self.sandbox_check_running() {
+            return;
+        }
         let Some(spec) = self.reattach.as_ref() else {
             return;
         };

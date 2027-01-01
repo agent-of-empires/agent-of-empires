@@ -429,7 +429,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (_runtime, _, failing) = local_exec_container_runtime(tmp.path());
         let config_dir = tmp.path().join("claude config");
-        let _env = EnvGuard::set(&[("CLAUDE_CONFIG_DIR", &config_dir)]);
+        let _env = EnvGuard::set(&[("CLAUDE_CONFIG_DIR", &config_dir)]).and_set("HOME", tmp.path());
         let info = sandbox("aoe-sandbox-saved01", Some("/workspace/proj"));
         let (resources, _map) =
             SessionSandbox::from_info(&info, tmp.path(), tmp.path(), None).unwrap();
@@ -452,6 +452,10 @@ mod tests {
             }
             assert_eq!(resources.has_saved("claude", "sid"), saved, "{case}");
         }
+        std::fs::remove_file(&failing).unwrap();
+        std::fs::rename(&config_dir, tmp.path().join(".claude")).unwrap();
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        assert!(resources.has_saved("claude", "sid"), "default folder");
     }
 
     /// #2414: the create-time pin must beat a live recompute, which collapses

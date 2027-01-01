@@ -12892,7 +12892,7 @@ async fn scratch_create_resolves_profile_before_publication_and_purge() {
     }
 }
 
-async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+pub(crate) async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !ready() {
         assert!(
