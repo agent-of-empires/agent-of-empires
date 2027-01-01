@@ -447,7 +447,10 @@ impl GitWorktree {
             let Ok(path) = wt.path().canonicalize() else {
                 continue;
             };
-            if Self::is_purging(&path) && !(include_abandoned && Self::claim_purge(&path).is_ok()) {
+            if create::initialization_in_progress(&path)
+                || (Self::is_purging(&path)
+                    && !(include_abandoned && Self::claim_purge(&path).is_ok()))
+            {
                 continue;
             }
             entries.push(WorktreeEntry {
@@ -483,6 +486,8 @@ impl GitWorktree {
         if !path.exists() {
             return Err(GitError::WorktreeNotFound(path.to_path_buf()));
         }
+        let provenance = crate::git::cleanup::read_linked_worktree_gitdir(path)
+            .and_then(|admin| super::submodule_provenance::removal_receipt(&admin));
         // A single `--force` does not override a lock.
         self.unlock_worktree(path);
         let mut args = vec!["worktree", "remove"];
@@ -497,6 +502,9 @@ impl GitWorktree {
         };
         if !output.status.success() {
             return Err(command_failed(&output));
+        }
+        if let Some(provenance) = provenance {
+            provenance.retire_if_gone();
         }
         Ok(())
     }

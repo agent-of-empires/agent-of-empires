@@ -75,6 +75,8 @@ pub struct DeletionResult {
     pub retained_instance: Option<Instance>,
     /// Operation that blocked a `Busy` result, as decided by the claim.
     busy_holder: Option<LifecycleOperation>,
+    /// A post-hook refusal that retained the row and its resources.
+    pub submodule_refusal: Option<UnpushedSubmodules>,
 }
 
 impl DeletionResult {
@@ -93,6 +95,7 @@ impl DeletionResult {
             retained_instance,
             teardown_started: false,
             busy_holder: None,
+            submodule_refusal: None,
         }
     }
 
@@ -613,44 +616,54 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         self
     }
 
-    /// Refuses a delete without force before hooks, the container or the row are touched. The
-    /// teardown checks again under the store locks.
+    /// Refuse before hooks when the checkout is already known to be unsafe.
     pub fn refuse_unpushed_submodules(mut self) -> Result<Self> {
-        let request = self.request();
-        if request.force_delete || !request.delete_worktree {
-            return Ok(self);
+        if let Some(refusal) = self.inspect_submodules()? {
+            self.release_reservation(std::slice::from_ref(&refusal.0))?;
+            return Err(refusal.into());
         }
-        let live = self
-            .store()
-            .storage()
-            .cleanup_protection(&request.instance)?;
-        let mut protection = vec![&live];
-        protection.extend(self.additional_protection.as_ref());
-        let repos = cleanup_repos(&request.instance);
-        let kept = kept_worktrees(
-            request,
-            repos,
-            &paths_in_use_except(&[&request.session_id]),
-            &protection,
-            &mut Vec::new(),
-        );
-        let refusal = managed_checkouts(&request.instance, repos)
-            .filter(|(_, _, path)| !kept.contains(Path::new(path)))
-            .find_map(|(repo, main_repo, path)| {
-                let msg = crate::git::cleanup::unpushed_submodule_message(
-                    Path::new(main_repo),
-                    Path::new(path),
-                )?;
-                Some(match repo {
-                    Some(repo) => format!("{repo}: {msg}"),
-                    None => msg,
-                })
-            });
-        let Some(refusal) = refusal else {
-            return Ok(self);
+        Ok(self)
+    }
+
+    fn inspect_submodules(&self) -> Result<Option<UnpushedSubmodules>> {
+        inspect_purge_submodules(
+            self.request(),
+            self.store(),
+            None,
+            self.additional_protection.as_ref(),
+        )
+    }
+
+    fn post_hook_submodule_refusal(&mut self) -> Option<DeletionResult> {
+        let (message, refusal) = match self.inspect_submodules() {
+            Ok(None) => return None,
+            Ok(Some(refusal)) => (refusal.0.clone(), Some(refusal)),
+            Err(error) => (
+                format!("Could not inspect submodules before purge: {error}"),
+                None,
+            ),
         };
-        self.release_reservation(std::slice::from_ref(&refusal))?;
-        Err(UnpushedSubmodules(refusal).into())
+        let id = self.request().session_id.clone();
+        Some(
+            match self.release_reservation(std::slice::from_ref(&message)) {
+                Ok(retained) => {
+                    let mut result = DeletionResult::rejected(
+                        id,
+                        DeletionDisposition::Failed,
+                        message,
+                        retained,
+                    );
+                    result.submodule_refusal = refusal;
+                    result
+                }
+                Err(error) => DeletionResult::rejected(
+                    id,
+                    DeletionDisposition::Failed,
+                    format!("{message}; could not publish the purge refusal: {error}"),
+                    None,
+                ),
+            },
+        )
     }
 
     /// Run best-effort hooks without a lifecycle or storage flock held.
@@ -780,6 +793,35 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         };
         let id = self.request().session_id.clone();
         let generation = self.generation;
+        if needs_submodule_inspection(self.request()) {
+            // Validate and inspect the actual row without holding the registry write lock.
+            // The commit below still revalidates the token and selection atomically.
+            let rows = self.store().load().map_err(|error| {
+                Box::new(DeletionResult::rejected(
+                    id.clone(),
+                    DeletionDisposition::Failed,
+                    format!("Failed to read the reserved row before purge: {error}"),
+                    None,
+                ))
+            })?;
+            if let Some(mut row) = rows.into_iter().find(|row| row.id == id) {
+                if matches!(
+                    CompletionGate::for_row(
+                        &mut row,
+                        &self.request().instance,
+                        generation,
+                        self.selection.as_ref(),
+                        self.store().storage().profile(),
+                    ),
+                    CompletionGate::Proceed
+                ) {
+                    self.adopt_row(row);
+                    if let Some(result) = self.post_hook_submodule_refusal() {
+                        return Err(Box::new(result));
+                    }
+                }
+            }
+        }
         let mut commit = None;
         let mut owner = None;
         let mut capture = self.capture.take();
@@ -928,6 +970,9 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
             return self.result_for_gate(gate, retained);
         }
         self.adopt_row(retained.expect("accepted purge owns the validated row"));
+        if let Some(result) = self.post_hook_submodule_refusal() {
+            return result;
+        }
         let capture = self
             .capture
             .as_ref()
@@ -1092,7 +1137,27 @@ impl<S: SessionStore> CommittedPurge<S> {
         self.finish_with_exclusion(cleanup)
     }
 
+    fn check_submodules(&self) -> Result<()> {
+        if let Some(refusal) = inspect_purge_submodules(
+            &self.request,
+            &self.store,
+            Some(self.owner.token()),
+            self.additional_protection.as_ref(),
+        )? {
+            return Err(refusal.into());
+        }
+        Ok(())
+    }
+
     fn finish_with_exclusion(self, cleanup: impl FnOnce(&str, &S) -> Result<()>) -> DeletionResult {
+        if let Err(error) = self.check_submodules() {
+            return DeletionResult::rejected(
+                self.request.session_id,
+                DeletionDisposition::Removed,
+                format!("Session removed, but purge cleanup is blocked: {error}"),
+                None,
+            );
+        }
         if let Err(error) = self.owner.ensure_captured_runner_stopped() {
             return DeletionResult::rejected(
                 self.request.session_id,
@@ -1269,7 +1334,18 @@ pub fn recover_committed_purge(
             })
         })();
         match attempt {
-            Ok(committed) => return Ok(Some(committed)),
+            Ok(committed) => match committed.check_submodules() {
+                Ok(()) => return Ok(Some(committed)),
+                Err(error) => {
+                    attempted.insert(owner_token.clone());
+                    tracing::warn!(
+                        target: "session.purge_recovery",
+                        %owner_token,
+                        %error,
+                        "pending purge inspection refused; retaining cleanup owner"
+                    );
+                }
+            },
             Err(error) => match super::purge_owners::release_uncommitted(&plan) {
                 Ok(true) => {
                     tracing::info!(
@@ -1320,10 +1396,59 @@ impl<S: SessionStore + 'static> Drop for PurgeTransaction<S> {
     }
 }
 
-/// A delete without force that would destroy submodule commits. Nothing was removed.
+/// A delete without force that cannot establish that its submodule stores are safe to remove.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct UnpushedSubmodules(String);
+
+fn needs_submodule_inspection(request: &DeletionRequest) -> bool {
+    request.delete_worktree
+        && !request.force_delete
+        && managed_checkouts(&request.instance, cleanup_repos(&request.instance))
+            .next()
+            .is_some()
+}
+
+fn inspect_purge_submodules(
+    request: &DeletionRequest,
+    store: &dyn SessionStore,
+    except_owner: Option<&str>,
+    additional_protection: Option<&CleanupProtection>,
+) -> Result<Option<UnpushedSubmodules>> {
+    if !needs_submodule_inspection(request) {
+        return Ok(None);
+    }
+    let live = store.storage().cleanup_protection(&request.instance)?;
+    let pending = super::purge_owners::protection(store.storage(), except_owner)?;
+    let mut protection = vec![&live];
+    protection.extend(pending.iter());
+    protection.extend(additional_protection);
+    let paths = paths_in_use_except(&[&request.session_id]);
+    let repos = cleanup_repos(&request.instance);
+    let kept = kept_worktrees(request, repos, &paths, &protection, &mut Vec::new());
+    // An interrupted single-checkout purge can leave the actual object store at its aside.
+    // Do not move or unhide it just to inspect it.
+    let aside = aside_paths(request).filter(|(from, aside)| !from.exists() && aside.exists());
+    Ok(managed_checkouts(&request.instance, repos)
+        .filter(|(_, _, path)| !kept.contains(Path::new(path)))
+        .find_map(|(repo, main_repo, path)| {
+            let path = Path::new(path);
+            let path = match &aside {
+                Some((from, aside)) if from.as_path() == path => {
+                    if paths.covers(aside) {
+                        return None;
+                    }
+                    aside
+                }
+                _ => path,
+            };
+            let msg = crate::git::cleanup::unpushed_submodule_message(Path::new(main_repo), path)?;
+            Some(UnpushedSubmodules(match repo {
+                Some(repo) => format!("{repo}: {msg}"),
+                None => msg,
+            }))
+        }))
+}
 
 pub fn execute_deletion(request: DeletionRequest) -> DeletionResult {
     let id = request.session_id.clone();
@@ -1754,6 +1879,7 @@ fn perform_deletion_core(
             teardown_started: true,
             retained_instance: None,
             busy_holder: None,
+            submodule_refusal: None,
         };
     }
 
@@ -1802,6 +1928,7 @@ fn perform_deletion_core(
             disposition: DeletionDisposition::Failed,
             retained_instance: None,
             busy_holder: None,
+            submodule_refusal: None,
         };
     }
     // The claim keeps cleanup off the moved checkout until its removal is decided.
@@ -1828,6 +1955,7 @@ fn perform_deletion_core(
         disposition: DeletionDisposition::Failed,
         retained_instance: None,
         busy_holder: None,
+        submodule_refusal: None,
     }
 }
 

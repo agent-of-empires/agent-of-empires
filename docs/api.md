@@ -2016,14 +2016,16 @@ snapshot before retrying or escalating. Unlike an unknown outcome, this committe
 cleanup failure does not require an operator to resolve mutation authority.
 
 Deleting with `delete_worktree` and without `force_delete` answers
-`409 unpushed_submodule_commits` when a submodule holds commits or stashes that
-are on no remote. The Session, worktree, branch and sandbox are preserved, and
-no destroy hook runs. The retained row records the failed attempt and releases
-its purge reservation; selected trash also records a failure for that trash
-lifecycle and the new generation. The response includes the finite code header
-and canonical receipt. Clients must apply that snapshot before retrying or
-escalating. This is a known committed failure, not an unknown outcome; a missing
-or invalid receipt must not be treated as an effect-free rejection.
+`409 unpushed_submodule_commits` when a submodule holds local work that is not
+available remotely, or when AoE cannot finish checking. The Session, worktree,
+branch and sandbox are preserved. A preflight refusal runs no destroy hook;
+AoE checks again after hooks in case they changed the worktree. The retained
+row records the failed attempt and releases its purge reservation. Automatic
+expiry skips the selected Trash entry after this failed non-force purge. The
+response includes the finite code header and canonical receipt. Clients must
+apply that snapshot before retrying or escalating. This is a known committed
+failure, not an unknown outcome; a missing or invalid receipt must not be treated
+as an effect-free rejection.
 Push the submodule work, or explicitly delete with force to discard it.
 `DELETE /api/workspaces` reports the same refusal as `409 dirty_worktree`.
 

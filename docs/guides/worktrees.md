@@ -89,7 +89,7 @@ Bare repos are auto-detected and use `bare_repo_path_template` instead, so workt
 
 After `git worktree add`, a checkout with a `.gitmodules` file gets `git submodule update --init --recursive`. Set `init_submodules = false` (or pass `--no-submodules`) for repos vendoring deep submodule trees, where every new session would otherwise sit in `Creating…` for minutes. On delete, AoE runs `git worktree remove`. If Git refuses because of submodules, AoE removes `<main>/.git/worktrees/<name>/modules/` and the checkout, then prunes the stale entry.
 
-That removes each submodule's own repository. A delete without force keeps the worktree and names any submodule with work that no tracked remote branch contains, including local tags, stashes, and detached commits still in the reflog. The exception is a recognized initial clone tip or initial parent pin inherited when the submodule was initialized: that inherited commit can allow deletion even when no tracked remote branch reaches it. Other local work remains protected; a tag alone does not prove that the commit was pushed. If inspection fails, AoE keeps the worktree. Push local work to a branch on a remote, or force delete to discard it.
+That removes each submodule's own repository. A delete without force keeps the worktree and names any submodule with work that no tracked remote branch contains, including local tags, stashes, detached commits still in the reflog, and commits still available through parent history. AoE can recognize the original clone tip, the inherited initial pin, and tags it verified during initialization even when no tracked remote branch reaches them. A local tag or a tag from an older checkout with no such record is not proof of a push. If inspection fails or cannot finish, AoE keeps the worktree. Push local work to a branch on a remote, or force delete to discard it.
 
 ## Cleanup
 
@@ -108,6 +108,8 @@ and prints the Git command to remove them manually. Ignored files do not count a
 Trashing a managed worktree session moves its checkout into a sibling `.aoe-trash/<session-id>` holding directory via `git worktree move`. If relocation fails, the session remains in the trash and its recorded path is unchanged. The default branch checkout is protected as described below. A worktree that another session also uses stays where it is.
 
 Restore moves the worktree back to its original path. If that path is occupied, the session stays in the trash and nothing is overwritten; clear the conflict and retry. Restoring leaves the agent stopped. Start it explicitly when ready to resume. Purging a trashed session removes the worktree from the holding directory. The Daemon reconciles interrupted relocations and publishes the resulting rows to the TUI.
+
+If a purge without force fails, automatic expiry leaves that Trash entry alone. Restore it to recover the work, or retry the purge when the problem is resolved. An explicit Force delete can still discard it.
 
 Without Force, purge preserves a dirty worktree and retains its session for retry. A workspace purge also stops when a sibling was restored, preserving the owner and its shared worktree.
 

@@ -1,7 +1,7 @@
 //! `create_worktree`: fetching the base, resolving the branch, checkout and
 //! submodule initialisation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
@@ -12,6 +12,8 @@ use super::branch::DefaultBranchInfo;
 use super::{path_str, GitWorktree, FETCH_REMOTE};
 use crate::git::error::{GitError, Result};
 use crate::git::open_repo_at;
+use crate::git::submodule_provenance::Initialization;
+use crate::session::path_identity::canonicalize_or_raw;
 
 #[derive(Clone, Copy)]
 enum BranchMode {
@@ -366,6 +368,14 @@ impl GitWorktree {
                     ..
                 }
         );
+        // The daemon's existing-branch attachment path discovers checkouts
+        // via worktree_entries. Do not offer this one before its import proof
+        // is published (or abandoned).
+        let _initialization = if self.init_submodules && !reserved {
+            Some(InitializationAdmission::reserve(path)?)
+        } else {
+            None
+        };
         let mut deferred_tip = None;
         let t = Instant::now();
         let requested = requested.unwrap_or(t);
@@ -414,7 +424,9 @@ impl GitWorktree {
 
         let t = Instant::now();
         let submodule_status = if self.init_submodules {
-            self.initialize_submodules(path)?
+            // A reserved attachment can lie inside an already-live session's
+            // workspace. Do not infer exclusive initialization there.
+            self.initialize_submodules(path, confirmed && !reserved)?
         } else {
             "disabled-by-config".to_string()
         };
@@ -591,7 +603,7 @@ impl GitWorktree {
         Ok(output.status.success())
     }
 
-    fn initialize_submodules(&self, worktree_path: &Path) -> Result<String> {
+    fn initialize_submodules(&self, worktree_path: &Path, exclusive: bool) -> Result<String> {
         let gitmodules_path = worktree_path.join(".gitmodules");
         if !gitmodules_path.is_file() {
             return Ok("none".to_string());
@@ -615,6 +627,9 @@ impl GitWorktree {
             args.extend(subcommand.iter().map(|arg| arg.to_string()));
             crate::git::command::run_git(worktree_path, &args)
         };
+        let mut provenance = exclusive
+            .then(|| Initialization::begin(&self.repo_path, worktree_path))
+            .flatten();
         // `init` registers each URL in the shared config, so it takes the repo
         // lock; the clones in `update` do not. `--init` there only reaches nested ones.
         let init = {
@@ -623,11 +638,35 @@ impl GitWorktree {
             run(&["submodule", "init"])?
         };
         let output = if init.status.success() {
-            run(&["submodule", "update", "--init", "--recursive"])?
+            // Hooks are disabled by run_git. Do not attest a snapshot if a
+            // template, custom update, or checkout filter may have written refs.
+            // Conditional includes could activate only in a nested clone.
+            if provenance.is_some() && !submodule_import_is_eligible(run) {
+                provenance = None;
+            }
+            if provenance.is_some() {
+                // Avoid copying even the system default template into a clone
+                // whose refs we intend to attribute to this initialization.
+                run(&[
+                    "-c",
+                    "init.templateDir=",
+                    "submodule",
+                    "update",
+                    "--init",
+                    "--recursive",
+                ])?
+            } else {
+                run(&["submodule", "update", "--init", "--recursive"])?
+            }
         } else {
             init
         };
         if output.status.success() {
+            if let Some(provenance) = provenance {
+                if let Err(error) = provenance.finish() {
+                    tracing::debug!(target: "git.worktree", %error, "submodule provenance unavailable");
+                }
+            }
             return Ok(format!("initialized count={}", submodule_count));
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -658,6 +697,71 @@ impl GitWorktree {
             message
         }))
     }
+}
+
+static INITIALIZING: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+struct InitializationAdmission(PathBuf);
+
+impl InitializationAdmission {
+    fn reserve(path: &Path) -> Result<Self> {
+        let resolved = canonicalize_or_raw(path);
+        if !lock(&INITIALIZING)
+            .get_or_insert_with(HashSet::new)
+            .insert(resolved.clone())
+        {
+            return Err(GitError::WorktreeAlreadyExists(path.to_path_buf()));
+        }
+        Ok(Self(resolved))
+    }
+}
+
+impl Drop for InitializationAdmission {
+    fn drop(&mut self) {
+        if let Some(paths) = lock(&INITIALIZING).as_mut() {
+            paths.remove(&self.0);
+        }
+    }
+}
+
+/// The listing already resolved the path, including any symlink aliases.
+pub(super) fn initialization_in_progress(canonical_checkout: &Path) -> bool {
+    lock(&INITIALIZING)
+        .as_ref()
+        .is_some_and(|paths| paths.contains(canonical_checkout))
+}
+
+fn submodule_import_is_eligible(
+    run: impl Fn(&[&str]) -> std::io::Result<std::process::Output>,
+) -> bool {
+    // These are also read by the child clones. Leave the initialization path
+    // (but not the proof) alone if a caller redirects Git's storage or config.
+    const REDIRECTS: &[&str] = &[
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG",
+    ];
+    if REDIRECTS.iter().any(|key| std::env::var_os(key).is_some())
+        || std::env::var_os("GIT_TEMPLATE_DIR").is_some_and(|value| !value.is_empty())
+    {
+        return false;
+    }
+    let configured = run(&["config", "--includes", "--null", "--name-only", "--list"]);
+    configured.is_ok_and(|output| {
+        output.status.success()
+            && output.stderr.is_empty()
+            && !output.stdout.split(|byte| *byte == 0).any(|key| {
+                key.starts_with(b"includeif.")
+                    || key.starts_with(b"filter.")
+                    || (key.starts_with(b"submodule.") && key.ends_with(b".update"))
+                    || key == b"init.templatedir"
+            })
+    })
 }
 
 #[derive(Default)]

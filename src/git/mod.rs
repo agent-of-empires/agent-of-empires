@@ -8,6 +8,7 @@ pub(crate) mod command;
 pub mod diff;
 pub mod error;
 mod remote;
+mod submodule_provenance;
 pub mod template;
 #[cfg(any(test, debug_assertions))]
 pub mod test_support;

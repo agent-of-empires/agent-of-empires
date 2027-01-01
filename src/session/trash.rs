@@ -956,10 +956,9 @@ pub fn reconcile_trashed_transition(
 }
 
 /// True when a trashed session is past its retention window and should be
-/// auto-purged. `retention_days == 0` means "keep forever" (manual purge
-/// only), so it never expires. A non-trashed session never expires.
+/// auto-purged. A failed non-force purge holds the current Trash entry for a manual decision.
 pub fn is_expired(instance: &Instance, retention_minutes: u32, now: Timestamp) -> bool {
-    if retention_minutes == 0 {
+    if retention_minutes == 0 || instance.failed_purge_forced() == Some(false) {
         return false;
     }
     match instance.trashed_at {
@@ -1045,6 +1044,22 @@ mod tests {
             vec![old_a.id, old_b.id],
             "filters and preserves order"
         );
+    }
+
+    #[test]
+    fn expiry_does_not_escalate_a_refused_non_force_purge() {
+        let now = Timestamp::now();
+        let mut row = Instance::new("s", "/tmp/x");
+        row.trash();
+        row.trashed_at = Some(now - crate::time::Duration::minutes(20));
+        assert!(is_expired(&row, 15, now));
+        row.record_failed_purge(false);
+        assert!(expired_trashed_ids(std::slice::from_ref(&row), 15, now).is_empty());
+        row.record_failed_purge(true);
+        assert!(is_expired(&row, 15, now));
+        row.record_failed_purge(false);
+        row.trash_lifecycle_id = Some("new-trash-entry".into());
+        assert!(is_expired(&row, 15, now));
     }
 
     /// Build a real aoe-managed worktree on disk and return (tmp, instance).
