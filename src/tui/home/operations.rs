@@ -410,7 +410,16 @@ impl HomeView {
         };
         self.restart_cooldown_at.insert(id.clone(), now);
         if let Some(receipt) = receipt {
-            self.fresh_restart_in_flight.insert(id.clone(), receipt);
+            if self
+                .structured_preview
+                .as_ref()
+                .is_some_and(|view| view.session_id() == id)
+            {
+                self.close_structured_preview();
+            }
+            let previous = self.pending_paste_for_structured_view.remove(&id);
+            self.fresh_restart_in_flight
+                .insert(id.clone(), (receipt, previous));
         }
         self.restart_in_flight.insert(id);
         Ok(())

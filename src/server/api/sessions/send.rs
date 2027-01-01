@@ -753,9 +753,8 @@ impl IntoResponse for TerminalSendError {
 struct RecoveryRetryRefused;
 
 fn recovery_retry_refused() -> axum::response::Response {
-    api_error(
-        StatusCode::CONFLICT,
-        "recovery_retry_refused",
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::RecoveryRetryRefused,
         RecoveryRetryRefused.to_string(),
     )
 }

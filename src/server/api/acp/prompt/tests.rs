@@ -2426,6 +2426,34 @@ async fn queued_explicit_work_follows_a_failed_prompt_but_not_a_failed_runtime()
     }
 }
 
+#[tokio::test]
+async fn recovery_retry_refusal_exposes_its_code_without_publishing() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-recovery-retry-refused";
+    let state = structured_state(id, true).await;
+    let before = state.acp_event_store.highest_seq(id).unwrap();
+    let Json(mut request) = send_now_req("do not send", "queued-prompt").unwrap();
+    request.recovery_expected = Some("old-recovery".into());
+
+    let response = acp_prompt(
+        State(state.clone()),
+        Path(id.to_owned()),
+        dashboard_headers(),
+        Ok(Json(request)),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "recovery_retry_refused"
+    );
+    let body = json_body(response).await;
+    assert_eq!(body["error"], "recovery_retry_refused");
+    assert_eq!(state.acp_event_store.highest_seq(id).unwrap(), before);
+}
+
 /// #3649: a review that loses the guard to a turn-starting submission is
 /// refused, with nothing sent or published.
 #[tokio::test]

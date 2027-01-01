@@ -116,7 +116,7 @@ use super::pane::{
 use super::AppState;
 use crate::daemon::live::{
     LiveClientMessage, LiveCursor, LiveOwnerKind, LivePane0, LivePaneMeta, LiveServerMessage,
-    LiveTransportReason,
+    LiveTransportReason, RecoveryPasteOutcome,
 };
 use crate::tmux::{SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL};
 
@@ -2895,21 +2895,30 @@ async fn handle_live_ws_inner(
                                     settings.patch.store(true, Ordering::Relaxed);
                                 }
                             }
-                            LiveClientMessage::Paste { text, submit, recovery_expected } => {
-                                let report_unconfirmed = async || {
-                                    let json = live_json(&LiveServerMessage::InputUnconfirmed);
+                            LiveClientMessage::Paste { text, submit, recovery_expected, recovery_request_id } => {
+                                use RecoveryPasteOutcome::{Confirmed, Refused, Unconfirmed};
+                                let report = async |outcome| {
+                                    let message = match recovery_request_id {
+                                        Some(request_id) => LiveServerMessage::RecoveryPasteResult { request_id, outcome },
+                                        None if outcome != Confirmed => LiveServerMessage::InputUnconfirmed,
+                                        None => return,
+                                    };
+                                    let json = live_json(&message);
                                     let _ = out_tx.send(Message::Text(json.into())).await;
                                 };
                                 let text = paste_payload(text, submit);
-                                if text.is_empty() {
+                                if text.is_empty() || (recovery_request_id.is_some() && recovery_expected.is_none()) {
+                                    if recovery_request_id.is_some() {
+                                        report(Refused).await;
+                                    }
                                     continue;
                                 }
                                 if !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed)) {
-                                    report_unconfirmed().await;
+                                    report(Refused).await;
                                     continue;
                                 }
                                 let Some(route) = route.clone() else {
-                                    report_unconfirmed().await;
+                                    report(Refused).await;
                                     close_unbound_input(&out_tx, &capture_stop).await;
                                     break;
                                 };
@@ -2919,22 +2928,22 @@ async fn handle_live_ws_inner(
                                 }
                                 let recovery_scope = if let Some(expected) = recovery_expected {
                                     let Some((state, id)) = recovery_session.as_ref().filter(|_| submit) else {
-                                        report_unconfirmed().await;
+                                        report(Refused).await;
                                         continue;
                                     };
                                     let namespace = state.profile_namespace.clone().read_owned().await;
                                     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
-                                        report_unconfirmed().await;
+                                        report(Refused).await;
                                         continue;
                                     }
                                     let Some(submission) = state.session_service.prompt_submission_for_session(id).await else {
-                                        report_unconfirmed().await;
+                                        report(Refused).await;
                                         continue;
                                     };
                                     let lock = state.session_service.instance_lock(id).await.lock_owned().await;
                                     let row = state.instances.read().await.iter().find(|row| row.id == *id).cloned();
                                     let Some(row) = row.filter(|row| route.matches(row)) else {
-                                        report_unconfirmed().await;
+                                        report(Refused).await;
                                         continue;
                                     };
                                     Some((state.clone(), row, expected, namespace, submission, lock,
@@ -2971,7 +2980,8 @@ async fn handle_live_ws_inner(
                                     } else {
                                         None
                                     };
-                                    route.paste(&text, submit, enter_delay_ms, &stop, || {
+                                    // Once paste starts, any error can mean body or Enter reached the pane.
+                                    Ok::<_, anyhow::Error>(route.paste(&text, submit, enter_delay_ms, &stop, || {
                                         if let Some(requests) = wake_on_body {
                                             let _ = requests.try_send(());
                                         }
@@ -2979,13 +2989,18 @@ async fn handle_live_ws_inner(
                                         if let Some(hook) = pasted_body {
                                             hook();
                                         }
-                                    })
+                                    }))
                                 })
                                 .await;
-                                if !matches!(sent, Ok(Ok(()))) {
+                                let outcome = match sent {
+                                    Ok(Ok(Ok(()))) => Confirmed,
+                                    Ok(Err(_)) => Refused,
+                                    Ok(Ok(Err(_))) | Err(_) => Unconfirmed,
+                                };
+                                if outcome != Confirmed {
                                     warn!(target: "terminal.ws", tmux = %tmux_name, "bound paste not confirmed");
-                                    report_unconfirmed().await;
                                 }
+                                report(outcome).await;
                                 nudge.notify_one();
                             }
                             LiveClientMessage::Resync => {

@@ -621,8 +621,14 @@ pub struct HomeView {
     // snapshot drives the row; see `apply_restart_results`.
     /// Sessions awaiting a daemon start snapshot (see `apply_restart_results`).
     pub(super) restart_in_flight: std::collections::HashSet<String>,
-    pub(crate) fresh_restart_in_flight:
-        HashMap<String, crate::tui::session_feed::MutationConfirmation>,
+    // Keep pre-Fresh input separate until a definite rejection allows restoring it.
+    pub(super) fresh_restart_in_flight: HashMap<
+        String,
+        (
+            crate::tui::session_feed::MutationConfirmation,
+            Option<PendingStructuredInput>,
+        ),
+    >,
 
     /// The creation this view submitted to the daemon and still displays. The
     /// daemon owns provisioning, hooks, and the committed row.

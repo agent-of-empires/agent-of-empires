@@ -7,7 +7,7 @@ import { buttonMouseBytes, wheelMouseBytes } from "../lib/liveMouse";
 import { createFrameInflater, supportsFrameDeflate, type FrameInflater } from "../lib/frameStream";
 import { MAX_RETRIES, retryDelayMs } from "../lib/wsBackoff";
 import { reportTelemetrySeen } from "../lib/api";
-import type { LiveClientMessage, LivePane0, LiveServerMessage } from "../lib/generated/liveWire";
+import type { LiveClientMessage, LivePane0, LiveServerMessage, RecoveryPasteOutcome } from "../lib/generated/liveWire";
 
 export type { LiveCursor, LivePane0 as LivePaneRect } from "../lib/generated/liveWire";
 
@@ -20,6 +20,8 @@ const MAX_PENDING_INPUT_BYTES = 64 * 1024;
 const REDIAL_CLOSE_TIMEOUT_MS = 2000;
 // A resumed socket silent for this long is dead, whatever its readyState claims.
 const RESUME_PROBE_MS = 3000;
+// An old daemon may not answer, and a silent socket can remain OPEN.
+const RECOVERY_PASTE_TIMEOUT_MS = 30_000;
 
 export interface LiveStats {
   frames: number;
@@ -99,6 +101,12 @@ export function useLiveTerminal(
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
   const handleInputFailure = useEffectEvent((reason: InputFailure) => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
+  const recoveryRequestId = useRef(0);
+  const recoveryPaste = useRef<{
+    ws: WebSocket;
+    id: number;
+    finish: (outcome: RecoveryPasteOutcome) => void;
+  } | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
@@ -392,6 +400,11 @@ export function useLiveTerminal(
           if (msg.grid) handleGridTransport();
           return;
         }
+        if (msg.type === "recovery_paste_result") {
+          const pending = recoveryPaste.current;
+          if (pending?.ws === ws && pending.id === msg.request_id) pending.finish(msg.outcome);
+          return;
+        }
         if (msg.type === "input_unconfirmed") {
           handleInputFailure("unconfirmed");
           return;
@@ -468,6 +481,8 @@ export function useLiveTerminal(
       };
 
       ws.onclose = (event: CloseEvent) => {
+        const pending = recoveryPaste.current;
+        if (pending?.ws === ws) pending.finish("unconfirmed");
         if (disposed || wsRef.current !== ws) return;
         cancelDeferredClaim();
         discardPendingInput();
@@ -575,6 +590,7 @@ export function useLiveTerminal(
 
     return () => {
       disposed = true;
+      recoveryPaste.current?.finish("unconfirmed");
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
       disposeInflater();
@@ -664,6 +680,7 @@ export function useLiveTerminal(
       const ws = recoveryWriterRef.current;
       if (
         !agentRef.current?.recoveryOnly ||
+        recoveryPaste.current ||
         !ws ||
         ws !== wsRef.current ||
         ws.readyState !== WebSocket.OPEN ||
@@ -671,8 +688,20 @@ export function useLiveTerminal(
         !read().isOwner
       )
         return false;
-      ws.send(encodeControl({ type: "paste", text, submit: true, recovery_expected: expected }));
-      return true;
+      const id = (recoveryRequestId.current = (recoveryRequestId.current + 1) >>> 0);
+      // The dashboard also runs on browsers without Promise.withResolvers.
+      return new Promise<RecoveryPasteOutcome>((resolve) => {
+        const finish = (outcome: RecoveryPasteOutcome) => {
+          clearTimeout(timeout);
+          recoveryPaste.current = null;
+          resolve(outcome);
+        };
+        const timeout = setTimeout(() => finish("unconfirmed"), RECOVERY_PASTE_TIMEOUT_MS);
+        recoveryPaste.current = { ws, id, finish };
+        ws.send(
+          encodeControl({ type: "paste", text, submit: true, recovery_expected: expected, recovery_request_id: id }),
+        );
+      });
     },
     [read],
   );

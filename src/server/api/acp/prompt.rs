@@ -396,9 +396,8 @@ pub(crate) async fn submit_prompt(
 }
 
 fn recovery_retry_refused() -> Response {
-    crate::server::api::api_error(
-        StatusCode::CONFLICT,
-        "recovery_retry_refused",
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::RecoveryRetryRefused,
         "The current recovery no longer allows Retry; no input sent",
     )
 }

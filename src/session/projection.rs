@@ -352,6 +352,7 @@ pub fn current_recovery(
         },
         work_in_progress: folded.is_none_or(|state| {
             state.turn_active
+                || state.native_autonomous_active
                 || state.cancelling
                 || state.compacting
                 || state.has_qualified_background_work()
@@ -596,6 +597,41 @@ mod recovery_tests {
         assert!(readonly.actions.attach);
         assert!(!readonly.actions.fresh);
         assert_eq!(row.agent_session_id.as_deref(), Some("unqualified-history"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn autonomous_native_work_blocks_replacement_but_keeps_attach_and_stop() {
+        use crate::acp::state::{AcpState, NativeAvailabilityProjection, NativeEventContext};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("recovery").unwrap();
+        let mut row = Instance::new("native recovery", "/tmp/project");
+        row.source_profile = "recovery".into();
+        row.runtime = crate::session::View::Structured;
+        let context = NativeEventContext::capture(&row, &storage).unwrap();
+        let mut native =
+            NativeAvailabilityProjection::resolve(None, Some(context), None, false, None);
+        native.ready = true;
+        let mut state = AcpState {
+            operation_diagnostic: Some("prompt failed".into()),
+            native_autonomous_active: true,
+            ..Default::default()
+        };
+
+        let busy = current_recovery(&row, &storage, Some(&state), native, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(busy.reason, SessionRecoveryReason::OperationFailed);
+        assert!(busy.work_in_progress);
+        assert!(!busy.actions.restart_same && !busy.actions.fresh);
+        assert!(busy.actions.attach && busy.actions.stop);
+
+        state.native_autonomous_active = false;
+        let idle = current_recovery(&row, &storage, Some(&state), native, true)
+            .unwrap()
+            .unwrap();
+        assert!(idle.actions.fresh);
     }
 
     #[test]

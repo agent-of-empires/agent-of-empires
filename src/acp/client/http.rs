@@ -149,6 +149,8 @@ pub enum HttpError {
     AcpWorkerKillUnsupported,
     #[error("ACP stop committed; Worker retirement is pending")]
     AcpWorkerRetirementPending,
+    #[error("The current recovery no longer allows Retry; no input sent")]
+    RecoveryRetryRefused,
     #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
     NamedCancelNotFound(String),
     #[error("approval already resolved")]
@@ -2069,6 +2071,9 @@ fn classify_code(
         (_, Some(ApiErrorCode::UnknownSession)) => HttpError::PluginCommandSessionNotFound,
         (_, Some(ApiErrorCode::NoHost)) => HttpError::PluginHostNotRunning,
         (_, Some(ApiErrorCode::NoRevive)) => HttpError::RevivalRequired,
+        (StatusCode::CONFLICT, Some(ApiErrorCode::RecoveryRetryRefused)) => {
+            HttpError::RecoveryRetryRefused
+        }
         (_, Some(ApiErrorCode::PendingTargetGone)) => HttpError::ApprovalGone,
         (_, Some(ApiErrorCode::SmartRenameSkipped)) => HttpError::SmartRenameSkipped,
         (_, Some(ApiErrorCode::SmartRenameFailed)) => HttpError::SmartRenameFailed,
@@ -2091,6 +2096,33 @@ mod tests {
 
     fn endpoint(base: &str, token: Option<&str>) -> DaemonEndpoint {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
+    }
+
+    #[test]
+    fn only_a_typed_retry_conflict_confirms_that_no_input_was_sent() {
+        let mut headers = header::HeaderMap::new();
+        assert!(matches!(
+            classify_status(StatusCode::CONFLICT, &headers, Some("session"), false),
+            HttpError::Server { .. }
+        ));
+
+        let code = crate::daemon::ApiErrorCode::RecoveryRetryRefused;
+        for (name, value) in code.header() {
+            headers.insert(name, header::HeaderValue::from_static(value));
+        }
+        assert!(matches!(
+            classify_status(StatusCode::CONFLICT, &headers, Some("session"), false),
+            HttpError::RecoveryRetryRefused
+        ));
+        assert!(matches!(
+            classify_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &headers,
+                Some("session"),
+                false
+            ),
+            HttpError::Server { .. }
+        ));
     }
 
     #[tokio::test]

@@ -529,10 +529,14 @@ export function LiveTerminalView(props: Props) {
   // A queued paste goes out only once this tab owns the pane, possibly much later, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
     (text: string) => {
-      const sent = retryCompose
-        ? retryComposeAllowed && retryWriter && submitRecoveryPaste(text, retryCompose.observeExpected)
-        : !terminalReadOnly && active && submitPaste(text);
-      if (!sent) return false;
+      if (retryCompose) {
+        if (!retryComposeAllowed || !retryWriter) return false;
+        const delivery = submitRecoveryPaste(text, retryCompose.observeExpected);
+        if (!delivery) return false;
+        invalidateRetainedImeContext(inputRef.current);
+        return delivery;
+      }
+      if (terminalReadOnly || !active || !submitPaste(text)) return false;
       invalidateRetainedImeContext(inputRef.current);
       return true;
     },

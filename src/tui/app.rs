@@ -2566,6 +2566,11 @@ impl App {
             let _ = self.home.handle_key(key, self.update_info.as_ref());
             return Ok(());
         }
+        // Hold input for a connecting mount or one still waiting for Fresh.
+        if !ctrl_c && !self.home.has_dialog() && self.hold_key_for_pending_structured_view(&key) {
+            self.pull.other_key(done_drawn);
+            return Ok(());
+        }
         // An ACTIVE embedded view owns the keyboard; a mere preview does not.
         if self
             .home
@@ -2593,12 +2598,6 @@ impl App {
                     self.set_status(format!("structured view: {e}"));
                 }
             }
-            return Ok(());
-        }
-        // Enter returned while the mount it asked for connects: Home would read
-        // the next keys as commands (`q` quits), so hold them for that composer.
-        if !ctrl_c && !self.home.has_dialog() && self.hold_key_for_pending_structured_view(&key) {
-            self.pull.other_key(done_drawn);
             return Ok(());
         }
         let cancels_pull = bindings::is_bound(
@@ -2886,10 +2885,18 @@ impl App {
         }
     }
 
-    /// Where pasted text goes: the active view, else the row Enter is still
-    /// connecting, else Home. Every paste path (bracketed paste and a Mosh-stripped
+    /// Where pasted text goes: the row Enter is waiting for, else the active
+    /// view, else Home. Every paste path (bracketed paste and a Mosh-stripped
     /// burst replayed as keys) routes through here.
     async fn route_pasted_text(&mut self, text: &str) {
+        if let Some(target) = self.pending_structured_owner() {
+            self.home
+                .pending_paste_for_structured_view
+                .entry(target)
+                .or_default()
+                .push_str(text);
+            return;
+        }
         if let Some(view) = self
             .home
             .structured_preview
@@ -2900,14 +2907,6 @@ impl App {
                 self.close_embedded_structured();
                 self.update_status = Some(UpdateStatus::transient(format!("structured view: {e}")));
             }
-            return;
-        }
-        if let Some(target) = self.pending_structured_owner() {
-            self.home
-                .pending_paste_for_structured_view
-                .entry(target)
-                .or_default()
-                .push_str(text);
             return;
         }
         if !self.home.hold_paste(text) {
@@ -2938,6 +2937,7 @@ impl App {
     /// view is opened again.
     fn release_structured_input(&mut self) {
         self.structured_mount_activate = None;
+        self.structured_paste_drain = None;
         if let Some(view) = self.home.structured_preview.as_mut() {
             view.deactivate();
         }
@@ -2959,11 +2959,15 @@ impl App {
         Ok(())
     }
 
-    /// The row Enter is still connecting, while it is still the selected one.
-    /// A click moves the selection before the mount is reconciled, and input
-    /// must not then be buffered for the row the user has left.
+    /// The row Enter is still connecting or waiting for Fresh, while it is
+    /// still selected. A click may move selection before reconciliation.
     fn pending_structured_owner(&mut self) -> Option<String> {
-        let target = self.structured_mount_activate.clone()?;
+        let target = self.structured_mount_activate.clone().or_else(|| {
+            self.structured_paste_drain
+                .as_ref()
+                .filter(|id| self.home.fresh_restart_in_flight.contains_key(*id))
+                .cloned()
+        })?;
         if self.home.selected_structured_session().as_deref() == Some(target.as_str()) {
             return Some(target);
         }
@@ -2971,9 +2975,8 @@ impl App {
         None
     }
 
-    /// Hold keys typed while the mount Enter asked for is still connecting, so
-    /// they reach that row's composer instead of Home's shortcuts. Returns true
-    /// when the key was consumed.
+    /// Hold keys while the mount is connecting or waiting for Fresh. Returns
+    /// true when the key was consumed.
     fn hold_key_for_pending_structured_view(&mut self, key: &KeyEvent) -> bool {
         let Some(target) = self.pending_structured_owner() else {
             return false;
@@ -3005,7 +3008,7 @@ impl App {
             // connect settles. The text stays this row's unsent draft: Home's
             // paste buffer belongs to whichever row is selected next.
             (KeyCode::Esc, _) => {
-                self.structured_mount_activate = None;
+                self.release_structured_input();
                 return false;
             }
             _ => {}
@@ -3019,6 +3022,9 @@ impl App {
         let Some(sid) = self.structured_paste_drain.as_deref() else {
             return;
         };
+        if self.home.fresh_restart_in_flight.contains_key(sid) {
+            return;
+        }
         match self.home.structured_preview.as_ref() {
             Some(view) if view.session_id() == sid && !view.can_submit_prompt_intent() => {}
             Some(view) if view.session_id() == sid => {
@@ -3033,6 +3039,7 @@ impl App {
     /// Consume the requested session's pending input only if that session mounted.
     async fn drain_pending_paste_for_structured_view(&mut self, session_id: &str) {
         if self.home.fresh_restart_in_flight.contains_key(session_id) {
+            self.structured_paste_drain = Some(session_id.to_owned());
             return;
         }
         let Some(pending) = self
@@ -4456,6 +4463,50 @@ mod tests {
             "the buffered paste reaches the view Enter opened"
         );
         assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fresh_reply_loss_replays_only_post_request_input() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
+        app.home.fresh_restart_in_flight.insert(
+            id.clone(),
+            (
+                receipt_rx,
+                Some(PendingStructuredInput::from_parts(
+                    vec!["old submission".into()],
+                    "old draft".into(),
+                )),
+            ),
+        );
+        let (mount_tx, mount_rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), mount_rx));
+        app.open_structured_view(&id).await.unwrap();
+        app.route_pasted_text("new submission").await;
+        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::from(KeyCode::Enter)));
+
+        assert!(mount_tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+        app.route_pasted_text("new draft").await;
+        assert!(app
+            .home
+            .structured_preview
+            .as_ref()
+            .unwrap()
+            .submitted_prompts()
+            .is_empty());
+
+        drop(receipt_tx);
+        app.home.apply_restart_results();
+        app.drain_structured_paste().await;
+
+        let view = app.home.structured_preview.as_ref().unwrap();
+        assert_eq!(view.submitted_prompts(), ["new submission"]);
+        // The fake daemon refuses the new submit and leaves it with the later draft.
+        assert_eq!(view.composer_text(), "new submission\nnew draft");
     }
 
     /// A click on the row, or a double-click on its pane, goes live without a pane click.

@@ -62,7 +62,7 @@ fn daemon_row(instance: &Instance, status: &str) -> crate::daemon::SessionRespon
 
 #[test]
 #[serial]
-fn fresh_recovery_abandons_buffered_input_only_after_acceptance() {
+fn fresh_recovery_preserves_new_input_and_restores_old_input_only_on_rejection() {
     use crate::daemon::{MutationReceipt, RestartOutcome};
     use crate::session::{
         RecoveryActions, RuntimeEvidence, SessionRecovery, SessionRecoveryAction,
@@ -98,7 +98,10 @@ fn fresh_recovery_abandons_buffered_input_only_after_acceptance() {
         env.view.apply_session_feed();
         env.view.pending_paste_for_structured_view.insert(
             id.clone(),
-            PendingStructuredInput::from_parts(vec!["previous submission".into()], String::new()),
+            PendingStructuredInput::from_parts(
+                vec!["previous submission".into()],
+                "previous draft ".into(),
+            ),
         );
 
         let mut respond = env.view.session_feed.restart_driver_for_test();
@@ -109,7 +112,11 @@ fn fresh_recovery_abandons_buffered_input_only_after_acceptance() {
             })
             .unwrap();
         env.view.apply_restart_results();
-        assert!(env.view.pending_paste_for_structured_view.contains_key(&id));
+        assert!(!env.view.pending_paste_for_structured_view.contains_key(&id));
+        env.view.pending_paste_for_structured_view.insert(
+            id.clone(),
+            PendingStructuredInput::from_parts(vec!["new submission".into()], "new draft".into()),
+        );
 
         let committed = std::sync::Arc::make_mut(&mut snapshot);
         committed.cursor.revision += 1;
@@ -134,10 +141,23 @@ fn fresh_recovery_abandons_buffered_input_only_after_acceptance() {
             .publish_for_test(SessionFeedResult::Snapshot(snapshot));
         env.view.apply_session_feed();
         env.view.apply_restart_results();
-        assert_eq!(
-            env.view.pending_paste_for_structured_view.contains_key(&id),
-            !accepted,
-        );
+        let (completed, draft) = env
+            .view
+            .pending_paste_for_structured_view
+            .remove(&id)
+            .expect("post-Fresh input survives")
+            .into_parts();
+        let completed: Vec<_> = completed
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect();
+        if accepted {
+            assert_eq!(completed, ["new submission"]);
+            assert_eq!(draft.text, "new draft");
+        } else {
+            assert_eq!(completed, ["previous submission", "new submission"]);
+            assert_eq!(draft.text, "previous draft new draft");
+        }
     }
 }
 
