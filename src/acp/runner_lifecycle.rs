@@ -3040,6 +3040,7 @@ mod tests {
         assert!(escapee.child_up());
         control.kill_group(escapee.id);
         wait_until("the KILL to land", || !control.is_alive(escapee.id));
+        // SIGKILL delivery is asynchronous; wait for the captured child to stop executing.
         wait_until("child exit", || !escapee.child_up());
     }
 
