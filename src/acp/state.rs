@@ -4793,7 +4793,7 @@ mod tests {
         };
         let failed_origin = origin(1);
         let mut failed_metadata = current_session_metadata();
-        failed_metadata.native_origin = Some(failed_origin.clone());
+        failed_metadata.native_origin = Some(failed_origin);
         failed_metadata.output_uncertainty = Some(crate::acp::protocol::AcpPromptWindowId::new());
         let mut state = AcpState::default();
         state
@@ -4810,17 +4810,11 @@ mod tests {
                 &failed_metadata,
             )
             .unwrap();
-        assert_eq!(
-            state.operation_diagnostic_origin,
-            Some(failed_origin.clone())
-        );
+        assert_eq!(state.operation_diagnostic_origin, Some(failed_origin));
         assert!(state.operation_diagnostic.is_some() && state.operation_output_uncertain);
 
         let mut restored = AcpState::from_checkpoint(&state.to_checkpoint().unwrap()).unwrap();
-        assert_eq!(
-            restored.operation_diagnostic_origin,
-            Some(failed_origin.clone())
-        );
+        assert_eq!(restored.operation_diagnostic_origin, Some(failed_origin));
         assert!(restored.operation_diagnostic.is_some() && restored.operation_output_uncertain);
 
         let mut same_metadata = current_session_metadata();
