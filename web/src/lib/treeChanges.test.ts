@@ -47,3 +47,15 @@ it("names a change still queued or running that a new one would overlap, until i
   await vi.advanceTimersByTimeAsync(0);
   expect(overlapping("s3", ["a"])).toBeNull();
 });
+
+it("says once that a change is overdue, and never for one answered in time", async () => {
+  const late = vi.fn();
+  const quick = vi.fn();
+  await oneAtATime("s4", ["q"], async () => "quick", quick);
+  oneAtATime("s4", ["a"], () => new Promise(() => {}), late);
+  await vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 1);
+  expect(late).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS);
+  expect(late).toHaveBeenCalledTimes(1);
+  expect(quick).not.toHaveBeenCalled();
+});

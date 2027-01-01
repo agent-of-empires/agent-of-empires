@@ -236,6 +236,11 @@ function ProjectTree({
     return true;
   };
 
+  const overdue = (doing: string, path: string) => () =>
+    toastBus.handler?.info(
+      `Still waiting for an answer about ${doing} ${path}. The tree updates when it comes; reload the page if it never does.`,
+    );
+
   // A change on what one still running may move in or away waits: it was confirmed against the tree as it was.
   const busy = (...paths: string[]) => {
     const other = overlapping(sessionId, paths);
@@ -248,20 +253,25 @@ function ProjectTree({
     const edits = unsavedEdits(from);
     if (edits === "saving" || (edits && !window.confirm(`Discard unsaved file changes in ${from}?`))) return;
     const consent = fileEditsConsent(sessionId, from);
-    return oneAtATime(sessionId, [from, to], async () => {
-      const result = await moveSessionEntry(sessionId, from, to);
-      if (!result.ok) {
-        // A lost response may hide a move that happened.
-        refresh();
+    return oneAtATime(
+      sessionId,
+      [from, to],
+      async () => {
+        const result = await moveSessionEntry(sessionId, from, to);
+        if (!result.ok) {
+          // A lost response may hide a move that happened.
+          refresh();
+          reloadIndexes();
+          return fail("move", "moved", from, result);
+        }
         reloadIndexes();
-        return fail("move", "moved", from, result);
-      }
-      reloadIndexes();
-      relocate(from, to);
-      load(parentOf(from));
-      load(parentOf(to));
-      if (await settleEdits(from, consent)) onEntryMoved?.(from, to);
-    });
+        relocate(from, to);
+        load(parentOf(from));
+        load(parentOf(to));
+        if (await settleEdits(from, consent)) onEntryMoved?.(from, to);
+      },
+      overdue("moving", from),
+    );
   };
 
   const commit = async (value: string) => {
@@ -280,14 +290,19 @@ function ProjectTree({
       edit.kind === "file"
         ? (deferOpen?.() ?? ((created: string | null) => created && onOpenFile(created)))
         : undefined;
-    return oneAtATime(sessionId, [path], async () => {
-      const result = await createSessionEntry(sessionId, path, edit.kind);
-      load(parentOf(path));
-      // Its folder may be one the tree never listed, so only the index shows it to the filter.
-      if (result.ok) reloadIndexes();
-      open?.(result.ok ? path : null);
-      if (!result.ok) return fail("create", "created", path, result);
-    });
+    return oneAtATime(
+      sessionId,
+      [path],
+      async () => {
+        const result = await createSessionEntry(sessionId, path, edit.kind);
+        load(parentOf(path));
+        // Its folder may be one the tree never listed, so only the index shows it to the filter.
+        if (result.ok) reloadIndexes();
+        open?.(result.ok ? path : null);
+        if (!result.ok) return fail("create", "created", path, result);
+      },
+      overdue("creating", path),
+    );
   };
 
   const askDelete = (row: TreeRow) => {
@@ -302,19 +317,24 @@ function ProjectTree({
     const late = unsavedEdits(row.path, asked);
     if (late === "saving" || (late && !window.confirm(`Discard unsaved file changes in ${row.path}?`))) return;
     const consent = fileEditsConsent(sessionId, row.path);
-    return oneAtATime(sessionId, [row.path], async () => {
-      const result = await deleteSessionEntry(sessionId, row.path, row.kind);
-      if (!result.ok) {
-        // A folder may be partly removed before the failure.
-        refresh();
+    return oneAtATime(
+      sessionId,
+      [row.path],
+      async () => {
+        const result = await deleteSessionEntry(sessionId, row.path, row.kind);
+        if (!result.ok) {
+          // A folder may be partly removed before the failure.
+          refresh();
+          reloadIndexes();
+          return fail("delete", "deleted", row.path, result);
+        }
         reloadIndexes();
-        return fail("delete", "deleted", row.path, result);
-      }
-      reloadIndexes();
-      relocate(row.path, null);
-      load(parentOf(row.path));
-      if (await settleEdits(row.path, consent)) onEntryDeleted?.(row.path);
-    });
+        relocate(row.path, null);
+        load(parentOf(row.path));
+        if (await settleEdits(row.path, consent)) onEntryDeleted?.(row.path);
+      },
+      overdue("deleting", row.path),
+    );
   };
 
   // A link's listing says only that it is a link; the Daemon lists one that leads to a folder (#7969).
