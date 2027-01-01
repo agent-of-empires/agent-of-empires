@@ -411,6 +411,35 @@ impl EventStore {
         }
     }
 
+    /// ACP message id of the newest agent chunk since the latest prompt or turn start.
+    pub fn latest_reply_id(&self, session_id: &str) -> Option<String> {
+        logged(
+            self.conn()
+                .query_row(
+                    "SELECT json_extract(event_json, '$.AgentMessageChunk.message_id')
+                     FROM acp_events
+                     WHERE session_id = ?1
+                       AND discriminant = 'AgentMessageChunk'
+                       AND seq > MAX(
+                           COALESCE((SELECT MAX(seq) FROM acp_events
+                                     WHERE session_id = ?1
+                                       AND discriminant = 'UserPromptSent'), 0),
+                           COALESCE((SELECT MAX(seq) FROM acp_events
+                                     WHERE session_id = ?1
+                                       AND discriminant = 'TurnStarted'), 0))
+                     ORDER BY seq DESC
+                     LIMIT 1",
+                    params![session_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional(),
+            "latest_reply_id",
+            session_id,
+        )
+        .flatten()
+        .flatten()
+    }
+
     /// Latest `created_at` (ms) of a substantive event per session; lifecycle
     /// metadata does not reset the idle clock.
     pub fn last_event_at_for_sessions(&self, session_ids: &[String]) -> HashMap<String, i64> {

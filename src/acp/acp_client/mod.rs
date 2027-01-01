@@ -1726,6 +1726,9 @@ impl AcpClient {
         if self.sandbox_check_running() {
             return;
         }
+        let Some(reply_id) = reply_id.map(str::to_owned) else {
+            return;
+        };
         let Some(spec) = self.reattach.as_ref() else {
             return;
         };
@@ -1739,7 +1742,6 @@ impl AcpClient {
             return;
         };
         let agent_key = spec.agent_key.clone();
-        let reply_id = reply_id.unwrap_or_default().to_owned();
         let saved = Arc::clone(&self.sandbox_save);
         tokio::task::spawn_blocking(move || {
             if sandbox.has_saved(&agent_key, &id, &reply_id) {

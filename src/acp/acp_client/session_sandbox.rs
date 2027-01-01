@@ -19,7 +19,7 @@ const SAVE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 const SAVED_SCRIPT: &str = r#"c=$(printenv "$1")
 [ -n "$c" ] || c=$HOME/$2
 for f in "$c/$3"/*/"$4"; do
-  [ -f "$f" ] && [ -s "$f" ] && exit 0
+  [ -f "$f" ] && grep -qF -- "$5" "$f" && exit 0
 done
 exit 1
 "#;
@@ -74,7 +74,6 @@ impl SessionSandbox {
     /// Blocking. A failure to tell counts as not saved.
     pub fn has_saved(&self, agent_key: &str, conversation_id: &str, reply_id: &str) -> bool {
         use crate::session::capture::store;
-        let _ = reply_id;
         let container = self
             .sandbox_info
             .container_id
@@ -95,6 +94,7 @@ impl SessionSandbox {
                 &declared.default_dir,
                 layout.directory,
                 &store::transcript_name(layout, conversation_id)?,
+                &serde_json::to_string(reply_id)?,
             ]
             .map(String::from);
             let runtime = crate::containers::get_container_runtime();
@@ -105,7 +105,7 @@ impl SessionSandbox {
             )?;
             anyhow::ensure!(
                 output.status.success(),
-                "no saved transcript, {}: {}",
+                "latest reply not in a saved transcript, {}: {}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
             );

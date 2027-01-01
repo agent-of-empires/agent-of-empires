@@ -322,10 +322,11 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
                 store.awaits_background_wake(id, process_start_ms(id)) != Some(false)
                     || !store.unresolved_approval_nonces(id).is_empty()
                     || !store.unresolved_elicitation_nonces(id).is_empty(),
+                store.latest_reply_id(id),
             )
         })
         .await;
-        let Some((latest, holds_live_work, open_tool, awaiting_user)) = probe else {
+        let Some((latest, holds_live_work, open_tool, awaiting_user, reply_id)) = probe else {
             continue;
         };
         let last_ms = latest.map(|last| last.max(lease.idle_baseline_ms()));
@@ -342,7 +343,7 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         }
         if !state
             .acp_supervisor
-            .has_idle_save_evidence(&lease, activity_seq, None)
+            .has_idle_save_evidence(&lease, activity_seq, reply_id.as_deref())
             .await
         {
             continue;
@@ -657,7 +658,7 @@ mod tests {
             .send(
                 serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
                     "sessionId":live.sid,"update":{"sessionUpdate":"agent_message_chunk",
-                        "messageId":message_id,"content":{"type":"text","text":"done"}}
+                        "messageId":message_id,"content":{"type":"text","text":message_id}}
                 }}),
             )
             .await;
