@@ -3482,6 +3482,8 @@ enter to select · esc to cancel";
         for footer in [
             "  ? for shortcuts".to_owned(),
             "  ? for shortcuts · ← for agents".to_owned(),
+            agents.replace("← for agents · ↓ to manage", "← for a…"),
+            agents.replace("← for agents · ↓ to manage", "esc to …"),
             agents.to_owned(),
             format!("  {}", agents.replace('\n', "\n  ")),
             format!("{agents}\n◯ researcher  Lookup    3s · ↓ 728 tokens"),
@@ -3497,12 +3499,16 @@ enter to select · esc to cancel";
                 "{pane}"
             );
         }
+        let narrow = agents.replace("← for agents · ↓ to manage", "← for a…");
         for stale in [
+            format!("{prompt}\n{narrow}\n✻ Worked for 12s"),
+            format!("{prompt}\n{}", narrow.replace("● main", "● main\n")),
+            format!("{prompt}\n⏵ transcript…\n● main\n◯ general-purpose  Summarize    19s · ↓ 36.4k tokens"),
             format!("{prompt}\n  ? for shortcuts\n✻ Worked for 12s"),
             format!("{prompt}\n✻ Worked for 12s\n  ? for shortcuts"),
             format!("{prompt}\n  ? for shortcuts in the transcript"),
             format!("{prompt}\n  See ? for shortcuts"),
-            format!("❯ next task\n  ? for shortcuts"),
+            "❯ next task\n  ? for shortcuts".to_owned(),
             format!("{prompt}\n{agents}\n✻ Worked for 12s"),
             format!("❯ next task\n{agents}"),
             format!("{prompt}\n✻ Worked for 12s\n{agents}"),
