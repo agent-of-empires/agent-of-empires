@@ -3480,6 +3480,8 @@ enter to select · esc to cancel";
             "✻ Waiting for 1 background agent to finish\n · 1 message hidden (/focus to show)";
         let prompt = "──────\n❯ \n──────";
         for footer in [
+            "  ? for shortcuts".to_owned(),
+            "  ? for shortcuts · ← for agents".to_owned(),
             agents.to_owned(),
             format!("  {}", agents.replace('\n', "\n  ")),
             format!("{agents}\n◯ researcher  Lookup    3s · ↓ 728 tokens"),
@@ -3496,6 +3498,11 @@ enter to select · esc to cancel";
             );
         }
         for stale in [
+            format!("{prompt}\n  ? for shortcuts\n✻ Worked for 12s"),
+            format!("{prompt}\n✻ Worked for 12s\n  ? for shortcuts"),
+            format!("{prompt}\n  ? for shortcuts in the transcript"),
+            format!("{prompt}\n  See ? for shortcuts"),
+            format!("❯ next task\n  ? for shortcuts"),
             format!("{prompt}\n{agents}\n✻ Worked for 12s"),
             format!("❯ next task\n{agents}"),
             format!("{prompt}\n✻ Worked for 12s\n{agents}"),
