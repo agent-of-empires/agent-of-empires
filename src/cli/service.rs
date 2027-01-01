@@ -424,25 +424,28 @@ fn resolve_service(
     default_profile: &str,
 ) -> Result<ResolvedService> {
     let namespace = paths.namespace;
-    if let Some(record) = load_record(&paths.record_path(), backend, namespace)
-        .filter(|record| record.profile == profile)
-    {
-        return Ok(match classify_unit(backend, &record.unit_path)? {
-            UnitEntry::Absent => ResolvedService::Managed(InstalledIdentity {
-                name: record.name,
-                unit_path: record.unit_path,
-                file_exists: false,
-            }),
-            UnitEntry::Managed => ResolvedService::Managed(InstalledIdentity {
-                name: record.name,
-                unit_path: record.unit_path,
-                file_exists: true,
-            }),
-            UnitEntry::Unmanaged => ResolvedService::Unmanaged {
-                name: record.name,
-                unit_path: record.unit_path,
-            },
-        });
+    if let Some(record) = load_record(&paths.record_path(), backend, namespace) {
+        if record.profile == profile {
+            return Ok(match classify_unit(backend, &record.unit_path)? {
+                UnitEntry::Absent => ResolvedService::Managed(InstalledIdentity {
+                    name: record.name,
+                    unit_path: record.unit_path,
+                    file_exists: false,
+                }),
+                UnitEntry::Managed => ResolvedService::Managed(InstalledIdentity {
+                    name: record.name,
+                    unit_path: record.unit_path,
+                    file_exists: true,
+                }),
+                UnitEntry::Unmanaged => ResolvedService::Unmanaged {
+                    name: record.name,
+                    unit_path: record.unit_path,
+                },
+            });
+        } else {
+            // Record exists but for a different profile; reject before discovery.
+            return Ok(ResolvedService::None);
+        }
     }
 
     // Without a record, look only at names this profile could have been
