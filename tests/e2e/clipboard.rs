@@ -220,7 +220,7 @@ fn app_processes_input_and_exits_while_terminal_output_stays_stalled() {
                     nix::libc::tcflush(self.1, nix::libc::TCOFLUSH);
                     nix::libc::tcflow(self.1, nix::libc::TCOON);
                 }
-                let _ = self.0.wait();
+                _ = self.0.wait();
             }
         }
     }
