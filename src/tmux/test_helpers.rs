@@ -473,6 +473,31 @@ pub fn after_screen_captured(pane: &str) {
     }
 }
 
+static FAILED_INPUT_CAPTURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Fail only the input check, not readiness or the target pane's liveness checks.
+pub fn fail_input_captures(pane: &str) -> impl Drop {
+    struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut failed = FAILED_INPUT_CAPTURES.lock().unwrap();
+            if let Some(i) = failed.iter().position(|p| p == &self.0) {
+                failed.swap_remove(i);
+            }
+        }
+    }
+    FAILED_INPUT_CAPTURES.lock().unwrap().push(pane.to_owned());
+    Guard(pane.to_owned())
+}
+
+pub(crate) fn input_capture_fails(pane: &str) -> bool {
+    FAILED_INPUT_CAPTURES
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p == pane)
+}
+
 static FAILED_SCREEN_CAPTURES: std::sync::Mutex<Vec<(String, usize)>> =
     std::sync::Mutex::new(Vec::new());
 

@@ -192,7 +192,7 @@ reachable, because that forwarder serves plugin endpoints only.
 Every tool declares an `outputSchema` and returns `structuredContent`. A refusal is a
 tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
-`waiting` (a terminal pane shows a dialog, or a plugin-owned Session's visible rows could not be read), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `sandbox_required`, `sandbox_config_unreadable` (the global `config.toml` cannot be read, so a host session's agent isn't started for a message), `out_of_scope` (a scoped credential reached beyond its access level) or
+`waiting` (a terminal pane shows a dialog, or a plugin-owned Session's visible rows could not be read), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `input_line_unreadable` (the rule-backed input box could not be read), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `sandbox_required`, `sandbox_config_unreadable` (the global `config.toml` cannot be read, so a host session's agent isn't started for a message), `out_of_scope` (a scoped credential reached beyond its access level) or
 `hooks_need_trust`, and a `message`.
 An omitted `sandbox` follows the project's own setting, then
 `sandbox.enabled_by_default`, when a container runtime is available. While
@@ -1814,6 +1814,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | `409` | `{"error": "restored_shell_collision", "message": "..."}` | Automatic recovery could not safely free the managed tmux name. No input was sent. |
 | `409` | `{"error": "session_transient", "status": "..."}` | Session is mid-lifecycle and cannot accept input yet |
 | `409` | `{"error": "input_line_busy", "message": "..."}` | Claude Code's or Antigravity CLI's input box held text a person typed and had not sent for the whole 3 s wait, so nothing was typed. See below. |
+| `409` | `{"error": "input_line_unreadable", "message": "..."}` | The agent has an input-line rule but AoE could not read its input box, so nothing was typed. Retry once it can be read. |
 | `409` | `{"error": "agent_blocked", "message": "..."}` | The agent's plugin integration declares a blocked marker and its screen matched one, so nothing was typed. Answer the dialog in the terminal, then send the prompt. |
 | `409` | `{"error": "agent_folder_not_trusted" \| "agent_folder_trust_refused" \| "agent_bypass_not_accepted", "message": "..."}` | Claude Code is asking whether to trust the folder or to accept Bypass Permissions mode, so nothing was typed. Answer it in the terminal, then send the prompt. |
 | `409` | `{"error": "session_archived" \| "session_trashed", "message": "..."}` | Session is archived or trashed, even with a live pane or `revive: false`; unarchive or restore it first. `/start`, `/ensure`, `/container-terminal` and structured-view prompts refuse the same way. |
@@ -1832,7 +1833,11 @@ While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creatin
 
 A message typed after a person's unsent text would merge with it and be
 submitted together, so the send first waits up to 3 seconds for Claude Code's
-or Antigravity CLI's input box to clear, then refuses with `input_line_busy`. A box showing only
+or Antigravity CLI's input box to clear, then refuses with `input_line_busy`. If a declared
+input-line rule cannot read the box, the send refuses with `input_line_unreadable` unless a
+readable empty box is established within the wait. A recognized dialog on any
+readable capture still refuses immediately; an agent without an input-line rule
+and with a dialog check still refuses an unreadable screen. A box showing only
 Claude Code's dimmed suggestion counts as empty, including when the cursor
 highlights its first letter. Typing replaces the suggestion,
 so even one typed character is a draft. Other agents, text in a

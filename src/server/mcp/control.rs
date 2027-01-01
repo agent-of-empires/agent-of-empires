@@ -39,6 +39,7 @@ type PromptOutcome = (bool, PromptDelivery, Option<String>, Option<&'static str>
 
 /// The code for a terminal pane whose input box holds a person's draft.
 const INPUT_LINE_BUSY: &str = "input_line_busy";
+const INPUT_LINE_UNREADABLE: &str = "input_line_unreadable";
 
 /// The code for a terminal pane whose agent is showing a dialog of its own.
 const AGENT_BLOCKED: &str = "agent_blocked";
@@ -907,6 +908,11 @@ impl McpServer {
                 )),
                 None,
             ),
+            PaneReadiness::InputUnreadable => (
+                false, PromptDelivery::NotReady,
+                Some(crate::tmux::InputLine::UNREADABLE_MESSAGE.to_string()),
+                Some(INPUT_LINE_UNREADABLE),
+            ),
             PaneReadiness::Drafted => (
                 false,
                 PromptDelivery::NotReady,
@@ -954,6 +960,7 @@ impl McpServer {
                     other => {
                         let code = match other {
                             SendKeysError::InputLineBusy => Some(INPUT_LINE_BUSY),
+                            SendKeysError::InputLineUnreadable => Some(INPUT_LINE_UNREADABLE),
                             SendKeysError::AgentBlocked => Some(AGENT_BLOCKED),
                             SendKeysError::FirstRunDialog(blocker) => Some(blocker.code().as_str()),
                             _ => None,
@@ -1000,6 +1007,7 @@ impl McpServer {
             .await
             .unwrap_or((PaneReadiness::Unreadable, None));
         match readiness {
+            PaneReadiness::InputUnreadable => Err(Box::new(tool_error(INPUT_LINE_UNREADABLE, crate::tmux::InputLine::UNREADABLE_MESSAGE))),
             PaneReadiness::Drafted => Err(Box::new(tool_error(
                 INPUT_LINE_BUSY,
                 crate::tmux::InputLine::BUSY_MESSAGE,
@@ -1108,6 +1116,8 @@ enum PaneReadiness {
     DeclaredBlock,
     /// The input box holds text a person typed and has not sent.
     Drafted,
+    /// A declared input-line rule could not read the box.
+    InputUnreadable,
     /// Neither yet: still starting, working, idle by a rule that does not see the prompt box, or
     /// the pane could not be captured.
     NotYet,
@@ -1141,7 +1151,10 @@ async fn wait_for_input_prompt(
         let checked = tokio::task::spawn_blocking(move || pane_readiness(&instance))
             .await
             .unwrap_or((PaneReadiness::NotYet, None));
-        let settled = !matches!(checked.0, PaneReadiness::NotYet | PaneReadiness::Unreadable);
+        let settled = !matches!(
+            checked.0,
+            PaneReadiness::NotYet | PaneReadiness::Unreadable | PaneReadiness::InputUnreadable
+        );
         if settled || tokio::time::Instant::now() >= deadline {
             return checked;
         }
@@ -1209,6 +1222,9 @@ fn readiness_without_detector(
     if declared_block {
         return PaneReadiness::DeclaredBlock;
     }
+    if input_line == crate::tmux::InputLine::Unreadable {
+        return PaneReadiness::InputUnreadable;
+    }
     let matched_waiting_rule = screen.and_then(|screen| {
         let rules_tool = crate::tmux::status_rules::detection_tool(
             &instance.source_profile,
@@ -1247,6 +1263,7 @@ fn refuses_send(readiness: PaneReadiness) -> bool {
             | PaneReadiness::DeclaredBlock
             | PaneReadiness::Drafted
             | PaneReadiness::Unreadable
+            | PaneReadiness::InputUnreadable
     )
 }
 
@@ -1261,6 +1278,9 @@ fn readiness_of(
 ) -> PaneReadiness {
     if declared_block {
         return PaneReadiness::DeclaredBlock;
+    }
+    if input_line == crate::tmux::InputLine::Unreadable {
+        return PaneReadiness::InputUnreadable;
     }
     match detected {
         None => PaneReadiness::NoPromptRule,
@@ -1570,6 +1590,10 @@ async fn terminal_refusal(id: &str, error: SendKeysError) -> CallToolResult {
         SendKeysError::InputLineBusy => {
             tool_error(INPUT_LINE_BUSY, crate::tmux::InputLine::BUSY_MESSAGE)
         }
+        SendKeysError::InputLineUnreadable => tool_error(
+            INPUT_LINE_UNREADABLE,
+            crate::tmux::InputLine::UNREADABLE_MESSAGE,
+        ),
         SendKeysError::AgentBlocked => tool_error(
             AGENT_BLOCKED,
             "The agent is showing a dialog of its own; answer it in the terminal and send again.",
@@ -1879,7 +1903,7 @@ blocked_markers = ["reached the concurrent session limit"]
                 "claude",
                 2,
                 false,
-                PaneReadiness::Unreadable,
+                PaneReadiness::InputUnreadable,
             ),
             (
                 "no-rules-both-fail",
@@ -2048,6 +2072,18 @@ blocked_markers = ["reached the concurrent session limit"]
                 true,
             ),
             (Some((None, CAPTURE_FAILED_RULE)), Draft, Unreadable, true),
+            (
+                Some((None, CAPTURE_FAILED_RULE)),
+                crate::tmux::InputLine::Unreadable,
+                PaneReadiness::InputUnreadable,
+                true,
+            ),
+            (
+                None,
+                crate::tmux::InputLine::Unreadable,
+                PaneReadiness::InputUnreadable,
+                true,
+            ),
         ];
         for (detected, input_line, want, refused) in cases {
             assert_eq!(
@@ -2243,6 +2279,7 @@ blocked_markers = ["reached the concurrent session limit"]
             (SendKeysError::NotRunning, "not_running"),
             (SendKeysError::Ignored, "ignored"),
             (SendKeysError::InputLineBusy, "input_line_busy"),
+            (SendKeysError::InputLineUnreadable, "input_line_unreadable"),
             (SendKeysError::AgentBlocked, "agent_blocked"),
             (SendKeysError::Gone, "not_found"),
         ];

@@ -6197,6 +6197,8 @@ pub(crate) enum TerminalPromptBlocker {
     OmpUnreadable,
     /// A person's unsent text is in the input box.
     InputLineBusy,
+    /// The rule-backed input box could not be read.
+    InputLineUnreadable,
     /// The agent drew a dialog of its own over the input box; the declaration's
     /// `blocked_markers` name it.
     DeclaredBlock,
@@ -6250,6 +6252,7 @@ impl TerminalPromptBlocker {
             Self::AgentWaiting => ApiErrorCode::AgentWaiting,
             Self::OmpUnreadable => ApiErrorCode::AgentWaiting,
             Self::InputLineBusy => ApiErrorCode::InputLineBusy,
+            Self::InputLineUnreadable => ApiErrorCode::InputLineUnreadable,
             Self::DeclaredBlock => ApiErrorCode::AgentBlocked,
             Self::PaneUnreadable => ApiErrorCode::AgentBlocked,
         }
@@ -6286,6 +6289,7 @@ impl std::fmt::Display for TerminalPromptBlocker {
                 "The agent's input box holds text someone typed and has not sent, so the prompt \
                  was not typed. Send it yourself once the box is clear.",
             ),
+            Self::InputLineUnreadable => f.write_str(crate::tmux::InputLine::UNREADABLE_MESSAGE),
             Self::DeclaredBlock => f.write_str(
                 "The agent is showing a dialog of its own, so the prompt was not typed. Answer it \
                  in the terminal and send the task yourself once the input box is back.",
@@ -6462,6 +6466,9 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
             crate::tmux::InputLineWait::Cleared => {}
             crate::tmux::InputLineWait::Busy => {
                 return Err(TerminalPromptBlocker::InputLineBusy.into())
+            }
+            crate::tmux::InputLineWait::InputUnreadable => {
+                return Err(TerminalPromptBlocker::InputLineUnreadable.into())
             }
             crate::tmux::InputLineWait::Blocked(blocker) => return Err(blocker.into()),
             crate::tmux::InputLineWait::Unreadable => {
@@ -9746,8 +9753,9 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
 
     /// A draft blocks until a read of an empty box completes within the budget. An unreadable
     /// pane after a draft, a box cleared once the budget is spent, or an empty read that
-    /// completes after it, still refuses. A first read that is empty or can't tell, or an agent
-    /// with no input-line rule, passes without waiting.
+    /// completes after it, still refuses. A rule-backed capture failure refuses unless a later
+    /// readable empty box clears; a successful but unclassified read or an agent without a rule
+    /// still passes on the first read.
     #[test]
     #[serial_test::serial]
     fn a_seen_draft_blocks_until_a_clear_read_within_the_budget() {
@@ -9778,7 +9786,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                 let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
             }
         }
-        use crate::tmux::InputLineWait::{Busy, Cleared, Unreadable};
+        use crate::tmux::InputLineWait::{Busy, Cleared, InputUnreadable};
         for (name, tool, budget_ms, then, dialog_checks, want) in [
             (
                 "capture-fails-after-draft",
@@ -9794,7 +9802,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                 3_000,
                 Then::KillOnDraft,
                 true,
-                Unreadable,
+                Busy,
             ),
             (
                 "cleared-after-deadline",
@@ -9822,12 +9830,20 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
             ),
             ("no-rule", "opencode", 3_000, Then::Leave, false, Cleared),
             (
+                "no-rule-unreadable-pane",
+                "opencode",
+                0,
+                Then::KillFirst,
+                false,
+                Cleared,
+            ),
+            (
                 "unknown-first",
                 "claude",
                 3_000,
                 Then::KillFirst,
                 false,
-                Cleared,
+                InputUnreadable,
             ),
             (
                 "initial-empty",
@@ -9843,7 +9859,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                 0,
                 Then::KillFirst,
                 false,
-                Cleared,
+                InputUnreadable,
             ),
             (
                 "initial-unknown-with-checks",
@@ -9851,7 +9867,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                 0,
                 Then::KillFirst,
                 true,
-                Unreadable,
+                InputUnreadable,
             ),
             // A zero budget still reads once, so a draft refuses rather than reading as unknown.
             ("zero-budget-draft", "claude", 0, Then::Leave, false, Busy),
@@ -9938,8 +9954,19 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                 }
             }
             // A first read loads the detection manifest; the budget measures only the wait.
-            let _ =
+            let initial =
                 inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
+            if matches!(then, Then::KillFirst) {
+                assert_eq!(
+                    initial,
+                    if tool == "claude" {
+                        crate::tmux::InputLine::Unreadable
+                    } else {
+                        crate::tmux::InputLine::Unknown
+                    },
+                    "{name}: direct read"
+                );
+            }
             let blocked = dialog_checks.then_some(|_: &str| None::<()>);
             let got = inst.wait_for_input_line_unless(
                 &session,
