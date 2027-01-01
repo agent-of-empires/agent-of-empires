@@ -71,6 +71,10 @@ pub struct ResolvedAcpAgent {
     /// `crate::acp::agent_profiles::resolve_session` for when its execution fields apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_profile: Option<aoe_plugin_api::agent_integration::AgentProfileDeclaration>,
+    /// The plugin revision this row was read under, so a replaced proxy at the same path
+    /// makes another row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_revision: Option<String>,
     /// The adapter supports ACP `session/fork`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structured_fork: bool,
@@ -124,6 +128,7 @@ impl ResolvedAcpAgent {
             proxy: None,
             unavailable: None,
             declared_profile: None,
+            approved_revision: None,
             structured_fork,
             transcript_shared_with_cli: paired_tool == Some("claude"),
         }
@@ -134,17 +139,14 @@ impl ResolvedAcpAgent {
     pub(super) fn refusing(
         mut bundled: ResolvedAcpAgent,
         plugin_id: &str,
-        error: &str,
+        reason: String,
     ) -> ResolvedAcpAgent {
         bundled.source = AcpAgentSource::Plugin {
             plugin_id: plugin_id.to_string(),
         };
         bundled.provenance = Provenance::Unverified;
         bundled.failure_policy = ProxyFailurePolicy::Refuse;
-        bundled.unavailable = Some(format!(
-            "plugin `{plugin_id}` takes over `{}` and cannot launch ({error})",
-            bundled.id
-        ));
+        bundled.unavailable = Some(reason);
         bundled
     }
 
@@ -235,6 +237,7 @@ impl ResolvedAcpAgent {
             }),
             unavailable: None,
             declared_profile: None,
+            approved_revision: None,
             structured_fork: false,
             transcript_shared_with_cli: acp.transcript_shared_with_cli.unwrap_or(false),
         })
@@ -294,6 +297,12 @@ impl ResolvedAcpAgent {
     }
 }
 
+/// The binary a declared adapter runs: its package's name without the scope.
+pub(crate) fn adapter_binary(upstream_package: &str) -> &str {
+    let package = upstream_package.trim();
+    package.rsplit('/').next().unwrap_or(package)
+}
+
 /// The adapter a proxy wraps: the declared upstream package's binary (its unscoped name, a
 /// bare command the usual lookup resolves), else the built-in adapter being taken over, else
 /// a command named like the tool. Declared `adapter_args` replace that command's arguments.
@@ -303,13 +312,10 @@ fn adapter_argv(
     bundled: Option<&AgentSpec>,
 ) -> (String, Vec<String>) {
     let (command, args) = match (&acp.adapter, bundled) {
-        (Some(adapter), _) => {
-            let package = adapter.upstream_package.trim();
-            (
-                package.rsplit('/').next().unwrap_or(package).to_string(),
-                Vec::new(),
-            )
-        }
+        (Some(adapter), _) => (
+            adapter_binary(&adapter.upstream_package).to_string(),
+            Vec::new(),
+        ),
         (None, Some(spec)) => (spec.command.clone(), spec.args.clone()),
         (None, None) => (tool.to_string(), Vec::new()),
     };

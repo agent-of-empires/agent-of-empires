@@ -2798,6 +2798,9 @@ export interface AgentInstallInfo {
   display_name: string;
   install_command: string | null;
   npm_installable: boolean;
+  /** Full sentences on why AoE won't install the connector (a refused plugin, a command override), and what to do;
+   *  null when it will. */
+  install_refused: string | null;
   /** Whether `install-agent` would accept a request now. */
   install_allowed: boolean;
   /** Why it wouldn't: read-only and CityHall dashboards also can't respawn. */
@@ -2811,12 +2814,19 @@ export interface AgentInstallInfo {
     | "prebuilt"
     | null;
   sandboxed: boolean;
-  /** `<runtime> exec <container> npm install -g <pkg>` for a sandboxed npm adapter. */
+  /** Runs the `install-agent` install of a sandboxed npm adapter by hand, where the Daemon runs. */
   container_install_command: string | null;
   /** How AoE supplies this Session's pinned adapter, whatever this dashboard may do; null for others. */
   managed_by: "managed" | "auto_install_off" | "prebuilt" | null;
   /** How to install AoE's copy of a pinned adapter while automatic installs are off. */
   doctor_command: string | null;
+}
+
+/** Whether a sandboxed Session runs a plugin's own connector, which no Sandbox image has. The Daemon sends core's
+ *  `install_command` for every connector the image does have. A refused install counts too. */
+export function runsPluginConnector(info: AgentInstallInfo | null): boolean {
+  if (!info?.sandboxed) return false;
+  return info.install_refused !== null || (info.container_install_command !== null && info.install_command === null);
 }
 
 export function fetchAgentInstallInfo(sessionId: string): Promise<AgentInstallInfo | null> {

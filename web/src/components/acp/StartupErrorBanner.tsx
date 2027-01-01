@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { useRespawnSession } from "../../hooks/useRespawnSession";
-import { fetchAgentInstallInfo, type AgentInstallInfo } from "../../lib/api";
+import { fetchAgentInstallInfo, runsPluginConnector, type AgentInstallInfo } from "../../lib/api";
 import type { AgentProfile } from "../../lib/agentProfile";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { writeClipboard } from "../../lib/clipboard";
@@ -24,13 +24,12 @@ const RETRY = (
 
 // Matches STOP_FENCE_MESSAGE in src/server/acp_reconciler/mod.rs
 const STOP_FENCE = /\(aoe acp stop\)/;
-// Matches the context in src/server/acp_sandbox.rs. What follows is the runtime's text, which can say "login".
-const SANDBOX_START = /ensuring sandbox container/;
+// Older events may lack AuthRequired. Match the diagnostic, not words in agent names or paths.
+const LEGACY_AUTH_REQUIRED = /^(?:(?:acp|agent) connection failed:\s*)?authentication required\b/i;
 
 /** The Daemon's repair line; a cause stored before it carried one names core's copy. */
 const repairCommand = (adapter: string, repair?: string) => repair ?? `aoe acp doctor --fix --adapter @aoe:${adapter}`;
 
-/** Copy for the failures a reinstall won't fix, keyed off the message text. */
 /** The fix for each `adapter_unavailable` reason; none of them is an npm install. */
 function unavailableRemediation(
   adapter: string,
@@ -128,7 +127,7 @@ function specificRemediation(
       </>
     );
   }
-  if (signedOut || (!SANDBOX_START.test(message) && /authentic|login|api[_ -]?key/i.test(message))) {
+  if (signedOut || LEGACY_AUTH_REQUIRED.test(message)) {
     const steps = signInSteps(sandboxed === undefined ? null : profile.sign_in, name, sandboxed === true);
     // Retry respawns the Agent, which reads a new sign-in.
     return (
@@ -209,7 +208,10 @@ function specificRemediation(
 /** The Agent named in a spawn failure ("Failed to start structured view agent \"x\""). */
 const AGENT_IN_MESSAGE = /structured view agent "([^"]+)"/;
 /** The Daemon's missing-adapter error, which names its cause. */
-const ADAPTER_NOT_FOUND = /binary `[^`]+` not found/;
+const ADAPTER_NOT_FOUND = /^(?:[^\n]*? \()?binary `[^`\n]+` not found\b/;
+// `missing_binary_message` adds a catalogue command based on the executable name alone.
+// Keep that older advice in Details; only current install-info may offer an install in the summary.
+const SAVED_INSTALL_HINT = /(\(binary `[^`\n]+` not found [^\n]*?\))\. Install with: [^\n]*/;
 /** Wrappers `AcpError` puts before the cause itself. */
 const CLIENT_ERROR_PREFIX = /^(?:acp client error:\s*)?(?:agent spawn failed:\s*)?/;
 
@@ -261,8 +263,15 @@ export function StartupErrorBanner({
   const loginUnsupported = cause?.kind === "sandbox_login_unsupported";
   const loginCase = loginRequired || loginUnsupported;
   const unreadableConfig = cause?.kind === "sandbox_config_unreadable";
-  const [info, setInfo] = useState<AgentInstallInfo | null>(null);
   const [infoRequest, setInfoRequest] = useState(0);
+  // Invalidate at render time: an effect clearing old info would still leave one render with stale commands.
+  const read = useMemo(
+    () => ({ sessionId, tool, message, restartEpoch, infoRequest }),
+    [sessionId, tool, message, restartEpoch, infoRequest],
+  );
+  const [answer, setAnswer] = useState<{ read: typeof read; info: AgentInstallInfo | null } | null>(null);
+  const currentAnswer = answer?.read === read ? answer : null;
+  const info = currentAnswer?.info ?? null;
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
   // A Worker still present would refuse a spawn, so Retry replaces it instead.
@@ -279,33 +288,37 @@ export function StartupErrorBanner({
 
   useEffect(() => {
     let alive = true;
-    void fetchAgentInstallInfo(sessionId).then((next) => {
-      if (alive && next) setInfo(next);
+    void fetchAgentInstallInfo(read.sessionId).then((next) => {
+      if (alive) setAnswer({ read, info: next });
     });
     return () => {
       alive = false;
     };
-  }, [sessionId, infoRequest]);
+  }, [read]);
 
   const knownName = info?.display_name ?? AGENT_IN_MESSAGE.exec(message)?.[1];
   const name = knownName ?? "the Agent";
   const nameStart = knownName ?? "The Agent";
   const retryHere = !recoveryLineOwnsRetry;
   const retryAfter = retryHere ? ", then Retry" : "";
-  // aoe installs a pinned adapter itself, so these causes name the fix instead of an npm install.
+  const errorLine = startupErrorCause(message);
+  const errorText = errorLine.replace(CLIENT_ERROR_PREFIX, "").replace(SAVED_INSTALL_HINT, "$1");
+  const firstLine = errorText.split("\n")[0]!;
+  const refused = info?.install_refused ?? null;
+  // aoe installs a pinned adapter itself. A current install refusal supersedes a saved adapter repair.
   const pinned =
     cause?.kind === "agent_cli_missing" ? (
       <>
         {cause.agent} isn't installed where the Daemon runs. Its connector drives the {cause.agent} CLI, so install it
         there{retryAfter}.
       </>
-    ) : cause?.kind === "adapter_setup_failed" ? (
+    ) : !refused && cause?.kind === "adapter_setup_failed" ? (
       <>
         AoE couldn't install its copy of <Code>{cause.adapter}</Code>.{" "}
         {retryHere ? "Retry; if it fails again, run" : "Run"} <Code>{repairCommand(cause.adapter, cause.repair)}</Code>{" "}
         where the Daemon runs.
       </>
-    ) : cause?.kind === "adapter_unavailable" ? (
+    ) : !refused && cause?.kind === "adapter_unavailable" ? (
       unavailableRemediation(cause.adapter, cause.reason, retryAfter, cause.repair)
     ) : cause?.kind === "sandbox_config_unreadable" ? (
       unreadableConfigRemediation(cause.path, retryAfter, cause.repair)
@@ -316,16 +329,22 @@ export function StartupErrorBanner({
     ? null
     : (pinned ??
       (launchRefused ? message : null) ??
-      specificRemediation(
-        message,
-        profile,
-        name,
-        info ? info.sandboxed === true : undefined,
-        cause?.kind === "auth_required",
-        retryHere,
-      ));
-  const notFound = ADAPTER_NOT_FOUND.test(message);
-  const canInstall = retryHere && !loginCase && !specific && info?.install_allowed === true && info.npm_installable;
+      (refused && cause?.kind !== "auth_required"
+        ? null
+        : specificRemediation(
+            errorText,
+            profile,
+            name,
+            info ? info.sandboxed === true : undefined,
+            cause?.kind === "auth_required",
+            retryHere,
+          )));
+  const showRefusal = !loginCase && !specific && refused !== null;
+  // This comparison only deduplicates displayed text. Install policy comes from install-info, not the message.
+  const refusalInError = refused !== null && errorText.includes(refused);
+  const notFound = !showRefusal && ADAPTER_NOT_FOUND.test(errorText);
+  const canInstall =
+    retryHere && !loginCase && !specific && !refused && info?.install_allowed === true && info.npm_installable;
   const busy = retryState === "retrying" || install.state === "installing";
 
   const retry = async () => {
@@ -370,8 +389,6 @@ export function StartupErrorBanner({
         ]
       : [];
 
-  const errorLine = startupErrorCause(message);
-  const firstLine = errorLine.split("\n")[0]!.replace(CLIENT_ERROR_PREFIX, "");
   const changed =
     retriedError === null || unreadableConfig
       ? null
@@ -379,9 +396,11 @@ export function StartupErrorBanner({
         ? "Same error as before."
         : launchRefused
           ? null
-          : `It failed differently this time: ${firstLine}`;
-  // The changed line already shows a new error.
-  const showsError = Boolean(firstLine) && !changed?.endsWith(`: ${firstLine}`);
+          : showRefusal || errorText !== firstLine
+            ? "It failed differently this time."
+            : `It failed differently this time: ${firstLine}`;
+  // Show the error once in the summary, even if it is also the current refusal.
+  const showsError = Boolean(errorText) && !refusalInError && !changed?.endsWith(`: ${firstLine}`);
   const copy = async () => {
     if (await writeClipboard(message)) setCopied(message);
   };
@@ -415,30 +434,45 @@ export function StartupErrorBanner({
         <div className="mt-1 text-meta text-text-secondary">
           {loginCase ? (
             <pre className="whitespace-pre-wrap font-sans">{message}</pre>
+          ) : specific ? (
+            specific
+          ) : notFound ? (
+            <>{nameStart}'s connector wasn't found.</>
           ) : (
-            (specific ??
-            (notFound ? (
-              <>{nameStart}'s connector isn't installed where the Daemon runs.</>
-            ) : (
-              <>
-                The connector, the program that links AoE to {name}, didn't start
-                {showsError ? ":" : "."}
-                {showsError && (
-                  <pre
-                    data-testid="startup-error-banner-cause"
-                    className="mt-1 whitespace-pre-wrap wrap-anywhere rounded-md bg-surface-950 p-2 font-mono text-xs md:text-meta"
-                  >
-                    {firstLine}
-                  </pre>
-                )}
-              </>
-            )))
+            <>
+              The connector, the program that links AoE to {name}, didn't start
+              {showsError ? ":" : "."}
+            </>
+          )}
+          {!loginCase && !specific && showsError && (
+            <pre
+              data-testid="startup-error-banner-cause"
+              className="mt-1 whitespace-pre-wrap wrap-anywhere rounded-md bg-surface-950 p-2 font-mono text-xs md:text-meta"
+            >
+              {errorText}
+            </pre>
+          )}
+          {showRefusal && (
+            <p className="mt-2 whitespace-pre-wrap wrap-anywhere" data-testid="startup-error-banner-refused">
+              {refusalInError ? errorText : refused}
+              {retryHere ? " Then Retry." : ""}
+            </p>
           )}
         </div>
       </div>
-      {!loginCase && !specific && !canInstall && (
-        <InstallSteps info={info} notFound={notFound} retryAfter={retryAfter} />
-      )}
+      {!loginCase &&
+        !specific &&
+        !showRefusal &&
+        !canInstall &&
+        (info ? (
+          <InstallSteps info={info} retryAfter={retryAfter} />
+        ) : (
+          <p className="mt-2 text-meta text-text-secondary" data-testid="startup-error-banner-install-info">
+            {currentAnswer
+              ? "AoE couldn't check how this connector is installed."
+              : "Checking how this connector is installed…"}
+          </p>
+        ))}
       {(retryHere || loginRequired) && (
         <RecoveryActionRow
           primary={loginRequired ? loginAction : canInstall ? installAction : retryAction}
@@ -491,34 +525,29 @@ export function StartupErrorBanner({
 }
 
 /** What to run where, for an adapter the dashboard can't install itself. */
-function InstallSteps({
-  info,
-  notFound,
-  retryAfter,
-}: {
-  info: AgentInstallInfo | null;
-  notFound: boolean;
-  retryAfter: string;
-}) {
-  if (!info?.install_command) {
-    return (
+function InstallSteps({ info, retryAfter }: { info: AgentInstallInfo; retryAfter: string }) {
+  const command = info.container_install_command ?? info.install_command;
+  if (!command) {
+    return info.doctor_command ? (
       <p className="mt-2 text-meta text-text-secondary">
-        {notFound ? "Run" : "If the connector is missing or out of date, run"} <Code>aoe acp doctor --fix</Code> where
-        the Daemon runs{retryAfter}.
+        Run <Code>{info.doctor_command}</Code> where the Daemon runs{retryAfter}.
       </p>
-    );
+    ) : null;
   }
-  const hint = splitInstallHint(info.install_command);
+  const hint = splitInstallHint(command);
   if (info.sandboxed) {
     return (
       <div className="mt-2 text-meta text-text-secondary" data-testid="startup-error-banner-sandbox-note">
         <p>The connector lives inside the sandbox container, so installing it on the host won't reach it.</p>
-        <p className="mt-2">Run this inside the container{retryAfter}:</p>
+        <p className="mt-2">
+          Run this {info.container_install_command ? "where the Daemon runs" : "inside the container"}
+          {retryAfter}:
+        </p>
         <CommandBlock {...hint} testId="startup-error-banner-command" />
         <p className="mt-2">
-          This updates the running container only. To keep new Sessions from hitting this, refresh the Sandbox image.
-          When a newer image is published and update checks are on, the dashboard's "Sandbox image update available"
-          banner offers Update now to pull it, or shows the command to run.
+          This updates the running container only.
+          {!runsPluginConnector(info) &&
+            ' To keep new Sessions from hitting this, refresh the Sandbox image. When a newer image is published and update checks are on, the dashboard\'s "Sandbox image update available" banner offers Update now to pull it, or shows the command to run.'}
         </p>
       </div>
     );

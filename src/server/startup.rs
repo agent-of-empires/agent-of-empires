@@ -609,7 +609,9 @@ pub(crate) async fn start_server(
     raise_fd_limit();
 
     if !read_only {
-        if let Err(error) = crate::plugin::install::recover_stale_publication() {
+        let recovered =
+            tokio::task::spawn_blocking(crate::plugin::install::recover_stale_publication).await;
+        if let Err(error) = recovered.map_err(anyhow::Error::from).flatten() {
             tracing::warn!(target: "plugin.install", %error, "plugin publication recovery is fenced");
         }
     }
@@ -1567,6 +1569,23 @@ pub(crate) async fn start_server(
             .spawn("server.sandbox_login_sweep", async move {
                 super::sandbox_login::log_login_status(profile).await;
                 super::sandbox_login::sweep_stale_login_helpers(scopes).await;
+            });
+    }
+    if !state.read_only {
+        state
+            .runtime
+            .work
+            .spawn("server.plugin_adapter_sweep", async {
+                let swept = tokio::task::spawn_blocking(|| match crate::session::get_app_dir() {
+                    Ok(app_dir) => crate::acp::adapters::sweep_orphaned_plugin_adapters(&app_dir),
+                    Err(error) => {
+                        tracing::warn!(target: "acp.adapters", %error, "plugin adapter sweep skipped")
+                    }
+                })
+                .await;
+                if let Err(error) = swept {
+                    tracing::error!(target: "acp.adapters", %error, "plugin adapter sweep failed");
+                }
             });
     }
     callback::spawn_consumer(state.clone()).await;

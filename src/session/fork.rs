@@ -924,16 +924,16 @@ mod tests {
             assert_eq!(reason.is_none(), forks, "{tool} {extra}: {reason:?}");
         }
         // An id that differs from its tool: the sandbox is mounted for the tool.
-        let rename = |registry: crate::acp::AgentRegistry, from: &str, to: &str| {
-            let agents = registry.agents.into_values().map(|mut row| {
+        let rename = |mut registry: crate::acp::AgentRegistry, from: &str, to: &str| {
+            let agents = std::mem::take(&mut registry.agents);
+            let agents = agents.into_values().map(|mut row| {
                 if row.id == from {
                     row.id = to.into();
                 }
                 (row.id.clone(), row)
             });
-            crate::acp::AgentRegistry {
-                agents: agents.collect(),
-            }
+            registry.agents = agents.collect();
+            registry
         };
         for (tool, extra, forks) in [
             ("claude", "", true),

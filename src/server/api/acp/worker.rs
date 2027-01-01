@@ -1762,11 +1762,8 @@ async fn validate_restart_agent(
         .agent_is_valid_switch_target(agent, &instance.source_profile, instance.repo_config_path())
         .await
     {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("unknown structured view agent: {agent}"),
-        )
-            .into_response());
+        let unknown = format!("unknown structured view agent: {agent}");
+        return Err(no_agent_response(state, instance, agent, unknown).await);
     }
     if !super::super::agent_policy().await.allows(agent) {
         return Err(restart_supervisor_error_response(
@@ -2151,11 +2148,8 @@ async fn check_switch_target(
         )
         .await
     {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("unknown structured view agent: {target}"),
-        )
-            .into_response());
+        let unknown = format!("unknown structured view agent: {target}");
+        return Err(no_agent_response(state, instance, target, unknown).await);
     }
     if !super::super::agent_policy().await.allows(target) {
         return Err((

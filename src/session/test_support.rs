@@ -728,6 +728,12 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
     let takeover_policy = parsed
         .as_ref()
         .and_then(crate::plugin::agent_integration::fixture_takeover_policy);
+    let adapter_digests = parsed
+        .as_ref()
+        .map(|parsed| {
+            crate::plugin::agent_integration::adapter_digests(&dir, &parsed.agent_integrations)
+        })
+        .unwrap_or_default();
     let (capabilities, run_files) = parsed
         .map(|parsed| {
             let capabilities = parsed.capabilities.iter();
@@ -752,7 +758,7 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
                     env_policy: None,
                     run_files,
                     takeover_policy,
-                    adapter_digests: Default::default(),
+                    adapter_digests,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..crate::session::PluginConfig::default()

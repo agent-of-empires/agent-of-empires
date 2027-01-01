@@ -1038,8 +1038,9 @@ impl SettingsView {
                 });
                 // Cooperating writers always take plugin exclusion before config.
                 // Busy refusal leaves the staged view and baseline untouched.
-                let _operation = if plugin_edits {
-                    Some(crate::plugin::install::begin_operation()?)
+                let _locks = if plugin_edits {
+                    let operation = crate::plugin::install::begin_operation()?;
+                    Some((operation, crate::plugin::install::hold_toggle()?))
                 } else {
                     None
                 };
@@ -1067,7 +1068,7 @@ impl SettingsView {
                     *c = merged;
                     Ok(c.clone())
                 })??;
-                drop(_operation);
+                drop(_locks);
                 // `app_state` lives in state.toml now (not persisted by
                 // `update_config`); only write it when this save actually
                 // flipped it, so an already-true flag on disk is never

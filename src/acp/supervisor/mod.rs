@@ -14,7 +14,7 @@ pub mod test_support;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::acp_client::{AcpClient, AcpError, SpawnConfig};
+use super::agent_registry::AgentSpec;
 pub use super::runner_lifecycle::ResumeKind;
 use super::runner_lifecycle::{
     Lease, LifecycleTable, ProcessControl, RunnerIdentity, StopTerminal, SystemProcessControl,
@@ -276,6 +277,9 @@ pub enum SupervisorError {
     AgentNotAllowed(String),
     #[error("{0}")]
     InvalidAgentCommand(String),
+    /// The plugin that owns the agent refuses it; the text says why and what to do.
+    #[error("{0}")]
+    AgentUnavailable(String),
     #[error("session {0:?} already has a running structured view worker")]
     AlreadyRunning(String),
     #[error("session {0:?} has a restart in progress")]
@@ -319,6 +323,16 @@ pub enum SupervisorError {
 impl SupervisorError {
     pub fn is_registry_busy(&self) -> bool {
         matches!(self, Self::RegistryBusy | Self::Acp(AcpError::RegistryBusy))
+    }
+}
+
+impl From<crate::acp::agent_registry::SpecError> for SupervisorError {
+    fn from(error: crate::acp::agent_registry::SpecError) -> Self {
+        use crate::acp::agent_registry::SpecError;
+        match error {
+            SpecError::InvalidCommand(reason) => Self::InvalidAgentCommand(reason),
+            SpecError::Unavailable(reason) => Self::AgentUnavailable(reason),
+        }
     }
 }
 
@@ -434,6 +448,106 @@ pub struct NativeObservationBusy;
 pub type InstallationRecoveryObserver =
     Box<dyn FnOnce(&Lease, &Arc<AcpClient>, tokio::time::Instant) + Send>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepairEvidence {
+    Compatibility,
+    ProxyOnly,
+    MissingConnector,
+    NeutralFallback,
+}
+
+/// The repair evidence left by a failed launch.
+struct IncompatibleAdapter {
+    agent: String,
+    spec: AgentSpec,
+    /// A neutral boot ran it in place of the plugin's.
+    fallback: bool,
+    evidence: RepairEvidence,
+    command_override: Option<AgentCommandOverride>,
+    /// The plugin row the launch ran under, so an update since ends the fallback.
+    row: Option<Box<crate::acp::resolved_agent::ResolvedAcpAgent>>,
+}
+
+impl IncompatibleAdapter {
+    fn spec_for(
+        &self,
+        agent: &str,
+        row: Option<&crate::acp::resolved_agent::ResolvedAcpAgent>,
+    ) -> Option<&AgentSpec> {
+        (self.evidence != RepairEvidence::ProxyOnly && self.matches_row(agent, row))
+            .then_some(&self.spec)
+    }
+
+    fn matches_row(
+        &self,
+        agent: &str,
+        row: Option<&crate::acp::resolved_agent::ResolvedAcpAgent>,
+    ) -> bool {
+        self.agent == agent && self.row.as_deref() == row
+    }
+
+    fn matches_override(&self, current: Option<&AgentCommandOverride>) -> bool {
+        match (self.command_override.as_ref(), current) {
+            (Some(recorded), Some(current)) => {
+                recorded.logical_tool == current.logical_tool && recorded.command == current.command
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn record_launch_failure(
+        adapters: &std::sync::Mutex<HashMap<String, Self>>,
+        session_id: &str,
+        config: &SpawnConfig,
+        error: &AcpError,
+    ) {
+        use crate::acp::state::StartupErrorDetail;
+
+        let evidence = match error {
+            AcpError::IncompatibleAgent(error) => Some(
+                if matches!(error.detail, StartupErrorDetail::InvalidProxyHello { .. }) {
+                    RepairEvidence::ProxyOnly
+                } else {
+                    RepairEvidence::Compatibility
+                },
+            ),
+            AcpError::ConnectorMissing(_) => Some(RepairEvidence::MissingConnector),
+            _ => None,
+        };
+        Self::record(adapters, session_id, config, evidence);
+    }
+
+    /// An unrelated failure preserves an ordinary compatibility rejection's target only.
+    fn record(
+        adapters: &std::sync::Mutex<HashMap<String, Self>>,
+        session_id: &str,
+        config: &SpawnConfig,
+        evidence: Option<RepairEvidence>,
+    ) {
+        let fallback = config.degraded.is_some() && config.spec.plugin_adapter.is_none();
+        let mut adapters = lock_recover(adapters);
+        if let Some(evidence) = evidence.or(fallback.then_some(RepairEvidence::NeutralFallback)) {
+            adapters.insert(
+                session_id.to_string(),
+                Self {
+                    agent: config.agent_key.clone(),
+                    spec: config.spec.clone(),
+                    fallback,
+                    evidence,
+                    command_override: config.command_override.clone(),
+                    row: config.admitted.clone(),
+                },
+            );
+        } else if adapters
+            .get(session_id)
+            .is_some_and(|prior| prior.fallback || prior.evidence != RepairEvidence::Compatibility)
+        {
+            adapters.remove(session_id);
+        }
+    }
+}
+
 pub struct Supervisor<S: BroadcastSink> {
     #[cfg(any(test, debug_assertions))]
     pub sink: Arc<S>,
@@ -508,8 +622,8 @@ pub struct Supervisor<S: BroadcastSink> {
     mcp_signals: Arc<McpSignals>,
     /// Sessions still to be compared with, or restarted for, the current MCP set.
     mcp_checks: std::sync::Mutex<HashMap<String, McpCheck>>,
-    /// Sessions parked on a compatibility rejection, keyed to the failing binary.
-    incompatible_binaries: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// The adapter each parked Session's last launch failed on; see [`IncompatibleAdapter::record`].
+    incompatible_adapters: Arc<std::sync::Mutex<HashMap<String, IncompatibleAdapter>>>,
     /// Sessions the reconciler must fresh-spawn next tick, bypassing its `attempted` guard.
     force_respawn: SharedSet,
     /// Successful restarts reset the reconciler budget without scheduling a launch.
@@ -1011,7 +1125,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             respawn_pending: Arc::default(),
             mcp_signals: Default::default(),
             mcp_checks: Default::default(),
-            incompatible_binaries: Arc::default(),
+            incompatible_adapters: Arc::default(),
             force_respawn: Arc::default(),
             restart_budget_resets: Default::default(),
             startup_failures: Arc::default(),
@@ -1127,9 +1241,91 @@ impl<S: BroadcastSink> Supervisor<S> {
             .and_then(|(_, identity)| identity)
     }
 
-    fn mark_incompatible_binary(&self, session_id: &str, binary: &str) {
-        lock_recover(&self.incompatible_binaries)
-            .insert(session_id.to_string(), binary.to_string());
+    /// The adapter identified by a failed launch and, for neutral boot, its pristine current
+    /// bundled baseline. The latter validates current overrides without trusting failed argv.
+    pub async fn failed_adapter(
+        &self,
+        session_id: &str,
+        agent: &str,
+        profile: &str,
+        project_path: &Path,
+        command_override: Option<&AgentCommandOverride>,
+    ) -> Option<(AgentSpec, Option<AgentSpec>)> {
+        if !lock_recover(&self.incompatible_adapters)
+            .get(session_id)
+            .is_some_and(|failure| {
+                failure.evidence != RepairEvidence::ProxyOnly
+                    && failure.agent == agent
+                    && failure.matches_override(command_override)
+            })
+        {
+            return None;
+        }
+        let resolved = self.launched_row(agent, profile, project_path).await;
+        let admitted = resolved
+            .as_ref()
+            .filter(|row| row.source != super::resolved_agent::AcpAgentSource::Builtin);
+        lock_recover(&self.incompatible_adapters)
+            .get(session_id)
+            .and_then(|adapter| {
+                if !adapter.matches_override(command_override) {
+                    return None;
+                }
+                let failed = adapter.spec_for(agent, admitted)?;
+                let baseline = if adapter.fallback {
+                    admitted
+                        .and_then(|row| row.proxy.as_ref())
+                        .and_then(|proxy| proxy.bundled.as_ref())
+                } else {
+                    None
+                };
+                let target = if adapter.evidence == RepairEvidence::MissingConnector {
+                    // A builtin is admitted without a plugin row, so detect-as can change the
+                    // resolved connector while the agent key and admitted row still match.
+                    let current = baseline.or(resolved.as_ref().map(|row| &row.spec))?;
+                    if failed.command != current.command
+                        || failed.adapter_ref() != current.adapter_ref()
+                    {
+                        return None;
+                    }
+                    current
+                } else {
+                    failed
+                };
+                Some((target.clone(), baseline.cloned()))
+            })
+    }
+
+    /// A fresh proxy rejection under the current row, not an identified repairable adapter.
+    pub async fn has_current_proxy_failure(
+        &self,
+        session_id: &str,
+        agent: &str,
+        profile: &str,
+        project_path: &Path,
+        command_override: Option<&AgentCommandOverride>,
+    ) -> bool {
+        if !lock_recover(&self.incompatible_adapters)
+            .get(session_id)
+            .is_some_and(|failure| {
+                failure.evidence == RepairEvidence::ProxyOnly
+                    && failure.agent == agent
+                    && failure.matches_override(command_override)
+            })
+        {
+            return false;
+        }
+        let row = self
+            .launched_row(agent, profile, project_path)
+            .await
+            .filter(|row| row.source != super::resolved_agent::AcpAgentSource::Builtin);
+        lock_recover(&self.incompatible_adapters)
+            .get(session_id)
+            .is_some_and(|failure| {
+                failure.evidence == RepairEvidence::ProxyOnly
+                    && failure.matches_override(command_override)
+                    && failure.matches_row(agent, row.as_ref())
+            })
     }
 
     pub fn request_respawn(&self, session_id: &str) {
@@ -1178,9 +1374,14 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Sessions parked on a compatibility rejection for `binary` with no live worker.
     pub async fn incompatible_sessions_for_binary(&self, binary: &str) -> Vec<String> {
-        let candidates: Vec<String> = lock_recover(&self.incompatible_binaries)
+        let candidates: Vec<String> = lock_recover(&self.incompatible_adapters)
             .iter()
-            .filter(|(_, b)| b.as_str() == binary)
+            .filter(|(_, adapter)| {
+                matches!(
+                    adapter.evidence,
+                    RepairEvidence::Compatibility | RepairEvidence::NeutralFallback
+                ) && adapter.spec.command == binary
+            })
             .map(|(id, _)| id.clone())
             .collect();
         let mut out = Vec::new();
@@ -1314,6 +1515,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 "could not clear the retired session journal");
             SupervisorError::NativeStoreUnavailable
         })?;
+        lock_recover(&self.incompatible_adapters).remove(session_id);
         lock_recover(&self.startup_requeues).remove(session_id);
         lock_recover(&self.startup_failures).remove(session_id);
         lock_recover(&self.explicit_retries).remove(session_id);
@@ -2026,8 +2228,270 @@ fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[serial_test::serial]
+    fn known_failed_adapter_keeps_exact_spec_until_admitted_revision_changes() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let mut row = registry
+            .launched_row("opencode", &Default::default())
+            .unwrap()
+            .clone();
+        row.source = crate::acp::resolved_agent::AcpAgentSource::Plugin {
+            plugin_id: "acme.opencode".into(),
+        };
+        row.approved_revision = Some("approved-before-restart".into());
+        let mut spec = row.spec.clone();
+        spec.command = "/exact/failed-opencode".into();
+        let failed = IncompatibleAdapter {
+            agent: "opencode".into(),
+            spec,
+            fallback: false,
+            evidence: RepairEvidence::Compatibility,
+            command_override: None,
+            row: Some(Box::new(row.clone())),
+        };
+        assert_eq!(
+            failed.spec_for("opencode", Some(&row)).unwrap().command,
+            "/exact/failed-opencode"
+        );
+        assert!(failed.spec_for("claude", Some(&row)).is_none());
+        let mut proxy = IncompatibleAdapter {
+            agent: failed.agent.clone(),
+            spec: failed.spec.clone(),
+            fallback: false,
+            evidence: RepairEvidence::ProxyOnly,
+            command_override: None,
+            row: failed.row.clone(),
+        };
+        assert!(proxy.matches_row("opencode", Some(&row)));
+        assert!(proxy.spec_for("opencode", Some(&row)).is_none());
+        row.approved_revision = Some("reapproved-after-update".into());
+        assert!(failed.spec_for("opencode", Some(&row)).is_none());
+        assert!(!proxy.matches_row("opencode", Some(&row)));
+        proxy.row = None;
+        assert!(!proxy.matches_row("opencode", Some(&row)));
+    }
+
     use super::test_support::*;
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_fresh_builtin_failure_identifies_its_repair_target() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let sup = Supervisor::new(VecSink::new());
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let mut config = runner_config(PathBuf::from("unused"));
+        config.agent_key = "opencode".into();
+        config.spec = registry
+            .launched_row("opencode", &Default::default())
+            .unwrap()
+            .spec
+            .clone();
+        IncompatibleAdapter::record(
+            &sup.incompatible_adapters,
+            "repair",
+            &config,
+            Some(RepairEvidence::Compatibility),
+        );
+
+        let failed = sup
+            .failed_adapter(
+                "repair",
+                "opencode",
+                "default",
+                Path::new("/tmp/repair"),
+                None,
+            )
+            .await
+            .expect("a fresh builtin failure identifies its target");
+        assert_eq!(failed, (config.spec.clone(), None));
+        IncompatibleAdapter::record(&sup.incompatible_adapters, "repair", &config, None);
+        assert_eq!(
+            sup.failed_adapter(
+                "repair",
+                "opencode",
+                "default",
+                Path::new("/tmp/repair"),
+                None,
+            )
+            .await,
+            Some((config.spec.clone(), None))
+        );
+        assert_eq!(
+            sup.incompatible_sessions_for_binary(&config.spec.command)
+                .await,
+            ["repair"]
+        );
+        // Neutral boot without a bundled replacement keeps the primary spec as its baseline.
+        config.degraded = Some("Proxy unavailable".into());
+        IncompatibleAdapter::record(&sup.incompatible_adapters, "repair", &config, None);
+        assert_eq!(
+            sup.failed_adapter(
+                "repair",
+                "opencode",
+                "default",
+                Path::new("/tmp/repair"),
+                None
+            )
+            .await,
+            Some((config.spec.clone(), None)),
+        );
+        config.degraded = None;
+        IncompatibleAdapter::record(&sup.incompatible_adapters, "repair", &config, None);
+        assert!(sup
+            .failed_adapter(
+                "repair",
+                "opencode",
+                "default",
+                Path::new("/tmp/repair"),
+                None,
+            )
+            .await
+            .is_none());
+        IncompatibleAdapter::record(
+            &sup.incompatible_adapters,
+            "repair",
+            &config,
+            Some(RepairEvidence::Compatibility),
+        );
+        IncompatibleAdapter::record(
+            &sup.incompatible_adapters,
+            "repair",
+            &config,
+            Some(RepairEvidence::ProxyOnly),
+        );
+        assert!(sup
+            .failed_adapter(
+                "repair",
+                "opencode",
+                "default",
+                Path::new("/tmp/repair"),
+                None
+            )
+            .await
+            .is_none());
+        assert!(
+            sup.has_current_proxy_failure(
+                "repair",
+                "opencode",
+                "default",
+                Path::new("/tmp/repair"),
+                None
+            )
+            .await
+        );
+        assert!(sup
+            .incompatible_sessions_for_binary(&config.spec.command)
+            .await
+            .is_empty());
+        IncompatibleAdapter::record(&sup.incompatible_adapters, "repair", &config, None);
+        assert!(
+            !sup.has_current_proxy_failure(
+                "repair",
+                "opencode",
+                "default",
+                Path::new("/tmp/repair"),
+                None
+            )
+            .await
+        );
+        assert!(sup
+            .failed_adapter(
+                "repair",
+                "opencode",
+                "default",
+                Path::new("/tmp/repair"),
+                None
+            )
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn missing_connector_evidence_cannot_repair_an_old_detect_as_base() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let agent = "repair-alias";
+        let set_base = |base: &str| {
+            crate::session::config::update_config(|config| {
+                config
+                    .session
+                    .agent_detect_as
+                    .insert(agent.into(), base.into());
+            })
+            .unwrap();
+        };
+        set_base("gemini");
+        let sup = Supervisor::new(VecSink::new());
+        let project = Path::new("/tmp/repair");
+        let mut config = runner_config(PathBuf::from("unused"));
+        config.agent_key = agent.into();
+        config.spec = sup.resolve_agent(agent, "default", project).await.unwrap();
+        IncompatibleAdapter::record_launch_failure(
+            &sup.incompatible_adapters,
+            "s",
+            &config,
+            &AcpError::ConnectorMissing("fixture".into()),
+        );
+        assert_eq!(
+            sup.failed_adapter("s", agent, "default", project, None)
+                .await,
+            Some((config.spec, None))
+        );
+        set_base("codex");
+        assert_eq!(
+            sup.resolve_agent(agent, "default", project)
+                .await
+                .unwrap()
+                .command,
+            "codex-acp"
+        );
+        assert!(sup
+            .failed_adapter("s", agent, "default", project, None)
+            .await
+            .is_none());
+    }
+
+    #[test]
+    fn unrelated_launch_failures_do_not_identify_a_missing_connector() {
+        let config = runner_config(PathBuf::from("unused"));
+        let failed = std::sync::Mutex::default();
+        for error in [
+            AcpError::Spawn("binary not found".into()),
+            AcpError::Transport("connector exited".into()),
+            AcpError::AuthRequired("authentication required".into()),
+            AcpError::AgentCliMissing {
+                agent: "CLI".into(),
+                message: "not found".into(),
+            },
+            AcpError::ProjectPathMissing {
+                path: "missing-dir".into(),
+            },
+            AcpError::AdapterDefinitionChanged {
+                plugin_id: "old-plugin".into(),
+            },
+            AcpError::AdapterUnavailable {
+                adapter: "fixture".into(),
+                reason: crate::acp::state::AdapterUnavailable::AutoInstallOff,
+                repair: None,
+                message: "automatic installation disabled".into(),
+            },
+        ] {
+            IncompatibleAdapter::record_launch_failure(
+                &failed,
+                "s",
+                &config,
+                &AcpError::ConnectorMissing("fixture".into()),
+            );
+            assert!(lock_recover(&failed)["s"]
+                .spec_for(&config.agent_key, None)
+                .is_some());
+            IncompatibleAdapter::record_launch_failure(&failed, "s", &config, &error);
+            assert!(!lock_recover(&failed).contains_key("s"), "{error}");
+        }
+    }
 
     #[tokio::test]
     async fn explicit_restart_guard_serializes_same_session_and_releases_on_drop() {

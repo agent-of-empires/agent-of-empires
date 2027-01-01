@@ -187,6 +187,18 @@ pub async fn install_pinned_adapter(
             }) if super::errors::node_overridden() => {
                 super::AcpError::node_override_too_old(binary)
             }
+            // Neither a Retry nor doctor installs files that changed since the approval. The
+            // registry predates the change, so every surface learns of it from the reload.
+            crate::acp::adapters::AdapterError::NotApproved(reason) => {
+                let crate::acp::adapters::AdapterRef::Plugin(plugin) = adapter else {
+                    return setup_error(adapter, reason);
+                };
+                tracing::warn!(target: "acp.adapters", plugin = %plugin.plugin_id, %reason, "plugin adapter install refused");
+                if let Err(error) = crate::plugin::reload_registry_if_config_reads() {
+                    tracing::warn!(target: "acp.adapters", %error, "plugin registry not reloaded");
+                }
+                super::AcpError::Spawn(crate::acp::adapters::files_not_approved(&plugin.plugin_id))
+            }
             e => setup_error(adapter, e),
         })
 }

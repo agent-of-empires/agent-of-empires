@@ -139,7 +139,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             sink: Arc::clone(&self.sink),
             workers: Arc::clone(&self.workers),
             next_seqs: Arc::clone(&self.next_seqs),
-            incompatible_binaries: Arc::clone(&self.incompatible_binaries),
+            incompatible_adapters: Arc::clone(&self.incompatible_adapters),
             lifecycle: Arc::clone(&self.lifecycle),
             process_control: Arc::clone(&self.process_control),
             launcher: Arc::clone(&self.launcher),
@@ -180,7 +180,7 @@ pub(super) struct Drain<S> {
     sink: Arc<S>,
     workers: Workers,
     next_seqs: Arc<SeqMap>,
-    incompatible_binaries: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    incompatible_adapters: Arc<std::sync::Mutex<HashMap<String, super::IncompatibleAdapter>>>,
     lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
@@ -3056,7 +3056,7 @@ impl<S: BroadcastSink> Drain<S> {
             session = %session_id,
             "structured view worker respawned"
         );
-        lock_recover(&self.incompatible_binaries).remove(session_id);
+        lock_recover(&self.incompatible_adapters).remove(session_id);
         lock_recover(&self.respawned_in_place).insert(session_id.clone());
         self.projection = client.establishment_projection();
         if let Some(name) = &degraded {
@@ -3354,9 +3354,13 @@ impl<S: BroadcastSink> Drain<S> {
             let _workers = self.workers.lock().await;
             let lifecycle = lock_recover(&self.lifecycle);
             if lifecycle.current_lease(session_id).as_ref() == Some(respawn_lease) {
-                if super::launch::blames_adapter_binary(&e) {
-                    lock_recover(&self.incompatible_binaries)
-                        .insert(session_id.clone(), config.spec.command.clone());
+                if !respawn_lease.cancellation().is_cancelled() {
+                    super::IncompatibleAdapter::record_launch_failure(
+                        &self.incompatible_adapters,
+                        session_id,
+                        config,
+                        &e,
+                    );
                 }
                 if !publish_rejection(&e, |event| self.publish(event)) {
                     self.publish(Event::AgentStartupError {
@@ -3710,7 +3714,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             sink: Arc::clone(&self.sink),
             workers: Arc::clone(&self.workers),
             next_seqs: Arc::clone(&self.next_seqs),
-            incompatible_binaries: Arc::clone(&self.incompatible_binaries),
+            incompatible_adapters: Arc::clone(&self.incompatible_adapters),
             lifecycle: Arc::clone(&self.lifecycle),
             process_control: Arc::clone(&self.process_control),
             launcher: Arc::clone(&self.launcher),
@@ -3750,7 +3754,7 @@ mod tests {
             sink: Arc::clone(&supervisor.sink),
             workers: Arc::clone(&supervisor.workers),
             next_seqs: Arc::clone(&supervisor.next_seqs),
-            incompatible_binaries: Arc::clone(&supervisor.incompatible_binaries),
+            incompatible_adapters: Arc::clone(&supervisor.incompatible_adapters),
             lifecycle: Arc::clone(&supervisor.lifecycle),
             process_control: Arc::clone(&supervisor.process_control),
             launcher: Arc::clone(&supervisor.launcher),
@@ -4750,7 +4754,7 @@ mod tests {
             sink: Arc::clone(&supervisor.sink),
             workers: Arc::clone(&supervisor.workers),
             next_seqs: Arc::clone(&supervisor.next_seqs),
-            incompatible_binaries: Arc::clone(&supervisor.incompatible_binaries),
+            incompatible_adapters: Arc::clone(&supervisor.incompatible_adapters),
             lifecycle: Arc::clone(&supervisor.lifecycle),
             process_control: Arc::clone(&supervisor.process_control),
             launcher: Arc::clone(&supervisor.launcher),

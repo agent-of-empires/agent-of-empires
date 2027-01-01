@@ -160,6 +160,10 @@ impl TargetEnvFile {
         Ok(Some(Self(file.into_file())))
     }
 
+    pub(crate) fn rewind(&self) -> std::io::Result<()> {
+        std::io::Seek::rewind(&mut &self.0)
+    }
+
     pub(crate) fn attach(&self, command: &mut std::process::Command) -> std::io::Result<()> {
         crate::process::inherit_file_at_fd(
             command,

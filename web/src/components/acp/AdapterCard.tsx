@@ -1,4 +1,13 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 
 import type { IncompatibleAgentDetail } from "../../lib/acpTypes";
@@ -35,6 +44,49 @@ const SETTING_PATH = 'TUI › Settings › Global › Acp › Advanced › "Let 
 
 const Code = InlineCode;
 
+function createInstallInfoStore(sessionId: string, detail: IncompatibleAgentDetail) {
+  let answer: {
+    sessionId: string;
+    detail: IncompatibleAgentDetail;
+    info: AgentInstallInfo | null;
+  } | null = null;
+  let notify: (() => void) | null = null;
+  // Focus and visibilitychange often fire together; only the latest read may land.
+  let latest = 0;
+  const load = () => {
+    const seq = ++latest;
+    answer = null;
+    notify?.();
+    const finish = (info: AgentInstallInfo | null) => {
+      if (seq !== latest) return;
+      answer = { sessionId, detail, info };
+      notify?.();
+    };
+    void fetchAgentInstallInfo(sessionId).then(finish, () => finish(null));
+  };
+  const onVisible = () => {
+    if (document.visibilityState === "visible") load();
+  };
+  return {
+    getSnapshot: () => answer,
+    reload: () => {
+      if (notify) load();
+    },
+    subscribe: (listener: () => void) => {
+      notify = listener;
+      load();
+      window.addEventListener("focus", load);
+      document.addEventListener("visibilitychange", onVisible);
+      return () => {
+        ++latest;
+        notify = null;
+        window.removeEventListener("focus", load);
+        document.removeEventListener("visibilitychange", onVisible);
+      };
+    },
+  };
+}
+
 /** install-info, re-read when the page regains focus so a setting turned on in
  *  the TUI unlocks the install without a reload. `failed` while no read has answered
  *  and the last one failed. */
@@ -42,35 +94,15 @@ function useInstallInfo(
   sessionId: string,
   detail: IncompatibleAgentDetail,
 ): { info: AgentInstallInfo | null; failed: boolean; reload: () => void } {
-  const [info, setInfo] = useState<AgentInstallInfo | null>(null);
-  const [failed, setFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  // A new detail means the adapter ran again, for example once its container started.
-  useEffect(() => {
-    let alive = true;
-    // Focus and visibilitychange often fire together; only the latest read may land.
-    let latest = 0;
-    const load = () => {
-      const seq = ++latest;
-      void fetchAgentInstallInfo(sessionId).then((next) => {
-        if (!alive || seq !== latest) return;
-        if (next) setInfo(next);
-        setFailed(!next);
-      });
-    };
-    const onVisible = () => {
-      if (document.visibilityState === "visible") load();
-    };
-    load();
-    window.addEventListener("focus", load);
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      alive = false;
-      window.removeEventListener("focus", load);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [sessionId, detail, attempt]);
-  return { info, failed: failed && info === null, reload: () => setAttempt((n) => n + 1) };
+  // Each Session/failure owns its subscription and starts without a confirmed target, even before subscribing.
+  const store = useMemo(() => createInstallInfoStore(sessionId, detail), [sessionId, detail]);
+  const answer = useSyncExternalStore(store.subscribe, store.getSnapshot, () => null);
+  const current = answer?.sessionId === sessionId && answer.detail === detail ? answer : null;
+  return {
+    info: current?.info ?? null,
+    failed: current !== null && current.info === null,
+    reload: store.reload,
+  };
 }
 
 // As the Update banner gives it.
@@ -133,8 +165,8 @@ export function AdapterCard({
   const side = protocolSide(detail);
   // Check again would restart the adapter against the same AoE, so a newer adapter's only fix is updating AoE.
   const adapterNewer = side === "adapter_newer";
-  // A host adapter may be one aoe installs itself, so its recovery waits for install-info to say who owns it.
-  const policyUnknown = !isSandboxed && info === null && !adapterNewer && detail.kind !== "invalid_proxy_hello";
+  // A saved failure doesn't tell us who owns today's connector, on the host or in a sandbox.
+  const policyUnknown = info === null && !adapterNewer && detail.kind !== "invalid_proxy_hello";
   const aoeUpdate = useAoeUpdate(adapterNewer);
   const sandboxed = info?.sandboxed ?? isSandboxed;
   const name = info?.display_name ?? null;
@@ -178,7 +210,7 @@ export function AdapterCard({
     if (holdsFocus.current && document.activeElement === document.body) detailsToggle.current?.focus();
   });
 
-  const { state: respawnState, error: respawnError, respawn } = useRespawnSession(sessionId);
+  const { state: respawnState, error: respawnError, detail: respawnDetail, respawn } = useRespawnSession(sessionId);
   // A version failure that arrives after a successful install is a new detail.
   const [installedFor, setInstalledFor] = useState<IncompatibleAgentDetail | null>(null);
   const install = useAdapterInstall(sessionId, () => {
@@ -189,17 +221,25 @@ export function AdapterCard({
   // A refused Update, cleared by the next detail, which arrives once the started container runs the adapter again.
   const [containerDownFor, setContainerDownFor] = useState<IncompatibleAgentDetail | null>(null);
 
+  const refused = info?.install_refused ?? null;
+  const imageHint = sandboxed && !refused && !!info?.install_command;
   // aoe runs its own copy, so a saved detail's global npm command no longer applies.
   // Read separately from install_blocked, which a Read Only or CityHall dashboard fills instead.
   const managedBy = info?.managed_by ?? null;
   const managed = managedBy !== null;
-  const hostCommand = managed ? null : (("install_command" in detail ? detail.install_command : null) ?? null);
-  const manualCommand = sandboxed ? (info?.container_install_command ?? null) : hostCommand;
+  // Only current install-info confirms the target; a saved detail may name a different connector.
+  const hostCommand = managed || refused ? null : info?.install_command || null;
+  const manualCommand = managed || refused ? null : sandboxed ? (info?.container_install_command ?? null) : hostCommand;
   // A sandboxed adapter npm can't install has no Daemon-built command; its hint runs in the container.
   const containerHint = sandboxed && !manualCommand ? hostCommand : null;
   // Read-only and CityHall dashboards can neither install nor respawn.
   const observer = info?.install_blocked === "read_only" || info?.install_blocked === "cityhall";
-  const webInstall = !observer && !managed && "auto_install" in detail && detail.auto_install;
+  // A plugin's adapter reports auto_install false, but installs in a container from the plugin's lock.
+  const installable =
+    !refused && info?.npm_installable === true && "auto_install" in detail && (detail.auto_install || info.sandboxed);
+  const webInstall = !observer && !managed && installable;
+  // When the refresh confirms the same refusal the request reported, the version line already shows it.
+  const repeatsRefusal = refused !== null && !adapterNewer && respawnDetail?.includes(refused);
   const allowed = info?.install_allowed === true;
   // Only the Update steps wait on the container; manual and protocol steps keep their own.
   const containerDown =
@@ -208,11 +248,9 @@ export function AdapterCard({
       (containerDownFor === detail && install.errorCode === "container_not_running"));
   // A manual step can't run in a stopped container; Check again respawns the worker, which starts it.
   const manualWaitsOnContainer = !webInstall && info?.install_blocked === "container_not_running";
-  // Until install-info names the container's command, a sandboxed Session's fallback runs inside the container.
+  // The saved failure says whether a protocol update is available, but only install-info can name its target.
   const protocolCommand =
-    !managed && detail.kind === "unsupported_protocol_version" && detail.install_command
-      ? (sandboxed && info?.container_install_command) || detail.install_command
-      : null;
+    detail.kind === "unsupported_protocol_version" && detail.install_command ? (manualCommand ?? containerHint) : null;
   const protocolInContainer = sandboxed && !info?.container_install_command;
   const protocolWaitsOnContainer =
     (side === "adapter_older" || protocolCommand !== null) && info?.install_blocked === "container_not_running";
@@ -232,13 +270,13 @@ export function AdapterCard({
   const updateFailed =
     webInstall && !containerDown && install.state === "failed" && install.errorCode !== "container_not_running";
   // Update & restart is disabled until installs are allowed; its reason shows beside it, not behind Details.
-  const needsAllow = webInstall && !containerDown && info !== null && !allowed;
+  const needsAllow = webInstall && !containerDown && !allowed;
   const agent = name ?? "the Agent";
   const agentStart = name ?? "The Agent";
 
   const checkAgain: RecoveryAction = {
     label: respawnState === "retrying" ? "Checking…" : "Check again",
-    onClick: () => void respawn(),
+    onClick: () => void respawn().then(reloadInfo),
     testId: "startup-error-restart",
     disabled: busy,
     busy: respawnState === "retrying",
@@ -263,7 +301,7 @@ export function AdapterCard({
   };
   const primary = containerDown ? startContainer : webInstall ? update : checkAgain;
   // AoE can't install this adapter itself, as opposed to a dashboard that may not.
-  const notInstallable = !observer && !managed && "auto_install" in detail && !detail.auto_install;
+  const notInstallable = !observer && !managed && "auto_install" in detail && !installable;
   const allowStep = (
     <Step n={1} title="Allow installs from the Web dashboard">
       Turn on {SETTING_PATH}. The install runs <Code>npm install</Code> as the Daemon's user.
@@ -278,14 +316,18 @@ export function AdapterCard({
     </div>
   );
 
-  const manualTitle = containerHint ? "Run this inside this Session's container" : "Run this where the Daemon runs";
+  // A plugin's own adapter comes without a command; only the plugin's documentation has one.
+  const withoutCommand = info !== null && !info.install_command && !info.container_install_command;
+  const manualTitle = withoutCommand
+    ? "Update the connector"
+    : containerHint
+      ? "Run this inside this Session's container"
+      : "Run this where the Daemon runs";
   const manualStep =
     manualCommand || containerHint ? (
       <CommandBlock {...splitInstallHint((manualCommand ?? containerHint)!)} testId="startup-error-install-command" />
     ) : (
-      <>
-        Run <Code>aoe acp doctor --fix</Code>.
-      </>
+      <>Use the update instructions for the program this Session runs.</>
     );
   const recreate: RecoveryAction = {
     label: "Recreate container",
@@ -312,12 +354,12 @@ export function AdapterCard({
     ? aoeUpdate && !aoeUpdate.checksOff
       ? aoeUpdate.command
       : null
-    : managed
-      ? (info?.doctor_command ?? null)
-      : detail.kind === "unsupported_protocol_version"
-        ? protocolCommand
-        : detail.kind === "invalid_proxy_hello"
-          ? null
+    : refused || detail.kind === "invalid_proxy_hello"
+      ? null
+      : managed
+        ? (info?.doctor_command ?? null)
+        : detail.kind === "unsupported_protocol_version"
+          ? protocolCommand
           : (manualCommand ?? containerHint);
   const copy: RecoveryAction | null = handCommand
     ? {
@@ -388,14 +430,20 @@ export function AdapterCard({
               data-testid="startup-error-version"
               className="mt-1 break-words font-mono text-[12px] md:text-meta text-text-secondary"
             >
-              {updateFailed ? failureLine(install.result, install.error) : versionLineFor(detail)}
+              {updateFailed ? (
+                failureLine(install.result, install.error)
+              ) : refused && !adapterNewer ? (
+                <span data-testid="startup-error-refused">{refused}</span>
+              ) : (
+                versionLineFor(detail)
+              )}
             </p>
 
-            {!updateFailed && failsAgain && (
+            {!updateFailed && failsAgain && (adapterNewer || (!policyUnknown && !refused)) && (
               <p data-testid="startup-error-fails-again" className="mt-3 text-sm text-status-error-text">
                 {adapterNewer
                   ? "The update finished, but the new connector is newer than this AoE, so AoE needs updating instead. Details has the steps."
-                  : "The update finished, but the connector still fails the check, so the install didn't change the version it reports. Run the update command by hand, then Check again."}
+                  : `The update finished, but the connector still fails the check, so the install didn't change the version it reports.${handCommand ? " Run the update command by hand, then Check again." : ""}`}
               </p>
             )}
             {!updateFailed && containerDown && (
@@ -425,7 +473,10 @@ export function AdapterCard({
                 install={{
                   // The failed card and the stopped-container steps say this themselves.
                   error:
-                    updateFailed || containerDown || install.errorCode === "container_not_running"
+                    updateFailed ||
+                    containerDown ||
+                    install.errorCode === "container_not_running" ||
+                    (refused && !adapterNewer && install.error?.includes(refused))
                       ? null
                       : install.error,
                   output: updateFailed || containerDown ? null : install.output,
@@ -440,7 +491,7 @@ export function AdapterCard({
                   ` Also restarting ${install.recovered} other Session${install.recovered === 1 ? "" : "s"} blocked on the same connector.`}
               </div>
             )}
-            {respawnState === "failed" && respawnError && (
+            {respawnState === "failed" && respawnError && !repeatsRefusal && (
               <div className="mt-2 text-xs md:text-meta text-status-error-text">Check again failed: {respawnError}</div>
             )}
 
@@ -469,14 +520,7 @@ export function AdapterCard({
                     </>
                   ) : (
                     <ol className="mt-2 space-y-3 text-sm" data-testid="startup-error-steps">
-                      {detail.kind === "invalid_proxy_hello" ? (
-                        <>
-                          <Step n={1} title={adapterFix(detail)}>
-                            The agent's proxy sent a hello this aoe build rejects: {detail.reason}.
-                          </Step>
-                          {!observer && <Step n={2} title="Click Check again" />}
-                        </>
-                      ) : adapterNewer && detail.kind === "unsupported_protocol_version" ? (
+                      {adapterNewer && detail.kind === "unsupported_protocol_version" ? (
                         <>
                           <Step n={1} title={`${adapterFix(detail)} on the Daemon's machine`}>
                             This AoE speaks protocol {protocolLabel(detail.expected)}, and the connector speaks{" "}
@@ -512,6 +556,20 @@ export function AdapterCard({
                               <CommandBlock command={DAEMON_RESTART_COMMAND} testId="startup-error-restart-command" />
                             </div>
                           </Step>
+                        </>
+                      ) : refused ? (
+                        <>
+                          <Step n={1} title="Fix what stops AoE updating this connector">
+                            Follow the reason above before checking again.
+                          </Step>
+                          {!observer && <Step n={2} title="Click Check again" />}
+                        </>
+                      ) : detail.kind === "invalid_proxy_hello" ? (
+                        <>
+                          <Step n={1} title={adapterFix(detail)}>
+                            The agent's proxy sent a hello this aoe build rejects: {detail.reason}.
+                          </Step>
+                          {!observer && <Step n={2} title="Click Check again" />}
                         </>
                       ) : !managed && side === "adapter_older" && detail.kind === "unsupported_protocol_version" ? (
                         <>
@@ -595,7 +653,7 @@ export function AdapterCard({
                           <Step n={1} title="Click Check again to start the container" />
                           <Step n={2} title={manualTitle}>
                             {notInstallable && "AoE can't update this connector for you. "}
-                            Once it's running, run this, then Check again:
+                            Once it's running, {withoutCommand ? "update it" : "run this"}, then Check again:
                             <div className="mt-2">{manualStep}</div>
                           </Step>
                         </>
@@ -604,9 +662,11 @@ export function AdapterCard({
                           <Step n={1} title={manualTitle}>
                             {notInstallable && (
                               <p data-testid="startup-error-manual-why">
-                                AoE can't update this connector for you. Run this{" "}
-                                {containerHint ? "inside this Session's container" : "on the Daemon's machine"}, then
-                                Check again.
+                                AoE can't update this connector for you. {withoutCommand ? "Update it" : "Run this"}{" "}
+                                {containerHint || (withoutCommand && sandboxed)
+                                  ? "inside this Session's container"
+                                  : "on the Daemon's machine"}
+                                , then Check again.
                               </p>
                             )}
                             {manualStep}
@@ -647,25 +707,24 @@ export function AdapterCard({
                     </pre>
                   )}
                   <p>{rationaleFor(detail)}</p>
-                  {sandboxed && (
+                  {(canRecreate || imageHint) && (
                     <p>
-                      Refreshing the Sandbox image fixes new Sessions only: this Session's container keeps the image it
-                      started with. When a newer image is published and update checks are on, the dashboard's "Sandbox
-                      image update available" banner offers Update now to pull it, or shows the command to run.
+                      {imageHint &&
+                        "Refreshing the Sandbox image fixes new Sessions only: this Session's container keeps the image it started with. When a newer image is published and update checks are on, the dashboard's \"Sandbox image update available\" banner offers Update now to pull it, or shows the command to run. "}
                       {canRecreate &&
-                        " Recreate container restarts this Session on the current image; files outside the Working directory and mounted folders are lost."}
+                        "Recreate container restarts this Session on the current image; files outside the Working directory and mounted folders are lost."}
                     </p>
                   )}
                   {adapterNewer ? (
                     <p data-testid="startup-error-recheck">
                       The check runs again once the updated AoE's Daemon restarts and starts the connector.
                     </p>
-                  ) : (
+                  ) : !policyUnknown ? (
                     <p data-testid="startup-error-recheck">
                       Check again restarts the agent, which runs the check again. <Code>aoe serve</Code> doesn't need a
                       restart.
                     </p>
-                  )}
+                  ) : null}
                   <DetailRows detail={detail} sandboxed={sandboxed} />
                 </div>
               )}
@@ -776,11 +835,11 @@ function rationaleFor(detail: IncompatibleAgentDetail): string {
     case "mismatched_agent_name":
       return `The connector identified itself as ${detail.received}. That usually means a wrapper script or a stale binary is found first on PATH.`;
     case "unparseable_agent_version":
-      return `The connector reported "${detail.raw_version}", which isn't a semver version. Reinstalling the official build fixes it.`;
+      return `The connector reported "${detail.raw_version}", which isn't a semver version.`;
     case "unsupported_protocol_version":
       return `The connector is from an older or newer generation than this aoe build supports.`;
     case "invalid_proxy_hello":
-      return `The plugin's proxy hello was rejected; the reason above says why.`;
+      return `The plugin's proxy hello was rejected.`;
   }
 }
 

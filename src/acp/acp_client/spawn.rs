@@ -693,12 +693,27 @@ pub(super) fn spawn_subprocess(
         );
         // ENOENT is ambiguous: a missing cwd must classify as
         // ProjectPathMissing (#1089) before the unresolved-binary hint (#1048).
-        match &resolved {
-            Err(reason) if e.kind() == std::io::ErrorKind::NotFound && config.cwd.exists() => {
-                AcpError::unresolved_adapter_spawn_error(&e, config, reason)
+        if e.kind() == std::io::ErrorKind::NotFound && config.cwd.is_dir() {
+            let path = cmd
+                .as_std()
+                .get_envs()
+                .find_map(|(key, value)| (key == "PATH").then_some(value).flatten());
+            match &resolved {
+                Err(reason @ Unresolved::NotBare) => {
+                    return AcpError::unresolved_adapter_spawn_error(&e, config, reason);
+                }
+                Err(reason @ Unresolved::NotFound)
+                    if prime_runtime.is_none()
+                        && path.is_some_and(|path| {
+                            which::which_in(&spawn_command, Some(path), &config.cwd).is_err()
+                        }) =>
+                {
+                    return AcpError::unresolved_adapter_spawn_error(&e, config, reason);
+                }
+                _ => {}
             }
-            _ => AcpError::classify_spawn_error(e, &config.cwd, &spawn_command),
         }
+        AcpError::classify_spawn_error(e, &config.cwd, &spawn_command)
     })?;
 
     let pid = child.id();
@@ -876,7 +891,7 @@ mod tests {
         config.base_host_environment = vec![("PATH".into(), empty.path().display().to_string())];
         config.host_environment = config.base_host_environment.clone();
         match spawn_subprocess(&config) {
-            Err(AcpError::Spawn(msg)) => {
+            Err(AcpError::ConnectorMissing(msg)) => {
                 assert!(
                     msg.contains("the PATH `environment` sets for the agent"),
                     "{msg}"

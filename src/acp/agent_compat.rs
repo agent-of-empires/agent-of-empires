@@ -222,9 +222,9 @@ impl StartupErrorDetail {
         }
     }
 
-    /// The command that updates the adapter, when that fixes it.
+    /// The command that updates the adapter, when there is one and it fixes the problem.
     pub fn install_command(&self) -> Option<&str> {
-        match self {
+        let command = match self {
             Self::IncompatibleAgentVersion {
                 install_command, ..
             }
@@ -236,31 +236,39 @@ impl StartupErrorDetail {
             }
             | Self::UnparseableAgentVersion {
                 install_command, ..
-            } => Some(install_command),
+            } => Some(install_command.as_str()),
             Self::UnsupportedProtocolVersion {
                 install_command, ..
             } => install_command.as_deref(),
             Self::InvalidProxyHello { .. } => None,
-        }
+        };
+        command.filter(|command| !command.is_empty())
     }
 
     /// User-facing one-liner suitable for the legacy
     /// `AgentStartupError { message, .. }` event channel.
     pub fn user_message(&self) -> String {
+        let how = match self.install_command() {
+            Some(command) => format!("Run: {command}"),
+            None => "Press Update & restart if the Web dashboard offers it, or see the plugin's documentation".to_string(),
+        };
         match self {
             Self::IncompatibleAgentVersion {
                 package_name,
                 installed,
                 required,
-                install_command,
                 ..
-            } => format!(
-                "{package_name} {installed} installed; aoe requires >={required}. Run: {install_command}, or `aoe acp doctor --fix`",
-            ),
+            } => {
+                // Doctor only installs an adapter that has a command.
+                let doctor = match self.install_command() {
+                    Some(_) => ", or `aoe acp doctor --fix`",
+                    None => "",
+                };
+                format!("{package_name} {installed} installed; aoe requires >={required}. {how}{doctor}")
+            }
             Self::MissingAgentInfo {
                 expected_package,
                 required,
-                install_command,
                 ..
             } => {
                 let requirement = required
@@ -268,25 +276,23 @@ impl StartupErrorDetail {
                     .map(|min| format!(" >={min}"))
                     .unwrap_or_default();
                 format!(
-                    "The connector did not report its package version. aoe requires {expected_package}{requirement}. Run: {install_command}",
+                    "The connector did not report its package version. aoe requires {expected_package}{requirement}. {how}",
                 )
             }
             Self::MismatchedAgentName {
                 expected,
                 received,
-                install_command,
                 ..
             } => format!(
-                "The connector reported package name `{received}` but aoe expected `{expected}`. Run: {install_command}",
+                "The connector reported package name `{received}` but aoe expected `{expected}`. {how}",
             ),
             Self::UnparseableAgentVersion {
                 package_name,
                 raw_version,
                 required,
-                install_command,
                 ..
             } => format!(
-                "{package_name} reported version `{raw_version}` which is not valid semver. aoe requires >={required}. Run: {install_command}",
+                "{package_name} reported version `{raw_version}` which is not valid semver. aoe requires >={required}. {how}",
             ),
             Self::UnsupportedProtocolVersion {
                 expected,
@@ -418,7 +424,8 @@ pub fn validate_declared(
             install_command: None,
         });
     }
-    let install_command = "(see the plugin's documentation)".to_string();
+    // AoE knows no command for it; only the plugin's documentation does.
+    let install_command = String::new();
     let unparseable = |package_name: String, raw_version: String, required: &semver::Version| {
         StartupError::UnparseableAgentVersion {
             package_name,
@@ -432,13 +439,17 @@ pub fn validate_declared(
         if let Some(expected) = compat.expected_agent_name.as_ref() {
             return Err(StartupError::MismatchedAgentName {
                 expected: expected.clone(),
-                received: String::new(),
+                received: "(none)".to_string(),
                 install_command,
                 auto_install: false,
             });
         }
         return match compat.min_version.as_ref() {
-            Some(min) => Err(unparseable(String::new(), String::new(), min)),
+            Some(min) => Err(unparseable(
+                "The connector".to_string(),
+                "(none)".to_string(),
+                min,
+            )),
             None => Ok(()),
         };
     };

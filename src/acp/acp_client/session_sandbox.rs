@@ -143,6 +143,124 @@ pub(super) struct SandboxArgv {
     pub(super) target_env: Option<crate::containers::container_interface::TargetEnvFile>,
 }
 
+impl SandboxArgv {
+    // Only the shell running in the launch environment can report absence. A failed runtime
+    // invocation (including a missing workdir) provides no connector evidence.
+    fn connector_absent(
+        &self,
+        mut probe: std::process::Command,
+        candidates: &[&str],
+    ) -> Result<bool, AcpError> {
+        probe
+            .args(&self.docker_args[..self.exec_prefix_len])
+            .args([
+                "/bin/sh",
+                "-c",
+                concat!(
+                    r#"for name do command -v -- "$name" >/dev/null 2>&1 && exit 0; done; "#,
+                    r#"printf 'aoe-connector-absent\n'"#,
+                ),
+                "aoe-connector-probe",
+            ])
+            .args(candidates)
+            .stdin(std::process::Stdio::null());
+        if self
+            .target_env
+            .as_ref()
+            .is_some_and(|file| file.attach(&mut probe).is_err())
+        {
+            return Ok(false);
+        }
+        let output = crate::session::capture::run_with_timeout_limit(
+            probe,
+            std::time::Duration::from_secs(3),
+            "sandbox connector lookup",
+            64,
+        );
+        if let Some(file) = &self.target_env {
+            file.rewind()
+                .map_err(|error| AcpError::Spawn(error.to_string()))?;
+        }
+        Ok(output.is_ok_and(|bytes| bytes.as_slice() == b"aoe-connector-absent\n"))
+    }
+
+    pub(super) async fn check_connector(
+        self,
+        config: &SpawnConfig,
+        session_id: &str,
+        runner: &std::process::Command,
+        agent_env: &[(String, String)],
+    ) -> Result<Self, AcpError> {
+        use crate::acp::adapters::AdapterRef;
+
+        // Let neutral-boot proxy attempts take their existing path; their raw retry checks the
+        // actual fallback connector. Prime has its own probe and launch wrapper.
+        if config.uses_native_prime()
+            || config
+                .proxy
+                .as_ref()
+                .is_some_and(|proxy| proxy.failure_policy == super::ProxyFailurePolicy::NeutralBoot)
+        {
+            return Ok(self);
+        }
+        let binary = config.spec.command.clone();
+        let staged = match config.spec.adapter_ref() {
+            Some(AdapterRef::Plugin(adapter)) => Some(adapter.container_binary()),
+            _ if crate::acp::install_hints::install_hint_for(&binary).is_some() => None,
+            _ => return Ok(self),
+        };
+        let Some(lease) = config.launch_lease.as_ref() else {
+            return Ok(self);
+        };
+        let Some(admission) = lease.admission() else {
+            return Ok(self);
+        };
+        let admit = || async {
+            use crate::acp::supervisor::{with_durable_launch, SupervisorError};
+            with_durable_launch(Some(admission.clone()), session_id.to_owned(), || Ok(()))
+                .await
+                .map_err(|error| match error {
+                    SupervisorError::Acp(error) => error,
+                    SupervisorError::RegistryBusy => AcpError::RegistryBusy,
+                    error => AcpError::Spawn(error.to_string()),
+                })
+        };
+        admit().await?;
+        let mut probe = std::process::Command::new(&self.docker_binary);
+        probe
+            .env_clear()
+            .envs(
+                runner
+                    .get_envs()
+                    .filter_map(|(key, value)| Some((key, value?))),
+            )
+            .env_remove(crate::process::runner::ACP_AGENT_ENV)
+            .envs(agent_env.iter().map(|(key, value)| (key, value)))
+            .current_dir(&config.cwd);
+        let cancellation = lease.cancellation().clone();
+        let (argv, missing) = tokio::task::spawn_blocking(move || {
+            if cancellation.is_cancelled() {
+                return Ok((self, None));
+            }
+            let names = [binary.as_str(), staged.as_deref().unwrap_or(&binary)];
+            let absent =
+                self.connector_absent(probe, &names[..1 + usize::from(staged.is_some())])?;
+            Ok::<_, AcpError>((self, absent.then_some(binary)))
+        })
+        .await
+        .map_err(|error| AcpError::Spawn(format!("sandbox connector lookup: {error}")))??;
+        if let Some(binary) = missing {
+            admit().await?;
+            if !lease.cancellation().is_cancelled() {
+                return Err(AcpError::ConnectorMissing(format!(
+                    "binary `{binary}` not found on the sandbox's PATH"
+                )));
+            }
+        }
+        Ok(argv)
+    }
+}
+
 /// Docker proxies the agent's stdio across the container boundary. Mirrors the
 /// tmux view's env handling so the same `sandbox.environment` and `extra_env`
 /// entries take effect. `container_workdir` comes pre-computed from
@@ -152,6 +270,7 @@ pub(super) fn build_sandbox_docker_argv(
     sandbox: &SandboxInfo,
     container_workdir: &str,
 ) -> Result<SandboxArgv, AcpError> {
+    use crate::acp::adapters::AdapterRef;
     use crate::containers::container_interface::{docker_env_args, TargetEnvFile};
 
     let runtime = crate::containers::get_container_runtime();
@@ -233,9 +352,14 @@ pub(super) fn build_sandbox_docker_argv(
             .clone(),
     );
     let exec_prefix_len = docker_args.len();
-    docker_args.push(config.spec.command.clone());
-    for a in &config.spec.args {
-        docker_args.push(a.clone());
+    match config.spec.adapter_ref() {
+        Some(AdapterRef::Plugin(adapter)) => {
+            docker_args.extend(adapter.container_argv(&config.spec.args));
+        }
+        _ => {
+            docker_args.push(config.spec.command.clone());
+            docker_args.extend(config.spec.args.iter().cloned());
+        }
     }
 
     Ok(SandboxArgv {
@@ -358,6 +482,62 @@ mod tests {
         config
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_lookup_requires_positive_absence_from_the_launch_workdir() {
+        use crate::containers::container_interface::TargetEnvFile;
+        use crate::session::environment::CONTAINER_EXEC_ENV_PATH;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("podman");
+        // The fake CLI consumes the shared descriptor and exports only the guest PATH.
+        std::fs::write(
+            &script,
+            "[ \"$1 $2 $3 $5 $6\" = 'exec -i -w --env-file /dev/fd/9' ] || exit 125\n\
+             cd \"$4\" || exit 125\n\
+             IFS= read -r entry <&9 && [ \"$entry\" = PATH=bin ] || exit 125\n\
+             export \"$entry\"\n\
+             if [ \"$7\" != guest ]; then printf 'aoe-connector-absent\\n'; exit 127; fi\n\
+             shift 7\nexec \"$@\"\n",
+        )
+        .unwrap();
+        let argv = |workdir: &Path, guest: &str| SandboxArgv {
+            docker_binary: "/bin/sh".into(),
+            docker_args: vec![
+                "exec".into(),
+                "-i".into(),
+                "-w".into(),
+                workdir.to_str().unwrap().into(),
+                "--env-file".into(),
+                CONTAINER_EXEC_ENV_PATH.into(),
+                guest.into(),
+                "gemini".into(),
+            ],
+            exec_prefix_len: 7,
+            inherit_env: Vec::new(),
+            target_env: TargetEnvFile::create(&[("PATH".into(), "bin".into())]).unwrap(),
+        };
+        let lookup = |argv: &SandboxArgv| {
+            let mut probe = std::process::Command::new(&argv.docker_binary);
+            probe.arg(&script).env_clear().env("PATH", "client-path");
+            argv.connector_absent(probe, &["gemini"]).unwrap()
+        };
+        let guest = argv(tmp.path(), "guest");
+        assert!(lookup(&guest));
+        assert!(
+            lookup(&guest),
+            "the real launch must be able to reread the env file"
+        );
+        assert!(!lookup(&argv(&tmp.path().join("gone"), "guest")));
+        assert!(!lookup(&argv(tmp.path(), "denied")));
+        std::fs::create_dir(tmp.path().join("bin")).unwrap();
+        let binary = tmp.path().join("bin/gemini");
+        std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!lookup(&guest));
+    }
+
     /// #2414: the create-time pin must beat a live recompute, which collapses
     /// to `/workspace/<basename>` once the worktree's git linkage breaks.
     #[test]
@@ -466,6 +646,56 @@ mod tests {
             ["claude-agent-acp", "--stdio"]
         );
         assert_delivered_by_env_file(&argv, "MY_LITERAL", "hello");
+    }
+
+    /// A plugin's connector runs under its own name once installed and from the image until then.
+    /// The bundled agent a neutral boot falls back to always gets the image's copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_plugins_container_copy_never_stands_in_for_the_images() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let info = sandbox("aoe-sandbox-own-copy", None);
+        let mut config = sandbox_config(tmp.path(), &info);
+        config.spec.command = "zeta-acp".into();
+        config.spec.args = vec!["a b".into()];
+        let adapter = crate::acp::adapters::PluginAdapter {
+            plugin_id: "acme.zeta".into(),
+            plugin_dir: "/nonexistent".into(),
+            agent_id: "zeta".into(),
+            binary: "zeta-acp".into(),
+            args: Vec::new(),
+            upstream_package: "@acme/zeta-acp".into(),
+            upstream_pin: "1.0.0".into(),
+            package_dir: "adapter".into(),
+            agent_cli: None,
+            granted_digest: None,
+        };
+        let own = adapter.container_binary();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let add = |name: &str, says: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho \"{says} $1\"\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let run = |config: &SpawnConfig| {
+            let argv = build_sandbox_docker_argv(config, &info, "/workspace/proj").unwrap();
+            let command = &argv.docker_args[argv.exec_prefix_len..];
+            let output = std::process::Command::new("/usr/bin/env")
+                .args(command)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        add("zeta-acp", "image");
+        config.spec.plugin_adapter = Some(adapter);
+        assert_eq!(run(&config), "image a b\n", "before an install");
+        add(&own, "plugin");
+        assert_eq!(run(&config), "plugin a b\n");
+        config.spec.plugin_adapter = None;
+        assert_eq!(run(&config), "image a b\n", "the bundled agent");
     }
 
     /// `-e KEY` names the credential, the value rides `inherit_env`, and the

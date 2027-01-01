@@ -1121,6 +1121,43 @@ installs it: `aoe acp doctor --fix --adapter @aoe:<adapter>` for a pinned adapte
 a plugin's adapter installs is decided when the Session starts or by `doctor --fix`;
 see [Structured view troubleshooting](structured-view/troubleshooting.md).
 
+For a sandboxed Session, `install-agent` runs npm inside the container, and
+`container_install_command` is the command that does the same by hand, run where
+the Daemon runs. It installs to npm's own prefix, or over the copy that shadows
+that prefix on the `PATH` the Session's connector starts with. When that `PATH`
+does not find the new copy afterwards, `success` is false and `stderr` says what
+it finds.
+
+A plugin's adapter installs from the plugin's approved lock, under a name of its
+own for that lock (`aoe-connector-<hash>`), so the image's copy stays in place. When the
+plugin's proxy failed and the bundled agent that AoE fell back to failed too,
+the install is the bundled agent's instead.
+
+A Session whose command override starts another program gets no install, since
+AoE would not change what runs: it answers like a refused connector, below.
+
+When AoE refuses the plugin's connector, `npm_installable` is false,
+`install_refused` says why and what to do, and `install-agent` returns `400` with
+`error: "adapter_refused"` and the same text. That covers files that are not the
+ones approved, a lock that is not valid or needs an install script, and, also for
+a host Session, a plugin that takes over a bundled Agent and can't run it. A
+`409` with `error: "adapter_changed"` means that, for a sandboxed Session, the
+plugin's approval, the Session's connector or the `PATH` or directory it starts
+with changed during the install, or could not be confirmed. A plugin's connector
+is not replaced when the change is seen before the switch. After a change during
+the switch, or for a bundled connector, the install may be where the Session no
+longer finds it. Send the request again. The command by hand installs only the
+files that were approved when AoE made it, and stops when they have changed
+since. It does not check the approval again.
+
+`install-agent` returns `504` with `error: "install_timeout"` when npm runs for
+more than 180 seconds, or when the sandbox takes more than 30 seconds to switch
+to a plugin's new adapter. Send the request again: a plugin's adapter that npm
+did not finish in time never replaces the one in use.
+
+A connector that is running keeps its version through a reinstall. Once it has
+stopped, an install at least an hour after it last started removes that version.
+
 ## POST /api/sessions
 
 Create a session. The web dashboard uses this endpoint for the new-session

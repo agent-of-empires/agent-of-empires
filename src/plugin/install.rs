@@ -564,8 +564,8 @@ pub(crate) fn recover_stale_staging() -> Result<()> {
         Err(error) => return Err(error).context("inspecting plugin staging evidence"),
         Ok(_) => {}
     }
-    let _operation = crate::session::try_acquire_storage_flock(&root, OPERATION_LOCK)?
-        .context("another plugin operation owns staging recovery")?;
+    let _operation =
+        try_lock_operation(&root)?.context("another plugin operation owns staging recovery")?;
     recover_staging(&root)
 }
 
@@ -584,6 +584,13 @@ pub fn check_recovery_evidence() -> Result<()> {
     check_recovery_evidence_inner(true)
 }
 
+/// [`check_recovery_evidence`] for async callers: recovery can wait for the operation lock.
+pub(super) async fn check_recovery_evidence_async() -> Result<()> {
+    tokio::task::spawn_blocking(check_recovery_evidence)
+        .await
+        .context("plugin recovery check failed")?
+}
+
 fn check_not_fenced_by_this_process(root: &Path) -> Result<()> {
     let state = RECOVERY_STATE.lock();
     if state.unknown_root || state.roots.contains(root) {
@@ -594,13 +601,13 @@ fn check_not_fenced_by_this_process(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_recovery_evidence_inner(allow_live_staging: bool) -> Result<()> {
+pub(crate) fn check_recovery_evidence_inner(allow_live_staging: bool) -> Result<()> {
     let root = crate::session::get_app_dir()?;
     check_not_fenced_by_this_process(&root)?;
-    let live = LIVE_STAGING.lock();
+    let live = allow_live_staging.then(|| LIVE_STAGING.lock());
     for name in [RECOVERY_MARKER, STAGING_MARKER, publication::MARKER] {
         let evidence = root.join(name);
-        if name == STAGING_MARKER && allow_live_staging && live.contains(&evidence) {
+        if name == STAGING_MARKER && live.as_ref().is_some_and(|live| live.contains(&evidence)) {
             continue;
         }
         match std::fs::symlink_metadata(&evidence) {
@@ -639,16 +646,29 @@ pub fn recover_stale_publication() -> Result<()> {
     if !publication::exists(&app)? {
         return Ok(());
     }
-    let _operation = crate::session::try_acquire_storage_flock(&app, OPERATION_LOCK)?
-        .context("another plugin operation owns publication recovery")?;
+    let _operation =
+        try_lock_operation(&app)?.context("another plugin operation owns publication recovery")?;
     publication::recover(&app)
+}
+
+/// The operation lock, or `None` while an operation runs. The connector sweep holds it for
+/// moments at a time, so a short retry keeps the sweep from reading as an operation.
+fn try_lock_operation(root: &Path) -> Result<Option<StorageFlock>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        let lock = crate::session::try_acquire_storage_flock(root, OPERATION_LOCK)?;
+        if lock.is_some() || std::time::Instant::now() >= deadline {
+            return Ok(lock);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 pub fn begin_operation() -> Result<Arc<StorageFlock>> {
     let root = crate::session::get_app_dir()?;
     #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(&root, "operation-admission");
-    let lock = crate::session::try_acquire_storage_flock(&root, OPERATION_LOCK)
+    let lock = try_lock_operation(&root)
         .context("acquiring plugin operation lock")?
         .map(Arc::new);
     // An operation that ended in recovery keeps the lock, so it must not read as a running one.
@@ -671,12 +691,26 @@ pub fn begin_operation() -> Result<Arc<StorageFlock>> {
     Ok(lock)
 }
 
+/// [`begin_operation`] for async callers: its retry and recovery block the thread.
+pub async fn begin_operation_async() -> Result<Arc<StorageFlock>> {
+    tokio::task::spawn_blocking(begin_operation)
+        .await
+        .context("plugin operation admission failed")?
+}
+
+/// Held by every write of a plugin's `enabled`, taken after [`begin_operation`]: a toggle changes
+/// which connector a Session runs, so it waits out a publish.
+pub fn hold_toggle() -> Result<StorageFlock> {
+    crate::acp::adapters::try_lock_grant(&crate::session::get_app_dir()?)
+}
+
 pub fn set_enabled(plugin_id: &str, enabled: bool) -> Result<()> {
     let _operation = begin_operation()?;
     let registry = super::reload_registry();
     if registry.get(plugin_id).is_none() {
         bail!("unknown plugin {plugin_id:?}; see `aoe plugin list`");
     }
+    let _grant = hold_toggle()?;
     enable_in_config(plugin_id, enabled)?;
     super::reload_registry();
     if !enabled {
@@ -727,6 +761,13 @@ pub fn web_toggle_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+async fn set_enabled_async(plugin_id: &str, enabled: bool) -> Result<()> {
+    let id = plugin_id.to_owned();
+    tokio::task::spawn_blocking(move || set_enabled(&id, enabled))
+        .await
+        .context("plugin toggle failed")?
+}
+
 /// Web RPC errors are terminal: idempotent local writes would bypass daemon
 /// authorization and live-worker reconciliation. Other plugins retain local fallback.
 pub async fn set_enabled_live(plugin_id: &str, enabled: bool) -> Result<LiveToggle> {
@@ -736,7 +777,7 @@ pub async fn set_enabled_live(plugin_id: &str, enabled: bool) -> Result<LiveTogg
     let endpoint = match crate::acp::client::discovery::discover_local() {
         Ok(endpoint) => endpoint,
         Err(_) => {
-            set_enabled(plugin_id, enabled)?;
+            set_enabled_async(plugin_id, enabled).await?;
             return Ok(LiveToggle::Local);
         }
     };
@@ -752,7 +793,7 @@ pub async fn set_enabled_live(plugin_id: &str, enabled: bool) -> Result<LiveTogg
         }
         Err(e) if plugin_id == "aoe.web" => Err(web_toggle_error(e.into())),
         Err(e) => {
-            set_enabled(plugin_id, enabled)?;
+            set_enabled_async(plugin_id, enabled).await?;
             Ok(LiveToggle::LocalDaemonStale {
                 reason: format!("{e}"),
             })
@@ -1334,7 +1375,7 @@ pub async fn install_bundle_plugin(
     dev: bool,
     log: OperationLog,
 ) -> Result<InstallReport> {
-    let operation = begin_operation()?;
+    let operation = begin_operation_async().await?;
     let prepared = prepare_install(input, dev, Some(operation.clone())).await?;
     if let Err(error) = approve_bundle_candidate(&prepared, &approval) {
         prepared.fetched.cleanup().await?;
@@ -1359,7 +1400,7 @@ pub async fn install_bundle_plugin(
 }
 
 pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<InstallReport> {
-    let operation = begin_operation()?;
+    let operation = begin_operation_async().await?;
     let prepared = prepare_install(input, dev, Some(operation.clone())).await?;
     eprintln!("{}", prepared.notice);
     let approval = (|| -> Result<()> {
@@ -1413,7 +1454,7 @@ pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<Install
 }
 
 pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
-    let operation = begin_operation()?;
+    let operation = begin_operation_async().await?;
     let p = prepare_install(input, dev, Some(operation)).await?;
     let consent = InstallConsent {
         id: p.id.clone(),
@@ -1442,7 +1483,7 @@ pub async fn apply_install(
     dev: bool,
     log: OperationLog,
 ) -> Result<InstallReport> {
-    let operation = begin_operation()?;
+    let operation = begin_operation_async().await?;
     let prepared = prepare_install(input, dev, Some(operation.clone())).await?;
     if prepared.fingerprint != expected_fingerprint {
         prepared.fetched.cleanup().await?;
@@ -1974,7 +2015,7 @@ fn apply_prepared(
 }
 
 async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcome> {
-    let operation = begin_operation()?;
+    let operation = begin_operation_async().await?;
     let prepared = prepare_update(id, true, Some(operation.clone())).await?;
     if mode != ConsentMode::CleanOnlyNonInteractive {
         eprintln!("{}", prepared.notice);
@@ -2129,7 +2170,7 @@ async fn changelog_of(p: &Prepared) -> UpdateChangelog {
 }
 
 pub async fn preview_update(id: &str, allow_local_source: bool) -> Result<UpdatePreview> {
-    let operation = begin_operation()?;
+    let operation = begin_operation_async().await?;
     let prepared = prepare_update(id, allow_local_source, Some(operation)).await?;
     let preview = if prepared.prior_fingerprint.as_ref() == Some(&prepared.fingerprint)
         && prepared.installed_matches_source
@@ -2170,7 +2211,7 @@ pub async fn apply_update(
     allow_local_source: bool,
     log: OperationLog,
 ) -> Result<InstallReport> {
-    let operation = begin_operation()?;
+    let operation = begin_operation_async().await?;
     let prepared = prepare_update(id, allow_local_source, Some(operation.clone())).await?;
     match &expected_fingerprint {
         Some(expected) if *expected != prepared.fingerprint => {
@@ -2305,6 +2346,7 @@ pub fn approve_installed(
     {
         bail!("{id} or its effective approval policy changed since disclosure; review it again");
     }
+    let _grant = crate::acp::adapters::try_lock_grant(&crate::session::get_app_dir()?)?;
     update_config(|config| {
         let Some(entry) = config.plugins.get_mut(id) else {
             bail!("{id} is not an installed external plugin");
@@ -2434,6 +2476,8 @@ fn is_installed_external(id: &str) -> Result<bool> {
 
 /// Drop the plugin's directory, config entry and lock entry.
 fn remove_external(id: &str) -> Result<()> {
+    // Before anything is removed, so a refusal leaves the plugin whole.
+    let grant = crate::acp::adapters::try_lock_grant(&crate::session::get_app_dir()?)?;
     // Outside the daemon the store is not ours to write: only the obligation is
     // recorded, first so an interruption cannot lose it. The daemon clears the
     // rows once no worker of this plugin runs, now or at its next start.
@@ -2451,8 +2495,9 @@ fn remove_external(id: &str) -> Result<()> {
     let dir = super::plugins_dir()?.join(id);
     remove_owned_tree(&dir).with_context(|| format!("removing {}", dir.display()))?;
     update_config(|config| config.plugins.remove(id))?;
+    drop(grant);
     if let Ok(app_dir) = crate::session::get_app_dir() {
-        crate::acp::adapters::remove_plugin_adapters(&app_dir, id);
+        crate::acp::adapters::remove_uninstalled_plugin_adapters(&app_dir, id);
     }
     let mut lock = Lockfile::load()?;
     if lock.remove(id) {
@@ -5898,6 +5943,16 @@ primitive_schema_version = 3
             );
         })
         .unwrap();
+        // A connector switch in a sandbox refuses the uninstall before anything is removed.
+        let tree = plugins.join("acme.thing");
+        std::fs::create_dir_all(&tree).unwrap();
+        let switching =
+            crate::acp::adapters::lock_grant(&crate::session::get_app_dir().unwrap()).unwrap();
+        let err = uninstall("acme.thing").unwrap_err().to_string();
+        assert!(err.contains("Try again"), "{err}");
+        assert!(tree.exists() && Config::load().unwrap().plugins.contains_key("acme.thing"));
+        drop(switching);
+        std::fs::remove_dir(&tree).unwrap();
         uninstall("acme.thing").unwrap();
         assert!(!Config::load().unwrap().plugins.contains_key("acme.thing"));
     }

@@ -2868,7 +2868,7 @@ impl RetryStartingGuard {
                 | AcpError::RetainedRuntimeUnavailable(_)
                 | AcpError::IncompatibleAgent(_),
             ) => false,
-            E::Acp(_) | E::InvalidAgentCommand(_) => true,
+            E::Acp(_) | E::InvalidAgentCommand(_) | E::AgentUnavailable(_) => true,
             E::UnknownSession(_)
             | E::UnknownAgent(_)
             | E::AgentRetired(_)

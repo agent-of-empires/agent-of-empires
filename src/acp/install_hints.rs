@@ -27,7 +27,9 @@ pub fn install_hint_for(binary: &str) -> Option<&'static str> {
 /// the adapters aoe pins, so a container gets the version a host runs.
 pub fn npm_package_for(binary: &str) -> Option<String> {
     match binary {
-        "claude-agent-acp" | "codex-acp" => crate::acp::adapters::pinned_npm_spec(binary),
+        "claude-agent-acp" | "codex-acp" | "pi-acp" => {
+            crate::acp::adapters::pinned_npm_spec(binary)
+        }
         "gemini" => Some("@google/gemini-cli".into()),
         _ => None,
     }

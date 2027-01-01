@@ -7,7 +7,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::acp::adapter_lock::{self, AdapterLockError};
+use crate::acp::adapter_lock::{self, AdapterInputs, AdapterLockError};
 use crate::acp::node::{NodeSource, ResolvedNode};
 use crate::session::StorageFlock;
 
@@ -50,7 +50,7 @@ pub struct PluginAdapter {
     pub upstream_pin: String,
     pub package_dir: String,
     pub agent_cli: Option<AgentCli>,
-    /// The inputs digest the plugin's grant approved; `None` installs and runs nothing.
+    /// The inputs digest the plugin's grant approved; `None` installs and runs nothing on the host.
     pub granted_digest: Option<String>,
 }
 
@@ -142,6 +142,9 @@ pub enum AdapterError {
     },
     #[error("adapter lock refused: {0}")]
     LockMismatch(String),
+    /// The files are not the ones the plugin's grant approved, or can't be read.
+    #[error("adapter lock refused: {0}")]
+    NotApproved(String),
     #[error("`{0}` needs an install script, which aoe does not run for a plugin adapter")]
     NeedsInstallScript(String),
     #[error("io error: {0}")]
@@ -153,7 +156,7 @@ impl From<AdapterLockError> for AdapterError {
         match error {
             AdapterLockError::Mismatch(reason) => Self::LockMismatch(reason),
             AdapterLockError::Unreadable(reason) => {
-                Self::LockMismatch(format!("inputs unreadable: {reason}"))
+                Self::NotApproved(format!("inputs unreadable: {reason}"))
             }
         }
     }
@@ -332,7 +335,44 @@ fn plugin_install_digest(inputs_digest: &str, omit_optional: bool) -> String {
     sha256_hex(format!("{inputs_digest}\0{PLUGIN_RECIPE}\0{flags}").as_bytes())
 }
 
+/// Runs the published connector `$0`, or the image's `$1`. The published link points to
+/// `.aoe-entry` at the version root, so launch and cleanup use the same `.run.<pid>` directory.
+/// Recheck the link after pinning the version, in case a reinstall switched it first.
+pub const CONTAINER_LAUNCH_SCRIPT: &str = concat!(
+    r#"b=$1; shift; if l=$(command -v "$0"); then b=$l; while t=$(readlink "$l"); do "#,
+    r#"case $t in /*/lib/aoe-plugin-adapters/*/.aoe-entry) ;; *) break;; esac; "#,
+    r#"r=${t%/*}/.run.$$; pin=; { : > "$r"; } 2>/dev/null && pin=1; "#,
+    r#"if [ "$(readlink "$l")" = "$t" ]; then "#,
+    r#"[ "$pin" ] || { echo "Can't keep the installed connector in use. Reinstall it and try again." >&2; exit 1; }; "#,
+    r#"b=$(readlink "$t") || exit 1; break; fi; "#,
+    r#"if [ "$pin" ]; then rm -f "$r"; fi; done; fi; exec "$b" "$@""#,
+);
+
 impl PluginAdapter {
+    /// What a container's install of this adapter is called on PATH. The image's copy keeps the
+    /// plain binary name, which a neutral boot runs. The approved lock is part of the name, so an
+    /// install under an earlier approval never runs, even one that lands late.
+    pub fn container_binary(&self) -> String {
+        let lock = self.granted_digest.as_deref().unwrap_or_default();
+        let key = [&self.plugin_id, &self.agent_id, &self.binary, lock].join("\0");
+        format!("aoe-connector-{}", &sha256_hex(key.as_bytes())[..16])
+    }
+
+    /// Runs that install in a container, or the image's copy while there is none.
+    pub(crate) fn container_argv(&self, args: &[String]) -> Vec<String> {
+        [
+            "sh",
+            "-c",
+            CONTAINER_LAUNCH_SCRIPT,
+            &self.container_binary(),
+            &self.binary,
+        ]
+        .map(str::to_string)
+        .into_iter()
+        .chain(args.iter().cloned())
+        .collect()
+    }
+
     /// `<plugin>/<agent>/<binary>`: holds each version of this adapter and its install lock.
     fn parent(&self, app_dir: &Path) -> Option<PathBuf> {
         (one_component(&self.agent_id) && one_component(&self.binary))
@@ -354,6 +394,76 @@ impl PluginAdapter {
         let marker = std::fs::read_to_string(dir.join(DIGEST_FILE)).ok()?;
         (marker.trim() == expected).then_some(())?;
         self.package_bin(&dir).ok()
+    }
+
+    /// The files in the plugin tree, when they are the ones `expected_digest` approved.
+    fn approved_inputs(&self, expected_digest: &str) -> Result<AdapterInputs, AdapterError> {
+        let inputs = adapter_lock::read_inputs(&self.plugin_dir, &self.package_dir)?;
+        // Before the validation, so a changed file never reads as the author's mistake.
+        if adapter_lock::inputs_digest(&inputs) != expected_digest {
+            return Err(AdapterError::NotApproved(
+                "the lock differs from the one approved".into(),
+            ));
+        }
+        adapter_lock::validate(
+            &inputs,
+            &self.upstream_package,
+            &self.upstream_pin,
+            &self.binary,
+        )?;
+        Ok(inputs)
+    }
+
+    /// Locks the plugin's grant while it still approves this adapter's lock, for a caller that
+    /// publishes an install under it.
+    pub fn hold_approval(&self) -> Result<StorageFlock, AdapterError> {
+        let grant = crate::session::get_app_dir()
+            .and_then(|app_dir| lock_grant(&app_dir))
+            .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        if self.granted_digest.is_none()
+            || approved_digest(&self.plugin_id, &self.agent_id) != self.granted_digest
+        {
+            return Err(AdapterError::LockMismatch(
+                "the plugin's approval changed during the install".into(),
+            ));
+        }
+        Ok(grant)
+    }
+
+    /// What to tell a person when AoE refuses to install this adapter in a container.
+    pub fn sandbox_refusal(&self, error: &AdapterError) -> String {
+        let id = &self.plugin_id;
+        match error {
+            AdapterError::NotApproved(_) => files_not_approved(id),
+            _ => format!(
+                "AoE can't install the connector that plugin `{id}` pins. Ask the plugin's author for a fixed version."
+            ),
+        }
+    }
+
+    /// The approved files for an install in a Linux container, and the path of the pinned
+    /// package's bin beneath the install. Optional packages stay in: nothing points a
+    /// sandboxed adapter at a CLI outside its package.
+    pub fn sandbox_inputs(
+        &self,
+        expected_digest: &str,
+    ) -> Result<(AdapterInputs, String), AdapterError> {
+        let inputs = self.approved_inputs(expected_digest)?;
+        refuse_install_scripts(&inputs.package_lock, false, &CONTAINER_PLATFORM)?;
+        let package = format!("node_modules/{}", self.upstream_package);
+        let lock: serde_json::Value =
+            serde_json::from_slice(&inputs.package_lock).unwrap_or_default();
+        let bin = &lock["packages"][&package]["bin"];
+        let bin = bin
+            .as_str()
+            .or_else(|| bin[&self.binary].as_str())
+            .map(Path::new)
+            .filter(|bin| {
+                bin.components()
+                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+            })
+            .ok_or_else(|| AdapterError::BinaryMissing(self.binary.clone()))?;
+        Ok((inputs, format!("{package}/{}", bin.display())))
     }
 
     /// The pinned package's own `bin` for `binary`, beneath the package: a dependency can
@@ -394,9 +504,28 @@ impl PluginAdapter {
     }
 }
 
+/// How a person fixes a plugin whose files changed since they approved it. A reserved id needs
+/// its pinned release, so its edits can't be approved.
+pub(crate) fn files_not_approved(plugin_id: &str) -> String {
+    let reserved = aoe_plugin_api::PluginId::new(plugin_id.to_owned())
+        .is_ok_and(|id| id.is_reserved_namespace());
+    let approve = if reserved {
+        ""
+    } else {
+        ", or approve them in the TUI's plugin manager"
+    };
+    format!(
+        "Plugin `{plugin_id}`'s files are not the ones you approved. Run `aoe plugin update {plugin_id}` where the Daemon runs{approve}."
+    )
+}
+
 /// `--ignore-scripts` would leave a package that needs its install script broken.
-/// Optional entries are skipped when the install omits them or npm skips them on this host.
-fn refuse_install_scripts(lock: &[u8], omit_optional: bool) -> Result<(), AdapterError> {
+/// Optional entries are skipped when the install omits them or npm skips them on `platform`.
+fn refuse_install_scripts(
+    lock: &[u8],
+    omit_optional: bool,
+    platform: &NpmPlatform,
+) -> Result<(), AdapterError> {
     let lock: serde_json::Value = serde_json::from_slice(lock).unwrap_or_default();
     match lock["packages"]
         .as_object()
@@ -404,45 +533,71 @@ fn refuse_install_scripts(lock: &[u8], omit_optional: bool) -> Result<(), Adapte
         .flatten()
         .find(|(_, entry)| {
             entry["hasInstallScript"] == true
-                && !(entry["optional"] == true && (omit_optional || excluded_on_host(entry)))
+                && !(entry["optional"] == true && (omit_optional || platform.excludes(entry)))
         }) {
         Some((key, _)) => Err(AdapterError::NeedsInstallScript(key.clone())),
         None => Ok(()),
     }
 }
 
-/// Whether the lock entry's `os`, `cpu` or `libc` fields rule out this host.
-fn excluded_on_host(entry: &serde_json::Value) -> bool {
-    let os = match std::env::consts::OS {
-        "macos" => "darwin",
-        "windows" => "win32",
-        other => other,
-    };
-    let cpu = match std::env::consts::ARCH {
-        "x86_64" => "x64",
-        "aarch64" => "arm64",
-        "x86" => "ia32",
-        other => other,
-    };
-    let libc = if cfg!(target_env = "musl") {
-        "musl"
-    } else {
-        "glibc"
-    };
-    let excludes = |field: &str, host: &str| {
-        let names: Vec<&str> = entry[field]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|name| name.as_str())
-            .collect();
-        let allowed = names.iter().filter(|name| !name.starts_with('!'));
-        names
-            .iter()
-            .any(|name| name.strip_prefix('!') == Some(host))
-            || (allowed.clone().count() > 0 && !allowed.into_iter().any(|name| *name == host))
-    };
-    excludes("os", os) || excludes("cpu", cpu) || (os == "linux" && excludes("libc", libc))
+/// Where npm runs, by npm's names. An unknown field rules out no package.
+struct NpmPlatform {
+    os: &'static str,
+    cpu: Option<&'static str>,
+    libc: Option<&'static str>,
+}
+
+/// A sandbox container, whose image can be for another CPU than the host's.
+const CONTAINER_PLATFORM: NpmPlatform = NpmPlatform {
+    os: "linux",
+    cpu: None,
+    libc: None,
+};
+
+impl NpmPlatform {
+    fn host() -> Self {
+        let os = match std::env::consts::OS {
+            "macos" => "darwin",
+            "windows" => "win32",
+            other => other,
+        };
+        let cpu = match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            "x86" => "ia32",
+            other => other,
+        };
+        let libc = if cfg!(target_env = "musl") {
+            "musl"
+        } else {
+            "glibc"
+        };
+        Self {
+            os,
+            cpu: Some(cpu),
+            libc: (os == "linux").then_some(libc),
+        }
+    }
+
+    /// Whether the lock entry's `os`, `cpu` or `libc` fields rule this platform out.
+    fn excludes(&self, entry: &serde_json::Value) -> bool {
+        let excludes = |field: &str, host: &str| {
+            let names: Vec<&str> = entry[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|name| name.as_str())
+                .collect();
+            let allowed = names.iter().filter(|name| !name.starts_with('!'));
+            names
+                .iter()
+                .any(|name| name.strip_prefix('!') == Some(host))
+                || (allowed.clone().count() > 0 && !allowed.into_iter().any(|name| *name == host))
+        };
+        excludes("os", self.os)
+            || self.cpu.is_some_and(|cpu| excludes("cpu", cpu))
+            || self.libc.is_some_and(|libc| excludes("libc", libc))
+    }
 }
 
 /// `$AOE_DATA_DIR/acp-worker/adapter-versions`, the parent of every adapter's
@@ -503,7 +658,7 @@ fn install_digest(adapter: &BundledAdapter) -> String {
     sha256_hex(&bytes)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -660,20 +815,9 @@ fn install_plugin_with_cancel(
     cancel: &CancellationToken,
 ) -> Result<(), AdapterError> {
     sweep_orphaned_plugin_adapters(app_dir);
-    let inputs = adapter_lock::read_inputs(&adapter.plugin_dir, &adapter.package_dir)?;
-    adapter_lock::validate(
-        &inputs,
-        &adapter.upstream_package,
-        &adapter.upstream_pin,
-        &adapter.binary,
-    )?;
-    if adapter_lock::inputs_digest(&inputs) != expected_digest {
-        return Err(AdapterError::LockMismatch(
-            "the lock differs from the one approved".into(),
-        ));
-    }
+    let inputs = adapter.approved_inputs(expected_digest)?;
     let omit_optional = adapter.agent_cli.is_some();
-    refuse_install_scripts(&inputs.package_lock, omit_optional)?;
+    refuse_install_scripts(&inputs.package_lock, omit_optional, &NpmPlatform::host())?;
     let build = VersionBuild {
         binary: &adapter.binary,
         parent: adapter
@@ -699,7 +843,7 @@ fn install_plugin_with_cancel(
         || adapter.package_bin(&final_dir).is_ok(),
         |staged| {
             adapter.package_bin(staged)?;
-            let grant = lock_grant(app_dir).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+            let grant = lock_install_grant(app_dir, timeout.map(|_| cancel))?;
             // An update, rollback or uninstall since the caller read the grant.
             if approved_now().as_deref() != Some(expected_digest) {
                 return Err(AdapterError::LockMismatch(
@@ -712,18 +856,16 @@ fn install_plugin_with_cancel(
     Ok(())
 }
 
-/// The adapter digest `plugin_id`'s grant in config approves for `agent_id` now. Read from
-/// disk, not the registry snapshot, since another process may have updated the plugin.
+/// The adapter digest `plugin_id`'s grant in config approves for `agent_id` now, `None` while the
+/// plugin is off. Read from disk, not the registry snapshot, since another process may have updated the plugin.
 fn approved_digest(plugin_id: &str, agent_id: &str) -> Option<String> {
     let config = crate::session::Config::load().ok()?;
-    let grant = config.plugins.get(plugin_id)?.grant.as_ref()?;
+    let plugin = config
+        .plugins
+        .get(plugin_id)
+        .filter(|plugin| plugin.enabled)?;
+    let grant = plugin.grant.as_ref()?;
     grant.adapter_digests.get(agent_id).cloned()
-}
-
-/// Whether config still lists `plugin_id`. An update moves its tree aside first; an
-/// unreadable config counts as listed.
-fn plugin_is_listed(plugin_id: &str) -> bool {
-    crate::session::Config::load().map_or(true, |config| config.plugins.contains_key(plugin_id))
 }
 
 /// One version of an adapter to build from `files`, staged side by side.
@@ -752,6 +894,25 @@ pub(crate) fn lock_grant(app_dir: &Path) -> anyhow::Result<StorageFlock> {
         .with_context(|| format!("locking {}", app_dir.join(GRANT_LOCK).display()))
 }
 
+/// [`lock_grant`] for a change that must not wait out a sandbox's switch to a new adapter. A
+/// host publish holds the lock for one rename, so it gets two seconds.
+pub(crate) fn try_lock_grant(app_dir: &Path) -> anyhow::Result<StorageFlock> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if let Some(grant) = crate::session::try_acquire_storage_flock(app_dir, GRANT_LOCK)
+            .with_context(|| format!("locking {}", app_dir.join(GRANT_LOCK).display()))?
+        {
+            return Ok(grant);
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "Another plugin change or connector install is finishing, so this plugin was not changed. Try again in a minute."
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 const INSTALL_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 // Observe the installer's first actual lock conflict, not a scheduling window.
@@ -774,6 +935,28 @@ fn check_install_cancel(cancel: &CancellationToken) -> Result<(), AdapterError> 
         return Err(AdapterError::Cancelled);
     }
     Ok(())
+}
+
+/// A sandbox switch can hold the grant while a host build finishes staging.
+fn lock_install_grant(
+    app_dir: &Path,
+    cancel: Option<&CancellationToken>,
+) -> Result<StorageFlock, AdapterError> {
+    let Some(cancel) = cancel else {
+        return lock_grant(app_dir).map_err(|e| std::io::Error::other(format!("{e:#}")).into());
+    };
+    loop {
+        check_install_cancel(cancel)?;
+        let grant = crate::session::try_acquire_storage_flock(app_dir, GRANT_LOCK)
+            .with_context(|| format!("locking {}", app_dir.join(GRANT_LOCK).display()))
+            .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+        if let Some(grant) = grant {
+            return Ok(grant);
+        }
+        #[cfg(test)]
+        signal_install_wait("grant");
+        std::thread::sleep(INSTALL_LOCK_POLL);
+    }
 }
 
 fn lock_install_serial<'a>(
@@ -956,6 +1139,9 @@ fn build_version_with_mutex(
     // a matching digest behind.
     std::fs::write(tmp.join(DIGEST_FILE), format!("{}\n", build.digest))?;
 
+    check_install_cancel(cancel).inspect_err(|_| {
+        _ = std::fs::remove_dir_all(&tmp);
+    })?;
     // Anything here failed the digest check, so it is an incomplete install.
     remove_install_dir(&final_dir)
         .and_then(|()| std::fs::rename(&tmp, &final_dir))
@@ -1229,10 +1415,25 @@ fn hold_version_lease_after(
 
 /// Remove the versions in `parent` other than `current` that no runner holds.
 fn remove_unused_versions(parent: &Path, current: &Path) {
+    remove_retired(retire_unused_versions(parent, current));
+}
+
+fn remove_retired(versions: Vec<PathBuf>) {
+    for path in versions {
+        if let Err(error) = std::fs::remove_dir_all(&path) {
+            warn!(target: "acp.adapters", path = %path.display(), %error, "failed to remove an old adapter version");
+        }
+    }
+}
+
+/// Moves those versions aside, which is quick, for the caller to remove.
+fn retire_unused_versions(parent: &Path, current: &Path) -> Vec<PathBuf> {
+    let mut retired = Vec::new();
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
+        return retired;
     };
-    for entry in entries.flatten() {
+    // Listed first: the renames below add entries to the same dir.
+    for entry in entries.flatten().collect::<Vec<_>>() {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -1248,25 +1449,36 @@ fn remove_unused_versions(parent: &Path, current: &Path) {
         else {
             continue;
         };
-        // Held through the removal, so no runner can lease the version midway.
+        // Held through the move, so no runner can lease the version midway.
         if lease.try_lock().is_err() {
             continue;
         }
-        if let Err(error) = std::fs::remove_dir_all(&path) {
-            warn!(target: "acp.adapters", path = %path.display(), %error, "failed to remove an old adapter version");
+        let aside = parent.join(format!(".old.{}", uuid::Uuid::new_v4().simple()));
+        match std::fs::rename(&path, &aside) {
+            Ok(()) => retired.push(aside),
+            Err(error) => {
+                warn!(target: "acp.adapters", path = %path.display(), %error, "failed to retire an old adapter version")
+            }
         }
     }
+    retired
 }
 
-/// Remove every version of `plugin_id`'s adapters that no runner leases, and the dirs that
-/// empty out.
-pub fn remove_plugin_adapters(app_dir: &Path, plugin_id: &str) {
-    remove_plugin_adapters_inner(app_dir, plugin_id, true);
+/// Remove an uninstalled plugin's adapters. A version a runner leases and a binary dir an install
+/// is using stay for a later sweep.
+pub fn remove_uninstalled_plugin_adapters(app_dir: &Path, plugin_id: &str) {
+    remove_orphaned_plugin_adapters(app_dir, plugin_id, |agent_id, binary| {
+        (!adapter_is_declared(app_dir, plugin_id, agent_id, binary)).then_some(())
+    });
 }
 
-/// With `wait` false (the orphan sweep), a binary dir is skipped when its install lock is
-/// held or, once the lock is taken, config lists the plugin again.
-fn remove_plugin_adapters_inner(app_dir: &Path, plugin_id: &str, wait: bool) {
+/// Removes each `(agent, binary)` that `orphaned` returns a guard for. The guard lives until the
+/// versions are out of reach, not through the slow removal.
+fn remove_orphaned_plugin_adapters<G>(
+    app_dir: &Path,
+    plugin_id: &str,
+    orphaned: impl Fn(&std::ffi::OsStr, &std::ffi::OsStr) -> Option<G>,
+) {
     let Some(root) = plugin_adapters_dir(app_dir, plugin_id) else {
         return;
     };
@@ -1288,15 +1500,13 @@ fn remove_plugin_adapters_inner(app_dir: &Path, plugin_id: &str, wait: bool) {
                 else {
                     break;
                 };
-                let locked = if wait {
-                    install_lock.lock().is_ok()
-                } else {
-                    install_lock.try_lock().is_ok()
+                if install_lock.try_lock().is_err() {
+                    break;
+                }
+                let Some(guard) = orphaned(&agent.file_name(), &entry.file_name()) else {
+                    break;
                 };
-                if !locked
-                    || (!wait && plugin_is_listed(plugin_id))
-                    || clean_locked_binary_dir(&parent, &install_lock)
-                {
+                if clean_locked_binary_dir(&parent, &install_lock, guard) {
                     break;
                 }
             }
@@ -1306,14 +1516,56 @@ fn remove_plugin_adapters_inner(app_dir: &Path, plugin_id: &str, wait: bool) {
     _ = std::fs::remove_dir(&root);
 }
 
+/// Whether the installed `plugin_id` declares `binary` as `agent_id`'s adapter. Read from disk:
+/// the registry leaves out disabled plugins, and another process may have updated this one.
+/// Every adapter counts as declared while an update, also an interrupted one, can still roll back
+/// to the old manifest, without a readable manifest while config lists the plugin, and without a
+/// readable config.
+fn adapter_is_declared(
+    app_dir: &Path,
+    plugin_id: &str,
+    agent_id: &std::ffi::OsStr,
+    binary: &std::ffi::OsStr,
+) -> bool {
+    // Without a readable config, a backup can't be told from a plugin.
+    let Ok(config) = crate::session::Config::load() else {
+        return true;
+    };
+    let is_listed = |id: &str| config.plugins.contains_key(id);
+    let plugins = crate::plugin::plugins_dir_in(app_dir);
+    // `<id>.bak` can also be an installed plugin of its own.
+    let backup = format!("{plugin_id}.bak");
+    if plugins.join(&backup).exists() && !is_listed(&backup) {
+        return true;
+    }
+    let manifest = std::fs::read_to_string(plugins.join(plugin_id).join("aoe-plugin.toml"))
+        .ok()
+        .and_then(|text| aoe_plugin_api::PluginManifest::from_toml_str(&text).ok());
+    let Some(manifest) = manifest else {
+        return is_listed(plugin_id);
+    };
+    manifest
+        .agent_integrations
+        .iter()
+        .filter_map(|integration| integration.acp.as_ref())
+        .filter(|acp| agent_id == acp.id.as_str())
+        .filter_map(|acp| acp.adapter.as_ref())
+        .any(|adapter| {
+            binary == crate::acp::resolved_agent::adapter_binary(&adapter.upstream_package)
+        })
+}
+
 /// Remove the unleased versions in `parent`, and `parent` when none is left, while holding
 /// its install lock. `false` without removing when `lock` is no longer the file at the path.
-fn clean_locked_binary_dir(parent: &Path, lock: &std::fs::File) -> bool {
+/// `guard` is dropped once the versions are moved aside.
+fn clean_locked_binary_dir<G>(parent: &Path, lock: &std::fs::File, guard: G) -> bool {
     if !lock_is_current(lock, &parent.join(".install.lock")) {
         return false;
     }
+    let retired = retire_unused_versions(parent, Path::new(""));
+    drop(guard);
+    remove_retired(retired);
     sweep_stale(parent);
-    remove_unused_versions(parent, Path::new(""));
     // Only the lock left: the binary has no version, so the dir goes with it.
     let empty = std::fs::read_dir(parent)
         .is_ok_and(|rest| rest.flatten().all(|e| e.file_name() == ".install.lock"));
@@ -1323,17 +1575,26 @@ fn clean_locked_binary_dir(parent: &Path, lock: &std::fs::File) -> bool {
     true
 }
 
-/// Remove the adapter installs of plugins no longer installed, which an uninstall left
-/// because a runner leased them. Leased versions and installs in progress stay.
-fn sweep_orphaned_plugin_adapters(app_dir: &Path) {
-    let plugins = crate::plugin::plugins_dir_in(app_dir);
+/// Remove the adapter installs no plugin declares any more, which an update or an uninstall left.
+/// Each decision holds the plugin operation lock until the versions are moved aside, so an update
+/// can't take the manifest back in between; while one runs or waits for recovery, everything stays
+/// for a later sweep.
+pub fn sweep_orphaned_plugin_adapters(app_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(app_dir.join("acp-worker").join("plugin-adapters")) else {
         return;
     };
     for entry in entries.flatten() {
-        let id = entry.file_name();
-        if let Some(id) = id.to_str().filter(|id| !plugins.join(id).exists()) {
-            remove_plugin_adapters_inner(app_dir, id, false);
+        if let Some(id) = entry.file_name().to_str() {
+            remove_orphaned_plugin_adapters(app_dir, id, |agent_id, binary| {
+                let operation = crate::session::try_acquire_storage_flock(
+                    app_dir,
+                    crate::plugin::install::OPERATION_LOCK,
+                )
+                .ok()
+                .flatten()?;
+                crate::plugin::install::check_recovery_evidence_inner(false).ok()?;
+                (!adapter_is_declared(app_dir, id, agent_id, binary)).then_some(operation)
+            });
         }
     }
 }
@@ -1497,6 +1758,11 @@ mod tests {
             agent_id: "acme-other".into(),
             ..adapter.clone()
         };
+        let reapproved = PluginAdapter {
+            granted_digest: Some("cd".repeat(32)),
+            ..adapter.clone()
+        };
+        assert_ne!(reapproved.container_binary(), adapter.container_binary());
         let (core, plugin) = (
             AdapterRef::Core(binary),
             AdapterRef::Plugin(Box::new(adapter)),
@@ -1570,6 +1836,11 @@ mod tests {
                 false,
             ),
             ("unapproved lock", lock(good, false), true),
+            (
+                "unapproved lock that is not valid either",
+                lock("https://evil.test/up-1.0.0.tgz", false),
+                true,
+            ),
             ("install script", lock(good, true), false),
         ];
         for (label, lock, unapproved) in cases {
@@ -1590,9 +1861,19 @@ mod tests {
             });
             let refused = match label {
                 "install script" => matches!(result, Err(AdapterError::NeedsInstallScript(_))),
-                _ => matches!(result, Err(AdapterError::LockMismatch(_))),
+                "foreign tarball" => matches!(result, Err(AdapterError::LockMismatch(_))),
+                _ => matches!(result, Err(AdapterError::NotApproved(_))),
             };
             assert!(refused, "{label}: {result:?}");
+            let error = adapter.sandbox_inputs(&digest).err().expect(label);
+            // Only a changed file is the user's to approve; the rest is the author's to fix.
+            let text = adapter.sandbox_refusal(&error);
+            assert_eq!(
+                text.contains("aoe plugin update acme"),
+                unapproved,
+                "{text}"
+            );
+            assert_eq!(text.contains("plugin's author"), !unapproved, "{text}");
         }
         assert!(!app.exists());
     }
@@ -1603,11 +1884,8 @@ mod tests {
             serde_json::json!({"packages": {"node_modules/cli": {"hasInstallScript": true, "optional": optional, "os": os}}})
                 .to_string()
         };
-        let host = match std::env::consts::OS {
-            "macos" => "darwin",
-            "windows" => "win32",
-            other => other,
-        };
+        let platform = NpmPlatform::host();
+        let host = platform.os;
         let (excluding, matching) = (
             serde_json::json!([format!("!{host}")]),
             serde_json::json!([host]),
@@ -1642,8 +1920,19 @@ mod tests {
             ),
         ];
         for (label, lock, omit_optional, accepted) in cases {
-            let result = refuse_install_scripts(lock.as_bytes(), omit_optional);
+            let result = refuse_install_scripts(lock.as_bytes(), omit_optional, &platform);
             assert_eq!(result.is_ok(), accepted, "{label}: {result:?}");
+        }
+        // A container's CPU is unknown, so only another OS excuses a script there.
+        for (field, name, accepted) in [
+            ("os", "darwin", true),
+            ("cpu", "x64", false),
+            ("cpu", "arm64", false),
+        ] {
+            let lock = serde_json::json!({"packages": {"node_modules/cli": {"hasInstallScript": true, "optional": true, field: [name]}}});
+            let result =
+                refuse_install_scripts(lock.to_string().as_bytes(), false, &CONTAINER_PLATFORM);
+            assert_eq!(result.is_ok(), accepted, "{name}: {result:?}");
         }
     }
 
@@ -1662,6 +1951,7 @@ mod tests {
     /// replaces the old version dir, and a lock no longer the current grant publishes nothing.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial]
     fn a_plugin_install_succeeds_and_upgrades_on_a_lock_change() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
@@ -1670,8 +1960,22 @@ mod tests {
         let node_bin = root.join("bin").join("node");
         std::fs::create_dir_all(node_bin.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&pkg_dir).unwrap();
-        // Installed, so the orphan sweep leaves its versions to `remove_unused_versions`.
-        std::fs::create_dir_all(crate::plugin::plugins_dir_in(&app).join("acme")).unwrap();
+        // Declared, so the orphan sweep leaves its versions to `remove_unused_versions`.
+        let installed = crate::plugin::plugins_dir_in(&app).join("acme");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(
+            installed.join("aoe-plugin.toml"),
+            "id = \"acme\"\nname = \"Acme\"\nversion = \"1.0.0\"\napi_version = 37\n\
+             capabilities = [\"acp.agent.provide\"]\n\
+             [[agent_integrations]]\ntool = \"acme-agent\"\n\
+             [agent_integrations.acp]\nid = \"acme-agent\"\ndisplay_name = \"Acme\"\n\
+             failure_policy = \"refuse\"\n\
+             [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
+             protocol_version = 2\nprimitive_schema_version = 4\n\
+             [agent_integrations.acp.adapter]\nupstream_package = \"up\"\n\
+             upstream_pin = \"1.0.0\"\npackage_dir = \"adapter\"\n",
+        )
+        .unwrap();
         let fake_npm = "#!/bin/sh\nmkdir -p node_modules/up/dist\ntouch node_modules/up/dist/x.js\n\
             echo '{\"name\":\"up\",\"version\":\"1.0.0\",\"bin\":{\"up\":\"dist/x.js\"}}' > node_modules/up/package.json\n";
         std::fs::write(&node_bin, fake_npm).unwrap();
@@ -1769,6 +2073,88 @@ mod tests {
             second,
             "the rollback kept its version"
         );
+
+        // Stop while waiting to publish must not wait for a sandbox switch or replace the version.
+        let operation = lock_grant(&app).unwrap();
+        std::thread::scope(|scope| {
+            let (contended, waiting) = std::sync::mpsc::channel();
+            let (done, completed) = std::sync::mpsc::channel();
+            let (app, node, adapter, stale) = (&app, &node, &adapter, &stale);
+            let cancel = CancellationToken::new();
+            let worker_cancel = cancel.clone();
+            let install = scope.spawn(move || {
+                INSTALL_WAIT.set(Some(contended));
+                let result = install_plugin_with_cancel(
+                    app,
+                    node,
+                    adapter,
+                    stale,
+                    Some(std::time::Duration::from_secs(10)),
+                    || Some(stale.clone()),
+                    &worker_cancel,
+                );
+                _ = done.send(result);
+            });
+            let waited_for = waiting.recv_timeout(std::time::Duration::from_secs(5));
+            cancel.cancel();
+            let before_release = completed.recv_timeout(std::time::Duration::from_secs(3));
+            drop(operation);
+            install.join().unwrap();
+            assert!(
+                matches!(before_release, Ok(Err(AdapterError::Cancelled))),
+                "installer did not cancel before grant release: {before_release:?}"
+            );
+            assert_eq!(waited_for, Ok("grant"));
+        });
+        assert_eq!(adapter_dirs(&parent), second);
+
+        // The plugin is turned off while npm runs, with its approval unchanged.
+        let _app = crate::session::test_support::isolate_app_dir();
+        let digest = write_lock("sha512-d");
+        let entry = crate::session::PluginConfig {
+            grant: serde_json::from_value(serde_json::json!({
+                "manifest_hash": "sha256:0",
+                "adapter_digests": {"acme-agent": digest},
+                "granted_at": "2026-01-01T00:00:00Z",
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        crate::session::config::update_config(|c| c.plugins.insert("acme".into(), entry)).unwrap();
+        assert_eq!(approved_digest("acme", "acme-agent"), Some(digest.clone()));
+        let gated = fake_npm.replacen(
+            '\n',
+            &format!(
+                "\ncd_to='{}'; : > \"$cd_to/staging\"; while [ ! -e \"$cd_to/go\" ]; do sleep 0.01; done\n",
+                tmp.path().display()
+            ),
+            1,
+        );
+        std::fs::write(&node.path, gated).unwrap();
+        std::thread::scope(|scope| {
+            let (app, node, adapter, digest) = (&app, &node, &adapter, &digest);
+            let install = scope.spawn(move || {
+                install_plugin(app, node, adapter, digest, None, || {
+                    approved_digest("acme", "acme-agent")
+                })
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !tmp.path().join("staging").exists() {
+                assert!(std::time::Instant::now() < deadline, "npm did not start");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            crate::session::config::update_config(|c| {
+                c.plugins.get_mut("acme").unwrap().enabled = false
+            })
+            .unwrap();
+            std::fs::write(tmp.path().join("go"), "").unwrap();
+            let result = install.join().unwrap();
+            assert!(
+                matches!(result, Err(AdapterError::LockMismatch(_))),
+                "{result:?}"
+            );
+        });
+        assert_eq!(adapter_dirs(&parent), second, "a disabled plugin published");
     }
 
     /// A bounded install kills npm's whole process group past its timeout, a lifecycle
@@ -2274,11 +2660,11 @@ chmod +x node_modules/.bin/codex-acp
         std::fs::write(parent.join(".install.lock"), b"").unwrap();
         let lease = hold_version_lease(&leased).unwrap();
 
-        remove_plugin_adapters(&app_dir, "acme");
+        remove_uninstalled_plugin_adapters(&app_dir, "acme");
         assert!(leased.exists() && !unused.exists());
 
         drop(lease);
-        remove_plugin_adapters(&app_dir, "acme");
+        remove_uninstalled_plugin_adapters(&app_dir, "acme");
         assert!(!root.exists());
     }
 
@@ -2307,22 +2693,27 @@ chmod +x node_modules/.bin/codex-acp
         std::fs::remove_file(parent.join(".install.lock")).unwrap();
         let _new = lock_install(&parent, None).unwrap();
 
-        assert!(!clean_locked_binary_dir(&parent, &old));
+        assert!(!clean_locked_binary_dir(&parent, &old, ()));
         assert!(parent.exists());
     }
 
-    /// The sweep clears an uninstalled plugin's leftover install and keeps an installed one's,
-    /// and one whose tree an update moved aside while config still lists it.
+    /// The sweep keeps what an installed plugin declares and clears what an update or an
+    /// uninstall left: a renamed agent, another binary, a dropped adapter, a gone plugin.
     #[test]
     #[serial_test::serial]
-    fn sweep_removes_adapters_of_uninstalled_plugins_only() {
+    fn sweep_removes_only_undeclared_adapters() {
         let _app = crate::session::test_support::isolate_app_dir();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        crate::session::test_support::install_zeta_acp_plugin(
+            "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+             upstream_pin = \"1.0.0\"\npackage_dir = \"adapter\"\n",
+        );
         let app_dir = crate::session::get_app_dir().unwrap();
-        let version = |id: &str| {
+        let version = |[id, agent, binary]: [&str; 3]| {
             let parent = plugin_adapters_dir(&app_dir, id)
                 .unwrap()
-                .join("a")
-                .join("b");
+                .join(agent)
+                .join(binary);
             let dir = parent.join("v");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(LEASE_FILE), b"").unwrap();
@@ -2330,24 +2721,57 @@ chmod +x node_modules/.bin/codex-acp
             std::fs::write(parent.join(".install.lock"), b"").unwrap();
             dir
         };
-        let (orphan, kept, updating) = (version("gone"), version("here"), version("updating"));
-        std::fs::create_dir_all(crate::plugin::plugins_dir_in(&app_dir).join("here")).unwrap();
+        let declared = version(["aoe.zeta", "zeta", "zeta"]);
+        let renamed = version(["aoe.zeta", "old-zeta", "zeta"]);
+        let rebuilt = version(["aoe.zeta", "zeta", "old-zeta"]);
+        let gone = version(["gone", "a", "b"]);
+        // An update moved its tree aside: config lists it, with no manifest to read.
+        let updating = version(["updating", "a", "b"]);
         crate::session::update_config(|config| {
             config.plugins.insert("updating".into(), Default::default())
         })
         .unwrap();
-        let lease = hold_version_lease(&orphan).unwrap();
+        let lease = hold_version_lease(&gone).unwrap();
 
         sweep_orphaned_plugin_adapters(&app_dir);
-        assert!(orphan.exists(), "a leased orphan stays");
+        assert!(declared.exists() && updating.exists());
+        assert!(!renamed.exists() && !rebuilt.exists());
+        assert!(gone.exists(), "a leased orphan stays");
 
         drop(lease);
+        // An update that drops the adapter, before and after it commits.
+        crate::session::test_support::install_zeta_acp_plugin("");
+        let backup = crate::plugin::plugins_dir_in(&app_dir).join("aoe.zeta.bak");
+        std::fs::create_dir(&backup).unwrap();
         sweep_orphaned_plugin_adapters(&app_dir);
-        assert!(!orphan.exists() && kept.exists() && updating.exists());
+        assert!(declared.exists(), "the update can still roll back");
+        let config = app_dir.join("config.toml");
+        let saved = std::fs::read(&config).unwrap();
+        std::fs::write(&config, "not toml [").unwrap();
+        sweep_orphaned_plugin_adapters(&app_dir);
+        assert!(declared.exists(), "an unreadable config hides the rollback");
+        std::fs::write(&config, saved).unwrap();
+        std::fs::remove_dir(&backup).unwrap();
+        let marker = app_dir.join(crate::plugin::install::RECOVERY_MARKER);
+        std::fs::write(&marker, "").unwrap();
+        sweep_orphaned_plugin_adapters(&app_dir);
+        assert!(declared.exists(), "a pending recovery");
+        std::fs::remove_file(&marker).unwrap();
+        let operation = crate::session::try_acquire_storage_flock(
+            &app_dir,
+            crate::plugin::install::OPERATION_LOCK,
+        )
+        .unwrap();
+        assert!(operation.is_some());
+        sweep_orphaned_plugin_adapters(&app_dir);
+        assert!(declared.exists(), "a running plugin operation");
+        drop(operation);
+        sweep_orphaned_plugin_adapters(&app_dir);
+        assert!(!gone.exists() && !declared.exists() && updating.exists());
     }
 
-    /// The best-effort sweep skips a binary dir whose install lock is held instead of
-    /// waiting on it.
+    /// The sweep, which an uninstall runs too, skips a binary dir whose install lock is held
+    /// instead of waiting on it.
     #[test]
     #[serial_test::serial]
     fn sweep_skips_a_binary_dir_with_a_held_install_lock() {

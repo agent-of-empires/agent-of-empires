@@ -1183,7 +1183,8 @@ impl PluginHost {
             .filter(|p| p.active())
             .ok_or_else(|| anyhow::anyhow!("plugin {plugin_id} is no longer active"))?;
         if !plugin.builtin() {
-            super::install::check_recovery_evidence()
+            super::install::check_recovery_evidence_async()
+                .await
                 .context("external plugin worker launch fenced pending manual recovery")?;
         }
         let granted: Vec<String> = plugin
@@ -1249,7 +1250,7 @@ impl PluginHost {
         crate::process::close_descriptors_on_exec(cmd.as_std_mut());
 
         if !plugin.builtin() {
-            if let Err(error) = super::install::check_recovery_evidence() {
+            if let Err(error) = super::install::check_recovery_evidence_async().await {
                 _ = std::fs::remove_file(&log_path);
                 return Err(error)
                     .context("external plugin worker launch fenced pending manual recovery");
@@ -3690,7 +3691,7 @@ rl.on('line', (line) => {
         .unwrap();
         std::fs::write(dir.join("worker.sh"), ": > ran\n").unwrap();
         let error = host.spawn_once(id, 0).await.unwrap_err().to_string();
-        assert!(error.contains("not approved as it is"), "{error}");
+        assert!(error.contains("not the ones you approved"), "{error}");
         assert!(!dir.join("ran").exists());
     }
 

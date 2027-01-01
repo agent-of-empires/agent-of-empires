@@ -19,12 +19,44 @@ fn missing_agent(name: &str) -> SupervisorError {
 }
 
 impl<S: BroadcastSink> Supervisor<S> {
-    pub async fn resolve_agent(&self, name: &str) -> Result<AgentSpec, SupervisorError> {
-        self.registry_snapshot()
-            .await
-            .get(name)
-            .cloned()
-            .ok_or_else(|| missing_agent(name))
+    /// The registry row a session launches as `name`, by the precedence of
+    /// [`AgentRegistry::resolve_spec`]. A custom command is refused: aoe can't install it.
+    pub async fn resolve_agent(
+        &self,
+        name: &str,
+        profile: &str,
+        project_path: &Path,
+    ) -> Result<AgentSpec, SupervisorError> {
+        let registry = self.registry_snapshot().await;
+        let agent = name.to_string();
+        let launch = with_resolved_config(profile, project_path, move |cfg| {
+            registry.resolve_spec(&agent, &cfg.session)
+        })
+        .await
+        .unwrap_or(Ok(None))?
+        .ok_or_else(|| missing_agent(name))?;
+        if !launch.from_registry {
+            return Err(SupervisorError::InvalidAgentCommand(
+                "session.agent_acp_cmd sets its command, which aoe does not install".into(),
+            ));
+        }
+        Ok(launch.spec)
+    }
+
+    /// The registry row a spawn of `name` would run now.
+    pub(super) async fn launched_row(
+        &self,
+        name: &str,
+        profile: &str,
+        project_path: &Path,
+    ) -> Option<crate::acp::resolved_agent::ResolvedAcpAgent> {
+        let registry = self.registry_snapshot().await;
+        let agent = name.to_string();
+        with_resolved_config(profile, project_path, move |cfg| {
+            registry.launched_row(&agent, &cfg.session).cloned()
+        })
+        .await
+        .flatten()
     }
 
     /// Pick the agent name to spawn for an instance's tool.
@@ -300,8 +332,7 @@ pub(super) fn resolve_agent_spec(
         return Err(SupervisorError::AgentNotAllowed(name.into()));
     }
     registry
-        .resolve_spec(name, config)
-        .map_err(SupervisorError::InvalidAgentCommand)?
+        .resolve_spec(name, config)?
         .ok_or_else(|| missing_agent(name))
 }
 

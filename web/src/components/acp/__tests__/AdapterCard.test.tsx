@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 
 import type { IncompatibleAgentDetail } from "../../../lib/acpTypes";
 import type { AgentInstallInfo } from "../../../lib/api";
@@ -18,7 +18,7 @@ vi.mock("../../../lib/clipboard", () => ({
   writeClipboard: (text: string) => writeClipboard(text),
 }));
 vi.mock("../../../lib/api", async (importOriginal) => ({
-  InstallAgentError: (await importOriginal<typeof import("../../../lib/api")>()).InstallAgentError,
+  ...(await importOriginal<typeof import("../../../lib/api")>()),
   fetchAgentInstallInfo: (...args: unknown[]) => fetchAgentInstallInfo(...args),
   installAcpAgent: (...args: unknown[]) => installAcpAgent(...args),
   recreateSessionContainer: (...args: unknown[]) => recreateSessionContainer(...args),
@@ -54,6 +54,7 @@ const info = (over: Partial<AgentInstallInfo> = {}): AgentInstallInfo => ({
   display_name: "Claude",
   install_command: CLAUDE_NPM,
   npm_installable: true,
+  install_refused: null,
   install_allowed: false,
   install_blocked: "setting_off",
   sandboxed: false,
@@ -113,6 +114,7 @@ async function renderScreen(
   const view = render(<AdapterCard detail={detail} sessionId="s1" {...props} />);
   await waitFor(() => expect(fetchAgentInstallInfo).toHaveBeenCalledWith("s1"));
   if (answer) await waitFor(() => expect(view.getByRole("heading").textContent).toContain(answer.display_name));
+  else await view.findByRole("button", { name: "Try again" });
   if (!closed) openDetails(view.getByTestId);
   return view;
 }
@@ -139,6 +141,7 @@ function expectStepsNameRenderedButtons(screen: HTMLElement, titles: string[]) {
 
 beforeEach(() => {
   fetchAgentInstallInfo.mockReset();
+  writeClipboard.mockClear();
   installAcpAgent.mockReset();
   recreateSessionContainer.mockReset();
   fetchUpdateStatus.mockReset().mockResolvedValue(null);
@@ -445,6 +448,42 @@ describe("AdapterCard", () => {
         ["Start the container", "Copy update command", "Recreate container"],
       ],
       [
+        "plugin adapter",
+        incompatible(false, ""),
+        info({ ...sandbox, install_command: null }),
+        title,
+        ["Update & restart", "Copy update command", "Check again", "Recreate container"],
+      ],
+      [
+        "plugin adapter AoE has no command for",
+        incompatible(false, ""),
+        info({ install_command: null, npm_installable: false }),
+        title,
+        ["Check again"],
+      ],
+      [
+        "refused plugin lock",
+        incompatible(),
+        info({
+          ...sandbox,
+          ...allowed,
+          install_command: null,
+          npm_installable: false,
+          container_install_command: null,
+          install_refused:
+            "Plugin `acme.zeta`'s files are not the ones you approved. Run `aoe plugin update acme.zeta` where the Daemon runs.",
+        }),
+        title,
+        ["Check again", "Recreate container"],
+      ],
+      [
+        "refused on the host, with a saved command",
+        incompatible(),
+        info({ ...allowed, install_command: null, npm_installable: false, install_refused: "Plugin refused." }),
+        title,
+        ["Check again"],
+      ],
+      [
         "manual only",
         incompatible(false, OPENCODE),
         { ...opencode, ...sandbox, container_install_command: null },
@@ -470,7 +509,7 @@ describe("AdapterCard", () => {
         { recreateContainer: { block: "trashed", title: "api-server" } },
         ["Check again"],
       ],
-      ["before install-info answers", ADAPTER_OLDER, null, { ...title, isSandboxed: true }, ["Check again"]],
+      ["install-info failed", ADAPTER_OLDER, null, { ...title, isSandboxed: true }, ["Try again"]],
       ["read-only", ADAPTER_OLDER, info({ ...sandbox, install_blocked: "read_only" }), title, []],
       ["CityHall", ADAPTER_OLDER, info({ ...sandbox, install_blocked: "cityhall" }), title, []],
     ];
@@ -479,6 +518,247 @@ describe("AdapterCard", () => {
       expect(buttons(getByTestId("startup-error-screen")), label).toEqual(expected);
       cleanup();
     }
+  });
+
+  it.each([
+    { label: "older protocol", detail: ADAPTER_OLDER },
+    {
+      label: "saved rejected proxy hello",
+      detail: {
+        kind: "invalid_proxy_hello",
+        reason: "saved proxy hello has an unsupported field",
+      } satisfies IncompatibleAgentDetail,
+    },
+  ])("a current refused plugin lock outranks $label guidance", async ({ detail }) => {
+    const refused =
+      "Plugin `acme.zeta`'s files are not the ones you approved. Run `aoe plugin update acme.zeta` where the Daemon runs.";
+    const { getByRole, getByTestId, queryByTestId, container } = await renderScreen(
+      detail,
+      info({ ...sandbox, npm_installable: false, container_install_command: null, install_refused: refused }),
+      {},
+      { closed: true },
+    );
+    expect(getByTestId("startup-error-version").textContent).toBe(refused);
+    expect(queryByTestId("startup-error-details-body")).toBeNull();
+    if (detail.kind === "invalid_proxy_hello") expect(container.textContent).not.toContain(detail.reason);
+    openDetails(getByTestId);
+    expect(stepTitles(getByTestId)).toEqual(["Fix what stops AoE updating this connector", "Click Check again"]);
+    expect(getByTestId("startup-error-refused").textContent).toBe(refused);
+    expect(container.textContent!.split(refused)).toHaveLength(2);
+    expect(queryByTestId("startup-error-install-command")).toBeNull();
+    const details = getByTestId("startup-error-details-body");
+    expect(details.textContent).not.toContain("Refreshing the Sandbox image");
+    if (detail.kind === "invalid_proxy_hello") expect(details.textContent).toContain(detail.reason);
+    const checkAgain = getByRole("button", { name: "Check again" }) as HTMLButtonElement;
+    expect(checkAgain.disabled).toBe(false);
+    fireEvent.click(checkAgain);
+    await waitFor(spawnCall);
+    expect(installAcpAgent).not.toHaveBeenCalled();
+  });
+
+  it("a rejected host proxy hello keeps proxy guidance without copying a managed connector repair", async () => {
+    const detail: IncompatibleAgentDetail = { kind: "invalid_proxy_hello", reason: "unsupported proxy capability" };
+    const doctorCommand = "aoe acp doctor --fix --adapter @aoe:claude";
+    const { getByTestId, queryByTestId, queryByRole, container } = await renderScreen(
+      detail,
+      info({ managed_by: "auto_install_off", install_blocked: "auto_install_off", doctor_command: doctorCommand }),
+    );
+    expect(getByTestId("startup-error-step-1").textContent).toContain(
+      `The agent's proxy sent a hello this aoe build rejects: ${detail.reason}.`,
+    );
+    expect(buttons(getByTestId("startup-error-screen"))).toEqual(["Check again"]);
+    expect(queryByTestId("startup-error-copy-command")).toBeNull();
+    expect(queryByTestId("startup-error-doctor-command")).toBeNull();
+    expect(queryByTestId("startup-error-install-command")).toBeNull();
+    expect(queryByRole("button", { name: "Copy", exact: true })).toBeNull();
+    expect(container.textContent).not.toContain(doctorCommand);
+    expect(writeClipboard).not.toHaveBeenCalled();
+  });
+
+  it("a newer protocol still requires updating AoE before fixing a refused plugin lock", async () => {
+    const refused = "Plugin `acme.zeta` needs approval. Run `aoe plugin update acme.zeta` where the Daemon runs.";
+    const { getByTestId, queryByTestId } = await renderScreen(
+      ADAPTER_NEWER,
+      info({ ...sandbox, npm_installable: false, container_install_command: null, install_refused: refused }),
+    );
+    expect(getByTestId("startup-error-version").textContent).toBe("protocol 2 · this AoE speaks 1");
+    expect(stepTitles(getByTestId)).toEqual(["Update AoE on the Daemon's machine", "Then restart the Daemon"]);
+    expect(getByTestId("startup-error-aoe-update-command").textContent).toBe("aoe update");
+    expect(queryByTestId("startup-error-refused")).toBeNull();
+    expect(queryByTestId("startup-error-restart")).toBeNull();
+    expect(installAcpAgent).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("does not offer the saved package for a sandboxed custom command with no install target", async () => {
+    const { getByTestId, queryByTestId, container } = await renderScreen(
+      incompatible(),
+      info({ ...allowed, sandboxed: true, install_command: null, npm_installable: false }),
+      { isSandboxed: true },
+    );
+    expect(buttons(getByTestId("startup-error-screen"))).toEqual(["Check again"]);
+    expect(queryByTestId("startup-error-refused")).toBeNull();
+    expect(queryByTestId("startup-error-install-command")).toBeNull();
+    expect(container.textContent).not.toMatch(/Refreshing the Sandbox image|aoe acp doctor --fix/);
+  });
+
+  it("rechecks install policy after Check again fails without replacing the saved detail", async () => {
+    const { container, getByTestId, queryByTestId } = await renderScreen(
+      incompatible(),
+      info({ ...sandbox, ...allowed }),
+    );
+    const refused = "Plugin `aoe.login`'s files are not the ones you approved.";
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "spawn_failed", message: refused }), { status: 400 }),
+    );
+    const answer = Promise.withResolvers<AgentInstallInfo | null>();
+    fetchAgentInstallInfo.mockReturnValue(answer.promise);
+    fireEvent.click(getByTestId("startup-error-restart"));
+    await waitFor(() => expect(getByTestId("startup-error-policy").textContent).toContain("Checking"));
+    expect(queryByTestId("startup-error-update-restart")).toBeNull();
+    expect(queryByTestId("startup-error-copy-command")).toBeNull();
+    expect(container.textContent).not.toContain("Refreshing the Sandbox image");
+    await act(async () => {
+      answer.resolve(
+        info({ sandboxed: true, install_command: null, npm_installable: false, install_refused: refused }),
+      );
+    });
+    expect(getByTestId("startup-error-refused").textContent).toBe(refused);
+    expect(container.textContent!.split(refused)).toHaveLength(2);
+    expect(queryByTestId("startup-error-update-restart")).toBeNull();
+    expect(queryByTestId("startup-error-install-command")).toBeNull();
+    expect(installAcpAgent).not.toHaveBeenCalled();
+  });
+
+  describe.each([
+    { label: "host", detail: incompatible(), isSandboxed: false },
+    { label: "Sandbox", detail: incompatible(), isSandboxed: true },
+    { label: "older protocol", detail: { ...ADAPTER_OLDER, install_command: CLAUDE_NPM }, isSandboxed: false },
+    { label: "Sandbox older protocol", detail: { ...ADAPTER_OLDER, install_command: CLAUDE_NPM }, isSandboxed: true },
+  ])("confirmed manual commands, $label", ({ detail, isSandboxed }) => {
+    it("hides saved commands and Copy while install-info is pending, then shows the refusal", async () => {
+      const answer = Promise.withResolvers<AgentInstallInfo | null>();
+      fetchAgentInstallInfo.mockReturnValue(answer.promise);
+      const { getByTestId, queryByTestId, queryByRole, container } = render(
+        <AdapterCard detail={detail} sessionId="s1" isSandboxed={isSandboxed} />,
+      );
+      openDetails(getByTestId);
+      expect(getByTestId("startup-error-policy").textContent).toContain("Checking");
+      expect(queryByTestId("startup-error-update-restart")).toBeNull();
+      expect(queryByTestId("startup-error-install-command")).toBeNull();
+      expect(queryByTestId("startup-error-copy-command")).toBeNull();
+      expect(queryByRole("button", { name: "Copy", exact: true })).toBeNull();
+      expect(container.textContent).not.toContain("aoe acp doctor --fix");
+      const refused = "The current connector target cannot be confirmed. Start a fresh Session.";
+      await act(async () => {
+        answer.resolve(info({ sandboxed: isSandboxed, install_command: null, install_refused: refused }));
+      });
+      expect(getByTestId("startup-error-refused").textContent).toBe(refused);
+      expect(queryByTestId("startup-error-install-command")).toBeNull();
+      expect(queryByTestId("startup-error-copy-command")).toBeNull();
+      expect(queryByRole("button", { name: "Copy", exact: true })).toBeNull();
+      expect(container.textContent).not.toContain(CLAUDE_NPM);
+      expect(writeClipboard).not.toHaveBeenCalled();
+    });
+
+    it("does not expose a manual install or Copy after install-info rejects", async () => {
+      const answer = Promise.withResolvers<AgentInstallInfo | null>();
+      fetchAgentInstallInfo.mockReturnValue(answer.promise);
+      const { getByTestId, queryByTestId, queryByRole, container } = render(
+        <AdapterCard detail={detail} sessionId="s1" isSandboxed={isSandboxed} />,
+      );
+      openDetails(getByTestId);
+      await act(async () => {
+        answer.reject(new Error("Daemon unavailable"));
+      });
+      expect(getByTestId("startup-error-policy").textContent).toContain("couldn't check");
+      expect(getByTestId("startup-error-reread").textContent).toBe("Try again");
+      expect(queryByTestId("startup-error-update-restart")).toBeNull();
+      expect(queryByTestId("startup-error-install-command")).toBeNull();
+      expect(queryByTestId("startup-error-copy-command")).toBeNull();
+      expect(queryByRole("button", { name: "Copy", exact: true })).toBeNull();
+      expect(container.textContent).not.toContain(CLAUDE_NPM);
+      expect(container.textContent).not.toContain("aoe acp doctor --fix");
+      expect(writeClipboard).not.toHaveBeenCalled();
+    });
+
+    it("renders and copies only the command confirmed by current install-info", async () => {
+      const command = "npm install -g @acme/current-connector@latest";
+      const confirmed = isSandboxed ? `podman exec current-container ${command}` : command;
+      const { getByTestId, getByRole, container } = await renderScreen(
+        detail,
+        info({
+          sandboxed: isSandboxed,
+          install_command: command,
+          container_install_command: isSandboxed ? confirmed : null,
+        }),
+        { isSandboxed },
+      );
+      expect(getByTestId("startup-error-install-command").textContent).toBe(confirmed);
+      expect(container.textContent).not.toContain(CLAUDE_NPM);
+      fireEvent.click(getByTestId("startup-error-copy-command"));
+      await waitFor(() => expect(writeClipboard).toHaveBeenLastCalledWith(confirmed));
+      writeClipboard.mockClear();
+      fireEvent.click(getByRole("button", { name: "Copy", exact: true }));
+      await waitFor(() => expect(writeClipboard).toHaveBeenLastCalledWith(confirmed));
+    });
+  });
+
+  it("drops a previous Session's command while the new install-info is pending and after a failed read", async () => {
+    const detail = incompatible(false);
+    const { getByTestId, queryByTestId, queryByRole, rerender, container } = await renderScreen(detail);
+    expect(getByTestId("startup-error-install-command").textContent).toBe(CLAUDE_NPM);
+    const answer = Promise.withResolvers<AgentInstallInfo | null>();
+    fetchAgentInstallInfo.mockReturnValue(answer.promise);
+    rerender(<AdapterCard detail={detail} sessionId="s2" />);
+    expect(queryByTestId("startup-error-install-command")).toBeNull();
+    expect(queryByTestId("startup-error-copy-command")).toBeNull();
+    expect(queryByRole("button", { name: "Copy", exact: true })).toBeNull();
+    await act(async () => {
+      answer.resolve(null);
+    });
+    expect(container.textContent).toContain("couldn't check");
+    expect(container.textContent).not.toContain(CLAUDE_NPM);
+    expect(container.textContent).not.toContain("aoe acp doctor --fix");
+    expect(queryByRole("button", { name: "Copy", exact: true })).toBeNull();
+  });
+
+  it("drops a previous failure's command while the new detail waits for confirmation", async () => {
+    const { getByTestId, queryByTestId, rerender } = await renderScreen(incompatible(false));
+    expect(getByTestId("startup-error-install-command").textContent).toBe(CLAUDE_NPM);
+    fetchAgentInstallInfo.mockReturnValue(new Promise(() => {}));
+    rerender(<AdapterCard detail={incompatible(false, OPENCODE)} sessionId="s1" />);
+    expect(queryByTestId("startup-error-install-command")).toBeNull();
+    expect(queryByTestId("startup-error-copy-command")).toBeNull();
+  });
+
+  it("withdraws a confirmed command during focus refresh and after that refresh rejects", async () => {
+    const { getByTestId, queryByTestId, queryByRole, container } = await renderScreen(incompatible(false));
+    expect(getByTestId("startup-error-install-command").textContent).toBe(CLAUDE_NPM);
+    const answer = Promise.withResolvers<AgentInstallInfo | null>();
+    fetchAgentInstallInfo.mockReturnValue(answer.promise);
+    fireEvent.focus(window);
+    expect(queryByTestId("startup-error-install-command")).toBeNull();
+    expect(queryByTestId("startup-error-copy-command")).toBeNull();
+    expect(queryByRole("button", { name: "Copy", exact: true })).toBeNull();
+    await act(async () => {
+      answer.reject(new Error("Daemon unavailable"));
+    });
+    expect(container.textContent).toContain("couldn't check");
+    expect(container.textContent).not.toContain(CLAUDE_NPM);
+    expect(queryByTestId("startup-error-copy-command")).toBeNull();
+    expect(queryByRole("button", { name: "Copy", exact: true })).toBeNull();
+  });
+
+  it("keeps Update AoE and its Copy available when install-info fails", async () => {
+    fetchAgentInstallInfo.mockRejectedValue(new Error("Daemon unavailable"));
+    fetchUpdateStatus.mockResolvedValue({ update_command: "brew upgrade aoe" });
+    const { getByTestId, queryByTestId } = render(<AdapterCard detail={ADAPTER_NEWER} sessionId="s1" />);
+    openDetails(getByTestId);
+    await waitFor(() => expect(getByTestId("startup-error-aoe-update-command").textContent).toBe("brew upgrade aoe"));
+    expect(queryByTestId("startup-error-install-command")).toBeNull();
+    fireEvent.click(getByTestId("startup-error-copy-command"));
+    await waitFor(() => expect(writeClipboard).toHaveBeenLastCalledWith("brew upgrade aoe"));
   });
 
   it("Recreate container opens the Session menu's confirmation, and Cancel sends nothing", async () => {
