@@ -1117,6 +1117,9 @@ impl HomeView {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
 
+        if !self.runtime_dialog_surface_available() {
+            self.requeue_hidden_runtime_confirmation();
+        }
         if let Some(ref serve) = self.serve_view {
             self.divider_col = None;
             self.main_area_width = 0;

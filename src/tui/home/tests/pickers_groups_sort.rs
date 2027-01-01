@@ -2908,6 +2908,9 @@ async fn synchronous_reveal_refusal_waits_for_the_input_owner() {
         target.group_path = "collapsed".into();
         let mut owner = Instance::new("visible", "/tmp/owner");
         owner.source_profile = "test".into();
+        if input_owner != "native_send" {
+            owner.runtime = crate::session::View::Structured;
+        }
         Storage::new_unwatched("test")
             .unwrap()
             .update(|rows, groups| {
@@ -2964,8 +2967,13 @@ async fn synchronous_reveal_refusal_waits_for_the_input_owner() {
             )
             .unwrap();
             view.view_mode = ViewMode::Structured;
+            assert_eq!(
+                view.selected_structured_session().as_deref(),
+                Some(owner.id.as_str())
+            );
             if input_owner == "mount" {
                 view.structured_preview_pending = true;
+                view.structured_mount_activate = Some(owner.id.clone());
             } else {
                 let mut embedded = EmbeddedView::for_test(&owner.id);
                 embedded.activate();
@@ -2992,6 +3000,7 @@ async fn synchronous_reveal_refusal_waits_for_the_input_owner() {
                     .await
                     .unwrap();
                 view.structured_preview_pending = false;
+                view.structured_mount_activate = None;
                 view.structured_preview = Some(embedded);
                 view.apply_session_feed();
                 assert!(view.confirm_dialog.is_none());

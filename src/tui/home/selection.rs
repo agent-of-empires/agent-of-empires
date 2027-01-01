@@ -289,6 +289,7 @@ impl HomeView {
             return;
         }
         if self.defer_runtime_dialogs
+            || !self.runtime_dialog_surface_available()
             || self.runtime_dialog_input_blocked()
             || self.has_non_live_send_overlay()
         {
