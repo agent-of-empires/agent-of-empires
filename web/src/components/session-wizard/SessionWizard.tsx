@@ -1794,8 +1794,7 @@ export function SessionWizard({
   // The title-only form has no Profile row to retry from.
   const retryDefaults = nameOnly && !defaultsReady && !!defaultsFailed && defaultsFailed === servedProfile;
   // The first load failed, yet the form's own values let Launch run without the settings.
-  const settingsUnread =
-    !!defaultsFailed && defaultsReady && defaultsFailed === (d.profile || servedProfile);
+  const settingsUnread = !!defaultsFailed && defaultsReady && defaultsFailed === (d.profile || servedProfile);
   const retryServed = !d.profile && ((!nameOnly && !servedProfile) || servedProfileCheck === "failed");
   const retryDefaultsAction = () => {
     if (retryServed) void retryServedProfile();
