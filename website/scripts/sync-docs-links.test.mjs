@@ -192,6 +192,32 @@ test("rewrites HTML attribute forms with raw suffixes and unpublished fallback",
   }
 });
 
+test("rejects padded missing HTML hrefs", (t) => {
+  const rewrite = fixture(t);
+  for (const href of ["../missing.md ", " ../missing.md?raw=1#part\t", "../missing.md&#32;"]) {
+    assert.throws(() => rewrite(`<a href="${href}">Missing</a>`), /missing\.md is not a file/);
+  }
+});
+
+test("leaves padded external HTML hrefs unchanged", (t) => {
+  const rewrite = fixture(t);
+  for (const href of [" https://example.com/manual.md", "\t//example.com/manual.md ", "&#32;https://example.com/manual.md"]) {
+    const input = `<a href="${href}">External</a>`;
+    assert.equal(rewrite(input), input);
+  }
+});
+
+test("rewrites padded HTML hrefs without changing query, fragment or literal padding", (t) => {
+  const rewrite = fixture(t);
+  for (const suffix of ["", "?raw=1&amp;x=2#part"]) {
+    const input = `<a href=' \t../published.md${suffix}\f '>Published</a>`;
+    const rewritten = rewrite(input);
+    assert.equal(rewritten, input.replace("../published.md", "/docs/published/"));
+    assert.equal(remapLinks(rewritten, { "/docs/published/": "/docs/published.md" }),
+      input.replace("../published.md", "/docs/published.md"));
+  }
+});
+
 test("rewrites multiline HTML blocks and inline tags inside Markdown containers", (t) => {
   const rewrite = fixture(t);
   const block = [

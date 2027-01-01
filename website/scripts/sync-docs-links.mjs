@@ -241,8 +241,17 @@ function transformLinks(content, resolveTarget) {
       // parse5 owns HTML recognition; this only locates the value inside its span.
       const value = /^[^=]+=[\t\n\f\r ]*(["']?)/.exec(raw);
       if (!value) continue;
-      const valueStart = location.startOffset + value[0].length;
-      replaceDestination(attr.value, input, valueStart, location.endOffset - (value[1] ? 1 : 0), false, sourceOffset);
+      const url = attr.value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
+      if (!url) continue;
+      let valueStart = location.startOffset + value[0].length;
+      let valueEnd = location.endOffset - (value[1] ? 1 : 0);
+      if (url !== attr.value) {
+        // Resolve the decoded URL, but leave literal padding in the source.
+        const rawValue = input.slice(valueStart, valueEnd);
+        valueStart += /^[\t\n\f\r ]*/.exec(rawValue)[0].length;
+        valueEnd -= /[\t\n\f\r ]*$/.exec(rawValue)[0].length;
+      }
+      replaceDestination(url, input, valueStart, valueEnd, false, sourceOffset);
     }
     for (const child of node.childNodes ?? []) visitHtml(child, input, sourceOffset, markdownText);
     if (node.content) visitHtml(node.content, input, sourceOffset, markdownText);
