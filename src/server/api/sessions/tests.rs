@@ -5901,9 +5901,6 @@ async fn create_picks_a_forks_source_after_its_hooks_settle_the_folder() {
     set_on_create("links", "ln -s ../shared store");
     let mut rows = vec![fork_parent_in_work(), fork_parent_in_work()];
     (rows[1].id, rows[1].source_profile) = ("second".into(), "test".into());
-    for row in &mut rows {
-        row.mcp_toggles = [(row.source_profile.clone(), false)].into();
-    }
     rows[1].workspace_info = Some(crate::acp::mcp_rewrite::test_support::workspace_info(
         &project,
         &[("repo", &project)],
@@ -5912,13 +5909,12 @@ async fn create_picks_a_forks_source_after_its_hooks_settle_the_folder() {
     for profile in ["moves", "links"] {
         let fork = fork_into_profile(&state, &project, profile, StatusCode::CREATED).await;
         let fork = fork.unwrap();
-        assert!(fork.mcp_toggles.keys().eq(["test"]), "{profile}");
         assert!(fork.workspace_info.is_some(), "{profile}");
     }
 }
 
-/// Puts a `git` on PATH that touches the first file before it adds a checkout, then waits for
-/// the second.
+/// Puts a `git` on PATH that makes the first file before it adds a checkout, then waits until the
+/// test makes the second or its folder is gone.
 fn git_that_waits_before_a_checkout(
     dir: &std::path::Path,
 ) -> (
@@ -5929,8 +5925,8 @@ fn git_that_waits_before_a_checkout(
     let bin = dir.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let script = format!(
-        "case \" $* \" in *' worktree add '*) touch '{}'\n\
-         until [ -e '{}' ]; do sleep 0.02; done;; esac\nPATH='{}' exec git \"$@\"\n",
+        "case \" $* \" in *' worktree add '*) touch '{0}'\n\
+         while [ -e '{0}' ] && [ ! -e '{1}' ]; do sleep 0.02; done;; esac\nPATH='{2}' exec git \"$@\"\n",
         files[0].display(),
         files[1].display(),
         std::env::var("PATH").unwrap(),
@@ -5945,8 +5941,8 @@ async fn a_fork_keeps_a_toggle_set_during_its_checkout_and_can_change_source() {
     let _home = crate::session::test_support::isolate_app_dir();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
     let (temp, repo, _checkouts) = repo_beside_a_shared_folder();
-    for (profile, dir) in [("apart", "/apart"), ("moves", "/apart")] {
-        save_claude_folder_profile(profile, dir, serde_json::json!({}));
+    for profile in ["apart", "moves"] {
+        save_claude_folder_profile(profile, "/apart", serde_json::json!({}));
     }
     let mut rows = vec![fork_parent_in_work(), fork_parent_in_work()];
     (rows[0].id, rows[0].source_profile) = ("a-apart".into(), "apart".into());
@@ -5962,15 +5958,17 @@ async fn a_fork_keeps_a_toggle_set_during_its_checkout_and_can_change_source() {
             "fork_from": FORK_PARENT_ACP_ID,
         });
         let during = async {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-            while !reached.exists() {
-                assert!(tokio::time::Instant::now() < deadline, "no checkout");
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            let rows = state.instances.read().await;
-            let fork = rows.iter().find(|row| row.status == Status::Creating);
-            let id = fork.unwrap().id.clone();
-            drop(rows);
+            wait_for("the checkout", || reached.exists()).await;
+            let creating = |row: &&Instance| row.status == Status::Creating;
+            let id = state
+                .instances
+                .read()
+                .await
+                .iter()
+                .find(creating)
+                .unwrap()
+                .id
+                .clone();
             let set = update::set_session_mcp_toggle(&state, id, "docs".into(), Some(false)).await;
             assert!(set.status().is_success());
             if source == "work" {

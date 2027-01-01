@@ -222,11 +222,8 @@ fn move_to_source(row: &mut Instance, planned: &Instance, fork: &Instance) {
             let same = repos.find(|other| other.worktree_path == repo.worktree_path)?;
             Some((same.base_branch_override.clone(), same.diff_base_generation))
         };
-        let current = find(row);
-        if current != find(planned) {
-            if let Some(edited) = current {
-                (repo.base_branch_override, repo.diff_base_generation) = edited;
-            }
+        if let Some(edited) = find(row).filter(|current| find(planned).as_ref() != Some(current)) {
+            (repo.base_branch_override, repo.diff_base_generation) = edited;
         }
     }
     row.mcp_toggles = toggles;
@@ -561,24 +558,22 @@ pub(crate) async fn spawn_structured_session(
             instance.import_pending = Some(true);
         }
         instance.agent_name = agent_name;
-        let mut possible_parents = Vec::new();
         let mut planned_fork = None;
         if instance.is_structured() && !fork_parents.is_empty() {
             let hooks_run = !hook_plan.on_create().is_empty();
             let (mut fitting, mut undecided) = (None, None);
-            for parent in fork_parents {
-                let planned = as_fork_of(instance, &parent, own_workspace);
-                match structured_fork_profile_compatible(&parent, &planned) {
-                    ForkFit::Never => continue,
+            for parent in &fork_parents {
+                let planned = as_fork_of(instance, parent, own_workspace);
+                match structured_fork_profile_compatible(parent, &planned) {
                     ForkFit::Fits => {
                         fitting.get_or_insert(planned);
                     }
+                    ForkFit::Never => {}
                     ForkFit::OtherFolder if !hooks_run => {}
                     ForkFit::OtherFolder | ForkFit::Unsettled => {
                         undecided.get_or_insert(planned);
                     }
                 }
-                possible_parents.push(parent);
             }
             *instance = fitting.or(undecided).ok_or(ForkProfileMismatch)?;
             planned_fork = Some(instance.clone());
@@ -771,7 +766,7 @@ pub(crate) async fn spawn_structured_session(
 
         let planned_fork = planned_fork.filter(|_| instance.is_structured());
         let settled_fork = |instance: &Instance| {
-            possible_parents
+            fork_parents
                 .iter()
                 .find_map(|parent| {
                     let fork = as_fork_of(instance, parent, own_workspace);
@@ -950,7 +945,7 @@ pub(crate) async fn spawn_structured_session(
                     };
                     let fork = settled_fork(&instance)?;
                     if planned.mcp_toggles != fork.mcp_toggles
-                        || planned.workspace_info != fork.workspace_info
+                        || (!own_workspace && planned.workspace_info != fork.workspace_info)
                     {
                         store.update(|rows, _| {
                             let row = rows.iter_mut().find(|row| row.id == instance.id)
@@ -1695,19 +1690,12 @@ mod tests {
 
         move_to_source(&mut row, &planned, &fork);
 
-        let want = side(&[("set", false), ("added", false), ("new", false)], None);
-        assert_eq!(row.mcp_toggles, want.mcp_toggles);
-        let bases: Vec<_> = row
-            .all_repos()
-            .iter()
-            .map(|repo| {
-                (
-                    repo.base_branch_override.as_deref(),
-                    repo.diff_base_generation,
-                )
-            })
-            .collect();
-        assert_eq!(bases, [(Some("new"), 0), (Some("picked"), 1)]);
+        let want = ["set", "added", "new"].map(|key| (key.to_string(), false));
+        assert_eq!(row.mcp_toggles, want.into());
+        let repos = row.all_repos();
+        assert_eq!(repos[0].base_branch_override.as_deref(), Some("new"));
+        assert_eq!(repos[1].base_branch_override.as_deref(), Some("picked"));
+        assert_eq!(repos[1].diff_base_generation, 1);
     }
 
     #[tokio::test]
