@@ -46,8 +46,14 @@ public struct DaemonStatus: Equatable, Sendable {
     /// The address a phone or another device should use: the published tailnet
     /// or tunnel address first, else the first advertised address.
     public var primaryURL: String? {
-        urls.first(where: { $0.label == "tailscale" || $0.label == "tailnet" })?.url
-            ?? urls.first?.url
+        let reachable = urls.filter { !Self.isLoopback($0.url) }
+        return reachable.first(where: { $0.label == "tailscale" || $0.label == "tailnet" })?.url
+            ?? reachable.first?.url
+    }
+
+    private static func isLoopback(_ url: String) -> Bool {
+        guard let host = URL(string: url)?.host?.lowercased() else { return false }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
     }
 }
 

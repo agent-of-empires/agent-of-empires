@@ -398,6 +398,7 @@ impl ServeArgs {
 
     fn requests_serve_settings(&self) -> bool {
         (self.remote
+            || self.tailnet
             || self.host.is_some()
             || self.port.is_some()
             || self.auth.is_some()
@@ -2855,7 +2856,11 @@ impl ServeSettingsChange {
         saved: crate::session::config::ServeConfig,
     ) -> Result<ServeArgs> {
         anyhow::ensure!(
-            self.remote || self.host.is_some() || self.port.is_some() || self.auth.is_some(),
+            self.remote
+                || self.tailnet
+                || self.host.is_some()
+                || self.port.is_some()
+                || self.auth.is_some(),
             "Specify a Web serving setting to update"
         );
         anyhow::ensure!(self.port != Some(0), "Expected a port between 1 and 65535");
