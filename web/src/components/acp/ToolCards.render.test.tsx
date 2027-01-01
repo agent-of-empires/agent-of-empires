@@ -568,6 +568,11 @@ ${summary}
         "Subject: [PATCH] Edit message\n\n```\n$ git blame message.txt\n```\n\n---\n" +
         `${stat}\n${summary}\n`,
     ],
+    [
+      "format-patch with an unclosed commit-message fence",
+      "From c66f9f7d4a7537e461961f41a9ce19c0d66884ed Mon Sep 17 00:00:00 2001\n" +
+        `Subject: [PATCH] Edit message\n\n~~~sh\n$ git status\n---\n${stat}\n${summary}\n`,
+    ],
     ["patch-with-raw", ":100644 100644 45cf141 c376d89 M\tmessage.txt\n"],
   ];
 
@@ -585,6 +590,22 @@ ${summary}
     const markdown = getByTestId("tool-markdown");
     expect(markdown.querySelector("strong")?.textContent).toBe("Example");
     expect(markdown.querySelector("pre")?.textContent).toContain("+right");
+  });
+
+  const unified = patch.slice(patch.indexOf("--- a/"));
+
+  it("highlights a raw unified diff after prose", () => {
+    const output = `Suggested fix:\n\n${unified}`;
+    const { getByTestId } = open(fixtures.skill, output);
+    expect(getByTestId("tool-output").querySelector("pre")?.textContent).toContain("-left\n+right");
+    expect(highlightSnippet).toHaveBeenCalledWith(output, expect.objectContaining({ langHint: "diff" }));
+  });
+
+  it("keeps a unified diff quoted across a Markdown separator", () => {
+    const { getByTestId } = open(fixtures.skill, `Suggested fix:\n\n~~~diff\n---\n${unified}\n~~~\n\n**Example**`);
+    const markdown = getByTestId("tool-markdown");
+    expect(markdown.querySelector("pre")?.textContent).toContain("-left\n+right");
+    expect(markdown.querySelector("strong")?.textContent).toBe("Example");
   });
 
   it("highlights a Git summary followed by a new-file patch", () => {

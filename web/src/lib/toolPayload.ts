@@ -112,9 +112,15 @@ export function parseExact(text: string): unknown {
 const rawSource = (value: unknown): string | null =>
   RAW_JSON.isRawJSON?.(value) ? (value as { rawJSON: string }).rawJSON : null;
 
-// Git indents commit messages four spaces. Markdown fences allow at most three.
-function hasUnfencedGitPatch(text: string): boolean {
-  const markers = /^(?: {0,3}(`{3,}|~{3,})([^\r\n]*)|diff --(?:git|cc|combined) )/gm;
+function hasUnfencedPatch(text: string): boolean {
+  // Only standalone format-patch mail has a message separate from the patch.
+  if (/^From (?:[\da-f]{40}|[\da-f]{64}) Mon Sep 17 00:00:00 2001\r?\n/.test(text)) {
+    const separator = text.search(/^---\r?$/m);
+    if (separator >= 0) text = text.slice(separator + 3);
+  }
+
+  // Git indents commit messages four spaces. Markdown fences allow at most three.
+  const markers = /^(?: {0,3}(`{3,}|~{3,})([^\r\n]*)|diff --(?:git|cc|combined) |--- [^\n]*\n\+\+\+ |@@ -\d)/gm;
   let fence = "";
   for (const [, delimiter, info = ""] of text.matchAll(markers)) {
     if (!delimiter) {
@@ -127,8 +133,6 @@ function hasUnfencedGitPatch(text: string): boolean {
   }
   return false;
 }
-const DIFF_OPENING =
-  /^(?:(?:Only in |Binary files |Index: |===|RCS file: |retrieving revision )[^\n]*\n)*(?:diff --(?:git|cc|combined) |@@ -\d|--- [^\n]*\n\+\+\+ |diff -[^\n]*\n--- )/;
 
 export function looksLikeDiff(text: string): boolean {
   if (/^diff --git /m.test(text)) return true;
@@ -299,7 +303,7 @@ export function outputView(raw: string, prose = false): PayloadView {
       // Not JSON after all; fall through.
     }
   }
-  if (looksLikeDiff(trimmed) && (!prose || DIFF_OPENING.test(trimmed) || hasUnfencedGitPatch(raw))) {
+  if (looksLikeDiff(trimmed) && (!prose || hasUnfencedPatch(raw))) {
     return single("diff", raw);
   }
   return asMarkdown(trimmed, prose) ? single("markdown", trimmed) : single("text", raw);
