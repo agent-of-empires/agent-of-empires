@@ -424,6 +424,8 @@ describe("installFetchErrorToasts", () => {
     ["a queued message's removal", json(500, {}), "/api/sessions/abc/queue/q1", { method: "DELETE" }, false, null],
     ["one with its token", json(500, {}), "/api/sessions/abc/queue/q1?removal=t1", { method: "DELETE" }, false, null],
     ["its withdrawal", json(503, {}), "/api/sessions/abc/queue/q1/keep", { method: "POST" }, false, null],
+    ["an agent switch", json(500, {}), "/api/sessions/abc/acp/switch-agent", { method: "POST" }, false, null],
+    ["a provider switch", json(500, {}), "/api/sessions/abc/acp/switch-provider", { method: "POST" }, false, null],
     [
       "queueing a message",
       json(500, {}),

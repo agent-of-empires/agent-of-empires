@@ -510,6 +510,14 @@ async fn apply_ws_message(
         // The view renders the two server-folded projections, so the only raw
         // frames it asks for are failed handoffs.
         Ok(WsMessage::Frame(frame)) => state.transcript.label_failed_handoff(&frame.event),
+        Ok(WsMessage::ProviderSwitchOutcome(outcome)) => {
+            state.transcript.apply_provider_switch_outcome(outcome);
+        }
+        Ok(WsMessage::ProviderSwitchUnavailable { switch_id, reason }) => {
+            state
+                .transcript
+                .provider_switch_unavailable(&switch_id, reason != "not_recorded");
+        }
         Ok(WsMessage::ReducedState {
             seq,
             state: reduced,
@@ -3417,6 +3425,57 @@ mod tests {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
         let http = HttpClient::new(endpoint.clone()).unwrap();
         StructuredViewState::new("s-1".into(), endpoint, http, None)
+    }
+
+    #[tokio::test]
+    async fn passive_provider_switch_projection_keeps_the_composer_usable() {
+        use crate::acp::provider_switch::{ProviderSwitchOutcome, ProviderSwitchOutcomeState};
+        let mut state = test_state();
+        let outcome = ProviderSwitchOutcome {
+            version: 1,
+            switch_id: "from-another-client".into(),
+            session_id: "s-1".into(),
+            provider: "vertex".into(),
+            revision: 3,
+            state: ProviderSwitchOutcomeState::Pending,
+            committed: true,
+            context_reset: None,
+            reason: None,
+            validation: None,
+            successor_switch_id: None,
+        };
+        apply_ws_message(
+            &mut state,
+            &mut None,
+            Ok(WsMessage::ProviderSwitchOutcome(outcome)),
+        )
+        .await;
+        assert!(state
+            .transcript
+            .provider_switch_notice()
+            .unwrap()
+            .contains("Waiting for a message"));
+        assert!(!state.in_flight);
+        handle_terminal_event(
+            &mut state,
+            CrosstermEvent::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(composer_text(&state), "x");
+        state.accept_submits_for_test = 1;
+        handle_terminal_event(
+            &mut state,
+            CrosstermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.submitted_prompts, ["x"]);
+        assert_eq!(state.accepted_submits, 1);
+        assert!(!state.transcript.turn_active);
+        assert!(state.transcript.provider_switch_notice().is_some());
     }
 
     fn composer_text(state: &StructuredViewState) -> String {

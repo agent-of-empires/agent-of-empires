@@ -168,6 +168,24 @@ pub enum StopTerminal {
     Published,
 }
 
+/// The conversation that the agent of a switch opened.
+#[derive(Debug)]
+pub struct SwitchConversation {
+    pub id: String,
+    /// Whether the transcript got a context reset for it.
+    pub context_reset: bool,
+}
+
+/// How the agent of a switch started: the conversation it reported, or why it ended before that,
+/// `None` when it was stopped or replaced.
+pub type SwitchStart = Result<SwitchConversation, Option<crate::acp::acp_client::AcpError>>;
+
+#[derive(Default)]
+struct SwitchStartup {
+    waiting: Option<tokio::sync::oneshot::Sender<SwitchStart>>,
+    refused: bool,
+}
+
 #[repr(u8)]
 enum ChildWait {
     Unowned,
@@ -210,6 +228,10 @@ struct Construction {
     unsettled_admissions: std::sync::atomic::AtomicU64,
     /// A rate limit rejecting this launch belongs to its caller, which reads it from the error.
     defers_rate_limit_rejection: std::sync::atomic::AtomicBool,
+    switched_from: Mutex<Option<crate::process::worker_registry::SwitchedFrom>>,
+    /// Shared with the respawns of this launch, which can still report the conversation.
+    switch_start: Arc<Mutex<SwitchStartup>>,
+    retiring_for_switch: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Construction {
@@ -238,6 +260,9 @@ impl Default for Construction {
             admissions: std::sync::atomic::AtomicU64::new(0),
             unsettled_admissions: std::sync::atomic::AtomicU64::new(0),
             defers_rate_limit_rejection: std::sync::atomic::AtomicBool::new(false),
+            switched_from: Mutex::default(),
+            switch_start: Arc::default(),
+            retiring_for_switch: std::sync::atomic::AtomicBool::new(false),
             constructor_finished: std::sync::atomic::AtomicBool::new(false),
             retired_proxy_runners: Mutex::default(),
             #[cfg(any(test, debug_assertions))]
@@ -855,6 +880,18 @@ impl Lease {
         self.epoch
     }
 
+    pub fn mark_switch_predecessor(&self) {
+        self.construction
+            .retiring_for_switch
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn retiring_for_switch(&self) -> bool {
+        self.construction
+            .retiring_for_switch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn producer_id(&self) -> uuid::Uuid {
         self.construction.id
     }
@@ -875,6 +912,79 @@ impl Lease {
         self.construction
             .defers_rate_limit_rejection
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn note_switch(
+        &self,
+        from: crate::process::worker_registry::SwitchedFrom,
+    ) -> tokio::sync::oneshot::Receiver<SwitchStart> {
+        *self
+            .construction
+            .switched_from
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(from);
+        let (sender, started) = tokio::sync::oneshot::channel();
+        *self
+            .construction
+            .switch_start
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = SwitchStartup {
+            waiting: Some(sender),
+            refused: false,
+        };
+        started
+    }
+
+    pub(crate) fn note_switch_refusal(&self) {
+        let mut startup = self
+            .construction
+            .switch_start
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if startup.waiting.is_some() {
+            startup.refused = true;
+        }
+    }
+
+    /// An attested load refusal was resolved while this switch was waiting.
+    pub fn switch_refused(&self) -> bool {
+        self.construction
+            .switch_start
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .refused
+    }
+
+    /// Whether a switch still waits for this launch to start its agent.
+    pub fn switch_awaits_start(&self) -> bool {
+        self.construction
+            .switch_start
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .waiting
+            .is_some()
+    }
+
+    /// Answers the switch that waits for this launch, if one does. Only the first answer counts.
+    pub(crate) fn answer_switch(&self, start: SwitchStart) {
+        let waiting = self
+            .construction
+            .switch_start
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .waiting
+            .take();
+        if let Some(waiting) = waiting {
+            _ = waiting.send(start);
+        }
+    }
+
+    pub fn switched_from(&self) -> Option<crate::process::worker_registry::SwitchedFrom> {
+        self.construction
+            .switched_from
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub fn set_admission(&self, admission: Option<crate::acp::supervisor::LaunchAdmission>) {
@@ -1602,6 +1712,16 @@ impl LifecycleTable {
                 }
         })
     }
+    /// Marks a launch as a switch of `row`, which is saved only once the agent runs: when the
+    /// receiver gets its conversation.
+    pub fn note_switch(
+        &mut self,
+        lease: &Lease,
+        row: &crate::session::Instance,
+    ) -> tokio::sync::oneshot::Receiver<SwitchStart> {
+        lease.note_switch(crate::process::worker_registry::SwitchedFrom::of(row))
+    }
+
     pub fn current_lease(&self, session_id: &str) -> Option<Lease> {
         self.entries
             .get(session_id)
@@ -1958,6 +2078,8 @@ impl LifecycleTable {
         if matches!(entry.phase, Phase::RetirementComplete) {
             return StopDecision::NotOwned;
         }
+        // Before the teardown ends the agent, which would then look like its own failure.
+        lease.answer_switch(Err(None));
         // Freeze retirement authority before waking an attaching observer.
         lease.claim_runner_ownership();
         lease.owe_stop_completion_with_initiator(Some(reason), initiator, terminal);
@@ -2030,6 +2152,7 @@ impl LifecycleTable {
             Phase::Starting { cancel, .. } | Phase::Respawning { cancel, .. } => cancel,
             _ => return false,
         };
+        lease.answer_switch(Err(None));
         cancel.get_or_insert_with(|| reason.to_owned());
         lease.claim_runner_ownership();
         lease.owe_stop_completion_with_initiator(Some(reason), initiator, terminal);
@@ -2200,6 +2323,8 @@ impl LifecycleTable {
         let admission = lease.admission();
         let scopes = lease.scopes();
         let prime = lease.prime();
+        let switched_from = lease.switched_from();
+        let switch_start = Arc::clone(&lease.construction.switch_start);
         let epoch = self.mint(&session_id, true);
         let entry = self
             .entries
@@ -2211,7 +2336,10 @@ impl LifecycleTable {
             cancel: None,
         };
         entry.journal_ack_required = false;
-        entry.construction = Arc::new(Construction::default());
+        entry.construction = Arc::new(Construction {
+            switch_start,
+            ..Construction::default()
+        });
         *entry
             .construction
             .previous_runner
@@ -2232,6 +2360,11 @@ impl LifecycleTable {
             .prime
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = prime;
+        *entry
+            .construction
+            .switched_from
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = switched_from;
         Ok((self.lease(&session_id, epoch), identity))
     }
 
@@ -3477,7 +3610,17 @@ mod tests {
         let first = table.admit(ID, ResumeKind::Spawn).unwrap();
         table.install(&first, Some(identity(1, 10))).unwrap();
 
+        let row = crate::session::Instance::new("switched", "/tmp");
+        let mut started = table.note_switch(&first, &row);
         let (respawn, previous) = table.begin_respawn(&first).unwrap();
+        // Its switch may still be unsaved.
+        assert!(respawn.switched_from().is_some());
+        assert_eq!(respawn.switched_from(), first.switched_from());
+        respawn.answer_switch(Ok(SwitchConversation {
+            id: "acp-1".into(),
+            context_reset: false,
+        }));
+        assert!(matches!(started.try_recv(), Ok(Ok(opened)) if opened.id == "acp-1"));
         assert_eq!(respawn.epoch(), 11);
         assert_eq!(previous, Some(identity(1, 10)));
         assert_eq!(table.phase(ID), WorkerPhase::Resuming);

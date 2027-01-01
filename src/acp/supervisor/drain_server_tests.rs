@@ -704,7 +704,7 @@ async fn superseded_worker_errors_never_allocate_persist_or_fold() {
                     evidence: Some(OperationErrorEvidence::new(ErrorEvidenceSource::LocalPromptResult, ErrorOperation::Prompt)),
                     native_subject: None,
                 };
-                for event in [error(), Event::Stopped { reason: "prompt_failed".into(), initiator: None }] {
+                for event in [error(), crate::acp::state::test_support::stopped("prompt_failed")] {
                     let data = AcpEventData::from_history(event);
                     assert!(supervisor.test_publication_superseded(&id, &old, data).await);
                 }

@@ -534,6 +534,7 @@ mod tests {
             || {
                 old_permit.send(Event::Stopped {
                     initiator: None,
+                    prompt_response: None,
                     reason: "reattach_idle".into(),
                 });
             }
@@ -547,6 +548,7 @@ mod tests {
             || {
                 permit.send(Event::Stopped {
                     initiator: None,
+                    prompt_response: None,
                     reason: "prompt_failed".into(),
                 });
             }

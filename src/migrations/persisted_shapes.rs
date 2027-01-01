@@ -15,12 +15,30 @@ fn persisted_shapes_match_the_snapshot() {
     let mut config = crate::session::config::persisted_sample::config();
     config.as_object_mut().unwrap().remove("app_state");
 
+    let instance_allow_empty = &[
+        (
+            "staged_sandbox_switch.predecessor.apple_route",
+            "only Apple guests record an Apple route; this sample uses Docker",
+        ),
+        (
+            "staged_sandbox_switch.predecessor.incarnation",
+            "only Apple guests record creation evidence; this sample uses Docker",
+        ),
+        (
+            "staged_sandbox_switch.target.guest.apple_route",
+            "only Apple guests record an Apple route; this sample uses Docker",
+        ),
+        (
+            "staged_sandbox_switch.target.guest.incarnation",
+            "only Apple guests record creation evidence; this sample uses Docker",
+        ),
+    ];
     let actual = json!({
         "current_version": super::CURRENT_VERSION,
         "types": {
             "AppStateConfig": shape_skeleton(&crate::session::config::persisted_sample::app_state(), &[]),
             "Config": shape_skeleton(&config, &[]),
-            "Instance": shape_skeleton(&crate::session::persisted_instance_sample(), &[]),
+            "Instance": shape_skeleton(&crate::session::persisted_instance_sample(), instance_allow_empty),
             "WorkerRecord": shape_skeleton(&crate::process::worker_registry::persisted_sample(), &[]),
         },
     });

@@ -266,7 +266,8 @@ pub fn missing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
 }
 
 /// As [`probing_container_runtime`], except every session container already exists, built for
-/// `agent_tool` and `running` or stopped; any other call is logged and fails.
+/// `agent_tool` and `running` or stopped, none was set aside, and the image is present; any
+/// other call is logged and fails.
 #[cfg(unix)]
 pub fn existing_container_runtime(
     root: &Path,
@@ -276,9 +277,49 @@ pub fn existing_container_runtime(
     fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect -f {{{{.State.Running}}}} '*) echo {running}; exit 0;; 'container inspect -f '*) echo '{agent_tool}'; exit 0;; 'container inspect '*) exit 0;; esac\n"
+            "case \"$*\" in --version|info|'system status') exit 0;; 'ps '*) exit 0;; 'container inspect -f {{{{.State.Running}}}} '*) echo {running}; exit 0;; *provider-inputs*) echo '[]'; exit 0;; 'container inspect -f '*) echo '{agent_tool}'; exit 0;; 'container inspect '*) exit 0;; 'image inspect '[!-]*) exit 0;; esac\n"
         ),
     )
+}
+
+/// A runtime whose containers are the files of the returned directory, each holding whether it
+/// runs. `refusal` is run by the shell before a removal.
+#[cfg(unix)]
+pub fn container_files_runtime(root: &Path, refusal: &str) -> (EnvGuard, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let containers = root.join("containers");
+    let bin = root.join("runtime-bin");
+    std::fs::create_dir_all(&containers).expect("create fake containers directory");
+    std::fs::create_dir_all(&bin).expect("create fake runtime directory");
+    let script = format!(
+        "#!/bin/sh\ncd '{}'\nfor target do :; done\n\
+         case \"$1\" in ps) ls; exit 0;; rename) mv \"$2\" \"$3\"; exit;; esac\n\
+         [ -e \"$target\" ] || {{ echo 'No such container: container not found' >&2; exit 1; }}\n\
+         case \"$*\" in rm\\ *|delete\\ *) {refusal}; rm \"$target\";; \
+         stop\\ *) printf false > \"$target\";; *.Id*) echo \"$target\";; \
+         inspect\\ *) grep -q true \"$target\" && s=running || s=stopped; \
+         echo \"[{{\\\"status\\\":\\\"$s\\\"}}]\";; \
+         container\\ *) cat \"$target\";; esac\n",
+        containers.display()
+    );
+    for name in ["docker", "container"] {
+        let path = bin.join(name);
+        std::fs::write(&path, &script).expect("write fake runtime");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake runtime executable");
+    }
+    (path_prepended(&bin), containers)
+}
+
+/// The names of the containers of [`container_files_runtime`].
+#[cfg(unix)]
+pub fn container_file_names(containers: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(containers).expect("list fake containers");
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
 }
 
 /// As [`probing_container_runtime`], except an image pull logs itself and then runs for a
@@ -729,14 +770,22 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
         .as_ref()
         .and_then(crate::plugin::agent_integration::fixture_takeover_policy);
     let (capabilities, run_files) = parsed
+        .as_ref()
         .map(|parsed| {
             let capabilities = parsed.capabilities.iter();
             (
                 capabilities.map(|c| c.as_str().to_owned()).collect(),
-                crate::plugin::run_files::read(&dir, &parsed).unwrap(),
+                crate::plugin::run_files::read(&dir, parsed).unwrap(),
             )
         })
         .unwrap_or_default();
+    let env_policy = parsed.as_ref().and_then(|parsed| {
+        crate::plugin::agent_integration::inherited_env_policy(
+            id,
+            parsed.api_version,
+            &parsed.agent_integrations,
+        )
+    });
     let reserved = aoe_plugin_api::PluginId::new(id.to_owned())
         .unwrap()
         .is_reserved_namespace();
@@ -749,7 +798,7 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
                 grant: Some(crate::session::CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities,
-                    env_policy: None,
+                    env_policy,
                     run_files,
                     takeover_policy,
                     adapter_digests: Default::default(),

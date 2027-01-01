@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject } from "react";
 import {
   emptyAcpState,
+  isProviderSwitchOutcome,
+  type ProviderSwitchOutcome,
   type AcpFrame,
   type AcpState,
   type ReducedState,
@@ -10,6 +12,7 @@ import {
   type TranscriptRow,
   type ActivityRow,
 } from "../../lib/acpTypes";
+import { fetchProviderSwitchOutcome } from "../../lib/api";
 import { getOrCreateDeviceBindingSecret } from "../../lib/deviceBinding";
 import { getToken } from "../../lib/token";
 import { hiddenLongEnough, listen } from "../domEvents";
@@ -44,6 +47,8 @@ type ServerMessage =
   | { kind: "lagged"; skipped?: number }
   | { kind: "cursor_outside_retained_history" }
   | { kind: "heartbeat" }
+  | { kind: "provider_switch_outcome"; outcome: ProviderSwitchOutcome }
+  | { kind: "provider_switch_unavailable"; switch_id: string; reason: string }
   | { kind: "protocol"; version?: number }
   | {
       kind: "reduced_state";
@@ -385,12 +390,64 @@ export function useAcpConnection(
       void reload(controller.signal, onCommitted).then(finish);
     };
 
+    // REST repairs a missed projection, but must never overwrite a socket snapshot
+    // received while the read was in flight (revisions only order one operation).
+    let outcomeEpoch = 0;
+    let outcomeRead: AbortController | null = null;
+    // Distinct switch ids have no comparable clock across HTTP and WS. A
+    // REST fallback ahead of the socket is provisional until that stream sees
+    // its id; verify a conflicting socket snapshot with a fresh latest read.
+    let restOutcomeId: string | null = null;
+    let socketOutcomeId: string | null = null;
+    const refreshOutcome = () => {
+      outcomeRead?.abort();
+      const controller = new AbortController();
+      outcomeRead = controller;
+      const epoch = outcomeEpoch;
+      void fetchProviderSwitchOutcome(sessionId, "latest", controller.signal).then(
+        (outcome) => {
+          if (cancelled || controller.signal.aborted || epoch !== outcomeEpoch) return;
+          restOutcomeId = outcome && outcome.switch_id !== socketOutcomeId ? outcome.switch_id : null;
+          dispatch(outcome ? { kind: "provider_switch_outcome", outcome } : { kind: "provider_switch_unavailable" });
+        },
+        () => {
+          // Keep the last durable snapshot; connection status reports transport loss.
+        },
+      );
+    };
+
     const handleMessage = (data: ServerMessage) => {
       const kind = typeof data === "object" && data !== null && "kind" in data ? data.kind : undefined;
       switch (kind) {
+        case "provider_switch_outcome": {
+          if (!("outcome" in data) || !isProviderSwitchOutcome(data.outcome)) return;
+          const { outcome } = data;
+          if (outcome.session_id !== sessionId) return;
+          outcomeEpoch += 1;
+          socketOutcomeId = outcome.switch_id;
+          if (restOutcomeId && restOutcomeId !== socketOutcomeId) {
+            refreshOutcome();
+            return;
+          }
+          restOutcomeId = null;
+          dispatch({ kind: "provider_switch_outcome", outcome });
+          return;
+        }
+        case "provider_switch_unavailable": {
+          if ("switch_id" in data && typeof data.switch_id === "string" && "reason" in data) {
+            outcomeEpoch += 1;
+            dispatch({
+              kind: "provider_switch_unavailable",
+              switchId: data.switch_id,
+              temporary: data.reason !== "not_recorded",
+            });
+          }
+          return;
+        }
         case "heartbeat":
           return;
         case "lagged":
+          refreshOutcome();
           dispatch({ kind: "native_authority_pending" });
           setSnapshotSeen(false);
           dispatch({
@@ -400,6 +457,7 @@ export function useAcpConnection(
           void startReplay();
           return;
         case "cursor_outside_retained_history":
+          refreshOutcome();
           startTailRecovery((signal, onCommitted) =>
             recoverFromLostCursor(sessionId, lastSeqRef, resetAware, setHasMoreOlder, signal, onCommitted),
           );
@@ -475,6 +533,9 @@ export function useAcpConnection(
     const connect = () => {
       if (cancelled) return;
       clearRetryTimers();
+      outcomeRead?.abort();
+      restOutcomeId = null;
+      socketOutcomeId = null;
       dialGenRef.current += 1;
       clearRecovery();
       dialingRef.current = true;
@@ -523,6 +584,7 @@ export function useAcpConnection(
         const markOpen = () => {
           clearTimeout(handshakeTimer);
           opened = true;
+          refreshOutcome();
           setStatus("open");
           setHasEverOpened(true);
           setReplayedWhileDown(false);
@@ -591,6 +653,7 @@ export function useAcpConnection(
 
     return () => {
       cancelled = true;
+      outcomeRead?.abort();
       dialingRef.current = false;
       clearTimeout(tailTimer);
       dialGenRef.current += 1;

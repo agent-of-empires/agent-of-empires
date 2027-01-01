@@ -21,7 +21,9 @@ use super::CANCEL_ESCALATION_GRACE;
 use crate::acp::acp_client::commands::{
     ClientCmd, ForceStopOutcome, QueuedClientCmd, QueuedPrompt,
 };
-use crate::acp::acp_client::control::{prompt_outcome_to_response, ControlPromptResult};
+use crate::acp::acp_client::control::{
+    is_raw_end_turn, prompt_outcome_to_response, ControlPromptResult, PromptDispatch,
+};
 use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::{acp_internal_error, prompt_runtime_error, AcpError};
 use crate::acp::acp_client::lifecycle::{LifecycleSignal, OffProtocolWorkKind};
@@ -42,11 +44,21 @@ use crate::acp::control_protocol::NativePromptCompletionEvidence;
 use crate::acp::establishment::{NativeOperationCorrelation, NativeRequestContext};
 use crate::acp::event_sender::EventSender;
 use crate::acp::protocol::AcpOriginalRequestResult;
+use crate::acp::provider_switch::PromptResponseEvidence;
 
 type AcpResult<T> = Result<T, agent_client_protocol::Error>;
 type PromptResult = OrderedRequestResult<PromptResponse>;
+/// The result, the runner's evidence, and whether its raw stop reason was `end_turn`.
 type PromptFut = Pin<
-    Box<dyn Future<Output = (PromptResult, Option<Box<NativePromptCompletionEvidence>>)> + Send>,
+    Box<
+        dyn Future<
+                Output = (
+                    PromptResult,
+                    Option<Box<NativePromptCompletionEvidence>>,
+                    bool,
+                ),
+            > + Send,
+    >,
 >;
 type SteerFut =
     Pin<Box<dyn Future<Output = (QueuedPrompt, OrderedRequestResult<serde_json::Value>)> + Send>>;
@@ -176,6 +188,8 @@ struct TurnFlags {
     /// What the adapter reported; `None` when no `PromptResponse` arrived.
     agent_stop_reason: Option<StopReason>,
     rejected: bool,
+    raw_end_turn: bool,
+    prompt_response: Option<PromptResponseEvidence>,
 }
 
 struct Turn {
@@ -269,6 +283,7 @@ impl Session {
         let event = Event::Stopped {
             reason: "user_stopped".into(),
             initiator: None,
+            prompt_response: None,
         };
         if admitted {
             let native = self.control.is_some();
@@ -306,6 +321,7 @@ impl Session {
             Event::Stopped {
                 reason: "prompt_failed".into(),
                 initiator: None,
+                prompt_response: None,
             },
         ] {
             publish_scoped(&self.shared, native, scope, &sender, event, true).await;
@@ -323,8 +339,11 @@ impl Session {
         let super::super::commands::PromptInput {
             blocks,
             attachments,
+            validation_origin,
             ..
         } = input;
+        // Read at admission, when the session id is the one the prompt goes to.
+        let native_session_id = validation_origin.map(|_| self.acp_session_id.0.to_string());
         let shared = self.shared.clone();
         let native = self.control.is_some();
         let cancellation = shared
@@ -523,6 +542,23 @@ impl Session {
             steer_backlog: VecDeque::new(),
         };
         let prompt_started_at_ms = now_ms();
+        *shared
+            .state
+            .prompt_candidate
+            .lock()
+            .expect("prompt candidate mutex poisoned") = None;
+        shared
+            .state
+            .prompt_candidate_invalidated
+            .store(false, Ordering::Release);
+        let candidate =
+            validation_origin
+                .zip(native_session_id)
+                .map(|(origin, native_session_id)| PromptDispatch {
+                    origin,
+                    native_session_id,
+                    turn: identity,
+                });
         if let Some(journaled) = journaled {
             let durable = tokio::select! {
                 biased;
@@ -568,7 +604,9 @@ impl Session {
                     id: None,
                 });
         }
-        let mut prompt_fut = self.send_prompt(blocks, scope, correlation).await;
+        let mut prompt_fut = self
+            .send_prompt(blocks, scope, correlation, candidate)
+            .await;
         if cancellation
             .as_ref()
             .is_some_and(|cancellation| cancellation.is_cancelled())
@@ -586,7 +624,8 @@ impl Session {
 
             let flow = tokio::select! {
                 biased;
-                (result, evidence) = &mut prompt_fut, if !simulate_orphan => {
+                (result, evidence, raw_end_turn) = &mut prompt_fut, if !simulate_orphan => {
+                    turn.flags.raw_end_turn = raw_end_turn;
                     self.on_prompt_result(&mut turn, result, evidence).await?
                 }
                 observation = shared.connection_state.wait_ordered_unavailable() => {
@@ -688,9 +727,14 @@ impl Session {
         blocks: Vec<ContentBlock>,
         scope: Option<NativeRequestContext>,
         correlation: Option<NativeOperationCorrelation>,
+        candidate: Option<PromptDispatch>,
     ) -> PromptFut {
         if let Err(error) = require_operation(&scope, correlation, self.control.is_some()) {
-            return Box::pin(std::future::ready((PromptResult::Refused(error), None)));
+            return Box::pin(std::future::ready((
+                PromptResult::Refused(error),
+                None,
+                false,
+            )));
         }
 
         let request = PromptRequest::new(self.acp_session_id.clone(), blocks);
@@ -709,7 +753,7 @@ impl Session {
                     }
                     Err(error) => PromptResult::Refused(acp_internal_error(error.to_string())),
                 };
-                (result, None)
+                (result, None, false)
             });
         };
 
@@ -719,6 +763,7 @@ impl Session {
                     "NotIssued: native prompt requires retained request context".into(),
                 )),
                 None,
+                false,
             )));
         };
 
@@ -730,11 +775,12 @@ impl Session {
                         "serialize prompt params: {error}"
                     ))),
                     None,
+                    false,
                 )));
             }
         };
         let state = self.shared.connection_state.clone();
-        let receiver = control.prompt(params, context.scope).await;
+        let receiver = control.prompt(params, context.scope, candidate).await;
 
         Box::pin(async move {
             match receiver {
@@ -742,29 +788,36 @@ impl Session {
                     Ok(ControlPromptResult::Outcome {
                         outcome: crate::acp::control_protocol::PromptOutcome::Aborted,
                         evidence,
-                    }) => (PromptResult::Abandoned, evidence),
-                    Ok(ControlPromptResult::Outcome { outcome, evidence }) => (
-                        PromptResult::Correlated(prompt_outcome_to_response(outcome)),
-                        evidence,
-                    ),
+                    }) => (PromptResult::Abandoned, evidence, false),
+                    Ok(ControlPromptResult::Outcome { outcome, evidence }) => {
+                        let raw_end_turn = is_raw_end_turn(&outcome);
+                        (
+                            PromptResult::Correlated(prompt_outcome_to_response(outcome)),
+                            evidence,
+                            raw_end_turn,
+                        )
+                    }
                     Ok(ControlPromptResult::NativeLost) => (
                         PromptResult::Unavailable(
                             state.loss().expect("ordered native loss observed"),
                         ),
                         None,
+                        false,
                     ),
                     Err(_) if state.loss().is_some() => (
                         PromptResult::Unavailable(state.loss().expect("control loss observed")),
                         None,
+                        false,
                     ),
-                    Err(_) => (PromptResult::Abandoned, None),
+                    Err(_) => (PromptResult::Abandoned, None, false),
                 },
                 Err(AcpError::ConnectionUnavailable(observation)) => {
-                    (PromptResult::Unavailable(observation), None)
+                    (PromptResult::Unavailable(observation), None, false)
                 }
                 Err(error) => (
                     PromptResult::Refused(acp_internal_error(error.to_string())),
                     None,
+                    false,
                 ),
             }
         })
@@ -923,6 +976,15 @@ impl Session {
             Ok(response) => {
                 turn.flags.prompt_cancelled = matches!(response.stop_reason, StopReason::Cancelled);
                 turn.flags.agent_stop_reason = Some(response.stop_reason);
+                if turn.flags.raw_end_turn
+                    && turn.result_current
+                    && original_signals.error.is_none()
+                {
+                    turn.flags.prompt_response = evidence.as_ref().and_then(|evidence| {
+                        self.shared
+                            .prompt_response_evidence(evidence.prompt_req_id, cancelled)
+                    });
+                }
                 return Ok(Flow::Break);
             }
             Err(_) if correlated && cancelled => {
@@ -1634,12 +1696,17 @@ impl Session {
             } else {
                 None
             };
+            let prompt_response = turn.flags.prompt_response.take().filter(|_| {
+                reason == "prompt_complete"
+                    && !turn.flags.cancelling
+                    && !turn.flags.orphan_cancel_sent
+            });
             if !shared
                 .publish_terminal(
                     turn.terminal_epoch,
                     (turn.sender, turn.scope.clone()),
                     stop_scope,
-                    reason.into(),
+                    (reason.into(), prompt_response),
                     std::mem::take(&mut turn.preceding),
                     turn.flags.result_observed,
                 )

@@ -1,7 +1,7 @@
 //! The drain task: pumps a worker's events into the sink and respawns the
 //! worker when its connection ends, within the restart budget.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,10 +27,14 @@ use super::{
     MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
 };
 use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
-use crate::acp::event_sender::{AcpEventData, EventScope, SdkEvent};
+use crate::acp::event_sender::{is_provider_observation, AcpEventData, EventScope, SdkEvent};
 use crate::acp::mcp_stamp::McpStamp;
+use crate::acp::provider_switch::{
+    ProviderSwitchCommand, ProviderSwitchFence, ProviderSwitchOutcome, ProviderSwitchReason,
+};
 use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
+    SwitchConversation, WorkerPhase,
 };
 
 use crate::acp::state::{
@@ -132,10 +136,27 @@ impl<S: BroadcastSink> Supervisor<S> {
         identity_only: bool,
         registered: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> JoinHandle<()> {
+        // A retiring drain only settles receipts; its events are never switch evidence.
+        let (provider_fence, restored_candidate) = lock_recover(&self.provider_switch_launches)
+            .get(&session_id)
+            .filter(|launch| !identity_only && launch.epoch == lease.epoch())
+            .map(|launch| {
+                (
+                    launch.fence.clone().map(Arc::new),
+                    launch.restored_candidate,
+                )
+            })
+            .unwrap_or_default();
         let drain = Drain {
             history_scope: lease.native_scope().ok().flatten(),
             projection: lease.retirement().establishment_projection(),
             session_id,
+            provider_fence,
+            restored_candidate,
+            restored_candidate_completed: false,
+            unstored_invalidations: HashSet::new(),
+            reset_published: false,
+            startup_error: std::sync::Mutex::default(),
             sink: Arc::clone(&self.sink),
             workers: Arc::clone(&self.workers),
             next_seqs: Arc::clone(&self.next_seqs),
@@ -174,6 +195,15 @@ impl<S: BroadcastSink> Supervisor<S> {
 
 pub(super) struct Drain<S> {
     session_id: String,
+    provider_fence: Option<Arc<ProviderSwitchFence>>,
+    /// The request a recovered launch still expects a genuine response for.
+    restored_candidate: Option<i64>,
+    restored_candidate_completed: bool,
+    unstored_invalidations: HashSet<i64>,
+    /// Whether this connection published a context reset.
+    reset_published: bool,
+    /// Why the agent ended before it had a session, for the switch that started it.
+    startup_error: std::sync::Mutex<Option<AcpError>>,
     identity_only: bool,
     history_scope: Option<crate::acp::state::NativeObservationScope>,
     projection: Option<Arc<crate::acp::event_sender::ProjectionState>>,
@@ -230,6 +260,10 @@ struct StreamEnd {
     startup_failed: bool,
     superseded: bool,
     established: bool,
+    /// The exact switch attempt was checkpointed without establishing a conversation.
+    switch_failure_checkpointed: bool,
+    /// The connection may stay open, but a switch takes nothing more from it.
+    switch_abandoned: bool,
 }
 
 struct Recovery {
@@ -427,21 +461,41 @@ impl<S: BroadcastSink> Drain<S> {
         );
     }
 
-    async fn run(mut self, mut lease: Lease, mut inbound: mpsc::Receiver<SdkEvent>) {
+    async fn run(self, lease: Lease, inbound: mpsc::Receiver<SdkEvent>) {
+        let original = lease.clone();
+        let drain = self.run_to_the_end(lease, inbound).await;
+        // Nothing is left that could still start the agent. A stop has answered already.
+        let error = lock_recover(&drain.startup_error).take();
+        original.answer_switch(Err(Some(error.unwrap_or(AcpError::AgentExited))));
+    }
+
+    async fn run_to_the_end(
+        mut self,
+        mut lease: Lease,
+        mut inbound: mpsc::Receiver<SdkEvent>,
+    ) -> Self {
         loop {
             let (returned, end) = self.pump(inbound, &lease).await;
             self = returned;
+            let detaching = lease
+                .retirement()
+                .detaching
+                .load(std::sync::atomic::Ordering::Acquire);
+            if detaching || end.superseded {
+                lease.answer_switch(Err(None));
+                return self;
+            }
+            if end.switch_failure_checkpointed {
+                // After a diagnostic or SDK EOF, the switch request still owns this
+                // exact worker's retirement and rollback, not background EOF recovery.
+                return self;
+            }
             if self.identity_only
-                || lease
-                    .retirement()
-                    .detaching
-                    .load(std::sync::atomic::Ordering::Acquire)
                 || lease.retirement().binding_checkpoint().is_some()
-                || end.superseded
                 || (lease.cancellation().is_cancelled()
                     && lease.retirement().establishment_projection().is_some())
             {
-                return;
+                return self;
             }
             warn!(
                 target: "acp.supervisor",
@@ -460,7 +514,8 @@ impl<S: BroadcastSink> Drain<S> {
                 {
                     let lifecycle = lock_recover(&self.lifecycle);
                     if lifecycle.current_lease(&self.session_id).as_ref() != Some(&lease) {
-                        return;
+                        drop(lifecycle);
+                        return self;
                     }
                     if let Some(carried) = lease.carried_prompts() {
                         carried.clear();
@@ -471,23 +526,29 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %self.session_id,
                     "worker rate-limited; leaving continuation to the quota governor"
                 );
+                self.interrupt_after_eof(&lease).await;
                 self.drop_handle(&lease).await;
                 self.rate_limit_wake.notify_one();
-                return;
+                return self;
             }
             let probe = self.probe_container(&lease).await;
             if matches!(probe, Some((ContainerState::Gone, _))) {
-                self.retire_closed_handle(&lease, true).await;
-                return;
+                self.interrupt_after_eof(&lease).await;
+                let switching = lease.switch_awaits_start();
+                // The stop below would answer that the user ended it.
+                lease.answer_switch(Err(Some(AcpError::AgentExited)));
+                self.retire_closed_handle(&lease, true, switching).await;
+                return self;
             }
             let reload_unconfirmed =
                 self.projection.is_some() && McpStamp::reload_held(&self.session_id);
             if end.startup_failed && self.recovery.is_none() {
+                self.interrupt_after_eof(&lease).await;
                 // A failed original Load retains its durable authority; do not
                 // enqueue another automatic launch while the reload holds it.
                 if reload_unconfirmed {
                     self.drop_handle(&lease).await;
-                    return;
+                    return self;
                 }
                 info!(
                     target: "acp.supervisor",
@@ -502,13 +563,15 @@ impl<S: BroadcastSink> Drain<S> {
                             .get(&self.session_id)
                             .is_some_and(|handle| handle.lease == lease)
                     {
-                        return;
+                        drop(lifecycle);
+                        drop(workers);
+                        return self;
                     }
                     lock_recover(&self.startup_failures).insert(self.session_id.clone());
                     lock_recover(&self.startup_requeues).insert(self.session_id.clone());
                 }
                 self.drop_handle(&lease).await;
-                return;
+                return self;
             }
             if !end.agent_unresponsive {
                 let (returned, next_inbound) = self.recover_control_loss(&lease, &end).await;
@@ -518,6 +581,8 @@ impl<S: BroadcastSink> Drain<S> {
                     continue;
                 }
             }
+            // A same-runner reattach above keeps pending evidence; a replacement cannot.
+            self.interrupt_after_eof(&lease).await;
             self.recovery = None;
             let carried = lease.carried_prompts();
             if reload_unconfirmed {
@@ -525,7 +590,7 @@ impl<S: BroadcastSink> Drain<S> {
                     carried.clear();
                 }
                 self.drop_handle(&lease).await;
-                return;
+                return self;
             }
             let escalated_exit = self.escalated_exit(&lease, end.escalated_stop).await;
             let (returned, config) = self.approve_respawn(&lease, escalated_exit).await;
@@ -534,7 +599,7 @@ impl<S: BroadcastSink> Drain<S> {
                 if let Some(carried) = carried {
                     carried.clear();
                 }
-                return;
+                return self;
             };
             // Keep the relaunch frame out of every drain, including ordinary attachment.
             match Box::pin(self.respawn(&lease, config, probe, end.escalated_stop)).await {
@@ -546,15 +611,174 @@ impl<S: BroadcastSink> Drain<S> {
                     lease = next_lease;
                     inbound = next_inbound;
                     self.history_scope = lease.native_scope().ok().flatten();
+                    self.provider_fence = None;
+                    self.restored_candidate = None;
+                    self.restored_candidate_completed = false;
+                    self.unstored_invalidations.clear();
                 }
                 None => {
                     if let Some(carried) = carried {
                         carried.clear();
                     }
-                    return;
+                    return self;
                 }
             }
         }
+    }
+
+    fn provider_fence_for(&self, lease: &Lease) -> Option<&Arc<ProviderSwitchFence>> {
+        self.provider_fence
+            .as_ref()
+            .filter(|fence| fence.attachment.lease_epoch == lease.epoch())
+    }
+
+    /// Runs a ledger command behind every earlier publication of this drain.
+    /// `None` when `lease` no longer owns the session.
+    async fn provider_command(
+        &self,
+        lease: &Lease,
+        command: ProviderSwitchCommand,
+    ) -> Option<anyhow::Result<Option<ProviderSwitchOutcome>>> {
+        {
+            let workers = self.workers.lock().await;
+            let lifecycle = lock_recover(&self.lifecycle);
+            if lifecycle.current_lease(&self.session_id).as_ref() != Some(lease) {
+                return None;
+            }
+            let owned = match workers.get(&self.session_id) {
+                Some(handle) => handle.lease == *lease,
+                None => {
+                    matches!(
+                        lifecycle.phase(&self.session_id),
+                        WorkerPhase::Running | WorkerPhase::Stopping
+                    ) && lease.retirement().has_retained_drain()
+                }
+            };
+            if !owned {
+                return None;
+            }
+        }
+        let life = super::sequence_slot(&self.next_seqs, &self.session_id).life;
+        let receipt = self
+            .sink
+            .provider_switch_command(&self.session_id, life, command);
+        Some(
+            tokio::task::spawn_blocking(move || receipt.wait())
+                .await
+                .unwrap_or_else(|error| Err(error.into())),
+        )
+    }
+
+    /// Consumes a private prompt observation; it never reaches history.
+    async fn observe_provider_prompt(&mut self, lease: &Lease, event: &Event, end: &mut StreamEnd) {
+        let Some(fence) = self.provider_fence_for(lease) else {
+            return;
+        };
+        let (command, request_id) = match event {
+            Event::ProviderPromptStarted { candidate } => (
+                ProviderSwitchCommand::Candidate {
+                    fence: (**fence).clone(),
+                    candidate: candidate.clone(),
+                },
+                candidate.request_id,
+            ),
+            Event::ProviderPromptInvalidated { request_id } => (
+                ProviderSwitchCommand::InvalidateCandidate {
+                    fence: (**fence).clone(),
+                    request_id: *request_id,
+                },
+                *request_id,
+            ),
+            Event::ProviderPromptRefused { request_id } => (
+                ProviderSwitchCommand::RefusePrompt {
+                    fence: (**fence).clone(),
+                    request_id: *request_id,
+                },
+                *request_id,
+            ),
+            Event::ProviderPromptCompleted { request_id } => {
+                if self.restored_candidate == Some(*request_id) {
+                    self.restored_candidate_completed = true;
+                }
+                return;
+            }
+            _ => return,
+        };
+        match self.provider_command(lease, command).await {
+            None => end.superseded = true,
+            Some(Ok(outcome)) => {
+                if outcome.is_some() && matches!(event, Event::ProviderPromptStarted { .. }) {
+                    self.restored_candidate = None;
+                    self.restored_candidate_completed = false;
+                }
+            }
+            Some(Err(error)) => {
+                if matches!(event, Event::ProviderPromptInvalidated { .. }) {
+                    self.unstored_invalidations.insert(request_id);
+                }
+                warn!(target: "acp.supervisor", session = %self.session_id, request_id, %error, "provider prompt observation was not stored");
+            }
+        }
+    }
+
+    async fn interrupt_after_eof(&self, lease: &Lease) {
+        if self.provider_fence_for(lease).is_none() {
+            return;
+        }
+        let stopping =
+            lock_recover(&self.lifecycle).phase(&self.session_id) == WorkerPhase::Stopping;
+        let reason = if stopping || worker_registry::stop_requested(&self.session_id) {
+            ProviderSwitchReason::SessionStopped
+        } else {
+            ProviderSwitchReason::WorkerReplaced
+        };
+        self.interrupt_provider_outcome(lease, reason).await;
+    }
+
+    async fn interrupt_provider_outcome(&self, lease: &Lease, reason: ProviderSwitchReason) {
+        // Startup failures are answered to the switch caller, which records Failed
+        // after rollback. They must not be preempted by a drain interruption.
+        if lease.retiring_for_switch()
+            || (lease.switch_awaits_start() && reason != ProviderSwitchReason::SessionStopped)
+        {
+            return;
+        }
+        let Some(fence) = self.provider_fence_for(lease) else {
+            return;
+        };
+        let command = ProviderSwitchCommand::Interrupt {
+            fence: (**fence).clone(),
+            reason,
+        };
+        if let Some(Err(error)) = self.provider_command(lease, command).await {
+            warn!(target: "acp.supervisor", session = %self.session_id, %error, "provider outcome interruption was not stored");
+        }
+    }
+
+    /// The switch reports these itself: the session goes back to the agent it had, which neither
+    /// has this error nor may be parked on this limit. Whether `event` was one.
+    fn capture_switch_failure(&self, event: &Event, end: &mut StreamEnd) -> bool {
+        let error = match event {
+            Event::RateLimit { info } => Some(AcpError::RateLimited(Box::new(info.clone()))),
+            Event::AgentStartupError { cause, message, .. } => Some(match cause {
+                Some(StartupCause::AuthRequired) => AcpError::AuthRequired(message.clone()),
+                _ => AcpError::Spawn(message.clone()),
+            }),
+            Event::Stopped { reason, .. } if reason == "rate_limited" => None,
+            Event::IntegrationLost { .. } => {
+                end.switch_abandoned = true;
+                Some(AcpError::Spawn(
+                    "the agent's plugin integration was lost".into(),
+                ))
+            }
+            _ => return false,
+        };
+        end.startup_failed = true;
+        if let Some(error) = error {
+            *lock_recover(&self.startup_error) = Some(error);
+            end.switch_abandoned |= end.switch_failure_checkpointed;
+        }
+        true
     }
 
     fn publication_authority(&self) -> Arc<PublicationAuthority<S>> {
@@ -862,6 +1086,13 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
                 .as_ref()
                 .is_some_and(|publication| !publication.is_original());
         if !current && pending_request.is_none() {
+            // Evidence that cannot prove its claimed authority moves no switch outcome.
+            if matches!(
+                data.metadata.scope,
+                EventScope::SessionCurrent | EventScope::OperationCurrent
+            ) {
+                data.provider_fence = None;
+            }
             data.metadata.make_historical();
             data.current_scope = None;
             data.constructor_scope = None;
@@ -1298,7 +1529,6 @@ impl<S: BroadcastSink> Drain<S> {
                 .unwrap_or_else(|| source.clone());
             (source, destination, admission)
         };
-        let complete = delivery.complete;
         let sink = Arc::clone(&self.sink);
         let store = admission.store;
         let id = self.session_id.clone();
@@ -1348,9 +1578,6 @@ impl<S: BroadcastSink> Drain<S> {
                 return EstablishmentResolution::Unconfirmed;
             }
         };
-        if !complete {
-            return EstablishmentResolution::Unconfirmed;
-        }
         if self.identity_only || lease.cancellation().is_cancelled() {
             EstablishmentResolution::Retiring
         } else {
@@ -1471,16 +1698,20 @@ impl<S: BroadcastSink> Drain<S> {
         notice.metadata.native_origin = context.origin();
         notice.metadata.scope = EventScope::SessionCurrent;
         notice.current_scope = Some(context);
-        matches!(
+        notice.provider_fence = self.provider_fence_for(lease).cloned();
+        let published = matches!(
             self.publish_owned(&self.publication_authority(), lease, notice, None, None)
                 .await
                 .2,
             OwnedPublication::Published { .. }
-        )
+        );
+        self.reset_published |= published;
+        published
     }
 
     async fn pump(self, inbound: mpsc::Receiver<SdkEvent>, lease: &Lease) -> (Self, StreamEnd) {
         let mut drain = self;
+        drain.reset_published = false;
         let authority = drain.publication_authority();
         let mut end = StreamEnd::default();
         let mut established = false;
@@ -1500,7 +1731,7 @@ impl<S: BroadcastSink> Drain<S> {
             let read = receive(inbound);
             tokio::pin!(read);
             loop {
-                if lease.retirement().detach.is_cancelled() {
+                if lease.retirement().detach.is_cancelled() || end.switch_abandoned {
                     break;
                 }
                 let (incoming, _pending) = match buffered.pop_front() {
@@ -1568,6 +1799,31 @@ impl<S: BroadcastSink> Drain<S> {
         let data = match incoming {
             SdkEvent::EstablishmentClosed { delivery } => {
                 let mut resolution = self.resolve_establishment(lease, &delivery).await;
+                if matches!(
+                    &resolution,
+                    EstablishmentResolution::Blocked | EstablishmentResolution::Restored
+                ) && delivery.original
+                    && delivery.attempt.switch_source.is_some()
+                    && lease.switch_awaits_start()
+                {
+                    end.switch_failure_checkpointed = true;
+                    if matches!(&resolution, EstablishmentResolution::Restored)
+                        && delivery.complete
+                        && delivery.refused()
+                        && matches!(
+                            &delivery.attempt.target,
+                            crate::acp::establishment::EstablishmentTarget::Load { .. }
+                        )
+                    {
+                        lease.note_switch_refusal();
+                    }
+                }
+                if !delivery.complete && !matches!(&resolution, EstablishmentResolution::Superseded)
+                {
+                    // A durable blocked row can end the switch wait, but an incomplete
+                    // SDK delivery still gets the original Unconfirmed acknowledgement.
+                    resolution = EstablishmentResolution::Unconfirmed;
+                }
                 if let EstablishmentResolution::Applied(postimage) = &resolution {
                     if !self
                         .acknowledge_original_context_reset(lease, &delivery, postimage)
@@ -1575,17 +1831,59 @@ impl<S: BroadcastSink> Drain<S> {
                     {
                         resolution = EstablishmentResolution::Unconfirmed;
                         end.startup_failed = true;
+                        if lease.switch_awaits_start() {
+                            *lock_recover(&self.startup_error) = Some(AcpError::Spawn(
+                                "Could not commit the isolated native context".into(),
+                            ));
+                        }
                     }
                 }
                 delivery.resolve(resolution);
                 return;
             }
             SdkEvent::ControlPlaneLoss(loss) => {
+                let observation = loss.observation;
                 self.publish_connection_loss(authority, lease, loss).await;
+                if end.switch_failure_checkpointed
+                    && lease.switch_awaits_start()
+                    && observation.source == crate::acp::state::AcpConnectionSource::Native
+                {
+                    // Native EOF is a channel loss, not proof that the runner died.
+                    *lock_recover(&self.startup_error) =
+                        Some(AcpError::ConnectionUnavailable(observation));
+                    end.switch_abandoned = true;
+                }
                 return;
             }
             SdkEvent::Data(data) => data,
         };
+        let mut data = data;
+        if is_provider_observation(&data.event) {
+            self.observe_provider_prompt(lease, &data.event, end).await;
+            return;
+        }
+        // A failed private write cannot make a rejected reply qualifying.
+        if matches!(data.event.as_ref(), Event::Stopped { prompt_response: Some(response), .. }
+            if self.unstored_invalidations.contains(&response.request_id))
+        {
+            if let Event::Stopped {
+                prompt_response, ..
+            } = Arc::make_mut(&mut data.event)
+            {
+                *prompt_response = None;
+            }
+        }
+        data.provider_fence = self.provider_fence_for(lease).cloned();
+        let restored_evidence_gap = data.provider_fence.is_some()
+            && self.restored_candidate.is_some()
+            && !self.restored_candidate_completed
+            && matches!(
+                data.event.as_ref(),
+                Event::Stopped {
+                    prompt_response: None,
+                    ..
+                }
+            );
         let projection = self.projection.clone();
         let mut processed = projection
             .as_deref()
@@ -1605,15 +1903,16 @@ impl<S: BroadcastSink> Drain<S> {
         if recovery_diagnostic {
             end.startup_failed = true;
         }
-        let (mut data, replay, publication) =
-            if matches!(data.event.as_ref(), Event::AgentStartupError { .. })
-                && (self.restart_intended(lease.epoch()) || recovery_diagnostic)
-            {
-                (data, replay, OwnedPublication::Discarded)
-            } else {
-                self.publish_owned(authority, lease, data, replay, None)
-                    .await
-            };
+        let captured = lease.switch_awaits_start() && self.capture_switch_failure(&data.event, end);
+        let (mut data, replay, publication) = if captured
+            || (matches!(data.event.as_ref(), Event::AgentStartupError { .. })
+                && (self.restart_intended(lease.epoch()) || recovery_diagnostic))
+        {
+            (data, replay, OwnedPublication::Discarded)
+        } else {
+            self.publish_owned(authority, lease, data, replay, None)
+                .await
+        };
         if let Some(journal) = data.journal_publication.take() {
             _ = journal.send(matches!(
                 publication,
@@ -1621,7 +1920,8 @@ impl<S: BroadcastSink> Drain<S> {
             ));
         }
         if let (Some(projection), Some((_, mut replay))) = (&projection, replay) {
-            if !matches!(publication, OwnedPublication::Published { .. }) {
+            // A failure held for the switch is not missing history.
+            if !captured && !matches!(publication, OwnedPublication::Published { .. }) {
                 replay.reject();
                 projection.lost();
             }
@@ -1631,6 +1931,16 @@ impl<S: BroadcastSink> Drain<S> {
             processed.complete();
         }
         drop(processed);
+        if matches!(publication, OwnedPublication::Published { .. }) {
+            self.reset_published |=
+                matches!(data.event.as_ref(), Event::SessionContextReset { .. });
+            if restored_evidence_gap {
+                self.interrupt_provider_outcome(lease, ProviderSwitchReason::EvidenceGap)
+                    .await;
+                self.restored_candidate = None;
+                self.restored_candidate_completed = false;
+            }
+        }
         match publication {
             OwnedPublication::Published { current: true } => {}
             OwnedPublication::Failed
@@ -1674,12 +1984,17 @@ impl<S: BroadcastSink> Drain<S> {
             },
             Event::AgentStartupError { .. } if !*established => end.startup_failed = true,
             Event::AcpSessionAssigned {
+                acp_session_id,
                 connection_ready: true,
                 ..
             } => {
                 *established = true;
                 end.rate_limited = false;
                 self.recovery = None;
+                lease.answer_switch(Ok(SwitchConversation {
+                    id: acp_session_id.clone(),
+                    context_reset: self.reset_published,
+                }));
             }
             _ => {}
         }
@@ -1779,10 +2094,10 @@ impl<S: BroadcastSink> Drain<S> {
 
     /// Keep ownership until a native, requested, or unprovable teardown settles.
     async fn drop_handle(&self, lease: &Lease) {
-        self.retire_closed_handle(lease, false).await;
+        self.retire_closed_handle(lease, false, false).await;
     }
 
-    async fn retire_closed_handle(&self, lease: &Lease, gone: bool) {
+    async fn retire_closed_handle(&self, lease: &Lease, gone: bool, switching: bool) {
         let mut detached = false;
         let (lease, gone) = loop {
             match self.try_drop_handle(lease, gone, detached).await {
@@ -1801,7 +2116,7 @@ impl<S: BroadcastSink> Drain<S> {
                 Err(()) => return,
             }
         };
-        if gone {
+        if gone && !switching {
             self.publish(container_gone_error());
         }
         super::teardown::retire_registered_clients(&self.lifecycle, &lease).await;
@@ -1998,10 +2313,12 @@ impl<S: BroadcastSink> Drain<S> {
             Event::Stopped {
                 reason: "runner_control_lost".into(),
                 initiator: None,
+                prompt_response: None,
             },
             diagnostic,
         ] {
-            if !matches!(&event, Event::Stopped { .. }) {
+            let is_diagnostic = !matches!(&event, Event::Stopped { .. });
+            if is_diagnostic {
                 if let Some(carried) = lease.carried_prompts() {
                     let epoch = lease.epoch();
                     loop {
@@ -2026,6 +2343,7 @@ impl<S: BroadcastSink> Drain<S> {
                                                 &AcpEventData::from_host(Event::Stopped {
                                                     reason: "user_stopped".into(),
                                                     initiator: None,
+                                                    prompt_response: None,
                                                 }),
                                                 epoch,
                                                 None,
@@ -2054,6 +2372,10 @@ impl<S: BroadcastSink> Drain<S> {
                             .expect("carried prompts wait");
                     }
                 }
+            }
+            // The switch that waits for this launch reports the failure.
+            if is_diagnostic && lease.switch_awaits_start() {
+                break;
             }
             let data = AcpEventData::from_host(event);
             if matches!(
@@ -2413,12 +2735,14 @@ impl<S: BroadcastSink> Drain<S> {
                             .into(),
                     ),
                 });
-                if matches!(
-                    self.publish_owned(&self.publication_authority(), lease, error, None, None)
-                        .await
-                        .2,
-                    OwnedPublication::Published { .. }
-                ) {
+                if lease.switch_awaits_start()
+                    || matches!(
+                        self.publish_owned(&self.publication_authority(), lease, error, None, None)
+                            .await
+                            .2,
+                        OwnedPublication::Published { .. }
+                    )
+                {
                     self.drop_handle(lease).await;
                 }
                 return (self, None);
@@ -3312,7 +3636,9 @@ impl<S: BroadcastSink> Drain<S> {
         e: AcpError,
     ) {
         let session_id = &self.session_id;
-        let rate_limited = matches!(e, AcpError::RateLimited(_));
+        // A switch reports the failure itself.
+        let switching = respawn_lease.switch_awaits_start();
+        let rate_limited = matches!(e, AcpError::RateLimited(_)) && !switching;
         let launched = respawn_lease.spawned_runner().or_else(|| {
             worker_registry::load(session_id)
                 .ok()
@@ -3358,7 +3684,7 @@ impl<S: BroadcastSink> Drain<S> {
                     lock_recover(&self.incompatible_binaries)
                         .insert(session_id.clone(), config.spec.command.clone());
                 }
-                if !publish_rejection(&e, |event| self.publish(event)) {
+                if !switching && !publish_rejection(&e, |event| self.publish(event)) {
                     self.publish(Event::AgentStartupError {
                         message: format!("ACP agent respawn failed: {e}"),
                         cause: e.startup_cause(),
@@ -3382,6 +3708,9 @@ impl<S: BroadcastSink> Drain<S> {
         }
         if rate_limited {
             self.rate_limit_wake.notify_one();
+        }
+        if switching {
+            *lock_recover(&self.startup_error) = Some(e);
         }
     }
 
@@ -3704,6 +4033,12 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> bool {
         let drain = Drain {
             session_id: id.into(),
+            provider_fence: None,
+            restored_candidate: None,
+            restored_candidate_completed: false,
+            unstored_invalidations: HashSet::new(),
+            reset_published: false,
+            startup_error: std::sync::Mutex::default(),
             identity_only: false,
             history_scope: lease.native_scope().unwrap(),
             projection: lease.retirement().establishment_projection(),
@@ -3744,6 +4079,12 @@ mod tests {
     fn recovery_test_drain<S: BroadcastSink>(supervisor: &Supervisor<S>, id: &str) -> Drain<S> {
         Drain {
             session_id: id.into(),
+            provider_fence: None,
+            restored_candidate: None,
+            restored_candidate_completed: false,
+            unstored_invalidations: HashSet::new(),
+            reset_published: false,
+            startup_error: std::sync::Mutex::default(),
             identity_only: false,
             history_scope: None,
             projection: None,
@@ -3766,6 +4107,411 @@ mod tests {
             respawned_in_place: Arc::clone(&supervisor.respawned_in_place),
             receive_owner: None,
         }
+    }
+
+    const PROVIDER_DRAIN: &str = "provider-drain";
+    const PROVIDER_SWITCH_ID: &str = "00000000-0000-4000-8000-000000000061";
+
+    struct ProviderDrainFixture {
+        supervisor: Supervisor<super::super::ChannelSink>,
+        store: Arc<crate::acp::event_store::EventStore>,
+        drain: Option<Drain<super::super::ChannelSink>>,
+        lease: Lease,
+        candidate: crate::acp::provider_switch::PromptCandidate,
+        _database: tempfile::TempDir,
+    }
+
+    impl ProviderDrainFixture {
+        async fn pump(&mut self, events: Vec<Event>) -> StreamEnd {
+            let (tx, rx) = mpsc::channel(events.len().max(1));
+            for event in events {
+                tx.send(SdkEvent::Data(AcpEventData::from_history(event)))
+                    .await
+                    .unwrap();
+            }
+            drop(tx);
+            let (drain, end) = self.drain.take().unwrap().pump(rx, &self.lease).await;
+            self.drain = Some(drain);
+            end
+        }
+
+        async fn run_to_the_end(&mut self, events: Vec<Event>) {
+            let (tx, rx) = mpsc::channel(events.len().max(1));
+            for event in events {
+                tx.send(SdkEvent::Data(AcpEventData::from_history(event)))
+                    .await
+                    .unwrap();
+            }
+            drop(tx);
+            let drain = self.drain.take().unwrap();
+            drain.run_to_the_end(self.lease.clone(), rx).await;
+        }
+
+        async fn outcome(&self) -> ProviderSwitchOutcome {
+            self.supervisor
+                .provider_switch_outcome(PROVIDER_DRAIN, PROVIDER_SWITCH_ID)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    async fn provider_drain_fixture(restored: bool) -> ProviderDrainFixture {
+        use crate::acp::provider_switch::{
+            PromptCandidate, PromptValidationKind, PromptValidationOrigin, ProviderSwitchAdmission,
+            ProviderSwitchAttachment,
+        };
+        let id = PROVIDER_DRAIN;
+        let (sink, store, _frames, database) = channel_sink();
+        let supervisor = Supervisor::new(sink).with_process_control(Arc::new(
+            crate::acp::runner_lifecycle::test_support::FakeProcessControl::default(),
+        ));
+        let runner = RunnerIdentity {
+            pid: 123,
+            generation: 7,
+            birth_fingerprint: Some(
+                serde_json::from_value(serde_json::json!({
+                    "boot": vec![1u8; 32], "process": vec![2u8; 32],
+                }))
+                .unwrap(),
+            ),
+        };
+        let (client, _events) = AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let lease = supervisor
+            .test_install_handle(id, client, WorkerKind::Attached, Some(runner))
+            .await;
+        let fence = ProviderSwitchFence {
+            switch_id: PROVIDER_SWITCH_ID.into(),
+            session_id: id.into(),
+            runner,
+            attachment: ProviderSwitchAttachment {
+                daemon_run_id: "00000000-0000-4000-8000-000000000062".into(),
+                lease_epoch: lease.epoch(),
+            },
+            lifecycle_generation: 1,
+        };
+        for command in [
+            ProviderSwitchCommand::Admit(ProviderSwitchAdmission {
+                switch_id: PROVIDER_SWITCH_ID.into(),
+                session_id: id.into(),
+                source_profile: "default".into(),
+                target_agent: "agent".into(),
+                target_provider: "provider".into(),
+                previous_native_session_id: Some("loaded".into()),
+                authorized_session_lifecycle_generation: 1,
+            }),
+            ProviderSwitchCommand::Bind {
+                fence: fence.clone(),
+            },
+        ] {
+            supervisor
+                .provider_switch_command(command)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let mut drain = recovery_test_drain(&supervisor, id);
+        drain.provider_fence = Some(Arc::new(fence.clone()));
+        let candidate = PromptCandidate {
+            request_id: 77,
+            origin: PromptValidationOrigin {
+                seq: 2,
+                kind: PromptValidationKind::User,
+            },
+            native_session_id: "loaded".into(),
+            turn: crate::acp::state::TurnIdentity {
+                generation: lease.epoch(),
+                ordinal: 1,
+            },
+        };
+        let mut fixture = ProviderDrainFixture {
+            supervisor,
+            store,
+            drain: Some(drain),
+            lease,
+            candidate: candidate.clone(),
+            _database: database,
+        };
+        fixture
+            .pump(vec![Event::AcpSessionAssigned {
+                acp_session_id: "loaded".into(),
+                connection_ready: false,
+                native_subject: None,
+            }])
+            .await;
+        fixture
+            .supervisor
+            .provider_switch_command(ProviderSwitchCommand::Commit {
+                fence: fence.clone(),
+                cached_legacy_response: serde_json::json!({
+                    "provider": "provider", "context_reset": false,
+                }),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        fixture.supervisor.publish_next(
+            id,
+            crate::acp::state::test_support::prompt("real user prompt"),
+        );
+        if restored {
+            let request_id = candidate.request_id;
+            fixture
+                .supervisor
+                .provider_switch_command(ProviderSwitchCommand::Candidate { fence, candidate })
+                .await
+                .unwrap()
+                .unwrap();
+            fixture.drain.as_mut().unwrap().restored_candidate = Some(request_id);
+        }
+        fixture
+    }
+
+    fn provider_response(candidate: &crate::acp::provider_switch::PromptCandidate) -> Event {
+        Event::Stopped {
+            reason: "prompt_complete".into(),
+            initiator: None,
+            prompt_response: Some(crate::acp::provider_switch::PromptResponseEvidence {
+                request_id: candidate.request_id,
+                native_session_id: candidate.native_session_id.clone(),
+                original_turn_identity: candidate.turn,
+                raw_stop_reason: "end_turn".into(),
+                origin: candidate.origin,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn private_provider_observations_validate_without_consuming_history_sequences() {
+        let (_home, _tmp) = isolate_home();
+        let mut fixture = provider_drain_fixture(false).await;
+        let candidate = fixture.candidate.clone();
+        fixture
+            .pump(vec![
+                Event::ProviderPromptStarted {
+                    candidate: candidate.clone(),
+                },
+                Event::ProviderPromptCompleted {
+                    request_id: candidate.request_id,
+                },
+                provider_response(&candidate),
+            ])
+            .await;
+        let outcome = fixture.outcome().await;
+        assert_eq!(
+            outcome.state,
+            crate::acp::provider_switch::ProviderSwitchOutcomeState::Validated
+        );
+        assert_eq!(outcome.validation.unwrap().evidence_seq, 3);
+        assert_eq!(fixture.store.highest_seq(PROVIDER_DRAIN).unwrap(), 3);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_first_prompt_refusal_is_reported_without_a_history_event() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState;
+        let (_home, _tmp) = isolate_home();
+        let mut fixture = provider_drain_fixture(true).await;
+        let request_id = fixture.candidate.request_id;
+        fixture
+            .pump(vec![Event::ProviderPromptRefused { request_id }])
+            .await;
+        let outcome = fixture.outcome().await;
+        assert_eq!(outcome.state, ProviderSwitchOutcomeState::Refused);
+        assert_eq!(
+            outcome.reason,
+            Some(ProviderSwitchReason::ResumedSessionRefused)
+        );
+        assert_eq!(outcome.context_reset, None);
+        assert_eq!(fixture.store.highest_seq(PROVIDER_DRAIN).unwrap(), 2);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn restored_provider_candidate_distinguishes_canonical_and_synthetic_terminals() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState;
+        let (_home, _tmp) = isolate_home();
+        for canonical in [false, true] {
+            let mut fixture = provider_drain_fixture(true).await;
+            let mut events = Vec::new();
+            if canonical {
+                events.push(Event::ProviderPromptCompleted {
+                    request_id: fixture.candidate.request_id,
+                });
+            }
+            events.push(Event::Stopped {
+                reason: "prompt_complete".into(),
+                initiator: None,
+                prompt_response: None,
+            });
+            fixture.pump(events).await;
+            let outcome = fixture.outcome().await;
+            assert_eq!(
+                outcome.state,
+                if canonical {
+                    ProviderSwitchOutcomeState::Pending
+                } else {
+                    ProviderSwitchOutcomeState::Interrupted
+                }
+            );
+            assert_eq!(
+                outcome.reason,
+                Some(if canonical {
+                    ProviderSwitchReason::PromptNotValidated
+                } else {
+                    ProviderSwitchReason::EvidenceGap
+                })
+            );
+            assert!(outcome.validation.is_none());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn private_invalidation_blocks_validation_even_when_its_write_fails() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState;
+        let (_home, _tmp) = isolate_home();
+        for fail_write in [false, true] {
+            let mut fixture = provider_drain_fixture(true).await;
+            let candidate = fixture.candidate.clone();
+            if fail_write {
+                fixture.store.hold_writer().execute_batch(
+                    "CREATE TRIGGER reject_invalidation BEFORE UPDATE ON acp_provider_switch_outcomes
+                     BEGIN SELECT RAISE(ABORT, 'candidate invalidation unavailable'); END;",
+                ).unwrap();
+            }
+            fixture
+                .pump(vec![Event::ProviderPromptInvalidated {
+                    request_id: candidate.request_id,
+                }])
+                .await;
+            assert_eq!(
+                fixture.outcome().await.reason,
+                Some(if fail_write {
+                    ProviderSwitchReason::AwaitingPrompt
+                } else {
+                    ProviderSwitchReason::PromptNotValidated
+                })
+            );
+            assert_eq!(fixture.store.highest_seq(PROVIDER_DRAIN).unwrap(), 2);
+            if fail_write {
+                fixture
+                    .store
+                    .hold_writer()
+                    .execute_batch("DROP TRIGGER reject_invalidation;")
+                    .unwrap();
+            }
+            fixture
+                .pump(vec![
+                    Event::ProviderPromptCompleted {
+                        request_id: candidate.request_id,
+                    },
+                    provider_response(&candidate),
+                ])
+                .await;
+            let outcome = fixture.outcome().await;
+            assert_eq!(outcome.state, ProviderSwitchOutcomeState::Pending);
+            assert_eq!(
+                outcome.reason,
+                Some(ProviderSwitchReason::PromptNotValidated)
+            );
+            assert!(outcome.validation.is_none());
+            assert_eq!(fixture.store.highest_seq(PROVIDER_DRAIN).unwrap(), 3);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ordered_context_reset_wins_over_restored_candidate_evidence_gap() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState;
+        let (_home, _tmp) = isolate_home();
+        let mut fixture = provider_drain_fixture(true).await;
+        fixture
+            .pump(vec![
+                Event::SessionContextReset {
+                    reason: "resumed_session_refused".into(),
+                },
+                Event::Stopped {
+                    reason: "prompt_failed".into(),
+                    initiator: None,
+                    prompt_response: None,
+                },
+            ])
+            .await;
+        let outcome = fixture.outcome().await;
+        assert_eq!(outcome.state, ProviderSwitchOutcomeState::Reset);
+        assert_eq!(
+            outcome.reason,
+            Some(ProviderSwitchReason::ResumedSessionRefused)
+        );
+        assert_eq!(outcome.context_reset, Some(true));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn provider_drain_eof_orders_interruption_after_reset_evidence() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState;
+        let (_home, _tmp) = isolate_home();
+        for reset in [false, true] {
+            let mut fixture = provider_drain_fixture(false).await;
+            let events = reset.then(|| Event::SessionContextReset {
+                reason: "resumed_session_refused".into(),
+            });
+            fixture.run_to_the_end(events.into_iter().collect()).await;
+            let outcome = fixture.outcome().await;
+            assert_eq!(
+                outcome.state,
+                if reset {
+                    ProviderSwitchOutcomeState::Reset
+                } else {
+                    ProviderSwitchOutcomeState::Interrupted
+                }
+            );
+            assert_eq!(
+                outcome.reason,
+                Some(if reset {
+                    ProviderSwitchReason::ResumedSessionRefused
+                } else {
+                    ProviderSwitchReason::WorkerReplaced
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn provider_switch_shutdown_keeps_predecessor_pending_for_supersession() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState;
+        let (_home, _tmp) = isolate_home();
+        let mut fixture = provider_drain_fixture(false).await;
+        fixture.lease.mark_switch_predecessor();
+        fixture.run_to_the_end(Vec::new()).await;
+        let outcome = fixture.outcome().await;
+        assert_eq!(outcome.state, ProviderSwitchOutcomeState::Pending);
+        assert_eq!(outcome.reason, Some(ProviderSwitchReason::AwaitingPrompt));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replaced_drain_cannot_register_a_provider_candidate() {
+        let (_home, _tmp) = isolate_home();
+        let mut fixture = provider_drain_fixture(false).await;
+        fixture.supervisor.test_remove_worker(PROVIDER_DRAIN).await;
+        fixture.supervisor.test_install_stdio(PROVIDER_DRAIN).await;
+        let candidate = fixture.candidate.clone();
+        let end = fixture
+            .pump(vec![Event::ProviderPromptStarted { candidate }])
+            .await;
+        assert!(end.superseded);
+        let record = fixture
+            .supervisor
+            .provider_switch_record(PROVIDER_DRAIN, PROVIDER_SWITCH_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(record.candidate_prompt.is_none());
+        assert_eq!(fixture.store.highest_seq(PROVIDER_DRAIN).unwrap(), 2);
     }
 
     #[tokio::test]
@@ -4442,6 +5188,7 @@ mod tests {
             Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             },
         );
         let (client, _client_tx) = AcpClient::fake_for_test(AcpSessionId(id.into()));
@@ -4507,6 +5254,7 @@ mod tests {
                 Event::Stopped {
                     reason: "rate_limited".into(),
                     initiator: None,
+                    prompt_response: None,
                 }
             } else {
                 Event::AgentStartupError {
@@ -4664,6 +5412,7 @@ mod tests {
                 Event::Stopped {
                     reason: "rate_limited".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             );
             let (client, _client_tx) = AcpClient::fake_for_test(AcpSessionId(id.into()));
@@ -4744,6 +5493,12 @@ mod tests {
             .restart_history = vec![Instant::now(); MAX_RESPAWNS_IN_WINDOW as usize];
         let drain = Drain {
             session_id: id.into(),
+            provider_fence: None,
+            restored_candidate: None,
+            restored_candidate_completed: false,
+            unstored_invalidations: HashSet::new(),
+            reset_published: false,
+            startup_error: std::sync::Mutex::default(),
             identity_only: false,
             history_scope: None,
             projection: original.retirement().establishment_projection(),

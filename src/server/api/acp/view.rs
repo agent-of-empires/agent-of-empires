@@ -8,6 +8,9 @@ use crate::acp::protocol::{
     TerminalSwitchReason, TerminalSwitchRequest,
 };
 use crate::acp::state::StartupCause;
+use crate::server::api::sessions::{
+    ensure_sandbox_switch_clear, lifecycle_rejection, SandboxSwitchPending,
+};
 use crate::server::api::{find_instance, instance_exists};
 use crate::session::{
     Held, Instance, ManagedResumeCause, ManagedResumeRefused, ResumeAttemptPolicy, ResumeIntent,
@@ -155,6 +158,10 @@ pub async fn acp_enable(
     let Some(mut instance) = find_instance(&state, &id).await else {
         return session_not_found();
     };
+    if let Err(error) = ensure_sandbox_switch_clear(&instance) {
+        return lifecycle_rejection(&state, &error)
+            .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
+    }
     let selected_conversation = instance
         .selected_claude_conversation()
         .map(|(sid, execution)| (sid.to_owned(), execution.clone()));
@@ -346,6 +353,7 @@ async fn commit_structured_view(
             .find(|row| row.id == inst_for_transition.id)
             .ok_or(crate::session::SessionGone)?;
         current.ensure_startable()?;
+        ensure_sandbox_switch_clear(&current)?;
         anyhow::ensure!(
             matches_source(&current),
             crate::session::LifecycleReservationError::Superseded
@@ -388,6 +396,7 @@ async fn commit_structured_view(
                 crate::session::LifecycleReservationError::Superseded
             );
             slot.ensure_startable()?;
+            ensure_sandbox_switch_clear(slot)?;
             slot.runtime = View::Structured;
             slot.resume_intent.clone_from(&current.resume_intent);
             if let Some(binding) = &binding_for_transition {
@@ -423,6 +432,9 @@ async fn commit_structured_view(
             return Err(crate::server::api::sandbox_policy_response(&error));
         }
         Ok(Err(error)) => {
+            if let Some(response) = lifecycle_rejection(state, &error) {
+                return Err(response);
+            }
             if let Some(error) = error.downcast_ref::<SupervisorError>() {
                 return Err(supervisor_error_response("enable admission failed", error));
             }
@@ -583,7 +595,7 @@ async fn deferred_enable_request(
         native.clone(),
         instance.clone(),
         exclusion,
-        Some(agent_name.clone()),
+        (Some(agent_name.clone()), None),
         Vec::new(),
     )
     .await
@@ -929,6 +941,12 @@ fn sandbox_preflight_refusal(error: &anyhow::Error) -> Response {
     {
         return launch_error_response("sandbox container for Terminal view", error);
     }
+    if let Some(unfinished) = error.downcast_ref::<crate::server::acp_sandbox::SwitchUnfinished>() {
+        return crate::server::api::text_error_with_code_header(
+            crate::daemon::ApiErrorCode::LifecycleLocked,
+            unfinished.to_string(),
+        );
+    }
     tracing::warn!(target: "acp.switch", %error, "sandbox container did not start before the switch");
     crate::server::api::text_error_with_code_header(
         crate::daemon::ApiErrorCode::TerminalSwitchRefused(
@@ -1228,6 +1246,10 @@ pub async fn acp_terminal_check(
     let Some(instance) = find_instance(&state, &id).await else {
         return session_not_found();
     };
+    if let Err(error) = ensure_sandbox_switch_clear(&instance) {
+        return lifecycle_rejection(&state, &error)
+            .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
+    }
     if !instance.is_structured() {
         return terminal_refusal(TerminalSwitchReason::NotStructured, "");
     }
@@ -1540,6 +1562,7 @@ fn reserve_handoff_in(
             .iter_mut()
             .find(|row| row.id == expected.id)
             .ok_or(crate::session::SessionGone)?;
+        ensure_sandbox_switch_clear(row)?;
         anyhow::ensure!(
             row.terminal_handoff.is_none()
                 && row.runtime == View::Structured
@@ -2002,6 +2025,10 @@ async fn terminal_handoff_request(
     if cached.source_profile != profile {
         return terminal_refusal(TerminalSwitchReason::SessionChanged, "");
     }
+    if let Err(error) = ensure_sandbox_switch_clear(&durable) {
+        return lifecycle_rejection(&state, &error)
+            .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
+    }
     if durable.runtime == View::Terminal && durable.terminal_handoff.is_none() {
         drop(exclusion);
         return view_response(&state, id, View::Terminal).await;
@@ -2183,6 +2210,10 @@ async fn terminal_handoff_request(
         let owner = match reserved {
             Ok(Ok(owner)) => owner,
             Ok(Err(error)) if error.is::<HandoffReserved>() => return handoff_unavailable(&error),
+            Ok(Err(error)) if error.is::<SandboxSwitchPending>() => {
+                return lifecycle_rejection(&state, &error)
+                    .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
+            }
             Ok(Err(error)) if error.is::<crate::session::config::SandboxRequired>() => {
                 return crate::server::api::sandbox_policy_response(&error);
             }
@@ -2345,6 +2376,7 @@ fn drive_terminal_handoff(
                 exclusion = Some(HandoffExclusion::acquire(&state, &id).await?);
             }
             let (native, mut row) = load_handoff_row(&state, &profile, &id).await?;
+            ensure_sandbox_switch_clear(&row)?;
             if row.terminal_handoff.is_none() {
                 handoff_backoff::clear(intent_id);
                 anyhow::ensure!(
@@ -4567,6 +4599,7 @@ mod tests {
             &crate::acp::Event::Stopped {
                 reason: "projection sentinel".into(),
                 initiator: None,
+                prompt_response: None,
             },
             &crate::acp::event_sender::EventMetadata::history(),
         )?;
@@ -4985,6 +5018,7 @@ mod tests {
                     &crate::acp::Event::Stopped {
                         reason: "projection sentinel".into(),
                         initiator: None,
+                        prompt_response: None,
                     },
                     &crate::acp::event_sender::EventMetadata::history(),
                 )?;
@@ -6151,6 +6185,21 @@ mod tests {
         ))
     }
 
+    /// The container runs, so this refusal must not say that it did not start.
+    #[tokio::test]
+    async fn an_unfinished_switch_refuses_terminal_view_in_its_own_words() -> anyhow::Result<()> {
+        let error = crate::server::acp_sandbox::SwitchUnfinished.into();
+        let (status, body) = response_json(sandbox_preflight_refusal(&error)).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "lifecycle_locked");
+        assert_eq!(
+            body["message"],
+            "The session stays in the structured view, because a switch of its agent or provider \
+             is not finished. Wait for the switch to end or stop the session, then try again."
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -6326,7 +6375,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn the_pre_flight_removes_the_source_container_only_when_stopped() -> anyhow::Result<()> {
+    async fn the_pre_flight_replaces_the_source_container_only_when_stopped() -> anyhow::Result<()>
+    {
         for running in [true, false] {
             let home = crate::session::test_support::isolate_app_dir();
             let (_runtime, calls) = crate::session::test_support::existing_container_runtime(
@@ -6368,7 +6418,7 @@ mod tests {
             );
             let calls = std::fs::read_to_string(&calls).unwrap_or_default();
             assert_eq!(
-                calls.lines().any(|call| call.starts_with("rm -f ")),
+                calls.lines().any(|call| call.starts_with("rename ")),
                 !running,
                 "running {running}: {calls}"
             );
@@ -6724,6 +6774,7 @@ mod tests {
             let stopped = crate::acp::Event::Stopped {
                 reason: "topic".into(),
                 initiator: None,
+                prompt_response: None,
             };
             state.acp_event_store.record(
                 &row.id,

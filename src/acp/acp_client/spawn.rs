@@ -109,12 +109,15 @@ pub struct SpawnConfig {
     pub claude_store_pin: Option<crate::session::capture::ClaudeStorePin>,
     /// Trusted environment before the current hook overlay or Claude routing.
     pub base_host_environment: Vec<(String, String)>,
-    /// Claude routing flags for the session's provider pick, from
-    /// `session::environment::provider_override_env`. Its own field
+    /// Routing flags for the session's provider pick, from
+    /// `session::environment::provider_routing`. Its own field
     /// rather than an entry in `provider_env` or `host_environment`: it has to
     /// outrank both, and a respawn that re-derives `host_environment` from
     /// `base_host_environment` must not drop it.
     pub provider_routing: Vec<(String, String)>,
+    /// The providers the session's agent declares, from
+    /// `plugin::agent_integration::launch_agent_providers`.
+    pub agent_providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
     /// `(variable, credential)` pairs the agent's MCP entries reference as `${variable}`.
     /// Recomputed on every launch, and applied only to the agent process environment, which
     /// other local users cannot read, unlike the command line the entries end up on.
@@ -494,13 +497,20 @@ pub(super) fn prime_runtime_for_spawn(
             r#"printf '%s\n' "${{PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}}"; command -v {}"#,
             crate::session::environment::shell_escape(&config.spec.command)
         );
-        let transport = crate::containers::RuntimeExecutionSnapshot::capture(
-            &crate::containers::get_container_runtime(),
-        )
-        .map_err(|e| AcpError::Spawn(e.to_string()))?;
+        let transport = match &argv.staged_runtime {
+            Some(transport) => transport.clone(),
+            None => crate::containers::RuntimeExecutionSnapshot::capture(
+                &crate::containers::get_container_runtime(),
+            )
+            .map_err(|e| AcpError::Spawn(e.to_string()))?,
+        };
         let mut probe = transport.command(&[]);
+        let transport_prefix = argv
+            .staged_runtime
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.global_arguments.len());
         probe
-            .args(&argv.docker_args[..argv.exec_prefix_len])
+            .args(&argv.docker_args[transport_prefix..argv.exec_prefix_len])
             .args(["sh", "-c", &script])
             .envs(argv.inherit_env.iter().map(|(key, value)| (key, value)));
         if let Some(file) = &argv.target_env {

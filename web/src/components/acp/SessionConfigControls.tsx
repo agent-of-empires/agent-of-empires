@@ -11,6 +11,7 @@ import {
   truncateLabel as truncate,
 } from "../../lib/acpConfigOptions";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import type { AgentProviderInfo } from "../../lib/types";
 import { loadSessionModelDefault, saveAgentModelDefault, type AgentModelDefault } from "../../lib/agentModelDefault";
 import { isImeComposing } from "../../lib/ime";
 import { INPUT, MENU, MENU_HEADING, MENU_ITEM, MENU_OPTION_ROW } from "../../lib/surfaces";
@@ -31,6 +32,8 @@ interface Props {
   nativeAvailable: boolean;
   pendingConfigOption: AcpState["pendingConfigOption"];
   onSetConfigOption: (configId: string, value: string) => void | Promise<void>;
+  /** The providers the session's agent declares. */
+  providers?: AgentProviderInfo[];
   /** Pinned LLM backend, or null when the host environment decides. */
   provider?: string | null;
   /** The provider value in flight, if any. */
@@ -60,6 +63,7 @@ export function SessionConfigControls({
   nativeAvailable,
   pendingConfigOption,
   onSetConfigOption,
+  providers = [],
   provider,
   providerPending,
   onSetProvider,
@@ -103,7 +107,7 @@ export function SessionConfigControls({
       ))}
       {onSetProvider && (
         <ModelDropdown
-          option={providerDescriptor(provider)}
+          option={providerDescriptor(provider, providers)}
           pending={providerPending ?? null}
           onSelect={(value) => onSetProvider(value)}
           lockedReason={providerLockedReason ?? (providerPending ? "Switching provider" : null)}

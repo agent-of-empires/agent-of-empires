@@ -1,7 +1,9 @@
 import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
 
-import { switchAcpProvider } from "../../lib/api";
+import { fetchProviderSwitchOutcome, SwitchResultUnknownError, switchAcpProvider } from "../../lib/api";
+import { newRandomId } from "../../lib/randomId";
 import { reportError } from "../../lib/toastBus";
+import type { AgentProviderInfo } from "../../lib/types";
 
 type ProviderEcho = { value: string; from: string | null };
 type Snapshot = { pending: string | null; echo: ProviderEcho | null };
@@ -29,7 +31,7 @@ function publish(sessionId: string, entry: Entry, snapshot: Snapshot) {
 }
 
 /** Requests outlive keyed views; completed echoes retire when the canonical row changes. */
-export function useProviderSwitch(sessionId: string, agent: string | null, serverProvider: string | null) {
+export function useProviderSwitch(sessionId: string, providers: AgentProviderInfo[], serverProvider: string | null) {
   const subscribe = useCallback(
     (listener: () => void) => {
       const entry = entryFor(sessionId);
@@ -60,11 +62,29 @@ export function useProviderSwitch(sessionId: string, agent: string | null, serve
       entry.canonicalMoved = false;
       publish(sessionId, entry, { ...entry.snapshot, pending: next });
       let accepted: ProviderEcho | undefined;
+      // A lost POST can be inspected without repeating a mutation under another id.
+      const switchId = newRandomId();
       try {
-        const result = await switchAcpProvider(sessionId, next);
+        const result = await switchAcpProvider(sessionId, next, switchId);
         if (!entry.canonicalMoved) accepted = { value: result.provider, from: serverProvider };
       } catch (e) {
-        reportError(`Provider switch failed: ${e instanceof Error ? e.message : String(e)}`);
+        if (e instanceof SwitchResultUnknownError) {
+          // This read does not own the spinner or change the selected provider. The
+          // session's latest-status stream may already be observing a newer switch.
+          const reportUnknown = () => reportError(`${e.message} Switch status id: ${switchId}.`);
+          void fetchProviderSwitchOutcome(sessionId, switchId).then((outcome) => {
+            if (outcome?.state === "refused") {
+              reportError("The new provider refused this conversation.");
+            } else if (
+              !outcome?.committed ||
+              (outcome.state !== "pending" && outcome.state !== "validated" && outcome.state !== "reset")
+            ) {
+              reportUnknown();
+            }
+          }, reportUnknown);
+        } else {
+          reportError(e instanceof Error ? e.message : String(e));
+        }
       } finally {
         publish(sessionId, entry, { pending: null, echo: accepted ?? entry.snapshot.echo });
       }
@@ -72,6 +92,6 @@ export function useProviderSwitch(sessionId: string, agent: string | null, serve
     [sessionId, serverProvider],
   );
 
-  if (agent !== "claude" && agent !== "claude-code") return { current: null, pending: null, set: undefined };
+  if (providers.length === 0) return { current: null, pending: null, set: undefined };
   return { current: echo ?? serverProvider, pending: snapshot.pending, set };
 }

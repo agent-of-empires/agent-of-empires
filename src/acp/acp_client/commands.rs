@@ -204,6 +204,8 @@ pub struct PromptInput {
     pub(super) original: Option<String>,
     /// Names this prompt in the client's pre-assignment tracker; 0 when untracked.
     pub(super) token: u64,
+    /// Durable admission of a real user message, never a startup or replay prompt.
+    pub(crate) validation_origin: Option<crate::acp::provider_switch::PromptValidationOrigin>,
 }
 
 impl PromptInput {
@@ -223,6 +225,7 @@ impl From<Vec<ContentBlock>> for PromptInput {
             attachments: Vec::new(),
             original: None,
             token: 0,
+            validation_origin: None,
         }
     }
 }

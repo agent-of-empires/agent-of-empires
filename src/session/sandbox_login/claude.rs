@@ -27,7 +27,7 @@ pub static LOGIN: AgentLogin = AgentLogin {
 /// Routing and credential variables that put a launch on an auth route other than the
 /// shared OAuth login. aoe itself writes these flags on as `"1"` and off as the empty string,
 /// never `"0"` (the adapter reads them by truthiness, for which `"0"` is on; see
-/// `provider_override_env`). Claude Code's own reading is not verified here, so the hold is
+/// the bundled Claude providers). Claude Code's own reading is not verified here, so the hold is
 /// lifted for any non-empty value: the launch is then not gated by aoe. `FOUNDRY` is from
 /// Claude Code's documented environment variables and appears nowhere else in this repo.
 pub(crate) const OTHER_AUTH_ROUTES: &[&str] = &[

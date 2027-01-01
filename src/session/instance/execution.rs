@@ -1603,6 +1603,9 @@ impl Instance {
         let mut environment = crate::session::environment::docker_exec_environment(
             sandbox,
             &config.sandbox,
+            &self.launch_providers(
+                &crate::session::config::profile_config::resolve_config_or_warn(profile),
+            ),
             managed_codex_home.as_deref(),
         );
         environment

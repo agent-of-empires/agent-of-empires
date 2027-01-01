@@ -3941,6 +3941,7 @@ mod tests {
             Event::Stopped {
                 reason: "prompt_complete".into(),
                 initiator: None,
+                prompt_response: None,
             },
             Event::AgentStartupError {
                 message: "retained failure".into(),
@@ -4200,6 +4201,56 @@ mod tests {
         .await;
     }
 
+    /// Only the establishment commit saves a conversation id, never an unattested frame.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unattested_assignment_frame_keeps_the_conversation_the_row_names() {
+        use crate::acp::Event;
+        let _app = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("switched", "/tmp/acp");
+        row.source_profile = "default".into();
+        row.runtime = crate::session::View::Structured;
+        row.agent_name = Some("claude".into());
+        row.acp_session_id = Some("acp-old".into());
+        let id = row.id.clone();
+        test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = test_support::build_test_app_state(vec![row.clone()]);
+        test_support::refresh_canonical_metadata_for_test(&state).await;
+        let epoch = state.acp_supervisor.test_insert_worker(&id).await;
+
+        let gate = pause_assignment_listener_for_test(&id, 1);
+        let listener = tokio::spawn(acp_event_listener(state.clone()));
+        let mut frame = AcpBroadcastFrame::from_qualified(
+            id.clone(),
+            1,
+            Arc::new(Event::AcpSessionAssigned {
+                acp_session_id: "acp-new".into(),
+                connection_ready: true,
+                native_subject: None,
+            }),
+            &EventMetadata::history(),
+            Some(epoch),
+            None,
+            None,
+        );
+        // A history-only frame never reaches the listener's assignment path.
+        frame.scope = crate::acp::protocol::AcpEventScope::SessionCurrent;
+        state.acp_events_tx.send(frame).expect("a listener");
+        let limit = std::time::Duration::from_secs(5);
+        tokio::time::timeout(limit, gate.arrived)
+            .await
+            .unwrap()
+            .unwrap();
+        gate.release.send(()).unwrap();
+        tokio::time::timeout(limit, gate.applied)
+            .await
+            .unwrap()
+            .unwrap();
+        listener.abort();
+        let stored = test_support::load_instances_from_disk_for_test("default").remove(0);
+        assert_eq!(stored.acp_session_id.as_deref(), Some("acp-old"));
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn a_retired_workers_assigned_id_does_not_wake_a_committed_stop() {
@@ -4388,7 +4439,7 @@ mod tests {
                 let response = crate::server::api::switch_acp_provider(
                     State(state.clone()),
                     Path(id.clone()),
-                    Ok(Json(SwitchProviderRequest { provider: "vertex".into() })),
+                    Ok(Json(SwitchProviderRequest { provider: "vertex".into(), switch_id: None })),
                 )
                 .await
                 .into_response();
@@ -4595,6 +4646,7 @@ mod tests {
         let fresh_turn_end = Event::Stopped {
             reason: "end_turn".into(),
             initiator: None,
+            prompt_response: None,
         };
         // (new worker's first frame, the status it settles the row on)
         let cases = [
@@ -4621,6 +4673,7 @@ mod tests {
             let retired = Event::Stopped {
                 reason: "user_stopped".into(),
                 initiator: None,
+                prompt_response: None,
             };
             for frame in [
                 frame(5, retired, Some(Status::Stopped)),
@@ -5749,6 +5802,7 @@ mod tests {
         let stopped = crate::acp::Event::Stopped {
             reason: "prompt_complete".into(),
             initiator: None,
+            prompt_response: None,
         };
         let metadata = EventMetadata::host(&stopped);
         store.record(&id, 1, &stopped, &metadata).expect("record");

@@ -54,6 +54,12 @@ use crate::daemon::{ApiErrorCode, DaemonEndpoint, RUNTIME_PROTOCOL_VERSION};
 /// One message off the structured view WebSocket.
 #[derive(Debug, Clone)]
 pub enum WsMessage {
+    /// Independent durable provider-switch snapshot, not a transcript sequence.
+    ProviderSwitchOutcome(crate::acp::provider_switch::ProviderSwitchOutcome),
+    ProviderSwitchUnavailable {
+        switch_id: String,
+        reason: String,
+    },
     /// A normal structured view event frame. Consumed by `aoe acp tail`,
     /// which dumps the raw stream; the structured view reads the two folded
     /// projections below instead (control state and transcript rows).
@@ -227,6 +233,18 @@ pub async fn connect_with(
         "since={since}&frames={}&handoffs=1&preview=1&protocol={RUNTIME_PROTOCOL_VERSION}",
         u8::from(forward_frames)
     );
+    open(endpoint, session_id, &query).await
+}
+
+/// Observe exactly one operation without replaying transcript or control state.
+pub async fn connect_provider_switch(
+    endpoint: &DaemonEndpoint,
+    session_id: &str,
+    switch_id: &str,
+) -> Result<WsHandle, WsError> {
+    let switch_id = crate::daemon::transport::path_segment(switch_id)?;
+    let query =
+        format!("provider_switch={switch_id}&outcome_only=1&protocol={RUNTIME_PROTOCOL_VERSION}");
     open(endpoint, session_id, &query).await
 }
 
@@ -498,6 +516,26 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
     if let Ok(KindProbe { kind: Some(kind) }) = serde_json::from_str::<KindProbe>(raw) {
         let kind = kind.unwrap_or(serde_json::Value::Null);
         match kind.as_str() {
+            Some("provider_switch_outcome") => {
+                #[derive(Deserialize)]
+                struct Snapshot {
+                    outcome: crate::acp::provider_switch::ProviderSwitchOutcome,
+                }
+                let frame: Snapshot = serde_json::from_str(raw).map_err(|_| WsError::Parse)?;
+                return Ok(Some(WsMessage::ProviderSwitchOutcome(frame.outcome)));
+            }
+            Some("provider_switch_unavailable") => {
+                #[derive(Deserialize)]
+                struct Unavailable {
+                    switch_id: String,
+                    reason: String,
+                }
+                let frame: Unavailable = serde_json::from_str(raw).map_err(|_| WsError::Parse)?;
+                return Ok(Some(WsMessage::ProviderSwitchUnavailable {
+                    switch_id: frame.switch_id,
+                    reason: frame.reason,
+                }));
+            }
             Some("lagged") => return Ok(Some(WsMessage::Lagged)),
             Some("cursor_outside_retained_history") => {
                 return Ok(Some(WsMessage::CursorOutsideRetainedHistory))
@@ -557,6 +595,21 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
 mod tests {
     use super::*;
     use crate::daemon::Source;
+
+    #[test]
+    fn provider_switch_control_frames_are_independent_of_event_sequences() {
+        let message = parse_text(r#"{"kind":"provider_switch_outcome","outcome":{"version":1,"switch_id":"op","session_id":"s","provider":"vertex","revision":4,"state":"pending","committed":true,"context_reset":null,"reason":"awaiting_prompt","validation":null,"successor_switch_id":null}}"#).unwrap().unwrap();
+        match message {
+            WsMessage::ProviderSwitchOutcome(outcome) => {
+                assert_eq!(outcome.revision, 4);
+                assert!(outcome.context_reset.is_none());
+            }
+            other => panic!("expected outcome, got {other:?}"),
+        }
+        assert!(
+            matches!(parse_text(r#"{"kind":"provider_switch_unavailable","switch_id":"op","reason":"not_recorded"}"#).unwrap(), Some(WsMessage::ProviderSwitchUnavailable { switch_id, reason }) if switch_id == "op" && reason == "not_recorded")
+        );
+    }
 
     fn endpoint(base: &str, token: Option<&str>) -> DaemonEndpoint {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)

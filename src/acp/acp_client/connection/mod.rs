@@ -1092,8 +1092,36 @@ pub(super) async fn run_connection_task<W, R>(
                                     .await?;
                                 return Ok(());
                             }
+                            SessionIngressNotification::PromptStarted(candidate) => {
+                                if control.is_some() {
+                                    *shared
+                                        .state
+                                        .prompt_candidate
+                                        .lock()
+                                        .expect("prompt candidate mutex poisoned") =
+                                        Some(candidate.clone());
+                                    shared
+                                        .emit(Event::ProviderPromptStarted { candidate })
+                                        .await;
+                                }
+                                return Ok(());
+                            }
                             SessionIngressNotification::PromptCompleted(marker) => {
                                 if let Some(control) = control.as_ref() {
+                                    // Ordered ahead of the reply and its terminal.
+                                    if let Some(request_id) = marker
+                                        .adopted
+                                        .as_deref()
+                                        .map(|adopted| adopted.prompt_req_id)
+                                        .or(marker.prompt_req_id)
+                                    {
+                                        shared
+                                            .report_prompt_completion(
+                                                request_id,
+                                                marker.unsupported_session,
+                                            )
+                                            .await;
+                                    }
                                     if let Some(adopted) = marker.adopted {
                                         shared
                                             .handle_ingress_marker(PendingIngress::PromptCompleted(
@@ -1568,6 +1596,7 @@ pub(super) async fn run_connection_task<W, R>(
                     .send(Event::Stopped {
                         reason: "user_stopped".into(),
                         initiator: None,
+                        prompt_response: None,
                     })
                     .await;
             }
@@ -1705,6 +1734,7 @@ async fn report_connection_error(
             .send(Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             })
             .await;
     } else {

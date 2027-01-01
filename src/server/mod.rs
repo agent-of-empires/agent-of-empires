@@ -7,6 +7,8 @@ mod acp_client_tests;
 pub(crate) mod acp_events;
 pub mod acp_reconciler;
 pub(crate) mod acp_sandbox;
+#[cfg(all(test, unix))]
+mod acp_sandbox_switch_tests;
 pub mod acp_ws;
 pub(crate) mod alias_io;
 pub mod api;

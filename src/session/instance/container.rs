@@ -25,8 +25,9 @@
 //!   hook is given). Anything else is dropped and overwritten when found.
 //!   The come-up consumes it; an already-running container attaches with it without
 //!   consuming it, and forwards that fresh resolution rather than an older row cache.
-//! - A come-up that has to mint again gates again, with the admission's agent and request
-//!   environment kept on the row ([`LaunchAdmission`]), before any destructive step.
+//! - A come-up gates the environment it comes up with again, consumed or minted, with the
+//!   admission's agent and request environment kept on the row ([`LaunchAdmission`]), before
+//!   any destructive step. Replacing a running container is a come-up too.
 //! - A restart resolves the hook first, before the title and lifecycle locks and before it
 //!   stops or discards anything, wanting [`RESTART_RESOLUTION_MARGIN`] of life left. Under the
 //!   locks it re-checks strictly and runs no hook.
@@ -37,6 +38,7 @@
 //! - Hook errors are [`BeforeStartHookError`]: fixed words, never the command or output.
 
 use super::*;
+use crate::containers::aside::{plainly, Aside, NOT_STOPPED};
 use crate::session::sandbox_login::LaunchAuth;
 use crate::session::{SessionStore, Storage};
 
@@ -170,6 +172,8 @@ pub struct DestinationContainerDeferred;
 #[derive(Clone)]
 pub struct LaunchAdmission {
     agent: Option<String>,
+    /// The provider of a switch the row does not name yet.
+    provider: Option<String>,
     request_env: Vec<(String, String)>,
 }
 
@@ -177,6 +181,7 @@ impl std::fmt::Debug for LaunchAdmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LaunchAdmission")
             .field("agent", &self.agent)
+            .field("provider", &self.provider)
             .field(
                 "request_env",
                 &format_args!("<{} redacted>", self.request_env.len()),
@@ -455,23 +460,40 @@ impl Instance {
 
     fn finish_container_reuse(
         &mut self,
-        container: &containers::DockerContainer,
+        container: &mut containers::DockerContainer,
         config: &crate::containers::ContainerConfig,
         command: &str,
         session_config: &crate::session::config::SessionConfig,
+        launch_generation: Option<u64>,
     ) -> Result<()> {
         self.identity_publisher_launched = self.identity_publisher_launched_from(
             config.identity_publisher_installed,
             identity_publisher_mount_matches(container, config)?,
             || hook_runtime_available(container),
         );
-        self.refresh_container_id(container)?;
-        let id = self
-            .sandbox_info
-            .as_ref()
-            .and_then(|s| s.container_id.clone());
-        if let Some(id) = id {
-            self.sandbox_pin = container.pin(&id, self.sandbox_pin.as_ref(), None);
+        let recorded_id = |this: &Self| {
+            (this.sandbox_info.as_ref()).and_then(|sandbox| sandbox.container_id.clone())
+        };
+        // A Terminal launch owns what it reuses. Any other one keeps naming the old container
+        // until the agent switch that replaced it is saved.
+        if self.staged_sandbox_switch.is_some()
+            || launch_generation.is_some()
+            || !container.leave_unsaved(
+                recorded_id(self).as_deref(),
+                self.unsaved_container.as_deref(),
+            )?
+        {
+            self.refresh_container_id(container)?;
+            if let Some(id) = recorded_id(self) {
+                self.sandbox_pin = if let Some(stage) = &self.staged_sandbox_switch {
+                    Some(crate::session::SandboxPin {
+                        runtime: stage.runtime.snapshot.clone(),
+                        container_id: id,
+                    })
+                } else {
+                    container.pin(&id, self.sandbox_pin.as_ref(), None)
+                };
+            }
         }
         self.reconcile_container_workdir(container);
         container_config::ensure_folder_trust_config_for_active_agent(
@@ -508,23 +530,125 @@ impl Instance {
         launch_generation: Option<u64>,
         run_hook: impl BeforeStartHook,
     ) -> Result<(containers::DockerContainer, bool)> {
-        let guard = self.is_structured();
-        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, guard)
+        // Any other caller (a paired shell, a create hook) may find the agent running in it.
+        let agent_launch = launch_generation.is_some();
+        // Read first: the launch may reload the row.
+        let structured = self.is_structured();
+        let (container, created) = self.ensure_container_guarded(
+            store,
+            cancel,
+            launch_generation,
+            run_hook,
+            agent_launch,
+            None,
+        )?;
+        // A structured launch still has to record the container, and a Terminal one to run its
+        // `on_launch` hooks and create its pane.
+        match launch_generation {
+            Some(generation) if !structured && container.has_aside() => {
+                self.unsettled_container = Some(Box::new(UnsettledContainer {
+                    container: container.clone(),
+                    created,
+                    generation,
+                }));
+            }
+            _ if !structured => container.settle_aside(),
+            _ => {}
+        }
+        Ok((container, created))
     }
 
+    /// [`Self::ensure_container_with_hook_in`] for a structured agent's launch, which holds
+    /// its own guards and no launch generation. The caller settles a replaced container once
+    /// it recorded the new one. A container created for `switch` gets it as its label.
+    pub fn ensure_structured_agent_container_in(
+        &mut self,
+        store: &dyn SessionStore,
+        run_hook: impl BeforeStartHook,
+        switch: Option<&str>,
+    ) -> Result<(containers::DockerContainer, bool)> {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.ensure_container_guarded(store, &cancel, None, run_hook, true, switch)
+    }
+
+    /// `agent_launch` starts the agent, so a running container that does not hold its
+    /// provider inputs is replaced; without it a running container is always reused.
     fn ensure_container_guarded(
         &mut self,
         store: &dyn SessionStore,
         cancel: &tokio_util::sync::CancellationToken,
         launch_generation: Option<u64>,
         mut run_hook: impl BeforeStartHook,
-        acp_workspace_guard: bool,
+        agent_launch: bool,
+        switch: Option<&str>,
     ) -> Result<(containers::DockerContainer, bool)> {
+        let acp_workspace_guard = self.is_structured();
         let launch_config = store.launch_configuration(self.repo_config_path())?;
         let global_config = &launch_config.global;
         let profile_config = &launch_config.profile;
+        let staged = self.staged_sandbox_switch.clone();
+        let session_id = self.id.clone();
+        // Construction holds the transition lock. Never wait here on an owner
+        // that may hold lifecycle while waiting for that lock.
+        let stage_fence = || -> Result<Option<crate::session::StorageFlock>> {
+            staged
+                .as_ref()
+                .map(|_| {
+                    store
+                        .storage()
+                        .try_acquire_instance_lifecycle_lock(&session_id)?
+                        .ok_or_else(|| {
+                            LifecycleReservationError::Busy(LifecycleOperation::Launch).into()
+                        })
+                })
+                .transpose()
+        };
+        let check_stage = |config: Option<&crate::containers::ContainerConfig>| -> Result<()> {
+            let Some(stage) = &staged else {
+                return Ok(());
+            };
+            let runtime =
+                containers::ContainerRuntime::from(global_config.sandbox.container_runtime);
+            let inherited = config
+                .map(|config| {
+                    containers::container_interface::docker_env_args(&config.environment).inherit
+                })
+                .unwrap_or_default();
+            let observed = containers::SandboxSwitchRuntime::from_snapshot(
+                containers::RuntimeExecutionSnapshot::capture_with(&runtime, &inherited)?,
+            )?;
+            anyhow::ensure!(
+                stage.runtime.same_runtime(&observed)
+                    && stage.runtime.snapshot == observed.snapshot,
+                "the sandbox runtime changed during switch preparation"
+            );
+            let row = store
+                .load()?
+                .into_iter()
+                .find(|row| row.id == session_id)
+                .ok_or(SessionGone)?;
+            anyhow::ensure!(
+                row.staged_sandbox_switch.as_ref() == Some(stage)
+                    && stage.pending_matches(&row, store.storage(), &stage.attempt)?,
+                LifecycleReservationError::Superseded
+            );
+            stage.runtime.check()?;
+            let observed = stage
+                .runtime
+                .inspect(&containers::DockerContainer::generate_name(&session_id))?;
+            anyhow::ensure!(
+                match (&stage.predecessor, &observed) {
+                    (Some(old), Some(current)) => old.same_guest(current),
+                    (None, None) => true,
+                    _ => false,
+                },
+                "the sandbox guest changed during switch preparation; all guests were kept"
+            );
+            Ok(())
+        };
         let checkpoint = || {
             store.check_available()?;
+            check_stage(None)?;
             if cancel.is_cancelled() {
                 anyhow::bail!("sandbox start cancelled");
             }
@@ -538,30 +662,85 @@ impl Instance {
             .ok_or_else(|| anyhow::anyhow!("Cannot ensure container for non-sandboxed session"))?
             .image
             .clone();
-        let container = DockerContainer::new(
+        let mut container = DockerContainer::new(
             &self.id,
             &image,
             global_config.sandbox.container_runtime.into(),
         );
+        let recorded = self
+            .sandbox_info
+            .as_ref()
+            .and_then(|sandbox| sandbox.container_id.clone());
+        if staged.is_none() {
+            container.recover_aside(recorded.as_deref())?;
+        } else {
+            anyhow::ensure!(
+                !self.sandbox_store_move_pending(),
+                "the sandbox store must be migrated before switching agents or providers"
+            );
+            checkpoint()?;
+        }
+        // Nothing runs in the container of a switch that was cut off.
+        if staged.is_none()
+            && (container.has_aside() || self.unsaved_container.is_some())
+            && self.is_structured()
+            && !container.is_running()?
+        {
+            container.undo_unsaved(recorded.as_deref(), self.unsaved_container.as_deref())?;
+            container.recover_aside(recorded.as_deref())?;
+        }
+        // The image a new container runs: the automatic one may fall back to its minor tag.
+        // Pulls only a missing one, aborting when the start is cancelled. A create that asks for
+        // the latest image force-pulls earlier, before its hooks.
+        let mut resolved_image: Option<String> = None;
+        let mut replacement_image = || -> Result<String> {
+            checkpoint()?;
+            if let Some(resolved) = &resolved_image {
+                return Ok(resolved.clone());
+            }
+            let resolved =
+                containers::ContainerRuntime::from(global_config.sandbox.container_runtime)
+                    .ensure_image(
+                        &image,
+                        launch_config.sandbox().picks_automatic_image(&image),
+                        cancel,
+                    )?;
+            checkpoint()?;
+            Ok(resolved_image.insert(resolved).clone())
+        };
+        // The move sets a stopped container aside, of the current store generation too.
+        if self.sandbox_store_move_pending() && container.exists()? && !container.is_running()? {
+            container.ensure_replaceable()?;
+        }
         // A come-up resolves its `before_start` environment, and gates on it again if it has
         // to mint, before any destructive step below (store move, container removal, image
         // pull): a refusal then leaves everything as it was. A running container comes up
-        // nothing and leaves the session's resolution alone.
+        // nothing and leaves the session's resolution alone. A launch without an admission, such
+        // as a paired terminal's, resolves it here only if a store move may set its container
+        // aside.
         self.before_start_minted_for_launch = false;
-        if self.launch_admission.is_some()
-            && !launch_config.profile.host_hooks.before_start.is_empty()
+        let admitted = self.launch_admission.is_some();
+        if !launch_config.profile.host_hooks.before_start.is_empty()
+            && (admitted || self.sandbox_store_move_pending() && container.exists()?)
             && !container.is_running()?
         {
+            if let (false, Some(generation)) = (admitted, launch_generation) {
+                self.set_launch_owner(store, generation, None)?;
+            }
             self.ensure_before_start_env(true, &launch_config, &mut run_hook)?;
             self.before_start_minted_for_launch = true;
         }
         // Migration takes the transition lock exclusively, before the shared guard below.
         if self.sandbox_store_move_pending() {
-            // The move may reap a stopped container, so refuse a conflicting mount first.
-            if acp_workspace_guard && container.exists()? && !container.is_running()? {
-                self.ensure_planned_mount_is_project(&launch_config)?;
+            // Refuse a conflicting mount and get the new image before the move.
+            if container.exists()? && !container.is_running()? {
+                if acp_workspace_guard {
+                    self.ensure_planned_mount_is_project(&launch_config)?;
+                }
+                replacement_image()?;
             }
             if self.move_sandbox_store_in(store, &container)? {
+                container.recover_aside(None)?;
                 self.reconcile_from_store(store)?;
             }
         }
@@ -570,29 +749,29 @@ impl Instance {
             .transpose()?;
         self.warn_legacy_agent_config_mounts(profile_config);
         let mut transition_lock = self.container_transition_lock()?;
+        // Decided on the disk row, as below.
+        if container.has_aside() && !container.exists()? && self.try_reconcile_from_store(store)? {
+            container.take_back_built_for(self.container_agent_identity()?)?;
+        }
         // A container built for another agent mounts that agent's config.
         // Decide on the disk row and a resolved profile: a stale in-memory copy
         // or a defaulted config would remove a valid container. A failed reload
         // still permits reuse, never removal.
+        let mut other_tool = false;
         if container.exists()? {
             let reloaded = self.try_reconcile_from_store(store);
-            if container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false) {
+            if self.built_for_other_tool(&container)? {
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
                 )?;
-                tracing::info!(
-                    target: "containers.runtime",
-                    session = %self.id,
-                    "removing sandbox container built for another tool; it will be recreated"
-                );
                 if self.terminal_destination_preflight && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
                 }
+                container.ensure_replaceable()?;
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
-                checkpoint()?;
-                container.remove(true)?;
+                other_tool = true;
             } else if let Err(error) = reloaded {
                 tracing::warn!(
                     target: "session.store",
@@ -604,7 +783,8 @@ impl Instance {
         }
         // After every reload above, which may have replaced the tool.
         let command = self.get_tool_command().into_owned();
-        // Fence native content around runtime effects, not reentrant hooks.
+        // Fence native content around runtime effects, not reentrant hooks. Refuses a row
+        // whose store move is pending, so no container is reused for one.
         let mut content_admission =
             Some(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(self)?);
         // Every lock is given up around the hook and taken back once the slot is free, after
@@ -657,26 +837,42 @@ impl Instance {
             },
         );
 
-        if container.is_running()? {
+        // `Some` replaces the existing container, and holds whether it may be running.
+        let mut replace = None;
+        if other_tool {
+            self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+            // Decided again: the hook gives the locks up and may reload the row.
+            if container.exists()? && self.built_for_other_tool(&container)? {
+                tracing::info!(
+                    target: "containers.runtime",
+                    session = %self.id,
+                    "replacing sandbox container built for another tool"
+                );
+                replace = Some(true);
+            }
+        }
+        if replace.is_none() && container.is_running()? {
             if acp_workspace_guard {
                 self.ensure_container_mounts_project(&container)?;
             }
             if self.sandbox_store_generation >= container_config::CURRENT_SANDBOX_STORE_GENERATION
-                && container.sandbox_store_generation_matches()? == Some(false)
+                && Self::on_older_store(&container)?
             {
                 anyhow::bail!(
                     "running sandbox {} uses a legacy store generation; stop it before relaunch",
                     self.id
                 );
             }
+            let unfilled = (self.sandbox_info.as_ref())
+                .is_some_and(|sandbox| sandbox.before_start_env.is_empty());
+            if agent_launch && unfilled {
+                // Into the slot, so a replacement below comes up with this run.
+                let fresh = std::time::Duration::ZERO;
+                self.resolve_before_start_in_slot(&launch_config, fresh, &mut scoped_hook)?;
+            }
             // Already up: not a come-up, so don't re-mint. Fill lazily only if a
             // fresh process attached to a running container with no values yet.
             self.ensure_before_start_env(false, &launch_config, &mut scoped_hook)?;
-            if self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION {
-                self.refresh_container_id(&container)?;
-                self.reconcile_container_workdir(&container);
-                return Ok((container, false));
-            }
             // Still rotating the copy in its store.
             if self.predates_shared_credential(&container, &command, &profile_config.session)? {
                 anyhow::bail!(
@@ -698,9 +894,34 @@ impl Instance {
                     Path::new(&self.container_workdir()),
                 ),
             );
-            let config = self.build_container_config_with(&launch_config, fold)?;
-            self.finish_container_reuse(&container, &config, &command, &profile_config.session)?;
-            return Ok((container, false));
+            let mut config = self.build_container_config_with(&launch_config, fold)?;
+            let mut reused = !agent_launch || container.provider_inputs_match(&config)?;
+            if !reused {
+                if self.terminal_destination_preflight {
+                    return Err(DestinationContainerDeferred.into());
+                }
+                // Decided again on the hook values a replacement comes up with, which the
+                // admission's gate may refuse before anything is removed.
+                self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+                config = self.build_container_config_with(&launch_config, fold)?;
+                reused = container.provider_inputs_match(&config)?;
+            }
+            if reused {
+                check_stage(Some(&config))?;
+                self.finish_container_reuse(
+                    &mut container,
+                    &config,
+                    &command,
+                    &profile_config.session,
+                    launch_generation,
+                )?;
+                return Ok((container, false));
+            }
+            container.ensure_replaceable()?;
+            if acp_workspace_guard {
+                self.ensure_config_mounts_project(&config)?;
+            }
+            replace = Some(true);
         }
 
         if self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION {
@@ -710,18 +931,19 @@ impl Instance {
             );
         }
 
-        let mut recreate = false;
-        if container.exists()? {
-            if container.sandbox_store_generation_matches()? == Some(false) {
+        if replace.is_none() && container.exists()? {
+            if Self::on_older_store(&container)? {
+                container.ensure_replaceable()?;
+            }
+            // A stopped container is restarted or replaced, a come-up either way: refresh so a
+            // short-lived token is re-minted, and a refusal keeps the container.
+            self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+            if Self::on_older_store(&container)? {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
-                checkpoint()?;
-                container.remove(false)?;
+                replace = Some(false);
             } else {
-                // Restart of a stopped container is a come-up: refresh so a
-                // short-lived token is re-minted.
-                self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
                 container_config::refresh_agent_configs_for_instance(
                     profile_config,
                     &self.id,
@@ -736,14 +958,17 @@ impl Instance {
                 let config = self.build_container_config(&launch_config)?;
                 // Built before its agent shared a credential file, so it
                 // mounts only the store, whose copy the come-up no longer
-                // refreshes.
-                recreate = container.shared_credential_mounts_match(&config)? == Some(false);
-                if recreate {
+                // refreshes; or holding other provider inputs.
+                // The provider inputs come first: an unknown one keeps the container whatever
+                // the rest says.
+                if !container.provider_inputs_match(&config)?
+                    || container.shared_credential_mounts_match(&config)? == Some(false)
+                {
+                    container.ensure_replaceable()?;
                     if acp_workspace_guard {
                         self.ensure_config_mounts_project(&config)?;
                     }
-                    checkpoint()?;
-                    container.remove(false)?;
+                    replace = Some(false);
                 } else {
                     if acp_workspace_guard {
                         self.ensure_container_mounts_project(&container)?;
@@ -763,48 +988,71 @@ impl Instance {
                         &self.container_workdir(),
                         self.is_yolo_mode(),
                     )?;
-                    container.start()?;
+                    let _staged_lifecycle = stage_fence()?;
+                    check_stage(Some(&config))?;
+                    if let Some(stage) = &staged {
+                        stage.runtime.start_exact(
+                            stage
+                                .predecessor
+                                .as_ref()
+                                .context("missing exact sandbox predecessor")?,
+                        )?;
+                    } else {
+                        container.start()?;
+                    }
+                    if staged.is_none() {
+                        container.ensure_up_over_aside()?;
+                    }
                     self.finish_container_reuse(
-                        &container,
+                        &mut container,
                         &config,
                         &command,
                         &profile_config.session,
+                        launch_generation,
                     )?;
                     return Ok((container, false));
                 }
             }
         }
 
-        // Pulls only a missing image, aborting when the start is cancelled. A create
-        // that asks for the latest image force-pulls earlier, before its hooks.
-        checkpoint()?;
-        let used_image =
-            containers::ContainerRuntime::from(global_config.sandbox.container_runtime)
-                .ensure_image(
-                    &image,
-                    launch_config.sandbox().picks_automatic_image(&image),
-                    cancel,
+        let used_image = replacement_image()?;
+        if replace.is_some() {
+            container.ensure_replaceable()?;
+        }
+        // Before the config below seeds credentials that the old container could still rotate,
+        // and because it holds the published ports.
+        if let Some(stage) = &staged {
+            if replace.is_some() {
+                anyhow::ensure!(stage.runtime.supports_exact_mutation(),
+                    "this runtime cannot keep the previous sandbox during a switch; the old sandbox was kept");
+            }
+        }
+        if replace == Some(true) && container.is_running()? {
+            let _staged_lifecycle = stage_fence()?;
+            if let Some(stage) = &staged {
+                check_stage(Some(&self.build_container_config(&launch_config)?))?;
+                stage.runtime.stop_exact(
+                    stage
+                        .predecessor
+                        .as_ref()
+                        .context("missing exact sandbox predecessor")?,
                 )?;
-        checkpoint()?;
-        // The automatic image may have fallen back to its minor tag; record
-        // what the container actually runs.
-        let container = if used_image == image {
-            container
-        } else {
+            } else {
+                container.stop().map_err(plainly(NOT_STOPPED))?;
+            }
+        }
+        // Record what the container actually runs.
+        if used_image != image {
             if let Some(sandbox) = self.sandbox_info.as_mut() {
                 sandbox.image = used_image.clone();
             }
-            DockerContainer::new(
-                &self.id,
-                &used_image,
-                global_config.sandbox.container_runtime.into(),
-            )
-        };
+            container.image.clone_from(&used_image);
+        }
 
         // Mint before building the container config so the docker-run env also
         // carries the values (leak-safe via the inherit path in run_create).
-        // A container just removed for its credential mount was minted above.
-        if !recreate {
+        // A container being replaced was minted for above.
+        if replace.is_none() {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
         }
         // A `before_start` hook may have reloaded the row, which records the
@@ -812,7 +1060,7 @@ impl Instance {
         if let Some(sandbox) = self.sandbox_info.as_mut() {
             sandbox.image = used_image;
         }
-        // No earlier container is left to mount a trust record this launch cannot clear.
+        // No earlier container runs with a trust record this launch cannot clear.
         container_config::discard_staged_declared_trust(
             &self.tool,
             Some(command.as_str()),
@@ -837,13 +1085,44 @@ impl Instance {
                 .and_then(|sandbox| sandbox.container_workdir.as_deref()),
         );
         checkpoint()?;
-        container.remove_stranded_named_ignore_volumes(&self.id, &stranded);
+        // A replaced container holds them until it is gone.
+        container.stranded_volumes = Some((self.id.clone(), stranded));
+        if replace.is_none() && staged.is_none() {
+            container.reclaim_stranded_volumes();
+        }
         container_config::place_shadowed_credential_mountpoints(&config);
         checkpoint()?;
         // Held across create so the inode cannot be freed and reused meanwhile.
         let root_before = Self::open_workspace_root(&config);
         config.workspace_root_identity = root_before.as_ref().map(|(_, identity)| *identity);
-        let (container_id, created) = container.create(&config)?;
+        config.provider_sources = container.sources_at_create(&config);
+        config.switch = switch.map(str::to_owned);
+        config.switch_runtime = staged.as_ref().map(|stage| stage.runtime.snapshot.clone());
+        // Everything that can fail without touching the old container is above.
+        let _staged_lifecycle = stage_fence()?;
+        check_stage(Some(&config))?;
+        if let Some(stage) = &staged {
+            anyhow::ensure!(
+                stage.runtime.supports_exact_mutation(),
+                "this runtime cannot roll back a new sandbox guest, so no guest was created"
+            );
+        }
+        if replace.is_some() {
+            if let Some(stage) = &staged {
+                let old = stage
+                    .predecessor
+                    .as_ref()
+                    .context("missing exact sandbox predecessor")?;
+                stage.runtime.park_exact(old, &container.name)?;
+            } else {
+                container.set_aside(&Aside::Replaced)?;
+            }
+        }
+        let (container_id, created) = if staged.is_some() {
+            container.create(&config)?
+        } else {
+            container.create_replacing(&config)?
+        };
         // A timed-out create can return a container already there, built from
         // another config: its label, not this config's identity, describes it.
         if !created {
@@ -855,7 +1134,14 @@ impl Instance {
             || hook_runtime_available(&container),
         );
 
-        self.sandbox_pin = container.pin(&container_id, None, Some(&config));
+        self.sandbox_pin = if let Some(stage) = &staged {
+            Some(crate::session::SandboxPin {
+                runtime: stage.runtime.snapshot.clone(),
+                container_id: container_id.clone(),
+            })
+        } else {
+            container.pin(&container_id, None, Some(&config))
+        };
         if let Some(ref mut sandbox) = self.sandbox_info {
             sandbox.container_id = Some(container_id);
             // Pin the workdir to exactly what the container was built with, so
@@ -941,13 +1227,87 @@ impl Instance {
         }
     }
 
-    fn container_agent_identity(&self) -> Result<String> {
+    /// What a container built for the session now would be labelled with.
+    pub fn container_agent_identity(&self) -> Result<String> {
         container_config::container_agent_identity(
             &self.tool,
             Some(&self.get_tool_command()),
             &self.source_profile,
         )
         .context("cannot resolve the session's agent to check its sandbox container")
+    }
+
+    /// Refuses a switch to this row's agent, before anything is stopped, when the runtime
+    /// cannot keep the container of the agent the session has now.
+    pub fn ensure_agent_can_change(&self) -> Result<()> {
+        if self.is_sandboxed() {
+            let container = DockerContainer::from_session_id(&self.id);
+            // The restart removes the container of a switch that was cut off.
+            if !container.is_unsaved(self.unsaved_container.as_deref())? {
+                container.ensure_agent_can_change(&self.container_agent_identity()?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The container mounts the config of another tool than the session's.
+    fn built_for_other_tool(&self, container: &DockerContainer) -> Result<bool> {
+        Ok(container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false))
+    }
+
+    /// The container mounts a store of an earlier layout.
+    fn on_older_store(container: &DockerContainer) -> Result<bool> {
+        Ok(container.sandbox_store_generation_matches()? == Some(false))
+    }
+
+    /// Refuses a Structured switch to `agent` or `provider`, before anything is stopped, when the
+    /// runtime cannot roll back a new container. The launch decides again. Existing-container
+    /// compatibility is left to the launch when a `before_start` hook or store move is pending.
+    pub fn ensure_switch_keeps_container(&self, agent: &str, provider: Option<&str>) -> Result<()> {
+        let config = crate::session::storage::local_launch_configuration(
+            &self.effective_profile(),
+            self.repo_config_path(),
+        );
+        let apple = config.global.sandbox.container_runtime
+            == crate::session::ContainerRuntimeName::AppleContainer;
+        let check_reuse =
+            config.profile.host_hooks.before_start.is_empty() && !self.sandbox_store_move_pending();
+        if !check_reuse && !apple {
+            return Ok(());
+        }
+        let mut switched = self.clone();
+        switched.launch_admission = Some(LaunchAdmission {
+            agent: Some(agent.to_owned()),
+            provider: None,
+            request_env: Vec::new(),
+        });
+        if let Some(provider) = provider {
+            switched.agent_provider = Some(provider.to_owned());
+        }
+        let Some(sandbox) = switched.sandbox_info.as_mut().filter(|s| s.enabled) else {
+            return Ok(());
+        };
+        sandbox.provider.clone_from(&switched.agent_provider);
+        let runtime = config.global.sandbox.container_runtime.into();
+        let container = DockerContainer::new(&self.id, &sandbox.image, runtime);
+        let exists = container.exists();
+        // A hook or store move cannot make creation on Apple rollbackable.
+        if apple && matches!(exists, Ok(false)) {
+            return Err(crate::containers::error::DockerError::CannotCreateSwitchSandbox.into());
+        }
+        // The launch removes the container of a switch that was cut off.
+        if !check_reuse || !exists? || container.is_unsaved(self.unsaved_container.as_deref())? {
+            return Ok(());
+        }
+        let fold = container_config::CredentialFold::SeedOnly;
+        let plan = switched.build_container_config_with(&config, fold)?;
+        // What the launch replaces whatever the provider inputs are, known or not.
+        let replaced = self.built_for_other_tool(&container)?
+            || (!container.is_running()? && Self::on_older_store(&container)?);
+        if replaced || !container.provider_inputs_match(&plan)? {
+            container.ensure_switch_can_replace(provider.map_or("agent", |_| "provider"))?;
+        }
+        Ok(())
     }
 
     /// Whether the session's container was created before its agent shared a
@@ -1033,7 +1393,7 @@ impl Instance {
         let store = self.test_store();
         self.ensure_sandbox_launchable_for(
             &store,
-            launch_agent,
+            (launch_agent, None),
             request_env,
             &mut Self::mint_before_start_env,
         )
@@ -1074,18 +1434,19 @@ impl Instance {
     /// The whole admission of a sandbox launch (see the module doc): the hold decision of
     /// `Self::ensure_sandbox_login_for` and the refusal of a login the runtime cannot
     /// perform ([`SandboxLoginUnsupported`]). The error downcasts to one of the two, or is a
-    /// [`BeforeStartHookError`]. The target agent and request environment stay on the row for
-    /// the come-up of the same launch.
+    /// [`BeforeStartHookError`]. The target agent, the provider of a switch the row does not name
+    /// yet, and the request environment stay on the row for the come-up of the same launch.
     pub fn ensure_sandbox_launchable_for(
         &mut self,
         store: &dyn SessionStore,
-        launch_agent: Option<&str>,
+        (launch_agent, provider): (Option<&str>, Option<&str>),
         request_env: &[(String, String)],
         run_hook: &mut impl BeforeStartHook,
     ) -> anyhow::Result<()> {
         let config = store.launch_configuration(Path::new(&self.project_path))?;
         self.launch_admission = Some(LaunchAdmission {
             agent: launch_agent.map(str::to_string),
+            provider: provider.map(str::to_string),
             request_env: request_env.to_vec(),
         });
         let gate = self.resolve_before_start_if_refused(
@@ -1420,7 +1781,12 @@ impl Instance {
 
     /// [`Self::ensure_sandbox_launchable_for`] for a launch without a request.
     pub fn ensure_sandbox_launchable(&mut self, store: &dyn SessionStore) -> anyhow::Result<()> {
-        self.ensure_sandbox_launchable_for(store, None, &[], &mut Self::mint_before_start_env)
+        self.ensure_sandbox_launchable_for(
+            store,
+            (None, None),
+            &[],
+            &mut Self::mint_before_start_env,
+        )
     }
 
     /// The gate decision for this launch with the target it is gated on; `None` when the
@@ -1498,7 +1864,7 @@ impl Instance {
     }
 
     /// The auth route this launch runs with: the sandbox environment for the session's own
-    /// provider pick, which a container built for an earlier pick does not reflect yet.
+    /// provider pick, or the one it switches to, which its container may not reflect yet.
     fn launch_auth(
         &self,
         launch_config: &crate::session::LaunchConfig,
@@ -1514,34 +1880,76 @@ impl Instance {
         // Only a resolved, fresh hook environment counts as an auth route: a cache an earlier
         // come-up left on the row says nothing about what the hook emits now.
         let sandbox = SandboxInfo {
-            provider: self.agent_provider.clone(),
+            provider: self
+                .switch_provider()
+                .or(self.agent_provider.as_deref())
+                .map(str::to_string),
             before_start_env: hook_env,
             ..sandbox.clone()
         };
-        let mut env =
-            crate::session::environment::collect_environment(launch_config.sandbox(), &sandbox);
+        let structured = self.runtime == View::Structured;
+        // A structured launch resolves profile and repository settings, so admission does too.
+        let resolved;
+        let session = match (structured, repo_session) {
+            (false, _) => &launch_config.profile.session,
+            (true, Some(session)) => session,
+            (true, None) => {
+                resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                    profile,
+                    std::path::Path::new(&self.project_path),
+                )
+                .session;
+                &resolved
+            }
+        };
+        // The agent the spawn runs: the admitted one, else the spawn's own pick.
+        let structured_agent = structured.then(|| match launch_agent {
+            Some(agent) => agent.to_string(),
+            None => crate::acp::agent_registry::pick_acp_agent_name_with_default(
+                &crate::acp::AgentRegistry::with_defaults(),
+                session,
+                launch_config.profile.acp.resolved_default_agent(),
+                &self.tool,
+                self.agent_name.as_deref(),
+            ),
+        });
+        let structured_agent = structured_agent.as_deref();
+        let tool_command = self.get_tool_command();
+        let profile_session = &launch_config.profile.session;
+        let providers = match structured_agent {
+            Some(agent) => crate::plugin::agent_integration::launch_agent_providers(
+                agent,
+                None,
+                session,
+                crate::acp::agent_registry::granting_acp_agent_name(
+                    &crate::acp::AgentRegistry::with_defaults(),
+                    session,
+                    launch_config.profile.acp.resolved_default_agent(),
+                    profile_session,
+                    &self.tool,
+                    agent,
+                )
+                .as_deref(),
+                profile_session,
+            ),
+            None => crate::plugin::agent_integration::launch_agent_providers(
+                &self.tool,
+                Some(&tool_command),
+                session,
+                Some(&self.tool),
+                profile_session,
+            ),
+        };
+        let mut env = crate::session::environment::collect_environment(
+            launch_config.sandbox(),
+            &sandbox,
+            &providers,
+        );
         // A structured launch also forwards the request's `provider_env` and the adapter's
         // allowlisted host variables (an API key or token the daemon has set), after the
         // sandbox environment has claimed its own; the launch's own resolution decides which
         // of them cross, so this sees what the launch will run with.
-        if self.runtime == View::Structured {
-            let agent = launch_agent
-                .or(self.agent_name.as_deref())
-                .unwrap_or(&self.tool);
-            // The launch resolves profile and repository settings, so admission does too.
-            let resolved;
-            let session = match repo_session {
-                Some(session) => session,
-                None => {
-                    resolved =
-                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                            profile,
-                            std::path::Path::new(&self.project_path),
-                        )
-                        .session;
-                    &resolved
-                }
-            };
+        if let Some(agent) = structured_agent {
             env = crate::acp::launch_env::effective_launch_env(agent, session, &env, request_env);
         }
         LaunchAuth::from_env(&env)
@@ -1650,6 +2058,74 @@ impl Instance {
         self.build_container_config(&config)
     }
 
+    fn admitted_agent(&self) -> Option<&str> {
+        self.launch_admission
+            .as_ref()
+            .and_then(|a| a.agent.as_deref())
+    }
+
+    /// The providers every plan of this session's launch applies (container, exec
+    /// environment, ACP spawn), under this row's profile and repository settings. A
+    /// Structured session takes the grant of the agent it runs, the admitted one else the one
+    /// a spawn picks, and keeps an empty grant empty; any other view takes the tool's own.
+    pub(super) fn launch_providers(
+        &self,
+        profile: &crate::session::Config,
+    ) -> Vec<aoe_plugin_api::agent_integration::AgentProvider> {
+        let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &self.effective_profile(),
+            self.repo_config_path(),
+        );
+        if self.runtime != View::Structured {
+            return crate::plugin::agent_integration::launch_agent_providers(
+                &self.tool,
+                Some(&self.get_tool_command()),
+                &merged.session,
+                Some(&self.tool),
+                &profile.session,
+            );
+        }
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let agent = match self.admitted_agent() {
+            Some(admitted) => admitted.to_string(),
+            None => crate::acp::agent_registry::pick_acp_agent_name_with_default(
+                &registry,
+                &merged.session,
+                merged.acp.resolved_default_agent(),
+                &self.tool,
+                self.agent_name.as_deref(),
+            ),
+        };
+        crate::plugin::agent_integration::acp_launch_providers(
+            &registry,
+            &agent,
+            &self.tool,
+            &merged,
+            &profile.session,
+        )
+    }
+
+    fn switch_provider(&self) -> Option<&str> {
+        self.launch_admission.as_ref()?.provider.as_deref()
+    }
+
+    /// Plans the container for the provider of an admitted switch. Again after each reload of
+    /// the row, which still names the old one.
+    pub fn apply_switch_provider(&mut self) {
+        let planned = self.switch_provider().map(str::to_string);
+        if let (Some(provider), Some(sandbox)) = (planned, &mut self.sandbox_info) {
+            sandbox.provider = Some(provider);
+        }
+    }
+
+    /// Forgets an admission for a switch to `target` that the row never adopted, so a container
+    /// built later follows the stored agent again. Another launch's admission is kept.
+    pub fn forget_switch_admission(&mut self, target: &str) {
+        if self.admitted_agent() == Some(target) && self.agent_name.as_deref() != Some(target) {
+            self.launch_admission = None;
+        }
+    }
+
     /// [`Self::build_container_config`] with `fold` deciding what the build
     /// may put in the credential file the agent's sandboxes share.
     fn build_container_config_with(
@@ -1674,6 +2150,7 @@ impl Instance {
             None
         };
 
+        let providers = self.launch_providers(&config.profile);
         container_config::build_container_config(
             &self.project_path,
             sandbox,
@@ -1681,6 +2158,7 @@ impl Instance {
                 &self.tool,
                 Some(&self.get_tool_command()),
             )
+            .with_providers(&providers)
             .with_selected_agent(selected_agent.as_deref())
             .with_credential_fold(fold),
             container_config::SandboxYolo {
@@ -1909,7 +2387,8 @@ impl Instance {
         self.settled(run_hook, backfilled)
     }
 
-    /// The come-up's values: the consumed resolution, or a mint gated again.
+    /// The come-up's values: the consumed resolution or a mint, gated again either way, since
+    /// a resolution a pre-flight left may postdate the admission.
     fn come_up_before_start_env(
         &mut self,
         config: &crate::session::LaunchConfig,
@@ -1925,30 +2404,42 @@ impl Instance {
                         sandbox.before_start_env.clone_from(&resolved.env);
                     }
                     scrub(&mut resolved.env);
-                    return Ok(());
                 }
-                Some(mut stale) => scrub(&mut stale.env),
-                None => {}
+                stale => {
+                    if let Some(mut stale) = stale {
+                        scrub(&mut stale.env);
+                    }
+                    run_hook.run(this, config)?;
+                }
             }
-            run_hook.run(this, config)?;
-            if let Some(admission) = this.launch_admission.clone() {
-                let minted = this
-                    .sandbox_info
-                    .as_ref()
-                    .map(|sandbox| sandbox.before_start_env.clone())
-                    .unwrap_or_default();
-                let gate = this.sandbox_login_gate_with(
-                    config,
-                    None,
-                    admission.agent.as_deref(),
-                    &admission.request_env,
-                    minted,
-                );
-                this.admission_result(gate)?;
-            }
-            Ok(())
+            let env = this
+                .sandbox_info
+                .as_ref()
+                .map(|sandbox| sandbox.before_start_env.clone())
+                .unwrap_or_default();
+            this.gate_before_start_env(config, env)
         });
         self.settled(run_hook, come_up)
+    }
+
+    /// The admission's gate on `env`, with the agent and request environment the launch was
+    /// admitted with; a launch without an admission is not gated.
+    fn gate_before_start_env(
+        &self,
+        config: &crate::session::LaunchConfig,
+        env: Vec<(String, String)>,
+    ) -> Result<()> {
+        let Some(admission) = self.launch_admission.as_ref() else {
+            return Ok(());
+        };
+        let gate = self.sandbox_login_gate_with(
+            config,
+            None,
+            admission.agent.as_deref(),
+            &admission.request_env,
+            env,
+        );
+        self.admission_result(gate)
     }
 
     /// Runs the configured `before_start` hooks now, all commands under one deadline
@@ -2087,6 +2578,293 @@ impl Instance {
 mod tests {
     use super::*;
     use crate::session::config::SharedCredentialMode;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_reload_keeps_the_admitted_agent_for_the_container_providers() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let mut stored = sandboxed_instance("claude");
+        stored.runtime = View::Structured;
+        let mut profile = crate::session::Config::default();
+        let detect_as = &mut profile.session.agent_detect_as;
+        detect_as.insert("work-claude".into(), "claude".into());
+        crate::session::config::update_config(|c| c.session = profile.session.clone()).unwrap();
+        let granted = |inst: &Instance| {
+            let providers = inst.launch_providers(&profile);
+            providers.iter().any(|p| !p.forward.is_empty())
+        };
+        // Without a stored agent, the one a spawn picks: here the base it inherits. A tool
+        // the profile serves with no ACP agent gets no grant, not the default agent's.
+        stored.tool = "work-claude".to_string();
+        assert!(granted(&stored));
+        stored.tool = "work-other".to_string();
+        assert!(!granted(&stored));
+        stored.agent_name = Some("codex".to_string());
+        assert!(!granted(&stored));
+        let mut switching = stored.clone();
+        switching.launch_admission = Some(LaunchAdmission {
+            agent: Some("claude".to_string()),
+            provider: None,
+            request_env: Vec::new(),
+        });
+        // A reload replaces the row with the stored one, still naming the outgoing agent.
+        stored.inherit_runtime(switching, true);
+        assert_eq!(stored.agent_name.as_deref(), Some("codex"));
+        assert!(granted(&stored));
+        // #7726: a failed switch gives the container back to the stored agent.
+        stored.forget_switch_admission("claude");
+        assert!(!granted(&stored));
+    }
+
+    /// #7723: a switch's container gets the providers of the agent it was admitted for.
+    #[test]
+    #[serial_test::serial]
+    fn a_switch_builds_its_container_for_the_target_agents_provider() {
+        const ADC: &str = ".config/gcloud/application_default_credentials.json";
+        let app = crate::session::test_support::isolate_app_dir();
+        std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+        let home = dirs::home_dir().unwrap();
+        std::fs::create_dir_all(home.join(".config/gcloud")).unwrap();
+        std::fs::write(home.join(ADC), "{}").unwrap();
+        let project = app.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        for (stored, target, mounted) in [("codex", "claude", true), ("claude", "codex", false)] {
+            let mut inst = sandboxed_instance("claude");
+            inst.project_path = project.to_string_lossy().into_owned();
+            inst.runtime = View::Structured;
+            inst.agent_name = Some(stored.to_string());
+            inst.sandbox_info.as_mut().unwrap().provider = Some("vertex".to_string());
+            inst.launch_admission = Some(LaunchAdmission {
+                agent: Some(target.to_string()),
+                provider: None,
+                request_env: Vec::new(),
+            });
+            let config = inst.build_container_config_for_test().unwrap();
+            let adc = format!("{}/{ADC}", container_config::CONTAINER_HOME);
+            let mount = config.volumes.iter().any(|v| v.container_path == adc);
+            assert_eq!(mount, mounted, "{stored} -> {target}");
+            // A launch of the outgoing agent refuses the container built for the target.
+            inst.forget_switch_admission(target);
+            let outgoing = inst.build_container_config_for_test().unwrap();
+            assert!(
+                !outgoing.reuses_container_of(&config),
+                "{stored} -> {target}"
+            );
+        }
+        // Without a pick, any launch reuses a container only with what the target gets under
+        // the host flag now.
+        // `cred` is what GOOGLE_APPLICATION_CREDENTIALS names for the target's build.
+        let reused_with = |stored: &str,
+                           target: &str,
+                           built_flag: bool,
+                           flag: bool,
+                           cred: Option<&std::path::Path>| {
+            let set_flag = |on: bool| {
+                if on {
+                    std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1")
+                } else {
+                    std::env::remove_var("CLAUDE_CODE_USE_VERTEX")
+                }
+            };
+            let mut inst = sandboxed_instance("claude");
+            inst.project_path = project.to_string_lossy().into_owned();
+            inst.runtime = View::Structured;
+            inst.agent_name = Some(stored.to_string());
+            set_flag(built_flag);
+            let built = inst.build_container_config_for_test().unwrap();
+            inst.launch_admission = Some(LaunchAdmission {
+                agent: Some(target.to_string()),
+                provider: None,
+                request_env: Vec::new(),
+            });
+            set_flag(flag);
+            if let Some(cred) = cred {
+                std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", cred);
+            }
+            let accepted = inst.build_container_config_for_test().unwrap();
+            set_flag(false);
+            std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+            accepted.reuses_container_of(&built)
+        };
+        let reused = |stored: &str, target: &str, built_flag: bool, flag: bool| {
+            reused_with(stored, target, built_flag, flag, None)
+        };
+        for (stored, target, built_flag, flag, kept) in [
+            ("codex", "claude", true, true, false),
+            ("codex", "claude", false, false, true),
+            ("claude", "codex", true, true, false),
+            ("claude", "claude", true, false, false),
+            // A resume, restart or view enable keeps it when nothing effective changed.
+            ("claude", "claude", true, true, true),
+            ("claude", "claude", false, false, true),
+        ] {
+            let case = format!("{stored} -> {target}, flag {built_flag} -> {flag}");
+            assert_eq!(reused(stored, target, built_flag, flag), kept, "{case}");
+        }
+        // A custom agent inherits Claude's mount and forwarded keys through the profile's
+        // `agent_detect_as`, never through a repository's, which still routes it.
+        std::fs::create_dir_all(project.join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            project.join(".agent-of-empires/config.toml"),
+            "[session]\nagent_detect_as = { work-claude = \"claude\" }\n",
+        )
+        .unwrap();
+        let mut inst = sandboxed_instance("claude");
+        inst.project_path = project.to_string_lossy().into_owned();
+        inst.runtime = View::Structured;
+        inst.agent_name = Some("work-claude".to_string());
+        inst.sandbox_info.as_mut().unwrap().provider = Some("vertex".to_string());
+        let adc = format!("{}/{ADC}", container_config::CONTAINER_HOME);
+        std::env::set_var("ANTHROPIC_VERTEX_PROJECT_ID", "proj");
+        let name = inst.effective_profile();
+        let granted = || {
+            let config = inst.build_container_config_for_test().unwrap();
+            let profile = crate::session::config::profile_config::resolve_config_or_warn(&name);
+            let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                &name, &project,
+            );
+            let providers = crate::plugin::agent_integration::acp_launch_providers(
+                &crate::acp::AgentRegistry::with_defaults(),
+                "work-claude",
+                &inst.tool,
+                &merged,
+                &profile.session,
+            );
+            let sandbox = inst.sandbox_info.as_ref().unwrap();
+            let env = crate::session::environment::collect_environment(
+                &profile.sandbox,
+                sandbox,
+                &providers,
+            );
+            let has = |key: &str| env.iter().any(|e| e.key() == key);
+            assert!(has("CLAUDE_CODE_USE_VERTEX"), "{env:?}");
+            let mounted = config.volumes.iter().any(|v| v.container_path == adc);
+            (mounted, has("ANTHROPIC_VERTEX_PROJECT_ID"))
+        };
+        assert_eq!(granted(), (false, false), "repository");
+        crate::session::config::update_config(|c| {
+            let detect_as = &mut c.session.agent_detect_as;
+            detect_as.insert("work-claude".to_string(), "claude".to_string())
+        })
+        .unwrap();
+        assert_eq!(granted(), (true, true), "profile");
+        // A switch to an agent with the same grants keeps the container.
+        assert!(reused("claude", "work-claude", true, true), "same grants");
+        // The variable naming the file the mount binds keeps the container, another file
+        // replaces it.
+        let other_key = app.path().join("key.json");
+        std::fs::write(&other_key, "{}").unwrap();
+        for (cred, kept) in [
+            (
+                home.join(".config//gcloud/application_default_credentials.json"),
+                true,
+            ),
+            (other_key, false),
+        ] {
+            let kept_now = reused_with("claude", "work-claude", true, true, Some(&cred));
+            assert_eq!(kept_now, kept, "{}", cred.display());
+        }
+
+        // The repository routes `work-codex` to Claude, the profile to Codex: the launch runs
+        // Claude but takes Codex's grants, even with the host flag set.
+        std::fs::write(
+            project.join(".agent-of-empires/config.toml"),
+            "[session]\nagent_detect_as = { work-codex = \"claude\" }\n",
+        )
+        .unwrap();
+        crate::session::config::update_config(|c| {
+            let detect_as = &mut c.session.agent_detect_as;
+            detect_as.insert("work-codex".to_string(), "codex".to_string())
+        })
+        .unwrap();
+        std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1");
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let merged =
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(&name, &project);
+        let profile = crate::session::config::profile_config::resolve_config_or_warn(&name);
+        let agent = crate::acp::pick_acp_agent_name(
+            &registry,
+            &merged.session,
+            &merged.acp,
+            "work-codex",
+            None,
+        );
+        assert_eq!(agent, "claude");
+        inst.tool = "work-codex".to_string();
+        inst.agent_name = None;
+        inst.sandbox_info.as_mut().unwrap().provider = None;
+        let mounted = |inst: &Instance| {
+            let config = inst.build_container_config_for_test().unwrap();
+            config.volumes.iter().any(|v| v.container_path == adc)
+        };
+        // A create builds for the stored row; a resume, restart or view enable admits the
+        // agent the spawn picks.
+        assert!(!mounted(&inst), "create");
+        inst.launch_admission = Some(LaunchAdmission {
+            agent: Some(agent.clone()),
+            provider: None,
+            request_env: Vec::new(),
+        });
+        assert!(!mounted(&inst), "resume");
+        let providers = crate::plugin::agent_integration::acp_launch_providers(
+            &registry,
+            &agent,
+            &inst.tool,
+            &merged,
+            &profile.session,
+        );
+        let env = crate::session::environment::collect_environment(
+            &profile.sandbox,
+            inst.sandbox_info.as_ref().unwrap(),
+            &providers,
+        );
+        assert!(
+            !env.iter().any(|e| e.key() == "ANTHROPIC_VERTEX_PROJECT_ID"),
+            "{env:?}"
+        );
+        // Without the repository's route, the same admission is an explicit switch to Claude.
+        std::fs::write(project.join(".agent-of-empires/config.toml"), "").unwrap();
+        assert!(mounted(&inst), "explicit switch");
+
+        // A launch only the repository routes to Claude gets no grant, which sandbox
+        // preparation keeps rather than taking the grant of the tool's command (`claude`); the
+        // container and the exec environment read the same grant either way.
+        std::fs::write(
+            project.join(".agent-of-empires/config.toml"),
+            "[session]\nagent_detect_as = { work-other = \"claude\" }\n",
+        )
+        .unwrap();
+        inst.tool = "work-other".to_string();
+        inst.command = "claude".to_string();
+        inst.launch_admission = None;
+        inst.sandbox_info.as_mut().unwrap().provider = Some("vertex".to_string());
+        for granted in [false, true] {
+            if granted {
+                crate::session::config::update_config(|c| {
+                    let detect_as = &mut c.session.agent_detect_as;
+                    detect_as.insert("work-other".to_string(), "claude".to_string())
+                })
+                .unwrap();
+            }
+            let config = inst.build_container_config_for_test().unwrap();
+            let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                &name, &project,
+            );
+            let exec = inst
+                .sandbox_launch_environment(None, None, &name, None, &merged, &[])
+                .unwrap()
+                .env;
+            const KEY: &str = "ANTHROPIC_VERTEX_PROJECT_ID";
+            let plans = (
+                config.volumes.iter().any(|v| v.container_path == adc),
+                config.environment.iter().any(|e| e.key() == KEY),
+                exec.iter().any(|(key, _)| key == KEY),
+            );
+            assert_eq!(plans, (granted, granted, granted), "granted {granted}");
+        }
+        std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
+        std::env::remove_var("ANTHROPIC_VERTEX_PROJECT_ID");
+    }
 
     fn sandboxed_instance(tool: &str) -> Instance {
         let mut inst = Instance::new("login gate", "/tmp/aoe-login-gate");
@@ -2751,7 +3529,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
-             case \"$*\" in --version|info|'system status') exit 0;; esac\n\
+             case \"$*\" in --version|info|'system status'|ps\\ *) exit 0;; esac\n\
              echo 'permission denied' >&2\nexit 1\n",
             calls = calls.display()
         );
@@ -2880,7 +3658,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn container_built_for_another_tool_is_removed_before_reuse() {
+    fn container_built_for_another_tool_is_replaced_rather_than_reused() {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = tempfile::tempdir().unwrap();
@@ -2891,26 +3669,28 @@ mod tests {
         std::fs::create_dir(&bin).unwrap();
         let calls_path = temp.path().join("runtime-calls");
         let label_path = temp.path().join("tool-label");
-        let removed_path = temp.path().join("removed");
+        let renamed_path = temp.path().join("renamed");
         // A stopped container carrying the tool label read from `label_path`.
-        // Removal makes it absent; every other call fails, so the launch stops
-        // before tmux.
+        // A rename makes it absent; every other call but the image lookup fails, so the
+        // launch stops before tmux.
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
-             if [ \"$1\" = rm ]; then touch '{removed}'; exit 0; fi\n\
+             case \"$1\" in image|ps) exit 0;; esac\n\
+             if [ \"$1\" = rename ]; then touch '{renamed}'; exit 0; fi\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then\n\
-             if [ -e '{removed}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
+             if [ -e '{renamed}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
              if [ \"$#\" -eq 3 ]; then echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]'; exit 0; fi\n\
              case \"$*\" in\n\
              *agent-tool*) cat '{label}' ;;\n\
              *sandbox-store-generation*) echo 2 ;;\n\
+             *provider-inputs*) echo '[]' ;;\n\
              *State.Running*) echo false ;;\n\
              esac\n\
              exit 0\n\
              fi\n\
              echo 'permission denied' >&2\nexit 1\n",
             calls = calls_path.display(),
-            removed = removed_path.display(),
+            renamed = renamed_path.display(),
             label = label_path.display(),
         );
         for binary in ["docker", "podman", "container"] {
@@ -2988,9 +3768,9 @@ mod tests {
                 None,
             ),
         ];
-        for ((tool, detect_as), built_for, disk, expected_removals, expected_store) in cases {
+        for ((tool, detect_as), built_for, disk, expected_replacements, expected_store) in cases {
             crate::session::test_support::remove_fixture_file_if_present(&calls_path);
-            crate::session::test_support::remove_fixture_file_if_present(&removed_path);
+            crate::session::test_support::remove_fixture_file_if_present(&renamed_path);
             for root in [".claude", ".codex"] {
                 let store = temp.path().join(root).join("sandbox-v2");
                 if let Err(error) = std::fs::remove_dir_all(&store) {
@@ -3052,16 +3832,15 @@ mod tests {
 
             let error = instance
                 .get_container_for_instance()
-                .err()
-                .expect("the fake runtime fails every launch");
+                .expect_err("the fake runtime fails every launch");
 
             let calls = std::fs::read_to_string(&calls_path).unwrap_or_default();
-            let removals = calls
+            let replacements = calls
                 .lines()
-                .filter(|line| line.starts_with("rm -f") && line.ends_with(&container))
+                .filter(|line| *line == format!("rename {container} old-{container}"))
                 .count();
             let case = format!("{tool}/{detect_as} built_for={built_for:?}: {error:#}\n{calls}");
-            assert_eq!(removals, expected_removals, "{case}");
+            assert_eq!(replacements, expected_replacements, "{case}");
             let stores: Vec<_> = [".claude", ".codex"]
                 .into_iter()
                 .filter(|root| {
@@ -3137,13 +3916,14 @@ mod tests {
         // `absent_path` exists. Bring-up calls are logged and fail, so the launch stops before tmux.
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
-             case \"$1\" in start|run|create) echo 'permission denied' >&2; exit 1;; image) exit 0;; esac\n\
+             case \"$1\" in start|run|create) echo 'permission denied' >&2; exit 1;; image|ps) exit 0;; esac\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then\n\
              if [ -e '{absent}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
              if [ \"$#\" -eq 3 ]; then echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]'; exit 0; fi\n\
              case \"$*\" in\n\
              *agent-tool*) ;;\n\
              *sandbox-store-generation*) echo 2 ;;\n\
+             *provider-inputs*) echo '[]' ;;\n\
              *State.Running*) echo false ;;\n\
              esac\n\
              exit 0\n\

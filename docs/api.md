@@ -1100,6 +1100,41 @@ A featured agent declared in `provides_agents` whose plugin is not installed
 gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
 must not select it. A create naming such an agent returns `400` with
 `aoe-error-code: agent_unavailable` and the install hint in its message.
+A row's `providers` lists the `id`, `label` and optional `description` of each
+LLM provider the agent declares. Every row resolves them for the ACP agent a
+structured create of it runs, from the `path` project's repository config over
+the profile's, as that session's row and a switch in that project do, and from
+the profile's alone without a `path`. A structured session row's
+`acp_providers` lists the same fields for its own agent and project, which are
+the ids `POST /api/sessions/{id}/acp/switch-provider` accepts (`400 unknown_provider`); it refuses an agent that
+declares none (`409 provider_switch_unsupported`). Its response carries
+`provider`, `model_cleared`, `status` and `context_reset`. `model_cleared` is
+`true` when the switch reset a model the session had chosen; the adapter's
+configured default or a model pin can still decide the next one. `context_reset` is `true` when
+the agent opened a fresh conversation on the new provider; the transcript then shows a
+context reset. This boolean describes startup only. When the new provider refuses to load
+the conversation, the request fails with `start_failed`, the session keeps its previous
+provider and the recorded outcome is `refused`. A plugin row's `acp_names`
+lists the ACP agent id and aliases its structured sessions run under, which
+share its `providers`.
+
+Callers can supply a UUID `switch_id`. An authorized repeat with the same Session,
+id and provider reads the recorded operation instead of switching again; a
+conflicting id returns `409`. The optional `outcome` records the later result.
+Read it from `GET /api/sessions/{id}/acp/provider-switches/{switch_id}`, or use
+`latest` in place of the id for the most recent operation. An unknown id returns
+`404`, not proof that the switch never ran.
+
+The structured WebSocket sends `provider_switch_outcome` snapshots independently
+of the transcript. For a single operation, connect with `provider_switch=<uuid>&outcome_only=1`.
+Snapshots carry a per-operation `revision`. A `pending` outcome stays unresolved
+until a real prompt confirms conversation access, the adapter refuses the
+conversation (`refused`), the context is reset (Start fresh or `/clear`), or the
+operation is interrupted or superseded. `refused` is terminal; `committed` says
+whether the session stayed on the new provider. In the outcome, `context_reset` is
+`null` when continuity is unconfirmed or refused, `false` when validated and `true` on reset.
+See [Switching provider](structured-view.md#switching-provider) for what
+validation proves.
 
 An agent whose adapter a plugin declares has no `acp_install_command`: aoe
 installs that adapter itself, as it does the ones it pins, so a global copy

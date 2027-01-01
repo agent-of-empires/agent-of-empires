@@ -270,7 +270,13 @@ mod tests {
     #[test]
     fn handoff_returns_unassigned_prompts_in_order_once() {
         let tracker = PreAssignment::new(false);
-        let first = tracker.register(input("one"));
+        let origin = crate::acp::provider_switch::PromptValidationOrigin {
+            seq: 42,
+            kind: crate::acp::provider_switch::PromptValidationKind::User,
+        };
+        let mut prompt = input("one");
+        prompt.validation_origin = Some(origin);
+        let first = tracker.register(prompt);
         let second = tracker.register(input("two"));
         let dropped = tracker.register(input("dropped"));
         tracker.unregister(dropped.token);
@@ -278,6 +284,7 @@ mod tests {
         let (taken, assigned) = tracker.take_for_handoff();
         assert!(!assigned);
         assert_eq!(taken.iter().map(text).collect::<Vec<_>>(), ["one", "two"]);
+        assert_eq!(taken[0].validation_origin, Some(origin));
         assert!(tracker.is_handed_off(first.token));
         assert!(tracker.is_handed_off(second.token));
         assert!(!tracker.is_handed_off(dropped.token));

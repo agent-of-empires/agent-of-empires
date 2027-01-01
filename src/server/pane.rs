@@ -597,7 +597,15 @@ pub(super) async fn stop_native_auxiliary(
         } else {
             None
         };
-        if tool_only {
+        // The locks held here already exclude every launch. A new generation would supersede an
+        // agent or provider switch, which has given them up while its new agent starts.
+        let switching = worker_state.acp_supervisor.is_switching(&instance.id);
+        if switching {
+            instance.next_available_lifecycle_generation(
+                crate::session::Instance::LIFECYCLE_RESERVATION_TTL,
+                crate::time::Timestamp::now(),
+            )?;
+        } else if tool_only {
             instance.advance_auxiliary_generation_in(&native)?;
         } else {
             instance.acquire_lifecycle_reservation(&native, LifecycleOperation::Stop, None)?;
@@ -675,7 +683,7 @@ pub(super) async fn stop_native_auxiliary(
             Ok(())
         })();
         let panes = crate::tmux::batch_pane_metadata();
-        if !tool_only {
+        if !tool_only && !switching {
             instance.release_lifecycle_reservation(&native, LifecycleOperation::Stop)?;
         }
         let mut all_absent = true;
@@ -866,6 +874,15 @@ pub(crate) async fn respawn_container_if_dead(
     })
 }
 
+/// Refuses a new shell in a container that an agent or provider switch may still take back.
+/// Its reservation would also supersede the switch.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "The sandbox terminal did not open, because a switch of this session's agent or provider is \
+     not finished. Wait for the switch to end, then open the terminal again."
+)]
+pub(crate) struct ShellDuringSwitch;
+
 pub(crate) async fn ensure_native_container_terminal(
     state: &Arc<AppState>,
     id: &str,
@@ -891,6 +908,11 @@ pub(crate) async fn ensure_native_container_terminal(
             let instance = handle.block_on(lock.lock_owned());
             (instance, namespace)
         };
+        let refuse_during_switch = || -> anyhow::Result<()> {
+            let switching = worker_state.acp_supervisor.is_switching(&worker_id);
+            anyhow::ensure!(!switching, ShellDuringSwitch);
+            Ok(())
+        };
         let mut scope = Some(acquire_scope());
         let mut instance = handle
             .block_on(worker_state.instances.read())
@@ -910,7 +932,7 @@ pub(crate) async fn ensure_native_container_terminal(
             size,
             &native,
             only_if_running,
-            |row| {
+            |row, starts| {
                 anyhow::ensure!(
                     selection.is_none_or(|(profile, created, generation)| {
                         row.source_profile == profile
@@ -919,6 +941,9 @@ pub(crate) async fn ensure_native_container_terminal(
                     }),
                     crate::session::LifecycleReservationError::Superseded
                 );
+                if starts {
+                    refuse_during_switch()?;
+                }
                 Ok(())
             },
             // The namespace and instance guards are given up around the hook and taken back
@@ -933,6 +958,8 @@ pub(crate) async fn ensure_native_container_terminal(
                 |scope, _| {
                     if scope.is_none() {
                         **scope = Some(acquire_scope());
+                        // A switch may have begun while the guards were out.
+                        refuse_during_switch()?;
                     }
                     Ok(())
                 },

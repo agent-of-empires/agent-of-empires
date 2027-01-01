@@ -734,6 +734,7 @@ impl Session {
                                             permit.send(Event::Stopped {
                                                 reason: "agent_unresponsive".into(),
                                                 initiator: None,
+                                                prompt_response: None,
                                             });
                                             shared.prompt_in_flight.store(false, Ordering::Release);
                                             shared.local_prompt_settled.notify_waiters();
@@ -953,6 +954,7 @@ impl Session {
                             Event::Stopped {
                                 reason: "cancelled".into(),
                                 initiator: None,
+                                prompt_response: None,
                             },
                             true,
                         )
@@ -1191,6 +1193,7 @@ impl Session {
                         Event::Stopped {
                             reason: "rate_limited".into(),
                             initiator: None,
+                            prompt_response: None,
                         },
                     ],
                 )
@@ -1216,6 +1219,7 @@ impl Session {
                 [Event::Stopped {
                     reason: reason.into(),
                     initiator: None,
+                    prompt_response: None,
                 }],
             )
             .await
@@ -1840,6 +1844,10 @@ impl Session {
                                     &shared.connection_state,
                                     || {
                                         self.acp_session_id = response.session_id.clone();
+                                        shared
+                                            .state
+                                            .loaded_from_storage
+                                            .store(false, Ordering::Relaxed);
                                         self.channels = SessionChannels::new(
                                             response.modes.as_ref(),
                                             response.config_options.as_deref(),
@@ -1924,6 +1932,7 @@ impl Session {
                                     Event::Stopped {
                                         reason: "session_reset".into(),
                                         initiator: None,
+                                        prompt_response: None,
                                     },
                                     false,
                                 )
@@ -1977,6 +1986,7 @@ impl Session {
                     Event::Stopped {
                         reason: "session_reset_failed".into(),
                         initiator: None,
+                        prompt_response: None,
                     },
                     false,
                 )

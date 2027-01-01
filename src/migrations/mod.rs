@@ -106,6 +106,7 @@ mod v091_mcp_drift_stores;
 mod v092_reconcile_acp;
 mod v093_instance_runtime;
 mod v094_handoff_native_history;
+mod v095_provider_switch_outcomes;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -140,7 +141,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 94;
+const CURRENT_VERSION: u32 = 95;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -437,6 +438,11 @@ const MIGRATIONS: &[Migration] = &[
         "handoff_native_history",
         v094_handoff_native_history::run,
     ),
+    (
+        95,
+        "provider_switch_outcomes",
+        v095_provider_switch_outcomes::run,
+    ),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -604,6 +610,12 @@ fn run_migrations_inner(
     }
     debug!(target: "aoe_core::migrations::version", "Current schema version: {}", current);
     if current < CURRENT_VERSION {
+        // A provider-switch preview stamped 94 without running the shipped handoff migration.
+        // Check the state we entered with, not the marker after running the shipped v094.
+        if current == 94 {
+            v095_provider_switch_outcomes::check_v094_handoff_history()
+                .context("cannot verify terminal handoff history at schema version 94")?;
+        }
         let pending: Vec<&Migration> = MIGRATIONS
             .iter()
             .filter(|(version, ..)| *version > current)
@@ -785,7 +797,11 @@ mod tests {
     fn test_migrations_are_sequential() {
         let mut prev = 0;
         for (version, ..) in MIGRATIONS {
-            assert!(*version > prev, "Migration {version} should be > {prev}");
+            assert_eq!(
+                *version,
+                prev + 1,
+                "Gap or duplicate after migration {prev}"
+            );
             prev = *version;
         }
         assert_eq!(prev, CURRENT_VERSION);

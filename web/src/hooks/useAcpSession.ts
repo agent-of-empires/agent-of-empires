@@ -983,10 +983,14 @@ export function useAcpSession(
     if (!waiting?.size) return visible;
     return visible.map((q) => (waiting.has(q.id) ? { ...q, waiting: true } : q));
   }, [sessionId, queueClear, state.queuedPrompts]);
-  const visibleState = useMemo(
-    () => (visibleQueue === state.queuedPrompts ? state : { ...state, queuedPrompts: visibleQueue }),
-    [visibleQueue, state],
-  );
+  const visibleState = useMemo(() => {
+    // During a session change the previous view can paint once before hydration.
+    const outcome = state.providerSwitchOutcome;
+    if (outcome && outcome.session_id !== sessionId) {
+      return { ...state, queuedPrompts: visibleQueue, providerSwitchOutcome: null, providerSwitchUnavailable: null };
+    }
+    return visibleQueue === state.queuedPrompts ? state : { ...state, queuedPrompts: visibleQueue };
+  }, [sessionId, visibleQueue, state]);
   const [queueRefresh, refreshQueue] = useReducer((revision: number) => revision + 1, 0);
   const archivedAtRef = useLatestRef(archivedAt);
   const snoozedUntilRef = useLatestRef(snoozedUntil);
@@ -1817,6 +1821,7 @@ export function useAcpSession(
   );
 
   return {
+    // The outcome is a display-only daemon projection in state, not a send/stop guard.
     state: visibleState,
     queueClearState,
     ...connection,

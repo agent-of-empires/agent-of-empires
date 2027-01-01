@@ -126,10 +126,16 @@ function toPersistedState(state: AcpState, durable: (id: string) => boolean): Ac
     state.interactionError ||
     state.unresolvedRemovals.length > 0 ||
     state.restartFailedStart ||
-    state.retriedError !== null
+    state.retriedError !== null ||
+    state.providerSwitchOutcome != null ||
+    state.retiredProviderSwitchIds != null ||
+    state.providerSwitchUnavailable != null
       ? {
           ...state,
           optimisticRows: [],
+          providerSwitchOutcome: null,
+          retiredProviderSwitchIds: undefined,
+          providerSwitchUnavailable: null,
           inflightPromptIds: [],
           restartInFlight: false,
           restartFailure: null,

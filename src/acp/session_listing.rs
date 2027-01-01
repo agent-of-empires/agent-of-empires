@@ -151,6 +151,7 @@ async fn list_from_row(
         additional_dirs: Vec::new(),
         provider_env: Vec::new(),
         provider_routing: Vec::new(),
+        agent_providers: Vec::new(),
         mcp_credentials: Default::default(),
         host_environment,
         default_effort: None,

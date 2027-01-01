@@ -594,12 +594,15 @@ pub struct SwitchAgentResponse {
 /// `POST /api/sessions/{id}/acp/switch-provider` body.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SwitchProviderRequest {
-    /// One of `crate::session::environment::AGENT_PROVIDERS`.
+    /// The id of a provider the session's agent declares.
     pub provider: String,
+    /// Client-minted operation id, retained across submission uncertainty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_id: Option<String>,
 }
 
 /// `POST /api/sessions/{id}/acp/switch-provider` response.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwitchProviderResponse {
     pub session_id: String,
     pub provider: String,
@@ -607,11 +610,36 @@ pub struct SwitchProviderResponse {
     /// new provider's default, because model ids are provider-specific.
     pub model_cleared: bool,
     pub status: String,
+    /// Whether the agent opened a fresh conversation on the new provider, because its adapter
+    /// cannot load the session's one or the load failed. The transcript shows it as a context
+    /// reset.
+    #[serde(default)]
+    pub context_reset: bool,
+    /// Independent durable confirmation; absent on older Daemons. The legacy boolean above
+    /// is only a startup snapshot, not proof that the loaded conversation remains usable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<crate::acp::provider_switch::ProviderSwitchOutcome>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_provider_switch_fields_do_not_claim_confirmation() {
+        let response: SwitchProviderResponse = serde_json::from_value(serde_json::json!({
+            "session_id": "s", "provider": "vertex", "model_cleared": false,
+            "status": "running", "context_reset": false,
+        }))
+        .unwrap();
+        assert!(response.outcome.is_none());
+        assert!(!response.context_reset);
+        let request: SwitchProviderRequest = serde_json::from_value(serde_json::json!({
+            "provider": "vertex",
+        }))
+        .unwrap();
+        assert!(request.switch_id.is_none());
+    }
 
     #[test]
     fn broadcast_frame_strips_transcript_paths() {

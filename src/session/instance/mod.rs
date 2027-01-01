@@ -107,8 +107,8 @@ pub use last_error::TmuxAbsence;
 pub use polling::PollerStart;
 pub use ready::{EnsureReadyError, EnsureReadyOutcome, SessionGone};
 pub use resume::{
-    LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused, PinnedLaunchExited,
-    ResumeAttemptPolicy, ResumeLaunchOptions,
+    LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused, OldContainer,
+    PinnedLaunchExited, ResumeAttemptPolicy, ResumeLaunchOptions,
 };
 pub use resume::{LaunchIndeterminateCause, ManagedResumeCause};
 pub use sid_persist::{
@@ -690,6 +690,15 @@ pub struct LaunchDeclaration {
     pub command: String,
 }
 
+/// See [`Instance::unsettled_container`].
+#[derive(Debug, Clone)]
+pub(crate) struct UnsettledContainer {
+    container: crate::containers::DockerContainer,
+    /// Whether this launch created it, so nothing but the launch has used it.
+    created: bool,
+    generation: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -1039,6 +1048,13 @@ pub struct Instance {
     /// Target of the last container this row built or adopted; absent on older rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_pin: Option<SandboxPin>,
+    /// The agent or provider switch whose container is not saved yet, written before that
+    /// container is created with this as its label. Without a container that carries it, it
+    /// means nothing. Additive: absent in older rows, no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsaved_container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_sandbox_switch: Option<Box<crate::acp::establishment::StagedSandboxSwitch>>,
     /// Filesystem generation used by this container's private agent stores.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub sandbox_store_generation: u8,
@@ -1148,6 +1164,11 @@ pub struct Instance {
     #[serde(skip)]
     pub launch_created_pane: bool,
 
+    /// Runtime-only, launch-scoped: the container this launch runs in, while the one it replaced
+    /// is kept until the launch has its pane.
+    #[serde(skip)]
+    pub(crate) unsettled_container: Option<Box<UnsettledContainer>>,
+
     /// Runtime-only: the child sid that settled a pending fork before the
     /// launch capture ran, so the resume policy does not drop it.
     #[serde(skip)]
@@ -1224,9 +1245,8 @@ pub struct Instance {
     /// Accepted model ids depend on the agent and its adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_model: Option<String>,
-    /// LLM backend this session is pinned to, one of
-    /// `session::environment::AGENT_PROVIDERS`. `None` lets the host
-    /// environment decide.
+    /// LLM backend this session is pinned to, a provider id its agent
+    /// declares. `None` lets the host environment decide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_provider: Option<String>,
     /// Reasoning effort ("thought level") this session was explicitly pinned

@@ -2,7 +2,7 @@
 
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { useAgentDisplayNames } from "./agentDisplayName";
+import { refreshAgents, useAgentDisplayNames } from "./agentDisplayName";
 import { reportError } from "./logger";
 
 vi.mock("./logger", () => ({ reportError: vi.fn() }));
@@ -28,5 +28,15 @@ it("reports a failed agent-name load and retries on reconnect", async () => {
   act(() => {
     window.dispatchEvent(new Event("online"));
   });
+  await waitFor(() => expect(result.current("claude")).toBe("Claude Code"));
+});
+
+it("replaces the names a completed load fetched", async () => {
+  const claude = (display_name: string) => Response.json([{ name: "claude", display_name }]);
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(claude("Claude")).mockResolvedValueOnce(claude("Claude Code")));
+  act(() => refreshAgents());
+  const { result } = renderHook(useAgentDisplayNames);
+  await waitFor(() => expect(result.current("claude")).toBe("Claude"));
+  act(() => refreshAgents());
   await waitFor(() => expect(result.current("claude")).toBe("Claude Code"));
 });

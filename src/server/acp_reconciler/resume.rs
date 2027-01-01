@@ -163,6 +163,21 @@ enum AdoptDecision {
     /// Build-stale worker: observe any work missed while detached, then drain it (#1754).
     AdoptStaleForDrain,
     ReplaceIncompatibleRunner,
+    /// The Daemon ended before it saved the switch that started this runner: the session goes
+    /// back to what its row names.
+    EndUnsavedSwitch,
+}
+
+/// Applies only after protocol and retained-process admission have succeeded.
+fn admit_current_runner(build_current: bool, unsaved_switch: bool) -> AdoptDecision {
+    if unsaved_switch {
+        AdoptDecision::EndUnsavedSwitch
+    } else if build_current {
+        AdoptDecision::Attach
+    } else {
+        // A complete journal can miss work started while detached.
+        AdoptDecision::AdoptStaleForDrain
+    }
 }
 
 /// Run only after admission proved absence or the exact predecessor was retired.
@@ -341,6 +356,15 @@ async fn legacy_idle_frontier(
 }
 
 pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -> ResumeOutcome {
+    if state
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|row| row.id == target.id && super::sandbox_switch::blocks_resume(row))
+    {
+        return ResumeOutcome::AdmissionDeferred;
+    }
     if target.selection == ResumeSelection::ExplicitRetry {
         return ResumeOutcome::NeedsConversationChoice;
     }
@@ -398,6 +422,18 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
             return ResumeOutcome::Retry;
         }
     };
+    let row = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id)
+        .map(|row| {
+            (
+                worker_registry::SwitchedFrom::of(row),
+                row.unissued_acp_switch().is_some(),
+            )
+        });
     let decision = match &record {
         _ if legacy.is_some() => AdoptDecision::ReplaceIncompatibleRunner,
         Some(record) if worker_registry::retained_process_may_be_alive(record) => {
@@ -410,13 +446,11 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                     None,
                 );
             }
-            if worker_registry::is_build_current(record) {
-                AdoptDecision::Attach
-            } else {
-                // Even a complete journal can miss work started while detached.
-                // Attach and replay before deciding whether the stale build can retire.
-                AdoptDecision::AdoptStaleForDrain
-            }
+            let unsaved = record.switched_from.as_ref().is_some_and(|from| {
+                row.as_ref()
+                    .is_some_and(|(current, unissued)| from == current || *unissued)
+            });
+            admit_current_runner(worker_registry::is_build_current(record), unsaved)
         }
         _ => AdoptDecision::FreshSpawn,
     };
@@ -429,7 +463,12 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
     };
     let predecessor = record
         .as_ref()
-        .filter(|_| decision == AdoptDecision::ReplaceIncompatibleRunner)
+        .filter(|_| {
+            matches!(
+                decision,
+                AdoptDecision::ReplaceIncompatibleRunner | AdoptDecision::EndUnsavedSwitch
+            )
+        })
         .map(crate::acp::runner_lifecycle::RunnerIdentity::from_record);
     // Take the lease before launch preparation so a stop landing from here on is honored.
     let mut reservation = match admit(
@@ -607,6 +646,21 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
                     };
                 }
             }
+            AdoptDecision::EndUnsavedSwitch => {
+                tracing::warn!(
+                    target: "acp.supervisor",
+                    session = %id,
+                    pid = record.pid,
+                    "a switch of agent or provider was cut off before it was saved; stopping its agent"
+                );
+                if let Err(error) = worker_registry::terminate_record_and_wait(record, ()).await {
+                    return if error.is::<worker_registry::RegistryBusy>() {
+                        ResumeOutcome::RegistryBusy
+                    } else {
+                        ResumeOutcome::Retry
+                    };
+                }
+            }
             // Admission and exact retirement still have to prove the route is absent.
             AdoptDecision::FreshSpawn => {
                 if let Err(error) = worker_registry::terminate_record_and_wait(record, ()).await {
@@ -765,6 +819,7 @@ async fn build_spawn_request(
             return Err(PrepFailure::Raced);
         };
         if inst.terminal_handoff.is_some()
+            || super::sandbox_switch::blocks_resume(inst)
             || !inst.launch_is_finalized()
             || inst.lifecycle_generation != target.lifecycle_generation
             || inst.source_profile != target.source_profile
@@ -824,13 +879,15 @@ async fn build_spawn_request(
     .await
     .map_err(|_| PrepFailure::Raced)?;
     let account = super::launch_account(&instance);
-    let (sandbox_info, _exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
+    let ensured = crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
         native.clone(),
         instance,
         exclusion,
+        Some(agent.clone()),
+        Vec::new(),
     )
-    .await
-    {
+    .await;
+    let (sandbox_info, _exclusion) = match ensured {
         Ok(info) => info,
         // A stop that won during preparation is a cancellation, whatever the preparation returned.
         Err(_) if cancelled.is_cancelled() => return Err(PrepFailure::Cancelled),
@@ -957,7 +1014,9 @@ async fn attach_retained_target(
             })
             .ok_or_else(|| SupervisorError::SpawnCancelled(target.id.clone()))?;
         let config_path = row.repo_config_path().to_path_buf();
-        row.sandbox_info.clone().map(|info| (info, config_path))
+        row.sandbox_info
+            .clone()
+            .map(|info| (info, config_path, row.tool.clone()))
     };
     // Attached workers resume their background tailers independently in
     // install_worker. Only an actual main turn owns a cached prompt completion.
@@ -1099,6 +1158,16 @@ pub(crate) async fn trigger_resume_observing(
     observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
     stop_refused: Option<tokio::sync::oneshot::Sender<SupervisorError>>,
 ) -> Result<ResumeTrigger, SupervisorError> {
+    if service
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|row| row.id == id && super::sandbox_switch::blocks_resume(row))
+    {
+        // Refuse before reserving a worker or consuming an explicit Stop.
+        return Err(SupervisorError::RegistryBusy);
+    }
     if service
         .instances
         .read()
@@ -1308,7 +1377,7 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_fixtures::test_state;
+    use super::super::test_fixtures::{structured_instance, test_state};
     use super::*;
     use std::time::Duration;
 
@@ -1325,6 +1394,7 @@ mod tests {
         let stopped = || crate::acp::Event::Stopped {
             reason: "end_turn".into(),
             initiator: None,
+            prompt_response: None,
         };
         let metadata = crate::acp::event_sender::EventMetadata::history();
         state
@@ -1921,6 +1991,93 @@ while True:
                 }).await.expect("wake settles the original orphan");
                 assert_eq!(live.state.acp_event_store.has_open_turn(&id).unwrap(), Known(false));
             })).await;
+        }
+    }
+
+    /// A Daemon that ended before it saved a switch leaves its runner behind. The next one must
+    /// not take that runner for the agent and provider the row still names.
+    /// An admitted, current-protocol predecessor may drain after a build upgrade. An unissued
+    /// switch of that predecessor must not be adopted as the restored route.
+    #[test]
+    fn adopt_decision_truth_table() {
+        use AdoptDecision::*;
+        for (build_current, unsaved, expected) in [
+            (true, false, Attach),
+            (false, false, AdoptStaleForDrain),
+            (true, true, EndUnsavedSwitch),
+            (false, true, EndUnsavedSwitch),
+        ] {
+            assert_eq!(admit_current_runner(build_current, unsaved), expected);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_drained_stale_host_worker_stays_when_a_sandbox_is_required() {
+        let id = "sess-stale-required";
+        let (_home, state, _project) = test_state(id);
+        state.acp_supervisor.mark_build_respawn_pending(id);
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        respawn_drained_stale_workers(&state).await;
+        assert_eq!(state.acp_supervisor.respawn_pending_ids(), [id]);
+
+        // Turned off after a current worker replaced the stale one: the mark goes, the worker stays.
+        let mut worker = crate::acp::supervisor::test_support::save_child_record(id);
+        crate::session::update_config(|config| config.sandbox.required = false).unwrap();
+        respawn_drained_stale_workers(&state).await;
+        assert!(state.acp_supervisor.respawn_pending_ids().is_empty());
+        assert!(worker.0.try_wait().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_runner_of_a_switch_that_was_not_saved_is_not_reattached() {
+        use super::super::test_fixtures::Tick;
+        use crate::acp::supervisor::test_support::HeldAttachRunner;
+        for (what, saved) in [
+            ("agent", false),
+            ("agent", true),
+            ("provider", false),
+            ("provider", true),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let project = tempfile::tempdir().unwrap();
+            let id = "reconciler-unsaved-switch";
+            let mut row = structured_instance(id, project.path().to_str().unwrap());
+            row.agent_name = Some("claude".into());
+            row.agent_provider = Some("vertex".into());
+            let mut runner = HeldAttachRunner::new(id, project.path(), 17, Some("default")).await;
+            runner.record.switched_from = Some(worker_registry::SwitchedFrom::of(&row));
+            runner.record.scope = worker_registry::ScopeOwnership::Unscoped;
+            worker_registry::save(&runner.record).unwrap();
+            match what {
+                _ if !saved => {}
+                "agent" => row.agent_name = Some("codex".into()),
+                _ => row.agent_provider = Some("api".into()),
+            }
+            crate::server::test_support::select_retained_for_test(&mut row);
+            let rows = vec![row];
+            crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+            let launcher = crate::server::test_support::succeeding_launcher();
+            let state =
+                crate::server::test_support::build_test_app_state_with_launcher(rows, launcher);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+            Tick::default().run(&state).await;
+
+            let running = state.acp_supervisor.running_identity(id);
+            let reattached = running.as_ref() == Some(&runner.identity);
+            assert_eq!(reattached, saved, "{what}, saved: {saved}");
+            assert!(
+                state.acp_supervisor.is_running(id).await,
+                "{what}, saved: {saved}"
+            );
+            assert_eq!(
+                worker_registry::is_record_executing(&runner.record),
+                saved,
+                "{what}, saved: {saved}"
+            );
+            state.acp_supervisor.detach_all().await;
         }
     }
 

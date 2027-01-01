@@ -2426,6 +2426,31 @@ fn acp_agent_cli_needs_api_75_and_a_bare_binary_and_allowed_env() {
 }
 
 #[test]
+fn acp_provider_switch_model_requires_api_76_and_a_value() {
+    let body = |model: &str| {
+        let table = "[agent_integrations.acp]\n";
+        assert!(ACP.contains(table));
+        acp_body(&ACP.replace(
+            table,
+            &format!("{table}provider_switch_model = \"{model}\"\n"),
+        ))
+    };
+    let acp = parse(76, &body("auto")).agent_integrations[0].acp.clone();
+    assert_eq!(acp.unwrap().provider_switch_model.as_deref(), Some("auto"));
+    for (api, model, want) in [
+        (
+            75,
+            "auto",
+            "provider_switch_model requires api_version >= 76",
+        ),
+        (76, " ", "provider_switch_model must be nonblank"),
+    ] {
+        let errors = invalid(api, &body(model));
+        assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    }
+}
+
+#[test]
 fn acp_structured_fork_requires_api_75() {
     let body = acp_body(&ACP.replace(
         "[agent_integrations.acp.proxy]",
@@ -2807,6 +2832,71 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
         assert!(
             errors.iter().any(|error| error.contains(want)),
             "{bad}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_76() {
+    let body = |second: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
+             [agent_integrations.launch]\n\
+             [[agent_integrations.providers]]\nid = \"api\"\nlabel = \"API\"\n\
+             env = {{ USE_CLOUD = \"\" }}\n\
+             [[agent_integrations.providers]]\nlabel = \"Cloud\"\n{second}"
+        )
+    };
+    let valid = body(
+        "id = \"cloud\"\nenv = { USE_CLOUD = \"1\" }\nactive_when = \"USE_CLOUD\"\n\
+         forward = [\"CLOUD_REGION\"]\nmounts = [{ host_path_env = \"CLOUD_CREDS\", \
+         host_path = \".cloud/creds.json\", container_path = \".cloud/creds.json\" }]\n",
+    );
+    assert_eq!(parse(76, &valid).agent_integrations[0].providers.len(), 2);
+    assert!(invalid(75, &valid)
+        .iter()
+        .any(|m| m.contains("providers requires api_version >= 76")));
+    assert!(
+        invalid(76, &valid.replace("[agent_integrations.launch]\n", ""))
+            .iter()
+            .any(|m| m.contains("providers requires a launch table"))
+    );
+    for (second, want) in [
+        ("id = \"cloud\"\nenv = { OTHER = \"1\" }\n", "same keys"),
+        (
+            "id = \"api\"\nenv = { USE_CLOUD = \"1\" }\n",
+            "unique lowercase id",
+        ),
+        (
+            "id = \"cloud\"\nenv = { USE_CLOUD = \"1\" }\nforward = [\"LD_PRELOAD\"]\n",
+            "not an allowed",
+        ),
+        (
+            "id = \"cloud\"\nenv = { USE_CLOUD = \"1\" }\n\
+             mounts = [{ host_path = \"../creds\", container_path = \"c\" }]\n",
+            "mounts[0]",
+        ),
+        (
+            &*format!(
+                "id = \"cloud\"\nenv = {{ USE_CLOUD = \"1\", EXAMPLE_CONFIG_DIR = \"/tmp\" }}\n\
+                 [agent_integrations.launch.container_env]\nEXAMPLE_CONFIG_DIR = \"/opt/example\"\n{HOOKS}"
+            ),
+            "or a provider env key",
+        ),
+        (
+            &*format!(
+                "id = \"cloud\"\nenv = {{ {} }}\n",
+                (0..17)
+                    .map(|k| format!("USE_CLOUD_{k} = \"1\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "env, forward and mounts must each hold",
+        ),
+    ] {
+        assert!(
+            invalid(76, &body(second)).iter().any(|m| m.contains(want)),
+            "{second}"
         );
     }
 }

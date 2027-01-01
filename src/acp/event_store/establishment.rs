@@ -44,6 +44,13 @@ impl ReplayCommit {
         self.attempt.as_ref() == attempt
     }
 
+    pub(in crate::acp) fn covers(&self, delivery: &EstablishmentDelivery) -> bool {
+        !self.failed
+            && self.matches(&delivery.attempt)
+            && self.first == delivery.first
+            && self.next == delivery.through
+    }
+
     pub fn reject(&mut self) {
         self.failed = true;
     }
@@ -825,11 +832,8 @@ impl EventStore {
             delivery.original
                 && delivery.complete
                 && delivery.failure.is_none()
-                && !replay.failed
-                && replay.matches(&delivery.attempt)
+                && replay.covers(delivery)
                 && receipt.attempt.as_ref() == delivery.attempt.as_ref()
-                && replay.first == delivery.first
-                && replay.next == delivery.through
                 && receipt.transcript_shared_with_cli.is_some(),
             EstablishmentRefusal::Unconfirmed
         );
@@ -953,6 +957,19 @@ impl EventStore {
             _ => return Err(EstablishmentRefusal::Unconfirmed.into()),
         }
         Ok(receipt.store.clone())
+    }
+
+    /// Original durable receipt for metadata-only recovery; the caller must recheck custody.
+    pub fn sealed_sandbox_switch_receipt(
+        &self,
+        session_id: &str,
+    ) -> Result<(NativeEstablishmentReceipt, EstablishmentSeal)> {
+        let seal = self.read_establishment_seal(session_id)?;
+        anyhow::ensure!(
+            seal.matches(&seal.0.receipt),
+            EstablishmentRefusal::Unconfirmed
+        );
+        Ok((seal.0.receipt.clone(), seal))
     }
 
     fn read_establishment_seal(&self, session_id: &str) -> Result<EstablishmentSeal> {

@@ -3594,6 +3594,11 @@ impl Storage {
             if source.terminal_handoff.is_some() {
                 return Err(ProfileMoveRejected("terminal handoff is pending").into());
             }
+            if source.staged_sandbox_switch.is_some() {
+                return Err(
+                    ProfileMoveRejected("sandbox switch recovery or cleanup is pending").into(),
+                );
+            }
             if source.has_unresolved_acp_establishment() {
                 return Err(ProfileMoveRejected("ACP establishment is unresolved").into());
             }

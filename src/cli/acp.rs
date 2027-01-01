@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use std::future::Future;
 
 use crate::acp::agent_policy::AgentPolicy;
 use crate::acp::agent_registry::AgentRegistry;
@@ -265,19 +266,38 @@ pub enum AcpCommands {
         /// `[session.agent_config_dir]` (e.g. `claude-b`).
         tool: String,
     },
-    /// Re-route a Claude session to a different LLM provider, keeping the
-    /// transcript. Refused mid-turn; once idle the worker restarts and
-    /// resumes the same conversation. Credentials are not provisioned by
-    /// this: the target provider's own variables must already be set on the
+    /// Re-route a session to another LLM provider its agent declares, such
+    /// as Claude's api, bedrock or vertex, keeping the transcript. Refused
+    /// mid-turn; once idle the worker restarts and resumes the same
+    /// conversation. A provider that refuses the conversation ends the switch
+    /// as refused, with a warning and exit status 1. Credentials are not
+    /// provisioned by this: the target provider's own variables must already be set on the
     /// host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION`
-    /// for vertex). The model resets to the new provider's default, because
-    /// model ids differ between providers.
+    /// for vertex). The session's chosen model resets, because model ids differ
+    /// between providers; the adapter's configured default or a pin can still
+    /// decide the next one.
     SwitchProvider {
         /// Acp session id.
         session: String,
-        /// Provider to route through.
-        #[arg(value_parser = ["api", "bedrock", "vertex"])]
+        /// Provider id to route through; the daemon checks it against the agent.
         provider: String,
+        /// Return after startup, without waiting for a real message to confirm access.
+        #[arg(long)]
+        no_follow: bool,
+        /// Emit complete outcome snapshots as NDJSON; diagnostics go to stderr.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect a provider-switch outcome without submitting another switch.
+    ProviderSwitchOutcome {
+        session: String,
+        switch_id: String,
+        /// Resume observation until confirmed, refused, reset or interrupted. Ctrl-C only detaches.
+        #[arg(long)]
+        follow: bool,
+        /// Emit complete outcome snapshots as NDJSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -348,8 +368,25 @@ pub async fn run(profile: &str, command: AcpCommands) -> Result<()> {
             model,
         } => switch_agent(&session, &target, model.as_deref()).await,
         AcpCommands::SwitchAccount { session, tool } => switch_account(&session, &tool).await,
-        AcpCommands::SwitchProvider { session, provider } => {
-            switch_provider(&session, &provider).await
+        AcpCommands::SwitchProvider {
+            session,
+            provider,
+            no_follow,
+            json,
+        } => switch_provider(&session, &provider, no_follow, json).await,
+        AcpCommands::ProviderSwitchOutcome {
+            session,
+            switch_id,
+            follow,
+            json,
+        } => {
+            let endpoint = require_daemon().await?;
+            let client = HttpClient::new(endpoint.clone())?;
+            let outcome = client
+                .provider_switch_outcome(&session, &switch_id)
+                .await
+                .map_err(map_http)?;
+            observe_provider_switch(&endpoint, &client, outcome, follow, json).await
         }
     }
 }
@@ -1738,18 +1775,273 @@ async fn switch_account(session: &str, tool: &str) -> Result<()> {
     Ok(())
 }
 
-async fn switch_provider(session: &str, provider: &str) -> Result<()> {
+async fn switch_provider(session: &str, provider: &str, no_follow: bool, json: bool) -> Result<()> {
     let endpoint = require_daemon().await?;
-    let client = HttpClient::new(endpoint)?;
-    let resp = client
-        .switch_provider(session, provider)
-        .await
-        .map_err(map_http)?;
-    println!("switched provider for {session} -> {}", resp.provider);
+    let client = HttpClient::new(endpoint.clone())?;
+    submit_provider_switch(&endpoint, &client, session, provider, no_follow, json).await
+}
+
+async fn submit_provider_switch(
+    endpoint: &crate::daemon::DaemonEndpoint,
+    client: &HttpClient,
+    session: &str,
+    provider: &str,
+    no_follow: bool,
+    json: bool,
+) -> Result<()> {
+    let switch_id = uuid::Uuid::new_v4().to_string();
+    provider_switch_resume(session, &switch_id);
+    let response = client
+        .switch_provider_with_id(session, provider, Some(&switch_id))
+        .await;
+    let resp = match response {
+        Ok(response) => response,
+        Err(error) if switch_submission_uncertain(&error) => {
+            eprintln!(
+                "switch submission response was lost; reading the same operation, not resubmitting"
+            );
+            let outcome = client.provider_switch_outcome(session, &switch_id).await
+                .map_err(|repair| anyhow::anyhow!("switch outcome is unknown ({error}); status repair failed: {repair}. Do not submit a replacement switch; use the printed inspection command."))?;
+            if no_follow && !outcome.committed && !outcome.state.is_terminal() {
+                print_provider_switch_outcome(&outcome, json)?;
+                anyhow::bail!("provider startup is not confirmed; inspect this operation without resubmitting");
+            }
+            return observe_provider_switch(endpoint, client, outcome, !no_follow, json).await;
+        }
+        Err(error) => {
+            // A refusal answers as a failed start; the receipt says which it was.
+            let refused = client
+                .provider_switch_outcome(session, &switch_id)
+                .await
+                .ok()
+                .filter(|outcome| {
+                    outcome.state
+                        == crate::acp::provider_switch::ProviderSwitchOutcomeState::Refused
+                });
+            let error = map_http(error);
+            let Some(outcome) = refused else {
+                return Err(error);
+            };
+            eprintln!("{error:#}");
+            print_provider_switch_outcome(&outcome, json)?;
+            return provider_switch_exit(&outcome);
+        }
+    };
+    eprintln!(
+        "provider startup for {session} -> {}: {}",
+        resp.provider, resp.status
+    );
     if resp.model_cleared {
-        println!("model pick replaced by the provider's default; model ids are provider-specific");
+        eprintln!("model pick replaced by the provider's default; model ids are provider-specific");
+    }
+    let Some(outcome) = resp.outcome else {
+        if resp.context_reset {
+            eprintln!(
+                "warning: the conversation did not carry over; the agent starts a new one on {}",
+                resp.provider
+            );
+        }
+        if no_follow {
+            eprintln!("this Daemon reports startup only; conversation access is unconfirmed");
+            return Ok(());
+        }
+        anyhow::bail!("this Daemon does not provide durable provider-switch outcomes; startup succeeded but conversation access is unconfirmed. Upgrade the Daemon; the switch was not resubmitted.");
+    };
+    if no_follow {
+        print_provider_switch_outcome(&outcome, json)?;
+        if outcome.state.is_terminal() {
+            return provider_switch_exit(&outcome);
+        }
+        if outcome.committed {
+            eprintln!("startup accepted; detached without waiting for conversation confirmation");
+            return Ok(());
+        }
+        anyhow::bail!(
+            "provider startup is not confirmed; inspect this operation without resubmitting"
+        );
+    }
+    observe_provider_switch(endpoint, client, outcome, true, json).await
+}
+
+fn switch_submission_uncertain(error: &HttpError) -> bool {
+    use crate::daemon::DaemonClientError as Error;
+    matches!(
+        error,
+        HttpError::Transport
+            | HttpError::Daemon(
+                Error::Transport
+                    | Error::UnixTransport
+                    | Error::Timeout
+                    | Error::Decode(_)
+                    | Error::AuthenticatedDecode
+                    | Error::ResponseTooLarge { .. }
+            )
+    )
+}
+
+fn provider_switch_resume(session: &str, switch_id: &str) {
+    eprintln!("provider switch {switch_id}; inspect/resume: aoe acp provider-switch-outcome {session} {switch_id} --follow");
+}
+
+fn print_provider_switch_outcome(
+    outcome: &crate::acp::provider_switch::ProviderSwitchOutcome,
+    json: bool,
+) -> Result<()> {
+    use crate::acp::provider_switch::ProviderSwitchOutcomeState::*;
+    if json {
+        println!("{}", serde_json::to_string(outcome)?);
+        if outcome.state == Reset {
+            eprintln!("warning: the conversation did not carry over; the agent starts a new one");
+        }
+        if outcome.state == Refused {
+            eprintln!("warning: the new provider refused this conversation");
+        }
+    } else {
+        let description = match outcome.state {
+            Switching => "starting provider; conversation access is unconfirmed",
+            Pending => "waiting for a real message to confirm conversation access",
+            Validated => "conversation access confirmed through the first successful message (not a guarantee of semantic recall)",
+            Reset => "warning: the conversation did not carry over; the agent starts a new one",
+            Refused => "warning: the new provider refused this conversation",
+            Interrupted => "observation interrupted; conversation access is unconfirmed",
+            Failed => "switch failed; conversation access is unconfirmed (inspect the Session's current provider)",
+            Superseded => "replaced by another switch; conversation access is unconfirmed",
+        };
+        eprintln!("{}: {description}", outcome.switch_id);
+        if let Some(successor) = &outcome.successor_switch_id {
+            eprintln!("successor operation: {successor}");
+        }
+    }
+    if outcome.state == Refused {
+        if outcome.committed {
+            eprintln!(
+                "to recover, switch back with `aoe acp switch-provider {} <previous-provider>`, or recover in the web dashboard",
+                outcome.session_id
+            );
+        } else {
+            eprintln!("the session stays on its previous provider");
+        }
     }
     Ok(())
+}
+
+fn provider_switch_exit(
+    outcome: &crate::acp::provider_switch::ProviderSwitchOutcome,
+) -> Result<()> {
+    use crate::acp::provider_switch::ProviderSwitchOutcomeState::*;
+    match outcome.state {
+        Validated | Switching | Pending => Ok(()),
+        Reset | Refused | Interrupted | Failed | Superseded => Err(super::Exit(1).into()),
+    }
+}
+
+async fn observe_provider_switch(
+    endpoint: &crate::daemon::DaemonEndpoint,
+    client: &HttpClient,
+    initial: crate::acp::provider_switch::ProviderSwitchOutcome,
+    follow: bool,
+    json: bool,
+) -> Result<()> {
+    provider_switch_resume(&initial.session_id, &initial.switch_id);
+    print_provider_switch_outcome(&initial, json)?;
+    if !follow || initial.state.is_terminal() {
+        return provider_switch_exit(&initial);
+    }
+    follow_provider_switch_until(endpoint, client, initial, json, tokio::signal::ctrl_c()).await
+}
+
+async fn follow_provider_switch_until(
+    endpoint: &crate::daemon::DaemonEndpoint,
+    client: &HttpClient,
+    initial: crate::acp::provider_switch::ProviderSwitchOutcome,
+    json: bool,
+    detach: impl Future<Output = std::io::Result<()>>,
+) -> Result<()> {
+    tokio::select! {
+        result = follow_provider_switch(endpoint, client, initial, json) => result,
+        signal = detach => {
+            signal?;
+            eprintln!("detached only; the provider switch and any real message continue on the Daemon");
+            Err(super::Exit(130).into())
+        }
+    }
+}
+
+async fn follow_provider_switch(
+    endpoint: &crate::daemon::DaemonEndpoint,
+    client: &HttpClient,
+    mut current: crate::acp::provider_switch::ProviderSwitchOutcome,
+    json: bool,
+) -> Result<()> {
+    loop {
+        let mut fatal_transport = None;
+        match crate::acp::client::ws::connect_provider_switch(
+            endpoint,
+            &current.session_id,
+            &current.switch_id,
+        )
+        .await
+        {
+            Ok(mut socket) => {
+                while let Some(message) = socket.recv().await {
+                    match message {
+                        Ok(WsMessage::ProviderSwitchOutcome(outcome)) => {
+                            if outcome.switch_id != current.switch_id
+                                || outcome.session_id != current.session_id
+                                || outcome.revision <= current.revision
+                            {
+                                continue;
+                            }
+                            print_provider_switch_outcome(&outcome, json)?;
+                            current = outcome;
+                            if current.state.is_terminal() {
+                                return provider_switch_exit(&current);
+                            }
+                        }
+                        Ok(WsMessage::ProviderSwitchUnavailable { reason, .. }) => {
+                            fatal_transport = Some(format!("outcome unavailable: {reason}"));
+                            break;
+                        }
+                        Err(error) => {
+                            if !provider_switch_socket_retryable(&error) {
+                                fatal_transport = Some(error.to_string());
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(error) => {
+                if !provider_switch_socket_retryable(&error) {
+                    fatal_transport = Some(error.to_string());
+                }
+            }
+        }
+        // A terminal commit may have landed just before disconnect. Repair from the ledger,
+        // never replay the POST and never infer continuity from a transcript terminal.
+        let repaired = client.provider_switch_outcome(&current.session_id, &current.switch_id).await
+            .map_err(|error| anyhow::anyhow!("provider-switch observation disconnected; last durable revision {} is unconfirmed. Status repair failed: {error}. Resume with the printed inspection command.", current.revision))?;
+        if repaired.revision > current.revision {
+            print_provider_switch_outcome(&repaired, json)?;
+            current = repaired;
+        }
+        if current.state.is_terminal() {
+            return provider_switch_exit(&current);
+        }
+        if let Some(error) = fatal_transport {
+            anyhow::bail!("provider-switch observation cannot continue ({error}); last durable revision {} remains unconfirmed. Resume with the printed inspection command.", current.revision);
+        }
+        // Transport retry cadence, not a validation deadline. Only a genuine prompt decides.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+fn provider_switch_socket_retryable(error: &crate::daemon::WsError) -> bool {
+    matches!(
+        error,
+        crate::daemon::WsError::Transport | crate::daemon::WsError::UnexpectedClose(_)
+    )
 }
 
 async fn attach(session: &str) -> Result<()> {
@@ -1773,7 +2065,9 @@ async fn tail(session: &str, since: u64) -> Result<()> {
             }
             Ok(WsMessage::TranscriptSnapshot { .. })
             | Ok(WsMessage::TranscriptDelta { .. })
-            | Ok(WsMessage::ReducedState { .. }) => {}
+            | Ok(WsMessage::ReducedState { .. })
+            | Ok(WsMessage::ProviderSwitchOutcome(_))
+            | Ok(WsMessage::ProviderSwitchUnavailable { .. }) => {}
             Err(e) => {
                 eprintln!("ws error: {e}");
                 anyhow::bail!("ws disconnected: {e}");
@@ -1801,6 +2095,254 @@ fn map_http(e: HttpError) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn switch_outcome_fixture(
+        state: crate::acp::provider_switch::ProviderSwitchOutcomeState,
+        revision: u64,
+    ) -> crate::acp::provider_switch::ProviderSwitchOutcome {
+        use crate::acp::provider_switch::{ProviderSwitchOutcome, ProviderSwitchOutcomeState::*};
+        ProviderSwitchOutcome {
+            version: 1,
+            switch_id: "operation".into(),
+            session_id: "s".into(),
+            provider: "vertex".into(),
+            revision,
+            state,
+            committed: true,
+            context_reset: match state {
+                Validated => Some(false),
+                Reset => Some(true),
+                _ => None,
+            },
+            reason: None,
+            validation: None,
+            successor_switch_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_provider_switch_response_repairs_its_preminted_id() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState::Validated;
+        use axum::{
+            extract::Path,
+            routing::{get, post},
+            Router,
+        };
+        let (submitted, received) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let received = std::sync::Arc::new(tokio::sync::Mutex::new(received));
+        let app = Router::new()
+            .route(
+                "/api/sessions/s/acp/switch-provider",
+                post(
+                    move |axum::Json(body): axum::Json<
+                        crate::acp::protocol::SwitchProviderRequest,
+                    >| {
+                        let submitted = submitted.clone();
+                        async move {
+                            let id = body.switch_id.expect("pre-minted before POST");
+                            assert!(uuid::Uuid::parse_str(&id).is_ok());
+                            submitted.send(id).unwrap();
+                            // A partial/invalid successful reply is not a switch refusal.
+                            "{"
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/sessions/s/acp/provider-switches/{id}",
+                get(move |Path(id): Path<String>| {
+                    let received = received.clone();
+                    async move {
+                        let mut received = received.lock().await;
+                        assert_eq!(received.try_recv().unwrap(), id);
+                        assert!(matches!(
+                            received.try_recv(),
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                        ));
+                        let mut outcome = switch_outcome_fixture(Validated, 2);
+                        outcome.switch_id = id;
+                        axum::Json(outcome)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = crate::daemon::DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            crate::daemon::Source::Env,
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint.clone()).unwrap();
+        submit_provider_switch(&endpoint, &client, "s", "vertex", false, true)
+            .await
+            .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_switch_detach_closes_only_the_observer() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState::Pending;
+        use axum::{
+            extract::ws::{Message, WebSocketUpgrade},
+            routing::get,
+            Router,
+        };
+        let attached = std::sync::Arc::new(tokio::sync::Notify::new());
+        let closed = std::sync::Arc::new(tokio::sync::Notify::new());
+        let app = Router::new().route("/sessions/s/acp/ws", get({
+            let attached = attached.clone(); let closed = closed.clone();
+            move |ws: WebSocketUpgrade| {
+                let attached = attached.clone(); let closed = closed.clone();
+                async move { ws.on_upgrade(move |mut socket| async move {
+                    socket.send(Message::Text(serde_json::json!({"kind":"protocol", "version":crate::daemon::RUNTIME_PROTOCOL_VERSION}).to_string().into())).await.unwrap();
+                    socket.send(Message::Ping(Vec::new().into())).await.unwrap();
+                    assert!(matches!(socket.recv().await, Some(Ok(Message::Pong(_)))));
+                    attached.notify_one();
+                    assert!(matches!(socket.recv().await, Some(Ok(Message::Close(_))) | None));
+                    closed.notify_one();
+                }) }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = crate::daemon::DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            crate::daemon::Source::Env,
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint.clone()).unwrap();
+        let interrupted = follow_provider_switch_until(
+            &endpoint,
+            &client,
+            switch_outcome_fixture(Pending, 1),
+            false,
+            async {
+                attached.notified().await;
+                Ok(())
+            },
+        );
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), interrupted)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.downcast_ref::<super::super::Exit>().unwrap().0, 130);
+        tokio::time::timeout(std::time::Duration::from_secs(2), closed.notified())
+            .await
+            .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_switch_follow_repairs_disconnect_without_another_post() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState::*;
+        use axum::{
+            extract::ws::{Message, WebSocketUpgrade},
+            routing::{get, post},
+            Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        for terminal in [Validated, Reset, Refused, Interrupted, Failed, Superseded] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let posts = Arc::new(AtomicUsize::new(0));
+            let outcome = switch_outcome_fixture(terminal, 2);
+            let app = Router::new()
+                .route("/sessions/s/acp/ws", get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        socket.send(Message::Text(serde_json::json!({"kind":"protocol", "version":crate::daemon::RUNTIME_PROTOCOL_VERSION}).to_string().into())).await.unwrap();
+                        socket.send(Message::Close(None)).await.unwrap();
+                    })
+                }))
+                .route("/api/sessions/s/acp/provider-switches/operation", get({
+                    let reads = reads.clone();
+                    move || { let reads = reads.clone(); let outcome = outcome.clone(); async move {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(outcome)
+                    }}
+                }))
+                .route("/api/sessions/s/acp/switch-provider", post({
+                    let posts = posts.clone();
+                    move || { let posts = posts.clone(); async move {
+                        posts.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    }}
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = crate::daemon::DaemonEndpoint::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                None,
+                crate::daemon::Source::Env,
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = HttpClient::new(endpoint.clone()).unwrap();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                follow_provider_switch(
+                    &endpoint,
+                    &client,
+                    switch_outcome_fixture(Pending, 1),
+                    true,
+                ),
+            )
+            .await
+            .unwrap();
+            if terminal == Validated {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .downcast_ref::<super::super::Exit>()
+                        .unwrap()
+                        .0,
+                    1
+                );
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            assert_eq!(posts.load(Ordering::SeqCst), 0);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_switch_protocol_failure_repairs_once_then_exits_unconfirmed() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState::Pending;
+        use axum::{
+            extract::ws::{Message, WebSocketUpgrade},
+            routing::get,
+            Router,
+        };
+        let app = Router::new()
+            .route("/sessions/s/acp/ws", get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut socket| async move {
+                    socket.send(Message::Text(serde_json::json!({"kind":"protocol", "version":crate::daemon::RUNTIME_PROTOCOL_VERSION + 1}).to_string().into())).await.unwrap();
+                })
+            }))
+            .route("/api/sessions/s/acp/provider-switches/operation", get(|| async { axum::Json(switch_outcome_fixture(Pending, 1)) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = crate::daemon::DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            crate::daemon::Source::Env,
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint.clone()).unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            follow_provider_switch(
+                &endpoint,
+                &client,
+                switch_outcome_fixture(Pending, 1),
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().to_string().contains("unconfirmed"));
+        server.abort();
+    }
 
     #[test]
     fn prune_date_is_local_midnight_and_never_in_the_future() {

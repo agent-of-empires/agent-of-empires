@@ -7,7 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { useCancelEscalation } from "../components/acp/useCancelEscalation";
 import { BackgroundAgentsPanel } from "../components/acp/BackgroundAgentsPanel";
 import { StopSession } from "../components/acp/subagents/StopSession";
-import { emptyAcpState, nativeInputAvailable, type SubagentRecord, type PromptAttachmentInput } from "../lib/acpTypes";
+import {
+  emptyAcpState,
+  nativeInputAvailable,
+  type SubagentRecord,
+  type PromptAttachmentInput,
+  type ProviderSwitchOutcome,
+} from "../lib/acpTypes";
 import {
   PENDING_DONE_KEY_PREFIX,
   PENDING_KEY_PREFIX,
@@ -174,6 +180,102 @@ describe("durable Stop during startup Retry", () => {
     expect(hook.result.current.state.workerStopped).toBe(change === "same");
     hook.unmount();
   });
+});
+
+const pendingProviderSwitch: ProviderSwitchOutcome = {
+  version: 1,
+  switch_id: "switch-a",
+  session_id: "s-1",
+  provider: "vertex",
+  revision: 7,
+  state: "pending",
+  committed: true,
+  context_reset: null,
+  reason: "awaiting_prompt",
+  validation: null,
+  successor_switch_id: null,
+};
+
+it("rehydrates latest provider switch status after remount and leaves real sends usable", async () => {
+  let latest = pendingProviderSwitch;
+  calls = installAcpFakes(({ url }) => {
+    if (url.endsWith("/provider-switches/latest")) return json(latest);
+    if (url.endsWith("/acp/prompt")) return json({ disposition: "sent" }, 202);
+    return undefined;
+  });
+  const first = await openSession("s-1");
+  await waitFor(() => expect(first.result.current.state.providerSwitchOutcome).toEqual(pendingProviderSwitch));
+  expect(posts("/acp/prompt")).toHaveLength(0);
+  const send = await act(() => first.result.current.sendPrompt("A real message"));
+  expect(send).toMatchObject({ kind: "accepted", queued: false });
+  expect(JSON.parse(posts("/acp/prompt")[0]!.body!)).toMatchObject({ text: "A real message" });
+  expect(first.result.current.state.providerSwitchOutcome).toEqual(pendingProviderSwitch);
+  first.unmount();
+  clearAcpCache();
+  latest = { ...latest, revision: 8, state: "interrupted", reason: "session_stopped" };
+  const second = await openSession("s-1");
+  await waitFor(() => expect(second.result.current.state.providerSwitchOutcome).toEqual(latest));
+  expect(posts("/acp/prompt")).toHaveLength(1);
+});
+
+it("repairs provider outcomes independently when transcript retention discards the cursor", async () => {
+  let latest = pendingProviderSwitch;
+  calls = installAcpFakes(({ url }) => (url.endsWith("/provider-switches/latest") ? json(latest) : undefined));
+  const { result } = await openSession("s-1");
+  await waitFor(() => expect(result.current.state.providerSwitchOutcome).toEqual(pendingProviderSwitch));
+  latest = { ...latest, revision: 8, state: "reset", context_reset: true, reason: "resumed_session_refused" };
+  lastSocket().message({ kind: "cursor_outside_retained_history" });
+  await waitFor(() => expect(result.current.state.providerSwitchOutcome).toEqual(latest));
+  expect(posts("/acp/prompt")).toHaveLength(0);
+});
+
+it("does not replace a latest HTTP snapshot with a queued initial socket snapshot of an unknown older switch", async () => {
+  const newer = { ...pendingProviderSwitch, switch_id: "switch-b", provider: "api", revision: 1 };
+  let reads = 0;
+  calls = installAcpFakes(({ url }) => {
+    if (!url.endsWith("/provider-switches/latest")) return;
+    reads += 1;
+    return json(newer);
+  });
+  const { result } = await openSession("s-1");
+  await waitFor(() => expect(result.current.state.providerSwitchOutcome).toEqual(newer));
+  lastSocket().message({ kind: "provider_switch_outcome", outcome: pendingProviderSwitch });
+  expect(result.current.state.providerSwitchOutcome).toEqual(newer);
+  await waitFor(() => expect(reads).toBe(2));
+  await flushAsync();
+  lastSocket().message({ kind: "provider_switch_outcome", outcome: { ...newer, revision: 2 } });
+  expect(result.current.state.providerSwitchOutcome).toMatchObject({ switch_id: "switch-b", revision: 2 });
+});
+
+it("ignores stale provider switch revisions and an older switch's late HTTP and socket snapshots", async () => {
+  const held = Promise.withResolvers<Response>();
+  let reads = 0;
+  calls = installAcpFakes(({ url }) => {
+    if (url.endsWith("/provider-switches/latest")) return ++reads === 1 ? json(pendingProviderSwitch) : held.promise;
+    return undefined;
+  });
+  const { result } = await openSession("s-1");
+  await waitFor(() => expect(result.current.state.providerSwitchOutcome).toEqual(pendingProviderSwitch));
+  act(() => result.current.manualReconnect());
+  await flushAsync();
+  const ws = lastSocket();
+  ws.open();
+  const newer = { ...pendingProviderSwitch, switch_id: "switch-b", provider: "api", revision: 2 };
+  ws.message({ kind: "provider_switch_outcome", outcome: newer });
+  ws.message({ kind: "provider_switch_outcome", outcome: pendingProviderSwitch });
+  const validated: ProviderSwitchOutcome = {
+    ...newer,
+    revision: 3,
+    state: "validated",
+    reason: null,
+    context_reset: false,
+    validation: { kind: "agent_prompt_completed", request_id: "8", stop_reason: "end_turn", evidence_seq: 42 },
+  };
+  ws.message({ kind: "provider_switch_outcome", outcome: validated });
+  ws.message({ kind: "provider_switch_outcome", outcome: newer });
+  held.resolve(json(pendingProviderSwitch));
+  await flushAsync();
+  expect(result.current.state.providerSwitchOutcome).toEqual(validated);
 });
 
 describe("Original decision authority", () => {

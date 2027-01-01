@@ -2640,6 +2640,12 @@ method = "{tool}.session_id"
         let reserved = aoe_plugin_api::PluginId::new(plugin_id)
             .unwrap()
             .is_reserved_namespace();
+        let parsed = aoe_plugin_api::PluginManifest::from_toml_str(manifest).unwrap();
+        let env_policy = crate::plugin::agent_integration::inherited_env_policy(
+            plugin_id,
+            parsed.api_version,
+            &parsed.agent_integrations,
+        );
         crate::session::update_config(|config| {
             config.plugins.insert(
                 plugin_id.to_string(),
@@ -2651,7 +2657,7 @@ method = "{tool}.session_id"
                             manifest.as_bytes(),
                         ),
                         capabilities: capabilities.clone(),
-                        env_policy: None,
+                        env_policy,
                         run_files: Default::default(),
                         takeover_policy: None,
                         adapter_digests: Default::default(),

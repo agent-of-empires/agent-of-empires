@@ -1,3 +1,4 @@
+import { isProviderSwitchOutcome, type ProviderSwitchOutcome } from "./acpTypes";
 import { notifySettingsChanged } from "./settingsEvents";
 import { clientFormFactor } from "./formFactor";
 import { reportError } from "./logger";
@@ -1196,6 +1197,7 @@ export interface PluginAcpDeclaration {
     binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
   };
   adapter_args?: string[];
+  provider_switch_model?: string;
   structured_fork?: boolean;
   env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
@@ -1220,6 +1222,16 @@ export interface PluginAgentSandboxMount {
   home_seed_files?: { name: string; seed: string }[];
 }
 
+export interface PluginAgentProvider {
+  id: string;
+  label: string;
+  description?: string;
+  env?: Record<string, string>;
+  active_when?: string;
+  forward?: string[];
+  mounts?: { host_path_env?: string; host_path?: string; container_path: string }[];
+}
+
 export interface PluginAgentIntegration {
   tool: string;
   acp?: PluginAcpDeclaration;
@@ -1231,6 +1243,8 @@ export interface PluginAgentIntegration {
   profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
   sandbox_mounts?: PluginAgentSandboxMount[];
+  /** The providers the daemon applies once active, not the raw declaration. */
+  providers?: PluginAgentProvider[];
 }
 
 /** Structured disclosure for a capability-expanding plugin update, mirroring the
@@ -2380,8 +2394,8 @@ export interface SwitchAgentResponse {
 /** Hand off an acp session from its current ACP backend to
  *  `target` (registry key, e.g. "codex"). Backend stops the old
  *  worker, spawns the new one, persists the agent change, and emits
- *  an AgentSwitched event. On failure (unknown target, spawn error)
- *  the instance is left untouched. `reason` is recorded on the event
+ *  an AgentSwitched event. On failure the agent stays and this throws, see
+ *  {@link postSwitch}. `reason` is recorded on the event
  *  and shown in the transcript divider: "rate_limited" for the
  *  recovery flow, "manual" for an explicit user switch. See #1282. */
 export async function switchAcpAgent(
@@ -2389,14 +2403,11 @@ export async function switchAcpAgent(
   target: string,
   model?: string | null,
   reason?: string | null,
-): Promise<SwitchAgentResponse | null> {
+): Promise<SwitchAgentResponse> {
   const body: { target: string; model?: string; reason?: string } = { target };
   if (model) body.model = model;
   if (reason) body.reason = reason;
-  return fetchJson<SwitchAgentResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`,
-    jsonInit("POST", body),
-  );
+  return postSwitch<SwitchAgentResponse>(sessionId, "switch-agent", body);
 }
 
 export interface SwitchProviderResponse {
@@ -2405,31 +2416,85 @@ export interface SwitchProviderResponse {
   /** Whether a model pick was replaced by the new provider's default. */
   model_cleared: boolean;
   status: string;
+  /** Startup snapshot only; false does not confirm continuity. */
+  context_reset?: boolean;
+  outcome?: ProviderSwitchOutcome | null;
 }
 
-/** Re-route a Claude session to `provider`, keeping the transcript. Throws with
- *  the server's reason rather than collapsing to null: the refusals worth
- *  reading (an agent that does not route through a provider, a respawn that
- *  failed after the worker stopped) exist only in the body, and the second kind
- *  leaves the session changed, so the caller must not read a failure as a
- *  no-op. */
-export async function switchAcpProvider(sessionId: string, provider: string): Promise<SwitchProviderResponse> {
+/** Re-route a session to `provider`, keeping the transcript. A respawn that failed
+ *  after the worker stopped leaves the session changed, so the caller must not read
+ *  a failure as a no-op. */
+export async function switchAcpProvider(
+  sessionId: string,
+  provider: string,
+  switchId?: string,
+): Promise<SwitchProviderResponse> {
+  return postSwitch<SwitchProviderResponse>(sessionId, "switch-provider", {
+    provider,
+    ...(switchId ? { switch_id: switchId } : {}),
+  });
+}
+
+/** A missing operation is unknown, never evidence of retained or lost context. */
+export async function fetchProviderSwitchOutcome(
+  sessionId: string,
+  switchId: string = "latest",
+  signal?: AbortSignal,
+): Promise<ProviderSwitchOutcome | null> {
   const res = await fetch(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-provider`,
-    jsonInit("POST", { provider }),
+    `/api/sessions/${encodeURIComponent(sessionId)}/acp/provider-switches/${encodeURIComponent(switchId)}`,
+    { signal },
   );
-  const body = await res.text();
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Could not read provider switch status (HTTP ${res.status})`);
+  const outcome: unknown = await res.json();
+  if (
+    !isProviderSwitchOutcome(outcome) ||
+    outcome.session_id !== sessionId ||
+    (switchId !== "latest" && outcome.switch_id !== switchId)
+  )
+    throw new Error("Provider switch status is unavailable from this daemon");
+  return outcome;
+}
+
+/** The reply did not come from the switch handler; the mutation may be durable. */
+export class SwitchResultUnknownError extends Error {}
+
+/** Throws with the server's reason rather than collapsing to null: what became of the
+ *  session and what to do next exist only in the body. */
+async function postSwitch<T>(sessionId: string, action: string, payload: unknown): Promise<T> {
+  let res: Response;
+  let body: string;
+  try {
+    res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, jsonInit("POST", payload));
+    body = await res.text();
+  } catch {
+    throw new SwitchResultUnknownError(
+      "The connection to the Daemon was lost, so the switch may or may not have happened. " +
+        "Check the session before you switch again.",
+    );
+  }
   if (!res.ok) {
-    // Structured refusals carry `message`; the respawn failures are plain text.
     let message: string | undefined;
     try {
       message = stringField(JSON.parse(body) as Payload, "message");
     } catch {
       message = undefined;
     }
-    throw new Error(message || body.slice(0, 200) || `request failed (${res.status})`);
+    if (message) throw new Error(message);
+    // Without one the answer is not a switch handler's, such as a proxy's error page.
+    throw new SwitchResultUnknownError(
+      `The Daemon did not say what became of the switch (HTTP ${res.status}). ` +
+        "Check the session before you switch again.",
+    );
   }
-  return JSON.parse(body) as SwitchProviderResponse;
+  try {
+    return JSON.parse(body) as T;
+  } catch {
+    throw new SwitchResultUnknownError(
+      "The Daemon sent an unreadable switch result. Check the session before you switch again.",
+    );
+  }
 }
 
 /** Response from the view-switch endpoints. `view` is the session's view

@@ -76,7 +76,7 @@ fn migrate_purge_snapshots(app: &Path) -> Result<()> {
     else {
         return Ok(());
     };
-    let UniqueJson(mut journal) = read_component(raw.as_bytes(), &path)?;
+    let mut journal = read_unique_component(raw.as_bytes(), &path)?;
     anyhow::ensure!(
         journal.get("version").and_then(Value::as_u64) == Some(3),
         "unsupported pending purge journal version"
@@ -141,14 +141,15 @@ pub(super) fn read_sessions(
     }
 }
 
-fn read_component<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &Path) -> Result<T> {
+pub(super) fn read_unique_component(bytes: &[u8], path: &Path) -> Result<Value> {
     // Skipping a component could let runtime persist an unmigrated handoff with the new default.
-    serde_json::from_slice(bytes).with_context(|| {
+    let UniqueJson(document) = serde_json::from_slice(bytes).with_context(|| {
         format!(
             "could not migrate terminal handoff history in {}; repair it and run aoe migrate",
             path.display()
         )
-    })
+    })?;
+    Ok(document)
 }
 
 // A whole-component rewrite must not turn duplicate fields into unambiguous authority.

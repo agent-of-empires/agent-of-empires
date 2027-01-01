@@ -918,7 +918,7 @@ done"#;
     }
 
     /// Check the frozen route's termination receipt without signalling or recapturing processes.
-    pub(crate) fn verify_stopped(&self) -> Result<()> {
+    pub fn verify_stopped(&self) -> Result<()> {
         self.validate()?;
         let _lock = self.lock_proof()?;
         let proof = self.read_proof()?;

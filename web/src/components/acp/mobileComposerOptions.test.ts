@@ -34,6 +34,7 @@ describe("buildMobileOptionRows", () => {
   it("lists only offered model, effort, toggle and provider rows in that order", () => {
     const rows = buildMobileOptionRows({
       configOptions: [MODE, MODEL, FAST, OTHER, EFFORT],
+      providers: [{ id: "api", label: "Anthropic API" }],
       provider: "api",
       includeProvider: true,
     });
@@ -50,13 +51,19 @@ describe("buildMobileOptionRows", () => {
     expect(buildMobileOptionRows({ configOptions: [MODE], provider: null, includeProvider: false })).toEqual([]);
   });
 
-  it("offers Host default as the provider's current value while unpinned", () => {
-    const rows = buildMobileOptionRows({ configOptions: [], provider: null, includeProvider: true });
+  it.each([null, "removed"])("offers Host default as the provider's current value for pick %s", (provider) => {
+    const rows = buildMobileOptionRows({
+      configOptions: [],
+      providers: [{ id: "api", label: "Anthropic API" }],
+      provider,
+      includeProvider: true,
+    });
     expect(rows).toHaveLength(1);
     const row = rows[0]!;
     expect(row.kind).toBe("choice");
     if (row.kind === "choice") {
       expect(row.current).toBe("");
+      expect(row.options.map((o) => o.value)).toEqual(["", "api"]);
       expect(row.options[0]).toMatchObject({ value: "", name: "Host default" });
     }
   });

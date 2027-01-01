@@ -22,8 +22,10 @@ mod history;
 mod install;
 mod pane;
 mod prompt;
+mod provider_switches;
 mod prune;
 mod quickstart;
+mod switch_refused;
 mod view;
 mod worker;
 
@@ -45,6 +47,7 @@ pub use prompt::{
     acp_prompt, acp_prompt_diff_comments, resolve_approval, resolve_elicitation,
 };
 pub(crate) use prompt::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
+pub use provider_switches::{latest_provider_switch_outcome, provider_switch_outcome};
 pub use prune::{apply_acp_prune, plan_acp_prune};
 pub use quickstart::apply_quickstart;
 pub use view::{acp_disable, acp_enable, acp_terminal_check};
@@ -53,6 +56,8 @@ pub(crate) use view::{
     publish_startup_error_with_cause_if_current, recover_pending_terminal_handoffs,
     HandoffRecovery,
 };
+#[cfg(test)]
+pub(crate) use worker::switch_for_test;
 pub use worker::{
     get_option_catalog, list_acp_agents, list_acp_launches, restart_acp, shutdown_acp, spawn_acp,
     stop_acp_worker, switch_acp_agent, switch_acp_provider,
@@ -282,16 +287,6 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
     (status, body).into_response()
 }
 
-/// Whether a launch error is a failed storage write rather than one of the
-/// typed refusals `launch_error_response` maps.
-fn is_store_write_failure(error: &anyhow::Error) -> bool {
-    !(error.is::<crate::session::StartBlocked>()
-        || error.is::<crate::session::config::SandboxRequired>()
-        || error.is::<crate::session::SessionGone>()
-        || error.is::<crate::session::LifecycleReservationError>()
-        || error.is::<crate::session::NativeStoreUnavailable>())
-}
-
 /// Retire only the dispatched worker when persisting its accepted change fails.
 async fn persist_failure_response(
     state: &Arc<AppState>,
@@ -300,6 +295,28 @@ async fn persist_failure_response(
     what: &str,
     err: &anyhow::Error,
 ) -> Response {
+    let outcome = if stop_unsaved_worker(state, id, expected, what, err, true).await {
+        "the worker was stopped and the stored value is unchanged; retry"
+    } else {
+        "the worker may still be running the unsaved change"
+    };
+    super::api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "persist_failed",
+        format!("failed to save the {what} ({err:#}); {outcome}"),
+    )
+}
+
+/// Stops a worker whose change could not be saved, and asks for its stored agent with
+/// `respawn`. Whether the worker is stopped.
+async fn stop_unsaved_worker(
+    state: &Arc<AppState>,
+    id: &str,
+    expected: &crate::acp::runner_lifecycle::Lease,
+    what: &str,
+    err: &anyhow::Error,
+    respawn: bool,
+) -> bool {
     tracing::error!(
         target: "http.api.acp",
         session = %id,
@@ -314,6 +331,9 @@ async fn persist_failure_response(
             std::time::Duration::from_secs(5),
         )
         .await
+        .inspect_err(|error| {
+            tracing::warn!(target: "http.api.acp", session = %id, %error, "could not stop the worker after a failed save");
+        })
         .is_ok()
     } else {
         false
@@ -321,24 +341,17 @@ async fn persist_failure_response(
     let worker_state = state.acp_supervisor.worker_state(id).await;
     let stopped = shutdown_ok && worker_state == crate::daemon::AcpWorkerState::Absent;
     // Requeue reevaluates canonical admission without acknowledging retirement.
-    if matches!(
-        worker_state,
-        crate::daemon::AcpWorkerState::Absent
-            | crate::daemon::AcpWorkerState::Resuming
-            | crate::daemon::AcpWorkerState::Stopping
-    ) {
+    if respawn
+        && matches!(
+            worker_state,
+            crate::daemon::AcpWorkerState::Absent
+                | crate::daemon::AcpWorkerState::Resuming
+                | crate::daemon::AcpWorkerState::Stopping
+        )
+    {
         state.acp_supervisor.request_respawn(id);
     }
-    let outcome = if stopped {
-        "the worker was stopped and the stored value is unchanged; retry"
-    } else {
-        "the worker may still be running the unsaved change"
-    };
-    super::api_error(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "persist_failed",
-        format!("failed to save the {what} ({err:#}); {outcome}"),
-    )
+    stopped
 }
 
 /// A spawn request carrying the instance's persisted worker settings.
@@ -406,47 +419,62 @@ async fn launch_store_for(
 }
 
 fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
+    if let Some(response) = typed_launch_error_response(context, error) {
+        return response;
+    }
+    tracing::warn!(target: "acp.supervisor", context, error = %format_args!("{error:#}"), "structured launch failed");
+    crate::server::api::container_kept_response(error).unwrap_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{context}: {error}"),
+        )
+            .into_response()
+    })
+}
+
+/// The answer to a launch error that has one of its own.
+fn typed_launch_error_response(context: &str, error: &anyhow::Error) -> Option<Response> {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
-        return crate::server::api::start_blocked_response(*blocked);
+        return Some(crate::server::api::start_blocked_response(*blocked));
     }
     if let Some(required) = error.downcast_ref::<crate::session::config::SandboxRequired>() {
-        return crate::server::api::sandbox_required_response(required);
+        return Some(crate::server::api::sandbox_required_response(required));
     }
     if let Some(login) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
-        return crate::server::api::sandbox_login_required_response(login);
+        return Some(crate::server::api::sandbox_login_required_response(login));
     }
     if let Some(unsupported) = error.downcast_ref::<crate::session::SandboxLoginUnsupported>() {
-        return crate::server::api::sandbox_login_unsupported_response(unsupported);
+        return Some(crate::server::api::sandbox_login_unsupported_response(
+            unsupported,
+        ));
     }
     if let Some(hook) = error.downcast_ref::<crate::session::BeforeStartHookError>() {
         // The hook's own failure, in fixed words; a switch queues nothing.
-        return crate::server::api::before_start_hook_failed_response(hook);
+        return Some(crate::server::api::before_start_hook_failed_response(hook));
     }
     if error.is::<crate::session::SessionGone>() {
-        return session_not_found();
+        return Some(session_not_found());
     }
     if let Some(reservation) = error.downcast_ref::<crate::session::LifecycleReservationError>() {
         if matches!(
             reservation,
             crate::session::LifecycleReservationError::Superseded
         ) {
-            return spawn_cancelled_response(context, error);
+            return Some(spawn_cancelled_response(context, error));
         }
         // Preserve the legacy body without labelling contention or overflow as cancellation.
-        return (
-            StatusCode::CONFLICT,
-            format!("spawn_cancelled: {context}: {error}"),
-        )
-            .into_response();
+        return Some(
+            (
+                StatusCode::CONFLICT,
+                format!("spawn_cancelled: {context}: {error}"),
+            )
+                .into_response(),
+        );
     }
     if error.is::<crate::session::NativeStoreUnavailable>() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "native_store_unavailable").into_response();
+        return Some((StatusCode::SERVICE_UNAVAILABLE, "native_store_unavailable").into_response());
     }
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("{context}: {error}"),
-    )
-        .into_response()
+    None
 }
 
 async fn pick_agent(
@@ -1301,6 +1329,7 @@ mod tests {
                 Event::Stopped {
                     reason: "end_turn".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ),
             (
@@ -1310,6 +1339,7 @@ mod tests {
                 Event::Stopped {
                     reason: "end_turn".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ),
             (

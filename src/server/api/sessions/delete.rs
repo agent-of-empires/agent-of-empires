@@ -62,6 +62,7 @@ async fn purge_session_artifacts_inner(
     #[cfg(test)] observe: PurgeObserver<'_>,
 ) -> anyhow::Result<PurgeOutcome> {
     use crate::session::deletion::{DeletionDisposition, PurgeTransaction};
+    super::lifecycle::ensure_sandbox_switch_clear(&instance)?;
     if state.cityhall_mode && !instance.is_structured() {
         anyhow::bail!(super::lifecycle::LifecycleTargetError::CityHall);
     }
@@ -689,6 +690,7 @@ pub(crate) async fn reconcile_worktree_paths(
             if cityhall && !row.is_structured() {
                 anyhow::bail!(super::lifecycle::LifecycleTargetError::CityHall);
             }
+            super::lifecycle::ensure_sandbox_switch_clear(&row)?;
             crate::session::worktree_reconcile::reconcile_and_persist_locked(
                 &store,
                 &mut row,
@@ -766,6 +768,7 @@ pub(crate) async fn reconcile_trashed_worktrees(
             else {
                 return Ok(());
             };
+            super::lifecycle::ensure_sandbox_switch_clear(&instance)?;
             crate::session::trash::reconcile_trashed_transition(&store, &mut instance)?;
             Ok(())
         })
@@ -981,6 +984,9 @@ pub async fn delete_session(
                 Some(worker_id.clone()),
             )?;
             let row = store.load()?.into_iter().find(|row| row.id == worker_id);
+            if let Some(row) = &row {
+                super::lifecycle::ensure_sandbox_switch_clear(row)?;
+            }
             if !row
                 .as_ref()
                 .is_some_and(|row| row.status == Status::Creating)
@@ -992,6 +998,7 @@ pub async fn delete_session(
                 .acquire_instance_lifecycle_lock(&worker_id)?;
             (&store as &dyn SessionStore).update(|rows, _| {
                 if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
+                    super::lifecycle::ensure_sandbox_switch_clear(row)?;
                     release_orphaned_launch(&worker_state, row);
                 }
                 Ok(())
@@ -1291,6 +1298,7 @@ pub async fn abandon_purge(
                 .position(|row| row.id == persist_id)
                 .ok_or(LifecycleTargetError::Missing)?;
             let row = &rows[index];
+            super::lifecycle::ensure_sandbox_switch_clear(row)?;
             anyhow::ensure!(
                 !cityhall || row.is_structured(),
                 LifecycleTargetError::CityHall
@@ -1527,6 +1535,21 @@ pub(super) async fn purge_workspace_artifacts(
         instance_guards.push(state.instance_lock(id).await.lock_owned().await);
     }
 
+    {
+        let rows = state.instances.read().await;
+        for (id, _) in &plan {
+            if let Some(row) = rows.iter().find(|row| row.id == *id) {
+                if let Err(error) = super::lifecycle::ensure_sandbox_switch_clear(row) {
+                    failed.push(WorkspaceDeleteFailure {
+                        id: id.clone(),
+                        error: error.to_string(),
+                        busy: true,
+                    });
+                    return (deleted, kept, failed, messages, None);
+                }
+            }
+        }
+    }
     let mut owner_protection = None;
     if owner_needs_dirty_check {
         let (owner, selected) = {

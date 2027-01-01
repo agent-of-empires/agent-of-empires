@@ -241,6 +241,12 @@ impl WindowTimes {
 
 /// Resources and turn ownership survive replacement of the control connection.
 pub struct SessionState {
+    /// The runner prompt a genuine `end_turn` response may validate a provider switch with.
+    prompt_candidate: std::sync::Mutex<Option<crate::acp::provider_switch::PromptCandidate>>,
+    /// The candidate's turn reported an error or a rejected quota window.
+    prompt_candidate_invalidated: AtomicBool,
+    /// The conversation was loaded or reattached, not created by this client.
+    loaded_from_storage: AtomicBool,
     /// Roots pinned once per session. `AcpClient::spawn` and `resume` pin them
     /// before the agent runs; `verify_fs_root` rechecks the recorded root identity
     /// on every launch and reattach.
@@ -316,6 +322,9 @@ impl SessionState {
 impl Default for SessionState {
     fn default() -> Self {
         Self {
+            prompt_candidate: Default::default(),
+            prompt_candidate_invalidated: Default::default(),
+            loaded_from_storage: Default::default(),
             fs_roots: std::sync::OnceLock::new(),
             terminals: TerminalManager::new(),
             terminal_claim: Arc::new(TerminalClaim::new()),
@@ -1231,8 +1240,15 @@ impl AcpClient {
                 let (info, cwd, config_path) =
                     (info.clone(), config.cwd.clone(), config.config_path.clone());
                 let profile = config.source_profile.clone();
+                let providers = config.agent_providers.clone();
                 let resolved = tokio::task::spawn_blocking(move || {
-                    SessionSandbox::from_info(&info, cwd.as_path(), &config_path, profile)
+                    SessionSandbox::from_info(
+                        &info,
+                        cwd.as_path(),
+                        &config_path,
+                        profile,
+                        providers,
+                    )
                 })
                 .await
                 .map_err(|e| AcpError::Spawn(format!("sandbox resolve task panicked: {e}")))??;
@@ -1489,8 +1505,13 @@ impl AcpClient {
         degraded: bool,
         adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
         execution: Option<&agent_profiles::Execution>,
+        prompt_candidate: Option<crate::acp::provider_switch::PromptCandidate>,
     ) -> Result<Self, AcpError> {
         let state = Arc::<SessionState>::default();
+        *state
+            .prompt_candidate
+            .lock()
+            .expect("prompt candidate mutex poisoned") = prompt_candidate;
         state.pin_presentations(execution);
         let expected_owner = match launch_lease
             .as_ref()
@@ -1990,6 +2011,19 @@ impl AcpClient {
         original: &str,
         attachments: &[AttachmentBlob],
     ) -> Result<(), AcpError> {
+        self.send_prompt_observing(text, original, attachments, None)
+            .await
+    }
+
+    /// `validation_origin` marks a real user prompt, whose genuine response may validate a
+    /// provider switch.
+    pub async fn send_prompt_observing(
+        &self,
+        text: &str,
+        original: &str,
+        attachments: &[AttachmentBlob],
+        validation_origin: Option<crate::acp::provider_switch::PromptValidationOrigin>,
+    ) -> Result<(), AcpError> {
         self.ensure_established()?;
         if self.cmd_tx.is_none() {
             return Err(AcpError::NotRunning);
@@ -2003,6 +2037,7 @@ impl AcpClient {
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
             original: (original != text).then(|| original.to_string()),
             token: 0,
+            validation_origin,
         }) {
             Ok(()) => return Ok(()),
             Err(prompt) => prompt,
@@ -2121,6 +2156,7 @@ impl AcpClient {
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
             original: None,
             token: 0,
+            validation_origin: None,
         };
         {
             let mut slot = self.connection_state.initial_prompt.lock().unwrap();

@@ -839,6 +839,7 @@ fn finish_stop_completion<S: BroadcastSink>(
                 crate::acp::event_sender::AcpEventData::from_host(Event::Stopped {
                     reason,
                     initiator: debt.initiator.clone(),
+                    prompt_response: None,
                 }),
             )
             .1
@@ -1179,6 +1180,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 crate::acp::event_sender::AcpEventData::from_host(Event::Stopped {
                     reason: "user_stopped".to_owned(),
                     initiator: None,
+                    prompt_response: None,
                 }),
             )
             .1
@@ -2142,6 +2144,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 crate::acp::event_sender::AcpEventData::from_host(Event::Stopped {
                     reason: reason.into(),
                     initiator: initiator.clone(),
+                    prompt_response: None,
                 }),
             )
             .1;
@@ -2756,6 +2759,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             CompletionPublisher::JoinDrain,
         )
         .await;
+        self.interrupt_retired_provider_worker(lease);
     }
 
     /// Settles a `Stopped` owed with no lease. A live lease settles its own debt.
@@ -3766,6 +3770,7 @@ pub(super) fn claim_orphan_stop(
             Ok(Some(Event::Stopped {
                 reason: owed.reason.into(),
                 initiator: owed.initiator.clone(),
+                prompt_response: None,
             }))
         }
         Some(_) => Err(()),
@@ -6838,7 +6843,7 @@ mod tests {
         assert!(
             events.iter().any(|stored| matches!(
                 stored.event.as_ref(),
-                Event::Stopped { reason, initiator }
+                Event::Stopped { reason, initiator, .. }
                     if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper")
             )),
             "expected Stopped with initiator=cos-reaper, got: {events:?}"

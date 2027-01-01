@@ -28,7 +28,17 @@ const LOSS_WRITE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 use super::runner::runner_socket_deadline;
 use super::session_identity::{
     ControlIngressMetadata, SessionIngress, ADAPTER_FRAMES_SHED_METHOD, CONTROL_FRAME_BYTES_FIELD,
+    PROMPT_STARTED_METHOD,
 };
+use crate::acp::provider_switch::{PromptCandidate, PromptValidationOrigin};
+use crate::acp::state::TurnIdentity;
+
+/// An admitted prompt waiting for the runner to assign its canonical id.
+pub struct PromptDispatch {
+    pub(super) origin: PromptValidationOrigin,
+    pub(super) native_session_id: String,
+    pub(super) turn: TurnIdentity,
+}
 
 /// Cancels a socket handshake abandoned mid-construction. Closing this exact
 /// channel cancels only its own runner.
@@ -231,6 +241,7 @@ pub enum PromptCompletion {
         scope: crate::acp::establishment::NativeRequestScope,
         window_id: Option<crate::acp::protocol::AcpPromptWindowId>,
         tx: oneshot::Sender<ControlPromptResult>,
+        candidate: Option<PromptDispatch>,
     },
     // Kept after delivery: a retained completion can arrive before the prompt
     // loop receives its outcome and clears prompt_in_flight.
@@ -1100,6 +1111,7 @@ impl DaemonControlClient {
         &self,
         request: serde_json::Value,
         scope: crate::acp::establishment::NativeRequestScope,
+        candidate: Option<PromptDispatch>,
     ) -> Result<oneshot::Receiver<ControlPromptResult>, AcpError> {
         self.connection_state.admit(|| ())?;
         let correlation = scope.correlation();
@@ -1122,6 +1134,7 @@ impl DaemonControlClient {
                 scope: pending_scope,
                 window_id: None,
                 tx,
+                candidate,
             };
             Ok(rx)
         })??;
@@ -1760,27 +1773,47 @@ pub(super) async fn connect_runner_control(
                         }
                     }
                     Ok(Some((ControlBody::PromptStarted { prompt_req_id, correlation, window_id }, _))) => {
-                        let mut completion =
-                            reader_completion.lock().expect("completion mutex poisoned");
-                        let abandoned = reader_abandoned_starts.load(AtomicOrdering::Relaxed);
-                        if abandoned > 0 {
-                            reader_abandoned_starts.store(abandoned - 1, AtomicOrdering::Relaxed);
-                        } else if let PromptCompletion::Pending {
-                            prompt_req_id: id @ None,
-                            scope,
-                            window_id: window,
-                            ..
-                        } = &mut *completion {
-                            if scope.correlation() == correlation {
-                                *id = Some(prompt_req_id);
-                                *window = Some(window_id);
-                                if let Some(local) = reader_connection_state
-                                    .native_prompt_window.lock().unwrap().as_mut()
-                                    .filter(|local| Some(local.correlation) == correlation)
-                                {
-                                    local.id = Some(window_id);
+                        let mut started = None;
+                        {
+                            let mut completion =
+                                reader_completion.lock().expect("completion mutex poisoned");
+                            let abandoned = reader_abandoned_starts.load(AtomicOrdering::Relaxed);
+                            if abandoned > 0 {
+                                reader_abandoned_starts.store(abandoned - 1, AtomicOrdering::Relaxed);
+                            } else if let PromptCompletion::Pending {
+                                prompt_req_id: id @ None,
+                                scope,
+                                window_id: window,
+                                candidate,
+                                ..
+                            } = &mut *completion {
+                                if scope.correlation() == correlation {
+                                    *id = Some(prompt_req_id);
+                                    *window = Some(window_id);
+                                    if let Some(local) = reader_connection_state
+                                        .native_prompt_window.lock().unwrap().as_mut()
+                                        .filter(|local| Some(local.correlation) == correlation)
+                                    {
+                                        local.id = Some(window_id);
+                                    }
+                                    started = candidate.take().map(|dispatch| PromptCandidate {
+                                        request_id: prompt_req_id,
+                                        origin: dispatch.origin,
+                                        native_session_id: dispatch.native_session_id,
+                                        turn: dispatch.turn,
+                                    });
                                 }
                             }
+                        }
+                        if let Some(candidate) = started {
+                            let line = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": PROMPT_STARTED_METHOD,
+                                "params": candidate,
+                            });
+                            if !shim_write_line_releasing(
+                                &reader_shim_write, &line, &reader_settled, &reader_connection_state,
+                            ).await { return; }
                         }
                     }
                     Ok(Some((
@@ -1806,6 +1839,7 @@ pub(super) async fn connect_runner_control(
                         let evidence = if matches!(outcome, control_protocol::PromptOutcome::Aborted) {
                             None
                         } else { evidence };
+                        let unsupported_session = is_unsupported_session_outcome(&outcome);
                         let waiter = {
                             let mut completion =
                                 reader_completion.lock().expect("completion mutex poisoned");
@@ -1840,6 +1874,7 @@ pub(super) async fn connect_runner_control(
                             let params = PromptCompletedMarker {
                                 prompt_req_id: Some(prompt_req_id),
                                 correlation,
+                                unsupported_session,
                                 ..PromptCompletedMarker::default()
                             };
                             let marker = CompletionMarkerLine {
@@ -1864,6 +1899,7 @@ pub(super) async fn connect_runner_control(
                         ) {
                             let params = PromptCompletedMarker {
                                 adopted: Some(Box::new(adopted)),
+                                unsupported_session,
                                 ..PromptCompletedMarker::default()
                             };
                             let marker = CompletionMarkerLine {
@@ -2484,11 +2520,14 @@ fn prepare_adopted_completion(
     {
         return None;
     }
+    let end_turn = is_raw_end_turn(&outcome);
     let (diagnostic, reason) = adopted_prompt_completion(outcome);
     Some(control_protocol::AdoptedPromptCompletion {
         turn,
         prompt_req_id,
         outcome_kind,
+        end_turn,
+        prompt_response: None,
         diagnostic,
         reason,
         evidence,
@@ -2524,6 +2563,8 @@ pub async fn publish_adopted_completion(
         mut diagnostic,
         mut reason,
         evidence,
+        prompt_response,
+        ..
     } = adopted;
     let correlation = evidence
         .as_deref()
@@ -2650,6 +2691,8 @@ pub async fn publish_adopted_completion(
     } else {
         None
     };
+    let prompt_response = prompt_response
+        .filter(|_| local_turn.is_some() && signals.error.is_none() && reason == "prompt_complete");
     if let Some(diagnostic) = &mut diagnostic {
         diagnostic.inherit_rate_limit_hint(|| {
             signals
@@ -2666,6 +2709,7 @@ pub async fn publish_adopted_completion(
         .send(Event::Stopped {
             reason,
             initiator: None,
+            prompt_response,
         })
         .await
         .is_err()
@@ -2723,6 +2767,36 @@ fn native_stores_match(
     left == right
         && left.as_ref().map(|store| store.exported_default_store)
             == right.as_ref().map(|store| store.exported_default_store)
+}
+
+/// Only the runner's own `end_turn` counts; a missing stop reason does not.
+pub(super) fn is_raw_end_turn(outcome: &control_protocol::PromptOutcome) -> bool {
+    matches!(outcome, control_protocol::PromptOutcome::Completed { stop_reason: Some(reason) } if reason == "end_turn")
+}
+
+fn is_unsupported_session_outcome(outcome: &control_protocol::PromptOutcome) -> bool {
+    let control_protocol::PromptOutcome::Error {
+        code,
+        message,
+        data,
+    } = outcome
+    else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    (*code == i32::from(agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND)
+        && data
+            .as_ref()
+            .is_some_and(|data| data.get("sessionId").is_some()))
+        || [
+            "unsupported acp session",
+            "unknown session",
+            "session not found",
+            "no such session",
+            "session does not exist",
+        ]
+        .iter()
+        .any(|phrase| message.contains(phrase))
 }
 
 /// Preserve private error code/data for structured classifiers. An abort is
@@ -2841,6 +2915,7 @@ mod tests {
             .prompt(
                 serde_json::json!({}),
                 crate::acp::establishment::NativeRequestScope::Observation,
+                None,
             )
             .await
             .unwrap();

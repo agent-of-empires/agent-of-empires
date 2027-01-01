@@ -142,14 +142,21 @@ impl RuntimeExecutionSnapshot {
         if !discard {
             return Ok(false);
         }
-        match runtime
-            .base
-            .remove_with_command(id, false, &mut self.command(&[]))
-        {
+        let remove = |target: &str| match runtime.base.remove_with_command(
+            target,
+            false,
+            &mut self.command(&[]),
+        ) {
             Ok(()) => Ok(true),
             Err(DockerError::ContainerNotFound(_)) => Ok(false),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
+        };
+        let removed = remove(id)?;
+        // A replaced one still mounts the slot too.
+        for aside in super::aside::list(&runtime, &mut self.command(&[]), name)? {
+            remove(&aside)?;
         }
+        Ok(removed)
     }
 
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {
@@ -535,6 +542,526 @@ exit 3"#;
     }
 }
 
+/// A frozen command route and the physical engine/store checked through it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SandboxSwitchRuntime {
+    pub snapshot: RuntimeExecutionSnapshot,
+    proof: SandboxSwitchEngine,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum SandboxSwitchEngine {
+    Docker {
+        id: String,
+    },
+    Podman {
+        endpoint: String,
+        graph_root: String,
+        run_root: String,
+        driver: String,
+    },
+    Apple,
+}
+
+/// An observed guest, not merely the name through which it was found.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SandboxSwitchGuest {
+    pub name: String,
+    pub id: String,
+    pub switch_label: Option<String>,
+    engine: SandboxSwitchEngine,
+    apple_route: Option<RuntimeExecutionSnapshot>,
+    incarnation: Option<String>,
+}
+
+impl SandboxSwitchGuest {
+    /// A rename does not transfer custody to a different guest.
+    pub fn same_guest(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.engine == other.engine
+            && self.switch_label == other.switch_label
+            && self.apple_route == other.apple_route
+            && self.incarnation == other.incarnation
+            && (!matches!(self.engine, SandboxSwitchEngine::Apple)
+                || self.incarnation.is_some() && self.apple_route.is_some())
+    }
+}
+
+impl SandboxSwitchRuntime {
+    pub fn capture(runtime: &ContainerRuntime) -> anyhow::Result<Self> {
+        Self::from_snapshot(RuntimeExecutionSnapshot::capture(runtime)?)
+    }
+
+    /// Check the saved route, without resolving the user's current runtime settings.
+    pub fn from_snapshot(snapshot: RuntimeExecutionSnapshot) -> anyhow::Result<Self> {
+        let proof = Self::observe_engine(&snapshot)?;
+        Ok(Self { snapshot, proof })
+    }
+
+    fn observe_engine(snapshot: &RuntimeExecutionSnapshot) -> anyhow::Result<SandboxSwitchEngine> {
+        use crate::session::ContainerRuntimeName as Name;
+        anyhow::ensure!(
+            snapshot.program.is_absolute() && snapshot.cwd.is_absolute(),
+            "the recorded sandbox runtime does not have an absolute command route"
+        );
+        Ok(match snapshot.kind {
+            Name::Docker => {
+                let info = snapshot.probe_json(&["info", "--format", "{{json .ID}}"])?;
+                let id = nonempty_string(Some(&info), "Docker engine identity")?;
+                SandboxSwitchEngine::Docker { id: id.into() }
+            }
+            Name::Podman => {
+                let info = snapshot.probe_json(&[
+                    "info",
+                    "--format",
+                    r#"{"store":{{json .Store}},"remote":{{json .Host.ServiceIsRemote}}}"#,
+                ])?;
+                anyhow::ensure!(
+                    info.get("remote").and_then(Value::as_bool)
+                        == Some(snapshot.endpoint != "local://podman"),
+                    "Podman did not confirm the recorded transport locality"
+                );
+                let graph_root =
+                    nonempty_string(info.pointer("/store/graphRoot"), "Podman graph root")?;
+                let run_root = nonempty_string(info.pointer("/store/runRoot"), "Podman run root")?;
+                anyhow::ensure!(
+                    std::path::Path::new(graph_root).is_absolute()
+                        && std::path::Path::new(run_root).is_absolute(),
+                    "Podman did not identify absolute store roots"
+                );
+                SandboxSwitchEngine::Podman {
+                    endpoint: snapshot.endpoint.clone(),
+                    graph_root: graph_root.into(),
+                    run_root: run_root.into(),
+                    driver: nonempty_string(
+                        info.pointer("/store/graphDriverName"),
+                        "Podman storage driver",
+                    )?
+                    .into(),
+                }
+            }
+            Name::AppleContainer => {
+                snapshot.probe(&["system", "status"])?;
+                SandboxSwitchEngine::Apple
+            }
+        })
+    }
+
+    pub fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Self::observe_engine(&self.snapshot)? == self.proof,
+            "the recorded sandbox engine or store has changed; all guests were kept"
+        );
+        Ok(())
+    }
+
+    pub fn same_runtime(&self, other: &Self) -> bool {
+        self.snapshot.kind == other.snapshot.kind
+            && self.proof == other.proof
+            && (!matches!(self.proof, SandboxSwitchEngine::Apple)
+                || self.snapshot == other.snapshot)
+    }
+
+    /// Apple exposes only a reusable name to delete, not a conditional incarnation handle.
+    pub fn supports_exact_mutation(&self) -> bool {
+        !matches!(self.proof, SandboxSwitchEngine::Apple)
+    }
+
+    pub fn inspect(&self, target: &str) -> anyhow::Result<Option<SandboxSwitchGuest>> {
+        self.check()?;
+        let guest = self.inspect_checked(target)?;
+        self.check()?;
+        Ok(guest)
+    }
+
+    fn inspect_checked(&self, target: &str) -> anyhow::Result<Option<SandboxSwitchGuest>> {
+        anyhow::ensure!(
+            !target.is_empty() && !target.starts_with('-'),
+            "invalid sandbox target"
+        );
+        let format = if matches!(self.proof, SandboxSwitchEngine::Podman { .. }) {
+            r#"{"id":{{json .ID}},"name":{{json .Name}},"labels":{{json .Config.Labels}}}"#
+        } else {
+            r#"{"id":{{json .Id}},"name":{{json .Name}},"labels":{{json .Config.Labels}}}"#
+        };
+        let mut command = self.snapshot.command(&[]);
+        if matches!(self.proof, SandboxSwitchEngine::Apple) {
+            command.args(["inspect", target]);
+        } else {
+            command.args(["container", "inspect", "--format", format, target]);
+        }
+        let runtime = self.snapshot.runtime();
+        let output = runtime.base.probe_output(&mut command)?;
+        if !output.status.success() {
+            // Only a runtime-recognized missing guest is absence. A timeout,
+            // denial, or connectivity failure cannot clear recorded custody.
+            let stderr = std::str::from_utf8(&output.stderr)?;
+            anyhow::ensure!(
+                output.status.code().is_some(),
+                "sandbox inspect was interrupted"
+            );
+            runtime.base.classify_probe_failure(stderr)?;
+            return Ok(None);
+        }
+        let inspected: Value = serde_json::from_slice(&output.stdout)?;
+        self.guest_from_inspect(target, &inspected)
+    }
+
+    fn guest_from_inspect(
+        &self,
+        target: &str,
+        inspected: &Value,
+    ) -> anyhow::Result<Option<SandboxSwitchGuest>> {
+        let apple = matches!(self.proof, SandboxSwitchEngine::Apple);
+        let inspected = if apple {
+            let guests = inspected
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("Apple inspect did not return an inventory"))?;
+            if guests.is_empty() {
+                return Ok(None);
+            }
+            anyhow::ensure!(
+                guests.len() == 1,
+                "sandbox inspect returned more than one guest"
+            );
+            &guests[0]
+        } else {
+            inspected
+        };
+        let id = nonempty_string(
+            if apple {
+                inspected
+                    .get("id")
+                    .or_else(|| inspected.pointer("/configuration/id"))
+            } else {
+                inspected.get("id")
+            },
+            "sandbox identity",
+        )?;
+        if !apple {
+            anyhow::ensure!(
+                full_container_id(id),
+                "sandbox inspect did not return a full container ID"
+            );
+        }
+        let name = if apple {
+            id
+        } else {
+            nonempty_string(inspected.get("name"), "sandbox name")?.trim_start_matches('/')
+        };
+        let observed_target = if !apple && full_container_id(target) {
+            id
+        } else {
+            name
+        };
+        anyhow::ensure!(
+            !name.is_empty() && target == observed_target,
+            "sandbox inspect returned a different guest"
+        );
+        let labels = if apple {
+            inspected.pointer("/configuration/labels")
+        } else {
+            inspected.get("labels")
+        };
+        let switch_label = match labels {
+            Some(Value::Object(labels)) => labels
+                .get(super::container_interface::SWITCH_LABEL)
+                .map(|value| {
+                    nonempty_string(Some(value), "sandbox switch label").map(str::to_owned)
+                })
+                .transpose()?,
+            Some(Value::Null) if !apple => None,
+            _ => anyhow::bail!("sandbox inspect did not establish its labels"),
+        };
+        let incarnation = if apple {
+            let created = nonempty_string(
+                inspected.pointer("/configuration/creationDate"),
+                "Apple guest creation date",
+            )?;
+            let timestamp = created.parse::<jiff::Timestamp>()?;
+            anyhow::ensure!(
+                timestamp.as_second() > 0,
+                "Apple guest has no creation evidence"
+            );
+            // Some CLI releases round creationDate to seconds. A per-create switch UUID
+            // is then required; a reusable name and rounded time are not an incarnation.
+            anyhow::ensure!(
+                timestamp.subsec_nanosecond() != 0
+                    || switch_label
+                        .as_deref()
+                        .is_some_and(|label| uuid::Uuid::parse_str(label).is_ok()),
+                "Apple guest has no precise incarnation evidence; it was kept"
+            );
+            Some(created.into())
+        } else {
+            None
+        };
+        Ok(Some(SandboxSwitchGuest {
+            name: name.into(),
+            id: id.into(),
+            switch_label,
+            engine: self.proof.clone(),
+            apple_route: apple.then(|| self.snapshot.clone()),
+            incarnation,
+        }))
+    }
+
+    /// Preparation must not adopt or sweep an earlier switch's parked guests.
+    pub fn ensure_no_asides(&self, usual_name: &str) -> anyhow::Result<()> {
+        self.check()?;
+        let has_asides = if matches!(self.proof, SandboxSwitchEngine::Apple) {
+            let inventory = self
+                .snapshot
+                .probe_json(&["list", "--all", "--format", "json"])?;
+            let guests = inventory
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("Apple list did not return an inventory"))?;
+            let mut found = false;
+            for guest in guests {
+                let name = nonempty_string(
+                    guest
+                        .get("id")
+                        .or_else(|| guest.pointer("/configuration/id")),
+                    "Apple guest name",
+                )?;
+                found |= name.strip_suffix(usual_name).is_some_and(|prefix| {
+                    matches!(prefix, "old-" | "moved-") || prefix.starts_with("tool-")
+                });
+            }
+            found
+        } else {
+            !super::aside::list(
+                &self.snapshot.runtime(),
+                &mut self.snapshot.command(&[]),
+                usual_name,
+            )?
+            .is_empty()
+        };
+        anyhow::ensure!(
+            !has_asides,
+            "an earlier sandbox guest is still parked; all guests were kept"
+        );
+        self.check()
+    }
+
+    fn owned_guest(
+        &self,
+        guest: &SandboxSwitchGuest,
+    ) -> anyhow::Result<Option<SandboxSwitchGuest>> {
+        anyhow::ensure!(
+            guest.engine == self.proof
+                && match self.proof {
+                    SandboxSwitchEngine::Apple => {
+                        guest.apple_route.as_ref() == Some(&self.snapshot)
+                            && guest.incarnation.is_some()
+                    }
+                    _ => {
+                        guest.apple_route.is_none()
+                            && guest.incarnation.is_none()
+                            && full_container_id(&guest.id)
+                    }
+                },
+            "sandbox guest belongs to another runtime"
+        );
+        let current = self.inspect(&guest.id)?;
+        if let Some(current) = &current {
+            anyhow::ensure!(
+                guest.same_guest(current),
+                "sandbox guest incarnation has changed; it was kept"
+            );
+        }
+        Ok(current)
+    }
+
+    /// Stops only the recorded guest, through the saved command route.
+    pub fn stop_exact(&self, guest: &SandboxSwitchGuest) -> anyhow::Result<()> {
+        if self.owned_guest(guest)?.is_none() {
+            return Ok(());
+        }
+        self.snapshot.stop_container(&guest.id)?;
+        if self.owned_guest(guest)?.is_none() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !self.guest_running(guest)?,
+            "the recorded sandbox guest is still running"
+        );
+        Ok(())
+    }
+
+    /// Starts a proved reuse without selecting the current runtime configuration again.
+    pub fn start_exact(&self, guest: &SandboxSwitchGuest) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.owned_guest(guest)?.is_some(),
+            "the recorded sandbox guest is absent"
+        );
+        self.snapshot.probe(&["start", &guest.id])?;
+        anyhow::ensure!(
+            self.owned_guest(guest)?.is_some(),
+            "the started sandbox guest is absent"
+        );
+        anyhow::ensure!(
+            self.guest_running(guest)?,
+            "the recorded sandbox guest did not stay running"
+        );
+        Ok(())
+    }
+
+    pub fn require_running(&self, guest: &SandboxSwitchGuest) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.owned_guest(guest)?.is_some() && self.guest_running(guest)?,
+            "the staged sandbox guest is not running on its saved runtime"
+        );
+        Ok(())
+    }
+
+    fn guest_running(&self, guest: &SandboxSwitchGuest) -> anyhow::Result<bool> {
+        let running = if matches!(self.proof, SandboxSwitchEngine::Apple) {
+            let inspected = self.snapshot.probe_json(&["inspect", &guest.id])?;
+            anyhow::ensure!(
+                self.guest_from_inspect(&guest.id, &inspected)?
+                    .is_some_and(|current| guest.same_guest(&current)),
+                "Apple guest incarnation has changed; it was kept"
+            );
+            let status = inspected.pointer("/0/status");
+            match status.and_then(|status| {
+                status
+                    .as_str()
+                    .or_else(|| status.get("state").and_then(Value::as_str))
+            }) {
+                Some("running") => true,
+                Some("stopped") => false,
+                _ => anyhow::bail!("Apple guest running state could not be established"),
+            }
+        } else {
+            self.snapshot
+                .probe_json(&[
+                    "container",
+                    "inspect",
+                    "-f",
+                    "{{json .State.Running}}",
+                    &guest.id,
+                ])?
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("sandbox running state could not be established"))?
+        };
+        self.check()?;
+        Ok(running)
+    }
+
+    /// Confirms no running use of the exact old guest before retirement.
+    pub fn stopped_or_absent(&self, guest: &SandboxSwitchGuest) -> anyhow::Result<bool> {
+        if self.owned_guest(guest)?.is_none() {
+            return Ok(true);
+        }
+        Ok(!self.guest_running(guest)?)
+    }
+
+    /// Let the engine reject a running predecessor instead of forcing retirement.
+    pub fn remove_stopped_exact(&self, guest: &SandboxSwitchGuest) -> anyhow::Result<()> {
+        if self.owned_guest(guest)?.is_none() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.supports_exact_mutation(),
+            "this runtime cannot remove an exact guest incarnation; it was kept"
+        );
+        self.snapshot.probe(&["rm", "--", &guest.id])?;
+        anyhow::ensure!(
+            self.inspect(&guest.id)?.is_none(),
+            "the recorded sandbox guest remains after removal"
+        );
+        Ok(())
+    }
+
+    /// Removes only this immutable guest ID, never its replacement or any volumes.
+    /// The caller must exclude live users and hold the session's lifecycle exclusion.
+    pub fn remove_exact(&self, guest: &SandboxSwitchGuest) -> anyhow::Result<()> {
+        if self.owned_guest(guest)?.is_none() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.supports_exact_mutation(),
+            "this runtime cannot remove an exact guest incarnation; it was kept"
+        );
+        self.snapshot.probe(&["rm", "-f", "--", &guest.id])?;
+        anyhow::ensure!(
+            self.inspect(&guest.id)?.is_none(),
+            "the recorded sandbox guest remains after removal"
+        );
+        Ok(())
+    }
+
+    /// Parks exactly the stopped predecessor under the existing replacement-aside name.
+    pub fn park_exact(&self, guest: &SandboxSwitchGuest, usual_name: &str) -> anyhow::Result<()> {
+        let aside = format!("old-{usual_name}");
+        self.rename_exact(guest, usual_name, &aside)
+    }
+
+    /// Restores only this predecessor, refusing any different guest occupying its usual name.
+    pub fn rename_back(&self, guest: &SandboxSwitchGuest, usual_name: &str) -> anyhow::Result<()> {
+        let aside = format!("old-{usual_name}");
+        self.rename_exact(guest, &aside, usual_name)
+    }
+
+    fn rename_exact(
+        &self,
+        guest: &SandboxSwitchGuest,
+        source: &str,
+        destination: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !destination.is_empty() && !destination.starts_with('-'),
+            "invalid sandbox destination name"
+        );
+        let current = self
+            .owned_guest(guest)?
+            .ok_or_else(|| anyhow::anyhow!("the recorded sandbox guest is absent"))?;
+        if current.name == destination {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            current.name == source,
+            "the sandbox guest moved unexpectedly; it was kept"
+        );
+        anyhow::ensure!(
+            self.supports_exact_mutation(),
+            "this runtime cannot rename an exact guest; it was kept"
+        );
+        anyhow::ensure!(
+            self.inspect(destination)?.is_none(),
+            "another sandbox guest occupies the destination; both were kept"
+        );
+        anyhow::ensure!(
+            !self.guest_running(guest)?,
+            "the sandbox guest could not be proved stopped; it was kept"
+        );
+        self.snapshot.probe(&["rename", &guest.id, destination])?;
+        let renamed = self
+            .inspect(destination)?
+            .ok_or_else(|| anyhow::anyhow!("renamed sandbox guest is absent"))?;
+        anyhow::ensure!(
+            guest.same_guest(&renamed),
+            "sandbox rename did not preserve the recorded guest"
+        );
+        Ok(())
+    }
+}
+
+fn full_container_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn nonempty_string<'a>(value: Option<&'a Value>, what: &str) -> anyhow::Result<&'a str> {
+    value
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("runtime did not establish {what}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContainerExecutionSnapshot {
     pub(crate) runtime: RuntimeExecutionSnapshot,
@@ -728,6 +1255,66 @@ mod tests {
             }],
             shadow_mounts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn switch_guest_identity_survives_rename_but_not_substitution() {
+        let runtime = SandboxSwitchRuntime {
+            snapshot: snapshot(true).runtime,
+            proof: SandboxSwitchEngine::Docker {
+                id: "engine".into(),
+            },
+        };
+        let id = "a".repeat(64);
+        let mut inspected = serde_json::json!({"id": id, "name": "/usual", "labels": {}});
+        let original = runtime
+            .guest_from_inspect("usual", &inspected)
+            .unwrap()
+            .unwrap();
+        inspected["name"] = "old-usual".into();
+        let parked = runtime
+            .guest_from_inspect(&id, &inspected)
+            .unwrap()
+            .unwrap();
+        assert!(original.same_guest(&parked));
+        inspected["id"] = "b".repeat(64).into();
+        let replacement = runtime
+            .guest_from_inspect("old-usual", &inspected)
+            .unwrap()
+            .unwrap();
+        assert!(!original.same_guest(&replacement));
+        inspected["name"] = id.clone().into();
+        assert!(runtime.guest_from_inspect(&id, &inspected).is_err());
+    }
+
+    #[test]
+    fn apple_switch_guest_requires_an_incarnation_on_its_saved_route() {
+        let mut runtime = SandboxSwitchRuntime {
+            snapshot: snapshot(true).runtime,
+            proof: SandboxSwitchEngine::Apple,
+        };
+        runtime.snapshot.kind = ContainerRuntimeName::AppleContainer;
+        let mut inspected = serde_json::json!([{"configuration": {
+            "id": "usual", "labels": {}, "creationDate": "2026-12-31T12:00:00Z"
+        }}]);
+        assert!(runtime.guest_from_inspect("usual", &inspected).is_err());
+        inspected[0]["configuration"]["creationDate"] = "2026-12-31T12:00:00.123456789Z".into();
+        let guest = runtime
+            .guest_from_inspect("usual", &inspected)
+            .unwrap()
+            .unwrap();
+        runtime.snapshot.program = "/another/container".into();
+        let other_route = runtime
+            .guest_from_inspect("usual", &inspected)
+            .unwrap()
+            .unwrap();
+        assert!(!guest.same_guest(&other_route));
+        inspected[0]["configuration"]["creationDate"] = "2026-12-31T12:00:01.123456789Z".into();
+        let recycled = runtime
+            .guest_from_inspect("usual", &inspected)
+            .unwrap()
+            .unwrap();
+        assert!(!other_route.same_guest(&recycled));
     }
 
     #[test]

@@ -96,6 +96,16 @@ impl Future for SdkTaskObservation {
 }
 
 impl super::AcpClient {
+    /// Fills the slot `attach`'s `prompt_candidate` argument does, for a
+    /// harness with no provider-switch ledger to restore one from.
+    pub fn seed_prompt_candidate(&self, candidate: crate::acp::provider_switch::PromptCandidate) {
+        *self
+            .test_session_state()
+            .prompt_candidate
+            .lock()
+            .expect("prompt candidate mutex poisoned") = Some(candidate);
+    }
+
     pub fn test_session_state(&self) -> std::sync::Arc<super::SessionState> {
         self.reattach.as_ref().unwrap().state.clone()
     }
@@ -348,6 +358,7 @@ pub fn env_test_spawn_config(cwd: std::path::PathBuf) -> SpawnConfig {
     SpawnConfig {
         launch_lease: None,
         provider_routing: Vec::new(),
+        agent_providers: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,
         agent_key: "claude".into(),
@@ -409,6 +420,7 @@ pub fn reset_fake_spawn_config(script: &std::path::Path, cwd: &std::path::Path) 
     SpawnConfig {
         launch_lease: None,
         provider_routing: Vec::new(),
+        agent_providers: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,
         agent_key: "codex".into(),

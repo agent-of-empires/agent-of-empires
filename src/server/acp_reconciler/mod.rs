@@ -5,8 +5,12 @@ pub(crate) use idle::holds_worker;
 mod mcp_reload;
 mod rate_limit;
 mod resume;
+mod sandbox_switch;
 #[cfg(test)]
 pub(crate) use resume::seed_in_flight_status;
+pub(crate) use sandbox_switch::{
+    recover_staged_sandbox_switches, recover_startup_sandbox_switches,
+};
 #[cfg(test)]
 mod test_fixtures;
 
@@ -25,8 +29,6 @@ use crate::acp::state::StartupCause;
 use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
-#[cfg(test)]
-pub(crate) use rate_limit::install_rate_limit_continuation;
 pub(crate) use rate_limit::{
     discard_restart_continuation, prepare_restart_continuation, release_legacy_quota,
 };
@@ -328,7 +330,10 @@ fn is_untriaged_structured(i: &Instance) -> bool {
 
 /// Eligible for a reconciler-driven worker.
 pub(super) fn is_resumable(i: &Instance) -> bool {
-    is_untriaged_structured(i) && !i.is_idle_dormant() && i.launch_is_finalized()
+    is_untriaged_structured(i)
+        && !i.is_idle_dormant()
+        && i.launch_is_finalized()
+        && !sandbox_switch::blocks_resume(i)
 }
 
 /// Scoped `(user-prompt turn, agent-initiated turn)` knowledge in the log.
@@ -454,6 +459,7 @@ pub(super) async fn recover_unissued_switches(state: &Arc<AppState>) {
         .read()
         .await
         .iter()
+        .filter(|row| row.staged_sandbox_switch.is_none() && row.unsaved_container.is_none())
         .filter_map(|row| row.unissued_acp_switch().map(|_| row.clone()))
         .collect();
     for row in candidates {
@@ -535,6 +541,7 @@ pub async fn reconcile_acp_workers(
         restart_requested.insert(id);
     }
     crate::server::acp_events::commit_background_bindings(state).await;
+    recover_staged_sandbox_switches(state).await;
     recover_unissued_switches(state).await;
     for id in supervisor.take_respawn_requests() {
         // A teardown in flight settles later; the request waits for it, or the
@@ -718,6 +725,12 @@ pub async fn reconcile_acp_workers(
         if released_from_park.get(&id) == Some(&rate_limit::ParkRelease::QuotaTask) {
             continue;
         }
+        if supervisor.is_switching(&id) {
+            if restart_requested.contains(&id) {
+                supervisor.note_explicit_retry(&id);
+            }
+            continue;
+        }
         if let Some(DeferredResume::Unavailable {
             scope,
             refusal,
@@ -864,6 +877,7 @@ pub async fn reconcile_acp_workers(
                 }
             }
         }
+
         // A stop fences automatic resumes, but is not a crash-loop park.
         if crate::process::worker_registry::stop_requested(&id) {
             let owes_notice = with_queued_prompts.contains(&id) && !stop_notified.contains(&id);
@@ -1356,6 +1370,7 @@ async fn drain_queued_prompts(state: &Arc<AppState>) {
                             | crate::session::Status::Error
                     )
                     && is_untriaged_structured(i)
+                    && !sandbox_switch::blocks_resume(i)
             })
             .map(|i| (i.id.clone(), i.is_idle_dormant()))
             .collect()
@@ -1393,6 +1408,7 @@ async fn drain_scheduled_prompts(state: &Arc<AppState>) {
         .iter()
         .filter(|inst| {
             is_untriaged_structured(inst)
+                && !sandbox_switch::blocks_resume(inst)
                 && inst.status != crate::session::Status::Stopped
                 && crate::server::session_service::has_due_prompt(inst, now)
         })
@@ -1479,16 +1495,16 @@ async fn sweep_orphan_workers(state: &Arc<AppState>, live: &HashSet<&String>) {
     let Ok(records) = crate::process::worker_registry::list() else {
         return;
     };
-    let pending_handoffs: HashSet<String> = state
+    let retained_custody: HashSet<String> = state
         .instances
         .read()
         .await
         .iter()
-        .filter(|row| row.terminal_handoff.is_some())
+        .filter(|row| row.terminal_handoff.is_some() || sandbox_switch::blocks_resume(row))
         .map(|row| row.id.clone())
         .collect();
     for record in records {
-        if pending_handoffs.contains(&record.session_id) || live.contains(&record.session_id) {
+        if retained_custody.contains(&record.session_id) || live.contains(&record.session_id) {
             continue;
         }
         let runner = crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record);
@@ -2659,6 +2675,7 @@ mod tests {
             Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             },
         ];
         state.acp_supervisor.flush_events();
@@ -3427,6 +3444,22 @@ mod tests {
         );
         assert_eq!(tick.respawn_history[id].len(), 2, "counted, not wiped");
         assert!(state.acp_supervisor.take_startup_requeues().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_session_whose_switch_is_under_way_is_started_only_after_it() {
+        let id = "s-switching";
+        let (_home, state, _project) = test_state(id);
+        let mut tick = Tick::default();
+        let switching = state.acp_supervisor.begin_switch_request(id).unwrap();
+        state.acp_supervisor.request_respawn(id);
+        tick.run(&state).await;
+        assert_eq!(startup_errors(&state, id), 0);
+
+        drop(switching);
+        tick.run(&state).await;
+        assert_eq!(startup_errors(&state, id), 1);
     }
 
     /// CapacityFull re-arms instead of pinning (a restart would hide a stuck

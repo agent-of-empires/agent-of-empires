@@ -211,7 +211,7 @@ fn joins_user_slice(output: &str, rootless_marker: &str) -> bool {
         && words.any(|word| word.trim_matches(['[', ']']) == rootless_marker)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct RuntimeBase {
     pub binary: &'static str,
     pub name: &'static str,
@@ -221,6 +221,8 @@ pub(crate) struct RuntimeBase {
     /// its pulls show a spinner.
     pub pull_progress: Option<fn(&str) -> Option<LayerUpdate>>,
     pub remove_subcommand: &'static str,
+    /// `None` where a container's name can never change.
+    pub rename_subcommand: Option<&'static str>,
     pub supports_read_only_volumes: bool,
     pub supports_remove_volumes: bool,
     pub supports_named_volumes: bool,
@@ -259,6 +261,7 @@ impl RuntimeBase {
         pull_prefix: &["pull"],
         pull_progress: Some(super::pull_progress::docker_layer),
         remove_subcommand: "rm",
+        rename_subcommand: Some("rename"),
         supports_read_only_volumes: true,
         supports_remove_volumes: true,
         supports_named_volumes: true,
@@ -291,6 +294,7 @@ impl RuntimeBase {
         // `auto` already picks plain without a TTY; this keeps it from depending on that.
         pull_progress: None,
         remove_subcommand: "delete",
+        rename_subcommand: None,
         supports_read_only_volumes: false,
         supports_remove_volumes: false,
         supports_named_volumes: false,
@@ -315,6 +319,7 @@ impl RuntimeBase {
         pull_prefix: &["pull"],
         pull_progress: None,
         remove_subcommand: "rm",
+        rename_subcommand: Some("rename"),
         supports_read_only_volumes: true,
         supports_remove_volumes: true,
         supports_named_volumes: true,
@@ -653,7 +658,8 @@ impl RuntimeBase {
         };
         if self.supports_labels {
             use crate::containers::container_interface::{
-                AGENT_TOOL_LABEL, SHARED_CREDENTIAL_MOUNTS_LABEL, WORKSPACE_ROOT_LABEL,
+                AGENT_TOOL_LABEL, PROVIDER_INPUTS_LABEL, SHARED_CREDENTIAL_MOUNTS_LABEL,
+                SWITCH_LABEL, WORKSPACE_ROOT_LABEL,
             };
             push(
                 "--label",
@@ -681,11 +687,20 @@ impl RuntimeBase {
                     format!("{AGENT_TOOL_LABEL}={}", config.agent_tool),
                 );
             }
+            // Also when empty: a container without it was created before it existed.
+            let inputs = match &config.provider_sources {
+                Some(sources) => serde_json::json!(sources),
+                None => serde_json::json!(config.provider_inputs),
+            };
+            push("--label", format!("{PROVIDER_INPUTS_LABEL}={inputs}"));
             if let Some(root) = config.workspace_root_identity {
                 push(
                     "--label",
                     format!("{WORKSPACE_ROOT_LABEL}={}:{}", root.dev, root.ino),
                 );
+            }
+            if let Some(switch) = &config.switch {
+                push("--label", format!("{SWITCH_LABEL}={switch}"));
             }
         }
 
@@ -881,9 +896,44 @@ impl RuntimeBase {
         });
         let run = |args: &[String]| {
             tracing::debug!(target: "containers.runtime", "{} create args: {}", self.name, args.join(" "));
-            let mut cmd = self.command_in_slice(cgroup_parent, name);
+            let frozen = config
+                .switch_runtime
+                .as_ref()
+                .map(|snapshot| snapshot.command(&[]));
+            let mut cmd = if let Some(frozen) = &frozen {
+                let words = cgroup_parent
+                    .filter(|_| self.is_podman())
+                    .and_then(|slice| crate::process::systemd::container_scope_prefix(slice, name));
+                let mut cmd = if let Some(words) = words {
+                    let mut cmd = Command::new(&words[0]);
+                    cmd.args(&words[1..]).arg(frozen.get_program());
+                    cmd
+                } else {
+                    Command::new(frozen.get_program())
+                };
+                cmd.args(frozen.get_args());
+                if let Some(cwd) = frozen.get_current_dir() {
+                    cmd.current_dir(cwd);
+                }
+                cmd
+            } else {
+                self.command_in_slice(cgroup_parent, name)
+            };
             cmd.args(args);
             cmd.envs(inherit.iter().map(|(key, value)| (key, value)));
+            if let Some(frozen) = &frozen {
+                // The runtime's route wins over container-target inherited values.
+                for (key, value) in frozen.get_envs() {
+                    if let Some(value) = value {
+                        cmd.env(key, value);
+                    } else {
+                        cmd.env_remove(key);
+                    }
+                }
+                if self.is_podman() {
+                    cmd.env_remove("INVOCATION_ID");
+                }
+            }
             if let Some(file) = TargetEnvFile::create(&environment.target_env)? {
                 file.attach(&mut cmd)?;
             }
@@ -1037,6 +1087,27 @@ impl RuntimeBase {
             return Err(DockerError::StopFailed(sanitize_stderr(&stderr)));
         }
 
+        Ok(())
+    }
+
+    pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        let Some(subcommand) = self.rename_subcommand else {
+            return Err(DockerError::RenameFailed(format!(
+                "{} cannot rename a container",
+                self.name
+            )));
+        };
+        tracing::info!(target: "containers.runtime", runtime = %self.name, %from, %to, "renaming container");
+        let mut cmd = self.command();
+        cmd.args([subcommand, from, to]);
+        let output = self.probe_output(&mut cmd)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if self.is_not_found(&stderr) {
+                return Err(DockerError::ContainerNotFound(from.to_string()));
+            }
+            return Err(DockerError::RenameFailed(sanitize_stderr(&stderr)));
+        }
         Ok(())
     }
 
@@ -1989,7 +2060,7 @@ mod tests {
             labels.retain(|label| *label != cgroup_label);
             assert_eq!(labels[0], "com.agent-of-empires.sandbox-store-generation=2");
             assert!(labels[1].starts_with("com.agent-of-empires.mount-fingerprint="));
-            assert_eq!(labels.len(), 2);
+            assert_eq!(labels[2..], ["com.agent-of-empires.provider-inputs=[]"]);
             let shared_args = create_args(base, shared());
             let mut labels = values_of(&shared_args, "--label");
             labels.retain(|label| *label != cgroup_label);
@@ -1998,6 +2069,7 @@ mod tests {
                 [
                     "com.agent-of-empires.shared-credential-mounts=/root/.claude/.credentials.json",
                     "com.agent-of-empires.agent-tool=claude",
+                    "com.agent-of-empires.provider-inputs=[]",
                 ]
             );
         }
