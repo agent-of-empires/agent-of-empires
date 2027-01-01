@@ -1508,7 +1508,7 @@ impl Session {
         lines: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<(String, Option<PaneCursor>)> {
-        self.capture_window(lines, false, None, None, deadline)
+        self.capture_window(lines, false, false, None, None, deadline)
             .map(|capture| (capture.content, capture.cursor))
     }
 
@@ -1528,11 +1528,12 @@ impl Session {
         if pane0.is_none() {
             *pane0 = super::utils::first_pane_id_with_deadline(&self.name, &deadline);
         }
-        let mut capture = self.capture_window(lines, true, pane0.as_deref(), None, &deadline);
+        let mut capture =
+            self.capture_window(lines, true, false, pane0.as_deref(), None, &deadline);
         if capture.is_err() && pane0.is_some() {
             // The cached pane may have exited; retry once with a fresh pane 0.
             *pane0 = super::utils::first_pane_id_with_deadline(&self.name, &deadline);
-            capture = self.capture_window(lines, true, pane0.as_deref(), None, &deadline);
+            capture = self.capture_window(lines, true, false, pane0.as_deref(), None, &deadline);
         }
         if !matches!(&capture, Ok(c) if !c.content.is_empty()) {
             *pane0 = None;
@@ -1557,8 +1558,14 @@ impl Session {
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<WindowCapture> {
         let pane = &receipt.identity.pane_id;
-        let capture =
-            self.capture_window(lines, with_wraps, Some(pane), Some(receipt), deadline)?;
+        let capture = self.capture_window(
+            lines,
+            with_wraps,
+            false,
+            Some(pane),
+            Some(receipt),
+            deadline,
+        )?;
         anyhow::ensure!(
             super::utils::observe_input_pane(&self.name, pane, deadline)? == *receipt,
             InputTargetChanged
@@ -1588,6 +1595,7 @@ impl Session {
         let capture = self.capture_window(
             lines,
             true,
+            true,
             Some(&receipt.identity.pane_id),
             Some(receipt),
             deadline,
@@ -1600,6 +1608,7 @@ impl Session {
         &self,
         lines: usize,
         with_wraps: bool,
+        pane_only: bool,
         known_pane0: Option<&str>,
         bound: Option<&crate::session::LegacyToolObservation>,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -1777,7 +1786,7 @@ impl Session {
         let Some((count, window_width, window_height)) = dims else {
             return Ok(single(pane0_content, cursor));
         };
-        if count <= 1 || window_width == 0 || window_height == 0 {
+        if pane_only || count <= 1 || window_width == 0 || window_height == 0 {
             return Ok(single(pane0_content, cursor));
         }
         // Zoom changes geometry, not the agent pane's capture or input identity.
@@ -6917,7 +6926,11 @@ mod tests {
                 "-d",
                 "-s",
                 guard.name(),
-                "printf 'retained failure'; read answer",
+                "-x",
+                "80",
+                "-y",
+                "12",
+                "printf 'scrollback-marker\\n'; i=0; while [ $i -lt 40 ]; do printf 'scroll-%02d\\n' \"$i\"; i=$((i+1)); done; printf 'retained failure'; read answer",
                 ";",
                 "set-option",
                 "-p",
@@ -6927,8 +6940,36 @@ mod tests {
                 "on",
             ])
             .output()?;
-        anyhow::ensure!(output.status.success(), "create retained pane");
+        anyhow::ensure!(output.status.success(), "create retained pane with history");
+        let session = Session::from_name(guard.name());
+        wait_for_pane_text(&session, "retained failure");
         let pane_id = only_pane_id(guard.name());
+        let output = crate::tmux::tmux_command()
+            .args([
+                "split-window",
+                "-h",
+                "-t",
+                &pane_id,
+                "printf 'sibling-marker'; read sibling",
+            ])
+            .output()?;
+        anyhow::ensure!(output.status.success(), "create sibling pane");
+        let listing = crate::tmux::tmux_command()
+            .args(["list-panes", "-t", guard.name(), "-F", "#{pane_id}"])
+            .output()?;
+        anyhow::ensure!(listing.status.success(), "list split panes");
+        let sibling_id = String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .find(|id| *id != pane_id.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("sibling pane missing"))?;
+        wait_for_text(&session, "sibling-marker", "sibling pane", |_| {
+            let output = crate::tmux::tmux_command()
+                .args(["capture-pane", "-p", "-t", &sibling_id])
+                .output()?;
+            anyhow::ensure!(output.status.success(), "capture sibling pane");
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        });
         let output = crate::tmux::tmux_command()
             .args(["send-keys", "-t", &pane_id, "Enter"])
             .output()?;
@@ -6939,11 +6980,16 @@ mod tests {
         let (receipt, state, _) = crate::tmux::utils::observe_pane(guard.name(), &deadline)?
             .expect("dead pane remains present");
         assert_eq!(state, crate::tmux::utils::PaneProbe::Dead);
+        assert_eq!(receipt.identity.pane_id, pane_id);
         assert!(crate::tmux::utils::observe_input_pane(guard.name(), &pane_id, &deadline).is_err());
-        let session = Session::from_name(guard.name());
-        let (content, _, _) =
-            session.capture_observed_window_with_deadline(10, &receipt, &deadline)?;
+        let (content, cursor, _) =
+            session.capture_observed_window_with_deadline(64, &receipt, &deadline)?;
+        let cursor = cursor.ok_or_else(|| anyhow::anyhow!("observed pane cursor missing"))?;
+        assert!(content.contains("scrollback-marker"));
         assert!(content.contains("retained failure"));
+        assert!(!content.contains("sibling-marker"));
+        assert!(cursor.history_size > 0);
+        assert!(cursor.composite_pane0.is_none());
         Ok(())
     }
 
