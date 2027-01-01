@@ -143,8 +143,19 @@ async fn dead_runner_replacement_commits_its_own_retained_load_receipt() {
                 .await;
             tokio::time::timeout(Duration::from_secs(10), async {
                 let (mut assigned, mut capabilities) = (false, false);
+                let mut maintenance = tokio::time::interval(Duration::from_millis(20));
                 while !assigned || !capabilities {
-                    let frame = frames.recv().await.unwrap();
+                    let frame = tokio::select! {
+                        frame = frames.recv() => frame.unwrap(),
+                        _ = maintenance.tick() => {
+                            assert_eq!(supervisor.current_lease(&id).as_ref(), Some(&lease));
+                            // The harness has no reconciler to install this deferred constructor.
+                            if lease.retirement().has_deferred() {
+                                supervisor.resume_deferred(&id).await.unwrap();
+                            }
+                            continue;
+                        }
+                    };
                     if frame.session_id != id || frame.worker_generation != Some(lease.epoch()) {
                         continue;
                     }
@@ -164,8 +175,7 @@ async fn dead_runner_replacement_commits_its_own_retained_load_receipt() {
             let replacement = scope.observe_external_resume(id.clone(), frames).await;
             assert_eq!(replacement.lease, lease);
             replacement.ready().await;
-            // Native Load can issue before install. Locking the registry earlier
-            // can defer installation to the reconciler, which this test does not run.
+            // Do not contend with installation before it publishes readiness.
             let registry = worker_registry::registry_lock_until(
                 &id,
                 tokio::time::Instant::now() + Duration::from_secs(5),
