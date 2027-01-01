@@ -16,10 +16,11 @@ use super::spawn::{
 
 const SAVE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Claude writes a reply's metadata and thinking on earlier lines with the same id.
 const SAVED_SCRIPT: &str = r#"c=$(printenv "$1")
 [ -n "$c" ] || c=$HOME/$2
 for f in "$c/$3"/*/"$4"; do
-  [ -f "$f" ] && grep -qF -- "$5" "$f" && exit 0
+  [ -f "$f" ] && grep -F -- "$5" "$f" | grep -q '"type":"text".*}$' && exit 0
 done
 exit 1
 "#;
@@ -94,7 +95,7 @@ impl SessionSandbox {
                 &declared.default_dir,
                 layout.directory,
                 &store::transcript_name(layout, conversation_id)?,
-                &serde_json::to_string(reply_id)?,
+                &format!("\"id\":{}", serde_json::to_string(reply_id)?),
             ]
             .map(String::from);
             let runtime = crate::containers::get_container_runtime();

@@ -411,24 +411,28 @@ impl EventStore {
         }
     }
 
-    /// ACP message id of the newest agent chunk since the latest prompt or turn start.
+    /// ACP message id of the latest turn's reply. A turn the agent started without thinking,
+    /// using a tool or replying, such as an automatic compaction, doesn't count.
     pub fn latest_reply_id(&self, session_id: &str) -> Option<String> {
         logged(
             self.conn()
                 .query_row(
                     "SELECT json_extract(event_json, '$.AgentMessageChunk.message_id')
-                     FROM acp_events
+                     FROM acp_events reply
                      WHERE session_id = ?1
-                       AND discriminant = 'AgentMessageChunk'
-                       AND seq > MAX(
-                           COALESCE((SELECT MAX(seq) FROM acp_events
-                                     WHERE session_id = ?1
-                                       AND discriminant = 'UserPromptSent'), 0),
-                           COALESCE((SELECT MAX(seq) FROM acp_events
-                                     WHERE session_id = ?1
-                                       AND discriminant = 'TurnStarted'), 0))
-                     ORDER BY seq DESC
-                     LIMIT 1",
+                       AND seq = (SELECT MAX(seq) FROM acp_events
+                                  WHERE session_id = ?1 AND discriminant = 'AgentMessageChunk')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM acp_events
+                           WHERE session_id = ?1 AND discriminant = 'UserPromptSent'
+                             AND seq > reply.seq)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM acp_events
+                           WHERE session_id = ?1
+                             AND discriminant IN ('AgentThoughtChunk', 'ToolCallStarted')
+                             AND seq > (SELECT MIN(seq) FROM acp_events
+                                        WHERE session_id = ?1 AND discriminant = 'TurnStarted'
+                                          AND seq > reply.seq))",
                     params![session_id],
                     |row| row.get::<_, Option<String>>(0),
                 )
