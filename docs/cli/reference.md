@@ -139,6 +139,7 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe acp doctor`↴](#aoe-acp-doctor)
 * [`aoe acp agents`↴](#aoe-acp-agents)
 * [`aoe acp lint-stream`↴](#aoe-acp-lint-stream)
+* [`aoe acp prune`↴](#aoe-acp-prune)
 * [`aoe acp stop`↴](#aoe-acp-stop)
 * [`aoe acp recover`↴](#aoe-acp-recover)
 * [`aoe acp kill`↴](#aoe-acp-kill)
@@ -242,7 +243,7 @@ Add a new session
 * `-c`, `--cmd <COMMAND>` — Command to run (e.g., 'claude' or any other supported agent)
 * `--tool <TOOL>` — Named built-in or configured custom agent to run
 * `-P`, `--parent <PARENT>` — Parent session (creates sub-session, inherits group, not worktree or path). Without `--worktree` or `--scratch`, opens at `<path>` (default: current directory) on its checked-out branch. `--scratch` uses a fresh directory
-* `--fork-from <FORK_FROM>` — Fork an existing session: resume its conversation context in a new, independent session that then diverges. Give the source session's id or title. Terminal fork; available for agents that support forking (claude, codex, opencode, pi, prime-agent, omp)
+* `--fork-from <FORK_FROM>` — Fork an existing session: resume its conversation context in a new, independent session that then diverges. Give the source session's id or title. Terminal fork; available for agents that support forking (claude, codex, opencode, pi, prime-agent, omp, and plugin agents that support it)
 * `-l`, `--launch` — Launch the session immediately after creating
 * `-w`, `--worktree <WORKTREE_BRANCH>` — Create session in a git worktree for the specified branch
 * `-b`, `--new-branch` — Create a new branch (use with --worktree)
@@ -2200,6 +2201,7 @@ Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 * `doctor` — Verify the structured view can start: Node runtime, configured agents, provider auth (claude auth login)
 * `agents` — List configured agents (claude, pi, etc.)
 * `lint-stream` — Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per line) against the `_meta.aoe` primitive contract. Exits 1 on any finding, so a plugin can run it in CI
+* `prune` — Delete structured view history recorded before a date in every profile, then shrink the file. Each session keeps its last two turns and at least its last 1,000 events. A session AoE never ran a turn in, such as an import, keeps everything
 * `stop` — Stop an agent worker and settle its owned native processes. Unlike `aoe serve --stop`, this ends the worker rather than detaching
 * `recover` — Retire unprovable worker ownership after external shutdown confirmation
 * `kill` — Stop a Worker without a grace period through the selected Daemon
@@ -2256,6 +2258,19 @@ Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per line) aga
 
 * `--json` — Emit findings as JSON instead of a human report
 * `--require-hello` — Fail a stream with no `_meta.aoe.proxy` hello
+
+
+
+## `aoe acp prune`
+
+Delete structured view history recorded before a date in every profile, then shrink the file. Each session keeps its last two turns and at least its last 1,000 events. A session AoE never ran a turn in, such as an import, keeps everything
+
+**Usage:** `aoe acp prune [OPTIONS] --before <DATE>`
+
+###### **Options:**
+
+* `--before <DATE>` — Delete events recorded before local midnight starting this date (YYYY-MM-DD). It goes by when AoE recorded an event, so an imported conversation counts from its import
+* `--yes` — Delete without asking
 
 
 

@@ -170,7 +170,7 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
     let _parent_session_id = parse_session_id(&String::from_utf8_lossy(&add.stdout));
     let parent_acp_id = wait_for_acp_id(&h, "ForkParent", Duration::from_secs(45));
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    let parent_context_resume = rt.block_on(async {
+    rt.block_on(async {
         let client = reqwest::Client::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -188,22 +188,19 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
                 .as_array()
                 .and_then(|rows| rows.iter().find(|row| row["title"] == "ForkParent"))
                 .expect("ForkParent API row");
-            // Disk persistence does not fence the runtime snapshot publisher.
-            if parent["acp_session_id"].as_str() == Some(parent_acp_id.as_str()) {
-                break parent["context_resume"].clone();
+            // The Daemon publishes the session id before the loadSession capability.
+            if parent["acp_session_id"].as_str() == Some(parent_acp_id.as_str())
+                && parent["context_resume"] == serde_json::json!({ "state": "available" })
+            {
+                break;
             }
             assert!(
                 Instant::now() < deadline,
-                "API never published the captured parent identity: {parent}"
+                "API never published the parent id with the negotiated loadSession capability: {parent}"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     });
-    assert_eq!(
-        parent_context_resume,
-        serde_json::json!({ "state": "available" }),
-        "the negotiated loadSession capability must reach GET /api/sessions"
-    );
 
     // Fork: request a STRUCTURED fork through the REST create endpoint. The CLI
     // `--fork-from` only builds a terminal seed; the structured path is the
