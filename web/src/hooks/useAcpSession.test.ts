@@ -123,6 +123,57 @@ describe("durable Stop during startup Retry", () => {
     expect(hook.result.current.state.restartEpoch).toBe(nextEpoch + 1);
     hook.unmount();
   });
+
+  it.each(["same", "replacement"] as const)("does not settle a pending Retry on socket close: %s", async (change) => {
+    const confirmed = { id: 1, runtimeEpoch: "A", confirmed: true };
+    const hook = renderHook(
+      ({ stopped }: { stopped: boolean }) =>
+        useAcpSession(
+          "retry-stop-pending",
+          stopped ? "absent" : "resuming",
+          null,
+          null,
+          undefined,
+          stopped,
+          "A",
+          stopped ? confirmed : undefined,
+          7,
+        ),
+      { wrapper: profileWrapper, initialProps: { stopped: false } },
+    );
+    await flushAsync();
+    lastSocket().open();
+    await flushAsync();
+    const pending = currentControlSnapshot(hook.result.current.state, { ready: false, wakeEligible: true }, 1);
+    pending.state.establishment_revision = Array<number>(32).fill(1);
+    lastSocket().message(pending);
+    await flushAsync();
+    const firstEpoch = hook.result.current.state.restartEpoch;
+    act(() => hook.result.current.markRestartStarted(firstEpoch, "startup failed"));
+    hook.rerender({ stopped: true });
+    expect(hook.result.current.state.restartInFlight).toBe(true);
+    lastSocket().drop();
+    expect(hook.result.current.state.nativeSnapshotSeq).toBeNull();
+    expect(hook.result.current.state.restartInFlight).toBe(true);
+    expect(hook.result.current.state.restartEpoch).toBe(firstEpoch);
+
+    act(() => hook.result.current.manualReconnect());
+    await flushAsync();
+    lastSocket().open();
+    await flushAsync();
+    const current = currentControlSnapshot(hook.result.current.state, { ready: false, wakeEligible: true }, 2);
+    current.state.establishment_revision = Array<number>(32).fill(change === "same" ? 1 : 2);
+    lastSocket().message(current);
+    await flushAsync();
+    expect(hook.result.current.state.restartInFlight).toBe(true);
+    const settled = currentControlSnapshot(hook.result.current.state, { ready: false, wakeEligible: false }, 3);
+    settled.state.establishment_revision = null;
+    lastSocket().message(settled);
+    await flushAsync();
+    expect(hook.result.current.state.restartInFlight).toBe(change !== "same");
+    expect(hook.result.current.state.workerStopped).toBe(change === "same");
+    hook.unmount();
+  });
 });
 
 describe("Original decision authority", () => {

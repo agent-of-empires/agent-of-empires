@@ -14,7 +14,11 @@ interface RetryEpisode {
   priorStoppedSeen?: boolean;
   locallyRetired?: string;
   stoppedGeneration?: number;
-  recovery?: { stoppedGeneration: number; revision: EstablishmentRevision };
+  recovery?: {
+    stoppedGeneration: number | undefined;
+    revision: EstablishmentRevision;
+    stopAttemptId?: number;
+  };
 }
 
 /** A stale Stopped row predating a Retry is not the replacement stopping. */
@@ -162,10 +166,16 @@ export function useRetryStop(
       (state.establishmentRevision !== null && JSON.stringify(state.establishmentRevision) !== JSON.stringify(revision))
     ) {
       // A newer lifecycle or a different constructor cannot spend this earlier Stop evidence.
-      setObserved({ ...observed, recovery: undefined, nonStoppedSeen: sessionStopped === false });
+      setObserved({
+        ...observed,
+        recovery: undefined,
+        nonStoppedSeen: sessionStopped === false,
+        stopAttemptId: Math.max(observed.stopAttemptId, observed.recovery.stopAttemptId ?? 0),
+      });
       return;
     }
     if (
+      stoppedGeneration !== undefined &&
       stoppedGeneration === retiredGeneration &&
       state.nativeSnapshotSeq !== null &&
       state.establishmentRevision === null &&
@@ -176,8 +186,10 @@ export function useRetryStop(
       // row once, without leaving another marker that could revive its old Retry.
       setObserved(null);
       dispatch({ kind: "retry_stopped", epoch: state.restartEpoch });
-      return;
     }
+    // Losing the channel clears its fields, not the constructor. Only a current
+    // receipt for the same stopped generation can spend this held Stop evidence.
+    return;
   }
   // An older Stop can still commit after the user retries. Its own non-Stopped → Stopped
   // transition belongs to the old attempt, not to this Retry.
@@ -202,8 +214,29 @@ export function useRetryStop(
     stopAttempt.runtimeEpoch !== null &&
     stopAttempt.runtimeEpoch === runtimeEpoch &&
     stopAttempt.id > observed.stopAttemptId;
-  if (sessionStopped === true && (observed.nonStoppedSeen || confirmedStop) && canRetireRetry(state)) {
-    setObserved({ ...observed, locallyRetired: state.retriedError!, stoppedGeneration, recovery: undefined });
-    dispatch({ kind: "retry_stopped", epoch: state.restartEpoch });
+  if (sessionStopped === true && (observed.nonStoppedSeen || confirmedStop)) {
+    if (state.nativeSnapshotSeq !== null && state.promptWakeEligible && state.establishmentRevision !== null) {
+      // The Stop row is real, but its constructor still owns wake. Bind the proof
+      // before a disconnect can revoke the current Native receipt.
+      const localStopId =
+        stopAttempt && stopAttempt.runtimeEpoch === runtimeEpoch && stopAttempt.id > observed.stopAttemptId
+          ? stopAttempt.id
+          : undefined;
+      setObserved({
+        ...observed,
+        nonStoppedSeen: false,
+        cancelledBy: localStopId,
+        recovery: {
+          stoppedGeneration,
+          revision: state.establishmentRevision,
+          stopAttemptId: localStopId,
+        },
+      });
+      return;
+    }
+    if (canRetireRetry(state)) {
+      setObserved({ ...observed, locallyRetired: state.retriedError!, stoppedGeneration, recovery: undefined });
+      dispatch({ kind: "retry_stopped", epoch: state.restartEpoch });
+    }
   }
 }

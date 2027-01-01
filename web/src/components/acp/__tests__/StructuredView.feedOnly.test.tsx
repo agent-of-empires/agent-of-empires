@@ -594,6 +594,93 @@ describe("StructuredView Retry recovery", () => {
     },
   );
 
+  it.each(["same", "generation", "constructor", "cancelled", "late", "replacement-late"] as const)(
+    "holds the ordinary Stop through a lost Native receipt: %s",
+    (change) => {
+      retryFixture = {
+        ...emptyAcpState(),
+        sessionAssigned: true,
+        nativeSnapshotSeq: 1,
+        promptWakeEligible: true,
+        establishmentRevision: Array<number>(32).fill(1),
+        restartInFlight: true,
+        retriedError: "startup failed",
+      };
+      onTestFinished(() => {
+        retryFixture = undefined;
+      });
+      const props = {
+        ...baseProps,
+        startedBefore: true,
+        canRestartAgent: true,
+        sessionRuntimeEpoch: "A",
+        sessionGeneration: 7,
+      };
+      const { rerender } = render(<StructuredView {...props} acpWorkerState="resuming" sessionStopped={false} />);
+      const confirmed = { id: 1, runtimeEpoch: "A", confirmed: true };
+      const late = change === "late" || change === "replacement-late";
+      const initial = late ? { ...confirmed, confirmed: false } : confirmed;
+      rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped sessionStopAttempt={initial} />);
+      expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+
+      // This is the action the actual WebSocket close dispatches, not a settling receipt.
+      act(() => retryDispatch!({ kind: "native_authority_pending" }));
+      expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+
+      if (change === "cancelled") {
+        act(() =>
+          retryDispatch!({
+            kind: "restart_failed",
+            epoch: 0,
+            message: "spawn_cancelled: concurrent shutdown",
+            code: "spawn_cancelled",
+          }),
+        );
+        expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
+      }
+      if (change === "generation") {
+        rerender(
+          <StructuredView
+            {...props}
+            sessionGeneration={8}
+            acpWorkerState="absent"
+            sessionStopped
+            sessionStopAttempt={confirmed}
+          />,
+        );
+      } else if (change === "constructor" || change === "replacement-late") {
+        const replacement = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: true }, 2);
+        replacement.state.establishment_revision = Array<number>(32).fill(2);
+        act(() => retryDispatch!(replacement));
+      } else {
+        const pending = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: true }, 2);
+        pending.state.establishment_revision = Array<number>(32).fill(1);
+        act(() => retryDispatch!(pending));
+      }
+      if (late) {
+        rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped sessionStopAttempt={confirmed} />);
+      }
+      if (change !== "cancelled") expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+      else expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+      const settled = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: false }, 3);
+      settled.state.establishment_revision = null;
+      act(() => retryDispatch!(settled));
+      if (change === "same" || change === "late" || change === "cancelled") {
+        expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+        expect(screen.getByText("claude is stopped")).toBeTruthy();
+        expect(document.getElementById("composer-reason-s1")?.textContent).toBe(
+          "claude is stopped: Send starts it, then sends.",
+        );
+      } else {
+        expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+        expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+      }
+    },
+  );
+
   it("does not hide the Retry clock or show a Stopped card while its current constructor still owns wake", () => {
     retryFixture = {
       ...emptyAcpState(),
