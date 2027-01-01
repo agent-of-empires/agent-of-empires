@@ -156,7 +156,11 @@ public struct PairingClient: Sendable {
             throw PairingError.unexpectedAnswer
         }
         if ok {
-            return object["state"] as? String == "ended" ? .alreadyEnded : .closed
+            switch object["state"] as? String {
+            case "ended": return .alreadyEnded
+            case "closed": return .closed
+            default: throw PairingError.unexpectedAnswer
+            }
         }
         switch object["state"] as? String {
         case "allowed": return .alreadyApproved(.allowed)

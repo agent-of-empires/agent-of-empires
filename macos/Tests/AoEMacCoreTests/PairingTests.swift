@@ -51,6 +51,8 @@ final class PairingTests: XCTestCase {
                 )
             case "status":
                 return CommandResult(stdout: #"{"state":"open","expires_in_secs":80}"#, stderr: "", exitCode: 0)
+            case "close":
+                return CommandResult(stdout: #"{"ok":true,"state":"closed"}"#, stderr: "", exitCode: 0)
             default:
                 return CommandResult(stdout: #"{"ok":true}"#, stderr: "", exitCode: 0)
             }
