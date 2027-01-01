@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use tokio::sync::OnceCell;
 
-use crate::session::LegacyToolObservation;
+use crate::session::{LegacyToolObservation, TmuxServerIdentity};
 use crate::tmux::WindowCapture;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -62,7 +62,7 @@ impl Drop for CompleteOnDrop {
 #[derive(Default)]
 struct Registry {
     flights: Vec<(Key, Instant, Weak<SharedCapture>)>,
-    writers: Vec<(LegacyToolObservation, usize)>,
+    writers: Vec<(Arc<TmuxServerIdentity>, usize)>,
 }
 
 #[derive(Default)]
@@ -90,7 +90,7 @@ impl Drop for Flight<'_> {
 
 struct Writing<'a> {
     registry: &'a Captures,
-    receipt: &'a LegacyToolObservation,
+    server: &'a TmuxServerIdentity,
 }
 
 impl Drop for Writing<'_> {
@@ -99,7 +99,7 @@ impl Drop for Writing<'_> {
         let index = state
             .writers
             .iter()
-            .position(|(target, _)| target == self.receipt)
+            .position(|(server, _)| server.as_ref() == self.server)
             .unwrap();
         let (_, count) = &mut state.writers[index];
         *count -= 1;
@@ -110,29 +110,31 @@ impl Drop for Writing<'_> {
 }
 
 impl Captures {
-    fn invalidate(&self, name: &str, server: &crate::session::TmuxServerIdentity) {
+    fn invalidate(&self, name: &str, server: &TmuxServerIdentity) {
         self.state.lock().unwrap().flights.retain(|(key, _, _)| {
             key.name.as_ref() != name || key.target.server.as_ref() != server
         });
     }
 
     fn writing<'a>(&'a self, receipt: &'a LegacyToolObservation) -> Writing<'a> {
+        let server = &receipt.server;
         let mut state = self.state.lock().unwrap();
+        // A composite can include the writing pane even when its receipt names a sibling.
         state
             .flights
-            .retain(|(key, _, _)| key.target.as_ref() != receipt);
+            .retain(|(key, _, _)| &key.target.server != server);
         if let Some((_, count)) = state
             .writers
             .iter_mut()
-            .find(|(target, _)| target == receipt)
+            .find(|(active, _)| active == server)
         {
             *count += 1;
         } else {
-            state.writers.push((receipt.clone(), 1));
+            state.writers.push((server.clone(), 1));
         }
         Writing {
             registry: self,
-            receipt,
+            server,
         }
     }
 
@@ -141,7 +143,7 @@ impl Captures {
         if state
             .writers
             .iter()
-            .any(|(target, _)| target == key.target.as_ref())
+            .any(|(server, _)| *server == key.target.server)
         {
             // Captures keep progressing, but work spanning a write is never joinable.
             return Flight {
@@ -214,11 +216,11 @@ async fn blocking(
     .map_err(Arc::new)
 }
 
-pub(super) fn invalidate(name: &str, server: &crate::session::TmuxServerIdentity) {
+pub(super) fn invalidate(name: &str, server: &TmuxServerIdentity) {
     CAPTURES.invalidate(name, server);
 }
 
-/// Fence shared admissions for this exact target until the input write finishes.
+/// Fence shared admissions on this server until the input write finishes.
 pub(super) fn writing(receipt: &LegacyToolObservation) -> impl Drop + '_ {
     CAPTURES.writing(receipt)
 }

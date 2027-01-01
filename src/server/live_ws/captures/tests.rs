@@ -405,38 +405,33 @@ async fn captures_spanning_a_write_never_admit_pollers_before_during_or_after_it
 }
 
 #[test]
-fn overlapping_writers_fence_all_aliases_and_depths_only_for_the_exact_receipt() {
+fn overlapping_writers_fence_all_panes_aliases_and_depths_only_on_their_server() {
     let registry = Captures::default();
     let target = receipt();
     let mut alias = key();
     alias.name = "another-name".into();
     let mut deep = key();
     deep.lines = 4000;
-    let matching = [key(), alias, deep];
+    let mut other_pane = key();
+    observation(&mut other_pane).identity.pane_id.push('2');
+    let sibling = other_pane.target.clone();
+    let matching = [key(), alias, deep, other_pane];
     let old: Vec<_> = matching
         .iter()
         .map(|key| registry.admit(key.clone(), None))
         .collect();
-    let mut other_pane = key();
-    observation(&mut other_pane).identity.pane_id.push('2');
     let mut other_server = key();
     Arc::make_mut(&mut observation(&mut other_server).server)
         .birth
         .start_id
         .push('2');
-    let unrelated = [other_pane, other_server];
-    let untouched: Vec<_> = unrelated
-        .iter()
-        .map(|key| registry.admit(key.clone(), None))
-        .collect();
+    let untouched = registry.admit(other_server.clone(), None);
     let first = registry.writing(&target);
-    let second = registry.writing(&target);
-    for (key, original) in unrelated.iter().zip(&untouched) {
-        assert!(Arc::ptr_eq(
-            &original.cell,
-            &registry.admit(key.clone(), None).cell
-        ));
-    }
+    let second = registry.writing(&sibling);
+    assert!(Arc::ptr_eq(
+        &untouched.cell,
+        &registry.admit(other_server, None).cell
+    ));
     for (key, original) in matching.iter().zip(&old) {
         let during = registry.admit(key.clone(), None);
         assert!(!Arc::ptr_eq(&original.cell, &during.cell));
@@ -700,6 +695,77 @@ async fn shared_tmux_snapshots_keep_foreign_pipe_split_redraw_and_authoritative_
         }
     })
     .await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_sibling_viewer_polling_across_enter_does_not_reuse_the_old_split() -> anyhow::Result<()>
+{
+    use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_text, TmuxTestSession};
+    use crate::tmux::{Session, TmuxCommandDeadline};
+
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let pane = TmuxTestSession::new("aoe_test_split_enter");
+    let session = Session::from_name(pane.name());
+    session.create(
+        "/tmp",
+        Some(
+            r#"stty -echo; printf 'READY\n'; read -r line; printf 'ENTER:%s\n' "$line"; sleep 60"#,
+        ),
+        "default",
+    )?;
+    let original = only_pane_id(pane.name());
+    wait_for_pane_text(&original, "READY");
+    let target = session.observe_input_pane(&original)?;
+    let split = TmuxCommandDeadline::new().run(crate::tmux::tmux_command().args([
+        "split-window",
+        "-bdhP",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        &original,
+        "sleep 60",
+    ]))?;
+    assert!(split.status.success(), "{:?}", split.stderr);
+    let (sibling, _, _) =
+        crate::tmux::utils::observe_pane(pane.name(), &TmuxCommandDeadline::new())?.unwrap();
+    assert_eq!(
+        sibling.identity.pane_id,
+        String::from_utf8_lossy(&split.stdout).trim()
+    );
+    let sibling = Arc::new(sibling);
+    Session::send_observed_input_body(&target, "SET", true)?;
+
+    let registry = Captures::default();
+    let key = Key::new(&pane.name().into(), 50, Some(&sibling), true);
+    let before = session.capture_bound_window_with_wraps(50, &sibling)?;
+    assert!(before.content.contains("READY") && !before.content.contains("ENTER:SET"));
+    let (entry, release, work) = held(move || (Ok(before), None));
+    let mut old = Box::pin(registry.run(None, key.clone(), work));
+    assert!(matches!(futures_util::poll!(&mut old), Poll::Pending));
+    bounded(entry).await.unwrap();
+
+    let _writing = registry.writing(&target);
+    Session::submit_observed_input(&target)?;
+    wait_for_pane_text(&original, "ENTER:SET");
+    let name = pane.name().to_owned();
+    let mut poller =
+        Box::pin(registry.run(None, key, move || sample(&name, 50, Some(&sibling), None)));
+    assert!(matches!(futures_util::poll!(&mut poller), Poll::Pending));
+    release.send(()).unwrap();
+    bounded(old).await.unwrap().result.unwrap();
+    let after = bounded(poller).await.unwrap().result.unwrap();
+    assert!(
+        after.content.contains("ENTER:SET"),
+        "sibling reused the pre-Enter frame: {:?}",
+        after.content
+    );
     Ok(())
 }
 
