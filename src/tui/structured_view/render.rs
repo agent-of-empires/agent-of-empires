@@ -2299,10 +2299,18 @@ fn render_status(
             slice.iter().map(|span| painted_cells(&span.content)).sum()
         };
         let occupied = width_of(&spans[..lifecycle_end]);
-        let cells = usize::from(left_area.width).saturating_sub(occupied + painted_cells("·  "));
+        let spacer = if task_slot < spans.len() { " " } else { "" };
+        let cells = usize::from(left_area.width)
+            .saturating_sub(occupied + painted_cells("· ") + spacer.len());
         let plugin_cells = width_of(&spans[lifecycle_end..]);
         if let Some(badge) = task_badge(&state.transcript.background_tasks, cells, plugin_cells) {
-            spans.insert(task_slot, badge_span(badge));
+            spans.insert(
+                task_slot,
+                Span::styled(
+                    format!("· {badge}{spacer}"),
+                    Style::default().fg(theme.hint),
+                ),
+            );
         }
     }
     let para = Paragraph::new(Line::from(spans));
@@ -3658,6 +3666,44 @@ mod tests {
         state.transcript.background_tasks.clear();
         let out = render_dump(&state, 120, 20);
         assert!(!out.contains("tasks") && !out.contains("1 task:"), "{out}");
+    }
+
+    #[test]
+    fn compact_task_badge_fits_at_the_end_of_the_status_row() {
+        let mut state = test_state();
+        state.transcript.background_tasks = vec![serde_json::from_value(serde_json::json!({
+            "task_id": "task-1",
+            "command": "",
+            "label": "check build",
+            "status": "running"
+        }))
+        .unwrap()];
+
+        for (columns, expected) in [(29, ""), (30, "· 1 task"), (31, "· 1 task")] {
+            let rows = render_rows(&state, columns, 20, true);
+            let row = rows
+                .iter()
+                .find(|row| row.contains("Disconnected"))
+                .unwrap();
+            assert_eq!(
+                row.trim_end(),
+                format!(" s-1 · ○ Disconnected {expected}").trim_end(),
+                "{columns} columns"
+            );
+        }
+
+        state.plugin_ui = serde_json::from_value(serde_json::json!({"entries": [
+            {"plugin_id": "p", "slot": "status-bar", "id": "status", "payload": {"text": "P"}}
+        ], "notifications": []}))
+        .unwrap();
+        for (columns, expected) in [(30, " P"), (34, "· 1 task  P")] {
+            let rows = render_rows(&state, columns, 20, true);
+            let row = rows
+                .iter()
+                .find(|row| row.contains("Disconnected"))
+                .unwrap();
+            assert_eq!(row.trim_end(), format!(" s-1 · ○ Disconnected {expected}"));
+        }
     }
 
     #[test]
