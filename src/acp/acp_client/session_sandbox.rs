@@ -16,14 +16,24 @@ use super::spawn::{
 
 const SAVE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Claude writes a reply's metadata and thinking on earlier lines with the same id.
-const SAVED_SCRIPT: &str = r#"c=$(printenv "$1")
+const REPLY_RECORDS_SCRIPT: &str = r#"c=$(printenv "$1")
 [ -n "$c" ] || c=$HOME/$2
 for f in "$c/$3"/*/"$4"; do
-  [ -f "$f" ] && grep -F -- "$5" "$f" | grep -q '"type":"text".*}$' && exit 0
+  [ -f "$f" ] && grep -F -- "$5" "$f"
 done
-exit 1
+exit 0
 "#;
+
+/// Claude writes a reply's metadata and thinking on earlier lines with the same id.
+fn is_saved_reply(record: &[u8], reply_id: &str) -> bool {
+    serde_json::from_slice::<serde_json::Value>(record).is_ok_and(|record| {
+        let message = &record["message"];
+        message["id"] == reply_id
+            && message["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "text"))
+    })
+}
 
 /// Sandbox handles a connection task needs to route ACP fs/* and
 /// terminal/* requests across the container boundary.
@@ -89,7 +99,7 @@ impl SessionSandbox {
             let args = [
                 "/bin/sh",
                 "-c",
-                SAVED_SCRIPT,
+                REPLY_RECORDS_SCRIPT,
                 "sh",
                 &declared.config_dir_env,
                 &declared.default_dir,
@@ -106,9 +116,16 @@ impl SessionSandbox {
             )?;
             anyhow::ensure!(
                 output.status.success(),
-                "latest reply not in a saved transcript, {}: {}",
+                "container exec failed, {}: {}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
+            );
+            anyhow::ensure!(
+                output
+                    .stdout
+                    .split(|byte| *byte == b'\n')
+                    .any(|record| is_saved_reply(record, reply_id)),
+                "latest reply not in a saved transcript"
             );
             Ok(())
         };
