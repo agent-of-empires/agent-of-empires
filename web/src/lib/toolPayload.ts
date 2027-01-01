@@ -112,15 +112,9 @@ export function parseExact(text: string): unknown {
 const rawSource = (value: unknown): string | null =>
   RAW_JSON.isRawJSON?.(value) ? (value as { rawJSON: string }).rawJSON : null;
 
-// Commit messages can contain fenced examples before the actual patch.
-function hasGitPreamble(text: string): boolean {
-  const commit = /^(?:commit [\da-f]{4,64}\b|[\da-f]{4,64} \S|Author: )/;
-  const mail = /^From (?:[\da-f]{40}|[\da-f]{64}) Mon Sep 17 00:00:00 2001\r?\n/;
-  const raw = /^:[0-7]{6} [0-7]{6} [\da-f]+ [\da-f]+ [A-Z]\d*\s/;
-  const stat = /^(?:\d+ files? changed\b|[^\n]+ \| +(?:\d+|Bin )|(?:\d+\t\d+|-\t-)\t\S)/;
-  if (!commit.test(text) && !mail.test(text) && !raw.test(text) && !stat.test(text)) return false;
-
-  const markers = /^(?:[ \t]*(`{3,}|~{3,})([^\r\n]*)|diff --(?:git|cc|combined) )/gm;
+// Git indents commit messages four spaces. Markdown fences allow at most three.
+function hasUnfencedGitPatch(text: string): boolean {
+  const markers = /^(?: {0,3}(`{3,}|~{3,})([^\r\n]*)|diff --(?:git|cc|combined) )/gm;
   let fence = "";
   for (const [, delimiter, info = ""] of text.matchAll(markers)) {
     if (!delimiter) {
@@ -305,7 +299,7 @@ export function outputView(raw: string, prose = false): PayloadView {
       // Not JSON after all; fall through.
     }
   }
-  if (looksLikeDiff(trimmed) && (!prose || DIFF_OPENING.test(trimmed) || hasGitPreamble(trimmed))) {
+  if (looksLikeDiff(trimmed) && (!prose || DIFF_OPENING.test(trimmed) || hasUnfencedGitPatch(raw))) {
     return single("diff", raw);
   }
   return asMarkdown(trimmed, prose) ? single("markdown", trimmed) : single("text", raw);

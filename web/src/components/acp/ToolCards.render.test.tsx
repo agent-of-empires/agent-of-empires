@@ -543,11 +543,13 @@ index 45cf141..c376d89 100644
     "commit b972787\nAuthor: A <a@example.org>\nDate:   Thu Dec 31 17:08:54 2026 +0100\n\n    Edit message";
   const preambles = [
     ["full stat", `${stat}\n${summary}`],
+    ["dirstat", "  50.0% web/src/components/acp/\n  50.0% web/src/lib/"],
     ["short stat", summary],
     ["abbreviated stat", stat],
     ["numstat", "1\t1\tmessage.txt\n"],
     ["limited stat", `${stat}\n ...\n 2 files changed, 2 insertions(+), 2 deletions(-)`],
     ["commit metadata", commit],
+    ["commit with literal backticks", `${commit}\n    \`\`\`\n`],
     ["oneline commit", "b972787 Edit message"],
     [
       "format-patch",
@@ -583,6 +585,29 @@ ${summary}
     const markdown = getByTestId("tool-markdown");
     expect(markdown.querySelector("strong")?.textContent).toBe("Example");
     expect(markdown.querySelector("pre")?.textContent).toContain("+right");
+  });
+
+  it("highlights a Git summary followed by a new-file patch", () => {
+    const output = ` create mode 100644 web/src/lib/reorderTabs.ts
+
+diff --git a/web/src/lib/reorderTabs.ts b/web/src/lib/reorderTabs.ts
+new file mode 100644
+index 0000000000..7c3b8d6cfe
+--- /dev/null
++++ b/web/src/lib/reorderTabs.ts
+@@ -0,0 +1,9 @@
++import { arrayMove } from "@dnd-kit/sortable";`;
+    const { getByTestId } = open(fixtures.skill, output);
+    expect(getByTestId("tool-output").querySelector("pre")?.textContent).toContain("+import { arrayMove }");
+    expect(highlightSnippet).toHaveBeenCalledWith(output, expect.objectContaining({ langHint: "diff" }));
+  });
+
+  it("keeps a quoted patch inside a fence across an indented literal delimiter", () => {
+    const { getByTestId } = open(fixtures.skill, commit + "\n\n```diff\n    ```\n" + patch + "\n```\n\n**Example**");
+    const markdown = getByTestId("tool-markdown");
+    const blocks = Array.from(markdown.querySelectorAll("pre"), (block) => block.textContent);
+    expect(blocks).toContainEqual(expect.stringContaining("-left\n+right"));
+    expect(markdown.querySelector("strong")?.textContent).toBe("Example");
   });
 
   it("does not scan past a fence after commit metadata", () => {
