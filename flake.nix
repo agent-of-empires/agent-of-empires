@@ -51,6 +51,7 @@
                 ./tests/fixtures/app-dirs
                 ./tests/fixtures/cli-read
                 ./tests/fixtures/input-line
+                ./tests/fixtures/opencode
                 ./tests/fixtures/persisted-shapes.json
                 ./tests/fixtures/pull-progress
                 ./tests/fixtures/pull-stderr

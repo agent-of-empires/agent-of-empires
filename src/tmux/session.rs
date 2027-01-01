@@ -2336,7 +2336,7 @@ impl Session {
     }
 
     pub fn detect_status(&self, profile: &str, tool: &str) -> Result<Status> {
-        let content = self.capture_pane(50)?;
+        let content = self.try_capture_pane(50)?;
         Ok(super::status_detection::detect_status_from_content_in(
             profile, &content, tool,
         ))
@@ -2382,6 +2382,7 @@ impl Session {
             InputPane::Agent(self, pane, receipt),
             text,
             enter_delay_ms,
+            || Ok(()),
             || {},
         )
     }
@@ -2404,22 +2405,49 @@ impl Session {
         enter_delay_ms: u64,
         on_text: impl FnMut(),
     ) -> Result<()> {
-        Self::send_keys_to(InputPane::Observed(receipt), text, enter_delay_ms, on_text)
+        Self::send_keys_to(
+            InputPane::Observed(receipt),
+            text,
+            enter_delay_ms,
+            || Ok(()),
+            on_text,
+        )
+    }
+
+    /// Check admission once, immediately before the first pane write (after loading a paste).
+    pub fn send_keys_to_observed_pane_when(
+        receipt: &crate::session::LegacyToolObservation,
+        text: &str,
+        enter_delay_ms: u64,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        Self::send_keys_to(
+            InputPane::Observed(receipt),
+            text,
+            enter_delay_ms,
+            authorize,
+            || {},
+        )
     }
 
     fn send_keys_to(
         input: InputPane<'_>,
         text: &str,
         enter_delay_ms: u64,
+        authorize: impl FnOnce() -> Result<()>,
         mut on_text: impl FnMut(),
     ) -> Result<()> {
         let target = input.id();
-        Self::send_input_body(input, text, &mut on_text)?;
+        let mut authorize = Some(authorize);
+        let mut before_first = || authorize.take().map_or(Ok(()), |check| check());
+        Self::send_input_body(input, text, &mut before_first, &mut on_text)?;
         if enter_delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(enter_delay_ms));
         }
         #[cfg(any(test, debug_assertions))]
         crate::tmux::test_helpers::after_text_typed(target);
+        // An empty literal has no body write; Enter is then the first effect.
+        before_first()?;
         let result = input.send_keys(&["Enter"]);
         if matches!(input, InputPane::Agent(..)) {
             result
@@ -2435,7 +2463,7 @@ impl Session {
     ) -> Result<()> {
         let input = InputPane::Observed(receipt);
         if submit {
-            Self::send_input_body(input, text, || {})
+            Self::send_input_body(input, text, || Ok(()), || {})
         } else {
             input.paste(text)
         }
@@ -2489,7 +2517,12 @@ impl Session {
         Ok(())
     }
 
-    fn send_input_body(input: InputPane<'_>, text: &str, mut on_text: impl FnMut()) -> Result<()> {
+    fn send_input_body(
+        input: InputPane<'_>,
+        text: &str,
+        mut before_write: impl FnMut() -> Result<()>,
+        mut on_text: impl FnMut(),
+    ) -> Result<()> {
         let target = input.id();
         let delivery = submit_text(text);
         tracing::debug!(target: "tmux.command",
@@ -2501,16 +2534,17 @@ impl Session {
         );
 
         match delivery {
-            SubmitText::Paste(text) => input.paste(text)?,
+            SubmitText::Paste(text) => input.paste_while(text, before_write)?,
             SubmitText::Literal(payload) => {
                 if let InputPane::Observed(receipt) = input {
                     return Self::send_guarded_raw_bytes(
                         receipt,
                         payload.as_bytes(),
-                        || Ok(()),
+                        before_write,
                         on_text,
                     );
                 }
+                before_write()?;
                 input.send_literal(&payload)?;
             }
         }
@@ -3850,6 +3884,8 @@ impl<'a> InputPane<'a> {
             &crate::tmux::TmuxCommandDeadline::new(),
             command,
             |deadline| {
+                #[cfg(any(test, debug_assertions))]
+                crate::tmux::test_helpers::after_paste_buffer_loaded(self.id());
                 let args = ["-d", "-p", "-b", &buf_name];
                 if let Self::Observed(receipt) = self {
                     authorize()?;
@@ -6384,7 +6420,7 @@ mod tests {
             ),
             (
                 "pane title",
-                crate::tmux::utils::pane_title(&session_name),
+                crate::tmux::utils::pane_title_at(&format!("={session_name}:^")),
                 title,
             ),
             (

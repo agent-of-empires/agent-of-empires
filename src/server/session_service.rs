@@ -3107,6 +3107,10 @@ impl SessionService {
     /// disk write succeeds; if it does not, only memory is errored and a
     /// daemon restart retries the turn from disk. An errored turn is never
     /// retried; the user's next terminal send discards it.
+    ///
+    /// A ready agent that reads as busy or failed holds the prompt. One drain keeps rechecking it
+    /// under one claim, so the time it has been held survives every attempt, and the turn fails
+    /// once that passes the budget.
     pub(crate) async fn drain_terminal_initial_turn(self: &Arc<Self>, id: &str) {
         self.drain_terminal_initial_turn_within(id, TERMINAL_INITIAL_TURN_READY_BUDGET)
             .await;
@@ -3123,9 +3127,10 @@ impl SessionService {
         {}
     }
 
-    /// One drain attempt; `true` when the launch was replaced during a failed
-    /// wait and the new launch's turn needs its own attempt, now the claim is
-    /// free. A launch replaced during a successful wait returns `false`: the
+    /// One drain, until the turn is typed, failed or let go; `true` when the
+    /// launch was replaced during a failed wait and the new launch's turn needs
+    /// its own drain, now the claim is free. A launch replaced during a
+    /// successful wait returns `false` when nothing held the turn: the
     /// reconciler's next pass picks up the new launch.
     async fn drain_terminal_initial_turn_once(
         self: &Arc<Self>,
@@ -3135,26 +3140,72 @@ impl SessionService {
         let Some(_claim) = self.claim_pending_drain(id) else {
             return false;
         };
+        let mut hold = None;
+        loop {
+            match self
+                .attempt_terminal_initial_turn(id, ready_budget, &mut hold)
+                .await
+            {
+                TurnAttempt::Finished => return false,
+                TurnAttempt::Replaced => return true,
+                // Without a hold there is no time to keep, so the reconciler retries.
+                TurnAttempt::Deferred if hold.is_none() => return false,
+                TurnAttempt::Deferred | TurnAttempt::Held => {}
+            }
+            tokio::select! {
+                _ = self.work.shutdown.cancelled() => return false,
+                _ = tokio::time::sleep(HELD_TURN_RECHECK.min(ready_budget)) => {}
+            }
+        }
+    }
+
+    /// One wait and one read of the pane. `hold` is when a prompt that a ready agent held must be
+    /// typed by, for the launch and turn it was read on.
+    async fn attempt_terminal_initial_turn(
+        self: &Arc<Self>,
+        id: &str,
+        ready_budget: std::time::Duration,
+        hold: &mut Option<HeldTerminalTurn>,
+    ) -> TurnAttempt {
         let Some((instance, turn)) = self.undelivered_terminal_turn(id).await else {
-            return false;
+            return TurnAttempt::Finished;
         };
         let text = turn.text.clone();
         let probe = instance.clone();
-        let ready =
-            tokio::task::spawn_blocking(move || wait_for_terminal_agent(&probe, ready_budget))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result);
-        if let Err(error) = ready {
+        let deadline = held_deadline(hold, &instance, &turn.key());
+        let wait = deadline.map_or(ready_budget, |deadline| {
+            deadline.saturating_duration_since(std::time::Instant::now())
+        });
+        let ready = tokio::task::spawn_blocking(move || wait_for_terminal_agent(&probe, wait))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result);
+        if let Err(mut error) = ready {
+            // A dialog or draft names its own remedy; any other failure is the hold running out.
+            if error.downcast_ref::<TerminalPromptBlocker>().is_none() {
+                if let Err(expired) = ensure_hold_open(deadline, ready_budget) {
+                    error = expired;
+                }
+            }
             return match self.undelivered_terminal_turn(id).await {
                 Some((current, current_turn))
                     if same_terminal_turn(&current, &current_turn.text, &instance, &text) =>
                 {
-                    self.report_undelivered_turn(&instance, &text, &error).await;
-                    false
+                    // A rename that lands before the write leaves the error unrecorded.
+                    if self.report_undelivered_turn(&instance, &text, &error).await {
+                        TurnAttempt::Finished
+                    } else {
+                        TurnAttempt::Deferred
+                    }
                 }
-                Some(_) => true,
-                None => false,
+                // Still the held turn of the same launch: its deadline stands.
+                Some((current, current_turn))
+                    if held_deadline(hold, &current, &current_turn.key()).is_some() =>
+                {
+                    TurnAttempt::Deferred
+                }
+                Some(_) => TurnAttempt::Replaced,
+                None => TurnAttempt::Finished,
             };
         }
 
@@ -3166,21 +3217,22 @@ impl SessionService {
             Err(_) => None,
         };
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
-            return false;
+            return TurnAttempt::Finished;
         };
         let lock = self.instance_lock(id).await;
         let _guard = lock.lock().await;
         // The wait released every guard; type only into the same turn of the
         // same launch.
         let Some((current, current_turn)) = self.undelivered_terminal_turn(id).await else {
-            return false;
+            return TurnAttempt::Finished;
         };
         if current.lifecycle_reservation.is_some()
             || !same_terminal_turn(&current, &current_turn.text, &instance, &text)
         {
-            return false;
+            return TurnAttempt::Deferred;
         }
         let turn_key = current_turn.key();
+        let deadline = held_deadline(hold, &current, &turn_key);
         {
             let mut instances = self.instances.write().await;
             if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
@@ -3192,7 +3244,7 @@ impl SessionService {
         let mut target = current.clone();
         let probed = (current.lifecycle_generation, current.title.clone());
         let native_state = self.native_state().ok();
-        let delivered = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let delivered = tokio::task::spawn_blocking(move || -> anyhow::Result<TurnAttempt> {
             // The cached row can predate an archive, trash or relaunch another
             // process wrote to disk. The lifecycle locks and a reload decide
             // ownership, and stay held until the text is typed.
@@ -3211,7 +3263,7 @@ impl SessionService {
                             session = %target.id,
                             "terminal initial turn held back: {error:#}"
                         );
-                        return Ok(false);
+                        return Ok(TurnAttempt::Deferred);
                     }
                 }
                 if (target.lifecycle_generation, &target.title) != (probed.0, &probed.1)
@@ -3221,7 +3273,7 @@ impl SessionService {
                         .as_ref()
                         .is_some_and(|turn| turn.error.is_none() && turn.text == typed)
                 {
-                    return Ok(false);
+                    return Ok(TurnAttempt::Deferred);
                 }
             }
             let pane = crate::server::api::sessions::ready_agent_pane_for_automatic_input(&target)?
@@ -3230,29 +3282,40 @@ impl SessionService {
             // Check, capture and type address the pane the process check saw.
             let tmux = target.tmux_session()?;
             let receipt = tmux.observe_input_pane(&pane)?;
-            if !pane_accepts_automatic_input(&target, &tmux, &pane)? {
-                return Ok(false);
+            let accepts = pane_accepts_automatic_input(&target, &tmux, &pane)?;
+            ensure_hold_open(deadline, ready_budget)?;
+            if !accepts {
+                return Ok(TurnAttempt::Held);
             }
-            crate::tmux::Session::send_keys_to_observed_pane(
+            crate::tmux::Session::send_keys_to_observed_pane_when(
                 &receipt,
                 &typed,
                 target.send_keys_enter_delay(),
-                || {},
+                || ensure_hold_open(deadline, ready_budget),
             )?;
-            Ok(true)
+            Ok(TurnAttempt::Finished)
         })
         .await
         .map_err(anyhow::Error::from)
         .and_then(|result| result);
+        if matches!(delivered, Ok(TurnAttempt::Held)) && deadline.is_none() {
+            *hold = Some(HeldTerminalTurn {
+                launch_started_at: current.capture_started_at,
+                turn_key: turn_key.clone(),
+                deadline: std::time::Instant::now() + ready_budget,
+            });
+        }
         match delivered {
-            Ok(true) => {
+            Ok(TurnAttempt::Finished) => {
                 self.clear_pending_initial_turn(id).await;
+                TurnAttempt::Finished
             }
-            Ok(false) => {
+            Ok(attempt) => {
                 let mut instances = self.instances.write().await;
                 if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
                     inst.abandon_first_turn_handoff(&turn_key);
                 }
+                attempt
             }
             Err(error) => {
                 {
@@ -3262,9 +3325,9 @@ impl SessionService {
                     }
                 }
                 self.report_undelivered_turn(&current, &text, &error).await;
+                TurnAttempt::Finished
             }
         }
-        false
     }
 
     /// The row and text of a terminal session's pending turn that has not
@@ -3311,12 +3374,13 @@ impl SessionService {
                 .contains(&(id.to_string(), turn.key()))
     }
 
+    /// Whether the error was recorded, as [`Self::fail_pending_initial_turn`].
     async fn report_undelivered_turn(
         self: &Arc<Self>,
         waited: &Instance,
         text: &str,
         error: &anyhow::Error,
-    ) {
+    ) -> bool {
         tracing::warn!(
             target: "tmux.command",
             session = %waited.id,
@@ -3336,41 +3400,43 @@ impl SessionService {
             );
         }
         self.fail_pending_initial_turn(waited, text, error.to_string(), code)
-            .await;
+            .await
     }
 
     /// Mark the turn undelivered, in memory and on disk, only while the row is
-    /// still the launch and turn that was waited on.
+    /// still the launch and turn that was waited on. `false` when it is not.
     async fn fail_pending_initial_turn(
         self: &Arc<Self>,
         waited: &Instance,
         text: &str,
         reason: String,
         code: Option<&'static str>,
-    ) {
+    ) -> bool {
         let (waited, text) = (waited.clone(), text.to_string());
         let outcome = self
             .mutate_instance_persisted_with(&waited.id.clone(), move |inst, _| {
                 let same = inst.lifecycle_generation == waited.lifecycle_generation
                     && inst.title == waited.title
                     && inst.tool == waited.tool;
-                if let Some(turn) = inst
+                let turn = inst
                     .pending_initial_turn
                     .as_mut()
-                    .filter(|turn| same && turn.text == text)
-                {
+                    .filter(|turn| same && turn.text == text);
+                let recorded = turn.is_some();
+                if let Some(turn) = turn {
                     turn.error = Some(reason);
                     turn.error_code = code.map(str::to_string);
                 }
-                ((), None)
+                (recorded, None)
             })
             .await;
-        if matches!(outcome, Some(((), Err(_)))) {
+        if matches!(outcome, Some((_, Err(_)))) {
             tracing::warn!(
                 target: "tmux.command",
                 "failed to persist initial prompt error; a daemon restart retries the prompt"
             );
         }
+        matches!(outcome, Some((true, _)))
     }
 
     /// Deliver a session's persisted `pending_initial_turn`, then clear it.
@@ -6186,6 +6252,57 @@ impl SessionService {
 
 const TERMINAL_INITIAL_TURN_READY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a held first prompt waits before the pane is read again.
+const HELD_TURN_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What one attempt to type a terminal initial prompt came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnAttempt {
+    /// Typed, failed with its error recorded, or no longer this drain's to type.
+    Finished,
+    /// The launch was replaced during a failed wait.
+    Replaced,
+    /// Another operation owns the row, or changed it during the wait.
+    Deferred,
+    /// The agent is ready but reads as busy or failed.
+    Held,
+}
+
+struct HeldTerminalTurn {
+    launch_started_at: Option<std::time::SystemTime>,
+    turn_key: String,
+    deadline: std::time::Instant,
+}
+
+/// The deadline in `hold`, when it is for this launch and turn.
+fn held_deadline(
+    hold: &Option<HeldTerminalTurn>,
+    instance: &Instance,
+    turn_key: &str,
+) -> Option<std::time::Instant> {
+    // Session identity capture advances the generation without relaunching the agent.
+    hold.as_ref()
+        .filter(|held| {
+            held.launch_started_at == instance.capture_started_at && held.turn_key == turn_key
+        })
+        .map(|held| held.deadline)
+}
+
+/// Refuses a held first prompt once its deadline has passed.
+fn ensure_hold_open(
+    deadline: Option<std::time::Instant>,
+    budget: std::time::Duration,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        deadline.is_none_or(|deadline| std::time::Instant::now() < deadline),
+        "The agent was not free to take the prompt for over {} seconds, so it was not typed. The \
+         agent may be busy or showing an error. Check the session's terminal, then send the \
+         prompt yourself.",
+        budget.as_secs()
+    );
+    Ok(())
+}
+
 /// What holds a terminal initial prompt back: a one-time Claude Code dialog, never accepted
 /// on the user's behalf, or a person's draft in the input box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6311,7 +6428,8 @@ impl std::error::Error for TerminalPromptBlocker {}
 
 /// Whether the visible screen, not its scrollback, shows the agent's input box. A first-run dialog
 /// is an error carrying its [`TerminalPromptBlocker`]; any other screen without
-/// a ready marker, such as a stale one that has since scrolled away, is `false`.
+/// a ready marker, such as a stale one that has since scrolled away, is `false`. A marker
+/// still leaves the status read to pass.
 fn pane_accepts_automatic_input(
     instance: &Instance,
     tmux: &crate::tmux::Session,
@@ -6325,10 +6443,11 @@ fn pane_accepts_automatic_input(
         capture
     };
     let capture = capture.map_err(|error| {
+        tracing::debug!(target: "tmux.command", %error, "first-prompt capture failed");
         if instance.has_input_line_rule() {
-            anyhow::Error::from(TerminalPromptBlocker::InputLineUnreadable)
+            TerminalPromptBlocker::InputLineUnreadable
         } else {
-            error
+            TerminalPromptBlocker::PaneUnreadable
         }
     })?;
     #[cfg(test)]
@@ -6346,63 +6465,62 @@ fn pane_accepts_automatic_input(
         return Err(TerminalPromptBlocker::InputLineBusy.into());
     }
     let markers = instance.ready_markers();
-    if markers.is_empty() {
-        // No marker says the box is drawn, but a status rule can still show the
-        // agent parked on a question for a person: never type into that. A bundled
-        // fallback without a pane detector cannot rule out a dialog either, so hold
-        // its prompt when no matching rule decides; a launch-only plugin agent keeps
-        // the documented allowance. A detected busy or error screen is affirmative
-        // evidence that the composer is not accepting input, whatever the agent.
-        match instance.detect_pane_for_input(&instance.source_profile, tmux, (&capture, 0), pane) {
+    let lowered = screen.to_lowercase();
+    // Without a marker nothing says the box is drawn, so the caller's own wait stood in for it.
+    let ready = markers.is_empty() || markers.iter().any(|marker| lowered.contains(marker));
+    if ready {
+        // A status rule or hook can show the agent parked on a question for a person: never
+        // type into that. A markerless bundled fallback without a pane detector cannot rule out
+        // a dialog either, so hold its prompt when no matching rule decides; a launch-only
+        // plugin agent keeps the documented allowance. A detected busy or error screen is
+        // affirmative evidence that the composer is not accepting input, whatever the agent.
+        let read = if markers.is_empty() {
+            instance.detect_pane_for_input(&instance.source_profile, tmux, (&capture, 0), pane)
+        } else {
+            instance.detect_marked_pane_for_input(tmux, &capture, pane)
+        };
+        match read {
             Some((Some(crate::session::Status::Waiting), _)) => {
                 return Err(TerminalPromptBlocker::AgentWaiting.into());
             }
-            Some((Some(crate::session::Status::Running | crate::session::Status::Error), _)) => {
-                return Ok(false);
-            }
-            None if {
-                let rules_tool = crate::tmux::status_rules::detection_tool(
-                    &instance.source_profile,
-                    &instance.tool,
-                    &instance.detect_as,
+            Some((
+                Some(status @ (crate::session::Status::Running | crate::session::Status::Error)),
+                rule,
+            )) => {
+                tracing::debug!(
+                    target: "tmux.command",
+                    session = %instance.id,
+                    ?status,
+                    rule,
+                    "initial prompt held"
                 );
-                crate::tmux::status_rules::matched_rule(
-                    &instance.source_profile,
-                    &rules_tool,
-                    &screen,
-                ) == Some(crate::session::Status::Waiting)
-            } =>
-            {
-                return Err(TerminalPromptBlocker::AgentWaiting.into());
-            }
-            None if crate::tmux::no_detector_verdict(
-                &instance.source_profile,
-                &instance.tool,
-                &instance.detect_as,
-                Some(&screen),
-            ) == crate::tmux::NoDetectorVerdict::Waiting =>
-            {
-                return Err(TerminalPromptBlocker::OmpUnreadable.into());
-            }
-            None if crate::tmux::no_detector_verdict(
-                &instance.source_profile,
-                &instance.tool,
-                &instance.detect_as,
-                Some(&screen),
-            ) == crate::tmux::NoDetectorVerdict::NotYet =>
-            {
                 return Ok(false);
             }
             Some((None, crate::session::PANE_UNREADABLE_RULE)) => {
                 return Err(TerminalPromptBlocker::PaneUnreadable.into());
             }
+            // No status and no marker: nothing says the agent is free.
+            Some((None, _)) if markers.is_empty() => return Ok(false),
+            None if markers.is_empty() => match crate::tmux::no_detector_verdict(
+                &instance.source_profile,
+                &instance.tool,
+                &instance.detect_as,
+                Some(&screen),
+                instance.hook_observation(),
+            ) {
+                crate::tmux::NoDetectorVerdict::Waiting => {
+                    return Err(TerminalPromptBlocker::AgentWaiting.into());
+                }
+                crate::tmux::NoDetectorVerdict::Undecided => {
+                    return Err(TerminalPromptBlocker::OmpUnreadable.into());
+                }
+                crate::tmux::NoDetectorVerdict::NotYet => return Ok(false),
+                _ => {}
+            },
             _ => {}
         }
-        // No marker says the box is drawn, so the caller's own wait stood in for it.
-        return Ok(true);
     }
-    let screen = screen.to_lowercase();
-    Ok(markers.iter().any(|marker| screen.contains(marker)))
+    Ok(ready)
 }
 
 /// How long an agent without a ready marker gets to draw its input box before
@@ -6531,6 +6649,7 @@ fn markerless_pane_is_busy(instance: &Instance) -> Option<bool> {
                 &instance.tool,
                 &instance.detect_as,
                 Some(&screen),
+                instance.hook_observation(),
             ) == crate::tmux::NoDetectorVerdict::NotYet,
         ),
         _ => Some(false),
@@ -10167,7 +10286,10 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
         assert!(!no_rule.has_input_line_rule());
         crate::tmux::test_helpers::fail_screen_captures(&pane_id, 1);
         let error = pane_accepts_automatic_input(&no_rule, &tmux, &pane_id).unwrap_err();
-        assert!(error.downcast_ref::<TerminalPromptBlocker>().is_none());
+        assert_eq!(
+            error.downcast_ref::<TerminalPromptBlocker>(),
+            Some(&TerminalPromptBlocker::PaneUnreadable),
+        );
         assert!(!pane_text(&pane).contains("initial-turn"));
     }
 
@@ -10888,6 +11010,339 @@ command = "launch-helper"
 
         assert!(pane_text(&pane).contains("typed-launch-only"));
         assert!(pending_turn(&service, "sess-launch-only").await.is_none());
+    }
+
+    /// A ready marker does not hide a rule or hook that holds input, whichever rules
+    /// read the pane, and a healthy welcome screen still takes the prompt.
+    #[test]
+    #[serial_test::serial]
+    fn a_ready_marker_still_reads_the_rules_and_hook() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.marked-panes"
+name = "Marked panes"
+version = "1.0.0"
+api_version = 76
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "marked-helper"
+command = "marked-helper"
+provider_versions = [">=1.0.0"]
+[agent_integrations.launch]
+ready_markers = ["shift+tab to cycle"]
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "waiting"
+contains = "proceed?"
+[[agent_integrations]]
+tool = "launch-only-helper"
+command = "launch-only-helper"
+[agent_integrations.launch]
+ready_markers = ["shift+tab to cycle"]
+[[agent_integrations]]
+tool = "markerless-helper"
+command = "markerless-helper"
+provider_versions = [">=1.0.0"]
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+keep_status = true
+contains = "transcript"
+"#,
+        )
+        .unwrap();
+        let _registry =
+            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
+        let footer = "bypass permissions on (shift+tab to cycle)";
+        let rule = "\u{2500}".repeat(20);
+        let welcome = format!(
+            "Claude Code\n{rule}\n\u{276f} \x1b[2mTry \"fix lint\"\x1b[0m\n{rule}\n{footer}"
+        );
+        let quoted = format!("What's new\nFixed \"esc to interrupt\" hint\n{welcome}");
+        let working = format!("\u{2736} Working\u{2026} (4s \u{b7} \u{2193} 88 tokens)\n{quoted}");
+        let viewer = format!("Showing detailed transcript\nctrl+o to toggle\n{footer}");
+        let opencode = include_str!("../../tests/fixtures/opencode/idle/002_mini.txt")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.split("   ").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let busy = format!("{opencode}\nesc interrupt");
+        let (yes, hold, refuse) = (Some(true), Some(false), None);
+        // What the pane accepts with no hook, then an idle, running and waiting one.
+        for (case, tool, alias, screen, accepts) in [
+            (
+                "plugin",
+                "marked-helper",
+                "",
+                footer,
+                [yes, yes, hold, refuse],
+            ),
+            (
+                "no-rules",
+                "launch-only-helper",
+                "",
+                footer,
+                [yes, yes, hold, refuse],
+            ),
+            (
+                "alias",
+                "marked-helper",
+                "claude",
+                footer,
+                [yes, yes, hold, refuse],
+            ),
+            ("no-match", "claude", "", footer, [yes, yes, hold, refuse]),
+            ("kept", "claude", "", &viewer, [yes, yes, hold, refuse]),
+            (
+                "kept",
+                "markerless-helper",
+                "",
+                &viewer,
+                [hold, hold, hold, refuse],
+            ),
+            // Claude's drawn box outranks a waiting hook.
+            ("welcome", "claude", "", &welcome, [yes, yes, hold, yes]),
+            ("quoted", "claude", "", &quoted, [yes, yes, hold, hold]),
+            ("working", "claude", "", &working, [yes, hold, hold, hold]),
+            (
+                "welcome",
+                "opencode",
+                "",
+                &opencode,
+                [yes, yes, hold, refuse],
+            ),
+            ("busy", "opencode", "", &busy, [hold, hold, hold, hold]),
+        ] {
+            let mut inst = terminal_turn_instance(&format!("sess-{tool}-{case}"), case, "unused");
+            inst.project_path = temp.path().to_string_lossy().to_string();
+            inst.tool = tool.into();
+            inst.command = tool.into();
+            inst.detect_as = alias.into();
+            let file = temp.path().join("screen");
+            std::fs::write(&file, screen).unwrap();
+            let script = format!("cat '{}'; exec cat", file.display());
+            let pane = start_terminal_pane(&inst, &script, false);
+            let last = screen.trim_end().lines().last().unwrap().trim();
+            wait_for_pane(&pane, |shown| shown.contains(last));
+            let tmux = crate::tmux::Session::from_name(pane.name());
+            let pane_id = crate::tmux::test_helpers::only_pane_id(pane.name());
+            for (hook, expected) in ["", "idle", "running", "waiting"].into_iter().zip(accepts) {
+                if !hook.is_empty() {
+                    let dir = crate::hooks::ensure_instance_dir_path(&inst.id).unwrap();
+                    std::fs::write(dir.join("status"), hook).unwrap();
+                }
+                let read = pane_accepts_automatic_input(&inst, &tmux, &pane_id);
+                assert_eq!(
+                    read.as_ref().ok().copied(),
+                    expected,
+                    "{tool} {case} {hook:?}"
+                );
+                if let Err(error) = read {
+                    assert_eq!(
+                        error.downcast_ref::<TerminalPromptBlocker>(),
+                        Some(&TerminalPromptBlocker::AgentWaiting),
+                        "{tool} {case} {hook:?}"
+                    );
+                }
+            }
+            crate::hooks::cleanup_hook_status_dir(&inst.id);
+        }
+    }
+
+    /// A ready agent whose status never stops holding the prompt fails the turn once the budget
+    /// has passed, however many times the pane was read meanwhile.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_first_prompt_held_past_the_budget_fails_with_an_error() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-held", "term-held", "must-not-type");
+        inst.tool = "claude".into();
+        let footer = "bypass permissions on (shift+tab to cycle)";
+        let pane = start_terminal_pane(&inst, &format!("echo '{footer}'; exec cat"), false);
+        wait_for_pane(&pane, |screen| screen.contains(footer));
+        let hook = crate::hooks::ensure_instance_dir_path(&inst.id).unwrap();
+        std::fs::write(hook.join("status"), "error").unwrap();
+        let service = crate::server::test_support::build_test_app_state(vec![inst.clone()])
+            .session_service
+            .clone();
+
+        let budget = std::time::Duration::from_secs(3);
+        let started = std::time::Instant::now();
+        service
+            .drain_terminal_initial_turn_within(&inst.id, budget)
+            .await;
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+
+        let error = pending_turn(&service, &inst.id).await.unwrap().error;
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("not free to take the prompt")),
+            "{error:?}"
+        );
+        assert!(started.elapsed() >= budget, "the hold was cut short");
+        assert!(!pane_text(&pane).contains("must-not-type"));
+    }
+
+    /// A retry spends only what is left of the hold: a marker that stays away fails at the
+    /// deadline, also after a rename during the wait, and one that is back is not typed into when
+    /// the deadline passes under the guards.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_held_prompts_deadline_binds_the_wait_and_the_send() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        for (case, script) in [
+            ("away", "echo busy; exec cat"),
+            ("renamed", "echo busy; exec cat"),
+            ("back", READY_AGENT_SCRIPT),
+            ("captured", READY_AGENT_SCRIPT),
+        ] {
+            let id = format!("sess-hold-{case}");
+            let mut inst =
+                terminal_turn_instance(&id, &format!("term-hold-{case}"), "must-not-type");
+            inst.capture_started_at = Some(std::time::SystemTime::now());
+            let pane = start_terminal_pane(&inst, script, false);
+            if case == "captured" {
+                wait_for_pane(&pane, |screen| screen.contains("ask anything"));
+            }
+            let service = crate::server::test_support::build_test_app_state(vec![inst.clone()])
+                .session_service
+                .clone();
+            let key = inst.pending_initial_turn.as_ref().unwrap().key();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            crate::tmux::test_helpers::on_screen_captured(
+                &crate::tmux::test_helpers::only_pane_id(pane.name()),
+                move || std::thread::sleep(deadline.duration_since(std::time::Instant::now())),
+            );
+            let mut hold = Some(HeldTerminalTurn {
+                launch_started_at: inst.capture_started_at,
+                turn_key: key,
+                deadline,
+            });
+            if case == "captured" {
+                service.instances.write().await[0].lifecycle_generation += 1;
+            }
+
+            let budget = std::time::Duration::from_secs(60);
+            let (mut attempt, ()) = tokio::join!(
+                service.attempt_terminal_initial_turn(&id, budget, &mut hold),
+                async {
+                    // Polled first, the attempt has read the row.
+                    if case == "renamed" {
+                        service.instances.write().await[0].title = "new-name".into();
+                    }
+                },
+            );
+            if case == "renamed" {
+                assert_eq!(attempt, TurnAttempt::Deferred);
+                attempt = service
+                    .attempt_terminal_initial_turn(&id, budget, &mut hold)
+                    .await;
+            }
+            assert_eq!(attempt, TurnAttempt::Finished, "{case}");
+
+            assert!(deadline.elapsed() < budget / 2, "{case}: a full new wait");
+            let error = pending_turn(&service, &id).await.unwrap().error;
+            assert!(
+                error.is_some_and(|error| error.contains("not free to take the prompt")),
+                "{case}"
+            );
+            assert!(!pane_text(&pane).contains("must-not-type"), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_held_prompt_expiring_during_buffer_load_never_reaches_the_pane() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let text = "expired paste must not reach the pane";
+        let inst = terminal_turn_instance("sess-hold-load", "term-hold-load", text);
+        let pane = start_terminal_pane(&inst, READY_AGENT_SCRIPT, false);
+        wait_for_pane(&pane, |screen| screen.contains("ask anything"));
+        let service = crate::server::test_support::build_test_app_state(vec![inst.clone()])
+            .session_service
+            .clone();
+        let budget = std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + budget;
+        let (loaded, loaded_rx) = std::sync::mpsc::channel();
+        crate::tmux::test_helpers::on_paste_buffer_loaded(
+            &crate::tmux::test_helpers::only_pane_id(pane.name()),
+            move || {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "load started too late"
+                );
+                std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+                loaded.send(()).unwrap();
+            },
+        );
+        let key = inst.pending_initial_turn.as_ref().unwrap().key();
+        let mut hold = Some(HeldTerminalTurn {
+            launch_started_at: inst.capture_started_at,
+            turn_key: key,
+            deadline,
+        });
+        let attempt = service
+            .attempt_terminal_initial_turn(&inst.id, budget, &mut hold)
+            .await;
+        assert_eq!(attempt, TurnAttempt::Finished);
+        loaded_rx
+            .try_recv()
+            .expect("deadline crossed while loading the paste");
+        let error = pending_turn(&service, &inst.id)
+            .await
+            .and_then(|turn| turn.error);
+        assert!(error.is_some_and(|error| error.contains("not free to take the prompt")));
+        assert!(!pane_text(&pane).contains(text));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn automatic_first_input_refuses_an_unreadable_pane() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let inst = terminal_turn_instance("sess-unreadable", "term-unreadable", "must not type");
+        let dir = crate::hooks::ensure_instance_dir_path(&inst.id).unwrap();
+        std::fs::write(dir.join("status"), "running").unwrap();
+        let tmux = inst.tmux_session().unwrap();
+        let result = pane_accepts_automatic_input(&inst, &tmux, "%2147483647");
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<TerminalPromptBlocker>(),
+            Some(&TerminalPromptBlocker::PaneUnreadable),
+        );
     }
 
     /// A plugin launch stores its declared command, so the automatic-input probe

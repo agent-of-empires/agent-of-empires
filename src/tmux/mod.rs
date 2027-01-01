@@ -31,9 +31,9 @@ pub use session::{
 pub use status_bar::{get_session_info_for_current, get_status_for_current_session};
 pub(crate) use status_detection::has_pane_detector;
 pub use status_detection::{
-    detect_status_from_content_for, detect_status_from_content_in, detector_applies,
-    is_bundled_fallback_without_pane_detector, no_detector_verdict, DetectionPlan,
-    NoDetectorVerdict,
+    detect_declaration, detect_status_from_content_for, detect_status_from_content_in,
+    detector_applies, is_bundled_fallback_without_pane_detector, no_detector_verdict,
+    DetectionPlan, NoDetectorVerdict, CONFIGURED_NO_MATCH, CONFIGURED_RULE,
 };
 pub use terminal_session::{ContainerTerminalSession, TerminalSession};
 pub use tool_session::ToolSession;

@@ -5762,6 +5762,8 @@ primitive_schema_version = 3
         changed.detection = Some(AgentDetectionDeclaration {
             mode: AgentDetectionMode::NativeOnly,
             pane: None,
+            input_box: None,
+            markers: Default::default(),
         });
         assert!(agent_integrations_changed(Some(previous), &[changed]));
         let mut changed = base.clone();

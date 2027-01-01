@@ -3,15 +3,25 @@
 
 use super::*;
 
-/// The rule [`Instance::detect_pane_now`] reports when the pane could not be captured.
+/// The rule a status read reports when the pane could not be captured and nothing else decides.
 pub const CAPTURE_FAILED_RULE: &str = "capture_failed";
+
+/// The `last_error` of a kept Error that has no explanation while its pane can't be read.
+const PANE_UNREAD_ERROR: &str =
+    "AoE could not read this Session's terminal. The Session is still in tmux, and AoE keeps trying.";
+
+/// The `last_error` of a kept Error that has no explanation while no rule publishes a status, such
+/// as over an agent's viewer. The explanation is not saved, so a Daemon restart loses it.
+const ERROR_KEPT_ERROR: &str =
+    "The last known status of this Session is Error, and AoE cannot tell the current one yet. \
+     Open the Session to check the agent. AoE keeps checking too.";
 
 /// The rule `Instance::detect_pane_for_input` reports when an owned Session's visible rows
 /// cannot be read, so its dialog check could not run.
 pub const PANE_UNREADABLE_RULE: &str = "pane_unreadable";
 
 /// The pane text to detect on: the fresh capture, else the caller's. `None` when neither
-/// exists, so a failed capture decides nothing rather than reading as an empty screen.
+/// exists, so a failed capture never reads as an empty screen.
 fn detection_content<'a>(
     fresh: Option<&'a str>,
     reuse: Option<(&'a str, usize)>,
@@ -37,10 +47,51 @@ fn visible_rows(capture: &str, height: usize) -> &str {
     }
 }
 
+/// Whether `detection`, read from `clean`, is the agent's live chrome. A plugin rule's region can
+/// reach the scrollback, so it must also match the visible rows alone.
+fn is_live_chrome(
+    plan: &tmux::DetectionPlan<'_>,
+    detection: &tmux::detect::Detection<'_>,
+    (clean, lines): (&str, usize),
+    pane: Option<&str>,
+    observation: &tmux::Observation<'_>,
+) -> bool {
+    let configured = [tmux::CONFIGURED_RULE, tmux::CONFIGURED_NO_MATCH].contains(&detection.rule);
+    if !detection.visible || !plan.reads_plugin_rules() || configured {
+        return detection.visible;
+    }
+    let rows = if lines == 0 {
+        Some(clean)
+    } else {
+        pane.and_then(tmux::utils::pane_height_at)
+            .map(|height| visible_rows(clean, height))
+    };
+    rows.is_some_and(|rows| {
+        let read = plan.detect(rows, observation);
+        read.visible && read.rule == detection.rule
+    })
+}
+
+/// The frame a check before typing reads.
+#[derive(Clone, Copy)]
+enum InputFrame {
+    /// The caller's frame, the visible rows, with no second capture.
+    VisibleRows,
+    /// The plan's capture scope, with the pane height read once.
+    PlanScope(Option<usize>),
+}
+
+/// What the caller read once, so every check of one pane read agrees on it.
+#[derive(Clone, Copy)]
+struct PaneFacts {
+    dead: bool,
+    hook: Option<tmux::detect::HookObservation>,
+}
+
 /// Core's input checks for an owned Session over the visible rows of the frame `plan` read: a
 /// dialog it reads as waiting refuses input whatever the declared `status`, and its prompt box
-/// counts, as `observation` reads it, when the declared read is idle. `height` is the pane height the caller read once, so
-/// every check of one read agrees on the rows.
+/// counts, as `observation` reads it, when the declared read is idle or kept the last status.
+/// `height` is the pane height the caller read once, so every check of one read agrees on the rows.
 fn owned_input_status(
     plan: &tmux::DetectionPlan,
     status: Option<(Option<Status>, &'static str)>,
@@ -49,6 +100,19 @@ fn owned_input_status(
     height: Option<usize>,
     observation: &tmux::Observation<'_>,
 ) -> Option<(Option<Status>, &'static str)> {
+    // When no plugin or configured rule published a status, by keeping the last one or by not
+    // matching, a hook that holds input still decides until it expires.
+    let hook = observation.hook().filter(|hook| hook.holds_input());
+    let no_rule = tmux::detect::Detection::idle_by_default().rule;
+    let status = match (status, hook) {
+        (Some((read, rule)), Some(hook))
+            if rule == tmux::CONFIGURED_NO_MATCH
+                || (plan.reads_plugin_rules() && (read.is_none() || rule == no_rule)) =>
+        {
+            Some((Some(hook.status), Instance::HOOK_RULE))
+        }
+        _ => status,
+    };
     let (frame, lines) = match fresh {
         Some(fresh) => (fresh, plan.capture_policy().scope.lines()),
         None => capture,
@@ -66,7 +130,8 @@ fn owned_input_status(
             status
         };
     };
-    let idle = matches!(status, Some((Some(Status::Idle), _)));
+    // A kept status that no hook replaced leaves the prompt box to core, as an idle read does.
+    let idle = matches!(status, Some((None | Some(Status::Idle), _)));
     plan.owned_input_read(&tmux::utils::strip_ansi(rows), idle, observation)
         .map_or(status, |(read, rule)| Some((Some(read), rule)))
 }
@@ -81,30 +146,9 @@ fn ended_sentence(diagnostic: Option<&str>) -> String {
     }
 }
 
-/// Capture the pane a live VT channel holds, else the tick's batched pane id. A failed capture
-/// by id retries on the session's first pane, so a stale or moved id never reads as a blank
-/// pane and a rejected channel pane is not picked again.
-fn capture_for_status(
-    session: &tmux::Session,
-    metadata: Option<&tmux::PaneMetadata>,
-    lines: usize,
-) -> String {
-    try_capture_for_status(session, metadata, lines)
-        .map(|(_, text)| text)
-        .unwrap_or_default()
-}
-
-/// [`capture_for_status`], with a failed capture told apart from a blank pane.
-fn try_capture_for_status(
-    session: &tmux::Session,
-    metadata: Option<&tmux::PaneMetadata>,
-    lines: usize,
-) -> Option<(String, String)> {
-    let capture = |pane: String| {
-        session
-            .capture_pane_at(&pane, lines)
-            .map(|text| (pane, text))
-    };
+/// The pane a status read captures: the one a live VT channel holds, else the tick's batched
+/// pane id, else the session's first.
+fn status_pane(session: &tmux::Session, metadata: Option<&tmux::PaneMetadata>) -> Option<String> {
     session
         .live_channel_pane(&tmux::TmuxCommandDeadline::new())
         .or_else(|| {
@@ -112,7 +156,33 @@ fn try_capture_for_status(
                 .filter(|m| m.first_window && !m.pane_id.is_empty())
                 .map(|m| m.pane_id.clone())
         })
-        .and_then(capture)
+        .or_else(|| tmux::first_pane_id(session.name()))
+}
+
+/// Capture [`status_pane`]. A failed capture by id retries on the session's first pane, so a stale or moved id never reads as a blank
+/// pane and a rejected channel pane is not picked again.
+fn capture_for_status(
+    session: &tmux::Session,
+    metadata: Option<&tmux::PaneMetadata>,
+    lines: usize,
+) -> String {
+    try_capture_for_status(session, status_pane(session, metadata), lines)
+        .map(|(_, text)| text)
+        .unwrap_or_default()
+}
+
+/// [`capture_for_status`], with a failed capture told apart from a blank pane.
+fn try_capture_for_status(
+    session: &tmux::Session,
+    pane: Option<String>,
+    lines: usize,
+) -> Option<(String, String)> {
+    let capture = |pane: String| {
+        session
+            .capture_pane_at(&pane, lines)
+            .map(|text| (pane, text))
+    };
+    pane.and_then(capture)
         .or_else(|| tmux::first_pane_id(session.name()).and_then(capture))
 }
 
@@ -172,8 +242,9 @@ fn hook_reusable(
         && last.modified == modified
         && hook.read_at >= last.read_at
         && !bounds.into_iter().any(|bound| {
-            let crossing = modified + bound;
-            crossing > last.read_at && crossing <= hook.read_at
+            modified
+                .checked_add(bound)
+                .is_some_and(|crossing| crossing > last.read_at && crossing <= hook.read_at)
         })
 }
 
@@ -347,6 +418,7 @@ impl Instance {
     /// refused, `lead` and the remedy. An explanation already recorded stays, and a confirmed
     /// absence marks it gone, so the Session still reads as terminated.
     fn latch_missing_pane(&mut self, absence: TmuxAbsence, message: &str, lead: &str) {
+        self.drop_kept_error_text();
         if absence == TmuxAbsence::Gone {
             self.gone_after_unreachable();
         }
@@ -640,6 +712,9 @@ impl Instance {
                     self.detection.observation_key = None;
                     self.detection.hook = None;
                     self.detection.ended = false;
+                } else {
+                    // This poll reads the pane again.
+                    self.drop_kept_error_text();
                 }
             }
         }
@@ -758,8 +833,27 @@ impl Instance {
                 self.title, hook_tool, hook.age);
         }
 
-        let pane_content = capture_for_status(&session, metadata, 50);
-        let detected = if pane_tool == "prime-agent" {
+        let captured = try_capture_for_status(&session, status_pane(&session, metadata), 50);
+        // A dead pane needs no screen, and neither does what prime-agent itself reports.
+        let unread = captured.is_none() && !is_dead;
+        let pane_content = captured.map(|(_, text)| text).unwrap_or_default();
+        let prime_live = |inst: &Self| {
+            metadata
+                .and_then(|metadata| metadata.pane_pid)
+                .or_else(|| session.get_pane_pid())
+                .and_then(|pid| inst.prime_live_status(pid))
+        };
+        let detected = if unread {
+            let live = (pane_tool == "prime-agent"
+                && !tmux::status_rules::has_rules(&self.source_profile, &pane_tool))
+            .then(|| prime_live(self))
+            .flatten();
+            let Some(live) = live else {
+                self.explain_kept_error(PANE_UNREAD_ERROR);
+                return ModeEvidence::Unread;
+            };
+            live
+        } else if pane_tool == "prime-agent" {
             if is_dead {
                 Status::Error
             } else {
@@ -768,12 +862,7 @@ impl Instance {
                     &pane_tool,
                     &crate::tmux::utils::strip_ansi(&pane_content),
                 )
-                .or_else(|| {
-                    metadata
-                        .and_then(|metadata| metadata.pane_pid)
-                        .or_else(|| session.get_pane_pid())
-                        .and_then(|pid| self.prime_live_status(pid))
-                })
+                .or_else(|| prime_live(self))
                 .unwrap_or_else(|| {
                     if self.pane_is_stale_shell(metadata, &session) {
                         Status::Idle
@@ -787,8 +876,10 @@ impl Instance {
                 self,
                 &self.source_profile,
                 &pane_content,
+                &tmux::Observation::new("", hook).without_title(),
                 &pane_tool,
             )
+            .unwrap_or(self.status)
         };
         tracing::trace!(target: "session.store",
             "status '{}': detected={:?}, cmd_override={}, custom_cmd={}",
@@ -802,14 +893,18 @@ impl Instance {
             && !has_command_override
             && !is_dead
             && self.pane_is_stale_shell(metadata, &session);
-        self.status = resolve_detected_status(
-            detected,
-            is_dead,
-            shell_stale,
-            has_command_override,
-            &pane_content,
-            &self.tool,
-        );
+        self.status = if unread {
+            detected
+        } else {
+            resolve_detected_status(
+                detected,
+                is_dead,
+                shell_stale,
+                has_command_override,
+                &pane_content,
+                &self.tool,
+            )
+        };
 
         tracing::trace!(target: "session.store", "status '{}': final={:?}", self.title, self.status);
 
@@ -832,7 +927,29 @@ impl Instance {
         ModeEvidence::Unread
     }
 
+    /// Gives a kept Error `text` when it has none.
+    fn explain_kept_error(&mut self, text: &str) {
+        if self.status == Status::Error && self.last_error.is_none() {
+            self.last_error.set(text);
+        }
+    }
+
+    /// Drops a text [`Self::explain_kept_error`] gave, which only the poll that gave it vouches for.
+    fn drop_kept_error_text(&mut self) {
+        if matches!(
+            self.last_error.as_deref(),
+            Some(PANE_UNREAD_ERROR | ERROR_KEPT_ERROR)
+        ) {
+            self.last_error.clear();
+        }
+    }
+
     pub(crate) const HOOK_RULE: &str = "hook";
+
+    /// The session's hook file as it stands now.
+    pub fn hook_observation(&self) -> Option<tmux::detect::HookObservation> {
+        HookRead::load(&self.id).map(HookRead::observation)
+    }
 
     fn apply_hook_status(
         &mut self,
@@ -876,7 +993,8 @@ impl Instance {
         if !clean.ends_with(&visible) {
             return None;
         }
-        let read = plan.detect(&visible, &tmux::Observation::new("", None));
+        let observation = tmux::Observation::new("", None).without_title();
+        let read = plan.detect(&visible, &observation);
         let status = read.status?;
         if status == Status::Waiting {
             return None;
@@ -1062,8 +1180,8 @@ impl Instance {
     /// manifest. `reuse` is a capture the caller already took and how many lines it holds; it is
     /// used when it covers the manifest's scope. A fresh capture reads `pane` when given, else the
     /// session's live pane. Returns the detected status (`None` for an
-    /// agent-owned viewer, or for a failed capture with nothing to reuse) and the rule that
-    /// decided it.
+    /// agent-owned viewer, or for a failed capture that no hook or title rule decides) and the
+    /// rule that decided it.
     pub fn detect_pane_now(
         &self,
         profile: &str,
@@ -1099,17 +1217,15 @@ impl Instance {
             Some((_, lines)) if plan.capture_policy().scope.can_reuse(lines) => lines,
             _ => plan.capture_policy().scope.lines(),
         };
-        let height = pane
-            .filter(|_| for_input && frame_lines != 0)
-            .and_then(tmux::utils::pane_height_at);
-        self.detect_pane_with_plan(
-            &plan,
-            session,
-            reuse,
-            pane,
-            for_input.then_some(height),
-            dead,
-        )
+        let input = for_input.then(|| {
+            let height = pane
+                .filter(|_| frame_lines != 0)
+                .and_then(tmux::utils::pane_height_at);
+            InputFrame::PlanScope(height)
+        });
+        let hook = self.hook_observation();
+        let facts = PaneFacts { dead, hook };
+        self.detect_pane_with_plan(&plan, session, reuse, pane, input, facts)
     }
 
     /// The status an agent integration that owns this Session reports, with its rule.
@@ -1124,18 +1240,17 @@ impl Instance {
     }
 
     /// The read of [`Self::detect_pane_frame`] after its plan lookup, with the caller's `plan`.
-    /// `input_height` is the pane height read once, present only for a check before typing.
+    /// `input` is present only for a check before typing.
     fn detect_pane_with_plan(
         &self,
         plan: &tmux::DetectionPlan<'_>,
         session: &tmux::Session,
         reuse: Option<(&str, usize)>,
         pane: Option<&str>,
-        input_height: Option<Option<usize>>,
-        dead: bool,
+        input: Option<InputFrame>,
+        PaneFacts { dead, hook }: PaneFacts,
     ) -> Option<(Option<Status>, &'static str)> {
-        let hook = HookRead::load(&self.id).map(HookRead::observation);
-        let for_input = input_height.is_some();
+        let for_input = input.is_some();
         if !for_input {
             if let Some(status) = plan.hook_before_pane(hook) {
                 if dead {
@@ -1146,6 +1261,7 @@ impl Instance {
         }
         let policy = plan.capture_policy();
         let fresh = match reuse {
+            _ if matches!(input, Some(InputFrame::VisibleRows)) => None,
             Some((_, lines)) if policy.scope.can_reuse(lines) => None,
             _ => match pane {
                 Some(pane) => session
@@ -1161,28 +1277,74 @@ impl Instance {
         let pane = fresh.as_ref().map(|(id, _)| id.as_str()).or(pane);
         let fresh = fresh.as_ref().map(|(_, text)| text.as_str());
         let Some(content) = detection_content(fresh, reuse) else {
-            return Some((None, CAPTURE_FAILED_RULE));
+            return Some(self.detect_unread_pane(plan, session, pane, hook, dead));
         };
-        let title = match pane {
-            Some(pane) => tmux::utils::pane_title_at(pane),
-            None => tmux::utils::pane_title(session.name()),
-        }
-        .unwrap_or_default();
-        let observation = tmux::Observation::new(&title, hook);
+        let title = pane.and_then(tmux::utils::pane_title_at);
+        let observation = tmux::Observation::with_title_read(title.as_deref(), hook);
         let clean = tmux::utils::strip_ansi(content);
         let detection = plan.detect(&clean, &observation);
-        if !for_input && plan.declared_wait(detection.status) {
+        let lines = match (fresh, reuse) {
+            (None, Some((_, lines))) => lines,
+            _ => policy.scope.lines(),
+        };
+        if !for_input
+            && plan.declared_wait(detection.status)
+            && !is_live_chrome(plan, &detection, (&clean, lines), pane, &observation)
+        {
             if let Some((status, rule)) = self.declared_wait_on_shell(plan, pane, &clean, dead) {
                 return Some((Some(status), rule));
             }
         }
         let status = Some((detection.status, detection.rule));
-        match (input_height, reuse, pane) {
-            (Some(height), Some(capture), Some(_)) => {
+        match (input, reuse, pane) {
+            (Some(input), Some(capture), Some(_)) => {
+                let height = match input {
+                    InputFrame::VisibleRows => None,
+                    InputFrame::PlanScope(height) => height,
+                };
                 owned_input_status(plan, status, fresh, capture, height, &observation)
             }
             _ => status,
         }
+    }
+
+    /// What a pane whose capture failed reads as, by the rules of the status poll: a hook or title
+    /// rule can still decide. For display only, since nothing may be typed into such a pane.
+    fn detect_unread_pane(
+        &self,
+        plan: &tmux::DetectionPlan<'_>,
+        session: &tmux::Session,
+        pane: Option<&str>,
+        hook: Option<tmux::detect::HookObservation>,
+        dead: bool,
+    ) -> (Option<Status>, &'static str) {
+        if dead {
+            return (Some(Status::Error), "dead_pane");
+        }
+        let target = pane
+            .map(str::to_owned)
+            .or_else(|| status_pane(session, None));
+        let title = target.as_deref().and_then(tmux::utils::pane_title_at);
+        let observation =
+            tmux::Observation::with_title_read(title.as_deref(), hook).without_screen();
+        let detection = plan.detect("", &observation);
+        let shell_can_be_stale = match detection.status {
+            Some(Status::Idle) => true,
+            Some(Status::Waiting) => !detection.visible && !plan.declared_wait(detection.status),
+            _ => false,
+        };
+        // Only the screen says how an agent left its pane to a shell.
+        if shell_can_be_stale
+            && !self.has_command_override()
+            && if plan.capture_policy().observe_ownership {
+                !self.live_pane_owned(session, None, pane, dead)
+            } else {
+                self.pane_is_stale_shell(None, session)
+            }
+        {
+            return (None, CAPTURE_FAILED_RULE);
+        }
+        (detection.status, detection.rule)
     }
 
     /// [`Self::detect_pane_now`] for a check before typing into `pane`. For an owned Session,
@@ -1198,6 +1360,72 @@ impl Instance {
         pane: &str,
     ) -> Option<(Option<Status>, &'static str)> {
         self.detect_pane_frame(profile, session, Some(capture), Some(pane), true)
+    }
+
+    /// [`Self::detect_pane_for_input`] over only `visible`, the pane's visible rows, before the
+    /// first prompt of an agent with ready markers. A hook that holds input decides when no rule
+    /// published a status, on core's rules too.
+    pub fn detect_marked_pane_for_input(
+        &self,
+        session: &tmux::Session,
+        visible: &str,
+        pane: &str,
+    ) -> Option<(Option<Status>, &'static str)> {
+        let profile = &self.source_profile;
+        let hook = self.hook_observation();
+        #[cfg(any(test, debug_assertions))]
+        tmux::test_helpers::after_hook_observed(pane);
+        let holding = hook
+            .filter(|hook| hook.holds_input())
+            .map(|hook| (Some(hook.status), Self::HOOK_RULE));
+        let no_rule = tmux::detect::Detection::idle_by_default().rule;
+        let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
+        let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
+        let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
+        // One plan gives the verdict and its exemption, so a registry reload cannot split them.
+        let plan = tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool);
+        let dead = tmux::utils::is_pane_dead_at(pane);
+        let read = self.owned_frame_status(dead).or_else(|| {
+            self.detect_pane_with_plan(
+                plan.as_ref()?,
+                session,
+                Some((visible, 0)),
+                Some(pane),
+                Some(InputFrame::VisibleRows),
+                PaneFacts { dead, hook },
+            )
+        });
+        #[cfg(any(test, debug_assertions))]
+        tmux::test_helpers::after_marked_pane_read(pane);
+        match read {
+            // No detector reads this agent, so only a configured rule can decide before the hook.
+            None => {
+                let clean = tmux::utils::strip_ansi(visible);
+                tmux::status_rules::matched_rule(profile, &rules_tool, &clean)
+                    .map(|status| (Some(status), tmux::CONFIGURED_RULE))
+                    .or(holding)
+            }
+            Some((status, rule))
+                if rule == no_rule || matches!(status, None | Some(Status::Unknown)) =>
+            {
+                holding.or(read)
+            }
+            // A launch clears the hook and a turn writes it, so without a write a busy core rule
+            // matched text the welcome screen or a resumed transcript quotes, which never clears.
+            // A startup hook may write `idle`, which frees only the free-text hint rule.
+            Some((Some(Status::Running), rule))
+                if hook.is_none_or(|hook| {
+                    hook.status == Status::Idle && rule == "interrupt_hint_wrapped"
+                }) && crate::agents::native_definition(&self.tool)
+                    .is_some_and(|agent| agent.hook_config.is_some())
+                    && plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.is_core_screen_rule(rule)) =>
+            {
+                Some((None, rule))
+            }
+            _ => read,
+        }
     }
 
     /// Whether the agent's own screen reads as idle by its manifest's rules, with no pane title
@@ -1218,7 +1446,8 @@ impl Instance {
             return Some(false);
         };
         let clean = tmux::utils::strip_ansi(&content);
-        let detection = plan.detect(&clean, &tmux::Observation::new("", None));
+        let observation = tmux::Observation::new("", None).without_title();
+        let detection = plan.detect(&clean, &observation);
         Some(
             detection.status == Some(Status::Idle)
                 && detection.rule != tmux::detect::Detection::idle_by_default().rule,
@@ -1251,18 +1480,12 @@ impl Instance {
         let first = readiness_capture(session, pane, lines);
         let retried = first.is_none();
         let Some(capture) = first.or_else(|| readiness_capture(session, pane, lines)) else {
-            // Without a manifest, or with an integration owning it, the status never reads the
-            // screen, so it is decided as usual; any other status is unreadable.
-            let needs_no_screen = plan.is_none()
-                || crate::plugin::agent_integration::owned_status(
-                    self,
-                    tmux::utils::is_pane_dead_at(pane),
-                )
-                .is_some();
-            let status = if needs_no_screen {
-                self.detect_pane_now(profile, session, None, Some(pane))
-            } else {
-                Some((None, CAPTURE_FAILED_RULE))
+            // Preserve an integration's own wait, but never let it authorize an unreadable pane.
+            let owned = self.owned_frame_status(tmux::utils::is_pane_dead_at(pane));
+            let status = match owned {
+                Some((Some(Status::Waiting), _)) => owned,
+                None if plan.is_none() => None,
+                _ => Some((None, CAPTURE_FAILED_RULE)),
             };
             let input = if tmux::detect::has_input_line(&self.input_line_tool()) {
                 tmux::InputLine::Unreadable
@@ -1298,13 +1521,14 @@ impl Instance {
         let dead = tmux::utils::is_pane_dead_at(pane);
         let status = self.owned_frame_status(dead).or_else(|| {
             let plan = plan.as_ref()?;
+            let hook = self.hook_observation();
             self.detect_pane_with_plan(
                 plan,
                 session,
                 Some((&capture, lines)),
                 Some(pane),
-                Some(height),
-                dead,
+                Some(InputFrame::PlanScope(height)),
+                PaneFacts { dead, hook },
             )
         });
         // Only the visible screen, as a marker check reads it: text in the scrollback is no box
@@ -1377,6 +1601,7 @@ impl Instance {
             // A plugin reload withdrew the declaration between selection and this read, so
             // nothing describes the screen now: keep the last verdict and let the next poll
             // select again.
+            self.explain_kept_error(ERROR_KEPT_ERROR);
             return ModeEvidence::Kept { pane: None };
         };
         let observed_hook = hook.map(HookRead::observation);
@@ -1384,19 +1609,23 @@ impl Instance {
             return self.apply_hook_status(status, session, metadata);
         }
         let policy = plan.capture_policy();
-        let fetched_title;
-        let osc_title = match metadata.and_then(|m| m.pane_title.as_deref()) {
-            Some(title) => title,
-            None if policy.fetch_missing_title => {
-                fetched_title = tmux::utils::pane_title(session.name()).unwrap_or_default();
-                &fetched_title
-            }
-            None => "",
-        };
+        // The title must be the captured pane's, so both come from one resolved pane.
+        let target = status_pane(session, metadata);
+        let title = target.as_deref().and_then(|pane| {
+            metadata
+                .filter(|m| m.pane_id == pane)
+                .and_then(|m| m.pane_title.clone())
+                .or_else(|| {
+                    policy
+                        .fetch_missing_title
+                        .then(|| tmux::utils::pane_title_at(pane))
+                        .flatten()
+                })
+        });
         let live_owned =
             !policy.observe_ownership || self.live_pane_owned(session, metadata, None, is_dead);
         let ownership = policy.observe_ownership.then_some(live_owned);
-        let observation = tmux::Observation::new(osc_title, observed_hook);
+        let observation = tmux::Observation::with_title_read(title.as_deref(), observed_hook);
         let observation_key = plan.observation_key(&observation);
         // Configured rules never reuse a hook stamp, so removing them recaptures.
         let hook_stamp = hook
@@ -1426,17 +1655,38 @@ impl Instance {
                 .is_none_or(tmux::utils::is_shell_command);
         if screen_unchanged && self.detection.pane_dead == is_dead && !recheck_wait {
             self.detection.rule = Some("screen_unchanged");
+            self.explain_kept_error(ERROR_KEPT_ERROR);
             let pane = self.mode_pane(has_mode, metadata, session, is_dead, ownership);
             return ModeEvidence::Kept { pane: Some(pane) };
         }
 
         // Stamped before the capture, never after.
         let captured_at = Timestamp::now().as_unix_secs();
-        let captured = try_capture_for_status(session, metadata, policy.scope.lines());
+        let captured = try_capture_for_status(session, target.clone(), policy.scope.lines());
         // A failed capture must not stamp the hook, or the next poll skips the retry.
         let hook_stamp = captured.as_ref().and(hook_stamp);
         let capture_ok = captured.is_some();
         let (pane_id, pane_content) = captured.unwrap_or_default();
+        // Read a fallback title only when configured screen rules cannot run.
+        let fallback_title =
+            if !capture_ok && title.is_none() && plan.needs_title_after_capture_failure() {
+                target.as_deref().and_then(tmux::utils::pane_title_at)
+            } else {
+                None
+            };
+        // A capture that fell back to another pane has no title of its own.
+        let observation = if !capture_ok {
+            tmux::Observation::with_title_read(
+                title.as_deref().or(fallback_title.as_deref()),
+                observed_hook,
+            )
+            .without_screen()
+        } else if target.as_ref() != Some(&pane_id) {
+            tmux::Observation::with_title_read(None, observed_hook)
+        } else {
+            observation
+        };
+        let observation_key = plan.observation_key(&observation);
         let clean = tmux::utils::strip_ansi(&pane_content);
         let detection = plan.detect(&clean, &observation);
         let label = detection.mode.map(str::to_owned);
@@ -1462,11 +1712,27 @@ impl Instance {
         // A viewer can outlive its agent in the capture; a dead pane or a stale shell
         // still needs the ordinary exited-agent resolution.
         let kept_on_shell = capture_ok && detection.status.is_none() && stale_shell();
-        let Some(candidate) = detection
+        let candidate = detection
             .status
-            .or((is_dead || kept_on_shell).then_some(Status::Idle))
-        else {
-            // A live agent-owned viewer keeps its last status.
+            .or((is_dead || kept_on_shell).then_some(Status::Idle));
+        // A visible wait is the agent's live chrome, not text left above a shell.
+        let frame = (clean.as_str(), policy.scope.lines());
+        let visible = is_live_chrome(&plan, &detection, frame, Some(&pane_id), &observation);
+        let declared_wait = !is_dead && !visible && plan.declared_wait(detection.status);
+        let shell_stale = kept_on_shell
+            || (!declared_wait
+                && (candidate == Some(Status::Idle)
+                    || (candidate == Some(Status::Waiting) && !visible))
+                && stale_shell());
+        // Only the screen says how an agent left its pane to a shell.
+        let Some(candidate) = candidate.filter(|_| capture_ok || !shell_stale) else {
+            // The screen is a live agent-owned viewer, or was not read; the last known status
+            // stands rather than being overwritten by what a pager shows.
+            self.explain_kept_error(if capture_ok {
+                ERROR_KEPT_ERROR
+            } else {
+                PANE_UNREAD_ERROR
+            });
             self.stamp_capture(capture_ok, activity, captured_at, is_dead);
             self.detection.rule = Some(detection.rule);
             self.detection.observation_key = observation_key;
@@ -1477,30 +1743,27 @@ impl Instance {
             return mode_evidence;
         };
 
-        let declared_wait = !is_dead && plan.declared_wait(detection.status);
         let (candidate, rule, shell_stale) = if declared_wait {
             let pane = capture_ok.then_some(pane_id.as_str());
             match self.declared_wait_on_shell(&plan, pane, &clean, is_dead) {
                 Some((status, rule)) => (status, rule, true),
                 None => (candidate, detection.rule, false),
             }
+        } else if !capture_ok && !is_dead {
+            (candidate, detection.rule, false)
         } else {
-            let shell_stale = kept_on_shell
-                || ((candidate == Status::Idle
-                    || (candidate == Status::Waiting && !detection.visible))
-                    && stale_shell());
             let status = resolve_detected_status(
                 candidate,
                 is_dead,
                 shell_stale,
-                has_command_override,
+                self.has_command_override(),
                 &pane_content,
                 &self.tool,
             );
             (status, detection.rule, shell_stale)
         };
 
-        let confirmed = self.confirm_detection(candidate, detection.visible);
+        let confirmed = self.confirm_detection(candidate, visible);
         if let Some(status) = confirmed {
             self.status = status;
             self.detection.ended = status == Status::Error && (is_dead || shell_stale);
@@ -1512,9 +1775,13 @@ impl Instance {
                     self.name_refused_restart(None, diagnostic.clone());
                 }
                 if self.last_error.is_none() {
-                    self.last_error.set(
-                        diagnostic.unwrap_or_else(|| summarize_error_from_pane(&pane_content)),
-                    );
+                    self.last_error.set(diagnostic.unwrap_or_else(|| {
+                        if capture_ok || is_dead {
+                            summarize_error_from_pane(&pane_content)
+                        } else {
+                            PANE_UNREAD_ERROR.to_string()
+                        }
+                    }));
                 }
                 self.record_terminal_error(
                     ErrorEvidenceSource::TerminalText,
@@ -1540,7 +1807,7 @@ impl Instance {
         self.detection.hook = hook_stamp;
         tracing::trace!(target: "session.store",
             "status '{}': manifest rule={} candidate={:?} visible={} -> {:?}",
-            self.title, rule, candidate, detection.visible, self.status);
+            self.title, rule, candidate, visible, self.status);
         mode_evidence
     }
 
@@ -1734,12 +2001,22 @@ mod tests {
     }
 
     fn hooked_pane_plugin() -> (crate::plugin::TestRegistryGuard, Instance) {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+        hooked_pane_plugin_with(false)
+    }
+
+    fn hooked_pane_plugin_with(visible_wait: bool) -> (crate::plugin::TestRegistryGuard, Instance) {
+        // A visible rule must name a region.
+        let region = if visible_wait {
+            r#"region = "whole_recent""#
+        } else {
+            ""
+        };
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
             r#"
 id = "acme.hooked-panes"
 name = "Hooked panes"
 version = "1.0.0"
-api_version = 39
+api_version = 76
 capabilities = ["session.integration"]
 [[agent_integrations]]
 tool = "hookedhelper"
@@ -1756,14 +2033,16 @@ mode = "native_or_pane"
 [[agent_integrations.detection.pane]]
 status = "waiting"
 contains = "proceed?"
+visible = {visible_wait}
+{region}
 [[agent_integrations.detection.pane]]
 status = "running"
 contains = "processing"
 [[agent_integrations.detection.pane]]
 status = "error"
 contains = "task failed"
-"#,
-        )
+"#
+        ))
         .unwrap();
         let registry =
             crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
@@ -1840,19 +2119,33 @@ contains = "task failed"
     #[serial_test::serial]
     fn declared_wait_uses_the_fallback_panes_shell() {
         tmux::test_helpers::require_tmux!();
-        let _home = crate::session::test_support::isolate_app_dir();
-        let (_registry, mut inst) = hooked_pane_plugin();
-        let session = inst.tmux_session().unwrap();
-        let _pane = spawn_pane(
-            session.name(),
-            "echo 'proceed?'; seq 45; printf 'shell$ '; read last",
-        );
-        assert!(wait_for_pane(session.name(), "shell$"));
-        let other = spawn_pane(&format!("{}_other", session.name()), "exec cat");
-        let metadata = live_pane_metadata(other.name(), "cat", Some(100));
-        tmux::refresh_session_cache();
-        inst.update_status_with_metadata_inner(Some(&metadata), Some(session.name()));
-        assert_eq!(inst.status, Status::Error);
+        // Only the on-screen match is live; blank rows keep the other inside `whole_recent`.
+        for (visible, after, expected) in [
+            (false, "seq 45", Status::Error),
+            (true, "seq 5", Status::Waiting),
+            (true, "yes '' | head -45", Status::Error),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let (_registry, mut inst) = hooked_pane_plugin_with(visible);
+            let session = inst.tmux_session().unwrap();
+            let _pane = spawn_pane(
+                session.name(),
+                &format!("echo 'proceed?'; {after}; printf 'shell$ '; read last"),
+            );
+            assert!(wait_for_pane(session.name(), "shell$"));
+            let other = spawn_pane(&format!("{}_other", session.name()), "exec cat");
+            let metadata = live_pane_metadata(other.name(), "cat", Some(100));
+            tmux::refresh_session_cache();
+            inst.update_status_with_metadata_inner(Some(&metadata), Some(session.name()));
+            let (now, _) = inst
+                .detect_pane_now("default", &session, None, None)
+                .unwrap();
+            assert_eq!(
+                (inst.status, now),
+                (expected, Some(expected)),
+                "{visible} {after}"
+            );
+        }
     }
 
     #[test]
@@ -1945,6 +2238,115 @@ contains = "task failed"
         }
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn a_marked_pane_read_ignores_a_dialog_in_scrollback() {
+        tmux::test_helpers::require_tmux!();
+        let home = crate::session::test_support::isolate_app_dir();
+        let dialog = "Do you want to proceed?\n\u{276F} 1. Yes\n  2. No\n";
+        let rule = "\u{2500}".repeat(60);
+        // Blank rows: the rules read only the last 30 non-empty lines, and must reach the dialog.
+        let ready = format!("{dialog}{}{rule}\n\u{276F} \n{rule}\n", "\n".repeat(42));
+        for (screen, status, rule) in [
+            (ready.as_str(), Status::Idle, "ready_prompt"),
+            (dialog, Status::Waiting, "approval_prompt"),
+        ] {
+            let mut inst = Instance::new("aoe_test_7838_marked", "/tmp");
+            inst.tool = "claude".into();
+            inst.runtime = crate::session::View::Terminal;
+            let session = inst.tmux_session().unwrap();
+            let file = home.path().join("pane.txt");
+            std::fs::write(&file, format!("{screen}end-of-frame\n")).unwrap();
+            let launch = format!("cat {}; sleep 300", shell_quote(&file));
+            let _pane = spawn_pane(session.name(), &launch);
+            assert!(wait_for_pane(session.name(), "end-of-frame"));
+            let pane = tmux::first_pane_id(session.name()).unwrap();
+            let visible = session.try_capture_pane_in(&pane, 0).unwrap();
+            assert_eq!(visible.contains("proceed?"), status == Status::Waiting);
+            assert!(session.capture_pane(50).unwrap().contains("proceed?"));
+            let read = inst.detect_marked_pane_for_input(&session, &visible, &pane);
+            assert_eq!(read, Some((Some(status), rule)));
+        }
+    }
+
+    /// One hook snapshot decides both the read and its screen-only exemption, and a title is
+    /// not screen text.
+    #[test]
+    #[serial_test::serial]
+    fn a_marked_pane_read_keeps_one_hook_snapshot_and_a_title_spinner() {
+        tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        const PROFILE: &str = "marked-one-hook-snapshot-test";
+        let rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Waiting,
+            contains: Some("never on screen".to_string()),
+            regex: None,
+        }];
+        let _rules = install_status_rules(PROFILE, "claude", rules);
+        let mut inst = Instance::new("aoe_test_8166_snapshot", "/tmp");
+        inst.tool = "claude".into();
+        inst.runtime = crate::session::View::Terminal;
+        inst.source_profile = PROFILE.into();
+        let session = inst.tmux_session().unwrap();
+        let _pane = spawn_pane(session.name(), "echo quiet; sleep 300");
+        assert!(wait_for_pane(session.name(), "quiet"));
+        let pane = tmux::first_pane_id(session.name()).unwrap();
+        let visible = session.try_capture_pane_in(&pane, 0).unwrap();
+        let read = |inst: &Instance| inst.detect_marked_pane_for_input(&session, &visible, &pane);
+
+        let id = inst.id.clone();
+        tmux::test_helpers::on_hook_observed(&pane, move || write_hook_status(&id, "running"));
+        let unmatched = Some((Some(Status::Idle), tmux::CONFIGURED_NO_MATCH));
+        assert_eq!(read(&inst), unmatched, "written after the snapshot");
+        let held = Some((Some(Status::Running), Instance::HOOK_RULE));
+        assert_eq!(read(&inst), held);
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+
+        inst.source_profile = "default".into();
+        let title = ["select-pane", "-t", &pane, "-T", "\u{2810} Working"];
+        let status = tmux::tmux_command().args(title).status().unwrap();
+        assert!(status.success());
+        let spinning = Some((Some(Status::Running), "osc_title_working"));
+        assert_eq!(read(&inst), spinning);
+    }
+
+    /// A plugin's `running` rule shares its id with a bundled screen rule, and a reload drops it
+    /// between the verdict and the exemption.
+    #[test]
+    #[serial_test::serial]
+    fn a_marked_pane_read_keeps_its_plan_across_a_registry_reload() {
+        use crate::plugin::agent_integration::tests::takeover_plugin;
+        tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut plugins = takeover_plugin("aoe.takeover", "claude", true, true);
+        let integration = &mut plugins[0].manifest.agent_integrations[0];
+        integration
+            .detection
+            .as_mut()
+            .unwrap()
+            .pane
+            .as_mut()
+            .unwrap()[0]
+            .id = Some("active_spinner".into());
+        let _registry = crate::plugin::install_test_registry(plugins);
+        let mut inst = Instance::new("aoe_test_8166_reload", "/tmp");
+        inst.tool = "claude".into();
+        inst.runtime = crate::session::View::Terminal;
+        inst.launch_declaration = Some(crate::session::LaunchDeclaration {
+            plugin: "aoe.takeover".into(),
+            command: "claude-next".into(),
+        });
+        let session = inst.tmux_session().unwrap();
+        let _pane = spawn_pane(session.name(), "sleep 300");
+        let pane = tmux::first_pane_id(session.name()).unwrap();
+
+        tmux::test_helpers::on_marked_pane_read(&pane, || {
+            tmux::detect::install_declared_pane_rules(Vec::new())
+        });
+        let read = inst.detect_marked_pane_for_input(&session, "plugin-says-busy", &pane);
+        assert_eq!(read, Some((Some(Status::Running), "active_spinner")));
+    }
+
     /// For the Session a takeover launched, a declared pane rule that matches decides; with no
     /// match the hook does, until a `running` one outlives its bound.
     #[test]
@@ -1974,6 +2376,12 @@ contains = "task failed"
         assert_eq!(
             (inst.status, inst.detection.rule),
             (Status::Waiting, Some("owned_hook"))
+        );
+        // No pane exists, so this capture fails too.
+        let session = tmux::Session::from_name(&name);
+        assert_eq!(
+            inst.detect_pane_now(&inst.source_profile, &session, None, None),
+            Some((Some(Status::Waiting), "owned_hook"))
         );
 
         // One-shot readers use the same plan: a matching declared rule, else the hook.
@@ -2035,6 +2443,267 @@ contains = "task failed"
             );
         }
         crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
+    /// A failed capture is an unknown screen, not a blank one: only a hook decides, else the last
+    /// verdict stands, and a kept Error always has a text.
+    #[test]
+    #[serial_test::serial]
+    fn a_failed_capture_keeps_the_last_verdict_unless_a_hook_decides() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        // kiro has no detection manifest. No pane exists, so every capture fails.
+        for (tool, before, hook, expected) in [
+            ("claude", Status::Waiting, None, Status::Waiting),
+            ("claude", Status::Running, None, Status::Running),
+            ("claude", Status::Waiting, Some("idle"), Status::Idle),
+            ("claude", Status::Error, None, Status::Error),
+            ("kiro", Status::Waiting, None, Status::Waiting),
+            ("kiro", Status::Error, None, Status::Error),
+        ] {
+            let mut inst = Instance::new("aoe_test_failed_capture", "/tmp");
+            inst.tool = tool.into();
+            inst.runtime = crate::session::View::Terminal;
+            inst.status = before;
+            let name = tmux::Session::generate_name(&inst.id, &inst.title);
+            cache.force_present(&[name.as_str()]);
+            if let Some(hook) = hook {
+                write_hook_status(&inst.id, hook);
+            }
+            let metadata = agent_pane_metadata(tool, None);
+            // A second failure agrees with nothing either.
+            for _ in 0..2 {
+                cache.force_present(&[name.as_str()]);
+                inst.update_status_with_metadata_inner(Some(&metadata), Some(&name));
+                assert_eq!(inst.status, expected, "{tool} {before:?} {hook:?}");
+            }
+            let text = (expected == Status::Error).then_some(PANE_UNREAD_ERROR);
+            assert_eq!(inst.last_error.as_deref(), text, "{tool} {before:?}");
+            crate::hooks::cleanup_hook_status_dir(&inst.id);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn configured_rules_keep_independent_running_evidence_on_capture_failure() {
+        const PROFILE: &str = "configured-unread-running";
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _rules = install_status_rules(
+            PROFILE,
+            "claude",
+            vec![crate::session::config::StatusRule {
+                status: crate::agents::HookStatus::Waiting,
+                contains: Some("not-read".into()),
+                regex: None,
+            }],
+        );
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        for (hook, title, rule) in [
+            (Some("running"), None, Some(Instance::HOOK_RULE)),
+            (None, Some("\u{2810} Working"), Some("osc_title_working")),
+            (None, None, Some(CAPTURE_FAILED_RULE)),
+        ] {
+            let mut inst = Instance::new("aoe_test_configured_unread", "/tmp");
+            inst.tool = "claude".into();
+            inst.runtime = crate::session::View::Terminal;
+            inst.source_profile = PROFILE.into();
+            inst.status = Status::Waiting;
+            if let Some(hook) = hook {
+                write_hook_status(&inst.id, hook);
+            }
+            let name = tmux::Session::generate_name(&inst.id, &inst.title);
+            cache.force_present(&[name.as_str()]);
+            let mut metadata = agent_pane_metadata("claude", None);
+            metadata.pane_title = title.map(str::to_owned);
+            inst.update_status_with_metadata_inner(Some(&metadata), Some(&name));
+            crate::hooks::cleanup_hook_status_dir(&inst.id);
+            let expected = if rule == Some(CAPTURE_FAILED_RULE) {
+                Status::Waiting
+            } else {
+                Status::Running
+            };
+            assert_eq!((inst.status, inst.detection.rule), (expected, rule));
+        }
+    }
+
+    /// A `keep_status` screen publishes nothing, so an Error kept over it gets a text that holds
+    /// for a pane AoE can read, also after a restart lost the saved one.
+    #[test]
+    #[serial_test::serial]
+    fn a_kept_error_has_a_text_until_a_status_is_published() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let home = crate::session::test_support::isolate_app_dir();
+        let viewer = "showing detailed transcript, ctrl+o to toggle";
+        let unread = || {
+            let mut error = LastError::default();
+            error.set(PANE_UNREAD_ERROR);
+            error
+        };
+        let mut gone = LastError::default();
+        gone.latch_tmux(TmuxAbsence::Gone, TMUX_SESSION_GONE_ERROR);
+        for (label, before, screen, expected) in [
+            ("unread, viewer", unread(), viewer, Some(ERROR_KEPT_ERROR)),
+            ("gone, viewer", gone, viewer, Some(ERROR_KEPT_ERROR)),
+            (
+                "restart, viewer",
+                LastError::default(),
+                viewer,
+                Some(ERROR_KEPT_ERROR),
+            ),
+            ("unread, published", unread(), "turn over", None),
+        ] {
+            let mut inst = Instance::new("aoe_test_kept_error", "/tmp");
+            inst.tool = "claude".into();
+            inst.runtime = crate::session::View::Terminal;
+            inst.status = Status::Error;
+            inst.last_error = before;
+            let frame = home.path().join("frame.txt");
+            std::fs::write(&frame, format!("{screen}\n")).unwrap();
+            let name = tmux::Session::generate_name(&inst.id, &inst.title);
+            let _pane = spawn_pane(&name, &format!("cat {}; sleep 300", shell_quote(&frame)));
+            assert!(wait_for_pane(&name, screen), "{label}: never painted");
+            let cache = crate::tmux::SessionCacheGuard::capture();
+            cache.force_present(&[name.as_str()]);
+            let before = Timestamp::now().as_unix_secs() - 100;
+            let metadata = live_pane_metadata(&name, "claude", Some(before));
+            // The second poll reuses the unchanged screen.
+            for reused in [false, true] {
+                inst.update_status_with_metadata_inner(Some(&metadata), Some(&name));
+                let rule = inst.detection.rule;
+                assert_eq!(rule == Some("screen_unchanged"), reused, "{label}");
+                assert_eq!(inst.status == Status::Error, expected.is_some(), "{label}");
+                assert_eq!(inst.last_error.as_deref(), expected, "{label}");
+            }
+        }
+    }
+
+    /// A plugin's `keep_status` match, or no match, publishes nothing, so the hook alone can hold
+    /// input. Core's own rules leave the read as it is.
+    #[test]
+    #[serial_test::serial]
+    fn a_hook_holds_input_when_plugin_rules_publish_no_status() {
+        use crate::plugin::agent_integration::tests::takeover_plugin;
+        use crate::tmux::status_detection::LEGACY_RUNNING_HOOK_MAX_AGE;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (fresh, stale) = (Duration::ZERO, LEGACY_RUNNING_HOOK_MAX_AGE);
+        let (kept, running) = ((None, "menu"), (Some(Status::Running), "busy"));
+        let unmatched = (Some(Status::Idle), "no_rule");
+        let check = |inst: &Instance, owned: bool, plugin_rules: bool| {
+            let tool = inst.tool.as_str();
+            let plan =
+                tmux::DetectionPlan::for_instance(inst, &inst.source_profile, tool, tool).unwrap();
+            assert_eq!(plan.is_owned(), owned, "{tool}");
+            for (read, hook, age, expected) in [
+                (kept, Status::Waiting, stale, Some(Status::Waiting)),
+                (kept, Status::Running, fresh, Some(Status::Running)),
+                (kept, Status::Running, stale, None),
+                (kept, Status::Error, stale, Some(Status::Error)),
+                // Core's own read of a takeover sees the idle hook.
+                (kept, Status::Idle, fresh, owned.then_some(Status::Idle)),
+                (unmatched, Status::Waiting, stale, Some(Status::Waiting)),
+                (unmatched, Status::Running, fresh, Some(Status::Running)),
+                (unmatched, Status::Running, stale, Some(Status::Idle)),
+                (unmatched, Status::Error, stale, Some(Status::Error)),
+                (running, Status::Waiting, fresh, Some(Status::Running)),
+            ] {
+                let observed = tmux::detect::HookObservation {
+                    status: hook,
+                    age: Some(age),
+                };
+                let observation = tmux::Observation::new("", Some(observed));
+                let input =
+                    owned_input_status(&plan, Some(read), None, ("quiet", 0), None, &observation);
+                let expected = if plugin_rules { expected } else { read.0 };
+                assert_eq!(input.unwrap().0, expected, "{tool} {read:?} {observed:?}");
+            }
+        };
+        {
+            let (_registry, plugin_defined) = hooked_pane_plugin();
+            check(&plugin_defined, false, true);
+        }
+        let plugins = takeover_plugin("aoe.takeover", "claude", true, true);
+        let _registry = crate::plugin::install_test_registry(plugins);
+        let mut claude = Instance::new("kept-status-hook", "/tmp");
+        claude.tool = "claude".into();
+        check(&claude, false, false);
+        claude.launch_declaration = Some(crate::session::LaunchDeclaration {
+            plugin: "aoe.takeover".into(),
+            command: "claude-next".into(),
+        });
+        check(&claude, true, true);
+
+        // Core's prompt box counts behind a kept status, unless a hook or core's dialog holds input.
+        let plan = tmux::DetectionPlan::for_instance(&claude, "", "claude", "claude").unwrap();
+        let rule = "\u{2500}".repeat(20);
+        let prompt = format!("{rule}\n\u{276f} \n{rule}");
+        let dialog = "Do you want to proceed?\n  \u{276f} 1. Yes\n    2. No\n\n  Esc to cancel";
+        for (screen, hook, expected) in [
+            (
+                prompt.as_str(),
+                Some(Status::Idle),
+                (Some(Status::Idle), "ready_prompt"),
+            ),
+            (prompt.as_str(), None, (Some(Status::Idle), "ready_prompt")),
+            (
+                prompt.as_str(),
+                Some(Status::Waiting),
+                (Some(Status::Waiting), Instance::HOOK_RULE),
+            ),
+            ("quiet", None, kept),
+        ] {
+            let hook = hook.map(|status| tmux::detect::HookObservation {
+                status,
+                age: Some(fresh),
+            });
+            let observation = tmux::Observation::new("", hook);
+            let input =
+                owned_input_status(&plan, Some(kept), None, (screen, 0), None, &observation);
+            assert_eq!(input, Some(expected), "{screen} {hook:?}");
+        }
+        let observation = tmux::Observation::new("", None);
+        let input = owned_input_status(&plan, Some(kept), None, (dialog, 0), None, &observation);
+        assert_eq!(input.unwrap().0, Some(Status::Waiting));
+    }
+
+    /// The idle shown when no configured rule matches is a display default, so a hook that holds
+    /// input decides; a rule that matches outranks the hook.
+    #[test]
+    #[serial_test::serial]
+    fn a_hook_holds_input_when_no_configured_rule_matches() {
+        const PROFILE: &str = "configured-no-match-input-test";
+        let _registry = tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("claude".to_string())
+            .or_default()
+            .status_rules = vec![crate::session::config::StatusRule {
+            status: crate::agents::HookStatus::Idle,
+            contains: Some("composer ready".to_string()),
+            regex: None,
+        }];
+        tmux::status_rules::install_from_config(PROFILE, &config);
+        let plan = tmux::DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
+        for (screen, hook, expected) in [
+            ("composer ready", Status::Waiting, Status::Idle),
+            ("quiet", Status::Waiting, Status::Waiting),
+            ("quiet", Status::Running, Status::Running),
+            ("quiet", Status::Idle, Status::Idle),
+        ] {
+            let observed = tmux::detect::HookObservation {
+                status: hook,
+                age: None,
+            };
+            let observation = tmux::Observation::new("", Some(observed));
+            let read = plan.detect(screen, &observation);
+            assert_eq!(read.status, Some(Status::Idle), "the display is unchanged");
+            let read = Some((read.status, read.rule));
+            let input = owned_input_status(&plan, read, None, (screen, 0), None, &observation);
+            assert_eq!(input.unwrap().0, Some(expected), "{screen} {hook:?}");
+        }
     }
 
     #[test]

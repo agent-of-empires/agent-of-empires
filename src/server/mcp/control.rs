@@ -726,7 +726,7 @@ impl McpServer {
             ));
         }
         // Keys sent into a dialog answer it, so MCP refuses a pane whose status rules detect one;
-        // an agent without status rules gets no check. HTTP `POST /send` refuses only Claude's
+        // an agent without status rules gets no dialog check. HTTP `POST /send` refuses only Claude's
         // first-run questions and declared dialogs: a person at the dashboard sees the pane.
         let checked_pane = self.terminal_pane_refusal(&id).await?;
         // No revival: a restarted agent can open on a dialog the check above never saw.
@@ -909,7 +909,8 @@ impl McpServer {
                 None,
             ),
             PaneReadiness::InputUnreadable => (
-                false, PromptDelivery::NotReady,
+                false,
+                PromptDelivery::NotReady,
                 Some(crate::tmux::InputLine::UNREADABLE_MESSAGE.to_string()),
                 Some(INPUT_LINE_UNREADABLE),
             ),
@@ -981,12 +982,9 @@ impl McpServer {
     /// Why `send` refuses a terminal session's pane, read once, without waiting: its status rules
     /// detect a dialog or question waiting on a person, its screen matches a blocked marker its
     /// plugin integration declares, or its input box holds a person's draft.
-    /// A failed check or an unreadable pane with status rules but no input-line rule counts
-    /// as waiting. A failed input capture with an input-line rule reports `input_line_unreadable`.
-    /// An agent without a status manifest
-    /// (`NoPromptRule`) is not refused. A session with no pane to check is refused as not
-    /// running, so `send` never types into a pane that appeared after the check. Otherwise
-    /// answers the pane it checked, for the send.
+    /// An unreadable pane is refused even for an agent without status rules. If the agent has
+    /// an input-line rule, a failed input read reports `input_line_unreadable`. A stopped session
+    /// is refused as not running. Otherwise, returns the pane it checked for the send.
     async fn terminal_pane_refusal(
         &self,
         id: &str,
@@ -1012,7 +1010,10 @@ impl McpServer {
                 crate::tmux::InputLine::Unknown,
             ));
         match readiness {
-            PaneReadiness::InputUnreadable => Err(Box::new(tool_error(INPUT_LINE_UNREADABLE, crate::tmux::InputLine::UNREADABLE_MESSAGE))),
+            PaneReadiness::InputUnreadable => Err(Box::new(tool_error(
+                INPUT_LINE_UNREADABLE,
+                crate::tmux::InputLine::UNREADABLE_MESSAGE,
+            ))),
             PaneReadiness::Drafted => Err(Box::new(tool_error(
                 INPUT_LINE_BUSY,
                 crate::tmux::InputLine::BUSY_MESSAGE,
@@ -1123,8 +1124,7 @@ enum PaneReadiness {
     Drafted,
     /// A declared input-line rule could not read the box.
     InputUnreadable,
-    /// Neither yet: still starting, working, idle by a rule that does not see the prompt box, or
-    /// the pane could not be captured.
+    /// Still starting, working, or idle by a rule that does not see the prompt box.
     NotYet,
     /// The agent has no detection manifest, so nothing can show it is at its prompt.
     NoPromptRule,
@@ -1263,7 +1263,7 @@ fn readiness_in(
 }
 
 /// Readiness when no detection plan existed for the session, using configured
-/// rules and refusing an undecided bundled fallback without a pane detector.
+/// rules, then the hook, and refusing an undecided bundled fallback without a pane detector.
 fn readiness_without_detector(
     instance: &Instance,
     screen: Option<&str>,
@@ -1273,27 +1273,17 @@ fn readiness_without_detector(
     if declared_block {
         return PaneReadiness::DeclaredBlock;
     }
-    let matched_waiting_rule = screen.and_then(|screen| {
-        let rules_tool = crate::tmux::status_rules::detection_tool(
-            &instance.source_profile,
-            &instance.tool,
-            &instance.detect_as,
-        );
-        crate::tmux::status_rules::matched_rule(&instance.source_profile, &rules_tool, screen)
-    }) == Some(crate::session::Status::Waiting);
-    if matched_waiting_rule {
-        return PaneReadiness::Waiting;
-    }
-    if input_line == crate::tmux::InputLine::Unreadable {
-        return PaneReadiness::InputUnreadable;
-    }
     match crate::tmux::no_detector_verdict(
         &instance.source_profile,
         &instance.tool,
         &instance.detect_as,
         screen,
+        instance.hook_observation(),
     ) {
-        crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::OmpUnreadable,
+        crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::Waiting,
+        _ if input_line == crate::tmux::InputLine::Unreadable => PaneReadiness::InputUnreadable,
+        crate::tmux::NoDetectorVerdict::Undecided => PaneReadiness::OmpUnreadable,
+        _ if screen.is_none() => PaneReadiness::Unreadable,
         crate::tmux::NoDetectorVerdict::Allowed if input_line == crate::tmux::InputLine::Draft => {
             PaneReadiness::Drafted
         }
@@ -1305,9 +1295,9 @@ fn readiness_without_detector(
     }
 }
 
-/// MCP `send` refuses a pane whose status rules detect a dialog, one whose screen matches a
-/// declared blocked marker, one holding a draft, or one it could not read. An agent without
-/// status rules (`NoPromptRule`) gets no dialog check.
+/// MCP `send` refuses a pane whose status rules or hook read as waiting, one whose screen matches
+/// a declared blocked marker, one holding a draft, or one it could not read. An agent with no
+/// status rules and no waiting hook (`NoPromptRule`) gets no dialog check.
 fn refuses_send(readiness: PaneReadiness) -> bool {
     matches!(
         readiness,
@@ -1333,9 +1323,10 @@ fn readiness_of(
     if declared_block {
         return PaneReadiness::DeclaredBlock;
     }
-    // A readable retry can prove a dialog even if it cannot prove an empty box.
+    // A readable retry can prove a dialog. An integration's own report does not need a screen.
     if input_line == crate::tmux::InputLine::Unreadable
-        && !(screen_read && matches!(detected, Some((Some(Status::Waiting), _))))
+        && !matches!(detected, Some((Some(Status::Waiting), rule))
+            if screen_read || rule == "agent_integration")
     {
         return PaneReadiness::InputUnreadable;
     }
@@ -1939,6 +1930,31 @@ blocked_markers = ["reached the concurrent session limit"]
             return;
         }
         let _guard = crate::session::test_support::isolate_app_dir();
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.reporter"
+name = "Reporter"
+version = "1.0.0"
+api_version = 36
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "reporting-helper"
+command = "reporting-helper"
+provider_versions = [">=1.0.0"]
+"#,
+        )
+        .unwrap();
+        let _registry =
+            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
         // (case, tool, readiness captures that fail, replaced after its capture, want)
         for (case, tool, failures, replaced, want) in [
             (
@@ -1974,7 +1990,22 @@ blocked_markers = ["reached the concurrent session limit"]
                 "no-manifest-agent",
                 2,
                 false,
-                PaneReadiness::NoPromptRule,
+                PaneReadiness::Unreadable,
+            ),
+            // NotYet, not NoPromptRule: the integration owns the status.
+            (
+                "integration",
+                "reporting-helper",
+                0,
+                false,
+                PaneReadiness::NotYet,
+            ),
+            (
+                "integration-both-fail",
+                "reporting-helper",
+                2,
+                false,
+                PaneReadiness::Unreadable,
             ),
             (
                 "omp-no-detector",
@@ -2328,6 +2359,8 @@ blocked_markers = ["reached the concurrent session limit"]
             InputUnreadable
         );
         assert_eq!(readiness_of(dialog, unreadable, true, true), DeclaredBlock);
+        let owned_wait = Some((Some(Status::Waiting), "agent_integration"));
+        assert_eq!(readiness_of(owned_wait, unreadable, false, false), Waiting);
         for (detected, input_line, want, refused) in cases {
             assert_eq!(
                 readiness_of(detected, input_line, false, true),
@@ -2364,12 +2397,12 @@ blocked_markers = ["reached the concurrent session limit"]
         let mut instance = Instance::new("mcp-ready-map", "/tmp/aoe-mcp-ready-map");
         instance.source_profile = PROFILE.into();
         instance.tool = "custom-agent".into();
-        // (screen, readiness)
         let cases = [
-            ("composer ready", PaneReadiness::NoPromptRule),
-            ("confirm?", PaneReadiness::Waiting),
-            ("working", PaneReadiness::NotYet),
-            ("plain output", PaneReadiness::NoPromptRule),
+            (Some("composer ready"), PaneReadiness::NoPromptRule),
+            (Some("confirm?"), PaneReadiness::Waiting),
+            (Some("working"), PaneReadiness::NotYet),
+            (Some("plain output"), PaneReadiness::NoPromptRule),
+            (None, PaneReadiness::Unreadable),
         ];
         assert_eq!(
             readiness_without_detector(
@@ -2391,9 +2424,9 @@ blocked_markers = ["reached the concurrent session limit"]
         );
         for (screen, want) in cases {
             assert_eq!(
-                readiness_without_detector(&instance, Some(screen), Empty, false),
+                readiness_without_detector(&instance, screen, Empty, false),
                 want,
-                "{screen}"
+                "{screen:?}"
             );
         }
     }

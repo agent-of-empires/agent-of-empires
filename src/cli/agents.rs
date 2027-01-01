@@ -14,18 +14,21 @@ pub enum AgentsCommand {
 
 #[derive(Args)]
 pub struct DetectArgs {
-    /// Detection manifest (TOML)
+    /// Detection manifest or plugin manifest (TOML)
     #[arg(long)]
     manifest: PathBuf,
+    /// Tool to read, when a plugin manifest declares pane rules for several
+    #[arg(long)]
+    tool: Option<String>,
     /// Pane capture to evaluate; ANSI escapes are stripped
     #[arg(long)]
     pane: PathBuf,
     /// Hook status file contents (`idle`, `running`, `waiting`, `error`); its mtime sets the age
     #[arg(long)]
     hook: Option<PathBuf>,
-    /// OSC terminal title
-    #[arg(long, default_value = "")]
-    osc_title: String,
+    /// OSC terminal title; without it, a plugin manifest is read as when no title could be read
+    #[arg(long)]
+    osc_title: Option<String>,
     /// Print the verdict as JSON
     #[arg(long)]
     json: bool,
@@ -146,12 +149,23 @@ fn detect(args: &DetectArgs) -> Result<bool> {
             Ok(crate::tmux::detect::HookObservation { status, age })
         })
         .transpose()?;
-    let observation = crate::tmux::detect::Observation::new(&args.osc_title, hook);
-    let report = crate::tmux::detect::detect_with_manifest_source(&source, &pane, &observation)?;
+    let plugin =
+        toml::from_str::<toml::Table>(&source).is_ok_and(|t| t.contains_key("agent_integrations"));
+    let title = args.osc_title.as_deref();
+    let report = if plugin {
+        let observation = crate::tmux::detect::Observation::with_title_read(title, hook);
+        detect_plugin(&source, args.tool.as_deref(), &pane, &observation)?
+    } else {
+        anyhow::ensure!(args.tool.is_none(), "--tool needs a plugin manifest");
+        let observation = crate::tmux::detect::Observation::new(title.unwrap_or_default(), hook);
+        crate::tmux::detect::detect_with_manifest_source(&source, &pane, &observation)?
+    };
     let detection = report.detection;
+    // A plugin's rules publish idle when nothing decides.
+    let idle = plugin.then_some(crate::session::Status::Idle);
     let status = detection
         .as_ref()
-        .and_then(|d| d.status)
+        .map_or(idle, |d| d.status)
         .map(|status| status.as_str());
     if args.json {
         println!(
@@ -171,6 +185,8 @@ fn detect(args: &DetectArgs) -> Result<bool> {
             d.rule,
             status.unwrap_or("no status change")
         );
+    } else if let Some(status) = status {
+        println!("no rule matched -> {status}");
     } else {
         println!("no rule matched");
     }
@@ -178,4 +194,28 @@ fn detect(args: &DetectArgs) -> Result<bool> {
         println!("mode {mode}");
     }
     Ok(detection.is_some())
+}
+
+fn detect_plugin(
+    source: &str,
+    tool: Option<&str>,
+    pane: &str,
+    observation: &crate::tmux::detect::Observation<'_>,
+) -> Result<crate::tmux::detect::FixtureReport> {
+    let manifest = aoe_plugin_api::PluginManifest::from_toml_str(source)?;
+    let mut declared = manifest.agent_integrations.iter().filter_map(|entry| {
+        let detection = entry.detection.as_ref()?;
+        let has_rules = detection.pane.as_ref().is_some_and(|pane| !pane.is_empty());
+        (has_rules && tool.is_none_or(|tool| tool == entry.tool))
+            .then_some((entry.tool.as_str(), detection))
+    });
+    let (tool, detection) = declared.next().with_context(|| match tool {
+        Some(tool) => format!("no integration for {tool} has pane rules"),
+        None => "no pane rules to read".to_string(),
+    })?;
+    anyhow::ensure!(
+        declared.next().is_none(),
+        "several integrations declare pane rules; pick one with --tool"
+    );
+    crate::tmux::detect_declaration(tool, detection, pane, observation)
 }

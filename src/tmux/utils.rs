@@ -1577,11 +1577,11 @@ pub(crate) fn shell_pane_screen(
     Some(strip_ansi(screen))
 }
 
-/// How many rows the pane `target` shows.
+/// How many rows the pane `target` shows. `None` also when tmux does not answer in time.
 pub(crate) fn pane_height_at(target: &str) -> Option<usize> {
-    crate::tmux::tmux_query_command()
-        .args(["display-message", "-t", target, "-p", "#{pane_height}"])
-        .output()
+    let mut command = crate::tmux::tmux_query_command();
+    command.args(["display-message", "-t", target, "-p", "#{pane_height}"]);
+    crate::tmux::run_tmux_command_with_timeout(&mut command)
         .ok()
         .filter(|output| output.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -1595,15 +1595,10 @@ pub(crate) fn pane_height_at(target: &str) -> Option<usize> {
 /// helpers above trim: the batched read does not trim either, and a title is
 /// matched by `^`-anchored rules, so trimming here would let the same pane
 /// read one way through the poller and another through `aoe session capture`.
-pub(crate) fn pane_title(session_name: &str) -> Option<String> {
-    pane_title_at(&format!("={session_name}:^"))
-}
-
-/// [`pane_title`] of the pane `target` names.
 pub(crate) fn pane_title_at(target: &str) -> Option<String> {
-    crate::tmux::tmux_query_command()
-        .args(["display-message", "-t", target, "-p", "#{pane_title}"])
-        .output()
+    let mut command = crate::tmux::tmux_query_command();
+    command.args(["display-message", "-t", target, "-p", "#{pane_title}"]);
+    crate::tmux::run_tmux_command_with_timeout(&mut command)
         .ok()
         .filter(|output| output.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())

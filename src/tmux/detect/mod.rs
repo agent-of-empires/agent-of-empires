@@ -8,10 +8,10 @@ mod input_line;
 mod manifest;
 mod region;
 
-pub use declared::DeclaredRule;
-
 use std::collections::HashMap;
 use std::sync::LazyLock;
+
+use aoe_plugin_api::agent_integration::AgentDetectionDeclaration;
 
 use crate::session::Status;
 use adapter::Adapter;
@@ -102,11 +102,44 @@ impl Detection<'_> {
 pub struct Observation<'a> {
     title: &'a str,
     hook: Option<HookObservation>,
+    title_unknown: bool,
+    screen_unknown: bool,
 }
 
 impl<'a> Observation<'a> {
     pub fn new(title: &'a str, hook: Option<HookObservation>) -> Self {
-        Self { title, hook }
+        Self {
+            title,
+            hook,
+            title_unknown: false,
+            screen_unknown: false,
+        }
+    }
+
+    /// [`Self::new`] for a title that may not have been read.
+    pub fn with_title_read(title: Option<&'a str>, hook: Option<HookObservation>) -> Self {
+        let observation = Self::new(title.unwrap_or_default(), hook);
+        match title {
+            Some(_) => observation,
+            None => observation.without_title(),
+        }
+    }
+
+    /// No title was read, so an idle rule cannot match on or against one.
+    pub fn without_title(mut self) -> Self {
+        self.title_unknown = true;
+        self
+    }
+
+    /// The capture failed, so no rule that reads the screen can match, even one that a blank
+    /// screen satisfies.
+    pub fn without_screen(mut self) -> Self {
+        self.screen_unknown = true;
+        self
+    }
+
+    pub(super) fn screen_unknown(&self) -> bool {
+        self.screen_unknown
     }
 
     pub fn hook(&self) -> Option<HookObservation> {
@@ -138,6 +171,10 @@ impl Detector {
 
     pub(super) fn screen_can_read_idle(&self) -> bool {
         self.manifest.screen_can_read_idle()
+    }
+
+    pub(super) fn reads_screen_only(&self, rule: &str) -> bool {
+        self.manifest.reads_screen_only(rule)
     }
 
     pub(super) fn hook_age_bounds(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
@@ -213,29 +250,30 @@ pub(super) fn declared_detector_of(agent: &str, owner: &str) -> Option<&'static 
 
 /// Replaces the pane rules plugins declared for their agents. An agent left out
 /// stops being read from its pane.
-pub fn install_declared_pane_rules(declarations: Vec<(String, String, Vec<DeclaredRule>)>) {
+pub fn install_declared_pane_rules(declarations: Vec<(String, String, AgentDetectionDeclaration)>) {
     declared::install(declarations);
 }
 
 /// The declared pane rules currently installed, for tests that restore them.
 #[cfg(test)]
-pub fn declared_pane_rules() -> Vec<(String, String, Vec<DeclaredRule>)> {
+pub fn declared_pane_rules() -> Vec<(String, String, AgentDetectionDeclaration)> {
     declared::snapshot()
 }
 
 /// Detection from an agent's declared pane rules alone, `None` when it declares
 /// none, so a caller can keep its own detector for every other agent. With `owner`, only
-/// the rules that plugin declared count.
+/// the rules that plugin declared count. A rule on evidence that `observation` lacks cannot match.
 pub fn declared_detection<'a>(
     agent: &str,
     owner: Option<&str>,
     screen: &'a str,
+    observation: &Observation<'a>,
 ) -> Option<Detection<'a>> {
     let detector = match owner {
         Some(plugin) => declared::detector_of(agent, plugin)?,
         None => declared::detector(agent)?,
     };
-    Some(detector.detect(screen, &Observation::new("", None)))
+    Some(detector.detect(screen, observation))
 }
 
 pub(super) fn plain_capture_policy() -> CapturePolicy {
@@ -271,10 +309,11 @@ pub fn input_line(agent: &str, capture: &str) -> InputLine {
     }
 }
 
-/// The text after the `[input_box]` prompt glyph on `line`; `None` when the agent's manifest
-/// declares no input box or the line does not start with the prompt.
+/// The text after the `[input_box]` prompt glyph on `line`; `None` when the agent's built-in
+/// manifest declares no input box or the line does not start with the prompt. A plugin's
+/// declared box only cuts regions.
 pub fn submitted_prompt<'a>(agent: &str, line: &'a str) -> Option<&'a str> {
-    strip_prompt(&detector(agent)?.manifest, line)
+    strip_prompt(&MANIFESTS.get(agent)?.manifest, line)
 }
 
 fn strip_prompt<'a>(manifest: &Manifest, line: &'a str) -> Option<&'a str> {
@@ -339,6 +378,14 @@ pub fn detect<'a>(
     observation: &Observation<'a>,
 ) -> Option<Detection<'a>> {
     Some(detector(agent)?.detect(screen, observation))
+}
+
+/// A leaked detector outside the process-wide registry, for a one-shot read and for tests.
+pub(super) fn compile_declared(
+    agent: &str,
+    detection: &AgentDetectionDeclaration,
+) -> anyhow::Result<&'static Detector> {
+    Ok(Box::leak(Box::new(declared::compile(agent, detection)?)))
 }
 
 /// Whether one named rule matches, so fixtures prove they carry their signal.

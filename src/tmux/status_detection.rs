@@ -1,11 +1,21 @@
 //! Pane status detection: configured status rules, then agent manifests.
 
+use aoe_plugin_api::agent_integration::AgentDetectionDeclaration;
+
 use crate::session::{Instance, Status};
 
 use super::detect::{
-    CapturePolicy, Detection, Detector, HookObservation, Observation, ObservationKey,
+    CapturePolicy, Detection, Detector, FixtureDetection, FixtureReport, HookObservation,
+    Observation, ObservationKey,
 };
 use super::utils::strip_ansi;
+
+/// The rule a read reports when a configured status rule decides.
+pub const CONFIGURED_RULE: &str = "configured_status_rule";
+
+/// The rule of the `idle` shown when configured status rules exist and none matches. It is no
+/// evidence that the agent is free, so a check before typing lets the hook decide first.
+pub const CONFIGURED_NO_MATCH: &str = "configured_no_match";
 
 /// Whether a native definition actually reads the pane. Hook-only and native-only
 /// definitions report no pane-derived status.
@@ -22,9 +32,11 @@ pub fn is_bundled_fallback_without_pane_detector(tool: &str) -> bool {
 /// How a markerless screen reads when no pane detector returned a verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoDetectorVerdict {
-    /// A configured waiting rule matched, or a bundled fallback without a pane
-    /// detector has no rule that decides the screen.
+    /// A configured waiting rule matched, or a hook waits.
     Waiting,
+    /// A bundled fallback without a pane detector has no rule that decides the screen, so a
+    /// dialog cannot be ruled out.
+    Undecided,
     /// A configured rule matched a non-waiting status.
     Allowed,
     /// A configured rule matched a busy or error status, so automatic input must
@@ -35,7 +47,7 @@ pub enum NoDetectorVerdict {
     NoRule,
 }
 
-/// Reads a markerless screen through configured rules when no detector decided it.
+/// Reads a markerless screen through configured rules, then `hook`, when no detector decided it.
 /// A bundled launch fallback without a pane detector cannot rule out a dialog, so
 /// an undecided screen holds input; other agents keep their no-rule outcome.
 pub fn no_detector_verdict(
@@ -43,6 +55,7 @@ pub fn no_detector_verdict(
     tool: &str,
     detect_as: &str,
     screen: Option<&str>,
+    hook: Option<HookObservation>,
 ) -> NoDetectorVerdict {
     let alias = super::status_rules::effective_detect_as(profile, tool, detect_as);
     let detector_tool: &str = if alias.is_empty() {
@@ -51,19 +64,21 @@ pub fn no_detector_verdict(
         alias.as_ref()
     };
     let rules_tool = super::status_rules::detection_tool(profile, tool, detect_as);
-    match screen.map(|screen| super::status_rules::matched_rule(profile, &rules_tool, screen)) {
-        Some(Some(Status::Waiting)) => NoDetectorVerdict::Waiting,
-        Some(Some(Status::Idle)) => NoDetectorVerdict::Allowed,
-        Some(Some(Status::Running | Status::Error)) => NoDetectorVerdict::NotYet,
-        Some(Some(_)) => NoDetectorVerdict::NoRule,
-        Some(None) if is_bundled_fallback_without_pane_detector(detector_tool) => {
-            NoDetectorVerdict::Waiting
-        }
-        Some(None) => NoDetectorVerdict::NoRule,
+    let matched =
+        screen.and_then(|screen| super::status_rules::matched_rule(profile, &rules_tool, screen));
+    match matched {
+        Some(Status::Waiting) => NoDetectorVerdict::Waiting,
+        Some(Status::Idle) => NoDetectorVerdict::Allowed,
+        Some(Status::Running | Status::Error) => NoDetectorVerdict::NotYet,
+        Some(_) => NoDetectorVerdict::NoRule,
         None if is_bundled_fallback_without_pane_detector(detector_tool) => {
-            NoDetectorVerdict::Waiting
+            NoDetectorVerdict::Undecided
         }
-        None => NoDetectorVerdict::NoRule,
+        None => match hook.filter(|hook| hook.holds_input()) {
+            Some(hook) if hook.status == Status::Waiting => NoDetectorVerdict::Waiting,
+            Some(_) => NoDetectorVerdict::NotYet,
+            None => NoDetectorVerdict::NoRule,
+        },
     }
 }
 
@@ -79,24 +94,33 @@ impl HookObservation {
                 .age
                 .is_some_and(|age| age >= LEGACY_RUNNING_HOOK_MAX_AGE)
     }
+
+    /// Whether the write stops automatic input when no rule decides.
+    pub(crate) fn holds_input(self) -> bool {
+        self.status != Status::Idle && !self.running_expired()
+    }
 }
 
 /// Configured rules for `(profile, tool)` outrank the built-in detector. `tool` alone cannot
 /// prove a plugin launched the pane, so a declaration never outranks core here; see
 /// [`detect_status_from_content_for`].
 pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -> Status {
-    detect_status_owned(profile, content, tool, None)
+    let unread = Observation::new("", None).without_title();
+    detect_status_owned(profile, content, &unread, tool, None).unwrap_or(Status::Idle)
 }
 
 /// As [`detect_status_from_content_in`] for `instance`'s pane: the pane rules of the plugin
-/// that launched it outrank core's detector while that declaration stands (ADR 0008).
+/// that launched it outrank core's detector while that declaration stands (ADR 0008). `None`
+/// when a rule keeps the last status. `observation` is the title and hook declared rules read.
 pub fn detect_status_from_content_for(
     instance: &Instance,
     profile: &str,
     content: &str,
+    observation: &Observation<'_>,
     tool: &str,
-) -> Status {
-    detect_status_owned(profile, content, tool, declared_owner(instance, tool))
+) -> Option<Status> {
+    let owner = declared_owner(instance, tool);
+    detect_status_owned(profile, content, observation, tool, owner)
 }
 
 /// The plugin whose declared rules read `instance`'s pane as `agent`, if any.
@@ -110,34 +134,38 @@ fn declared_owner<'i>(instance: &'i Instance, agent: &str) -> Option<&'i str> {
         .map(|owner| owner.plugin.as_str())
 }
 
-fn detect_status_owned(profile: &str, content: &str, tool: &str, owner: Option<&str>) -> Status {
+fn detect_status_owned(
+    profile: &str,
+    content: &str,
+    observation: &Observation<'_>,
+    tool: &str,
+    owner: Option<&str>,
+) -> Option<Status> {
     // capture-pane runs with -e, so colors would split plain substring matches.
     let clean = strip_ansi(content);
     if let Some(status) = super::status_rules::detect(profile, tool, &clean) {
-        return status;
+        return Some(status);
     }
     if let Some(plugin) = owner {
-        if let Some(detection) = super::detect::declared_detection(tool, Some(plugin), &clean) {
-            return detection.status.unwrap_or(Status::Idle);
+        if let Some(detection) =
+            super::detect::declared_detection(tool, Some(plugin), &clean, observation)
+        {
+            return detection.status;
         }
     }
     let native =
         crate::agents::get_agent(tool).or_else(|| crate::plugin::bundled_agents::definition(tool));
     if let Some(agent) = native.filter(|agent| has_builtin_pane_detector(agent)) {
-        return (agent.detect_status)(&clean);
+        return Some((agent.detect_status)(&clean));
     }
     // A plugin-declared agent, or a native-only tool whose rules a plugin supplies,
     // reads through its declared rules while no custom command of that name replaces
     // the program they describe.
     if detector_applies(profile, tool) {
-        return super::detect::declared_detection(tool, None, &clean)
-            .and_then(|detection| detection.status)
-            .unwrap_or(Status::Idle);
+        return super::detect::declared_detection(tool, None, &clean, observation)
+            .map_or(Some(Status::Idle), |detection| detection.status);
     }
-    if let Some(agent) = native {
-        return (agent.detect_status)(&clean);
-    }
-    Status::Idle
+    Some(native.map_or(Status::Idle, |agent| (agent.detect_status)(&clean)))
 }
 
 /// Whether `detect_status_from_content_in` has a detector for `tool`, rather than
@@ -170,6 +198,18 @@ pub struct DetectionPlan<'a> {
 }
 
 impl<'a> DetectionPlan<'a> {
+    /// The plan of a takeover Session, free of any profile's configured rules.
+    fn takeover(declared: &'static Detector, core: &'static Detector) -> Self {
+        Self {
+            profile: "",
+            rules_tool: "",
+            detector: Some(declared),
+            mode_detector: core,
+            declared_fallback: false,
+            owned: true,
+        }
+    }
+
     /// `rules_tool` keys configured rules; `agent` follows the hook identity.
     pub fn for_manifest(profile: &'a str, rules_tool: &'a str, agent: &str) -> Option<Self> {
         if !detector_applies(profile, agent) {
@@ -220,7 +260,7 @@ impl<'a> DetectionPlan<'a> {
             .map(|detector| std::ptr::from_ref(detector) as usize)
     }
 
-    /// True when a manifest rule other than a hook or the title can read idle; a sandboxed resume
+    /// True when a manifest rule other than a hook or title rule can read idle; a sandboxed resume
     /// is watched until it does, so adding one changes that agent's resume timing.
     pub fn screen_can_read_idle(&self) -> bool {
         self.detector.is_some_and(Detector::screen_can_read_idle)
@@ -231,6 +271,10 @@ impl<'a> DetectionPlan<'a> {
             super::detect::plain_capture_policy,
             Detector::capture_policy,
         )
+    }
+
+    pub(crate) fn needs_title_after_capture_failure(&self) -> bool {
+        self.uses_configured_rules() && self.mode_detector.capture_policy().fetch_missing_title
     }
 
     /// Hook ages at which a manifest rule's verdict can change without a hook write.
@@ -254,10 +298,24 @@ impl<'a> DetectionPlan<'a> {
         self.owned
     }
 
+    /// Whether `rule` is a core manifest rule that reads neither the hook nor the title.
+    pub fn is_core_screen_rule(&self, rule: &str) -> bool {
+        !self.reads_plugin_rules()
+            && self
+                .detector
+                .is_some_and(|detector| detector.reads_screen_only(rule))
+    }
+
+    /// Whether the pane rules in force are a plugin's declaration, not core's manifest.
+    pub fn reads_plugin_rules(&self) -> bool {
+        self.owned || self.declared_fallback
+    }
+
     /// For an owned plan, what core's detector reads from the `visible` rows for an input check:
     /// a dialog it reads as waiting whatever the declared status or observation, or, when the
     /// declared read is `idle`, its prompt-box or title rule under the captured `observation`
-    /// (ADR 0008).
+    /// (ADR 0008). Without a core manifest the declared rules stand in for it, and those are only
+    /// true to their order under the captured `observation`.
     pub fn owned_input_read(
         &self,
         visible: &str,
@@ -267,9 +325,13 @@ impl<'a> DetectionPlan<'a> {
         if !self.owned {
             return None;
         }
+        let unread = Observation::new("", None).without_title();
+        let independent = self
+            .detector
+            .is_none_or(|declared| !std::ptr::eq(declared, self.mode_detector));
         let dialog = self
             .mode_detector
-            .detect(visible, &Observation::new("", None));
+            .detect(visible, if independent { &unread } else { observation });
         if dialog.status == Some(Status::Waiting) {
             return Some((Status::Waiting, dialog.rule));
         }
@@ -286,33 +348,76 @@ impl<'a> DetectionPlan<'a> {
             .map(|detector| detector.observation_key(observation))
     }
 
-    /// `clean` is the original ANSI-stripped capture, before any surface masking.
+    /// `clean` is the original ANSI-stripped capture, before any surface masking. For an
+    /// observation without a screen, a read that nothing decides has no status.
     pub fn detect<'capture>(
         &self,
         clean: &'capture str,
         observation: &Observation<'capture>,
     ) -> Detection<'capture> {
-        if let Some(status) = super::status_rules::detect(self.profile, self.rules_tool, clean) {
+        let read = self.detect_known(clean, observation);
+        if observation.screen_unknown() && read.rule == Detection::idle_by_default().rule {
             return Detection {
-                status: Some(status),
+                status: None,
+                rule: crate::session::CAPTURE_FAILED_RULE,
+                ..read
+            };
+        }
+        read
+    }
+
+    fn detect_known<'capture>(
+        &self,
+        clean: &'capture str,
+        observation: &Observation<'capture>,
+    ) -> Detection<'capture> {
+        let configured = (!observation.screen_unknown())
+            .then(|| super::status_rules::read(self.profile, self.rules_tool, clean));
+        if let Some(matched) = configured.flatten() {
+            return Detection {
+                status: Some(matched.unwrap_or(Status::Idle)),
                 visible: true,
-                rule: "configured_status_rule",
+                rule: matched.map_or(CONFIGURED_NO_MATCH, |_| CONFIGURED_RULE),
                 diagnostic: None,
                 mode: self.mode_detector.mode_label(clean),
             };
         }
         self.detector.map_or_else(
-            || Detection {
-                mode: self.mode_detector.mode_label(clean),
-                ..Detection::idle_by_default()
+            || {
+                // Configured rules have no answer without a screen. Retain only busy evidence
+                // that does not need it; the default verdict must still be unreadable.
+                if observation.screen_unknown() {
+                    if observation.hook().is_some_and(|hook| {
+                        hook.status == Status::Running && !hook.running_expired()
+                    }) {
+                        return Detection {
+                            status: Some(Status::Running),
+                            visible: false,
+                            rule: Instance::HOOK_RULE,
+                            diagnostic: None,
+                            mode: None,
+                        };
+                    }
+                    let read = self.mode_detector.detect(clean, observation);
+                    if read.status == Some(Status::Running) {
+                        return Detection {
+                            visible: false,
+                            ..read
+                        };
+                    }
+                }
+                Detection {
+                    mode: self.mode_detector.mode_label(clean),
+                    ..Detection::idle_by_default()
+                }
             },
             |detector| {
                 let detection = detector.detect(clean, observation);
                 if !self.owned {
                     return detection;
                 }
-                // A declaration carries no hook rule: a declared pane rule that matches decides,
-                // else the hook does, unless it is a `running` write older than the bound.
+                // A declared pane rule that matches decides, else the hook does, unless it is a
+                // `running` write older than the bound.
                 let matched = detection.rule != Detection::idle_by_default().rule;
                 let hook = observation
                     .hook()
@@ -331,6 +436,29 @@ impl<'a> DetectionPlan<'a> {
             },
         )
     }
+}
+
+/// One saved capture read through `detection` as for a takeover Session: the rule, then the
+/// hook, then idle. No rule in the report means idle.
+pub fn detect_declaration(
+    tool: &str,
+    detection: &AgentDetectionDeclaration,
+    pane: &str,
+    observation: &Observation<'_>,
+) -> anyhow::Result<FixtureReport> {
+    let declared = super::detect::compile_declared(tool, detection)?;
+    let core = super::detect::detector(tool).unwrap_or(declared);
+    let clean = strip_ansi(pane);
+    let read = DetectionPlan::takeover(declared, core).detect(&clean, observation);
+    Ok(FixtureReport {
+        detection: (read.rule != Detection::idle_by_default().rule).then(|| FixtureDetection {
+            rule: read.rule.to_string(),
+            status: read.status,
+            visible: read.visible,
+            diagnostic: read.diagnostic.map(str::to_owned),
+        }),
+        mode: read.mode.map(str::to_owned),
+    })
 }
 
 /// Run an agent's manifest over one capture, Idle when no rule matches.
@@ -386,6 +514,57 @@ pub fn detect_native_only_status(_content: &str) -> Status {
 mod tests {
     use super::*;
 
+    /// Core's `claude.toml` as a plugin declares it.
+    static CLAUDE_PORT: std::sync::LazyLock<&Detector> = std::sync::LazyLock::new(|| {
+        let manifest = aoe_plugin_api::PluginManifest::from_toml_str(include_str!(
+            "../../tests/fixtures/claude-port/aoe-plugin.toml"
+        ))
+        .expect("the port is a valid plugin manifest");
+        let detection = manifest.agent_integrations[0].detection.as_ref();
+        super::super::detect::compile_declared("claude", detection.expect("pane rules"))
+            .expect("declared rules compile")
+    });
+
+    /// Core's read of a Claude screen, checked against what a takeover Session reads through
+    /// [`CLAUDE_PORT`].
+    fn detect_claude<'a>(
+        clean: &'a str,
+        title: &'a str,
+        hook: Option<HookObservation>,
+    ) -> Detection<'a> {
+        let observation = Observation::new(title, hook);
+        let detector = super::super::detect::detector("claude").expect("claude has a manifest");
+        let core = detector.detect(clean, &observation);
+        let port = DetectionPlan::takeover(*CLAUDE_PORT, detector).detect(clean, &observation);
+        // A declared title rule is never `visible`.
+        let visible = core.visible && core.rule != "osc_title_working";
+        assert_eq!(
+            (port.status, port.visible),
+            (core.status, visible),
+            "port rule {}, core rule {}, hook {hook:?}, title {title:?}: {clean}",
+            port.rule,
+            core.rule
+        );
+        core
+    }
+
+    // These two shadow the functions under test, so every Claude screen below also checks the port.
+    fn detect_via_manifest(
+        agent: &str,
+        raw_content: &str,
+        osc_title: &str,
+        hook: Option<HookObservation>,
+    ) -> Status {
+        if agent == "claude" {
+            detect_claude(&strip_ansi(raw_content), osc_title, hook);
+        }
+        super::detect_via_manifest(agent, raw_content, osc_title, hook)
+    }
+
+    fn detect_claude_status(raw_content: &str) -> Status {
+        detect_via_manifest("claude", raw_content, "", None)
+    }
+
     #[test]
     #[serial_test::serial]
     fn no_detector_verdict_uses_configured_rules_and_holds_a_retired_fallback() {
@@ -432,14 +611,19 @@ mod tests {
                 Some("composer ready"),
                 NoDetectorVerdict::Allowed,
             ),
-            ("omp", "", Some("plain screen"), NoDetectorVerdict::Waiting),
+            (
+                "omp",
+                "",
+                Some("plain screen"),
+                NoDetectorVerdict::Undecided,
+            ),
             (
                 "my-omp",
                 "omp",
                 Some("plain screen"),
-                NoDetectorVerdict::Waiting,
+                NoDetectorVerdict::Undecided,
             ),
-            ("omp", "", None, NoDetectorVerdict::Waiting),
+            ("omp", "", None, NoDetectorVerdict::Undecided),
             (
                 "launch-helper",
                 "",
@@ -451,10 +635,22 @@ mod tests {
             ("omp", "", Some("fatal"), NoDetectorVerdict::NotYet),
         ] {
             assert_eq!(
-                no_detector_verdict(PROFILE, tool, detect_as, screen),
+                no_detector_verdict(PROFILE, tool, detect_as, screen, None),
                 want,
                 "{tool} {screen:?}"
             );
+        }
+        // A hook decides only where no rule does.
+        let waiting = Some(HookObservation {
+            status: Status::Waiting,
+            age: None,
+        });
+        for (tool, screen, want) in [
+            ("omp", "composer ready", NoDetectorVerdict::Allowed),
+            ("launch-helper", "plain screen", NoDetectorVerdict::Waiting),
+        ] {
+            let verdict = no_detector_verdict(PROFILE, tool, "", Some(screen), waiting);
+            assert_eq!(verdict, want, "{tool} {screen}");
         }
     }
 
@@ -518,6 +714,70 @@ mod tests {
         );
     }
 
+    /// Core's own rules look for a dialog without the title, which must not hide one. Declared
+    /// rules standing in for core keep their order under the title that was read.
+    #[test]
+    fn the_input_check_drops_the_title_only_for_cores_own_rules() {
+        let rules = toml::from_str(
+            r#"
+mode = "native_or_pane"
+[[pane]]
+status = "running"
+region = "osc_title"
+contains = "busy"
+[[pane]]
+status = "idle"
+contains = "proceed?"
+not = [{ region = "osc_title", contains = "busy" }]
+[[pane]]
+status = "waiting"
+contains = "proceed?"
+"#,
+        )
+        .unwrap();
+        let compile = || super::super::detect::compile_declared("titled", &rules).unwrap();
+        let (declared, core) = (compile(), compile());
+        let observation = Observation::new("busy", None);
+        for (core, expected) in [(core, Some(Status::Waiting)), (declared, None)] {
+            let plan = DetectionPlan::takeover(declared, core);
+            let status = plan.detect("proceed?", &observation).status;
+            assert_eq!(status, Some(Status::Running));
+            let input = plan.owned_input_read("proceed?", false, &observation);
+            assert_eq!(input.map(|read| read.0), expected);
+        }
+    }
+
+    /// An idle rule that needs the hook still outranks a later, wider waiting rule.
+    #[test]
+    fn a_declared_idle_match_on_the_hook_is_not_refused_as_a_dialog() {
+        let rules = toml::from_str(
+            r#"
+mode = "native_or_pane"
+[[pane]]
+status = "idle"
+contains = "proceed?"
+hook = { status = "idle" }
+[[pane]]
+status = "waiting"
+contains = "proceed?"
+"#,
+        )
+        .unwrap();
+        let rules = super::super::detect::compile_declared("hooked", &rules).unwrap();
+        let plan = DetectionPlan::takeover(rules, rules);
+        for (hook, expected) in [
+            (Status::Idle, Status::Idle),
+            (Status::Waiting, Status::Waiting),
+        ] {
+            let hook = HookObservation {
+                status: hook,
+                age: None,
+            };
+            let input = plan.owned_input_read("proceed?", true, &Observation::new("", Some(hook)));
+            assert_eq!(input.map(|read| read.0), Some(expected), "{hook:?}");
+        }
+    }
+
     #[test]
     #[serial_test::serial]
     fn detection_plan_forwards_the_manifest_hook_age_bounds() {
@@ -531,6 +791,9 @@ mod tests {
             [secs(30), secs(900), secs(1800)],
             "fixture invariant"
         );
+        let mut port: Vec<_> = CLAUDE_PORT.hook_age_bounds().collect();
+        port.sort();
+        assert_eq!(port, expected, "a hook on a screen rule bounds it too");
 
         let _registry = super::super::status_rules::ProfileRegistryGuard::take(PROFILE);
         let plan = DetectionPlan::for_manifest(PROFILE, "claude", "claude").unwrap();
@@ -554,7 +817,9 @@ mod tests {
     }
 
     fn claude_rule_matches(rule: &str, content: &str) -> bool {
-        super::super::detect::rule_matches("claude", rule, &strip_ansi(content), "", None)
+        let clean = strip_ansi(content);
+        detect_claude(&clean, "", None);
+        super::super::detect::rule_matches("claude", rule, &clean, "", None)
     }
 
     fn vibe_rule_matches(rule: &str, content: &str) -> bool {
@@ -566,9 +831,7 @@ mod tests {
     }
 
     fn claude_rule(content: &str) -> &'static str {
-        super::super::detect::detect("claude", &strip_ansi(content), &Observation::new("", None))
-            .expect("claude has a manifest")
-            .rule
+        detect_claude(&strip_ansi(content), "", None).rule
     }
 
     fn claude_fresh_bound() -> std::time::Duration {
@@ -3993,9 +4256,8 @@ Final prose line.\n";
     #[test]
     #[serial_test::serial(hook_base)]
     fn declared_rules_reach_a_bundled_fallback_without_a_pane_parser() {
-        use crate::tmux::detect::DeclaredRule;
         let _app = crate::session::test_support::isolate_app_dir();
-        struct RestoreDeclared(Option<Vec<(String, String, Vec<DeclaredRule>)>>);
+        struct RestoreDeclared(Option<Vec<(String, String, AgentDetectionDeclaration)>>);
         impl Drop for RestoreDeclared {
             fn drop(&mut self) {
                 if let Some(previous) = self.0.take() {
@@ -4012,11 +4274,10 @@ Final prose line.\n";
         crate::tmux::detect::install_declared_pane_rules(vec![(
             "omp".to_string(),
             "acme.omp".to_string(),
-            vec![DeclaredRule {
-                status: Status::Running,
-                contains: Some("Working".to_string()),
-                regex: None,
-            }],
+            toml::from_str(
+                "mode = \"native_or_pane\"\n[[pane]]\nstatus = \"running\"\ncontains = \"Working\"\n",
+            )
+            .unwrap(),
         )]);
         assert!(has_pane_detector("pane-rules-test", "omp"));
         assert_eq!(
@@ -4100,8 +4361,14 @@ esc to cancel                    Gemini 3.1 Pro \u{b7} low";
             ("processing request\nesc to interrupt", Status::Running),
         ] {
             assert_eq!(
-                detect_status_from_content_for(&instance, "", pane, "antigravity"),
-                expected,
+                detect_status_from_content_for(
+                    &instance,
+                    "",
+                    pane,
+                    &Observation::new("", None),
+                    "antigravity"
+                ),
+                Some(expected),
                 "{pane}"
             );
             assert_eq!(

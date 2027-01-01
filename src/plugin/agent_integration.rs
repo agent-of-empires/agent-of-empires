@@ -9,9 +9,10 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use aoe_plugin_api::agent_integration::{
-    AcpDeclaration, AcpDigestSource, AcpEnv, AcpFailurePolicy, AgentHookStatus,
-    AgentIntegrationContribution, AgentKeyDeclaration, AgentProfileDeclaration,
-    AgentResumeDeclaration, AgentTrustValue, AgentYoloDeclaration,
+    AcpDeclaration, AcpDigestSource, AcpEnv, AcpFailurePolicy, AgentDetectionDeclaration,
+    AgentHookStatus, AgentIntegrationContribution, AgentKeyDeclaration, AgentPaneRuleDeclaration,
+    AgentProfileDeclaration, AgentResumeDeclaration, AgentTrustValue, AgentYoloDeclaration,
+    PanePatterns,
 };
 use aoe_plugin_api::agent_integration::{
     AgentIntegrationPrompt, AgentIntegrationReply, AgentIntegrationResponse,
@@ -19,7 +20,9 @@ use aoe_plugin_api::agent_integration::{
 };
 
 use super::RwLockSafe;
-use crate::{hooks::dir_guard, session::Instance};
+use crate::{
+    hooks::dir_guard, session::Instance, tmux::status_detection::LEGACY_RUNNING_HOOK_MAX_AGE,
+};
 
 const MAX_REPORT_BYTES: usize = 64 * 1024;
 const REPORT_MAX_AGE: Duration = Duration::from_secs(15);
@@ -1548,6 +1551,69 @@ pub fn host_terminal_consent_line(
     })
 }
 
+fn quoted_patterns(patterns: &PanePatterns) -> String {
+    let quoted = patterns
+        .as_slice()
+        .iter()
+        .map(|text| format!("{:?}", display_command(text)));
+    quoted.collect::<Vec<_>>().join(", ")
+}
+
+/// What one pane rule or clause requires, all of it, one condition a line.
+fn pane_condition_lines(node: &AgentPaneRuleDeclaration) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(region) = &node.region {
+        lines.push(format!("region {}", display_command(region)));
+    }
+    if !node.contains.is_empty() {
+        lines.push(format!(
+            "contains all of {}",
+            quoted_patterns(&node.contains)
+        ));
+    }
+    if !node.contains_any.is_empty() {
+        let texts = quoted_patterns(&node.contains_any);
+        lines.push(format!("contains any of {texts}"));
+    }
+    for (key, patterns) in [("regex", &node.regex), ("line_regex", &node.line_regex)] {
+        for pattern in patterns.as_slice() {
+            lines.push(format!("{key} {}", display_command(pattern)));
+        }
+    }
+    if let Some(min) = node.min_lines {
+        lines.push(format!("each line_regex on at least {min} lines"));
+    }
+    for (label, clauses) in [
+        ("any of", &node.any),
+        ("all of", &node.all),
+        ("none of", &node.not),
+    ] {
+        if clauses.is_empty() {
+            continue;
+        }
+        lines.push(format!("{label}:"));
+        for clause in clauses {
+            for (i, line) in pane_condition_lines(clause).into_iter().enumerate() {
+                let indent = if i == 0 { "  - " } else { "    " };
+                lines.push(format!("{indent}{line}"));
+            }
+        }
+    }
+    if let Some(hook) = &node.hook {
+        let status = format!("{:?}", hook.status).to_lowercase();
+        // The clamp of `RawRule::declared`.
+        let max_age = if hook.status == AgentIntegrationStatus::Running {
+            let bound = LEGACY_RUNNING_HOOK_MAX_AGE.as_secs();
+            Some(hook.max_age_secs.map_or(bound, |secs| secs.min(bound)))
+        } else {
+            hook.max_age_secs
+        };
+        let age = max_age.map_or_else(String::new, |secs| format!(", at most {secs}s old"));
+        lines.push(format!("hook says {status}{age}"));
+    }
+    lines
+}
+
 /// Display every declaration without interpreting its contents as terminal control sequences.
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
     let mut lines = vec![format!(
@@ -1731,17 +1797,67 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         lines.push(format!("  detection: {:?}", detection.mode));
         // A rule can pin a status, so the prompt names every rule and not a count.
         for rule in detection.pane.iter().flatten() {
-            let matcher = match (&rule.contains, &rule.regex) {
-                (Some(contains), None) => {
-                    format!("contains {:?}", display_command(contains))
+            let status = rule.status.map_or_else(
+                || "keeps the last status".to_string(),
+                |status| format!("{status:?}").to_lowercase(),
+            );
+            if let Some((key, text)) = rule.single_pattern() {
+                let text = display_command(text);
+                let matcher = if key == "contains" {
+                    format!("contains {text:?}")
+                } else {
+                    format!("regex {text}")
+                };
+                lines.push(format!("    pane rule: {status} when it matches {matcher}"));
+                continue;
+            }
+            let id = rule
+                .id
+                .as_ref()
+                .map_or_else(String::new, |id| format!(" {}", display_command(id)));
+            let shown = rule.visible && !rule.reads_title();
+            let visible = match rule.status {
+                Some(AgentIntegrationStatus::Waiting) if shown => {
+                    ", shown at once and without checking whether the agent exited to a shell while on screen,"
                 }
-                (None, Some(regex)) => format!("regex {}", display_command(regex)),
-                _ => "no matcher".to_string(),
+                Some(_) if shown => ", shown at once while on screen,",
+                _ => "",
             };
-            lines.push(format!(
-                "    pane rule: {} when it matches {matcher}",
-                format!("{:?}", rule.status).to_lowercase()
-            ));
+            lines.push(format!("    pane rule{id}: {status}{visible} when:"));
+            if rule.region.is_none() && !rule.is_hook_only() {
+                lines.push("      region whole capture".to_string());
+            }
+            lines.extend(
+                pane_condition_lines(rule)
+                    .into_iter()
+                    .map(|line| format!("      {line}")),
+            );
+        }
+        if let Some(input_box) = &detection.input_box {
+            let prompt = display_command(&input_box.prompt);
+            lines.push(format!("    pane input box: prompt regex {prompt}"));
+            for chrome in &input_box.chrome {
+                let chrome = display_command(chrome);
+                lines.push(format!("    pane input box skips: regex {chrome}"));
+            }
+        }
+        for (name, marker) in &detection.markers {
+            let mut parts = Vec::new();
+            if !marker.contains.is_empty() {
+                parts.push(format!(
+                    "contains all of {}",
+                    quoted_patterns(&marker.contains)
+                ));
+            }
+            if !marker.line_regex.is_empty() {
+                let regexes = quoted_patterns(&marker.line_regex);
+                parts.push(format!("line_regex any of {regexes}"));
+            }
+            if let Some(wrap) = marker.wrap {
+                parts.push(format!("joining up to {wrap} lines"));
+            }
+            let name = display_command(name);
+            lines.push(format!("    pane marker {name}: {}", parts.join(", ")));
         }
     }
     // A host-only declaration has no sandbox to report from.
@@ -2249,7 +2365,7 @@ pub fn hook_declaring_tools(registry: &super::PluginRegistry) -> Vec<String> {
 /// makes the name ambiguous.
 pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
     let mut claims: HashMap<&str, usize> = HashMap::new();
-    let mut declared: Vec<(&str, &str, Vec<crate::tmux::detect::DeclaredRule>)> = Vec::new();
+    let mut declared: Vec<(&str, &str, &AgentDetectionDeclaration)> = Vec::new();
     for plugin in registry.active() {
         for entry in &plugin.manifest.agent_integrations {
             if entry.command.is_none()
@@ -2268,39 +2384,20 @@ pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
             {
                 continue;
             }
-            let Some(pane) = entry
-                .detection
-                .as_ref()
-                .and_then(|detection| detection.pane.as_ref())
-            else {
-                continue;
-            };
-            let rules = pane.iter().filter_map(pane_rule).collect();
-            declared.push((entry.tool.as_str(), plugin.id(), rules));
+            if let Some(detection) = &entry.detection {
+                declared.push((entry.tool.as_str(), plugin.id(), detection));
+            }
         }
     }
     crate::tmux::detect::install_declared_pane_rules(
         declared
             .into_iter()
             .filter(|(tool, _, _)| claims[tool] == 1)
-            .map(|(tool, plugin, rules)| (tool.to_string(), plugin.to_string(), rules))
+            .map(|(tool, plugin, detection)| {
+                (tool.to_string(), plugin.to_string(), detection.clone())
+            })
             .collect(),
     );
-}
-
-fn pane_rule(
-    rule: &aoe_plugin_api::agent_integration::AgentPaneRuleDeclaration,
-) -> Option<crate::tmux::detect::DeclaredRule> {
-    use aoe_plugin_api::agent_integration::PaneRuleMatcher;
-    let (contains, regex) = match rule.matcher().ok()? {
-        PaneRuleMatcher::Contains(text) => (Some(text.to_string()), None),
-        PaneRuleMatcher::Regex(text) => (None, Some(text.to_string())),
-    };
-    Some(crate::tmux::detect::DeclaredRule {
-        status: session_status(rule.status),
-        contains,
-        regex,
-    })
 }
 
 /// Resolve a unique plugin-provided agent launch command.
@@ -3440,6 +3537,52 @@ provider_versions = [">=1.0.0"]
     }
 
     #[test]
+    fn approval_spells_out_every_pane_rule_condition() {
+        let integration: AgentIntegrationContribution = toml::from_str(
+            r#"
+tool = "helper"
+[detection]
+mode = "native_or_pane"
+input_box = { prompt = "^>", chrome = ["^hint"] }
+markers = { menu = { contains = "pick", wrap = 2 } }
+[[detection.pane]]
+id = "menu_open"
+status = "waiting"
+visible = true
+region = "after(menu)"
+not = [{ any = [{ contains_any = "esc" }] }]
+hook = { status = "idle", max_age_secs = 30 }
+"#,
+        )
+        .unwrap();
+        let lines: Vec<String> = consent_lines("acme.panes", &integration)
+            .into_iter()
+            .filter(|line| line.starts_with("    ") && line.contains(|c: char| c != ' '))
+            .skip_while(|line| !line.contains("pane "))
+            .take(9)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "    pane rule menu_open: waiting, shown at once and without checking whether the agent exited to a shell while on screen, when:",
+                "      region after(menu)",
+                "      none of:",
+                "        - any of:",
+                "            - contains any of \"esc\"",
+                "      hook says idle, at most 30s old",
+                "    pane input box: prompt regex ^>",
+                "    pane input box skips: regex ^hint",
+                "    pane marker menu: contains all of \"pick\", joining up to 2 lines",
+            ]
+        );
+        let mut titled = integration.clone();
+        let pane = titled.detection.as_mut().unwrap().pane.as_mut().unwrap();
+        pane[0].not[0].region = Some("osc_title".into());
+        let titled = consent_lines("acme.panes", &titled).join("\n");
+        assert!(!titled.contains("shown at once"), "{titled}");
+    }
+
+    #[test]
     #[serial_test::serial(hook_base)]
     fn declared_pane_rules_read_the_screen_while_no_report_arrives() {
         let _registry = super::super::install_test_registry(pane_rule_plugins(&[(
@@ -3757,14 +3900,19 @@ provider_versions = [">=1.0.0"]
                 instance.tool = tool.into();
                 instance.launch_declaration = recorded;
                 let screen = "plugin-says-busy";
-                let status =
-                    crate::tmux::detect_status_from_content_for(&instance, "", screen, tool);
+                let status = crate::tmux::detect_status_from_content_for(
+                    &instance,
+                    "",
+                    screen,
+                    &crate::tmux::Observation::new("", None),
+                    tool,
+                );
                 let expected = if tool == "omp" {
                     enabled && pane_rules
                 } else {
                     wins
                 };
-                assert_eq!(status == Status::Running, expected, "{tool}: {case}");
+                assert_eq!(status == Some(Status::Running), expected, "{tool}: {case}");
                 let undispatched = crate::tmux::detect_status_from_content_in("", screen, tool);
                 let expected_undispatched = if tool == "omp" {
                     enabled && pane_rules

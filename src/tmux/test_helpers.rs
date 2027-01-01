@@ -458,6 +458,39 @@ pub fn input_wait_deadline(pane: &str) -> Option<std::time::Instant> {
         .map(|(_, deadline)| *deadline)
 }
 
+static HOOK_OBSERVED_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
+
+/// Runs `hook` once, after a marked-pane check of `pane` has read the hook file.
+pub fn on_hook_observed(pane: &str, hook: impl FnOnce() + Send + 'static) {
+    HOOK_OBSERVED_HOOKS
+        .lock()
+        .unwrap()
+        .push((pane.to_string(), Box::new(hook)));
+}
+
+pub(crate) fn after_hook_observed(pane: &str) {
+    for hook in take_hooks(&HOOK_OBSERVED_HOOKS, pane) {
+        hook();
+    }
+}
+
+static MARKED_PANE_READ_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
+
+/// Runs `hook` once, after a marked-pane check of `pane` has its verdict and before it decides
+/// whether to type.
+pub fn on_marked_pane_read(pane: &str, hook: impl FnOnce() + Send + 'static) {
+    MARKED_PANE_READ_HOOKS
+        .lock()
+        .unwrap()
+        .push((pane.to_string(), Box::new(hook)));
+}
+
+pub(crate) fn after_marked_pane_read(pane: &str) {
+    for hook in take_hooks(&MARKED_PANE_READ_HOOKS, pane) {
+        hook();
+    }
+}
+
 static SCREEN_CAPTURED_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
 
 /// Runs `hook` once, after an automatic-input check has captured `pane` and before it reads
@@ -519,6 +552,22 @@ pub fn screen_capture_fails(pane: &str) -> bool {
     };
     entry.1 -= 1;
     true
+}
+
+static PASTE_BUFFER_LOADED_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());
+
+/// Runs once at the end of buffer loading, before admission or a pane write.
+pub fn on_paste_buffer_loaded(pane: &str, hook: impl FnOnce() + Send + 'static) {
+    PASTE_BUFFER_LOADED_HOOKS
+        .lock()
+        .unwrap()
+        .push((pane.to_string(), Box::new(hook)));
+}
+
+pub(crate) fn after_paste_buffer_loaded(pane: &str) {
+    for hook in take_hooks(&PASTE_BUFFER_LOADED_HOOKS, pane) {
+        hook();
+    }
 }
 
 static TEXT_TYPED_HOOKS: HookRegistry = std::sync::Mutex::new(Vec::new());

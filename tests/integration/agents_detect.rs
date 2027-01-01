@@ -33,6 +33,67 @@ fn run(home: &Path, args: &[&str]) -> (Option<i32>, String, String) {
 }
 
 #[test]
+fn agents_detect_reads_a_plugin_manifest_as_a_takeover_does() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let write = |name: &str, content: &str| {
+        let path = home.join(name);
+        std::fs::write(&path, content).expect("write fixture");
+        path.to_string_lossy().into_owned()
+    };
+    let manifest = write(
+        "aoe-plugin.toml",
+        r#"
+id = "test.detect"
+name = "Detect"
+version = "1.0.0"
+api_version = 76
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "claude"
+command = "claude"
+provider_versions = [">=1.0.0"]
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+id = "working"
+status = "running"
+contains = "working"
+[[agent_integrations.detection.pane]]
+id = "done"
+status = "idle"
+contains = "done"
+not = [{ region = "osc_title", contains = "busy" }]
+"#,
+    );
+    let done = write("done.txt", "done\n");
+    let busy = write("busy.txt", "working\n");
+    let quiet = write("quiet.txt", "nothing to see\n");
+    let hook = write("hook", "running\n");
+    for (pane, hook, title, code, rule, status) in [
+        (&busy, Some(&hook), None, 0, Some("working"), "running"),
+        (&quiet, Some(&hook), None, 0, Some("owned_hook"), "running"),
+        (&quiet, None, None, 1, None, "idle"),
+        // An omitted title was never read, unlike an empty one.
+        (&done, Some(&hook), None, 0, Some("owned_hook"), "running"),
+        (&done, Some(&hook), Some(""), 0, Some("done"), "idle"),
+    ] {
+        let mut args = vec!["--manifest", &manifest, "--pane", pane, "--json"];
+        if let Some(hook) = hook {
+            args.extend(["--hook", hook]);
+        }
+        if let Some(title) = title {
+            args.extend(["--osc-title", title]);
+        }
+        let (got, stdout, stderr) = run(home, &args);
+        assert_eq!(got, Some(code), "{stdout}{stderr}");
+        let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+        assert_eq!(json["rule"].as_str(), rule, "{stdout}");
+        assert_eq!(json["status"], status, "{stdout}");
+    }
+}
+
+#[test]
 fn agents_detect_reports_the_deciding_rule_and_exit_code() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path();

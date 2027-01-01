@@ -1,4 +1,10 @@
-import type { PluginAgentIntegration, PluginAgentProfile, PluginAgentYolo } from "../../lib/api";
+import type {
+  PluginAgentIntegration,
+  PluginAgentPaneMatcher,
+  PluginAgentPaneRule,
+  PluginAgentProfile,
+  PluginAgentYolo,
+} from "../../lib/api";
 
 const DANGEROUS = /[\p{Cc}\p{Cf}]/u;
 
@@ -8,6 +14,77 @@ export function displayAgentText(value: string): string {
     out += DANGEROUS.test(character) ? `\\u{${character.codePointAt(0)!.toString(16)}}` : character;
   }
   return out;
+}
+
+function patternList(patterns: string | string[] | undefined): string[] {
+  return typeof patterns === "string" ? [patterns] : (patterns ?? []);
+}
+
+function quotedPatterns(patterns: string | string[] | undefined): string {
+  return patternList(patterns)
+    .map((text) => JSON.stringify(displayAgentText(text)))
+    .join(", ");
+}
+
+/** What one pane rule or clause requires, all of it, one condition a line. */
+function paneConditions(node: PluginAgentPaneMatcher & Pick<PluginAgentPaneRule, "hook">): string[] {
+  const lines: string[] = [];
+  if (node.region !== undefined) lines.push(`region ${displayAgentText(node.region)}`);
+  if (node.contains?.length) lines.push(`contains all of ${quotedPatterns(node.contains)}`);
+  if (node.contains_any?.length) lines.push(`contains any of ${quotedPatterns(node.contains_any)}`);
+  for (const key of ["regex", "line_regex"] as const) {
+    for (const pattern of patternList(node[key])) lines.push(`${key} ${displayAgentText(pattern)}`);
+  }
+  if (node.min_lines !== undefined) lines.push(`each line_regex on at least ${node.min_lines} lines`);
+  for (const [label, clauses] of [
+    ["any of", node.any],
+    ["all of", node.all],
+    ["none of", node.not],
+  ] as const) {
+    if (!clauses?.length) continue;
+    lines.push(`${label}:`);
+    for (const clause of clauses) {
+      lines.push(...paneConditions(clause).map((line, i) => `${i === 0 ? "  - " : "    "}${line}`));
+    }
+  }
+  if (node.hook) {
+    // A `running` write never counts past 900 seconds.
+    const { status, max_age_secs } = node.hook;
+    const maxAge = status === "running" ? Math.min(max_age_secs ?? 900, 900) : max_age_secs;
+    const age = maxAge === undefined ? "" : `, at most ${maxAge}s old`;
+    lines.push(`hook says ${node.hook.status}${age}`);
+  }
+  return lines;
+}
+
+function readsTitle(node: PluginAgentPaneMatcher): boolean {
+  return node.region === "osc_title" || [node.any, node.all, node.not].some((clauses) => clauses?.some(readsTitle));
+}
+
+function paneRuleDetails(rule: PluginAgentPaneRule): string[] {
+  const status = rule.status ?? "keeps the last status";
+  const { status: _, contains, regex, ...rest } = rule;
+  if (Object.keys(rest).length === 0) {
+    if (typeof contains === "string" && regex === undefined) {
+      return [`pane rule: ${status} when it matches contains ${quotedPatterns(contains)}`];
+    }
+    if (typeof regex === "string" && contains === undefined) {
+      return [`pane rule: ${status} when it matches regex ${displayAgentText(regex)}`];
+    }
+  }
+  const id = rule.id === undefined ? "" : ` ${displayAgentText(rule.id)}`;
+  const conditions = paneConditions(rule);
+  // A rule with only a hook reads no screen.
+  if (rule.region === undefined && !(rule.hook && conditions.length === 1)) conditions.unshift("region whole capture");
+  let visible = "";
+  // A title can outlive its agent, so a rule that reads it is never shown at once.
+  const shown = rule.visible && !readsTitle(rule);
+  if (shown && rule.status === "waiting") {
+    visible = ", shown at once and without checking whether the agent exited to a shell while on screen,";
+  } else if (shown && rule.status !== undefined) {
+    visible = ", shown at once while on screen,";
+  }
+  return [`pane rule${id}: ${status}${visible} when:`, ...conditions.map((line) => `  ${line}`)];
 }
 
 /**
@@ -195,12 +272,20 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
   }
   if (agent.detection) details.push(`detection: ${agent.detection.mode}`);
   // A rule can pin a status, so approval lists every rule and not a count.
-  for (const rule of agent.detection?.pane ?? []) {
-    const matcher =
-      rule.contains !== undefined
-        ? `contains ${JSON.stringify(displayAgentText(rule.contains))}`
-        : `regex ${displayAgentText(rule.regex ?? "")}`;
-    details.push(`pane rule: ${rule.status} when it matches ${matcher}`);
+  for (const rule of agent.detection?.pane ?? []) details.push(...paneRuleDetails(rule));
+  const inputBox = agent.detection?.input_box;
+  if (inputBox) {
+    details.push(`pane input box: prompt regex ${displayAgentText(inputBox.prompt)}`);
+    for (const chrome of inputBox.chrome ?? []) {
+      details.push(`pane input box skips: regex ${displayAgentText(chrome)}`);
+    }
+  }
+  for (const [name, marker] of Object.entries(agent.detection?.markers ?? {})) {
+    const parts: string[] = [];
+    if (marker.contains?.length) parts.push(`contains all of ${quotedPatterns(marker.contains)}`);
+    if (marker.line_regex?.length) parts.push(`line_regex any of ${quotedPatterns(marker.line_regex)}`);
+    if (marker.wrap !== undefined) parts.push(`joining up to ${marker.wrap} lines`);
+    details.push(`pane marker ${displayAgentText(name)}: ${parts.join(", ")}`);
   }
   // A host-only declaration has no sandbox to report from.
   if (sandboxReportDir && !launch?.host_only) details.push(`sandbox reports: ${sandboxReportDir}/<session id>`);

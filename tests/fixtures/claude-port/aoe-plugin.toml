@@ -1,0 +1,241 @@
+# Core's src/tmux/detect/manifests/claude.toml as a plugin declares it. List order replaces
+# `priority`, `extends` is inlined, and core's shared hook rules are written out.
+id = "test.claude-port"
+name = "Claude port"
+version = "1.0.0"
+api_version = 76
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "claude"
+command = "claude"
+provider_versions = [">=1.0.0"]
+
+[agent_integrations.detection]
+mode = "native_or_pane"
+
+[agent_integrations.detection.input_box]
+prompt = '^\s*\x{276F}'
+chrome = [
+  '^\x{23BF}.*Tip:',
+  '^new task\?',
+  '(?i)^[\x{23F5}\x{23F8}].*(?: on|shift\+tab)',
+  '(?i)^[\x{2714}\x{2713}](?:.*update.*(?:restart|installed)|.*(?:restart|installed).*update)',
+]
+
+[agent_integrations.detection.markers.login_heading]
+contains = "select login method:"
+wrap = 3
+
+[[agent_integrations.detection.pane]]
+id = "osc_title_working"
+status = "running"
+region = "osc_title"
+visible = true
+regex = '^[\x{2800}-\x{28FF}\x{25D0}-\x{25D3}]'
+
+[[agent_integrations.detection.pane]]
+id = "transcript_viewer"
+keep_status = true
+region = "bottom_non_empty_lines(3)"
+contains = "showing detailed transcript"
+contains_any = [
+  "ctrl+o",
+  "to toggle",
+  "ctrl+e",
+  "show all",
+  "ctrl+e",
+  "collapse",
+  "↑↓ scroll",
+  "? for shortcuts",
+]
+
+[[agent_integrations.detection.pane]]
+id = "approval_prompt"
+status = "waiting"
+region = "whole_recent"
+visible = true
+contains_any = ["do you want to", "would you like to proceed", "(y/n)", "[y/n]"]
+line_regex = '^\s*\x{276F}\s*[1-9]\.'
+
+[[agent_integrations.detection.pane]]
+id = "approval_prompt_unnumbered"
+status = "waiting"
+region = "whole_recent"
+visible = true
+contains_any = ["do you want to", "would you like to proceed", "(y/n)", "[y/n]"]
+regex = '(?ms)^[ \t]+\x{276F}[ \t]*(?:Yes|No)\b.*^[^\n]*(?i:esc to cancel)'
+
+[[agent_integrations.detection.pane]]
+id = "ask_user_question"
+status = "waiting"
+region = "whole_recent"
+visible = true
+line_regex = ['(?i)^\s*enter to select.*to navigate', '^\s*[\x{276F}>]?\s*[1-9]\.']
+
+[[agent_integrations.detection.pane]]
+id = "interrupt_hint"
+status = "running"
+region = "whole_recent"
+visible = true
+contains_any = ["esc to interrupt", "ctrl+c to interrupt"]
+line_regex = '(?i)^[ \t]*(?:[^"\x{23BF}+\s\d][^"]*)?(?:esc|ctrl\+c) to interrupt'
+
+[[agent_integrations.detection.pane]]
+id = "live_token_counter"
+status = "running"
+region = "whole_recent"
+visible = true
+regex = '(?m)\(\s*(?:\d+\s*[hms]\s+)*\d+\s*[hms]\s*·?\s*\x{2193}\s*\d+(?:\.\d+)?[kmg]?\s+tokens\s*\)\s*$'
+
+[[agent_integrations.detection.pane]]
+id = "active_spinner"
+status = "running"
+region = "whole_recent"
+visible = true
+line_regex = '^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\p{Lu}\S*(?:\x{2026}|\s+\S*\x{2026})'
+
+[[agent_integrations.detection.pane]]
+id = "labelled_spinner"
+status = "running"
+region = "whole_recent"
+visible = true
+regex = '(?m)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S[^\n]*\x{2026}\s*\(\s*(?:\d+\s*[hms]\s+)*\d+\s*[hms]\s*\x{b7}\s*[\x{2191}\x{2193}]\s*\d+(?:\.\d+)?[kmg]?\s+tokens\s*[\x{b7})]'
+not = [
+  { region = "last_non_empty_above_prompt_box", regex = '^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\p{Lu}[^\s\x{2026}]*\s+for\s+\d+[smh]\b[^\x{2026}]*$' },
+]
+
+[[agent_integrations.detection.pane]]
+id = "background_agent_wait"
+status = "running"
+region = "last_non_empty_above_prompt_box"
+visible = true
+line_regex = '(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+waiting for (?:background work|(?:(?: and )?\d+ (?:background agents?|(?:background )?dynamic workflows?))+) to finish(?:\s+\x{b7}.*)?\s*$'
+
+[[agent_integrations.detection.pane]]
+id = "background_monitor"
+status = "running"
+region = "last_non_empty_above_prompt_box"
+visible = true
+line_regex = '(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S.*\x{b7}\s*[1-9]\d*\s+monitors? still running(?:\s+\x{b7}.*)?\s*$'
+
+[[agent_integrations.detection.pane]]
+id = "background_shell"
+status = "running"
+region = "last_non_empty_above_prompt_box"
+line_regex = '(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S.*\x{b7}[^\x{b7}]*\b[1-9]\d*\s+shells?\b[^\x{b7}]*\s+still running(?:\s+\x{b7}.*)?\s*$'
+hook = { status = "idle", max_age_secs = 1800 }
+
+[[agent_integrations.detection.pane]]
+id = "background_mcp_task"
+status = "running"
+region = "bottom_non_empty_lines(12)"
+visible = true
+line_regex = '(?i)^[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S.*\x{b7}\s*[1-9]\d*\s+MCP tasks? still running(?:\s+\x{b7}.*)?\s*$'
+not = [
+  { contains_any = [
+    "do you want to proceed?",
+    "waiting for permission",
+    "do you want to allow this connection?",
+    "tab to amend",
+    "ctrl+e to explain",
+  ] },
+]
+
+[[agent_integrations.detection.pane]]
+id = "interrupt_banner"
+status = "idle"
+region = "whole_recent"
+visible = true
+contains = "what should claude do instead"
+
+[[agent_integrations.detection.pane]]
+id = "folder_trust_prompt"
+status = "waiting"
+region = "collapsed_recent"
+visible = true
+contains = ["is this a project you created or one you trust", "yes, i trust this folder"]
+
+[[agent_integrations.detection.pane]]
+id = "setup_screen"
+status = "waiting"
+region = "whole_recent"
+visible = true
+any = [
+  { region = "bottom_non_empty_lines(3)", regex = '(?i)\benter\s+to\s+continue\b' },
+  { region = "after(login_heading)", line_regex = '^\s*(?:\x{276F}\s*)?1\.', not = [{ line_regex = '^\s*\x{276F}\s*(?:[^\s1-9]|$)' }, { line_regex = '^\s*(?:\x{276F}\s*)?1\.', min_lines = 2 }] },
+  { region = "collapsed_recent", contains = ["running in bypass permissions mode", "yes, i accept"], all = [{ region = "bottom_non_empty_lines(3)", regex = '(?i)\benter\s+to\s+confirm\b' }] },
+]
+not = [
+  { region = "prompt_box_body", line_regex = '^\x{276F}' },
+]
+
+[[agent_integrations.detection.pane]]
+id = "model_picker_menu"
+keep_status = true
+region = "whole_recent"
+contains = ["select model", "enter to set as default", "esc to cancel"]
+not = [
+  { contains = "do you want to proceed?" },
+  { contains = "enter to select" },
+]
+
+[[agent_integrations.detection.pane]]
+id = "hook_running_fresh"
+status = "running"
+hook = { status = "running", max_age_secs = 30 }
+
+[[agent_integrations.detection.pane]]
+id = "completed_turn"
+status = "idle"
+region = "last_non_empty_above_prompt_box"
+visible = true
+regex = '^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\p{Lu}[^\s\x{2026}]*\s+for\s+\d+[smh]\b'
+not = [
+  { contains = "background agent" },
+]
+
+[[agent_integrations.detection.pane]]
+id = "interrupt_hint_wrapped"
+status = "running"
+region = "collapsed_recent"
+contains_any = ["esc to interrupt", "ctrl+c to interrupt"]
+
+[[agent_integrations.detection.pane]]
+id = "empty_input_box"
+status = "idle"
+region = "prompt_box_body"
+visible = true
+regex = '^\s*\x{276F}\s*$'
+
+[[agent_integrations.detection.pane]]
+id = "hook_running_standing"
+status = "running"
+hook = { status = "running", max_age_secs = 900 }
+
+[[agent_integrations.detection.pane]]
+id = "input_box"
+status = "idle"
+region = "prompt_box_body"
+line_regex = '^\x{276F}'
+
+[[agent_integrations.detection.pane]]
+id = "hook_waiting"
+status = "waiting"
+hook = { status = "waiting" }
+
+[[agent_integrations.detection.pane]]
+id = "hook_idle"
+status = "idle"
+hook = { status = "idle" }
+
+[[agent_integrations.detection.pane]]
+id = "hook_error"
+status = "error"
+hook = { status = "error" }
+
+[[agent_integrations.detection.pane]]
+id = "osc_title_idle"
+status = "idle"
+region = "osc_title"
+regex = '^\x{2733}'

@@ -1791,10 +1791,11 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
     let (content, status) = if !tmux_session.exists() {
         (String::new(), "stopped".to_string())
     } else {
-        let (pane, raw) = tmux_session
-            .capture_pane_with_id(args.lines)?
-            .unwrap_or_default();
-        let status = captured_status(profile, inst, &tmux_session, &raw, args.lines, &pane);
+        let captured = tmux_session.capture_pane_with_id(args.lines)?;
+        let raw = captured.as_ref().map(|(_, raw)| raw.as_str());
+        let pane = captured.as_ref().map_or("", |(pane, _)| pane);
+        let status = captured_status(profile, inst, &tmux_session, raw, args.lines, pane);
+        let raw = captured.map(|(_, raw)| raw).unwrap_or_default();
         let content = if args.strip_ansi {
             crate::tmux::utils::strip_ansi(&raw)
         } else {
@@ -1820,20 +1821,20 @@ async fn capture_session(profile: &str, args: CaptureArgs) -> Result<()> {
     Ok(())
 }
 
-/// The status shown beside a capture. A dead pane is an error whatever its last frame reads as,
-/// as in the status poll.
+/// The status shown beside a capture, the stored one when nothing decides. A dead pane is an
+/// error whatever its last frame reads as, as in the status poll.
 fn captured_status(
     profile: &str,
     inst: &Instance,
     session: &crate::tmux::Session,
-    raw: &str,
+    raw: Option<&str>,
     lines: usize,
     pane: &str,
 ) -> Status {
     let status = if let Some((status, _)) = inst.detect_pane_now(
         profile,
         session,
-        Some((raw, lines)),
+        raw.map(|raw| (raw, lines)),
         (!pane.is_empty()).then_some(pane),
     ) {
         status.unwrap_or(inst.status)
@@ -1846,7 +1847,7 @@ fn captured_status(
             Some(status) => status,
             None => session
                 .detect_status(profile, &rules_tool)
-                .unwrap_or_default(),
+                .unwrap_or(inst.status),
         }
     };
     match status {
@@ -2512,6 +2513,32 @@ mod dead_pane_tests {
         only_pane_id, require_tmux, settle_server, wait_for_pane_dead, TmuxTestSession,
     };
 
+    /// A failed capture still reads the hook, as the status poll does, and otherwise keeps the
+    /// stored status.
+    #[test]
+    #[serial_test::serial]
+    fn a_failed_capture_reads_the_hook_before_the_stored_status() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        for (hook, want) in [(Some("idle"), Status::Idle), (None, Status::Waiting)] {
+            let mut inst = Instance::new("failed capture", "/tmp/failed-capture");
+            inst.tool = "claude".into();
+            inst.source_profile = "default".into();
+            inst.status = Status::Waiting;
+            // No pane exists, so every capture fails.
+            let session = inst.tmux_session().unwrap();
+            cache.force_present(&[session.name()]);
+            if let Some(hook) = hook {
+                let dir = crate::hooks::ensure_instance_dir_path(&inst.id).unwrap();
+                std::fs::write(dir.join("status"), hook).unwrap();
+            }
+            let captured = captured_status("default", &inst, &session, None, 50, "");
+            inst.update_status_with_metadata(None, Some(session.name()));
+            crate::hooks::cleanup_hook_status_dir(&inst.id);
+            assert_eq!((inst.status, captured), (want, want), "{hook:?}");
+        }
+    }
+
     /// A dead pane is an error to the status poll and to `session capture`, whatever its last
     /// frame shows; a live one keeps the status that frame gives it.
     #[test]
@@ -2527,11 +2554,10 @@ mod dead_pane_tests {
         crate::tmux::detect::install_declared_pane_rules(vec![(
             "hookprobe".into(),
             "test.hookprobe".into(),
-            vec![crate::tmux::detect::DeclaredRule {
-                status: Status::Waiting,
-                contains: Some("proceed?".into()),
-                regex: None,
-            }],
+            toml::from_str(
+                "mode = \"native_or_pane\"\n[[pane]]\nstatus = \"waiting\"\ncontains = \"proceed?\"",
+            )
+            .unwrap(),
         )]);
         // (agent, last frame, status before, dead, want); kiro has no manifest.
         for (tool, screen, before, dead, want) in [
@@ -2594,7 +2620,7 @@ mod dead_pane_tests {
                 std::fs::write(dir.join("status"), "running").unwrap();
             }
             let raw = session.capture_pane(50).unwrap();
-            let captured = captured_status("default", &inst, &session, &raw, 50, &pane);
+            let captured = captured_status("default", &inst, &session, Some(&raw), 50, &pane);
             if tool == "hookprobe" && dead {
                 let (direct, _) = inst
                     .detect_pane_now("default", &session, Some((&raw, 50)), Some(&pane))
