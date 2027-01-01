@@ -100,10 +100,13 @@ fn fresh_recovery_preserves_new_input_and_restores_old_input_only_on_rejection()
             id.clone(),
             PendingStructuredInput::from_parts(
                 vec!["previous submission".into()],
-                "previous draft ".into(),
+                "previous draft".into(),
             ),
         );
 
+        env.view
+            .operation_retry_drafts
+            .insert(id.clone(), "old Retry draft".into());
         let mut respond = env.view.session_feed.restart_driver_for_test();
         env.view
             .restart_selected_recovery(SessionRecoveryRequest {
@@ -152,11 +155,13 @@ fn fresh_recovery_preserves_new_input_and_restores_old_input_only_on_rejection()
             .map(|prompt| prompt.text.as_str())
             .collect();
         if accepted {
+            assert!(!env.view.operation_retry_drafts.contains_key(&id));
             assert_eq!(completed, ["new submission"]);
             assert_eq!(draft.text, "new draft");
         } else {
+            assert_eq!(env.view.operation_retry_drafts[&id], "old Retry draft");
             assert_eq!(completed, ["previous submission", "new submission"]);
-            assert_eq!(draft.text, "previous draft new draft");
+            assert_eq!(draft.text, "previous draft\nnew draft");
         }
     }
 }
@@ -2190,19 +2195,22 @@ fn recovery_retry_is_blank_and_cannot_retarget_or_fall_back_to_ordinary_actions(
     publish_canonical_snapshot(&mut env, vec![row.clone()], vec![], 2);
     assert!(env.view.handle_key(key(KeyCode::Enter), None).is_none());
     assert!(
-        env.view.send_message_dialog.is_some(),
-        "stale selection retains the unsent draft"
+        env.view.send_message_dialog.is_none(),
+        "stale selection closes the old Retry dialog"
     );
     env.view.handle_key(key(KeyCode::Esc), None);
-    env.view.handle_key(key(KeyCode::Esc), None);
+    assert_eq!(
+        env.view.pending_paste.as_deref(),
+        Some("DO_NOT_REPLAY_OLD_INPUT")
+    );
     env.view
         .dispatch_context_menu_action(ContextMenuAction::RetryOperation);
-    for character in "new current input".chars() {
-        env.view.handle_key(key(KeyCode::Char(character)), None);
-    }
     assert!(matches!(
         env.view.handle_key(key(KeyCode::Enter), None),
-        Some(Action::RetryOperation(intent)) if intent.session_id == id && intent.text == "new current input"
+        Some(Action::RetryOperation(intent))
+            if intent.session_id == id
+                && intent.text == "explicit new input"
+                && intent.expected == "observation-b"
     ));
     env.view
         .dispatch_context_menu_action(ContextMenuAction::StopExisting);

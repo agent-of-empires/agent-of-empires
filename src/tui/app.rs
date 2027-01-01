@@ -2767,52 +2767,94 @@ impl App {
         });
     }
 
-    async fn drain_pending_session_actions(&mut self) -> Result<()> {
-        if let Some(OperationRetryIntent {
-            session_id: id,
-            text,
-            expected,
-        }) = self.pending_operation_retry.take()
-        {
-            let result: Result<()> = async {
-                anyhow::ensure!(
-                    self.home.operation_retry_expected(&id) == Some(expected.as_str()),
-                    "Current recovery no longer offers Retry; no input sent"
+    async fn submit_operation_retry(&mut self, intent: OperationRetryIntent) {
+        use crate::acp::client::{locate_daemon, HttpClient, HttpError};
+
+        let id = &intent.session_id;
+        let Some(instance) = self.home.get_instance(id) else {
+            let error = HttpError::SessionNotFound(id.clone());
+            self.report_operation_retry_error(intent, error);
+            return;
+        };
+        let structured = instance.is_structured();
+        if self.home.operation_retry_expected(id) != Some(intent.expected.as_str()) {
+            self.report_operation_retry_error(intent, HttpError::RecoveryRetryRefused);
+            return;
+        }
+
+        let client: Result<HttpClient> =
+            async { Ok(HttpClient::new(locate_daemon().await?)?) }.await;
+        let client = match client {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(?error, "Could not connect for operation Retry");
+                self.home.keep_operation_retry_draft(
+                    intent.session_id,
+                    intent.text,
+                    "Could not connect to the runtime.",
                 );
-                let structured = self
-                    .home
-                    .get_instance(&id)
-                    .ok_or_else(|| anyhow::anyhow!("Session no longer available"))?
-                    .is_structured();
-                let client = crate::acp::client::HttpClient::new(
-                    crate::acp::client::locate_daemon().await?,
-                )?;
-                if structured {
-                    client
-                        .prompt_with_recovery(
-                            &id,
-                            &text,
-                            None,
-                            true,
-                            crate::daemon::PromptOrigin::Tui,
-                            Some(&expected),
-                        )
-                        .await?;
-                } else {
-                    client.send_terminal_existing(&id, &text, &expected).await?;
-                }
-                Ok(())
+                return;
             }
-            .await;
-            match result {
-                Ok(()) => self.set_status("Explicit input submitted without revival"),
-                Err(error) => {
-                    self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
-                        "Operation Retry Not Confirmed",
-                        &format!("{error}\nInspect the current session before sending more input."),
-                    ));
-                }
+        };
+        let result = if structured {
+            client
+                .prompt_with_recovery(
+                    id,
+                    &intent.text,
+                    None,
+                    true,
+                    crate::daemon::PromptOrigin::Tui,
+                    Some(&intent.expected),
+                )
+                .await
+                .map(|_| ())
+        } else {
+            client
+                .send_terminal_existing(id, &intent.text, &intent.expected)
+                .await
+        };
+        match result {
+            Ok(()) => self.set_status("Explicit input submitted without revival"),
+            Err(error) => self.report_operation_retry_error(intent, error),
+        }
+    }
+
+    fn report_operation_retry_error(
+        &mut self,
+        intent: OperationRetryIntent,
+        error: crate::acp::client::HttpError,
+    ) {
+        use crate::acp::client::HttpError;
+        use crate::tui::dialogs::{InfoDialog, ScrollMode};
+
+        tracing::warn!(?error, "Operation Retry failed");
+        let (title, message) = match error {
+            HttpError::RecoveryRetryRefused => {
+                self.home.keep_operation_retry_draft(
+                    intent.session_id,
+                    intent.text,
+                    "The current recovery no longer allows Retry.",
+                );
+                return;
             }
+            HttpError::SessionNotFound(_) => (
+                "Session Unavailable",
+                "This session is no longer available. Input (read-only copy):",
+            ),
+            _ => (
+                "Operation Retry Not Confirmed",
+                "Delivery could not be confirmed. Inspect the session before sending more input.\n\nInput with unconfirmed delivery (read-only copy):",
+            ),
+        };
+        self.home.info_dialog = Some(
+            InfoDialog::sized_to_fit(title, &format!("{message}\n\n{}", intent.text))
+                .with_scroll_mode(ScrollMode::Top),
+        );
+    }
+
+    async fn drain_pending_session_actions(&mut self) -> Result<()> {
+        if let Some(intent) = self.pending_operation_retry.take() {
+            self.submit_operation_retry(intent).await;
         }
         if let Some(id) = self.pending_structured_view_open.take() {
             self.open_structured_view(&id).await?;
@@ -3026,8 +3068,16 @@ impl App {
             return;
         }
         match self.home.structured_preview.as_ref() {
-            Some(view) if view.session_id() == sid && !view.can_submit_prompt_intent() => {}
             Some(view) if view.session_id() == sid => {
+                if !view.can_submit_prompt_intent()
+                    && self
+                        .home
+                        .pending_paste_for_structured_view
+                        .get(sid)
+                        .is_some_and(|pending| !pending.has_draft())
+                {
+                    return;
+                }
                 if let Some(sid) = self.structured_paste_drain.take() {
                     self.drain_pending_paste_for_structured_view(&sid).await;
                 }
@@ -3042,30 +3092,37 @@ impl App {
             self.structured_paste_drain = Some(session_id.to_owned());
             return;
         }
-        let Some(pending) = self
-            .home
-            .pending_paste_for_structured_view
-            .remove(session_id)
-        else {
-            return;
-        };
-        if self
-            .home
-            .structured_preview
-            .as_ref()
-            .is_none_or(|view| view.session_id() != session_id)
-        {
-            self.home
-                .pending_paste_for_structured_view
-                .insert(session_id.to_owned(), pending);
-            return;
-        }
-        let (mut unsent, mut draft) = pending.into_parts();
-        let view = self
+        let Some(view) = self
             .home
             .structured_preview
             .as_mut()
-            .expect("checked above");
+            .filter(|view| view.session_id() == session_id)
+        else {
+            return;
+        };
+        let pending_inputs = &mut self.home.pending_paste_for_structured_view;
+        if !view.can_submit_prompt_intent() {
+            let Some(pending) = pending_inputs.get_mut(session_id) else {
+                return;
+            };
+            let draft = pending.take_draft();
+            if pending.has_completed() {
+                self.structured_paste_drain = Some(session_id.to_owned());
+            } else {
+                pending_inputs.remove(session_id);
+            }
+            // Readiness gates replay, not visibility of the unsent draft.
+            if !draft.text.is_empty() {
+                let mut held = view.take_held_draft();
+                held.append(draft, "\n");
+                view.paste_draft(held).await;
+            }
+            return;
+        }
+        let Some(pending) = pending_inputs.remove(session_id) else {
+            return;
+        };
+        let (mut unsent, mut draft) = pending.into_parts();
 
         // A restored submit owns its original Enter. The later draft waits for replay.
         if view.last_submit_rejected() {
@@ -4428,6 +4485,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn operation_retry_preserves_refused_input_but_does_not_restore_uncertain_delivery() {
+        use crate::acp::client::HttpError;
+
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let intent = |text: &str| OperationRetryIntent {
+            session_id: id.clone(),
+            text: text.into(),
+            expected: "exact-target".into(),
+        };
+        app.report_operation_retry_error(intent("unsent"), HttpError::RecoveryRetryRefused);
+        assert!(app.home.pending_paste.is_none());
+        assert!(app.home.send_message_dialog.is_none());
+        assert_eq!(
+            app.home.operation_retry_drafts.remove(&id).as_deref(),
+            Some("unsent"),
+        );
+
+        app.report_operation_retry_error(intent("maybe sent"), HttpError::Transport);
+        assert!(!app.home.operation_retry_drafts.contains_key(&id));
+        assert!(app.home.send_message_dialog.is_none());
+        let message = app.home.info_dialog.as_ref().unwrap().message();
+        assert!(message.contains("unconfirmed delivery (read-only copy)"));
+        assert!(message.ends_with("maybe sent"));
+
+        app.report_operation_retry_error(
+            intent("session disappeared"),
+            HttpError::SessionNotFound("private-session-id".into()),
+        );
+        let message = app.home.info_dialog.as_ref().unwrap().message();
+        assert!(message.starts_with("This session is no longer available."));
+        assert!(!message.contains("private-session-id"));
+    }
+
     /// Paste or dictation typed while a mount was connecting must reach the
     /// composer once that mount hands the screen over.
     #[tokio::test]
@@ -4463,6 +4555,56 @@ mod tests {
             "the buffered paste reaches the view Enter opened"
         );
         assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fresh_settlement_shows_new_draft_before_prompt_channel_is_ready() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
+        app.home.fresh_restart_in_flight.insert(
+            id.clone(),
+            (
+                receipt_rx,
+                Some(PendingStructuredInput::from_parts(
+                    Vec::new(),
+                    "old draft".into(),
+                )),
+            ),
+        );
+        let (mount_tx, mount_rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), mount_rx));
+        app.open_structured_view(&id).await.unwrap();
+        app.route_pasted_text("new submission").await;
+        assert!(app.hold_key_for_pending_structured_view(&KeyEvent::from(KeyCode::Enter)));
+        app.route_pasted_text("new draft").await;
+        assert!(mount_tx
+            .send(Ok(EmbeddedView::offline_for_test(&id)))
+            .is_ok());
+        assert!(app.poll_structured_mount());
+        app.drain_structured_paste().await;
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .unwrap()
+                .composer_text(),
+            ""
+        );
+
+        drop(receipt_tx);
+        app.home.apply_restart_results();
+        app.drain_structured_paste().await;
+
+        let view = app.home.structured_preview.as_ref().unwrap();
+        assert!(!view.can_submit_prompt_intent());
+        assert_eq!(view.composer_text(), "new draft");
+        assert!(view.submitted_prompts().is_empty());
+        assert_eq!(
+            app.home.pending_paste_for_structured_view[&id].text(),
+            "new submission",
+        );
     }
 
     #[tokio::test]

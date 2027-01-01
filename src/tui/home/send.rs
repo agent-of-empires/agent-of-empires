@@ -90,6 +90,21 @@ fn deliver_to_live_pane(
 }
 
 impl HomeView {
+    pub(in crate::tui) fn keep_operation_retry_draft(
+        &mut self,
+        id: String,
+        text: String,
+        reason: &str,
+    ) {
+        self.operation_retry_drafts.insert(id, text);
+        self.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
+            "Operation Retry Not Sent",
+            &format!(
+                "{reason}\nReopen Retry from the current diagnostic to review your unsent draft."
+            ),
+        ));
+    }
+
     pub(in crate::tui) fn operation_retry_expected(&self, id: &str) -> Option<&str> {
         if !self.session_feed.current_observation_applied() || !self.session_feed.can_submit(id) {
             return None;

@@ -3412,22 +3412,19 @@ impl HomeView {
                     self.pending_send_target = live_send::LiveSendTarget::Agent;
                 }
                 DialogResult::Submit(message) => {
-                    if let Some(MessageIntent::RetryExisting { id, expected }) =
-                        self.pending_message.as_ref()
-                    {
-                        if self.operation_retry_expected(id) != Some(expected.as_str()) {
-                            self.info_dialog = Some(InfoDialog::new(
-                                "Recovery Selection Changed",
-                                "Reopen Retry from the current diagnostic. This draft was not sent.",
-                            ));
-                            return None;
-                        }
-                    }
                     self.send_message_dialog = None;
                     if let Some(intent) = self.pending_message.take() {
                         return Some(match intent {
                             MessageIntent::Send(id) => Action::SendMessage(id, message),
                             MessageIntent::RetryExisting { id, expected } => {
+                                if self.operation_retry_expected(&id) != Some(expected.as_str()) {
+                                    self.keep_operation_retry_draft(
+                                        id,
+                                        message,
+                                        "The recovery selection changed.",
+                                    );
+                                    return None;
+                                }
                                 Action::RetryOperation(crate::tui::app::OperationRetryIntent {
                                     session_id: id,
                                     text: message,
@@ -8686,11 +8683,12 @@ impl HomeView {
         let Some(inst) = self.get_instance(id) else {
             return;
         };
-        let dialog = crate::tui::dialogs::SendMessageDialog::new(&inst.title);
-        self.pending_message = Some(MessageIntent::RetryExisting {
-            id: id.to_owned(),
-            expected,
-        });
+        let mut dialog = crate::tui::dialogs::SendMessageDialog::new(&inst.title);
+        let id = id.to_owned();
+        if let Some(draft) = self.operation_retry_drafts.remove(&id) {
+            dialog.handle_paste(&draft);
+        }
+        self.pending_message = Some(MessageIntent::RetryExisting { id, expected });
         self.pending_send_target = live_send::LiveSendTarget::Agent;
         self.send_message_dialog = Some(dialog);
     }

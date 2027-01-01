@@ -29,8 +29,10 @@ fn restart_request_with_terminal_size(
     mut body: crate::daemon::RestartSessionBody,
     get_size: impl FnOnce() -> Option<(u16, u16)>,
 ) -> crate::daemon::RestartSessionBody {
-    // Structured recovery rejects terminal geometry as a launch-setting override.
-    if !(structured && body.recovery.is_some()) {
+    // Structured recovery rejects launch-setting overrides.
+    if structured && body.recovery.is_some() {
+        body.unsnooze = false;
+    } else {
         body.size = get_size().and_then(|(cols, rows)| {
             Some(crate::daemon::TerminalSize {
                 cols: std::num::NonZeroU16::new(cols)?,
@@ -1235,7 +1237,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn recovery_request_omits_terminal_size_only_for_structured_sessions() {
+    fn structured_recovery_omits_size_and_unsnooze() {
         use crate::session::{SessionRecoveryAction, SessionRecoveryRequest};
 
         for structured in [false, true] {
@@ -1248,6 +1250,7 @@ mod tests {
                             action,
                             expected: "qualified-exact-selection".into(),
                         }),
+                        unsnooze: true,
                         ..Default::default()
                     },
                     || {
@@ -1279,23 +1282,24 @@ mod tests {
                         "{field} must not override recovery"
                     );
                 }
-                for field in [
-                    "unsnooze",
-                    "skip_on_launch",
-                    "bound_hooks",
-                    "discard_sandbox_container",
-                ] {
+                assert_eq!(request["unsnooze"], !structured);
+                for field in ["skip_on_launch", "bound_hooks", "discard_sandbox_container"] {
                     assert_eq!(request[field], false, "{field} must not override recovery");
                 }
             }
 
             let body = restart_request_with_terminal_size(
                 structured,
-                crate::daemon::RestartSessionBody::default(),
+                crate::daemon::RestartSessionBody {
+                    unsnooze: true,
+                    ..Default::default()
+                },
                 || Some((132, 43)),
             );
+            let request = serde_json::to_value(body).unwrap();
+            assert_eq!(request["unsnooze"], true);
             assert_eq!(
-                serde_json::to_value(body).unwrap()["size"],
+                request["size"],
                 serde_json::json!({"cols": 132, "rows": 43}),
                 "ordinary restarts retain terminal size even for structured sessions"
             );

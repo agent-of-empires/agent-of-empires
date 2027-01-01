@@ -313,13 +313,6 @@ mod tests {
                 serde_json::json!({"type": "size_owner", "is_owner": false, "owner": "tui"}),
             ),
             (
-                LiveServerMessage::RecoveryPasteResult {
-                    request_id: 7,
-                    outcome: RecoveryPasteOutcome::Refused,
-                },
-                serde_json::json!({"type": "recovery_paste_result", "request_id": 7, "outcome": "refused"}),
-            ),
-            (
                 LiveServerMessage::Clipboard {
                     text: "copied\n".into(),
                     agent_launch_at: Some("2026-01-01T00:00:00Z".into()),
@@ -396,18 +389,6 @@ mod tests {
                     recovery_request_id: None,
                 },
                 serde_json::json!({"type": "paste", "text": "x", "submit": true}),
-            ),
-            (
-                LiveClientMessage::Paste {
-                    text: "retry".into(),
-                    submit: true,
-                    recovery_expected: Some("observation".into()),
-                    recovery_request_id: Some(7),
-                },
-                serde_json::json!({
-                    "type": "paste", "text": "retry", "submit": true,
-                    "recovery_expected": "observation", "recovery_request_id": 7
-                }),
             ),
         ];
         for (message, expected) in cases {

@@ -667,10 +667,12 @@ struct TerminalRecoverySample {
 }
 
 impl TerminalRecoverySample {
-    fn matches(&self, row: &Instance, mutations: bool) -> bool {
-        self.mutations == mutations
-            && self.completed_at.elapsed() < TERMINAL_RECOVERY_SAMPLE_TTL
-            && self.snapshot.matches(row)
+    fn matches_row(&self, row: &Instance, mutations: bool) -> bool {
+        self.mutations == mutations && self.snapshot.matches(row)
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.completed_at.elapsed() < TERMINAL_RECOVERY_SAMPLE_TTL
     }
 }
 
@@ -5111,6 +5113,9 @@ impl SessionService {
         };
         let row_ids: HashSet<_> = rows.iter().map(|row| row.id.as_str()).collect();
         sweep.samples.retain(|id, _| row_ids.contains(id.as_str()));
+        // A completion can wake this pass. Continue the sweep without refreshing expired
+        // samples for unchanged rows, or a long sweep could keep waking itself indefinitely.
+        let continuing = !sweep.probes.is_empty();
         let start = sweep.next;
         let mut pending = rows
             .iter()
@@ -5127,20 +5132,21 @@ impl SessionService {
                     break;
                 };
                 if sweep.in_flight.contains(&row.id)
-                    || sweep
-                        .samples
-                        .get(&row.id)
-                        .is_some_and(|sample| sample.matches(row, mutations))
+                    || sweep.samples.get(&row.id).is_some_and(|sample| {
+                        (continuing || sample.is_fresh()) && sample.matches_row(row, mutations)
+                    })
                 {
                     continue;
                 }
 
                 sweep.next = index + 1;
                 sweep.in_flight.insert(row.id.clone());
+                let id = row.id.clone();
                 let row = row.clone();
                 let permits = Arc::clone(&self.recovery_probes);
-                sweep.probes.push(Box::pin(async move {
-                    let id = row.id.clone();
+                let state = self.native_state.get().cloned();
+                let (ready, result) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
                     let sample =
                         Self::probe_recovery(permits, row, None, Default::default(), mutations)
                             .await
@@ -5149,6 +5155,23 @@ impl SessionService {
                                 mutations,
                                 completed_at,
                             });
+                    let successful = sample.is_ok();
+                    // Make the result available before waking a publication. The task runs
+                    // independently of the sweep, including after its collector times out.
+                    if ready.send(sample).is_ok()
+                        && successful
+                        && tokio::time::Instant::now() >= deadline
+                    {
+                        if let Some(state) = state.and_then(|state| state.upgrade()) {
+                            state.runtime.request_publish();
+                        }
+                    }
+                });
+                sweep.probes.push(Box::pin(async move {
+                    let sample = result
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|sample| sample);
                     (id, sample)
                 }));
             }
@@ -5168,8 +5191,7 @@ impl SessionService {
             .iter()
             .filter_map(|row| {
                 let sample = sweep.samples.get(&row.id)?;
-                sample
-                    .matches(row, mutations)
+                (sample.is_fresh() && sample.matches_row(row, mutations))
                     .then(|| (row.id.clone(), sample.snapshot.clone()))
             })
             .collect())
@@ -7470,6 +7492,51 @@ fn prepend_instructions(instructions: Option<&str>, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_probe_completion_publishes_recovery_after_the_budget() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("exited recovery", home.path().to_str().unwrap());
+        row.source_profile = "test".into();
+        row.status = crate::session::Status::Stopped;
+        row.agent_pane.state = crate::session::PanePresence::Dead;
+        let _storage = crate::session::Storage::new_unwatched("test").unwrap();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let permits = state
+            .session_service
+            .recovery_probes
+            .acquire_many(RECOVERY_PROBE_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        let initial = state.runtime.publish(&state).await.unwrap();
+        assert!(initial.value.contents.sessions[0].recovery.is_none());
+
+        // No mutation or direct runtime read follows the timeout. Releasing the
+        // probe must wake the publisher before its unchanged-input safety tick.
+        let mut snapshots = state.runtime.subscribe_snapshots();
+        let publisher = tokio::spawn(super::super::runtime::publish_loop(state.clone()));
+        drop(permits);
+        let published = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            snapshots.changed().await.unwrap();
+            snapshots.borrow().clone().unwrap()
+        })
+        .await;
+        state.shutdown.cancel();
+        publisher.await.unwrap();
+
+        let published = published.expect("completed probe did not wake the publisher");
+        let recovery = published.value.contents.sessions[0]
+            .recovery
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            recovery.reason,
+            crate::session::SessionRecoveryReason::RuntimeExited
+        );
+        assert!(recovery.actions.fresh);
+    }
+
     fn save_agent_record(
         id: &str,
         agent: &str,

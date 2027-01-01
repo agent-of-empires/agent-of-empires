@@ -24,14 +24,16 @@ impl HomeView {
                             {
                                 // Keep both Enter boundaries; neither draft was submitted.
                                 previous.completed.append(&mut current.completed);
-                                previous.draft.append(current.draft, "");
+                                previous.draft.append(current.draft, "\n");
                             }
                             self.pending_paste_for_structured_view
                                 .insert(id.clone(), previous);
                         }
                     }
                     // A lost reply may have committed Fresh. Discard only pre-Fresh input.
-                    _ => {}
+                    _ => {
+                        self.operation_retry_drafts.remove(id);
+                    }
                 }
                 false
             });

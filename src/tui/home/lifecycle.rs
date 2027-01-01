@@ -220,6 +220,7 @@ impl HomeView {
             agent_question_dialog: None,
             pending_permission_response: None,
             pending_message: None,
+            operation_retry_drafts: Default::default(),
             pending_send_target: live_send::LiveSendTarget::Agent,
             pending_live_send_target: live_send::LiveSendTarget::Agent,
             pending_native_attachment: None,

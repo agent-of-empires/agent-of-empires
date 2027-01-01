@@ -295,6 +295,18 @@ impl PendingStructuredInput {
         }
     }
 
+    pub(super) fn has_draft(&self) -> bool {
+        !self.draft.text.is_empty()
+    }
+
+    pub(super) fn take_draft(&mut self) -> PromptDraft {
+        std::mem::take(&mut self.draft)
+    }
+
+    pub(super) fn has_completed(&self) -> bool {
+        !self.completed.is_empty()
+    }
+
     pub(super) fn into_parts(self) -> (Vec<PromptDraft>, PromptDraft) {
         (self.completed, self.draft)
     }
@@ -506,6 +518,7 @@ pub struct HomeView {
     pub(super) agent_question_dialog: Option<super::dialogs::AgentQuestionDialog>,
     pub(super) pending_permission_response: Option<PermissionResponseTarget>,
     pub(super) pending_message: Option<MessageIntent>,
+    pub(super) operation_retry_drafts: HashMap<String, String>,
     pub(super) pending_send_target: live_send::LiveSendTarget,
     pub(super) pending_live_send_target: live_send::LiveSendTarget,
     pending_native_attachment: Option<panes::PendingNativeAttachment>,
