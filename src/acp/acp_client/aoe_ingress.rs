@@ -3,8 +3,9 @@
 
 use super::session_identity::IngressUpdate;
 use crate::acp::aoe_meta::lease::{derived_op, LeaseNamespace, LeaseTable, LeaseTableFull};
-use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
+use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder, OrderSnapshot};
 use crate::acp::aoe_meta::{self, Envelope, Handled, Primitive};
+use crate::acp::control_protocol::LeaseObservation;
 use crate::acp::state::{Event, IntegrationLostReason};
 use agent_client_protocol::v1::schema::{Meta, SessionUpdate};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -25,6 +26,11 @@ struct Frame {
     /// The last turn a report on this frame may count for, taken on arrival too.
     turn: u64,
     envelope: Option<Envelope>,
+}
+
+enum OrderedFrame {
+    Update(Box<Frame>),
+    RecoveredLease(LeaseObservation),
 }
 
 /// An admitted envelope and which of its derived ids were already open.
@@ -107,7 +113,7 @@ pub(super) struct AoeIngress {
     /// A `session/load` is replaying stored history, which holds no lease.
     loading_history: AtomicBool,
     arrival_turn: AtomicU64,
-    order: Mutex<ArrivalOrder<Frame>>,
+    order: Mutex<ArrivalOrder<OrderedFrame>>,
     /// Orders lifecycle events with the lapse that closes them, so a stale
     /// `Finished` cannot land after the `Started` of a renewal.
     pub(super) lifecycle_gate: tokio::sync::Mutex<()>,
@@ -132,6 +138,20 @@ impl AoeIngress {
         let finished = finish_events(self.leases.clear());
         *self.order.lock().expect("aoe ordering mutex poisoned") = ArrivalOrder::default();
         finished
+    }
+
+    pub(super) fn restore_wakeup_state(
+        &self,
+        ids: Vec<String>,
+        order: Option<OrderSnapshot<LeaseObservation>>,
+    ) {
+        self.leases.restore_wakeup_only(ids);
+        if let Some(order) = order {
+            self.order
+                .lock()
+                .expect("aoe ordering mutex poisoned")
+                .restore(order, OrderedFrame::RecoveredLease);
+        }
     }
 
     /// Whether this connection's agent sent a valid hello.
@@ -284,7 +304,7 @@ impl AoeIngress {
                     .is_some_and(|envelope| envelope.ephemeral == Some(true)),
             }]);
         }
-        let released = order.arrive(arrival, frame);
+        let released = order.arrive(arrival, OrderedFrame::Update(Box::new(frame)));
         drop(order);
         let Ok(released) = released else {
             return self.lose(IntegrationLostReason::HoldOverflow);
@@ -292,10 +312,18 @@ impl AoeIngress {
         self.deliver(released, now_ms)
     }
 
-    fn deliver(&self, released: Vec<Frame>, now_ms: i64) -> Ingested {
+    fn deliver(&self, released: Vec<OrderedFrame>, now_ms: i64) -> Ingested {
         let proxied = self.proxied.load(Ordering::Relaxed);
         let mut deliver = Vec::with_capacity(released.len());
-        for frame in released {
+        for item in released {
+            let frame = match item {
+                OrderedFrame::Update(frame) => *frame,
+                OrderedFrame::RecoveredLease(observation) => {
+                    self.leases
+                        .classify_untaken(&observation.lease, observation.wakeup, now_ms);
+                    continue;
+                }
+            };
             let ephemeral = frame.envelope.as_ref().and_then(|e| e.ephemeral) == Some(true);
             let mut lifecycle = None;
             let mut envelope = frame.envelope;
@@ -501,7 +529,7 @@ mod tests {
             let mut notification = frame(key, aoe.clone());
             notification.routed_to_root = true;
             i.deliver(
-                vec![Frame {
+                vec![OrderedFrame::Update(Box::new(Frame {
                     notification,
                     local_prompt_signals: false,
                     admit_leases: false,
@@ -511,7 +539,7 @@ mod tests {
                     epoch: 0,
                     turn: 0,
                     envelope: aoe_meta::from_update_value(&json!({"_meta":{"aoe":aoe}})).unwrap(),
-                }],
+                }))],
                 100,
             );
         }

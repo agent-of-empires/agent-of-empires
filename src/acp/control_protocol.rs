@@ -230,6 +230,12 @@ pub struct NativeAutonomousStamp {
     pub phase: NativeAutonomousPhase,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseObservation {
+    pub(crate) lease: crate::acp::aoe_meta::LeaseOp,
+    pub(crate) wakeup: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeNotifyEvidence {
@@ -539,9 +545,11 @@ pub enum ControlBody {
         /// frames to a daemon that adopts it. Absent from an older runner.
         #[serde(default)]
         turn_signals_kept: bool,
-        /// The conversation's wakeup-only lease ids, as the runner relayed them.
+        /// Wakeup-only marks and ordering state at the runner's delivery boundary.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         wakeup_leases: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wakeup_lease_order: Option<crate::acp::aoe_meta::ordering::OrderSnapshot<LeaseObservation>>,
     },
     /// Adapter frames the runner shed from a full queue. They stay numbered by
     /// the proxy, so the daemon counts them in the position they held.

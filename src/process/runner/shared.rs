@@ -6,6 +6,7 @@ use super::jsonrpc::{
 };
 use crate::acp::aoe_meta;
 use crate::acp::aoe_meta::lease::{LeaseNamespace, LeaseTable, MAX_RECOVERY_ID_BYTES};
+use crate::acp::aoe_meta::ordering::{order_key, ArrivalOrder, OrderKey};
 use crate::acp::control_protocol::{
     self, AgentErrorOrigin, ControlBody, HandshakeFailure, HandshakeFailureOrigin,
     NativeChannelAvailability, NativeChannelLossCause, NativeChannelLostMarker,
@@ -381,6 +382,7 @@ fn stamp_received_at(params: &mut serde_json::Value) {
 const MAX_KEPT_TURN_SIGNALS: usize = 8;
 
 struct TurnSignals {
+    key: Option<OrderKey>,
     window_id: crate::acp::protocol::AcpPromptWindowId,
     turn_error: bool,
     rate_limit: Option<(String, bool)>,
@@ -479,6 +481,7 @@ impl TurnSignals {
         .ok()?
         .into();
         Some(Self {
+            key: aoe["key"].as_str().map(order_key),
             window_id,
             turn_error,
             rate_limit,
@@ -592,6 +595,7 @@ impl NativeSessionCache {
                 adapter_frames: 0,
                 turn_signals_kept: false,
                 wakeup_leases: Vec::new(),
+                wakeup_lease_order: None,
             },
             outcome => ControlBody::EstablishmentFailed {
                 receipt: Arc::clone(&self.receipt),
@@ -650,6 +654,42 @@ pub(super) struct QueuedControl {
     /// unanchored `session/update`, the shed count for a marker.
     pub(super) adapter_frames: u64,
     turn_signals: Option<TurnSignals>,
+    lease_arrival: Option<LeaseArrival>,
+}
+
+struct LeaseArrival {
+    session: OrderKey,
+    source: Option<crate::acp::state::NativePhysicalSource>,
+    key: OrderKey,
+    anchor: Option<u64>,
+    observation: Option<control_protocol::LeaseObservation>,
+}
+
+impl LeaseArrival {
+    fn from_update(
+        params: &serde_json::Value,
+        source: Option<crate::acp::state::NativePhysicalSource>,
+        live: bool,
+    ) -> Option<Self> {
+        let session = params
+            .get("sessionId")
+            .or_else(|| params.get(0))?
+            .as_str()?;
+        let envelope = aoe_meta::from_update_value(aoe_meta::session_update_of(params)?).ok()??;
+        Some(Self {
+            session: order_key(session),
+            source,
+            key: order_key(&envelope.key),
+            anchor: envelope.after_adapter_sequence,
+            observation: envelope
+                .lease
+                .filter(|lease| live && lease.id.len() <= MAX_RECOVERY_ID_BYTES)
+                .map(|lease| control_protocol::LeaseObservation {
+                    lease,
+                    wakeup: envelope.wakeup.is_some(),
+                }),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -670,6 +710,8 @@ pub(super) struct ControlChannel {
     /// The explicit leases of the named conversation, kept for the wakeup-only
     /// marks a reattaching daemon needs.
     leases: (String, LeaseTable),
+    lease_order: ArrivalOrder<Option<control_protocol::LeaseObservation>>,
+    lease_source: Option<crate::acp::state::NativePhysicalSource>,
     /// Updates and shed counts already written to the current attachment.
     attachment_adapter_frames: u64,
     prompt_head: Option<control_protocol::NativePromptHead>,
@@ -695,33 +737,33 @@ const MAX_SHED_MARKER_BYTES: usize =
     4 + br#"{"kind":"adapter_frames_shed","count":18446744073709551615}"#.len();
 
 impl ControlChannel {
-    /// Follows the explicit lease of a live update as the daemon does.
-    fn observe_lease(&self, params: &serde_json::Value) {
-        // The daemon takes no lease from a child session's own frames.
-        let session = params.get("sessionId").or_else(|| params.get(0));
-        if session.and_then(serde_json::Value::as_str) != Some(self.leases.0.as_str()) {
-            return;
-        }
-        let Some(update) = aoe_meta::session_update_of(params)
-            .filter(|update| update.pointer("/_meta/aoe/lease").is_some())
-        else {
-            return;
+    fn observe_lease(&mut self, arrival: Option<LeaseArrival>, adapter_frames: u64, now_ms: i64) {
+        let released = if let Some(arrival) = arrival
+            .filter(|a| a.source == self.lease_source && a.session == order_key(&self.leases.0))
+        {
+            match self.lease_order.arrive_keyed(
+                Some(arrival.key),
+                arrival.anchor,
+                arrival.observation,
+            ) {
+                Ok(released) => released,
+                // The daemon loses primitive integration at the same hold limit.
+                Err(_) => {
+                    self.lease_order.session_reset();
+                    self.leases.1.clear();
+                    return;
+                }
+            }
+        } else {
+            self.lease_order.skip_frames(adapter_frames)
         };
-        let Ok(Some(envelope)) = aoe_meta::from_update_value(update) else {
-            return;
-        };
-        let Some(lease) = envelope.lease else {
-            return;
-        };
-        if lease.id.len() > MAX_RECOVERY_ID_BYTES {
-            return;
-        }
-        let ops = [(LeaseNamespace::Explicit, lease)];
-        let now_ms = crate::time::Timestamp::now().as_millis();
-        if let Ok(was_open) = self.leases.1.apply_all(&ops, now_ms) {
-            self.leases
-                .1
-                .classify(&ops[0].1, envelope.wakeup.is_some(), was_open[0]);
+        for observation in released.into_iter().flatten() {
+            let ops = [(LeaseNamespace::Explicit, observation.lease)];
+            if let Ok(was_open) = self.leases.1.apply_all(&ops, now_ms) {
+                self.leases
+                    .1
+                    .classify(&ops[0].1, observation.wakeup, was_open[0]);
+            }
         }
     }
 
@@ -773,6 +815,7 @@ impl ControlChannel {
                 adapter_frames,
                 turn_signals_kept,
                 wakeup_leases,
+                wakeup_lease_order,
                 ..
             } => {
                 let baseline = self.unreplayed_adapter_frames();
@@ -781,13 +824,26 @@ impl ControlChannel {
                 *adapter_frames = baseline;
                 *turn_signals_kept = kept;
                 let (session, leases) = &mut self.leases;
-                if session != acp_session_id {
+                let source = crate::acp::state::NativePhysicalSource::from_receipt(receipt);
+                if session != acp_session_id || self.lease_source != source {
                     leases.clear();
+                    self.lease_order.session_reset();
                     session.clone_from(acp_session_id);
+                    self.lease_source = source;
                 }
-                let marks = leases.wakeup_only_ids();
-                let stale = *wakeup_leases != marks;
+                let mut marks = leases.wakeup_only_ids();
+                marks.sort_unstable();
+                let mut order = self.lease_order.snapshot(Clone::clone);
+                // These synthetic turn signals must be delivered again.
+                order.seen.retain(|key| {
+                    !self
+                        .kept_turn_signals
+                        .iter()
+                        .any(|entry| entry.signals.key.as_ref() == Some(key))
+                });
+                let stale = *wakeup_leases != marks || wakeup_lease_order.as_ref() != Some(&order);
                 *wakeup_leases = marks;
+                *wakeup_lease_order = Some(order);
                 (receipt, delivery, changed || stale)
             }
             ControlBody::EstablishmentFailed {
@@ -925,6 +981,7 @@ impl ControlChannel {
                 replay: None,
                 adapter_frames,
                 turn_signals: None,
+                lease_arrival: None,
             });
         }
     }
@@ -1082,6 +1139,7 @@ impl ControlChannel {
                     wire,
                     adapter_frames: count,
                     turn_signals: None,
+                    lease_arrival: None,
                 },
             );
             return;
@@ -1141,6 +1199,7 @@ impl ControlChannel {
             replay,
             adapter_frames,
             turn_signals: None,
+            lease_arrival: None,
         });
     }
 
@@ -1939,10 +1998,6 @@ impl RunnerShared {
                             None
                         }
                     });
-                // Replayed history grants no lease.
-                if replay.is_none() && method == "session/update" {
-                    channel.observe_lease(&params);
-                }
                 replay
             };
             let kind = if control_protocol::NativeAutonomousPhase::from_method(&method).is_some() {
@@ -2338,6 +2393,17 @@ impl RunnerShared {
         ) {
             self.control.lock().await.refresh_handshake_accounting(body);
         }
+        let mut lease_arrival = match &*body {
+            ControlBody::Notify {
+                method,
+                params,
+                replay,
+                evidence,
+            } if method == "session/update" => {
+                LeaseArrival::from_update(params, evidence.physical_source, replay.is_none())
+            }
+            _ => None,
+        };
         let mut turn_signals = match &*body {
             ControlBody::Notify {
                 method,
@@ -2490,8 +2556,11 @@ impl RunnerShared {
                     );
                     if kind == QueuedKind::TurnSignal {
                         channel.queued_bytes += turn_bytes;
-                        channel.queue.back_mut().expect("just queued").turn_signals =
-                            turn_signals.take();
+                    }
+                    let queued = channel.queue.back_mut().expect("just queued");
+                    queued.lease_arrival = lease_arrival.take();
+                    if kind == QueuedKind::TurnSignal {
+                        queued.turn_signals = turn_signals.take();
                     }
                     if let Some((snapshot, bytes)) = retained.as_ref().filter(|_| retain) {
                         channel.autonomous = Some(Arc::clone(snapshot));
@@ -2682,6 +2751,7 @@ impl RunnerShared {
                     replay: None,
                     adapter_frames: 0,
                     turn_signals: None,
+                    lease_arrival: None,
                 });
             }
             // Management replies retain their routing priority. Buffered native
@@ -2750,6 +2820,13 @@ impl RunnerShared {
                 }
                 let written = channel.remove_at(index);
                 channel.attachment_adapter_frames += written.adapter_frames;
+                if written.kind != QueuedKind::TurnReplay {
+                    channel.observe_lease(
+                        written.lease_arrival,
+                        written.adapter_frames,
+                        crate::time::Timestamp::now().as_millis(),
+                    );
+                }
                 if let Some(signals) = written.turn_signals {
                     channel.keep_turn_signal(signals, written.adapter_frames);
                 }
@@ -5399,6 +5476,7 @@ mod tests {
             adapter_frames: 0,
             turn_signals_kept: false,
             wakeup_leases: Vec::new(),
+            wakeup_lease_order: None,
         }
     }
 
@@ -6204,24 +6282,29 @@ mod tests {
             let mut channel = ControlChannel::default();
             channel.leases.0 = "root".into();
             let now_ms = crate::time::Timestamp::now().as_millis();
-            channel.observe_lease(&serde_json::json!({
-                "sessionId": "root",
-                "update": {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": ""},
-                    "_meta": {"aoe": {
-                        "v": 4,
-                        "key": "recovery",
-                        "wakeup": {"at": "2030-01-01T00:00:00Z"},
-                        "lease": {
-                            "id": id,
-                            "kind": "task",
-                            "op": "acquire",
-                            "ttl_ms": 60000
-                        }
-                    }}
-                }
-            }));
+            let arrival = LeaseArrival::from_update(
+                &serde_json::json!({
+                    "sessionId": "root",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": ""},
+                        "_meta": {"aoe": {
+                            "v": 4,
+                            "key": "recovery",
+                            "wakeup": {"at": "2030-01-01T00:00:00Z"},
+                            "lease": {
+                                "id": id,
+                                "kind": "task",
+                                "op": "acquire",
+                                "ttl_ms": 60000
+                            }
+                        }}
+                    }
+                }),
+                None,
+                true,
+            );
+            channel.observe_lease(arrival, 1, now_ms);
             assert_eq!(channel.leases.1.working(now_ms), retained);
             assert!(!channel.leases.1.working_besides_wakeups(now_ms));
             assert_eq!(
@@ -6248,7 +6331,10 @@ mod tests {
                 .deliver_line(line.to_string().as_bytes(), &stdin)
                 .await;
         }
-        let marks = shared.control.lock().await.leases.1.wakeup_only_ids();
-        assert_eq!(marks, ["root"]);
+        let mut channel = shared.control.lock().await;
+        while let Some(queued) = channel.queue.pop_front() {
+            channel.observe_lease(queued.lease_arrival, queued.adapter_frames, 0);
+        }
+        assert_eq!(channel.leases.1.wakeup_only_ids(), ["root"]);
     }
 }

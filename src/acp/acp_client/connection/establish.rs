@@ -476,8 +476,10 @@ impl Session {
                 .unwrap_or_else(|_| Err(acp_internal_error("runner resume timed out".into()))),
             None => control.resume_session().await,
         }
-        .map(|(id, wakeup_leases)| {
-            self.shared.aoe.leases.restore_wakeup_only(wakeup_leases);
+        .map(|(id, wakeup_leases, wakeup_lease_order)| {
+            self.shared
+                .aoe
+                .restore_wakeup_state(wakeup_leases, wakeup_lease_order);
             SessionId::from(id)
         });
         if let Ok(id) = &result {

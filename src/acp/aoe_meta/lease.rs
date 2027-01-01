@@ -1,6 +1,7 @@
 //! Expiring leases: a dead proxy's holds drain on their own.
 
 use super::{LeaseKind, LeaseOp, LeaseVerb, RunState};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -31,8 +32,6 @@ type Key = (LeaseNamespace, String);
 struct HeldLease {
     kind: LeaseKind,
     deadline: i64,
-    /// Overlong IDs keep their classification only while held.
-    wakeup_only: bool,
 }
 
 /// Time is injected as epoch milliseconds so expiry is testable.
@@ -46,7 +45,56 @@ pub struct LeaseTable {
     untaken_work: Mutex<UntakenWork>,
     /// Explicit leases that cover only a pending wakeup. Kept past expiry, so a
     /// late renewal is not taken for work. Always locked after `held`.
-    wakeup_only: Mutex<HashSet<String>>,
+    wakeup_only: Mutex<WakeupMarks>,
+}
+
+#[derive(Debug, Default)]
+struct WakeupMarks {
+    short: HashSet<String>,
+    /// A separate MAX_LEASES cap costs at most 8 KiB of digests, excluding table
+    /// overhead, and cannot displace marks eligible for runner handoff.
+    long: HashSet<[u8; 32]>,
+}
+
+impl WakeupMarks {
+    fn digest(id: &str) -> [u8; 32] {
+        Sha256::digest(id.as_bytes()).into()
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        if id.len() <= MAX_RECOVERY_ID_BYTES {
+            self.short.contains(id)
+        } else {
+            !self.long.is_empty() && self.long.contains(&Self::digest(id))
+        }
+    }
+
+    fn remove(&mut self, id: &str) {
+        if id.len() <= MAX_RECOVERY_ID_BYTES {
+            self.short.remove(id);
+        } else if !self.long.is_empty() {
+            self.long.remove(&Self::digest(id));
+        }
+    }
+
+    fn insert_long(&mut self, id: &str, held: &HashMap<Key, HeldLease>) {
+        let digest = Self::digest(id);
+        if self.long.len() >= MAX_LEASES && !self.long.contains(&digest) {
+            let held_digests: HashSet<_> = held
+                .keys()
+                .filter(|(ns, id)| {
+                    *ns == LeaseNamespace::Explicit && id.len() > MAX_RECOVERY_ID_BYTES
+                })
+                .map(|(_, id)| Self::digest(id))
+                .collect();
+            // The new digest belongs to a held lease, so at least one mark is stale.
+            let Some(stale) = self.long.difference(&held_digests).next().copied() else {
+                return;
+            };
+            self.long.remove(&stale);
+        }
+        self.long.insert(digest);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -152,7 +200,6 @@ impl LeaseTable {
                     let lease = held.entry(key).or_insert(HeldLease {
                         kind: op.kind,
                         deadline: until,
-                        wakeup_only: false,
                     });
                     lease.kind = op.kind;
                     lease.deadline = until;
@@ -189,10 +236,9 @@ impl LeaseTable {
             .untaken_work
             .lock()
             .expect("lease table mutex poisoned") = Default::default();
-        self.wakeup_only
-            .lock()
-            .expect("lease table mutex poisoned")
-            .clear();
+        let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
+        wakeup_only.short.clear();
+        wakeup_only.long.clear();
         let mut open = std::mem::take(&mut *lapsed);
         open.extend(held.drain().map(|(key, _)| key));
         open.retain(|(ns, _)| *ns != LeaseNamespace::Explicit);
@@ -202,7 +248,7 @@ impl LeaseTable {
     /// Records that an explicit lease was first acquired for a wakeup. At the
     /// bound, the mark of a lease no longer held makes room.
     fn mark_wakeup_only(&self, id: &str) {
-        let mut held = self.held.lock().expect("lease table mutex poisoned");
+        let held = self.held.lock().expect("lease table mutex poisoned");
         let untaken_work = self
             .untaken_work
             .lock()
@@ -210,26 +256,31 @@ impl LeaseTable {
         if untaken_work.overflow_until.is_some() || untaken_work.until.contains_key(id) {
             return;
         }
+        let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
         if id.len() > MAX_RECOVERY_ID_BYTES {
-            if let Some((_, lease)) = held
-                .iter_mut()
-                .find(|((ns, held_id), _)| *ns == LeaseNamespace::Explicit && held_id == id)
+            if held
+                .keys()
+                .any(|(ns, held_id)| *ns == LeaseNamespace::Explicit && held_id == id)
             {
-                lease.wakeup_only = true;
+                wakeup_only.insert_long(id, &held);
             }
             return;
         }
-        let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
-        if wakeup_only.len() >= MAX_LEASES && !wakeup_only.contains(id) {
-            let stale = wakeup_only
+        let short = &mut wakeup_only.short;
+        if short.contains(id) {
+            return;
+        }
+        if short.len() >= MAX_LEASES {
+            let stale = short
                 .iter()
                 .find(|mark| !held.contains_key(&(LeaseNamespace::Explicit, (*mark).clone())))
                 .cloned();
-            if let Some(stale) = stale {
-                wakeup_only.remove(&stale);
-            }
+            let Some(stale) = stale else {
+                return;
+            };
+            short.remove(&stale);
         }
-        wakeup_only.insert(id.to_string());
+        short.insert(id.to_string());
     }
 
     /// Marks an explicit lease first acquired on a frame carrying `wakeup`; one
@@ -242,15 +293,23 @@ impl LeaseTable {
 
     /// Keeps the mark current for a frame whose lease is not taken.
     pub(crate) fn classify_untaken(&self, lease: &LeaseOp, wakeup: bool, now_ms: i64) {
-        if lease.id.len() > MAX_RECOVERY_ID_BYTES {
+        let long = lease.id.len() > MAX_RECOVERY_ID_BYTES;
+        // Untaken long IDs can clear an existing mark but add no evidence.
+        if long && lease.op != LeaseVerb::Release {
             return;
         }
-        let key = (LeaseNamespace::Explicit, lease.id.clone());
         let held = self.held.lock().expect("lease table mutex poisoned");
-        if held.get(&key).is_some_and(|lease| lease.deadline > now_ms) {
+        let live = if long {
+            held.iter().any(|((ns, id), held)| {
+                *ns == LeaseNamespace::Explicit && id == &lease.id && held.deadline > now_ms
+            })
+        } else {
+            held.get(&(LeaseNamespace::Explicit, lease.id.clone()))
+                .is_some_and(|lease| lease.deadline > now_ms)
+        };
+        if live {
             return;
         }
-        drop(held);
         let mut work = self
             .untaken_work
             .lock()
@@ -277,6 +336,7 @@ impl LeaseTable {
             } else {
                 drop(wakeup_only);
                 drop(work);
+                drop(held);
                 self.classify(lease, wakeup, false);
             }
         }
@@ -284,17 +344,22 @@ impl LeaseTable {
 
     pub(crate) fn wakeup_only_ids(&self) -> Vec<String> {
         let wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
-        wakeup_only.iter().cloned().collect()
+        wakeup_only.short.iter().cloned().collect()
     }
 
     /// Takes over the marks a runner kept. Acquires no lease and sets no deadline.
     pub(crate) fn restore_wakeup_only(&self, ids: Vec<String>) {
         let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
-        wakeup_only.extend(
-            ids.into_iter()
-                .filter(|id| id.len() <= MAX_RECOVERY_ID_BYTES)
-                .take(MAX_LEASES),
-        );
+        for id in ids
+            .into_iter()
+            .filter(|id| id.len() <= MAX_RECOVERY_ID_BYTES)
+            .take(MAX_LEASES)
+        {
+            if wakeup_only.short.len() == MAX_LEASES {
+                break;
+            }
+            wakeup_only.short.insert(id);
+        }
     }
 
     fn live_besides_wakeups(&self, now_ms: i64, counts: impl Fn(LeaseKind) -> bool) -> bool {
@@ -303,7 +368,6 @@ impl LeaseTable {
         held.iter().any(|((ns, id), lease)| {
             lease.deadline > now_ms
                 && counts(lease.kind)
-                && !lease.wakeup_only
                 && !(*ns == LeaseNamespace::Explicit && wakeup_only.contains(id))
         })
     }
@@ -501,16 +565,13 @@ mod tests {
         for (admitted, id) in [
             (false, "wake".to_string()),
             (true, "wake".to_string()),
+            (false, "x".repeat(MAX_RECOVERY_ID_BYTES + 1)),
             (true, "x".repeat(MAX_RECOVERY_ID_BYTES + 1)),
         ] {
             let t = LeaseTable::default();
-            if admitted {
-                let acquire = op(&id, LeaseKind::Task, LeaseVerb::Acquire, Some(10));
-                apply(&t, &acquire, 100).unwrap();
-                t.classify(&acquire, true, false);
-            } else {
-                t.restore_wakeup_only(vec![id.clone()]);
-            }
+            let acquire = op(&id, LeaseKind::Task, LeaseVerb::Acquire, Some(5));
+            apply(&t, &acquire, 100).unwrap();
+            t.classify(&acquire, true, false);
             for i in 0..=MAX_LEASES {
                 let work = op(
                     &i.to_string(),
@@ -528,41 +589,56 @@ mod tests {
             }
             let fresh = op("fresh", LeaseKind::Task, LeaseVerb::Acquire, Some(10));
             t.classify_untaken(&fresh, true, 110);
-            assert!(t.wakeup_only_ids().iter().any(|id| id == "fresh"));
+            assert!(
+                t.wakeup_only_ids().iter().any(|id| id == "fresh"),
+                "id length={}, admitted={admitted}",
+                id.len()
+            );
         }
     }
 
     #[test]
-    fn live_long_wakeup_allows_reset_through_renewal_but_not_id_reuse() {
+    fn a_late_plain_long_wakeup_renewal_still_allows_clear() {
         let t = LeaseTable::default();
         let id = "é".repeat(MAX_RECOVERY_ID_BYTES / 2 + 1);
         let acquire = op(&id, LeaseKind::Task, LeaseVerb::Acquire, Some(10));
         apply(&t, &acquire, 100).unwrap();
         t.classify(&acquire, true, false);
-        assert!(t.working(100));
-        assert!(!t.holds_reset(100));
-        let renew = op(&id, LeaseKind::Task, LeaseVerb::Renew, Some(10));
-        apply(&t, &renew, 109).unwrap();
-        assert!(t.working(118));
-        assert!(!t.holds_reset(118));
-        assert!(!t.working(119));
-        assert!(t.wakeup_only_ids().is_empty());
+        assert!(t.working(109) && !t.holds_reset(109));
+        assert!(t.drain_expired(110).is_empty());
+        assert!(!t.working(110));
 
-        apply(&t, &acquire, 119).unwrap();
-        assert!(
-            t.holds_reset(119),
-            "expiry discards the live classification"
-        );
-        t.clear();
-        apply(&t, &acquire, 120).unwrap();
-        t.classify(&acquire, true, false);
-        let release = op(&id, LeaseKind::Task, LeaseVerb::Release, None);
-        apply(&t, &release, 121).unwrap();
-        apply(&t, &acquire, 121).unwrap();
-        assert!(
-            t.holds_reset(121),
-            "release discards the live classification"
-        );
+        let renew = op(&id, LeaseKind::Task, LeaseVerb::Renew, Some(10));
+        let was_open = t
+            .apply_all(&[(LeaseNamespace::Explicit, renew.clone())], 120)
+            .unwrap()[0];
+        t.classify(&renew, false, was_open);
+        assert!(t.working(129), "a renewal still holds the watchdogs");
+        assert!(!t.holds_reset(129), "the lease does not refuse /clear");
+        assert!(!t.working_besides_wakeups(129));
+        assert!(!t.working(130));
+        assert!(t.wakeup_only_ids().is_empty(), "no runner handoff");
+    }
+
+    #[test]
+    fn long_wakeup_marks_end_on_admitted_release_or_reset() {
+        for reset in [false, true] {
+            let t = LeaseTable::default();
+            let id = "x".repeat(MAX_RECOVERY_ID_BYTES + 1);
+            let acquire = op(&id, LeaseKind::Task, LeaseVerb::Acquire, Some(10));
+            apply(&t, &acquire, 100).unwrap();
+            t.classify(&acquire, true, false);
+            t.drain_expired(110);
+            if reset {
+                t.clear();
+            } else {
+                let release = op(&id, LeaseKind::Task, LeaseVerb::Release, None);
+                apply(&t, &release, 110).unwrap();
+            }
+            let renew = op(&id, LeaseKind::Task, LeaseVerb::Renew, Some(10));
+            apply(&t, &renew, 111).unwrap();
+            assert!(t.holds_reset(111), "reset={reset}: the id now covers work");
+        }
     }
 
     #[test]
@@ -581,7 +657,7 @@ mod tests {
             t.clear();
             apply(&t, &acquire, 100).unwrap();
             t.classify(&acquire, true, false);
-            assert_eq!(t.wakeup_only.lock().unwrap().contains(&id), retained);
+            assert_eq!(t.wakeup_only_ids().contains(&id), retained);
             assert!(t.working(109));
             assert!(!t.working(110));
             t.clear();
@@ -593,16 +669,20 @@ mod tests {
 
     #[test]
     fn untaken_release_clears_the_mark_at_the_lease_deadline() {
-        let t = LeaseTable::default();
-        let acquire = op("wake", LeaseKind::Task, LeaseVerb::Acquire, Some(10));
-        let release = op("wake", LeaseKind::Task, LeaseVerb::Release, None);
-        apply(&t, &acquire, 100).unwrap();
-        t.classify(&acquire, true, false);
+        for id in ["wake".to_owned(), "x".repeat(MAX_RECOVERY_ID_BYTES + 1)] {
+            let t = LeaseTable::default();
+            let acquire = op(&id, LeaseKind::Task, LeaseVerb::Acquire, Some(10));
+            let release = op(&id, LeaseKind::Task, LeaseVerb::Release, None);
+            apply(&t, &acquire, 100).unwrap();
+            t.classify(&acquire, true, false);
 
-        t.classify_untaken(&release, false, 109);
-        assert_eq!(t.wakeup_only_ids(), ["wake"]);
-        t.classify_untaken(&release, false, 110);
-        assert!(t.wakeup_only_ids().is_empty());
+            t.classify_untaken(&release, false, 109);
+            assert!(t.working(109) && !t.holds_reset(109));
+            t.classify_untaken(&release, false, 110);
+            let renew = op(&id, LeaseKind::Task, LeaseVerb::Renew, Some(10));
+            apply(&t, &renew, 110).unwrap();
+            assert!(t.holds_reset(110));
+        }
     }
 
     fn apply_derived(
@@ -642,7 +722,7 @@ mod tests {
     #[test]
     fn a_wakeup_only_lease_holds_the_turn_but_not_a_reset() {
         use LeaseVerb::*;
-        let step = |verb, ttl, now, wakeup| (op("w", LeaseKind::Task, verb, ttl), now, wakeup);
+        let step = |verb, ttl, now, wakeup| (verb, ttl, now, wakeup);
         let acquire = |now, wakeup| step(Acquire, Some(100), now, wakeup);
         // (name, steps as (op, at, frame carries wakeup), holds a reset)
         let cases = [
@@ -673,20 +753,21 @@ mod tests {
                 true,
             ),
         ];
-        for (name, steps, holds) in cases {
-            let t = LeaseTable::default();
-            let mut at = 0;
-            for (op, now, wakeup) in steps {
-                let ops = [(LeaseNamespace::Explicit, op)];
-                let was_open = t.apply_all(&ops, now).unwrap()[0];
-                if wakeup && !was_open {
-                    t.mark_wakeup_only("w");
+        for id in ["w".to_owned(), "x".repeat(MAX_RECOVERY_ID_BYTES + 1)] {
+            for (name, steps, holds) in &cases {
+                let t = LeaseTable::default();
+                let mut at = 0;
+                for &(verb, ttl, now, wakeup) in steps {
+                    let lease = op(&id, LeaseKind::Task, verb, ttl);
+                    let ops = [(LeaseNamespace::Explicit, lease.clone())];
+                    let was_open = t.apply_all(&ops, now).unwrap()[0];
+                    t.classify(&lease, wakeup, was_open);
+                    at = now;
                 }
-                at = now;
+                assert_eq!(t.holds_reset(at), *holds, "{name}");
+                assert_eq!(t.working_besides_wakeups(at), *holds, "{name}");
+                assert!(t.working(at), "{name}: watchdogs stay held");
             }
-            assert_eq!(t.holds_reset(at), holds, "{name}");
-            assert_eq!(t.working_besides_wakeups(at), holds, "{name}");
-            assert!(t.working(at), "{name}: watchdogs stay held");
         }
     }
 
@@ -701,8 +782,42 @@ mod tests {
         for n in 0..MAX_LEASES {
             acquire(&n.to_string(), 0);
         }
+        let untaken = op("untaken", LeaseKind::Task, LeaseVerb::Acquire, Some(100));
+        t.classify_untaken(&untaken, true, 1);
+        assert_eq!(t.wakeup_only_ids().len(), MAX_LEASES);
         acquire("new", 200);
+        assert_eq!(t.wakeup_only_ids().len(), MAX_LEASES);
         assert!(!t.holds_reset(200));
+    }
+
+    #[test]
+    fn long_mark_cap_evicts_an_expired_mark_without_displacing_short_handoff() {
+        let t = LeaseTable::default();
+        t.restore_wakeup_only((0..MAX_LEASES).map(|n| n.to_string()).collect());
+        let prefix = "x".repeat(MAX_RECOVERY_ID_BYTES);
+        let acquire = |n, ttl, now| {
+            let id = format!("{prefix}{n}");
+            let lease = op(&id, LeaseKind::Task, LeaseVerb::Acquire, Some(ttl));
+            apply(&t, &lease, now).unwrap();
+            t.classify(&lease, true, false);
+        };
+        acquire(0, 1, 0);
+        for n in 1..MAX_LEASES {
+            acquire(n, 100, 0);
+        }
+        acquire(MAX_LEASES, 100, 1);
+        assert_eq!(t.wakeup_only.lock().unwrap().long.len(), MAX_LEASES);
+        assert_eq!(t.wakeup_only_ids().len(), MAX_LEASES);
+        assert!(!t.holds_reset(1), "live wakeup marks are kept");
+
+        let renew = op(
+            &format!("{prefix}0"),
+            LeaseKind::Task,
+            LeaseVerb::Renew,
+            Some(10),
+        );
+        apply(&t, &renew, 101).unwrap();
+        assert!(t.holds_reset(101), "the evicted id now covers work");
     }
 
     #[test]

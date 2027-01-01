@@ -1015,7 +1015,16 @@ impl DaemonControlClient {
     /// touching agent session state.
     pub(super) async fn resume_session(
         &self,
-    ) -> Result<(String, Vec<String>), agent_client_protocol::Error> {
+    ) -> Result<
+        (
+            String,
+            Vec<String>,
+            Option<
+                crate::acp::aoe_meta::ordering::OrderSnapshot<control_protocol::LeaseObservation>,
+            >,
+        ),
+        agent_client_protocol::Error,
+    > {
         // Capture admission authority before requesting the immutable cached result.
         let expected = self
             .expected_attempt()
@@ -1034,12 +1043,13 @@ impl DaemonControlClient {
                 acp_session_id,
                 receipt,
                 wakeup_leases,
+                wakeup_lease_order,
                 ..
             }) if receipt.attempt.id == expected
                 && receipt.owner == self.peer_identity
                 && native_stores_match(&receipt.store, &store) =>
             {
-                Ok((acp_session_id, wakeup_leases))
+                Ok((acp_session_id, wakeup_leases, wakeup_lease_order))
             }
             Some(ControlBody::EstablishmentFailed { error, receipt, .. })
                 if receipt.attempt.id == expected
