@@ -362,9 +362,14 @@ impl ToolSession {
     }
 
     pub(crate) fn server_identity() -> Result<crate::session::TmuxServerIdentity> {
-        let (socket, pid) =
-            super::configured_tmux_server_identity(&super::TmuxCommandDeadline::new())?
-                .ok_or(LegacyToolUnavailable("original tmux server is absent"))?;
+        Self::server_identity_before(&super::TmuxCommandDeadline::new())
+    }
+
+    pub(crate) fn server_identity_before(
+        deadline: &super::TmuxCommandDeadline,
+    ) -> Result<crate::session::TmuxServerIdentity> {
+        let (socket, pid) = super::configured_tmux_server_identity(deadline)?
+            .ok_or(LegacyToolUnavailable("original tmux server is absent"))?;
         let birth = crate::process::process_birth_identity(pid)?.ok_or(LegacyToolUnavailable(
             "original tmux server birth is unavailable",
         ))?;

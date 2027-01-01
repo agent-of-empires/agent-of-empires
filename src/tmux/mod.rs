@@ -1836,7 +1836,7 @@ pub(crate) fn batch_pane_metadata_before(
                     || (name.starts_with(TOOL_PREFIX)
                         && (pane.pane_dead || matches!(pane.tool_owner, ToolPaneOwner::Unmarked)))
             }) {
-                if let Ok(server) = ToolSession::server_identity() {
+                if let Ok(server) = ToolSession::server_identity_before(deadline) {
                     let mut command = tmux_query_command_for_socket(&server.socket);
                     command.args([
                         "display-message",
@@ -1848,7 +1848,7 @@ pub(crate) fn batch_pane_metadata_before(
                         "-F",
                         format,
                     ]);
-                    if let Ok(output) = run_tmux_command_with_timeout(&mut command) {
+                    if let Ok(output) = deadline.run(&mut command) {
                         let output_text = String::from_utf8_lossy(&output.stdout);
                         if let Some((pid, rows)) = output_text.split_once('\n') {
                             if output.status.success()
