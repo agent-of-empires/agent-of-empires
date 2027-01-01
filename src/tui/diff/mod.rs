@@ -705,7 +705,8 @@ impl DiffView {
     }
 
     fn save_file_list_width(&self) {
-        let _ = update_app_state(|state| {
+        // The in-memory width already changed. Persist it when the state file is writable.
+        _ = update_app_state(|state| {
             state.diff_file_list_width = Some(self.file_list_width);
         });
     }

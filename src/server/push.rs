@@ -1,4 +1,7 @@
-#![allow(clippy::result_large_err)]
+#![allow(
+    clippy::result_large_err,
+    reason = "push handlers return Axum responses directly to preserve route-specific HTTP status and body"
+)]
 //! Web Push notifications for the dashboard PWA.
 //!
 //! Sends VAPID-signed pushes to subscribed browsers when session status
@@ -112,7 +115,7 @@ pub fn publish(status_tx: &tokio::sync::broadcast::Sender<StatusChange>, change:
         to = change.new.wire_str(),
         "session status changed"
     );
-    let _ = status_tx.send(change);
+    _ = status_tx.send(change);
 }
 
 /// Capacity of the broadcast channel. Every handler, the reload and the ACP events publish
@@ -280,14 +283,14 @@ pub fn load_or_generate_action_key(path: &Path) -> anyhow::Result<[u8; 32]> {
 
     if path.exists() {
         let result = load_action_key(path);
-        let _ = FileExt::unlock(&lock_file);
+        _ = FileExt::unlock(&lock_file);
         return result;
     }
 
     let mut key = [0u8; 32];
     getrandom::fill(&mut key).map_err(|e| anyhow::anyhow!("getrandom failed: {}", e))?;
     persist_action_key(path, &key)?;
-    let _ = FileExt::unlock(&lock_file);
+    _ = FileExt::unlock(&lock_file);
     Ok(key)
 }
 
@@ -2550,10 +2553,13 @@ pub async fn get_status(
     if let (Some(endpoint), Some(owner), Some(client)) =
         (endpoint, owner.filter(|_| !state.read_only), client)
     {
-        let _ = push
+        if let Err(error) = push
             .store
             .bind_client(endpoint, &owner, login, client)
-            .await;
+            .await
+        {
+            tracing::warn!(target: "push", %error, "could not persist push subscription device binding");
+        }
     }
     let mut body = serde_json::json!({
         "enabled": state.push_enabled,
@@ -3940,7 +3946,7 @@ mod tests {
             .expect("A's save should finish")
             .expect("A's save task should not panic");
         assert!(result.is_err(), "A's save should fail");
-        let _ = std::fs::remove_dir(dir.path().join("push.subscriptions.json.tmp"));
+        std::fs::remove_dir(dir.path().join("push.subscriptions.json.tmp")).unwrap();
 
         // Device A is unsaved because its write failed.
         let status_a = subscription_status(

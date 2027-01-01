@@ -294,8 +294,8 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         let probe_gate = { IDLE_PROBE_GATE.lock().unwrap().take() };
         #[cfg(test)]
         if let Some((entered, release)) = probe_gate {
-            let _ = entered.send(());
-            let _ = release.await;
+            _ = entered.send(());
+            _ = release.await;
         }
         if !matches!(
             try_query_flushed(state, &id, "idle-reap quota hold", |store, id| store
@@ -356,8 +356,8 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         let gate = { IDLE_DECISION_GATE.lock().unwrap().take() };
         #[cfg(test)]
         if let Some((entered, release)) = gate {
-            let _ = entered.send(());
-            let _ = release.await;
+            _ = entered.send(());
+            _ = release.await;
         }
         match state
             .acp_supervisor
@@ -1359,7 +1359,7 @@ mod tests {
                         },
                     );
                     let mut events = state.acp_events_tx.subscribe();
-                    let _ = scope.bind_external_launch(&id, config);
+                    drop(scope.bind_external_launch(&id, config));
                     super::super::test_fixtures::enable_auto_resume(true);
                     live.make_quota_due();
                     // Physical retirement can clear the registry while the exact

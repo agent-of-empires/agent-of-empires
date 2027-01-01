@@ -1103,7 +1103,7 @@ mod tests {
         let (release_tx, release_rx) = channel();
         pane.worker = Worker::spawn("gated-suggestion-settings", move |request: Request| {
             let failed = Response::failed(&request, "Test worker closed".into());
-            let _ = sent_tx.send((request.daemon, request.change));
+            _ = sent_tx.send((request.daemon, request.change));
             release_rx.recv().unwrap_or(failed)
         });
         (sent_rx, release_tx)

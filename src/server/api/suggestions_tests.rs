@@ -517,7 +517,7 @@ async fn switch_profile_during_request(
     let (release, blocked) = std::sync::mpsc::channel::<()>();
     let blocker = tokio::task::spawn_blocking(move || {
         started.send(()).unwrap();
-        let _ = blocked.recv();
+        _ = blocked.recv();
     });
     ready.await.unwrap();
     let mut stale = Box::pin(f.response(method, uri, body));

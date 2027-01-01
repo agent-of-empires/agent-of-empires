@@ -236,8 +236,8 @@ fn signal_process_group(pid: u32, sig: nix::sys::signal::Signal) {
     let Some(p) = worker_pid(pid) else {
         return;
     };
-    let _ = killpg(p, sig);
-    let _ = kill(p, sig);
+    _ = killpg(p, sig);
+    _ = kill(p, sig);
 }
 
 /// SIGTERM the worker's process group (leader + descendants).
@@ -293,7 +293,7 @@ pub async fn reap_group_escalating(pid: u32, grace: std::time::Duration) {
             tokio::time::sleep(crate::process::WAIT_POLL_INTERVAL).await;
         }
     };
-    let _ = tokio::time::timeout(grace, exited).await;
+    _ = tokio::time::timeout(grace, exited).await;
     kill_process_group(pid);
 }
 
@@ -458,7 +458,7 @@ mod tests {
     impl Drop for Group {
         fn drop(&mut self) {
             kill_process_group(self.0.id());
-            let _ = self.0.wait();
+            _ = self.0.wait();
         }
     }
 

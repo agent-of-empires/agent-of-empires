@@ -135,7 +135,7 @@ fn report_exit(
     status: std::io::Result<std::process::ExitStatus>,
     exited: &tokio::sync::watch::Sender<Option<String>>,
 ) {
-    let _ = exited.send(Some(match status {
+    _ = exited.send(Some(match status {
         Ok(status) => status.to_string(),
         Err(error) => format!("wait failed: {error}"),
     }));
@@ -724,7 +724,9 @@ impl Lease {
                     );
                 }
                 #[cfg(any(test, debug_assertions))]
-                let _ = wait_completed.send_replace(Some(outcome.is_ok()));
+                {
+                    _ = wait_completed.send_replace(Some(outcome.is_ok()));
+                }
                 report_exit(outcome, &exited);
             });
             return;
@@ -749,7 +751,7 @@ impl Lease {
                         birth_fingerprint: Some(crate::process::process_birth_fingerprint(&birth)),
                     })
                     .is_some_and(|candidate| owner.commit_owned_child_attestation(candidate));
-                let _ = reply.send(attested);
+                _ = reply.send(attested);
                 if attested {
                     break;
                 }
@@ -762,7 +764,9 @@ impl Lease {
                 );
             }
             #[cfg(any(test, debug_assertions))]
-            let _ = wait_completed.send_replace(Some(outcome.is_ok()));
+            {
+                _ = wait_completed.send_replace(Some(outcome.is_ok()));
+            }
             report_exit(outcome, &exited);
         });
     }
@@ -1468,7 +1472,7 @@ impl ProcessControl for SystemProcessControl {
         if identity.pid == 0 {
             return;
         }
-        let _ = self.with_guard(identity, |guard| {
+        _ = self.with_guard(identity, |guard| {
             guard.capture_stop();
             Ok(())
         });
@@ -2912,8 +2916,8 @@ mod tests {
     impl Drop for SetupGuard {
         fn drop(&mut self) {
             if let Some(runner) = &mut self.runner {
-                let _ = runner.kill();
-                let _ = runner.wait();
+                _ = runner.kill();
+                _ = runner.wait();
             }
             if let Some(child) = self.child {
                 unsafe { libc::kill(child as i32, libc::SIGKILL) };
@@ -2948,7 +2952,9 @@ mod tests {
             let (sender, lines) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    let _ = sender.send(line);
+                    if sender.send(line).is_err() {
+                        break;
+                    }
                 }
             });
             // The shell prints the child's pid and the child prints `ready`, in either order.
@@ -2996,8 +3002,8 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     impl Drop for Escapee {
         fn drop(&mut self) {
-            let _ = self.runner.kill();
-            let _ = self.runner.wait();
+            _ = self.runner.kill();
+            _ = self.runner.wait();
             if crate::process::process_birth_is_live(self.child, &self.birth).unwrap_or(false) {
                 unsafe { libc::kill(self.child as i32, libc::SIGKILL) };
             }
@@ -3240,10 +3246,10 @@ mod tests {
             Ok((identity, control.is_alive(identity)))
         })();
         if let Some(mut member) = member {
-            let _ = member.kill();
+            _ = member.kill();
             member.wait().unwrap();
         }
-        let _ = leader.kill();
+        _ = leader.kill();
         leader.wait().unwrap();
         let (identity, observed) = observed.unwrap();
         assert!(

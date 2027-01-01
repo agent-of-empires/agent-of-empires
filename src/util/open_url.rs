@@ -49,7 +49,7 @@ pub fn open_with_system(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         if let Ok(status) = child.wait() {
-            let _ = tx.send(status);
+            _ = tx.send(status);
         }
     });
     Ok(Some(rx))

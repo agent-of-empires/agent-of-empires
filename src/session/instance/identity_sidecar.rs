@@ -263,7 +263,9 @@ impl Instance {
             // capture and CAS, a peer durably owns the sid, or the row pins
             // another conversation. Reloading converges on all three.
             SidWrite::Skipped | SidWrite::OwnershipConflict | SidWrite::PinnedForeign => {
-                let _ = self.reconcile_from_store(storage);
+                if let Err(error) = self.reconcile_from_store(storage) {
+                    tracing::warn!(target: "session.store", session = %self.id, %error, "failed to reconcile the published Pi conversation");
+                }
             }
             SidWrite::Failed => {}
         }
@@ -403,8 +405,8 @@ impl Instance {
                 Some(SessionSidecarSource::SandboxDir(_)) => {
                     if let Some(root) = self.sandbox_store_root() {
                         let base = Path::new("aoe-session").join(&self.id);
-                        let _ = root.remove_file(&base.join("session_id"));
-                        let _ = root.remove_file(&base.join("session_path"));
+                        _ = root.remove_file(&base.join("session_id"));
+                        _ = root.remove_file(&base.join("session_path"));
                     }
                     false
                 }
@@ -413,7 +415,7 @@ impl Instance {
             _ => false,
         };
         if host_sidecar {
-            let _ = crate::hooks::unlink_session_id_via_guard(&self.id);
+            _ = crate::hooks::unlink_session_id_via_guard(&self.id);
         }
     }
 

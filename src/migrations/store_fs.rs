@@ -101,7 +101,7 @@ fn clone_regular_file(source: &fs::File, stat: &libc::stat, target: &Path) -> io
     if cloned != 0 {
         let error = io::Error::last_os_error();
         drop(output);
-        let _ = fs::remove_file(target);
+        _ = fs::remove_file(target);
         return Err(error);
     }
     output.set_permissions(fs::Permissions::from_mode(stat.st_mode))?;

@@ -816,6 +816,7 @@ Status notifications follow canonical row adoption. Rejected or stale operations
 | `session_not_running` | A terminal pane vanished between the revive and the send. |
 | `session_transient` | A terminal session is mid-start or mid-stop; retry when it settles. |
 | `input_line_busy` | A terminal session's input box held text a person had not sent for the whole 3 s wait; nothing was typed. Retry once they send or clear it. |
+| `input_line_unreadable` | A declared input-line rule could not read the agent's input box; nothing was typed. Retry once it can be read. |
 | `agent_folder_not_trusted`, `agent_folder_trust_refused`, `agent_bypass_not_accepted` | A terminal session's Claude Code is asking whether to trust the folder (the second code: although pre-trust is on) or to accept Bypass Permissions mode; nothing was typed. A person answers it in the terminal, then send again. |
 | `worker_not_ready` | A structured session's worker did not come up, could not be resumed, or was lost after the message reached the transcript. Retryable; under an `idempotency_key` the last case is replayed rather than sent again. |
 | `sandbox_required` | Delivering it would start the agent of a host session, which `sandbox.required` refuses. The message is not kept. |

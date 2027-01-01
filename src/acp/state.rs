@@ -6126,8 +6126,9 @@ mod tests {
         ];
         let fold = |state: &mut AcpState, events: &[Event], first: u64| {
             for (i, event) in events.iter().enumerate() {
-                let _ =
-                    state.apply_scoped_event(first + i as u64, event, &current_session_metadata());
+                state
+                    .apply_scoped_event(first + i as u64, event, &current_session_metadata())
+                    .unwrap();
             }
         };
         let mut full = fresh_state();

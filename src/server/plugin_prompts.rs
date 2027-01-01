@@ -791,7 +791,7 @@ impl Drop for Settle {
                 crate::server::mcp::requests::restore_running(&state, &session).await;
                 publish(&state).await;
                 if let Some(notified) = notified {
-                    let _ = notified.await;
+                    _ = notified.await;
                 }
                 crate::server::acp_ws::trigger_plugin_prompt_clear_push(&state, &session, id).await;
             });

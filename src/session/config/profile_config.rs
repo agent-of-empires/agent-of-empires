@@ -158,7 +158,7 @@ pub(crate) fn overrides_ignored_keys(overrides: &serde_json::Value) -> Vec<Strin
         return Vec::new();
     };
     let mut ignored = Vec::new();
-    let _ = serde_ignored::deserialize::<_, _, Config>(base, |path| {
+    _ = serde_ignored::deserialize::<_, _, Config>(base, |path| {
         ignored.push(path.to_string());
     });
     ignored

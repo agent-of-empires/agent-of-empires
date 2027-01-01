@@ -109,13 +109,13 @@ impl TerminalGuard {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
-            let _ = disable_raw_mode();
+            _ = disable_raw_mode();
             return Err(err.into());
         }
         if enable_mouse {
             if let Err(err) = execute!(stdout, EnableMouseCapture) {
-                let _ = execute!(stdout, LeaveAlternateScreen, DisableBracketedPaste);
-                let _ = disable_raw_mode();
+                _ = execute!(stdout, LeaveAlternateScreen, DisableBracketedPaste);
+                _ = disable_raw_mode();
                 return Err(err.into());
             }
         }
@@ -143,19 +143,21 @@ impl Drop for TerminalGuard {
         let mut stdout = io::stdout();
         // Pop the kitty stack first so the shell never inherits it.
         #[cfg(unix)]
-        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-        let _ = disable_raw_mode();
-        if self.disable_mouse {
-            let _ = execute!(stdout, DisableMouseCapture);
+        {
+            _ = execute!(stdout, PopKeyboardEnhancementFlags);
         }
-        let _ = execute!(
+        _ = disable_raw_mode();
+        if self.disable_mouse {
+            _ = execute!(stdout, DisableMouseCapture);
+        }
+        _ = execute!(
             stdout,
             LeaveAlternateScreen,
             DisableBracketedPaste,
             crossterm::cursor::Show,
         );
         if host_title::take_emitted() {
-            let _ = execute!(stdout, SetTitle(host_title::FALLBACK_TITLE));
+            _ = execute!(stdout, SetTitle(host_title::FALLBACK_TITLE));
         }
     }
 }
@@ -222,14 +224,14 @@ pub(crate) async fn migrate_for_startup(
         tokio::select! {
             result = &mut migration_handle => {
                 let mut console = console.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = spinner.finish(&mut io::stdout(), &mut console);
+                _ = spinner.finish(&mut io::stdout(), &mut console);
                 drop(console);
                 break result?;
             }
             _ = tick.tick() => {
                 let width = crate::terminal::get_size().map_or(80, |(w, _)| w as usize);
                 let mut console = console.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = spinner.draw(&mut io::stdout(), &mut console, frame, width);
+                _ = spinner.draw(&mut io::stdout(), &mut console, frame, width);
                 frame += 1;
             }
         }

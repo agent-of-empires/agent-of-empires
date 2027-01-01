@@ -111,11 +111,13 @@ tokio::task_local! {
 
 #[cfg(any(test, debug_assertions))]
 fn observe_select_win(command: bool) {
-    let _ = SELECT_PROBE.try_with(|probe| {
+    _ = SELECT_PROBE.try_with(|probe| {
         let mut probe = probe.borrow_mut();
         if probe.armed {
             if let Some(winner) = probe.winner.take() {
-                let _ = winner.send(command);
+                winner
+                    .send(command)
+                    .expect("the test is waiting for the selected command");
             }
         }
     });
@@ -273,7 +275,7 @@ impl Session {
             let sender = scoped_sender(&self.shared, native, scope);
             publish_scoped(&self.shared, native, scope, &sender, event, true).await;
         } else {
-            let _ = self
+            _ = self
                 .shared
                 .event_tx
                 .with_metadata(crate::acp::event_sender::EventMetadata::host(&event))
@@ -362,7 +364,7 @@ impl Session {
                 .unwrap()
                 .take();
             if let Some((entered, release)) = gate {
-                let _ = entered.send(());
+                _ = entered.send(());
                 tokio::select! {
                     biased;
                     _ = initial_prompt_cancelled(cancellation.as_ref()) => {
@@ -618,7 +620,7 @@ impl Session {
                             if let Some(entered) = shared.connection_state
                                 .test_prompt_admission_busy.lock().unwrap().take()
                             {
-                                let _ = entered.send(());
+                                _ = entered.send(());
                             }
                             turn.cancel_grace.as_mut().reset(Instant::now() + AUTHORITY_RECHECK);
                             Flow::Continue
@@ -964,7 +966,7 @@ impl Session {
                 attachments: std::mem::take(&mut turn.retry_attachments),
             });
             if !native && turn.result_current {
-                let _ = self.send_cancel(turn.scope.clone()).await;
+                _ = self.send_cancel(turn.scope.clone()).await;
             }
         } else {
             turn.flags.prompt_failed = true;
@@ -1101,7 +1103,7 @@ impl Session {
                 } else {
                     false
                 };
-                let _ = respond_to.send(sent);
+                _ = respond_to.send(sent);
             }
             command @ (ClientCmd::Cancel { .. } | ClientCmd::CancelInitialPrompt { .. }) => {
                 let (expect, respond_to) = match command {
@@ -1110,7 +1112,7 @@ impl Session {
                 };
                 if let Err(error) = turn.require_stop_operation(&scope, correlation, native) {
                     if let Some(reply) = respond_to {
-                        let _ = reply.send(Err(control_write_failed(&error)));
+                        _ = reply.send(Err(control_write_failed(&error)));
                     }
                     return Ok(Flow::Continue);
                 }
@@ -1119,13 +1121,13 @@ impl Session {
                     && self.shared.turns.current() == Some(turn.identity);
                 if expect.is_some() && !local_stop {
                     if let Some(reply) = respond_to {
-                        let _ = reply.send(Ok(CancelOutcome::Stale));
+                        _ = reply.send(Ok(CancelOutcome::Stale));
                     }
                     return Ok(Flow::Continue);
                 }
                 if let Some(outcome) = self.shared.turns.begin_cancel(expect).refusal() {
                     if let Some(reply) = respond_to {
-                        let _ = reply.send(Ok(outcome));
+                        _ = reply.send(Ok(outcome));
                     }
                     return Ok(Flow::Continue);
                 }
@@ -1133,7 +1135,7 @@ impl Session {
                     if let Err(error) = self.send_cancel(scope.clone()).await {
                         self.shared.turns.release_cancel(expect);
                         if let Some(reply) = respond_to {
-                            let _ = reply.send(Err(control_write_failed(&error)));
+                            _ = reply.send(Err(control_write_failed(&error)));
                         }
                         return Ok(Flow::Continue);
                     }
@@ -1155,7 +1157,7 @@ impl Session {
                             } else {
                                 Err(control_write_failed(&error))
                             };
-                            let _ = reply.send(outcome);
+                            _ = reply.send(outcome);
                         }
                         return Ok(Flow::Continue);
                     }
@@ -1173,7 +1175,7 @@ impl Session {
                             self.shared.turns.release_cancel(Some(turn.identity));
                         }
                         if let Some(reply) = respond_to {
-                            let _ = reply.send(Err(control_write_failed(&error)));
+                            _ = reply.send(Err(control_write_failed(&error)));
                         }
                         return Ok(Flow::Continue);
                     }
@@ -1202,27 +1204,27 @@ impl Session {
                         local_stop && self.shared.turns.current() == Some(turn.identity);
                 }
                 if let Some(reply) = respond_to {
-                    let _ = reply.send(Ok(CancelOutcome::Requested));
+                    _ = reply.send(Ok(CancelOutcome::Requested));
                 }
             }
             ClientCmd::ForceStop { expect, respond_to } => {
                 if expect != Some(turn.identity) || self.shared.turns.current() != expect {
-                    let _ = respond_to.send(Err(AcpError::NotRunning));
+                    _ = respond_to.send(Err(AcpError::NotRunning));
                     return Ok(Flow::Continue);
                 }
                 if let Err(error) = turn.require_stop_operation(&scope, correlation, native) {
-                    let _ = respond_to.send(Err(control_write_failed(&error)));
+                    _ = respond_to.send(Err(control_write_failed(&error)));
                     return Ok(Flow::Continue);
                 }
                 if let Err(error) = self.send_cancel(scope.clone()).await {
-                    let _ = respond_to.send(Err(control_write_failed(&error)));
+                    _ = respond_to.send(Err(control_write_failed(&error)));
                     return Ok(Flow::Continue);
                 }
                 turn.stop_scope = scope;
                 turn.exact_stop_submitted = true;
                 turn.flags.force_stopped = true;
                 turn.flags.shutdown = true;
-                let _ = respond_to.send(Ok(ForceStopOutcome::Active));
+                _ = respond_to.send(Ok(ForceStopOutcome::Active));
                 return Ok(Flow::Break);
             }
             ClientCmd::SetConfigOption {
@@ -1291,13 +1293,13 @@ impl Session {
                 text, respond_to, ..
             } => {
                 self.reject_busy(text, Vec::new(), &scope).await;
-                let _ = respond_to.send(ResetSessionOutcome::Failed {
+                _ = respond_to.send(ResetSessionOutcome::Failed {
                     message: "a turn is in flight; stop it before clearing the conversation".into(),
                 });
             }
             #[cfg(any(test, debug_assertions))]
             ClientCmd::FlushForTest(done) => {
-                let _ = done.send(());
+                _ = done.send(());
             }
             ClientCmd::Shutdown => {
                 turn.flags.shutdown = true;
@@ -1591,7 +1593,7 @@ impl Session {
                 turn.preceding.push(Event::RateLimit { info });
             }
             if turn.result_current {
-                let _ = current_effect(&turn.scope, native, || {
+                _ = current_effect(&turn.scope, native, || {
                     shared
                         .terminal_claim
                         .with_current_epoch(turn.terminal_epoch, || {
