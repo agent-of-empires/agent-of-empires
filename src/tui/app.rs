@@ -1706,7 +1706,7 @@ impl App {
             }
 
             needs_full_refresh |= self.home.apply_session_feed();
-            needs_full_refresh |= self.home.poll_diff_scan();
+            needs_full_refresh |= self.home.poll_diff();
             needs_full_refresh |= self.poll_dashboard_launch();
             needs_full_refresh |= self.poll_dashboard_stop();
             needs_full_refresh |= self.poll_daemon_restart();

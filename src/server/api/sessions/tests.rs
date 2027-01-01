@@ -2329,6 +2329,171 @@ async fn start_response_json(response: axum::response::Response) -> serde_json::
 
 #[tokio::test]
 #[serial_test::serial]
+async fn failed_probe_refuses_terminal_revival_without_replacing_history() -> anyhow::Result<()> {
+    use crate::session::ManagedResumeCause;
+
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("failed probe", home.path().to_str().unwrap());
+    row.runtime = crate::session::View::Terminal;
+    row.status = Status::Stopped;
+    row.source_profile = "receipt".into();
+    row.tool = "claude".into();
+    row.command = "sleep 60".into();
+    let binding = qualified_parent_binding();
+    row.agent_session_id = Some(binding.session_id.clone());
+    row.resume_probe_failed_sid = Some(binding.session_id.clone());
+    row.agent_session_binding = Some(binding);
+    let id = row.id.clone();
+    let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
+        crate::tmux::Session::generate_name(&id, &row.title),
+    );
+    let (state, storage) = terminal_start_fixture(row.clone()).await?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        crate::daemon::RUNTIME_EPOCH_HEADER,
+        state
+            .runtime
+            .snapshot(&state)
+            .await?
+            .value
+            .cursor
+            .epoch
+            .parse()?,
+    );
+    let ensure = ensure_session(State(state.clone()), Path(id.clone()), Ok(None))
+        .await
+        .into_response();
+    let send = send_message(
+        State(state.clone()),
+        Path(id.clone()),
+        Ok(Json(send::SendMessageRequest {
+            message: "do not replay".into(),
+            revive: true,
+        })),
+    )
+    .await
+    .into_response();
+    let start = start_session(
+        State(state.clone()),
+        Path(id.clone()),
+        headers.clone(),
+        None,
+        Ok(Some(Json(crate::daemon::StartSessionRequest {
+            expected_terminal_profile: Some(row.source_profile.clone()),
+            ..Default::default()
+        }))),
+    )
+    .await
+    .into_response();
+    let restart = restart_session(
+        State(state.clone()),
+        Path(id.clone()),
+        headers,
+        Ok(Some(Json(crate::daemon::RestartSessionBody {
+            expected_terminal_profile: Some(row.source_profile.clone()),
+            ..Default::default()
+        }))),
+    )
+    .await
+    .into_response();
+    let recovery = lifecycle::recovery_restart(state, id.clone(), row.lifecycle_generation).await;
+
+    for (name, response) in [
+        ("ensure", ensure),
+        ("send", send),
+        ("start", start),
+        ("restart", restart),
+        ("startup recovery", recovery),
+    ] {
+        assert_terminal_resume_refusal(response, ManagedResumeCause::PreviousProbeFailed, name)
+            .await;
+    }
+    assert!(crate::tmux::unique_agent_session_name(&id)?.is_none());
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn terminal_ensure_and_recovery_refuse_automatic_resume_opt_out() -> anyhow::Result<()> {
+    use crate::session::ManagedResumeCause;
+
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("opted out", home.path().to_str().unwrap());
+    row.runtime = crate::session::View::Terminal;
+    row.status = Status::Stopped;
+    row.source_profile = "receipt".into();
+    row.tool = "claude".into();
+    row.command = "sleep 60".into();
+    let binding = qualified_parent_binding();
+    row.agent_session_id = Some(binding.session_id.clone());
+    row.agent_session_binding = Some(binding);
+    let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
+        crate::tmux::Session::generate_name(&row.id, &row.title),
+    );
+    let (state, storage) = terminal_start_fixture(row.clone()).await?;
+    crate::session::config::profile_config::update_profile_config(&row.source_profile, |config| {
+        config.overrides.insert(
+            "session".into(),
+            serde_json::json!({ "auto_resume_on_restart": false }),
+        );
+        Ok(())
+    })?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let ensure = ensure_session(State(state.clone()), Path(row.id.clone()), Ok(None))
+        .await
+        .into_response();
+    assert_terminal_resume_refusal(
+        ensure,
+        ManagedResumeCause::AutomaticResumeDisabled,
+        "ensure",
+    )
+    .await;
+    let recovery =
+        lifecycle::recovery_restart(state, row.id.clone(), row.lifecycle_generation).await;
+    assert_terminal_resume_refusal(
+        recovery,
+        ManagedResumeCause::AutomaticResumeDisabled,
+        "startup recovery",
+    )
+    .await;
+    assert!(crate::tmux::unique_agent_session_name(&row.id)?.is_none());
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    Ok(())
+}
+
+async fn assert_terminal_resume_refusal(
+    response: axum::response::Response,
+    cause: crate::session::ManagedResumeCause,
+    context: &str,
+) {
+    let response = assert_response_status(response, StatusCode::CONFLICT, context).await;
+    assert_eq!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(crate::daemon::ApiErrorCode::ManagedResumeRefused(cause)),
+        "{context}"
+    );
+    assert!(!response
+        .headers()
+        .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
+    let body = start_response_json(response).await;
+    assert_eq!(body["error"], "managed_resume_refused");
+    assert!(body.get("sent").is_none());
+    assert!(body.get("outcome").is_none());
+    assert!(body.get("resume_outcome").is_none());
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn guarded_start_only_shares_launch_failure_details_with_the_local_owner(
 ) -> anyhow::Result<()> {
     if !crate::tmux::is_tmux_available() {
@@ -2676,7 +2841,7 @@ async fn terminal_start_refuses_an_unproven_agent_pane_without_effect() -> anyho
 
 mod restored_shell_recovery {
     use super::*;
-    use crate::session::test_support::AppDirGuard;
+    use crate::session::{test_support::AppDirGuard, ResumeAttemptPolicy};
     use crate::tmux::test_helpers::{
         only_pane_id, pane_field, settle_server, wait_for_pane_shell, TmuxTestSession,
     };
@@ -2906,6 +3071,7 @@ mod restored_shell_recovery {
             &configured,
             &fixture.state,
             captured.observation(),
+            ResumeAttemptPolicy::Automatic,
         )?);
         assert_eq!(pane_field(&fixture.pane, "#{session_name}"), destination);
         assert_eq!(fixture.identity(), identity);
@@ -2913,6 +3079,28 @@ mod restored_shell_recovery {
         fixture.send_command(&format!("kill {child}; wait {child}"))?;
         assert_eq!(only_pane_id(&neighbor_name), neighbor_pane);
         assert!(crate::tmux::unique_agent_session_name(&fixture.row.id)?.is_none());
+        assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_resume_refusal_does_not_move_a_restored_shell() -> anyhow::Result<()> {
+        let Some(fixture) = Fixture::new().await? else {
+            return Ok(());
+        };
+        fixture.storage.update(|rows, _| {
+            rows[0].resume_probe_failed_sid = rows[0].agent_session_id.clone();
+            Ok(())
+        })?;
+        let before = std::fs::read(fixture.storage.sessions_path())?;
+        let identity = fixture.identity();
+        fixture.refuse_ensure("managed_resume_refused").await;
+        assert_eq!(fixture.identity(), identity);
+        assert_eq!(
+            pane_field(&fixture.pane, "#{session_name}"),
+            fixture.target.name()
+        );
         assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
         Ok(())
     }
@@ -3099,6 +3287,7 @@ mod restored_shell_recovery {
                     &configured,
                     &fixture.state,
                     captured.observation(),
+                    ResumeAttemptPolicy::Automatic,
                 )?,
                 "{command:?}"
             );
@@ -3111,6 +3300,7 @@ mod restored_shell_recovery {
                 &configured,
                 &fixture.state,
                 captured.observation(),
+                ResumeAttemptPolicy::Automatic,
             )?);
         }
         configured.extra_args.clear();
@@ -3121,6 +3311,7 @@ mod restored_shell_recovery {
             &configured,
             &fixture.state,
             captured.observation(),
+            ResumeAttemptPolicy::Automatic,
         )?);
 
         let name = fixture.target.name();
@@ -6017,6 +6208,7 @@ async fn wait_until_left_starting_resolves_on_broadcast() {
             old: Status::Starting,
             new: Status::Waiting,
             at: crate::time::Timestamp::now(),
+            publication_fence: crate::session::status_change::PublicationFence::capture(),
             restores_prior: false,
             boot_seed: false,
         })
@@ -8906,15 +9098,33 @@ async fn assert_send_delivers_captured_snippet(peer_committed: bool) {
 #[tokio::test]
 #[serial_test::serial]
 async fn send_refuses_a_draft_without_stamping_input_recency() -> anyhow::Result<()> {
+    check_input_refusal("claude", "❯", false).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn send_refuses_an_unreadable_input_without_stamping_input_recency() -> anyhow::Result<()> {
+    // Antigravity has no dialog callback. Claude has one, but losing its rule-backed
+    // input must still report the capture failure rather than a missing terminal.
+    check_input_refusal("antigravity", ">", true).await?;
+    check_input_refusal("claude", "❯", true).await
+}
+
+#[cfg(unix)]
+async fn check_input_refusal(tool: &str, prompt: &str, unreadable: bool) -> anyhow::Result<()> {
     use crate::tmux::test_helpers::{
         only_pane_id, wait_for_pane_command, TmuxTestSession, INPUT_BOX_SCRIPT,
     };
     if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
     let mut inst = make_test_instance();
     inst.source_profile = "default".into();
+    inst.tool = tool.to_owned();
+    assert!(inst.blocked_markers().is_empty());
     let id = inst.id.clone();
     let before = inst.last_accessed_at;
     let storage = Storage::new_unwatched("default")?;
@@ -8924,22 +9134,16 @@ async fn send_refuses_a_draft_without_stamping_input_recency() -> anyhow::Result
     })?;
     let name = crate::tmux::Session::generate_name(&id, &inst.title);
     let _pane_guard = TmuxTestSession::from_name(&name);
-    let mut args: Vec<_> = [
-        "new-session",
-        "-d",
-        "-s",
-        &name,
-        "sh",
-        "-c",
-        INPUT_BOX_SCRIPT,
-    ]
-    .map(str::to_owned)
-    .into();
+    let script = INPUT_BOX_SCRIPT.replace('❯', prompt);
+    let draft = format!("{prompt} half typed");
+    let mut args: Vec<_> = ["new-session", "-d", "-s", &name, "sh", "-c", &script]
+        .map(str::to_owned)
+        .into();
     crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
     assert!(crate::tmux::tmux_command().args(args).status()?.success());
     let pane = only_pane_id(&name);
     wait_for_pane_command(&pane, "cat");
-    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
     let tmux = crate::tmux::Session::from_name(&name);
     assert!(crate::tmux::tmux_command()
@@ -8947,7 +9151,7 @@ async fn send_refuses_a_draft_without_stamping_input_recency() -> anyhow::Result
         .status()?
         .success());
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    while !tmux.try_capture_pane_in(&pane, 0)?.contains("❯ half typed") {
+    while !tmux.try_capture_pane_in(&pane, 0)?.contains(&draft) {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the draft never appeared"
@@ -8964,8 +9168,43 @@ async fn send_refuses_a_draft_without_stamping_input_recency() -> anyhow::Result
             })),
         )
     };
+    assert_eq!(
+        inst.input_line_of(&tmux.try_capture_pane_in(&pane, 0)?),
+        crate::tmux::InputLine::Draft
+    );
+    let failed = unreadable.then(|| crate::tmux::test_helpers::fail_input_captures(&pane));
+    if unreadable {
+        // Expire the very first tmux read while the pane and draft are still live.
+        let expired = crate::tmux::TmuxCommandDeadline::until(std::time::Instant::now());
+        assert_eq!(
+            inst.input_line_in(&tmux, &pane, &expired),
+            crate::tmux::InputLine::Unreadable
+        );
+        let mut no_rule = inst.clone();
+        no_rule.tool = "no-input-line-rule".into();
+        assert!(!no_rule.has_input_line_rule());
+        assert_eq!(
+            no_rule.input_line_in(&tmux, &pane, &expired),
+            crate::tmux::InputLine::Unknown
+        );
+        assert_eq!(
+            no_rule.wait_for_input_line_unless(
+                &tmux,
+                &pane,
+                std::time::Duration::ZERO,
+                None::<fn(&str) -> Option<()>>
+            ),
+            crate::tmux::InputLineWait::Cleared
+        );
+    }
     let response = send().await.into_response();
-    let [(header, value)] = crate::daemon::ApiErrorCode::InputLineBusy.header();
+    drop(failed);
+    let code = if unreadable {
+        crate::daemon::ApiErrorCode::InputLineUnreadable
+    } else {
+        crate::daemon::ApiErrorCode::InputLineBusy
+    };
+    let [(header, value)] = code.header();
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(
         response.headers().get(header).and_then(|v| v.to_str().ok()),
@@ -8975,9 +9214,15 @@ async fn send_refuses_a_draft_without_stamping_input_recency() -> anyhow::Result
         storage.load_instances_complete()?[0].last_accessed_at,
         before
     );
+    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+    let error: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(error["error"], code.as_str());
+    if unreadable {
+        assert_eq!(error["message"], crate::tmux::InputLine::UNREADABLE_MESSAGE);
+    }
     let screen = tmux.try_capture_pane_in(&pane, 0)?;
     assert!(
-        screen.contains("❯ half typed") && !screen.contains("automation"),
+        screen.contains(&draft) && !screen.contains("automation"),
         "{screen}"
     );
 
@@ -16800,15 +17045,47 @@ async fn check_repaired_idle_quota_continues_once_after_an_account_switch() {
                 .await;
                 let (state, row, id) = (&fixture.state, &fixture.row, &fixture.row.id);
                 let sup = &state.acp_supervisor;
-                // Seed the durable host repair after the original worker has retired.
+                // A contended writer must leave no partial park to block the retry.
+                let (locked, held) = tokio::sync::oneshot::channel();
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let supervisor = sup.clone();
+                let repair_id = id.to_owned();
+                let timeout = std::time::Duration::from_secs(5);
+                let holder = tokio::task::spawn_blocking(move || {
+                    supervisor.with_sequence_lock(&repair_id, |_| {
+                        locked.send(()).unwrap();
+                        assert!(matches!(
+                            released.recv_timeout(timeout * 2),
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                        ));
+                    });
+                });
+                tokio::time::timeout(timeout, held).await.unwrap().unwrap();
+                let refused = tokio::time::timeout(timeout, sup.publish_repaired_rate_limit_if_seq(
+                    id,
+                    crate::acp::state::RateLimitInfo::undated(),
+                    None,
+                    fixture.head,
+                    None,
+                )).await;
+                drop(release);
+                holder.await.unwrap();
+                assert!(!refused.unwrap());
+                assert_eq!(state.acp_event_store.highest_seq(id).unwrap(), fixture.head);
+
                 assert!(sup.publish_repaired_rate_limit_if_seq(
                     id,
                     crate::acp::state::RateLimitInfo::undated(),
                     None,
                     fixture.head,
-                ));
-                assert!(sup.publish_stopped_if_seq(id, "rate_limited", fixture.head + 1));
+                    None,
+                ).await);
                 let head = fixture.head + 2;
+                let repair = state.acp_event_store.replay_from(id, fixture.head).unwrap();
+                assert!(matches!(repair.as_slice(), [park, terminal]
+                    if matches!(park.event.as_ref(), Event::RateLimit { .. })
+                        && matches!(terminal.event.as_ref(), Event::Stopped { reason, .. }
+                            if reason == "rate_limited")));
                 let mut events = state.acp_events_tx.subscribe();
 
                 if automatic {

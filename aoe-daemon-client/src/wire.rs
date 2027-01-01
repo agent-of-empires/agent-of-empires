@@ -1332,7 +1332,6 @@ pub enum TerminalStartOutcome {
     Started,
     AssociationReplaced {
         prior_session_id: String,
-        after_failed_resume: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_command: Option<String>,
     },
@@ -1372,12 +1371,6 @@ pub struct RestartOutcome {
     pub lifecycle_generation: u64,
     pub profile: String,
     pub target: Option<TerminalTarget>,
-    /// A guarded Terminal restart started fresh after a prior failed resume.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prior_session_id: Option<String>,
-    /// The declared command that reopens `prior_session_id` in the agent, when one is declared.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_command: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1415,9 +1408,6 @@ pub struct RestartAllTarget {
 pub enum RestartAllTargetOutcome {
     Restarted {
         generation: u64,
-        prior_session_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        resume_command: Option<String>,
     },
     Skipped,
     Failed {
@@ -2593,7 +2583,7 @@ pub struct SessionResponse {
     pub initial_prompt_error: Option<String>,
     /// Machine-readable `initial_prompt_error` cause when one applies:
     /// `agent_folder_not_trusted`, `agent_folder_trust_refused`,
-    /// `agent_bypass_not_accepted`, `input_line_busy` or `agent_blocked`.
+    /// `agent_bypass_not_accepted`, `input_line_busy`, `input_line_unreadable` or `agent_blocked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt_error_code: Option<String>,
     pub branch: Option<String>,
