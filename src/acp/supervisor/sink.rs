@@ -106,6 +106,28 @@ pub trait BroadcastSink: Send + Sync + 'static {
         }
     }
 
+    /// Called within the ordered writer; `None` cannot certify the next position.
+    /// A failed insert must not advance the live fold or publish a substitute.
+    fn append_contiguous_from_worker(
+        &self,
+        _session_id: &str,
+        _seq: u64,
+        _data: &AcpEventData,
+    ) -> anyhow::Result<Option<crate::time::Timestamp>> {
+        Ok(None)
+    }
+
+    /// Publish an event just committed by `append_contiguous_from_worker`, in the same writer job.
+    fn broadcast_contiguous_from_worker(
+        &self,
+        _session_id: &str,
+        _seq: u64,
+        _data: &AcpEventData,
+        _generation: u64,
+        _at: crate::time::Timestamp,
+    ) {
+    }
+
     fn establishment_store(&self) -> Option<Arc<EventStore>> {
         None
     }
@@ -705,6 +727,40 @@ impl BroadcastSink for ChannelSink {
         )
     }
 
+    fn append_contiguous_from_worker(
+        &self,
+        session_id: &str,
+        seq: u64,
+        data: &AcpEventData,
+    ) -> anyhow::Result<Option<crate::time::Timestamp>> {
+        blocking_io(|| {
+            self.persister.event_store.record_contiguous_worker_event(
+                session_id,
+                seq,
+                &data.event,
+                &data.metadata,
+            )
+        })
+    }
+
+    fn broadcast_contiguous_from_worker(
+        &self,
+        session_id: &str,
+        seq: u64,
+        data: &AcpEventData,
+        generation: u64,
+        at: crate::time::Timestamp,
+    ) {
+        self.persister.broadcast_tagged(
+            session_id,
+            seq,
+            data,
+            Some(generation),
+            data.event.native_subject(),
+            (Arc::clone(&data.event), Some(at)),
+        );
+    }
+
     fn establishment_store(&self) -> Option<Arc<EventStore>> {
         Some(Arc::clone(&self.persister.event_store))
     }
@@ -1248,7 +1304,7 @@ impl Persister {
         } else {
             None
         };
-        let (event, persisted, recorded_at) = match blocking_io(|| match replay {
+        let (event, recorded_at) = match blocking_io(|| match replay {
             Some((ordinal, replay)) => self
                 .event_store
                 .record_replay_stamped(session_id, seq, event, metadata, ordinal, replay),
@@ -1272,7 +1328,7 @@ impl Persister {
             }
             Ok((RecordDisposition::Inserted, at)) => {
                 self.bind_pending_publication(session_id, seq, data);
-                (Arc::clone(event), true, Some(at))
+                (Arc::clone(event), Some(at))
             }
             // The publisher retries the handoff marker later.
             Err(e) if matches!(event.as_ref(), Event::PromptHandoffFailed { .. }) => {
@@ -1294,16 +1350,10 @@ impl Persister {
                         "The event could not be saved; the native session was not replaced.".into(),
                     ),
                 };
-                (Arc::new(failure), false, None)
+                (Arc::new(failure), None)
             }
         };
-
-        // Fold before broadcasting, in the same seq order the log is written in.
-        let sidebar_status = if persisted {
-            self.event_store
-                .control_cache()
-                .apply_if_cached(session_id, seq, &event, metadata)
-        } else {
+        if recorded_at.is_none() {
             self.event_store.control_cache().record_failed_observation(
                 session_id,
                 seq,
@@ -1314,6 +1364,35 @@ impl Persister {
                 .then_some(native_subject)
                 .flatten(),
             );
+        }
+        self.broadcast_tagged(
+            session_id,
+            seq,
+            data,
+            worker_generation,
+            native_subject,
+            (event, recorded_at),
+        );
+        (seq, recorded_at.is_some())
+    }
+
+    fn broadcast_tagged(
+        &self,
+        session_id: &str,
+        seq: u64,
+        data: &AcpEventData,
+        worker_generation: Option<u64>,
+        native_subject: Option<crate::acp::state::NativeEventSubject>,
+        (event, recorded_at): (Arc<Event>, Option<crate::time::Timestamp>),
+    ) {
+        let metadata = &data.metadata;
+        let persisted = recorded_at.is_some();
+        // Fold before broadcasting, in the same seq order the log is written in.
+        let sidebar_status = if persisted {
+            self.event_store
+                .control_cache()
+                .apply_if_cached(session_id, seq, &event, metadata)
+        } else {
             None
         };
         if metadata.host_action
@@ -1345,7 +1424,6 @@ impl Persister {
         if persisted {
             self.checkpoint(session_id, seq);
         }
-        (seq, persisted)
     }
     fn checkpoint(&self, session_id: &str, seq: u64) {
         if let Some(due) = self
@@ -1378,6 +1456,65 @@ impl Persister {
 mod tests {
     use super::super::test_support::channel_sink;
     use super::*;
+
+    #[tokio::test]
+    async fn next_terminal_waits_for_an_earlier_reservation_to_reach_the_writer() {
+        let (sink, store, mut live, _tmp) = channel_sink();
+        let id = "reserved-before-force";
+        let slot = Arc::new(super::super::SeqCounter::default());
+        // Startup notices can allocate before they queue; the writer must not
+        // treat their unwritten sequence as the durable frontier.
+        let notice_seq = slot.allocate(&mut super::super::lock_recover(&slot.next));
+        let attempt = || {
+            let slot = Arc::clone(&slot);
+            let sink = Arc::clone(&sink);
+            move || {
+                let mut current = super::super::lock_recover(&slot.next);
+                let data = AcpEventData::from_host(Event::Stopped {
+                    reason: "user_forced".into(),
+                    initiator: None,
+                });
+                let seq = *current + 1;
+                let Some(at) = sink.append_contiguous_from_worker(id, seq, &data).unwrap() else {
+                    return false;
+                };
+                slot.allocate(&mut current);
+                sink.broadcast_contiguous_from_worker(id, seq, &data, 1, at);
+                true
+            }
+        };
+        assert!(!write_worker(&*sink, attempt(), None).await.unwrap());
+        assert_eq!(store.highest_seq(id).unwrap(), 0);
+        assert!(matches!(
+            live.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            sink.queue_persisted_in_life(
+                id,
+                notice_seq,
+                Event::SessionNotice {
+                    key: None,
+                    severity: "info".into(),
+                    title: "Earlier notice".into(),
+                    description: None,
+                },
+                Arc::clone(&slot),
+            )
+            .wait(),
+            Some((notice_seq, true))
+        );
+        assert!(write_worker(&*sink, attempt(), None).await.unwrap());
+        let rows = store.replay_from(id, 0).unwrap();
+        assert_eq!(rows.iter().map(|row| row.seq).collect::<Vec<_>>(), [1, 2]);
+        assert!(
+            matches!(rows[1].event.as_ref(), Event::Stopped { reason, .. } if reason == "user_forced")
+        );
+        assert_eq!(
+            [live.try_recv().unwrap().seq, live.try_recv().unwrap().seq],
+            [1, 2]
+        );
+    }
 
     /// A live frame carries the time the log stored, so a live fold and a replay agree.
     #[test]

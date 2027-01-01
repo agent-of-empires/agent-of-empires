@@ -290,6 +290,28 @@ impl TerminalClaim {
         true
     }
 
+    /// Keep a disconnected turn unclaimed until its terminal is durable.
+    /// None means the turn no longer belongs to this path; false is retryable.
+    pub(super) fn claim_after_persisting<T>(
+        &self,
+        epoch: u64,
+        authority: impl FnOnce() -> Option<T>,
+        persist: impl FnOnce() -> bool,
+        settle: impl FnOnce(T),
+    ) -> Option<bool> {
+        let mut state = self.state.lock().expect("terminal claim mutex poisoned");
+        if state.epoch != epoch || state.claimed {
+            return None;
+        }
+        let authority = authority()?;
+        if !persist() {
+            return Some(false);
+        }
+        state.claimed = true;
+        settle(authority);
+        Some(true)
+    }
+
     pub fn publish_claimed(&self, epoch: u64, failed: bool, publish: impl FnOnce()) -> bool {
         let mut state = self.state.lock().expect("terminal claim mutex poisoned");
         if state.epoch != epoch || !state.claimed {
@@ -519,6 +541,34 @@ mod tests {
         assert!(!claim.claim());
         claim.begin_turn();
         assert!(claim.claim());
+    }
+
+    #[test]
+    fn deferred_force_cannot_append_or_retire_after_a_new_turn() {
+        let terminal = TerminalClaim::new();
+        let original = terminal.current_turn();
+        assert_eq!(
+            terminal.claim_after_persisting(
+                original,
+                || Some(()),
+                || false,
+                |_| { panic!("failed append must not retire the runner") }
+            ),
+            Some(false)
+        );
+        assert!(!terminal.claimed());
+
+        terminal.begin_turn();
+        assert_eq!(
+            terminal.claim_after_persisting(
+                original,
+                || Some(()),
+                || panic!("stale Force must not append"),
+                |_| panic!("stale Force must not retire the runner"),
+            ),
+            None
+        );
+        assert!(!terminal.claimed());
     }
 
     #[test]

@@ -1493,9 +1493,39 @@ impl NativeRequestContext {
         self.stop_terminal.is_some()
     }
 
+    pub(super) fn matches_submitted_stop_turn(
+        &self,
+        original: &Self,
+        claim: &std::sync::Arc<super::acp_client::lifecycle::TerminalClaim>,
+        epoch: u64,
+    ) -> bool {
+        self.stop_terminal.as_ref().is_some_and(|stop| {
+            stop.epoch == epoch
+                && std::sync::Arc::ptr_eq(&stop.claim, claim)
+                && Some(stop.prompt) == original.correlation()
+                && self.continues_turn(original)
+        })
+    }
+
     /// A host terminal may follow its unchanged turn across an auxiliary
     /// generation. The drain keeps both exclusions through the durable append.
     pub(super) fn stop_terminal_guard(
+        &self,
+        nonblocking: bool,
+    ) -> anyhow::Result<StopTerminalGuard<'_>> {
+        let guard = self.submitted_stop_guard(nonblocking)?;
+        anyhow::ensure!(
+            self.stop_terminal
+                .as_ref()
+                .is_some_and(|stop| { stop.claim.claimed_turn() == Some(stop.epoch) }),
+            EstablishmentRefusal::Superseded
+        );
+        Ok(guard)
+    }
+
+    /// Exclude Native selection and registry changes for an exact submitted
+    /// Stop, including while a disconnected turn still has an unclaimed terminal.
+    pub(super) fn submitted_stop_guard(
         &self,
         nonblocking: bool,
     ) -> anyhow::Result<StopTerminalGuard<'_>> {
@@ -1515,10 +1545,6 @@ impl NativeRequestContext {
             permission
                 .session
                 .lock_effect_guard(receipt, nonblocking, true)?;
-        anyhow::ensure!(
-            terminal.claim.claimed_turn() == Some(terminal.epoch),
-            EstablishmentRefusal::Superseded
-        );
         Ok(StopTerminalGuard {
             _effect: effect,
             origin: super::state::NativeEventOrigin {

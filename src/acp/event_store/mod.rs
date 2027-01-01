@@ -902,6 +902,38 @@ impl EventStore {
         )
     }
 
+    /// Append without passing an earlier reservation or exposing a failed position.
+    pub(super) fn record_contiguous_worker_event(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        metadata: &EventMetadata,
+    ) -> Result<Option<crate::time::Timestamp>> {
+        #[derive(Debug, thiserror::Error)]
+        #[error("event does not immediately follow the durable journal frontier")]
+        struct NotAtFrontier;
+
+        metadata.validate_for_event(event)?;
+        let json = Self::encode_event(event)?;
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        match self.append_controlled(session_id, seq, event, metadata, now_ms, |tx| {
+            anyhow::ensure!(
+                Self::highest_seq_in_snapshot(tx, session_id)?.checked_add(1) == Some(seq),
+                NotAtFrontier
+            );
+            anyhow::ensure!(
+                Self::insert_scoped_event(tx, session_id, seq, &json, now_ms, metadata)? == 1,
+                "contiguous worker event was not inserted"
+            );
+            Ok(RecordDisposition::Inserted)
+        }) {
+            Ok((_, at)) => Ok(Some(at)),
+            Err(error) if error.is::<NotAtFrontier>() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Append a `RateLimit` whose reset was copied from an earlier event, stamped with when that
     /// reset was originally reported and the window it was reported for. Only an inherited reset
     /// carries the stamp; any other `RateLimit` is observed when it is recorded.

@@ -23,12 +23,13 @@ use super::teardown::{
 };
 use super::{
     lock_recover, with_publication_seq, BroadcastSink, Launcher, PendingContextReset,
-    ResumeReservation, SeqMap, SharedSet, Supervisor, SupervisorError, WorkerKind, Workers,
-    MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
+    ResumeReservation, SeqMap, SharedSet, StartupRequeues, Supervisor, SupervisorError, WorkerKind,
+    Workers, MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
 };
-use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
-use crate::acp::event_sender::{AcpEventData, EventScope, SdkEvent};
+use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, LostAdoptedForce, SpawnConfig};
+use crate::acp::event_sender::{AcpEventData, EventMetadata, EventScope, SdkEvent};
 use crate::acp::mcp_stamp::McpStamp;
+use crate::acp::protocol::{AcpOperationMetadata, AcpPromptObservation};
 use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
 };
@@ -41,6 +42,31 @@ use crate::process::worker_registry;
 /// Bounds recovery of a live runner whose control channel closed.
 const CONTROL_REATTACH_ATTEMPTS: u32 = 3;
 const CONTROL_REATTACH_DEADLINE: Duration = Duration::from_secs(3);
+const FORCE_APPEND_RETRY_MIN: Duration = Duration::from_millis(25);
+const FORCE_APPEND_RETRY_MAX: Duration = Duration::from_secs(1);
+
+#[cfg(any(test, debug_assertions))]
+type RecoveredAppendGate = std::sync::Mutex<Option<(Lease, crate::acp::acp_client::SdkTestGate)>>;
+#[cfg(any(test, debug_assertions))]
+pub static RECOVERED_FORCE_APPEND_FAILED: RecoveredAppendGate = std::sync::Mutex::new(None);
+#[cfg(any(test, debug_assertions))]
+pub static RECOVERED_CONTROL_LOSS_APPEND_FAILED: RecoveredAppendGate = std::sync::Mutex::new(None);
+
+#[cfg(any(test, debug_assertions))]
+async fn observe_recovered_append_failure(gate: &RecoveredAppendGate, lease: &Lease) {
+    let gate = {
+        let mut observer = gate.lock().unwrap();
+        if observer.as_ref().is_some_and(|(owner, _)| owner == lease) {
+            observer.take().map(|(_, gate)| gate)
+        } else {
+            None
+        }
+    };
+    if let Some((entered, release)) = gate {
+        _ = entered.send(());
+        _ = release.await;
+    }
+}
 
 /// Keep reading through a slow append without unbounded per-session buffering.
 const READ_AHEAD_CAPACITY: usize = 256;
@@ -186,7 +212,7 @@ pub(super) struct Drain<S> {
     launcher: Launcher,
     adapter_installer: Option<super::AdapterInstaller>,
     notify: Arc<tokio::sync::Notify>,
-    startup_requeues: SharedSet,
+    startup_requeues: StartupRequeues,
     startup_failures: SharedSet,
     orphan_stops: Arc<OrphanStops>,
     rate_limit_wake: Arc<tokio::sync::Notify>,
@@ -235,6 +261,12 @@ struct StreamEnd {
 struct Recovery {
     loss: ControlLoss,
     attempts: u32,
+}
+
+enum ControlRecovery {
+    Reattached(mpsc::Receiver<SdkEvent>),
+    Lost,
+    Forced(NativeEventOrigin),
 }
 
 /// Only the authority and persistence inputs travel to the shared writer.
@@ -302,11 +334,29 @@ enum ClosedHandle {
     Retire(Lease, bool),
 }
 
+#[derive(Clone, Copy)]
+struct ForcedRetirement {
+    owner: RunnerIdentity,
+    requeue: bool,
+}
+
 enum OwnedPublication {
     Published { current: bool },
     Discarded,
     Failed,
     Superseded,
+}
+
+enum RecoveredForcePublication {
+    Superseded,
+    Deferred,
+    Unwritten,
+    Published(NativeEventOrigin),
+}
+
+enum ConnectionLossPublication {
+    Done,
+    ControlAppendFailed,
 }
 
 pub(super) enum PublicationWait {
@@ -370,7 +420,7 @@ impl PublicationWait {
                     }
                     Self::Request { context, id } => (context.effect_guard().map(drop), id),
                     Self::StopTerminal { context, id } => {
-                        (context.stop_terminal_guard(false).map(drop), id)
+                        (context.submitted_stop_guard(false).map(drop), id)
                     }
                     Self::Constructor { context, id } => {
                         (context.publication_guard().map(drop), id)
@@ -429,7 +479,7 @@ impl<S: BroadcastSink> Drain<S> {
 
     async fn run(mut self, mut lease: Lease, mut inbound: mpsc::Receiver<SdkEvent>) {
         loop {
-            let (returned, end) = self.pump(inbound, &lease).await;
+            let (returned, mut end) = self.pump(inbound, &lease).await;
             self = returned;
             if self.identity_only
                 || lease
@@ -477,7 +527,7 @@ impl<S: BroadcastSink> Drain<S> {
             }
             let probe = self.probe_container(&lease).await;
             if matches!(probe, Some((ContainerState::Gone, _))) {
-                self.retire_closed_handle(&lease, true).await;
+                self.retire_closed_handle(&lease, true, None).await;
                 return;
             }
             let reload_unconfirmed =
@@ -505,17 +555,32 @@ impl<S: BroadcastSink> Drain<S> {
                         return;
                     }
                     lock_recover(&self.startup_failures).insert(self.session_id.clone());
-                    lock_recover(&self.startup_requeues).insert(self.session_id.clone());
+                    lock_recover(&self.startup_requeues).insert(self.session_id.clone(), None);
                 }
                 self.drop_handle(&lease).await;
                 return;
             }
             if !end.agent_unresponsive {
-                let (returned, next_inbound) = self.recover_control_loss(&lease, &end).await;
+                let (returned, recovery) = self.recover_control_loss(&lease, &end).await;
                 self = returned;
-                if let Some(next_inbound) = next_inbound {
-                    inbound = next_inbound;
-                    continue;
+                match recovery {
+                    ControlRecovery::Reattached(next_inbound) => {
+                        inbound = next_inbound;
+                        continue;
+                    }
+                    ControlRecovery::Forced(origin) => {
+                        let owner = origin
+                            .owner
+                            .expect("submitted Force owns an attested runner");
+                        if self
+                            .retire_slow_forced_owner(&lease, owner, !reload_unconfirmed)
+                            .await
+                        {
+                            return;
+                        }
+                        end.escalated_stop = Some(origin);
+                    }
+                    ControlRecovery::Lost => {}
                 }
             }
             self.recovery = None;
@@ -1081,7 +1146,15 @@ impl<S: BroadcastSink> Drain<S> {
             .expect("event writer dropped connection loss publication attempt");
             loss = returned_loss;
             match result {
-                Ok(()) => {
+                Ok(publication) => {
+                    if matches!(publication, ConnectionLossPublication::ControlAppendFailed) {
+                        #[cfg(any(test, debug_assertions))]
+                        observe_recovered_append_failure(
+                            &RECOVERED_CONTROL_LOSS_APPEND_FAILED,
+                            lease,
+                        )
+                        .await;
+                    }
                     #[cfg(any(test, debug_assertions))]
                     {
                         let gate = loss
@@ -1114,11 +1187,139 @@ impl<S: BroadcastSink> Drain<S> {
 }
 
 impl<S: BroadcastSink> PublicationAuthority<S> {
+    fn try_publish_recovered_force(
+        &self,
+        lease: &Lease,
+        client: &AcpClient,
+        force: &LostAdoptedForce,
+        control: &dyn ProcessControl,
+    ) -> Result<RecoveredForcePublication, PublicationWait> {
+        use RecoveredForcePublication::*;
+
+        let Some(owner) = client.connected_runner().filter(|owner| {
+            lease.spawned_runner() == Some(*owner) && owner.birth_fingerprint.is_some()
+        }) else {
+            return Ok(Superseded);
+        };
+        let Some(correlation) = force.scope.correlation() else {
+            return Ok(Superseded);
+        };
+        let workers = self
+            .workers
+            .try_lock()
+            .map_err(|_| PublicationWait::Workers(Arc::clone(&self.workers)))?;
+        let lifecycle = super::try_lock_recover(&self.lifecycle)
+            .ok_or_else(|| PublicationWait::Lifecycle(Arc::clone(&self.lifecycle)))?;
+        if self.identity_only
+            || lease.cancellation().is_cancelled()
+            || lease.retirement().identity_scope().is_some()
+            || lease.retirement().binding_checkpoint().is_some()
+            || lease
+                .retirement()
+                .detaching
+                .load(std::sync::atomic::Ordering::Acquire)
+            || !force.scope.receipt.as_ref().is_some_and(|receipt| {
+                receipt.owner == owner && receipt.attempt.session_id == self.session_id
+            })
+            || !lifecycle
+                .running(&self.session_id)
+                .is_some_and(|(current, identity)| current == *lease && identity == Some(owner))
+            || !workers.get(&self.session_id).is_some_and(|handle| {
+                handle.lease == *lease && std::ptr::eq(handle.client.as_ref(), client)
+            })
+        {
+            return Ok(Superseded);
+        }
+        let stop = match force.scope.submitted_stop_guard(true) {
+            Ok(stop) => stop,
+            Err(error) if error.is::<worker_registry::RegistryBusy>() => {
+                return Err(PublicationWait::StopTerminal {
+                    context: Arc::new(force.scope.clone()),
+                    id: self.session_id.clone(),
+                });
+            }
+            Err(_) => return Ok(Superseded),
+        };
+        if lease.cancellation().is_cancelled()
+            || worker_registry::peek_restart_marker(&self.session_id) == Some(owner.generation)
+        {
+            return Ok(Superseded);
+        }
+        let mut data = AcpEventData::from_host(Event::Stopped {
+            reason: "user_forced".into(),
+            initiator: None,
+        });
+        data.metadata = EventMetadata {
+            scope: EventScope::OperationCurrent,
+            native_origin: Some(stop.origin),
+            operation: Some(AcpOperationMetadata {
+                correlation,
+                outcome: None,
+            }),
+            stopped_prompt: Some(stop.prompt),
+            prompt_observation: Some(AcpPromptObservation::Written {
+                window_id: force.head.window_id,
+            }),
+            ..EventMetadata::history()
+        };
+        let slot = super::sequence_slot(&self.next_seqs, &self.session_id);
+        let Some(mut current) = super::try_lock_recover(&slot.next) else {
+            return Ok(Deferred);
+        };
+        if slot.retired.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(Superseded);
+        }
+        let seq = current.saturating_add(1);
+        let mut appended = Ok(None);
+        // Keep exact custody through the append, claim and TERM.
+        let settled = client.settle_lost_adopted_force(
+            force,
+            || {
+                appended = self
+                    .sink
+                    .append_contiguous_from_worker(&self.session_id, seq, &data);
+                if matches!(appended, Ok(Some(_))) {
+                    slot.allocate(&mut current);
+                    true
+                } else {
+                    false
+                }
+            },
+            || {
+                _ = control.terminate_group(owner);
+            },
+        );
+        drop(current);
+        let origin = stop.origin;
+        drop(stop);
+        drop(lifecycle);
+        drop(workers);
+        Ok(match (settled, appended) {
+            (Some(true), Ok(Some(at))) => {
+                self.sink.broadcast_contiguous_from_worker(
+                    &self.session_id,
+                    seq,
+                    &data,
+                    lease.epoch(),
+                    at,
+                );
+                Published(origin)
+            }
+            (Some(false), Err(error)) => {
+                tracing::warn!(target: "acp.event_store", session = %self.session_id, seq, %error, "recovered Force terminal append failed");
+                Unwritten
+            }
+            (Some(false), Ok(None)) => Deferred,
+            _ => Superseded,
+        })
+    }
+
     fn try_publish_connection_loss(
         &self,
         lease: &Lease,
         loss: &crate::acp::event_sender::ControlPlaneLoss,
-    ) -> Result<(), PublicationWait> {
+    ) -> Result<ConnectionLossPublication, PublicationWait> {
+        use ConnectionLossPublication::*;
         let workers = self
             .workers
             .try_lock()
@@ -1127,28 +1328,28 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
             .get(&self.session_id)
             .filter(|handle| handle.lease == *lease)
         else {
-            return Ok(());
+            return Ok(Done);
         };
         if !handle
             .client
             .owns_connection_loss(&loss.connection, loss.observation)
         {
-            return Ok(());
+            return Ok(Done);
         }
         let Some(origin) = loss.origin else {
-            return Ok(());
+            return Ok(Done);
         };
         let Some(owner) = origin
             .owner
             .filter(|owner| owner.birth_fingerprint.is_some())
         else {
-            return Ok(());
+            return Ok(Done);
         };
         if handle.client.connected_runner() != Some(owner) {
-            return Ok(());
+            return Ok(Done);
         }
         let Some(scope) = &self.history_scope else {
-            return Ok(());
+            return Ok(Done);
         };
         let captured = scope
             .fence
@@ -1162,16 +1363,16 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
         let (_physical, context) = match captured {
             Ok(Some(captured)) => captured,
             Ok(None) => return Err(PublicationWait::Native(Arc::clone(&scope.fence))),
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(Done),
         };
         let registry = match worker_registry::try_registry_lock(&self.session_id) {
             Ok(Some(registry)) => registry,
             Ok(None) => return Err(PublicationWait::Registry(self.session_id.clone())),
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(Done),
         };
         match registry.record() {
-            Ok(Some(record)) if !owner.owns_record(&record) => return Ok(()),
-            Err(_) => return Ok(()),
+            Ok(Some(record)) if !owner.owns_record(&record) => return Ok(Done),
+            Err(_) => return Ok(Done),
             _ => {}
         }
         let lifecycle = super::try_lock_recover(&self.lifecycle)
@@ -1181,7 +1382,7 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
                 .client
                 .owns_connection_loss(&loss.connection, loss.observation)
         {
-            return Ok(());
+            return Ok(Done);
         }
         let observed = loss.observation;
         let proxy_exited = observed.source == crate::acp::state::AcpConnectionSource::Native
@@ -1202,6 +1403,41 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
         data.metadata.scope = EventScope::SessionCurrent;
         data.metadata.availability_denial = true;
         data.metadata.native_origin = Some(origin);
+        if observed.source == crate::acp::state::AcpConnectionSource::Control {
+            // Sticky client loss still holds dispatch if this diagnostic cannot be saved.
+            let slot = super::sequence_slot(&self.next_seqs, &self.session_id);
+            let Some(mut current) = super::try_lock_recover(&slot.next) else {
+                return Ok(Done);
+            };
+            if slot.retired.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(Done);
+            }
+            let seq = current.saturating_add(1);
+            match self
+                .sink
+                .append_contiguous_from_worker(&self.session_id, seq, &data)
+            {
+                Ok(Some(at)) => {
+                    slot.allocate(&mut current);
+                    drop(current);
+                    drop(lifecycle);
+                    drop(workers);
+                    self.sink.broadcast_contiguous_from_worker(
+                        &self.session_id,
+                        seq,
+                        &data,
+                        lease.epoch(),
+                        at,
+                    );
+                    return Ok(Done);
+                }
+                Ok(None) => return Ok(Done),
+                Err(error) => {
+                    tracing::warn!(target: "acp.event_store", session = %self.session_id, seq, %error, "control loss append failed");
+                    return Ok(ControlAppendFailed);
+                }
+            }
+        }
         let seq = with_publication_seq(&self.next_seqs, &self.session_id, |seq| seq);
         drop(lifecycle);
         drop(workers);
@@ -1238,7 +1474,7 @@ impl<S: BroadcastSink> PublicationAuthority<S> {
                 None,
             );
         }
-        Ok(())
+        Ok(Done)
     }
 }
 
@@ -1779,13 +2015,35 @@ impl<S: BroadcastSink> Drain<S> {
 
     /// Keep ownership until a native, requested, or unprovable teardown settles.
     async fn drop_handle(&self, lease: &Lease) {
-        self.retire_closed_handle(lease, false).await;
+        self.retire_closed_handle(lease, false, None).await;
     }
 
-    async fn retire_closed_handle(&self, lease: &Lease, gone: bool) {
+    /// The ordered writer already sent TERM. A surviving runner must go through
+    /// retirement even when there is no budget left to resume it.
+    async fn retire_slow_forced_owner(
+        &self,
+        lease: &Lease,
+        owner: RunnerIdentity,
+        requeue: bool,
+    ) -> bool {
+        wait_for_exit(&*self.process_control, owner, Duration::from_secs(3)).await;
+        if !self.process_control.is_alive(owner) {
+            return false;
+        }
+        self.retire_closed_handle(lease, false, Some(ForcedRetirement { owner, requeue }))
+            .await;
+        true
+    }
+
+    async fn retire_closed_handle(
+        &self,
+        lease: &Lease,
+        gone: bool,
+        forced: Option<ForcedRetirement>,
+    ) {
         let mut detached = false;
         let (lease, gone) = loop {
-            match self.try_drop_handle(lease, gone, detached).await {
+            match self.try_drop_handle(lease, gone, detached, forced).await {
                 Ok(ClosedHandle::Done) => return,
                 Ok(ClosedHandle::Retire(lease, gone)) => break (lease, gone),
                 Ok(ClosedHandle::DetachWork) => {
@@ -1825,6 +2083,7 @@ impl<S: BroadcastSink> Drain<S> {
         lease: &Lease,
         gone: bool,
         detached: bool,
+        forced: Option<ForcedRetirement>,
     ) -> Result<ClosedHandle, ()> {
         let mut workers = self.workers.lock().await;
         let mut lifecycle = lock_recover(&self.lifecycle);
@@ -1832,6 +2091,7 @@ impl<S: BroadcastSink> Drain<S> {
             return Ok(ClosedHandle::Done);
         };
         if &current != lease
+            || forced.is_some_and(|force| identity != Some(force.owner))
             || workers
                 .get(&self.session_id)
                 .is_some_and(|handle| handle.lease != *lease)
@@ -1850,7 +2110,7 @@ impl<S: BroadcastSink> Drain<S> {
         });
         let requested = match super::launch::claimed_stop_for_lease(&registry, lease, identity) {
             Ok(requested) => requested.is_some(),
-            Err(_) if owner_ended => false,
+            Err(_) if owner_ended || forced.is_some() => false,
             Err(_) => {
                 #[cfg(any(test, debug_assertions))]
                 if let Some(entered) = DEFERRED_REGISTRY_OBSERVED.lock().unwrap().take() {
@@ -1861,7 +2121,7 @@ impl<S: BroadcastSink> Drain<S> {
         };
         let record = match registry.record() {
             Ok(record) => record,
-            Err(_) if owner_ended => None,
+            Err(_) if owner_ended && forced.is_none() => None,
             Err(_) => return Err(()),
         };
         let gone = gone
@@ -1869,7 +2129,7 @@ impl<S: BroadcastSink> Drain<S> {
             && identity.is_none_or(|owner| {
                 worker_registry::peek_restart_marker(&self.session_id) != Some(owner.generation)
             });
-        let needs_retirement = requested || owner_ended
+        let needs_retirement = requested || owner_ended || forced.is_some()
             || record.as_ref().is_some_and(|record|
                 record.agent_key == "prime-agent" || record.prime_runtime.is_some())
             || workers.get(&self.session_id).is_some_and(|handle| matches!(
@@ -1895,7 +2155,25 @@ impl<S: BroadcastSink> Drain<S> {
         else {
             return Ok(ClosedHandle::Done);
         };
-        if let Some(handle) = workers.remove(&self.session_id) {
+        let mut handle = workers.remove(&self.session_id);
+        if let Some(force) = forced {
+            let mut requeues = lock_recover(&self.startup_requeues);
+            requeues.remove(&self.session_id);
+            if force.requeue
+                && !requested
+                && matches!(registry.stop(), Ok(None))
+                && record
+                    .as_ref()
+                    .is_none_or(|record| force.owner.owns_record(record))
+                && handle.as_mut().is_some_and(|handle| {
+                    record_restart_attempt(&mut handle.restart_history) <= MAX_RESPAWNS_IN_WINDOW
+                })
+            {
+                // Arm this only after transferring the exact lease to Stopping.
+                requeues.insert(self.session_id.clone(), Some(lease.epoch()));
+            }
+        }
+        if let Some(handle) = handle {
             super::teardown::capture_adapter_route_from_record(
                 &lease,
                 &handle.client,
@@ -1927,7 +2205,7 @@ impl<S: BroadcastSink> Drain<S> {
         mut self,
         lease: &Lease,
         end: &StreamEnd,
-    ) -> (Self, Option<mpsc::Receiver<SdkEvent>>) {
+    ) -> (Self, ControlRecovery) {
         let recovery = self.recovery.take().filter(|_| !end.established);
         let observed = {
             let workers = self.workers.lock().await;
@@ -1946,19 +2224,18 @@ impl<S: BroadcastSink> Drain<S> {
                 .map(|handle| (Arc::clone(&handle.client), handle.client.control_loss()))
         };
         let Some((client, observed)) = observed else {
-            return (self, None);
+            return (self, ControlRecovery::Lost);
         };
         let (loss, attempts) = match recovery {
             Some(recovery) if end.startup_failed || observed.is_some() => {
                 (recovery.loss, recovery.attempts)
             }
             Some(recovery) => {
-                self = self.report_control_loss(lease, client, recovery.loss).await;
-                return (self, None);
+                return self.finish_control_loss(lease, client, recovery.loss).await;
             }
             None => match observed {
                 Some(loss) => (loss, 0),
-                None => return (self, None),
+                None => return (self, ControlRecovery::Lost),
             },
         };
         match self
@@ -1967,13 +2244,74 @@ impl<S: BroadcastSink> Drain<S> {
         {
             Some((inbound, recovery)) => {
                 self.recovery = Some(recovery);
-                (self, Some(inbound))
+                (self, ControlRecovery::Reattached(inbound))
             }
-            None => {
-                self = self.report_control_loss(lease, client, loss).await;
-                (self, None)
+            None => self.finish_control_loss(lease, client, loss).await,
+        }
+    }
+
+    async fn finish_control_loss(
+        self,
+        lease: &Lease,
+        client: Arc<AcpClient>,
+        loss: ControlLoss,
+    ) -> (Self, ControlRecovery) {
+        // An accepted Force must settle literally before the generic lost path
+        // can consume the turn. Recheck all authority after each deferred write.
+        if let Some(force) = client.lost_adopted_force(loss) {
+            use RecoveredForcePublication::*;
+
+            let authority = self.publication_authority();
+            let mut backoff = FORCE_APPEND_RETRY_MIN;
+            loop {
+                let attempt = Arc::clone(&authority);
+                let original = lease.clone();
+                let force = force.clone();
+                let client = Arc::clone(&client);
+                let control = Arc::clone(&self.process_control);
+                let result = super::sink::write_worker(
+                    self.sink.as_ref(),
+                    move || {
+                        attempt.try_publish_recovered_force(&original, &client, &force, &*control)
+                    },
+                    #[cfg(any(test, debug_assertions))]
+                    None,
+                )
+                .await
+                .expect("event writer dropped recovered Force publication attempt");
+                match result {
+                    Ok(Published(origin)) => return (self, ControlRecovery::Forced(origin)),
+                    Ok(Superseded) => break,
+                    Ok(Unwritten | Deferred) => {
+                        #[cfg(any(test, debug_assertions))]
+                        if matches!(result, Ok(Unwritten)) {
+                            observe_recovered_append_failure(&RECOVERED_FORCE_APPEND_FAILED, lease)
+                                .await;
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(backoff) => {},
+                            _ = lease.cancellation().cancelled() => break,
+                        }
+                        backoff = (backoff * 2).min(FORCE_APPEND_RETRY_MAX);
+                    }
+                    Err(wait) => {
+                        if !wait
+                            .settled(
+                                #[cfg(any(test, debug_assertions))]
+                                None,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                }
             }
         }
+        (
+            self.report_control_loss(lease, client, loss).await,
+            ControlRecovery::Lost,
+        )
     }
 
     async fn report_control_loss(
@@ -2441,7 +2779,7 @@ impl<S: BroadcastSink> Drain<S> {
                     return (self, None);
                 }
                 lock_recover(&self.startup_failures).insert(session_id.clone());
-                lock_recover(&self.startup_requeues).insert(session_id.clone());
+                lock_recover(&self.startup_requeues).insert(session_id.clone(), None);
             }
             RestartDecision::Gone => return (self, None),
             RestartDecision::Fenced => {
@@ -3413,7 +3751,8 @@ impl<S: BroadcastSink> Drain<S> {
                     if abandoned {
                         workers.remove(&self.session_id);
                         if original.admission().is_some() {
-                            lock_recover(&self.startup_requeues).insert(self.session_id.clone());
+                            lock_recover(&self.startup_requeues)
+                                .insert(self.session_id.clone(), None);
                         }
                     }
                     abandoned
@@ -3593,14 +3932,9 @@ async fn try_restart_decision(
             _ => return Ok(RestartDecision::Fenced),
         }
     }
-    let now = Instant::now();
     let pre_count = handle.restart_history.len();
-    handle
-        .restart_history
-        .retain(|t| *t >= now - RESTART_WINDOW);
-    let pruned = pre_count - handle.restart_history.len();
-    handle.restart_history.push(now);
-    let count = handle.restart_history.len() as u32;
+    let count = record_restart_attempt(&mut handle.restart_history);
+    let pruned = pre_count + 1 - count as usize;
     debug!(
         target: "acp.supervisor",
         session = %session_id,
@@ -3621,6 +3955,13 @@ async fn try_restart_decision(
         #[cfg(any(test, debug_assertions))]
         WorkerKind::Stdio => RestartDecision::BudgetBurned,
     })
+}
+
+fn record_restart_attempt(history: &mut Vec<Instant>) -> u32 {
+    let now = Instant::now();
+    history.retain(|t| *t >= now - RESTART_WINDOW);
+    history.push(now);
+    history.len() as u32
 }
 
 /// Fence only the runner belonging to the ended connection.
@@ -3678,6 +4019,16 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub fn test_drain_lifecycle_available(&self) -> bool {
         self.lifecycle.try_lock().is_ok()
     }
+    pub async fn test_fill_restart_budget(&self, lease: &Lease) {
+        let mut workers = self.workers.lock().await;
+        let handle = workers
+            .get_mut(lease.session_id())
+            .expect("installed worker");
+        assert_eq!(&handle.lease, lease);
+        assert!(handle.restart_history.is_empty());
+        handle.restart_history = vec![Instant::now(); MAX_RESPAWNS_IN_WINDOW as usize];
+    }
+
     pub async fn test_drain_restart_count(&self, id: &str) -> Option<usize> {
         self.workers
             .lock()
@@ -4925,6 +5276,82 @@ mod tests {
     #[serial_test::serial]
     async fn superseded_queued_restart_budget_advisory_allocates_no_sequence() {
         budget_publication_probe(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn slow_recovered_force_requeues_only_the_retired_admissible_lease() {
+        use crate::acp::runner_lifecycle::{
+            test_support::FakeProcessControl, AdmitError, ResumeKind,
+        };
+
+        let _home = isolate_home();
+        let owner = attested_test_identity(4242, 3);
+        for id in ["eligible", "budget", "stop", "disk-stop", "superseded"] {
+            let control = Arc::new(FakeProcessControl::default());
+            control.immortal(owner.pid);
+            let sup = Supervisor::new(VecSink::new()).with_process_control(control.clone());
+            save_attested_test_record(id, owner.pid, owner.generation);
+            let mut record = worker_registry::load(id).unwrap().unwrap();
+            record.stored_acp_session_id = Some("saved-native".into());
+            worker_registry::save(&record).unwrap();
+            sup.test_install_attached(id, owner).await;
+            let lease = sup.running_lease(id).unwrap();
+            lease.record_scope(record.scope.clone());
+            if id == "budget" {
+                sup.test_fill_restart_budget(&lease).await;
+                sup.note_startup_requeue(id);
+            }
+
+            // Enter at the ordered writer's successful fallback, after its TERM.
+            assert!(control.terminate_group(owner));
+            assert!(
+                recovery_test_drain(&sup, id)
+                    .retire_slow_forced_owner(&lease, owner, true)
+                    .await
+            );
+            assert!(control.signals().contains(&(owner.pid, "KILL")), "{id}");
+            assert_eq!(sup.worker_state(id).await, AcpWorkerState::Stopping, "{id}");
+            assert!(lease.adapter_route().is_some(), "{id}");
+            assert!(
+                matches!(
+                    lock_recover(&sup.lifecycle).admit(id, ResumeKind::Spawn),
+                    Err(AdmitError::TeardownPending)
+                ),
+                "{id}"
+            );
+            assert!(sup.take_startup_requeues().is_empty(), "{id}");
+            if id == "eligible" {
+                assert!(lock_recover(&sup.lifecycle).require_retirement_ack(&lease));
+            }
+
+            if id == "stop" {
+                sup.shutdown(id).await.unwrap();
+                assert_eq!(lease.test_stop_reason().as_deref(), Some("user_stopped"));
+            } else if id == "disk-stop" {
+                worker_registry::request_stop(&record).unwrap();
+            }
+            control.exit(owner.pid);
+            sup.retry_pending_teardowns().await;
+            assert!(worker_registry::load(id).unwrap().is_none(), "{id}");
+            if id == "eligible" {
+                assert!(sup.take_startup_requeues().is_empty(), "waiting for ACK");
+                assert!(lock_recover(&sup.lifecycle).acknowledge_retirement(&lease));
+            }
+            assert!(!sup.is_owned(id).await, "{id}");
+            if id == "superseded" {
+                sup.test_install_attached(id, attested_test_identity(4343, 4))
+                    .await;
+                sup.test_remove_worker(id).await;
+            }
+            let requeues = sup.take_startup_requeues();
+            if id == "eligible" {
+                assert_eq!(requeues, [id]);
+                assert!(sup.take_startup_requeues().is_empty());
+            } else {
+                assert!(requeues.is_empty(), "{id}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -128,7 +128,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// The drain's minimal requeue signal; it does not grant native creation.
     pub fn note_startup_requeue(&self, session_id: &str) {
-        lock_recover(&self.startup_requeues).insert(session_id.to_string());
+        lock_recover(&self.startup_requeues).insert(session_id.to_string(), None);
     }
 
     /// Leave the session mid-teardown, where an unproven settlement parks it.
@@ -2017,6 +2017,27 @@ mod capture {
                 .publish_replay_from_worker(session_id, seq, data, generation, subject, replay);
             self.capture_completed();
             stored
+        }
+        fn append_contiguous_from_worker(
+            &self,
+            session_id: &str,
+            seq: u64,
+            data: &crate::acp::event_sender::AcpEventData,
+        ) -> anyhow::Result<Option<crate::time::Timestamp>> {
+            self.durable
+                .append_contiguous_from_worker(session_id, seq, data)
+        }
+        fn broadcast_contiguous_from_worker(
+            &self,
+            session_id: &str,
+            seq: u64,
+            data: &crate::acp::event_sender::AcpEventData,
+            generation: u64,
+            at: crate::time::Timestamp,
+        ) {
+            self.durable
+                .broadcast_contiguous_from_worker(session_id, seq, data, generation, at);
+            self.capture_completed();
         }
         fn establishment_store(&self) -> Option<Arc<EventStore>> {
             self.durable.establishment_store()
