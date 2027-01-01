@@ -545,6 +545,7 @@ index 45cf141..c376d89 100644
     ["full stat", `${stat}\n${summary}`],
     ["short stat", summary],
     ["abbreviated stat", stat],
+    ["numstat", "1\t1\tmessage.txt\n"],
     ["limited stat", `${stat}\n ...\n 2 files changed, 2 insertions(+), 2 deletions(-)`],
     ["commit metadata", commit],
     ["oneline commit", "b972787 Edit message"],
@@ -559,21 +560,29 @@ ${stat}
 ${summary}
 `,
     ],
+    [
+      "format-patch with a fenced commit message",
+      "From c66f9f7d4a7537e461961f41a9ce19c0d66884ed Mon Sep 17 00:00:00 2001\n" +
+        "Subject: [PATCH] Edit message\n\n```\n$ git blame message.txt\n```\n\n---\n" +
+        `${stat}\n${summary}\n`,
+    ],
     ["patch-with-raw", ":100644 100644 45cf141 c376d89 M\tmessage.txt\n"],
   ];
 
   it.each(preambles)("keeps a Skill patch in the diff view after %s", (_, prefix) => {
     const output = `${prefix}\n${patch}`;
-    const { getByTestId } = open(fixtures.skill, output);
+    const { getByTestId, queryByRole } = open(fixtures.skill, output);
+    const more = queryByRole("button", { name: /Show \d+ more lines?/ });
+    if (more) fireEvent.click(more);
     expect(getByTestId("tool-output").querySelector("pre")?.textContent).toContain("-left\n+right");
     expect(highlightSnippet).toHaveBeenCalledWith(output, expect.objectContaining({ langHint: "diff" }));
   });
 
   it.each(preambles)("keeps fenced %s and patch inside the Skill's markdown", (_, prefix) => {
-    const { getByTestId } = open(fixtures.skill, "```diff\n" + prefix + "\n\n" + patch + "\n```\n\n**Example**");
+    const { getByTestId } = open(fixtures.skill, "````diff\n" + prefix + "\n\n" + patch + "\n````\n\n**Example**");
     const markdown = getByTestId("tool-markdown");
     expect(markdown.querySelector("strong")?.textContent).toBe("Example");
-    expect(markdown.textContent).toContain("+right");
+    expect(markdown.querySelector("pre")?.textContent).toContain("+right");
   });
 
   it("does not scan past a fence after commit metadata", () => {

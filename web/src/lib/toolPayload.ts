@@ -112,14 +112,26 @@ export function parseExact(text: string): unknown {
 const rawSource = (value: unknown): string | null =>
   RAW_JSON.isRawJSON?.(value) ? (value as { rawJSON: string }).rawJSON : null;
 
-// Only a Git header before the first Markdown fence counts.
+// Commit messages can contain fenced examples before the actual patch.
 function hasGitPreamble(text: string): boolean {
   const commit = /^(?:commit [\da-f]{4,64}\b|[\da-f]{4,64} \S|Author: )/;
   const mail = /^From (?:[\da-f]{40}|[\da-f]{64}) Mon Sep 17 00:00:00 2001\r?\n/;
   const raw = /^:[0-7]{6} [0-7]{6} [\da-f]+ [\da-f]+ [A-Z]\d*\s/;
-  const stat = /^(?:\d+ files? changed\b|[^\n]+ \| +(?:\d+|Bin ))/;
+  const stat = /^(?:\d+ files? changed\b|[^\n]+ \| +(?:\d+|Bin )|(?:\d+\t\d+|-\t-)\t\S)/;
   if (!commit.test(text) && !mail.test(text) && !raw.test(text) && !stat.test(text)) return false;
-  return /^(?:[ \t]*```|[ \t]*~~~|diff --(?:git|cc|combined) )/m.exec(text)?.[0].startsWith("diff ") ?? false;
+
+  const markers = /^(?:[ \t]*(`{3,}|~{3,})([^\r\n]*)|diff --(?:git|cc|combined) )/gm;
+  let fence = "";
+  for (const [, delimiter, info] of text.matchAll(markers)) {
+    if (!delimiter) {
+      if (!fence) return true;
+    } else if (!fence) {
+      fence = delimiter;
+    } else if (delimiter.startsWith(fence) && !info.trim()) {
+      fence = "";
+    }
+  }
+  return false;
 }
 const DIFF_OPENING =
   /^(?:(?:Only in |Binary files |Index: |===|RCS file: |retrieving revision )[^\n]*\n)*(?:diff --(?:git|cc|combined) |@@ -\d|--- [^\n]*\n\+\+\+ |diff -[^\n]*\n--- )/;
