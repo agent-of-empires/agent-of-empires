@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildNamespace {
@@ -57,6 +57,37 @@ impl CommandRunner for SystemRunner {
     }
 }
 
+/// A failed load, with whether the start request was sent already.
+#[derive(Debug)]
+pub enum LoadFailure {
+    /// Failed before the start request: no job was asked to start.
+    BeforeStart(Error),
+    /// The start request was sent; the manager may have accepted it.
+    StartAttempted(Error),
+}
+
+impl LoadFailure {
+    pub fn start_attempted(&self) -> bool {
+        matches!(self, Self::StartAttempted(_))
+    }
+
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::BeforeStart(error) | Self::StartAttempted(error) => error,
+        }
+    }
+}
+
+impl std::fmt::Display for LoadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeStart(error) | Self::StartAttempted(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for LoadFailure {}
+
 /// Everything a unit file needs, apart from the platform's naming and paths.
 pub struct ServiceDefinition {
     pub namespace: BuildNamespace,
@@ -95,7 +126,15 @@ pub trait ServiceBackend {
     fn check_job_origin(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()>;
     /// Write is already done. Start the job, or restart it when it is already
     /// running, so an applying install always uses the definition on disk.
-    fn load(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()>;
+    fn load(
+        &self,
+        name: &str,
+        unit_path: &Path,
+        adopt: bool,
+    ) -> std::result::Result<(), LoadFailure>;
+    /// Whether a running or pending job for this definition still exists.
+    /// Ok(false) only when the manager confirms none; Err when it cannot say.
+    fn has_running_or_pending_job(&self, name: &str) -> Result<bool>;
     /// Stop and disable the job after checking its origin. Ok only when the job
     /// is confirmed absent.
     fn stop_and_disable(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()>;

@@ -622,6 +622,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         Err(crate::acp::supervisor::RestartClaimConflict::Restart) => {
             return (
                 StatusCode::CONFLICT,
+                crate::daemon::ApiErrorCode::RestartInProgress.header(),
                 "restart_in_progress: a restart is already in progress for this session",
             )
                 .into_response();
@@ -1574,7 +1575,9 @@ async fn retire_restart_worker(
             Ok(()) => {
                 let mut attempt = None;
                 let store: &dyn crate::session::SessionStore = &native;
-                store.update(|rows, _| {
+                // Arming the selection changes metadata, not lifecycle status. Replaying
+                // the stored Idle here would drop a still-owned Starting before takeover.
+                store.commit_metadata(&mut |rows, _| {
                     let row = rows
                         .iter_mut()
                         .find(|row| row.id == prepare_id)
@@ -4550,6 +4553,7 @@ mod tests {
         .await
         .into_response();
         assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+        assert_eq!(duplicate.headers()["AoE-Error-Code"], "restart_in_progress");
         let body = axum::body::to_bytes(duplicate.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -4568,6 +4572,10 @@ mod tests {
             .expect("replacement launch observes shutdown")
             .expect("restart handler panicked");
         assert_eq!(restart_response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            restart_response.headers()["AoE-Error-Code"],
+            "spawn_cancelled"
+        );
         let body = axum::body::to_bytes(restart_response.into_body(), usize::MAX)
             .await
             .unwrap();

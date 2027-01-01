@@ -80,6 +80,10 @@ pub enum ApiErrorCode {
     /// A native client did not name the Daemon's runtime protocol version.
     ProtocolMismatch,
     RuntimeEpochMismatch,
+    /// A stop or superseding launch cancelled a structured worker start.
+    SpawnCancelled,
+    /// Another caller already owns this structured worker restart.
+    RestartInProgress,
     ResumeFailed,
     ResumeTargetRefused,
     ImportRefused,
@@ -320,6 +324,8 @@ impl ApiErrorCode {
             Self::TlsRequired => "tls_required",
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
+            Self::SpawnCancelled => "spawn_cancelled",
+            Self::RestartInProgress => "restart_in_progress",
             Self::ResumeFailed => "resume_failed",
             Self::ResumeTargetRefused => "resume_target_refused",
             Self::ImportRefused => "import_refused",
@@ -476,6 +482,8 @@ impl ApiErrorCode {
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
+            | Self::SpawnCancelled
+            | Self::RestartInProgress
             | Self::ResumeFailed
             | Self::AcpConnectionUnavailable
             | Self::LaunchIndeterminate
@@ -729,6 +737,8 @@ impl ApiErrorCode {
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
             b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
+            b"spawn_cancelled" => Self::SpawnCancelled,
+            b"restart_in_progress" => Self::RestartInProgress,
             b"resume_failed" => Self::ResumeFailed,
             b"resume_target_refused" => Self::ResumeTargetRefused,
             b"import_refused" => Self::ImportRefused,
@@ -1348,6 +1358,8 @@ mod tests {
             TlsRequired,
             ProtocolMismatch,
             RuntimeEpochMismatch,
+            SpawnCancelled,
+            RestartInProgress,
             ResumeFailed,
             ResumeTargetRefused,
             ImportRefused,
