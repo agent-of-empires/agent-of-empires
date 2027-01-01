@@ -14,8 +14,10 @@ use tokio::sync::{broadcast, RwLock};
 use super::state::{instance_lock_in, AppState};
 #[cfg(test)]
 pub(crate) use crate::acp::startup_claim::retry_test_gate;
+use crate::acp::startup_claim::{
+    neutral_after_retry_failure, RetryStartupPublication, RetryStartupReport, StartupErrorClaim,
+};
 pub(crate) use crate::acp::startup_claim::{RetryAttempt, RetryOrigin, RetryStarting};
-use crate::acp::startup_claim::{RetryStartupPublication, RetryStartupReport, StartupErrorClaim};
 use crate::acp::state::Event;
 use crate::server::{acp_ws, api};
 
@@ -2929,27 +2931,13 @@ impl Drop for RetryStartingGuard {
     }
 }
 
-// Host handoff markers affect transcript delivery, not sidebar status or startup errors.
-// Keyed notices can change quota state, and qualified events can carry native effects.
-fn neutral_after_retry_failure(
-    event: &Event,
-    metadata: &crate::acp::event_sender::EventMetadata,
-) -> bool {
-    matches!(
-        event,
-        Event::ConversationSummary { .. }
-            | Event::PromptHandoffFailed { .. }
-            | Event::SessionNotice { key: None, .. }
-    ) && *metadata == crate::acp::event_sender::EventMetadata::host(event)
-}
-
 fn retry_failure_tail_is_neutral(
     mut frontier: u64,
     latest: u64,
     events: Vec<crate::acp::event_store::StoredEvent>,
-    failed_notices: Vec<u64>,
+    failed_writes: Vec<u64>,
 ) -> bool {
-    let mut failed = failed_notices.into_iter().peekable();
+    let mut failed = failed_writes.into_iter().peekable();
     for event in events {
         while let Some(seq) = failed.next_if(|seq| *seq < event.seq) {
             if frontier.checked_add(1) != Some(seq) {
@@ -3188,8 +3176,8 @@ async fn revert_retry_starting(
                         // A notice can be allocated but not yet queued.
                         supervisor.wait_for_retry_history(&session);
                         supervisor.flush_events();
-                        let failed =
-                            supervisor.retry_history_failed_notices(&session, frontier, latest);
+                        let failed = supervisor
+                            .retry_history_failed_neutral_writes(&session, frontier, latest);
                         store
                             .replay_through(&session, frontier, latest)
                             .map(|events| {
@@ -5107,9 +5095,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
-    async fn resumed_retry_startup_crosses_only_certified_failed_notices() {
+    async fn resumed_retry_startup_crosses_only_certified_failed_neutral_writes() {
         for case in [
             "incompatible-notice-failed",
+            "incompatible-summary-failed",
+            "incompatible-handoff-failed",
             "incompatible-unknown-gap",
             "incompatible-keyed-notice",
         ] {
@@ -5481,6 +5471,8 @@ mod tests {
             | "notice-replacement"
             | "incompatible-replacement"
             | "incompatible-notice-failed"
+            | "incompatible-summary-failed"
+            | "incompatible-handoff-failed"
             | "incompatible-unknown-gap"
             | "incompatible-keyed-notice" => {
                 // Force the durable publication to precede replacement,
@@ -5553,6 +5545,33 @@ mod tests {
                             matches!(tail.as_slice(), [summary] if summary.seq == startup_seq + 2
                             && matches!(summary.event.as_ref(), Event::ConversationSummary { .. }))
                         );
+                    }
+                    "incompatible-summary-failed" | "incompatible-handoff-failed" => {
+                        if case == "incompatible-summary-failed" {
+                            reject_append("ConversationSummary");
+                            state.acp_supervisor.publish_conversation_summary(
+                                &id,
+                                "late summary".into(),
+                                0,
+                            );
+                        } else {
+                            reject_append("PromptHandoffFailed");
+                            assert!(!state.acp_supervisor.publish_prompt_handoff_failed(
+                                &id,
+                                "test-prompt".into(),
+                                PromptHandoffFailure {
+                                    outcome: PromptHandoffOutcome::Refused,
+                                    reason: "previous worker retired".into(),
+                                    attempt: 1,
+                                },
+                            ));
+                        }
+                        assert_eq!(state.acp_supervisor.latest_seq(&id), startup_seq + 1);
+                        assert!(state
+                            .acp_event_store
+                            .replay_through(&id, startup_seq, startup_seq + 1)
+                            .unwrap()
+                            .is_empty());
                     }
                     "incompatible-unknown-gap" => {
                         reject_append("ThinkingStarted");
@@ -5704,6 +5723,8 @@ mod tests {
                 | "incompatible"
                 | "incompatible-detail-failed"
                 | "incompatible-notice-failed"
+                | "incompatible-summary-failed"
+                | "incompatible-handoff-failed"
                 | "incompatible-handoff-queue"
         ) {
             if case == "profile-move" {

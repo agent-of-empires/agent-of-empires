@@ -102,7 +102,7 @@ pub struct SeqCounter {
     // Serializes Retry failures with notice, summary and handoff producers.
     // The writer never takes this lock.
     retry_history: std::sync::Mutex<()>,
-    failed_retry_notices: std::sync::Mutex<std::collections::VecDeque<u64>>,
+    failed_neutral_writes: std::sync::Mutex<std::collections::VecDeque<u64>>,
     next: std::sync::Mutex<u64>,
     last: std::sync::atomic::AtomicU64,
     life: u64,
@@ -120,7 +120,7 @@ impl SeqCounter {
     fn starting_at(seq: u64) -> Self {
         Self {
             retry_history: Default::default(),
-            failed_retry_notices: Default::default(),
+            failed_neutral_writes: Default::default(),
             next: std::sync::Mutex::new(seq),
             retired: Default::default(),
             last: std::sync::atomic::AtomicU64::new(seq),

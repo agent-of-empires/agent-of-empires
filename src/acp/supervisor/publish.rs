@@ -176,15 +176,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         });
     }
 
-    /// Writer-confirmed failures of display-only notices in this history, in sequence order.
-    pub fn retry_history_failed_notices(
+    /// Writer-confirmed neutral append failures in this history, in sequence order.
+    pub fn retry_history_failed_neutral_writes(
         &self,
         session_id: &str,
         after: u64,
         through: u64,
     ) -> Vec<u64> {
         let counter = super::sequence_slot(&self.next_seqs, session_id);
-        let failures = super::lock_recover(&counter.failed_retry_notices);
+        let failures = super::lock_recover(&counter.failed_neutral_writes);
         failures
             .iter()
             .copied()

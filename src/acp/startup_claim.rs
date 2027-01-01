@@ -4,6 +4,22 @@
 #[cfg(any(test, debug_assertions))]
 pub mod retry_test_gate;
 
+/// Host-only journal events that cannot change Retry status or its startup diagnostic.
+pub fn neutral_after_retry_failure(
+    event: &crate::acp::state::Event,
+    metadata: &crate::acp::event_sender::EventMetadata,
+) -> bool {
+    use crate::acp::event_sender::EventMetadata;
+    use crate::acp::state::Event;
+
+    matches!(
+        event,
+        Event::ConversationSummary { .. }
+            | Event::PromptHandoffFailed { .. }
+            | Event::SessionNotice { key: None, .. }
+    ) && *metadata == EventMetadata::host(event)
+}
+
 /// The Retry attempt that owns a row's `Starting`, by session id; a frame that settles the row
 /// removes its entry. Never held across an await. Order: `instances`, then the supervisor's
 /// `workers`, then this map; a session's seq counter may be held when this map is taken

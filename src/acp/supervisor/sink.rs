@@ -13,7 +13,7 @@ use crate::acp::event_store::{
     AttachmentBlob, CheckpointWrite, EventStore, RecordDisposition, ResetProvenance,
     UnresolvedBackgroundAgentLaunch,
 };
-use crate::acp::startup_claim::StartupErrorClaim;
+use crate::acp::startup_claim::{neutral_after_retry_failure, StartupErrorClaim};
 use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord};
 
 /// Destination for published events; test sinks override only what they observe.
@@ -1006,6 +1006,17 @@ fn inheritable_rate_limit_reset(
 }
 
 impl Persister {
+    // Call only after an admitted append fails, never after refusal or a missing receipt.
+    fn remember_failed_neutral_write(counter: &super::SeqCounter, seq: u64, data: &AcpEventData) {
+        if neutral_after_retry_failure(&data.event, &data.metadata) {
+            let mut failures = super::lock_recover(&counter.failed_neutral_writes);
+            if failures.len() == 64 {
+                _ = failures.pop_front();
+            }
+            failures.push_back(seq);
+        }
+    }
+
     fn bind_pending_publication(&self, session_id: &str, seq: u64, data: &AcpEventData) {
         let Some(publication) = &data.pending_request else {
             return;
@@ -1075,6 +1086,9 @@ impl Persister {
                         return None;
                     }
                     let result = self.publish_tagged(&session_id, seq, &data, None, None, None);
+                    if !result.1 {
+                        Self::remember_failed_neutral_write(&counter, seq, &data);
+                    }
                     drop(retired);
                     if result.1 && result.0 < seq {
                         counter.rollback(seq);
@@ -1162,20 +1176,8 @@ impl Persister {
                         .then(publish),
                         None => {
                             let receipt = publish();
-                            if !receipt.1
-                                && matches!(
-                                    event.event.as_ref(),
-                                    Event::SessionNotice { key: None, .. }
-                                )
-                            {
-                                // Retain recent proofs only. An evicted or refused slot remains
-                                // an unknown gap, not permission to settle a Retry.
-                                let mut failures =
-                                    super::lock_recover(&counter.failed_retry_notices);
-                                if failures.len() == 64 {
-                                    _ = failures.pop_front();
-                                }
-                                failures.push_back(seq);
+                            if !receipt.1 {
+                                Self::remember_failed_neutral_write(&counter, seq, &event);
                             }
                             Some((seq, receipt.1))
                         }
