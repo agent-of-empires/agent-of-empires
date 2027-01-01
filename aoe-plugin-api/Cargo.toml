@@ -11,6 +11,9 @@ readme = "README.md"
 keywords = ["aoe", "agent-of-empires", "plugin"]
 categories = ["development-tools"]
 
+[lints]
+workspace = true
+
 [dependencies]
 unicode-general-category = "1"
 serde = { version = "1.0", features = ["derive"] }

@@ -151,6 +151,8 @@ pub enum ApiErrorCode {
     RenameBranchNotTied,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
+    /// A declared input-line rule could not read the terminal agent's input box.
+    InputLineUnreadable,
     /// The terminal agent is showing a dialog of its own instead of accepting input.
     AgentBlocked,
     /// Claude Code is asking whether to trust the Session's folder.
@@ -373,6 +375,7 @@ impl ApiErrorCode {
             Self::RenameBranchNotManaged => "rename_branch_not_managed",
             Self::RenameBranchNotTied => "rename_branch_not_tied",
             Self::InputLineBusy => "input_line_busy",
+            Self::InputLineUnreadable => "input_line_unreadable",
             Self::AgentBlocked => "agent_blocked",
             Self::AgentFolderNotTrusted => "agent_folder_not_trusted",
             Self::AgentFolderTrustRefused => "agent_folder_trust_refused",
@@ -501,6 +504,7 @@ impl ApiErrorCode {
             | Self::RenameBranchShared
             | Self::RenameBranchProtected
             | Self::InputLineBusy
+            | Self::InputLineUnreadable
             | Self::AgentBlocked
             | Self::AgentFolderNotTrusted
             | Self::AgentFolderTrustRefused
@@ -773,6 +777,7 @@ impl ApiErrorCode {
             b"rename_branch_not_managed" => Self::RenameBranchNotManaged,
             b"rename_branch_not_tied" => Self::RenameBranchNotTied,
             b"input_line_busy" => Self::InputLineBusy,
+            b"input_line_unreadable" => Self::InputLineUnreadable,
             b"agent_blocked" => Self::AgentBlocked,
             b"agent_folder_not_trusted" => Self::AgentFolderNotTrusted,
             b"agent_folder_trust_refused" => Self::AgentFolderTrustRefused,
@@ -1382,6 +1387,7 @@ mod tests {
             GroupSessionsRequired,
             SessionNotRunning,
             InputLineBusy,
+            InputLineUnreadable,
             AgentBlocked,
             AgentFolderNotTrusted,
             AgentFolderTrustRefused,

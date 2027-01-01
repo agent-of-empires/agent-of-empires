@@ -1601,7 +1601,7 @@ pub mod test_support {
             };
             if let Some(gate) = gate {
                 gate.reached.send(()).unwrap();
-                let _ = gate.release.recv();
+                _ = gate.release.recv();
             }
         }
     }

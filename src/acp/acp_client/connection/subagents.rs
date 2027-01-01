@@ -167,7 +167,7 @@ impl Shared {
             } else {
                 self.event_tx.clone()
             };
-            let _ = sender
+            _ = sender
                 .send(Event::SubagentUpdated {
                     subagent,
                     at: crate::time::Timestamp::now(),
@@ -239,7 +239,7 @@ impl Shared {
         edit: impl FnOnce(&mut SubagentRecord),
     ) {
         let record = self.merge_subagent(route, parent, child, edit);
-        let _ = sender
+        _ = sender
             .send(Event::SubagentUpdated {
                 subagent: record,
                 at: crate::time::Timestamp::now(),
@@ -382,7 +382,7 @@ impl Shared {
             } else {
                 self.event_tx.clone()
             };
-            let _ = sender
+            _ = sender
                 .send(Event::SubagentUpdated {
                     subagent,
                     at: crate::time::Timestamp::now(),
@@ -435,7 +435,7 @@ impl Shared {
                     },
                 );
         }
-        let _ = sender
+        _ = sender
             .send(Event::SubagentUpdated {
                 subagent: record,
                 at: crate::time::Timestamp::now(),
@@ -581,7 +581,7 @@ impl Shared {
         };
         let name = title.clone().or(description.clone()).unwrap_or_default();
         let args = serde_json::json!({ "description": description.or(title), "prompt": prompt });
-        let _ = sender
+        _ = sender
             .send(Event::ToolCallStarted {
                 tool_call: ToolCall {
                     id: message_id.clone(),
@@ -687,14 +687,14 @@ impl Shared {
             {
                 report.handed_back = true;
             }
-            let _ = sender
+            _ = sender
                 .send(Event::SubagentUpdated {
                     subagent,
                     at: crate::time::Timestamp::now(),
                 })
                 .await;
         }
-        let _ = sender
+        _ = sender
             .send(Event::ToolCallCompleted {
                 tool_call_id,
                 is_error,

@@ -1584,7 +1584,7 @@ mod tests {
         }
         let link = root.join(".claude.json");
         let point = |target: &str| {
-            let _ = std::fs::remove_file(&link);
+            crate::session::test_support::remove_fixture_file_if_present(&link);
             std::os::unix::fs::symlink(target, &link).unwrap();
         };
         let read = |hook: &mut dyn FnMut(bool)| {

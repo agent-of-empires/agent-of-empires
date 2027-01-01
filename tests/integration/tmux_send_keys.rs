@@ -16,7 +16,7 @@ struct KillSession<'a> {
 
 impl Drop for KillSession<'_> {
     fn drop(&mut self) {
-        let _ = Command::new("tmux")
+        _ = Command::new("tmux")
             .arg("-S")
             .arg(self.socket)
             .args(["kill-session", "-t", self.name])

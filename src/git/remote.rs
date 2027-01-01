@@ -53,7 +53,8 @@ pub fn clone_repo(url: &str, destination: &Path, shallow: bool) -> Result<()> {
         }
         Ok(None) => {
             if destination.exists() {
-                let _ = std::fs::remove_dir_all(destination);
+                // Best effort: preserve the clone timeout even if the partial checkout cannot be removed.
+                _ = std::fs::remove_dir_all(destination);
             }
             Err(GitError::CloneFailed(
                 "Clone timed out after 5 minutes".to_string(),

@@ -156,7 +156,7 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
             let pct = (bytes as f64 / total as f64 * 100.0) as i64;
             if pct != last_pct && pct % 5 == 0 {
                 eprint!("\rDownloading… {pct}%");
-                let _ = io::stderr().flush();
+                _ = io::stderr().flush();
                 last_pct = pct;
             }
         }
