@@ -206,6 +206,9 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
     if let Some(message) = code.and_then(ApiErrorCode::sandbox_migration_message) {
         return message.into();
     }
+    if let Some(message) = code.and_then(ApiErrorCode::sandbox_cleanup_message) {
+        return message.into();
+    }
     match code {
         Some(ApiErrorCode::ReadOnly) => "Daemon is read-only; request refused".into(),
         Some(ApiErrorCode::LocalOwnerRequired) => "Run this command on the Daemon host through its local Unix socket.".into(),
@@ -1107,9 +1110,23 @@ impl DaemonClient {
             SessionMutation::AbandonPurge(body) => self.http.post(url).json(body),
             SessionMutation::StopAuxiliary(target) => self.http.post(url).json(target),
             SessionMutation::Stop => self.http.post(url),
+            SessionMutation::RetrySandboxCleanup { .. } => self.http.post(url).json(mutation),
             SessionMutation::Access => self.http.patch(url),
             _ => self.http.patch(url).json(mutation),
         })
+    }
+
+    pub async fn retry_sandbox_cleanup(
+        &self,
+        id: &str,
+        attempt_id: &str,
+    ) -> Result<(), DaemonClientError> {
+        let mutation = SessionMutation::RetrySandboxCleanup {
+            attempt_id: attempt_id.to_owned(),
+        };
+        self.request_response(self.session_mutation_request(id, &mutation)?)
+            .await?;
+        Ok(())
     }
 
     pub async fn stop_terminal_session(

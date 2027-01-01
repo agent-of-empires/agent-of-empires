@@ -1550,6 +1550,7 @@ mod workspace_ordering_tests {
             status: "Idle".to_string(),
             lifecycle_reservation: None,
             lifecycle_generation: 0,
+            sandbox_cleanup: None,
             dormant: false,
             idle_dormant_since: None,
             initial_prompt_error: None,

@@ -173,6 +173,7 @@ impl NativeSessionStore {
                 .find(|row| row.id == id)
                 .ok_or(crate::session::SessionGone)?;
             row.ensure_startable()?;
+            row.require_sandbox_cleanup_resolved()?;
             anyhow::ensure!(
                 row.lifecycle_generation == generation
                     && row.title == title
@@ -208,6 +209,7 @@ impl NativeSessionStore {
             .find(|row| &row.id == id)
             .ok_or(crate::session::SessionGone)?;
         row.ensure_startable()?;
+        row.require_sandbox_cleanup_resolved()?;
         anyhow::ensure!(
             &row.title == title
                 && row.lifecycle_generation == *generation
@@ -675,13 +677,22 @@ impl NativeSessionStore {
         lifecycle: Option<crate::session::StorageFlock>,
         settle: impl FnOnce(&mut Instance) -> Result<bool>,
     ) -> Result<()> {
-        // Cleanup must not depend on canonical adoption health.
-        crate::migrations::ensure_schema_supported()?;
-        self.storage.verify_bound_profile()?;
-        let _lifecycle = match lifecycle {
+        let lifecycle = match lifecycle {
             Some(lifecycle) => lifecycle,
             None => self.storage.acquire_instance_lifecycle_lock(id)?,
         };
+        self.settle_lifecycle_row_locked(id, &lifecycle, settle)
+    }
+
+    pub(crate) fn settle_lifecycle_row_locked(
+        &self,
+        id: &str,
+        _lifecycle: &crate::session::StorageFlock,
+        settle: impl FnOnce(&mut Instance) -> Result<bool>,
+    ) -> Result<()> {
+        // Cleanup must not depend on canonical adoption health.
+        crate::migrations::ensure_schema_supported()?;
+        self.storage.verify_bound_profile()?;
         let reload = self
             .runtime
             .block_on(self.state.session_service.disk_reload_guard());

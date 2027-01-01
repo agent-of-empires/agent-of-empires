@@ -66,6 +66,8 @@ pub enum ApiErrorCode {
     GroupMembershipChanged,
     /// An exact ACP stop committed but the Worker retirement is not yet proven.
     AcpWorkerRetirementPending,
+    SandboxCleanupPending,
+    SandboxCleanupRecoveryRequired,
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,
     PendingTargetGone,
@@ -287,6 +289,8 @@ impl ApiErrorCode {
             Self::StaleTarget => "stale_target",
             Self::GroupMembershipChanged => "group_membership_changed",
             Self::AcpWorkerRetirementPending => "acp_worker_retirement_pending",
+            Self::SandboxCleanupPending => "sandbox_cleanup_pending",
+            Self::SandboxCleanupRecoveryRequired => "sandbox_cleanup_recovery_required",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
             Self::ApprovalRefused => "approval_refused",
@@ -425,6 +429,14 @@ impl ApiErrorCode {
         }
     }
 
+    pub const fn sandbox_cleanup_message(self) -> Option<&'static str> {
+        match self {
+            Self::SandboxCleanupPending => Some("The Session is stopped, but its sandbox may still be running. Retry sandbox cleanup before starting it."),
+            Self::SandboxCleanupRecoveryRequired => Some("The Session is stopped, but AoE cannot safely find its sandbox. Check the original runtime and container on the Daemon host before starting it."),
+            _ => None,
+        }
+    }
+
     pub const fn status(self) -> StatusCode {
         match self {
             Self::ReadOnly
@@ -441,6 +453,8 @@ impl ApiErrorCode {
             | Self::StaleTarget
             | Self::GroupMembershipChanged
             | Self::AcpWorkerRetirementPending
+            | Self::SandboxCleanupPending
+            | Self::SandboxCleanupRecoveryRequired
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
@@ -667,6 +681,8 @@ impl ApiErrorCode {
             b"stale_target" => Self::StaleTarget,
             b"group_membership_changed" => Self::GroupMembershipChanged,
             b"acp_worker_retirement_pending" => Self::AcpWorkerRetirementPending,
+            b"sandbox_cleanup_pending" => Self::SandboxCleanupPending,
+            b"sandbox_cleanup_recovery_required" => Self::SandboxCleanupRecoveryRequired,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
             b"approval_refused" => Self::ApprovalRefused,
@@ -1275,6 +1291,8 @@ mod tests {
             PinNamespaceBusy,
             OutcomeUnconfirmed,
             AcpWorkerRetirementPending,
+            SandboxCleanupPending,
+            SandboxCleanupRecoveryRequired,
             CleanupInventoryUnavailable,
             MaintenanceUnavailable,
             CleanupPlanCapacity,

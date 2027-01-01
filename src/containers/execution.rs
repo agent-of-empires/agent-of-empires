@@ -96,6 +96,36 @@ fn storage_options(options: &Value) -> Vec<String> {
     options
 }
 
+fn is_full_container_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The whole diagnostic, not just a marker or an ID mentioned elsewhere in stderr.
+fn is_exact_container_absence(
+    kind: crate::session::ContainerRuntimeName,
+    stderr: &str,
+    id: &str,
+) -> bool {
+    use crate::session::ContainerRuntimeName as Name;
+    let stderr = stderr.strip_suffix('\n').unwrap_or(stderr);
+    let stderr = stderr.strip_suffix('\r').unwrap_or(stderr);
+    match kind {
+        Name::Docker => {
+            stderr.strip_prefix("Error response from daemon: No such container: ") == Some(id)
+        }
+        Name::Podman => {
+            stderr
+                .strip_prefix("Error: no container with name or ID \"")
+                .and_then(|message| message.strip_suffix("\" found: no such container"))
+                == Some(id)
+        }
+        Name::AppleContainer => false,
+    }
+}
+
 impl crate::session::SandboxPin {
     /// Whether the configured runtime does not reach the pinned container.
     pub fn is_elsewhere(&self) -> bool {
@@ -140,43 +170,318 @@ impl crate::session::SandboxPin {
         (elsewhere, runtime)
     }
 
-    /// Structured Stop already knows the target. Comparing with the configured runtime is
-    /// unnecessary, and its probes could spend the budget before the saved runtime gets a turn.
-    pub(crate) fn stop_recorded(&self, deadline: std::time::Instant) -> anyhow::Result<()> {
-        if self.runtime.kind != crate::session::ContainerRuntimeName::Podman
-            || self.runtime.endpoint != "local://podman"
+    pub(crate) fn supports_cleanup_retry(&self) -> bool {
+        use crate::session::ContainerRuntimeName as Name;
+        let runtime = &self.runtime;
+        if !is_full_container_id(&self.container_id)
+            || !runtime.program.is_absolute()
+            || !runtime.cwd.is_absolute()
         {
-            return self
-                .runtime
-                .stop_container_elsewhere(&self.container_id, deadline)
-                .map(drop);
+            return false;
         }
+        let explicit_endpoint =
+            runtime
+                .endpoint
+                .split_once("://")
+                .is_some_and(|(scheme, address)| {
+                    !scheme.is_empty() && !address.is_empty() && scheme != "local"
+                })
+                && RuntimeExecutionSnapshot::validate_endpoint(&runtime.endpoint).is_ok();
+        match runtime.kind {
+            Name::Docker => {
+                explicit_endpoint
+                    && runtime.value("DOCKER_HOST") == Some(runtime.endpoint.as_str())
+                    && runtime.value("DOCKER_CONTEXT").is_none()
+            }
+            Name::Podman if runtime.endpoint == "local://podman" => {
+                self.store.as_ref().is_some_and(|store| {
+                    std::path::Path::new(&store.graph_root).is_absolute()
+                        && std::path::Path::new(&store.run_root).is_absolute()
+                        && !store.driver.is_empty()
+                })
+            }
+            Name::Podman => {
+                explicit_endpoint
+                    && runtime.value("CONTAINER_HOST") == Some(runtime.endpoint.as_str())
+                    && runtime.value("CONTAINER_CONNECTION").is_none()
+            }
+            Name::AppleContainer => false,
+        }
+    }
+
+    /// Resolve only the recorded stop. Do not select a name or the configured runtime.
+    pub fn retry_stop(&self) -> anyhow::Result<()> {
+        self.retry_stop_until(std::time::Instant::now() + RECORDED_STOP_BUDGET)
+    }
+
+    fn retry_stop_until(&self, deadline: std::time::Instant) -> anyhow::Result<()> {
+        use crate::session::ContainerRuntimeName as Name;
+        let manual = crate::session::SandboxCleanupBlocked::manual_recovery;
+        anyhow::ensure!(self.supports_cleanup_retry(), manual());
+        let mut recorded = self.runtime.clone();
+        match recorded.kind {
+            Name::Docker => {
+                recorded.routing.push(("DOCKER_CONTEXT".into(), None));
+                recorded
+                    .global_arguments
+                    .push(format!("--host={}", recorded.endpoint));
+            }
+            Name::Podman if recorded.endpoint == "local://podman" => {
+                let store = self
+                    .store
+                    .as_ref()
+                    .expect("eligible local Podman has a store");
+                recorded.global_arguments.push("--remote=false".into());
+                recorded.global_arguments.extend(store.arguments());
+                let observed = recorded.probe_podman_store(deadline).map_err(|error| {
+                    if error.is::<InvalidPodmanStore>() {
+                        manual().into()
+                    } else {
+                        error
+                    }
+                })?;
+                anyhow::ensure!(
+                    store.is_same(&observed) && store.options == observed.options,
+                    manual()
+                );
+            }
+            Name::Podman => {
+                recorded.routing.push(("CONTAINER_CONNECTION".into(), None));
+                recorded.global_arguments.extend([
+                    "--remote=true".into(),
+                    format!("--url={}", recorded.endpoint),
+                ]);
+            }
+            Name::AppleContainer => unreachable!("name-only runtime is not eligible"),
+        }
+        recorded.stop_exact_container(&self.container_id, deadline, true)
+    }
+
+    /// Initial Structured Stop only: without a saved store, require positive identification
+    /// before Stop and a positive stopped observation afterward. This is not Retry authority.
+    pub(crate) fn stop_legacy_local_podman(
+        &self,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<()> {
+        use crate::session::ContainerRuntimeName::Podman;
+        anyhow::ensure!(
+            self.runtime.kind == Podman
+                && self.runtime.endpoint == "local://podman"
+                && self.store.is_none()
+                && self.runtime.program.is_absolute()
+                && self.runtime.cwd.is_absolute()
+                && is_full_container_id(&self.container_id),
+            crate::session::SandboxCleanupBlocked::manual_recovery()
+        );
         let mut recorded = self.runtime.clone();
         recorded.global_arguments.push("--remote=false".into());
-        if let Some(store) = &self.store {
-            recorded.global_arguments.extend(store.arguments());
-            return recorded
-                .stop_container_elsewhere(&self.container_id, deadline)
-                .map(drop);
+        recorded.stop_exact_container(&self.container_id, deadline, false)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cleanup_retry_tests {
+    use super::*;
+    use crate::session::{ContainerRuntimeName, SandboxCleanupBlocked, SandboxPin};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn pin(dir: &std::path::Path, script: &str) -> SandboxPin {
+        let mut runtime: RuntimeExecutionSnapshot =
+            serde_json::from_value(persisted_sample()).unwrap();
+        runtime.program = dir.join("runtime");
+        runtime.cwd = dir.to_owned();
+        std::fs::write(&runtime.program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&runtime.program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        SandboxPin {
+            runtime,
+            container_id: "a".repeat(64),
+            store: None,
         }
-        // A legacy pin did not record the store. Only a positive match for its immutable
-        // ID can authorize a stop; absence in the store selected now says nothing.
-        let args = ["container", "inspect", "-f", "{{.ID}}", &self.container_id].map(str::to_owned);
-        let until = deadline.min(std::time::Instant::now() + RECORDED_PROBE_LIMIT);
-        let observed = recorded
-            .runtime()
-            .base
-            .probe_output_until(&mut recorded.command(&args), until)?;
-        anyhow::ensure!(
-            observed.status.success()
-                && std::str::from_utf8(&observed.stdout)?.trim() == self.container_id,
-            "could not verify the legacy Podman container on its recorded route"
+    }
+
+    #[test]
+    fn local_podman_wrong_store_never_reaches_container_inspection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pin = pin(
+            dir.path(),
+            r#"
+            printf '%s\n' "$1 $2 $3 $4 $5 $6 $7 $8 $9" >> calls
+            printf '/wrong-graph\n/run\noverlay\n{}\n'
+        "#,
         );
-        anyhow::ensure!(
-            recorded.stop_container_elsewhere(&self.container_id, deadline)?,
-            "the legacy Podman container could no longer be verified at stop"
+        pin.runtime.kind = ContainerRuntimeName::Podman;
+        pin.runtime.endpoint = "local://podman".into();
+        pin.runtime.global_arguments.clear();
+        assert!(!pin.supports_cleanup_retry());
+        pin.store = Some(PodmanStore {
+            graph_root: "/graph".into(),
+            run_root: "/run".into(),
+            driver: "overlay".into(),
+            options: Vec::new(),
+        });
+        assert!(pin.retry_stop().unwrap_err().is::<SandboxCleanupBlocked>());
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.starts_with(
+            "--remote=false --root /graph --runroot /run --storage-driver overlay info "
+        ));
+    }
+
+    #[test]
+    fn docker_retry_after_saved_program_and_cwd_are_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pin = pin(
+            dir.path(),
+            r#"
+            printf '%s\n' "$*" >> calls
+            case "$3" in
+                container) [ -e stopped ] && running=false || running=true
+                           printf '%s|%s\n' "$7" "$running" ;;
+                stop) : > stopped ;;
+                *) exit 1 ;;
+            esac
+        "#,
         );
-        Ok(())
+        pin.runtime.cwd = dir.path().join("work");
+        let parked = dir.path().join("parked");
+        std::fs::create_dir(&pin.runtime.cwd).unwrap();
+        std::fs::rename(&pin.runtime.program, &parked).unwrap();
+        assert!(!pin.retry_stop().unwrap_err().is::<SandboxCleanupBlocked>());
+        std::fs::rename(&parked, &pin.runtime.program).unwrap();
+        std::fs::rename(&pin.runtime.cwd, &parked).unwrap();
+        assert!(!pin.retry_stop().unwrap_err().is::<SandboxCleanupBlocked>());
+        std::fs::rename(&parked, &pin.runtime.cwd).unwrap();
+        assert!(!pin.runtime.cwd.join("calls").exists());
+        pin.retry_stop().unwrap();
+        assert!(pin.runtime.cwd.join("stopped").is_file());
+    }
+
+    #[test]
+    fn docker_retry_requires_unambiguous_exact_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = pin(
+            dir.path(),
+            r#"
+            case "$3" in
+                container) /bin/cat probe.stdout; /bin/cat probe.stderr >&2
+                           [ -e probe.success ] ;;
+                stop) : > unexpected-stop ;;
+                *) exit 1 ;;
+            esac
+        "#,
+        );
+        let id = &pin.container_id;
+        let missing = format!("Error response from daemon: No such container: {id}");
+        let wrong_id = "b".repeat(64);
+        let wrong = format!("Error response from daemon: No such container: {wrong_id}");
+        let observed = format!("{id}|false\n");
+        for (stderr, stdout, success, absent, manual) in [
+            (format!("{missing}\n"), "\n".to_owned(), false, true, false),
+            (wrong.clone(), String::new(), false, false, true),
+            (format!("{wrong}\nrequested: {id}"), String::new(), false, false, true),
+            (format!("{missing}f"), String::new(), false, false, true),
+            (format!("{missing}\n{wrong}"), String::new(), false, false, true),
+            (format!("{missing}\n{missing}"), String::new(), false, false, true),
+            (format!("Error: no container with name or ID \"{id}\" found: no such container"), String::new(), false, false, true),
+            (missing.clone(), observed.clone(), false, false, true),
+            (missing.clone(), observed.clone(), true, false, true),
+            (String::new(), format!("{wrong_id}|false\n"), true, false, true),
+            (String::new(), format!("{id}|false\n{wrong_id}|true\n"), true, false, true),
+            (format!("permission denied while trying to connect to the Docker daemon socket\n{missing}"), String::new(), false, false, false),
+        ] {
+            std::fs::write(dir.path().join("probe.stdout"), &stdout).unwrap();
+            std::fs::write(dir.path().join("probe.stderr"), &stderr).unwrap();
+            if success {
+                std::fs::write(dir.path().join("probe.success"), "").unwrap();
+            } else if dir.path().join("probe.success").exists() {
+                std::fs::remove_file(dir.path().join("probe.success")).unwrap();
+            }
+            let result = pin.retry_stop();
+            assert_eq!(result.is_ok(), absent, "{stderr:?}, {stdout:?}: {result:?}");
+            if let Err(error) = result {
+                assert_eq!(error.is::<SandboxCleanupBlocked>(), manual, "{error:?}");
+            }
+            assert!(!dir.path().join("unexpected-stop").exists());
+        }
+    }
+
+    #[test]
+    fn legacy_local_podman_requires_positive_stopped_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pin = pin(
+            dir.path(),
+            r#"
+            test "$1" = '--remote=false' || exit 1
+            case "$2" in
+                container) test "$5" = '{{.ID}}|{{json .State.Running}}' || exit 1
+                           if [ -e stopped ] && [ ! -e present ]; then
+                               printf 'Error: no container with name or ID "%s" found: no such container\n' "$6" >&2
+                               exit 125
+                           fi
+                           [ -e stopped ] && running=false || running=true
+                           printf '%s|%s\n' "$6" "$running" ;;
+                stop) : > stopped ;;
+                *) exit 1 ;;
+            esac
+        "#,
+        );
+        pin.runtime.kind = ContainerRuntimeName::Podman;
+        pin.runtime.endpoint = "local://podman".into();
+        pin.runtime.global_arguments.clear();
+        let deadline = || std::time::Instant::now() + RECORDED_STOP_BUDGET;
+        assert!(!pin.supports_cleanup_retry());
+        assert!(pin.stop_legacy_local_podman(deadline()).is_err());
+        assert!(dir.path().join("stopped").is_file());
+        std::fs::remove_file(dir.path().join("stopped")).unwrap();
+        std::fs::write(dir.path().join("present"), "").unwrap();
+        pin.stop_legacy_local_podman(deadline()).unwrap();
+        assert!(dir.path().join("stopped").is_file());
+    }
+
+    #[test]
+    fn docker_retry_stops_exact_id_and_checks_that_it_stayed_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = pin(
+            dir.path(),
+            r#"
+            shift
+            test "$1" = '--host=unix:///var/run/docker.sock' || exit 1
+            shift
+            printf '%s\n' "$*" >> calls
+            case "$1" in
+                container) [ -e stopped ] && running=false || running=true
+                           printf '%s|%s\n' "$5" "$running" ;;
+                stop) [ -e allow-effect ] && : > stopped
+                      if [ -e fail-stop ]; then
+                          printf '%s\n' 'Cannot connect to the Docker daemon' >&2
+                          exit 1
+                      fi
+                      exit 0 ;;
+                *) exit 1 ;;
+            esac
+        "#,
+        );
+        assert!(
+            pin.retry_stop().is_err(),
+            "success without stopping is not enough"
+        );
+        std::fs::write(dir.path().join("allow-effect"), "").unwrap();
+        std::fs::write(dir.path().join("fail-stop"), "").unwrap();
+        assert!(
+            pin.retry_stop().is_err(),
+            "stop command failure cannot settle cleanup"
+        );
+        assert!(dir.path().join("stopped").is_file());
+        std::fs::remove_file(dir.path().join("fail-stop")).unwrap();
+        std::fs::remove_file(dir.path().join("stopped")).unwrap();
+        std::fs::remove_file(dir.path().join("calls")).unwrap();
+        pin.retry_stop().unwrap();
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        let lines = calls.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|line| line.ends_with(&pin.container_id)));
+        assert_eq!(lines[1], format!("stop -t 5 {}", pin.container_id));
+        assert_eq!(lines[0], lines[2]);
     }
 }
 
@@ -210,7 +515,88 @@ const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "SSH_AUTH_SOCK",
 ];
 
+#[derive(Debug, thiserror::Error)]
+#[error("Podman did not report its store identity")]
+struct InvalidPodmanStore;
+
 impl RuntimeExecutionSnapshot {
+    fn stop_exact_container(
+        &self,
+        id: &str,
+        deadline: std::time::Instant,
+        allow_absence: bool,
+    ) -> anyhow::Result<()> {
+        use crate::session::ContainerRuntimeName as Name;
+        let manual = crate::session::SandboxCleanupBlocked::manual_recovery;
+        let format = match self.kind {
+            Name::Docker => "{{.Id}}|{{json .State.Running}}",
+            Name::Podman => "{{.ID}}|{{json .State.Running}}",
+            Name::AppleContainer => unreachable!("name-only runtime has no immutable ID"),
+        };
+        let runtime = self.runtime();
+        // Spawn the saved program in the saved cwd. Even ENOENT is an access error, not
+        // evidence about the guest or a reason to discard the saved cleanup authority.
+        let probe = |args: &[&str], until| {
+            runtime
+                .base
+                .probe_output_until(self.command(&[]).args(args), until)
+        };
+        let verify_absence = |output: &std::process::Output| -> anyhow::Result<()> {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Preserve access errors, including those mentioning a not-found marker.
+            runtime.base.classify_probe_failure(&stderr)?;
+            anyhow::ensure!(
+                allow_absence
+                    && output.status.code().is_some()
+                    && output.stdout.iter().all(u8::is_ascii_whitespace)
+                    && is_exact_container_absence(self.kind, &stderr, id),
+                manual()
+            );
+            Ok(())
+        };
+        let reject_conflicting_diagnostic = |stderr: &[u8]| -> anyhow::Result<()> {
+            let stderr = String::from_utf8_lossy(stderr);
+            if runtime.base.is_permission_denied(&stderr) || runtime.base.is_daemon_down(&stderr) {
+                runtime.base.classify_probe_failure(&stderr)?;
+            }
+            anyhow::ensure!(!runtime.base.is_not_found(&stderr), manual());
+            Ok(())
+        };
+        let running = || -> anyhow::Result<bool> {
+            let until = deadline.min(std::time::Instant::now() + RECORDED_PROBE_LIMIT);
+            let output = probe(&["container", "inspect", "-f", format, id], until)?;
+            if !output.status.success() {
+                verify_absence(&output)?;
+                return Ok(false);
+            }
+            reject_conflicting_diagnostic(&output.stderr)?;
+            let inspected = std::str::from_utf8(&output.stdout).map_err(|_| manual())?;
+            let (observed, running) = inspected
+                .trim_end_matches(['\r', '\n'])
+                .split_once('|')
+                .ok_or_else(manual)?;
+            anyhow::ensure!(observed == id, manual());
+            match running {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                _ => Err(manual().into()),
+            }
+        };
+        if running()? {
+            let output = probe(&["stop", "-t", RECORDED_STOP_GRACE, id], deadline)?;
+            if !output.status.success() {
+                // The container may have gone away after inspect. Require exact evidence
+                // and verify again; an ordinary stop failure cannot settle cleanup.
+                verify_absence(&output)
+                    .map_err(|error| error.context("recorded sandbox stop failed"))?;
+            } else {
+                reject_conflicting_diagnostic(&output.stderr)?;
+            }
+            anyhow::ensure!(!running()?, "the recorded sandbox is still running");
+        }
+        Ok(())
+    }
+
     fn runtime(&self) -> ContainerRuntime {
         match self.kind {
             crate::session::ContainerRuntimeName::Docker => ContainerRuntime::docker(),
@@ -278,20 +664,31 @@ impl RuntimeExecutionSnapshot {
         if self.endpoint != "local://podman" {
             return None;
         }
+        self.probe_podman_store(std::time::Instant::now() + RECORDED_PROBE_LIMIT)
+            .ok()
+    }
+
+    fn probe_podman_store(&self, deadline: std::time::Instant) -> anyhow::Result<PodmanStore> {
         let format = "{{.Store.GraphRoot}}\n{{.Store.RunRoot}}\n{{.Store.GraphDriverName}}\n\
                       {{json .Store.GraphOptions}}";
         let args = ["info", "--format", format].map(str::to_owned);
-        let runtime = self.asking();
-        let output = runtime.base.probe_output(&mut self.command(&args)).ok()?;
-        let text = String::from_utf8(output.stdout).ok()?;
-        let mut lines = text.lines().map(str::to_owned);
-        let store = PodmanStore {
-            graph_root: lines.next()?,
-            run_root: lines.next()?,
-            driver: lines.next()?,
-            options: storage_options(&serde_json::from_str(&lines.next()?).ok()?),
-        };
-        output.status.success().then_some(store)
+        let until = deadline.min(std::time::Instant::now() + RECORDED_PROBE_LIMIT);
+        let output = self
+            .runtime()
+            .base
+            .probe_output_until(&mut self.command(&args), until)?;
+        anyhow::ensure!(output.status.success(), "Podman store probe failed");
+        let text = std::str::from_utf8(&output.stdout).map_err(|_| InvalidPodmanStore)?;
+        let mut lines = text.lines();
+        Ok(PodmanStore {
+            graph_root: lines.next().ok_or(InvalidPodmanStore)?.to_owned(),
+            run_root: lines.next().ok_or(InvalidPodmanStore)?.to_owned(),
+            driver: lines.next().ok_or(InvalidPodmanStore)?.to_owned(),
+            options: storage_options(
+                &serde_json::from_str(lines.next().ok_or(InvalidPodmanStore)?)
+                    .map_err(|_| InvalidPodmanStore)?,
+            ),
+        })
     }
 
     pub(crate) fn is_running(&self, name: &str) -> super::error::Result<bool> {
@@ -1158,9 +1555,11 @@ mod tests {
         use std::time::Instant;
 
         let dir = tempfile::tempdir().unwrap();
-        let (mut pin, calls) = fake_sandbox_pin(dir.path(), "recorded-id", 0, "");
+        let id = "a".repeat(64);
+        let (mut pin, calls) = fake_sandbox_pin(dir.path(), &id, 0, "");
         pin.runtime.kind = ContainerRuntimeName::Podman;
         pin.runtime.endpoint = "local://podman".into();
+        pin.runtime.global_arguments.clear();
         let running = dir.path().join("running");
         std::fs::write(&running, "true").unwrap();
         let store_args = "--remote=false --root /saved --runroot /run/saved --storage-driver overlay --storage-opt overlay.mount_program=/bin/fuse";
@@ -1169,11 +1568,20 @@ mod tests {
             &format!(
                 r#"printf '%s\n' "$*" >> '{}'
 case "$*" in
-  '{store_args} stop -t 5 recorded-id') printf false > '{}';;
-  '{store_args} inspect --format '*) ;;
+  '{store_args} stop -t 5 {id}') printf false > '{}';;
+  '{store_args} info --format '*)
+    if [ -e wrong-option ]; then program=/bin/other; else program=/bin/fuse; fi
+    printf '/saved\n/run/saved\noverlay\n{{"overlay.mount_program":{{"Executable":"%s","Version":"irrelevant"}}}}\n' "$program";;
+  '{store_args} container inspect -f {{{{.ID}}}}|{{{{json .State.Running}}}} {id}')
+    if [ -e missing ]; then
+        printf 'Error: no container with name or ID "%s" found: no such container\n' '{id}' >&2
+        exit 125
+    fi
+    printf '{id}|%s\n' "$(/bin/cat '{}')";;
   *) exit 1;;
-esac"#,
+ esac"#,
                 calls.display(),
+                running.display(),
                 running.display(),
             ),
         );
@@ -1185,19 +1593,37 @@ esac"#,
             options: vec!["overlay.mount_program=/bin/fuse".into()],
         });
 
-        assert!(pin.stop_recorded(Instant::now()).is_err());
+        assert!(pin.retry_stop_until(Instant::now()).is_err());
         assert!(
             !calls.exists(),
             "an expired budget must not start a command"
         );
         assert_eq!(std::fs::read_to_string(&running).unwrap(), "true");
 
-        pin.stop_recorded(Instant::now() + RECORDED_STOP_BUDGET)
-            .unwrap();
+        let wrong_option = dir.path().join("wrong-option");
+        std::fs::write(&wrong_option, "").unwrap();
+        assert!(pin
+            .retry_stop()
+            .unwrap_err()
+            .is::<crate::session::SandboxCleanupBlocked>());
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(log.starts_with(&format!("{store_args} info --format ")));
+        assert!(
+            !log.contains(" container inspect ") && !log.contains(" stop "),
+            "{log}"
+        );
+        assert_eq!(std::fs::read_to_string(&running).unwrap(), "true");
+        std::fs::remove_file(wrong_option).unwrap();
+        std::fs::remove_file(&calls).unwrap();
+        pin.retry_stop().unwrap();
         assert_eq!(std::fs::read_to_string(running).unwrap(), "false");
+        std::fs::write(dir.path().join("missing"), "").unwrap();
+        pin.retry_stop().unwrap();
         let log = std::fs::read_to_string(calls).unwrap();
         assert!(
-            log.lines().all(|line| line.starts_with(store_args)),
+            log.lines()
+                .filter(|line| !line.starts_with("{{"))
+                .all(|line| line.starts_with(store_args)),
             "{log}"
         );
     }

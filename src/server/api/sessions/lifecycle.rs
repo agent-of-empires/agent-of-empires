@@ -1600,6 +1600,8 @@ pub(in crate::server::api) enum LifecycleTargetError {
     /// An archived or trashed session refuses to launch or resume (#4116).
     #[error(transparent)]
     Blocked(#[from] crate::session::StartBlocked),
+    #[error(transparent)]
+    SandboxCleanup(#[from] crate::session::SandboxCleanupBlocked),
 }
 
 pub(crate) fn lifecycle_rejection(
@@ -1671,6 +1673,26 @@ pub(crate) fn lifecycle_rejection(
         })
     {
         return Some(crate::server::api::start_blocked_response(blocked));
+    }
+    let cleanup = error
+        .downcast_ref::<crate::session::SandboxCleanupBlocked>()
+        .or_else(|| match error.downcast_ref::<LifecycleTargetError>() {
+            Some(LifecycleTargetError::SandboxCleanup(blocked)) => Some(blocked),
+            _ => None,
+        })
+        .or_else(
+            || match error.downcast_ref::<crate::session::LifecycleReservationError>() {
+                Some(crate::session::LifecycleReservationError::SandboxCleanupBlocked(blocked)) => {
+                    Some(blocked)
+                }
+                _ => None,
+            },
+        );
+    if let Some(blocked) = cleanup {
+        return Some(crate::server::api::api_error_with_code_header(
+            blocked.code(),
+            blocked.to_string(),
+        ));
     }
     if let Some(required) = error.downcast_ref().or_else(|| {
         match error.downcast_ref::<crate::acp::supervisor::SupervisorError>() {
@@ -1810,6 +1832,7 @@ pub(crate) fn reserve_structured_user_stop(row: &mut Instance) -> anyhow::Result
     if row.status == Status::Deleting || row.terminal_handoff.is_some() {
         return Err(LifecycleTargetError::Busy.into());
     }
+    row.require_sandbox_cleanup_resolved()?;
     // Stop supersedes an unpublished launch and an older stop, not unrelated work.
     if let Some((operation, generation)) = row
         .lifecycle_reservation
@@ -2072,8 +2095,8 @@ async fn finish_structured_user_stop(
                     match release_structured_stop(native, id.clone(), generation, worker_only).await {
                         Ok(sandbox_error) => {
                             clear_structured_stop_revival(&pending, &id, generation).await;
-                            if let Some(error) = sandbox_error {
-                                tracing::warn!(target: "containers.runtime", session = %id, %error, "settled Worker stop could not confirm sandbox stop");
+                            if sandbox_error.is_some() {
+                                tracing::warn!(target: "containers.runtime", session = %id, "settled Worker stop could not confirm sandbox stop");
                             }
                         }
                         Err(error) => tracing::warn!(target: "http.api.sessions", session = %id, %error, "settled Worker stop could not release its reservation"),
@@ -2091,13 +2114,8 @@ async fn finish_structured_user_stop(
     publication.map_err(|error| structured_lifecycle_error(state, error))?;
     let sandbox_error = released.map_err(|error| structured_lifecycle_error(state, error))?;
     clear_structured_stop_revival(state, id, generation).await;
-    if let Some(error) = sandbox_error {
-        tracing::warn!(target: "containers.runtime", session = %id, %error, "sandbox stop after structured stop failed");
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "teardown_pending",
-            "AoE could not confirm the sandbox container stopped. Check its runtime and retry Stop.",
-        ));
+    if let Some(status) = sandbox_error {
+        return Err(sandbox_cleanup_response(status));
     }
     Ok(())
 }
@@ -2107,33 +2125,181 @@ async fn release_structured_stop(
     id: String,
     generation: u64,
     worker_only: bool,
-) -> anyhow::Result<Option<anyhow::Error>> {
+) -> anyhow::Result<Option<crate::daemon::SandboxCleanupStatus>> {
     use crate::session::SessionStore;
     tokio::task::spawn_blocking(move || {
         let lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
         native.storage().verify_bound_profile()?;
-        let rows = native.storage().load()?;
-        let sandbox_error = rows
-            .iter()
-            .find(|row| row.id == id && row.lifecycle_generation == generation)
-            .and_then(|row| {
-                crate::hooks::cleanup_hook_status_dir(&id);
-                if worker_only {
-                    None
-                } else {
-                    crate::session::worktree_edit::stop_pinned_sandbox_container(row).err()
+        let mut stopped = None;
+        native.settle_lifecycle_row_locked(&id, &lifecycle, |row| {
+            if row.lifecycle_reservation_is_owned(LifecycleOperation::Stop, generation) {
+                if !worker_only && row.is_sandboxed() {
+                    row.sandbox_cleanup = Some(crate::session::SandboxCleanupRecord::for_stop(row));
                 }
-            });
-        // Keep the durable Stop, but release this attempt so the caller can retry.
-        native.release_lifecycle_reservation(
-            &id,
-            crate::session::LifecycleRelease::Reservation(LifecycleOperation::Stop),
-            generation,
-            Some(lifecycle),
-        )?;
-        Ok(sandbox_error)
+                row.release_lifecycle_reservation_if_owned(LifecycleOperation::Stop, generation);
+                stopped = Some(row.clone());
+            }
+            Ok(false)
+        })?;
+        let Some(row) = stopped else {
+            return Ok(None);
+        };
+        crate::hooks::cleanup_hook_status_dir(&id);
+        let Some(record) = row.sandbox_cleanup.as_ref().filter(|_| !worker_only) else {
+            return Ok(None);
+        };
+        let result = if let Some(pin) = record.retry_pin(&row) {
+            pin.retry_stop()
+        } else {
+            crate::session::worktree_edit::stop_pinned_sandbox_container(&row)
+        };
+        if let Err(error) = result {
+            return cleanup_failure(&native, &id, &lifecycle, &row, record, error).map(Some);
+        }
+        settle_sandbox_cleanup(&native, &id, record, lifecycle)?;
+        Ok(None)
     })
     .await?
+}
+
+fn sandbox_cleanup_response(
+    status: crate::daemon::SandboxCleanupStatus,
+) -> axum::response::Response {
+    use crate::daemon::SandboxCleanupStatus;
+    let (code, message) = match status {
+        SandboxCleanupStatus::Retryable => (ApiErrorCode::SandboxCleanupPending,
+            "The session is stopped. AoE could not confirm the sandbox container stopped. Choose Retry sandbox cleanup before starting again."),
+        SandboxCleanupStatus::Manual => (ApiErrorCode::SandboxCleanupRecoveryRequired,
+            "The session is stopped. AoE cannot safely find its sandbox container. Check the original runtime and container for manual recovery before starting again."),
+    };
+    crate::server::api::api_error_with_code_header(code, message)
+}
+
+fn cleanup_failure(
+    native: &crate::server::session_store::NativeSessionStore,
+    id: &str,
+    lifecycle: &crate::session::StorageFlock,
+    row: &Instance,
+    record: &crate::session::SandboxCleanupRecord,
+    error: anyhow::Error,
+) -> anyhow::Result<crate::daemon::SandboxCleanupStatus> {
+    use crate::daemon::SandboxCleanupStatus;
+    tracing::warn!(target: "containers.runtime", session = %id, %error, "sandbox stop could not be confirmed");
+    let status = record.projection(row).status;
+    if status == SandboxCleanupStatus::Retryable
+        && error
+            .downcast_ref::<crate::session::SandboxCleanupBlocked>()
+            .is_some_and(|blocked| blocked.code() == ApiErrorCode::SandboxCleanupRecoveryRequired)
+    {
+        native.settle_lifecycle_row_locked(id, lifecycle, |row| {
+            let current = row
+                .sandbox_cleanup
+                .as_mut()
+                .filter(|current| *current == record)
+                .ok_or(crate::session::LifecycleReservationError::Superseded)?;
+            current.require_manual_recovery();
+            Ok(false)
+        })?;
+        return Ok(SandboxCleanupStatus::Manual);
+    }
+    Ok(status)
+}
+
+fn settle_sandbox_cleanup(
+    native: &crate::server::session_store::NativeSessionStore,
+    id: &str,
+    expected: &crate::session::SandboxCleanupRecord,
+    lifecycle: crate::session::StorageFlock,
+) -> anyhow::Result<()> {
+    native.settle_lifecycle_row_locked(id, &lifecycle, |row| {
+        anyhow::ensure!(
+            row.sandbox_cleanup.as_ref() == Some(expected),
+            crate::session::LifecycleReservationError::Superseded
+        );
+        row.sandbox_cleanup = None;
+        Ok(false)
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetrySandboxCleanupBody {
+    attempt_id: String,
+}
+
+pub async fn retry_sandbox_cleanup(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<RetrySandboxCleanupBody>,
+) -> axum::response::Response {
+    use crate::server::session_store::NativeSessionStore;
+    use crate::session::SessionStore;
+    if let Some(response) = crate::server::api::read_only_block(&state) {
+        return response;
+    }
+    let retry_state = state.clone();
+    let session_id = id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Handle::current();
+        let _namespace = runtime.block_on(retry_state.profile_namespace.read());
+        let _submission = runtime
+            .block_on(
+                retry_state
+                    .session_service
+                    .prompt_submission_for_session(&id),
+            )
+            .ok_or(crate::session::SessionGone)?;
+        let instance = runtime.block_on(retry_state.instance_lock(&id));
+        let _guard = runtime.block_on(instance.lock());
+        let profile = runtime
+            .block_on(crate::server::api::find_instance(&retry_state, &id))
+            .ok_or(crate::session::SessionGone)?
+            .source_profile;
+        let native = NativeSessionStore::open(retry_state.clone(), &profile, Some(id.clone()))?;
+        let lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
+        native.storage().verify_bound_profile()?;
+        let rows = native.load()?;
+        let mut matching = rows.iter().filter(|row| row.id == id);
+        let row = matching.next().ok_or(crate::session::SessionGone)?;
+        anyhow::ensure!(
+            matching.next().is_none(),
+            crate::session::LifecycleReservationError::Superseded
+        );
+        anyhow::ensure!(
+            !retry_state.cityhall_mode || row.is_structured(),
+            LifecycleTargetError::CityHall
+        );
+        let record = row
+            .sandbox_cleanup
+            .as_ref()
+            .filter(|record| record.attempt_id() == body.attempt_id)
+            .ok_or(crate::session::LifecycleReservationError::Superseded)?;
+        anyhow::ensure!(
+            !row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()),
+            LifecycleTargetError::Busy
+        );
+        let Some(pin) = record.retry_pin(row) else {
+            return Ok(Some(crate::daemon::SandboxCleanupStatus::Manual));
+        };
+        if let Err(error) = pin.retry_stop() {
+            return cleanup_failure(&native, &id, &lifecycle, row, record, error).map(Some);
+        }
+        settle_sandbox_cleanup(&native, &id, record, lifecycle)?;
+        Ok(None)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|outcome| outcome);
+    match result {
+        Ok(None) => {
+            crate::server::runtime::published_session_response(&state, &session_id, |_| {
+                StatusCode::NO_CONTENT.into_response()
+            })
+            .await
+        }
+        Ok(Some(status)) => sandbox_cleanup_response(status),
+        Err(error) => structured_lifecycle_error(&state, error),
+    }
 }
 
 async fn clear_structured_stop_revival(state: &AppState, id: &str, generation: u64) {
@@ -2240,6 +2406,9 @@ async fn begin_structured_resume(
 ) -> Result<(Instance, Option<PendingResume>), ResumeRefused> {
     use crate::process::worker_registry::{self, ResumeAuthority};
     use crate::session::SessionStore;
+    expected
+        .require_sandbox_cleanup_resolved()
+        .map_err(|error| ResumeRefused::Failed(error.into()))?;
     if expected.status != Status::Stopped && !expected.is_idle_dormant() {
         return Ok((expected, None));
     }
@@ -2263,6 +2432,7 @@ async fn begin_structured_resume(
             .find(|row| row.id == probe_id)
             .ok_or(crate::session::SessionGone)?;
         row.ensure_startable()?;
+        row.require_sandbox_cleanup_resolved()?;
         crate::session::config::enforce_sandbox(row.is_sandboxed())?;
         // Before the stop is consumed: the early check ran on an unlocked row.
         if let Some(body) = &probe_restart {
@@ -2317,6 +2487,7 @@ async fn begin_structured_resume(
                 .find(|row| row.id == expected.id)
                 .ok_or(crate::session::SessionGone)?;
             row.ensure_startable()?;
+            row.require_sandbox_cleanup_resolved()?;
             anyhow::ensure!(row.is_structured(), LifecycleTargetError::NotStructured);
             anyhow::ensure!(
                 row.lifecycle_generation == expected.lifecycle_generation,
@@ -3959,6 +4130,7 @@ async fn admit_restart_sandbox_login(
         .cloned()?;
     // A restart a cheaper check refuses never runs the hook: those checks answer first.
     if row.ensure_startable().is_err()
+        || row.sandbox_cleanup.is_some()
         || matches!(row.status, Status::Creating | Status::Deleting)
         || (state.cityhall_mode && !row.is_structured())
         || *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy
@@ -4065,6 +4237,7 @@ fn reserve_structured_restart(
             && expected_generation.is_none_or(|expected| expected == probe.lifecycle_generation),
         crate::session::LifecycleReservationError::Superseded
     );
+    probe.require_sandbox_cleanup_resolved()?;
     if pending.is_some() {
         // Checks below see the row as resumed; only the reservation write resumes it.
         probe.resume_structured_after_retirement(instance.lifecycle_generation)?;
@@ -4926,6 +5099,7 @@ fn check_agent_preparation_row(
 ) -> Result<(), LifecycleTargetError> {
     row.ensure_startable()
         .map_err(LifecycleTargetError::Blocked)?;
+    row.require_sandbox_cleanup_resolved()?;
     if matches!(row.status, Status::Creating | Status::Deleting)
         || row.has_fresh_lifecycle_reservation(now)
     {
@@ -4975,6 +5149,7 @@ fn check_restart_batch_target(
 
 fn check_restart_batch_admission(row: &Instance, generation: Option<u64>) -> anyhow::Result<()> {
     check_restart_batch_target(row, generation)?;
+    row.require_sandbox_cleanup_resolved()?;
     if generation.is_some() && row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
         return Err(super::restart_all::TargetBusy.into());
     }
@@ -5256,6 +5431,9 @@ async fn prepare_agent_session_inner(
     // peer that shelves it while this request waits.
     if let Err(blocked) = instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
+    }
+    if let Err(blocked) = instance.require_sandbox_cleanup_resolved() {
+        return crate::server::api::api_error_with_code_header(blocked.code(), blocked.to_string());
     }
     let body = match body {
         Ok(body) => body.map(|Json(body)| body).unwrap_or_default(),
@@ -7178,6 +7356,7 @@ mod durable_stop_tests {
         assert!(retained.is_idle_dormant());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
     async fn structured_stop_stops_the_pinned_container_only_for_the_committed_generation() {
@@ -7192,7 +7371,9 @@ mod durable_stop_tests {
             let project = tempfile::tempdir().unwrap();
             let runtime = tempfile::tempdir().unwrap();
             let (pin, calls) =
-                crate::session::test_support::fake_sandbox_pin(runtime.path(), "c1", 0, "");
+                crate::session::test_support::fake_retryable_docker_pin(runtime.path());
+            std::fs::write(runtime.path().join("allow"), "").unwrap();
+            let container_id = pin.container_id.clone();
             let mut row = Instance::new("sandboxed stop", project.path().to_str().unwrap());
             row.source_profile = "default".into();
             row.view = crate::session::View::Structured;
@@ -7201,7 +7382,7 @@ mod durable_stop_tests {
             row.sandbox_info = Some(crate::session::SandboxInfo {
                 provider: None,
                 enabled: true,
-                container_id: Some("c1".into()),
+                container_id: Some(container_id.clone()),
                 image: "img".into(),
                 container_name: "aoe-sandboxed-stop".into(),
                 extra_env: None,
@@ -7254,27 +7435,32 @@ mod durable_stop_tests {
                 let _ = finish_structured_user_stop(&state, &row.id, committed, None).await;
             }
             let log = std::fs::read_to_string(&calls).unwrap_or_default();
-            assert_eq!(
-                log.trim(),
-                if superseded || kill == Some(true) {
-                    ""
-                } else {
-                    "inspect --format {{json .Config.Entrypoint}}|{{json .HostConfig.Init}}|{{json .Config.StopTimeout}}|{{json .State.Pid}} c1\nstop -t 5 c1"
-                },
-                "superseded={superseded}, kill={kill:?}"
-            );
+            if superseded || kill == Some(true) {
+                assert!(log.is_empty(), "{log}");
+            } else {
+                let stops = log
+                    .lines()
+                    .filter(|line| line.contains(" stop "))
+                    .collect::<Vec<_>>();
+                assert_eq!(stops.len(), 1, "{log}");
+                assert!(
+                    stops[0].ends_with(&format!("stop -t 5 {container_id}")),
+                    "{log}"
+                );
+            }
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn structured_stop_retries_a_legacy_podman_pin_only_after_id_verification() {
+    async fn structured_stop_checks_the_legacy_podman_id_before_manual_recovery() {
         use crate::session::test_support::{fake_sandbox_pin, isolate_app_dir, write_script};
 
         let _home = isolate_app_dir();
         let runtime = tempfile::tempdir().unwrap();
-        let (mut pin, calls) = fake_sandbox_pin(runtime.path(), "pinned-id", 0, "");
+        let id = "b".repeat(64);
+        let (mut pin, calls) = fake_sandbox_pin(runtime.path(), &id, 0, "");
         pin.runtime.kind = crate::session::ContainerRuntimeName::Podman;
         pin.runtime.endpoint = "local://podman".into();
         let observed = runtime.path().join("observed");
@@ -7285,35 +7471,39 @@ mod durable_stop_tests {
             &format!(
                 r#"printf '%s\n' "$*" >> '{}'
 case "$*" in
-  '--remote=false container inspect -f {{{{.ID}}}} pinned-id')
-    cat '{}' || {{ echo 'container not found' >&2; exit 1; }} ;;
-  '--remote=false inspect --format '*pinned-id) ;;
-  '--remote=false stop -t 5 pinned-id') test ! -f '{}' && : > '{}' ;;
+  '--remote=false container inspect -f {{{{.ID}}}}|{{{{json .State.Running}}}} {id}')
+    target=$(cat '{}') || {{ echo 'container not found' >&2; exit 1; }}
+    if [ -f '{}' ]; then printf '%s|false\n' "$target"; else printf '%s|true\n' "$target"; fi ;;
+  '--remote=false stop -t 5 {id}') test ! -f '{}' && : > '{}' ;;
   *) exit 64 ;;
 esac"#,
                 calls.display(),
                 observed.display(),
+                stopped.display(),
                 denied.display(),
                 stopped.display()
             ),
         );
-        let mut row = Instance::new("legacy sandbox", runtime.path().to_str().unwrap());
-        row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
-        row.status = Status::Running;
-        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
-            "enabled": true, "image": "fake", "container_name": "legacy", "container_id": "pinned-id",
-        })).unwrap());
-        row.sandbox_pin = Some(pin);
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         for (observed_id, stop_fails, via_delete) in [
             (None, false, true),
             (Some("other-id"), false, false),
-            (Some("pinned-id"), true, true),
-            (Some("pinned-id"), false, false),
+            (Some(id.as_str()), true, true),
+            (Some(id.as_str()), false, false),
         ] {
+            let mut row = Instance::new("legacy sandbox", runtime.path().to_str().unwrap());
+            row.source_profile = "default".into();
+            row.view = crate::session::View::Structured;
+            row.status = Status::Running;
+            row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fake", "container_name": "legacy", "container_id": id,
+        })).unwrap());
+            row.sandbox_pin = Some(pin.clone());
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![row.clone()],
+            );
+            let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             std::fs::write(&calls, "").unwrap();
             if let Some(id) = observed_id {
                 std::fs::write(&observed, id).unwrap();
@@ -7323,17 +7513,21 @@ esac"#,
             } else if denied.exists() {
                 std::fs::remove_file(&denied).unwrap();
             }
-            let (at, id) = (State(state.clone()), Path(row.id.clone()));
+            let (at, session) = (State(state.clone()), Path(row.id.clone()));
             let response = if via_delete {
-                crate::server::api::shutdown_acp(at, id, axum::extract::Query(Default::default()))
-                    .await
-                    .into_response()
+                crate::server::api::shutdown_acp(
+                    at,
+                    session,
+                    axum::extract::Query(Default::default()),
+                )
+                .await
+                .into_response()
             } else {
-                stop_session(at, id, axum::body::Bytes::new())
+                stop_session(at, session, axum::body::Bytes::new())
                     .await
                     .into_response()
             };
-            let target_verified = observed_id == Some("pinned-id");
+            let target_verified = observed_id == Some(id.as_str());
             if target_verified && !stop_fails {
                 assert!(response.status().is_success());
             } else {
@@ -7342,13 +7536,12 @@ esac"#,
                     .await
                     .unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(body["error"], "teardown_pending");
-                assert!(body["message"].as_str().unwrap().contains("retry Stop"));
+                assert_eq!(body["error"], "sandbox_cleanup_recovery_required");
             }
             let log = std::fs::read_to_string(&calls).unwrap();
             assert_eq!(
                 log.lines().next(),
-                Some("--remote=false container inspect -f {{.ID}} pinned-id")
+                Some(format!("--remote=false container inspect -f {{{{.ID}}}}|{{{{json .State.Running}}}} {id}").as_str())
             );
             assert_eq!(
                 log.lines().filter(|line| line.contains(" stop ")).count(),
@@ -7360,6 +7553,10 @@ esac"#,
             assert_eq!(retained.sandbox_pin, row.sandbox_pin);
             assert_eq!(retained.status, Status::Stopped);
             assert!(retained.is_idle_dormant() && retained.lifecycle_reservation.is_none());
+            assert_eq!(
+                retained.sandbox_cleanup.is_some(),
+                !target_verified || stop_fails
+            );
         }
     }
 

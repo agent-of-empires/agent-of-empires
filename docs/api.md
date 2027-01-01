@@ -2215,7 +2215,11 @@ generation, even when `expected_generation` is omitted.
 
 ## Explicit structured worker stop
 
-`DELETE /api/sessions/:id/acp` is a durable user stop, not a daemon detach. It commits the native stopped/dormant generation before retiring the captured original worker and returns `204` only after retirement and sandbox stop are confirmed. Generic `POST /api/sessions/:id/stop` uses the same boundary. If the sandbox stop cannot be confirmed, the Session stays stopped and the request answers `409 teardown_pending`. Check the container runtime, then retry Stop.
+`DELETE /api/sessions/:id/acp` is a durable user stop, not a daemon detach. It commits the native stopped/dormant generation before retiring the captured original worker and returns `204` only after retirement and sandbox stop are confirmed. Generic `POST /api/sessions/:id/stop` uses the same boundary. Unproven worker retirement still answers its existing retirement error. If sandbox stop cannot be confirmed after retirement, the Session stays Stopped and cannot start until the cleanup is resolved.
+
+The Session response includes optional `sandbox_cleanup: {status, attempt_id}`. `status` is `retryable` when AoE can retry against the saved runtime and exact container, or `manual` when it cannot. The Stop response is `409 sandbox_cleanup_pending` or `409 sandbox_cleanup_recovery_required`, respectively. The manual case asks the operator to recover the original runtime or container and does not offer a fallback action.
+
+`POST /api/sessions/:id/sandbox-cleanup/retry` takes `{ "attempt_id": "…" }` from the Session response. It returns `204` after confirming that the saved container stopped or is absent on its recorded route. It does not stop another worker, rerun hooks, remove containers or start the Session. A stale attempt is refused without sending Stop; a runtime failure keeps the record for another retry.
 
 Admitted stop work survives HTTP cancellation; its committed native fence survives daemon reconstruction. Automatic reconciliation does not resume a committed stop. A later explicit spawn, start, restart, backend/provider switch or accepted prompt proves original retirement before consuming only its observed stop generation and token; a newer stop wins. A `no_revive` prompt cannot clear the stop.
 

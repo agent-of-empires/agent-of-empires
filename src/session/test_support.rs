@@ -189,6 +189,33 @@ pub(crate) fn sandbox_launch_record(
     }
 }
 
+/// A Docker fixture that requires the saved host and changes state only on an exact-ID stop.
+#[cfg(unix)]
+pub fn fake_retryable_docker_pin(dir: &Path) -> (crate::session::SandboxPin, PathBuf) {
+    let id = "a".repeat(64);
+    let (mut pin, calls) = fake_sandbox_pin(dir, &id, 0, "");
+    let endpoint = "unix:///run/sandbox-cleanup-test.sock";
+    pin.runtime.endpoint = endpoint.into();
+    pin.runtime.routing = vec![
+        ("DOCKER_HOST".into(), Some(endpoint.into())),
+        ("DOCKER_CONTEXT".into(), None),
+    ];
+    write_script(
+        &pin.runtime.program,
+        &format!(
+            r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+    '--host={endpoint} container inspect -f {{{{.Id}}}}|{{{{json .State.Running}}}} {id}')
+        if [ -e stopped ]; then printf '%s|false\n' '{id}'; else printf '%s|true\n' '{id}'; fi ;;
+    '--host={endpoint} stop -t 5 {id}') test -e allow && : > stopped ;;
+    *) exit 64 ;;
+esac"#,
+            calls.display()
+        ),
+    );
+    (pin, calls)
+}
+
 /// An executable `sh` script at `path`.
 #[cfg(unix)]
 pub fn write_script(path: &Path, body: &str) {

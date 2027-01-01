@@ -150,6 +150,7 @@ export function deriveRowModel(
     navigationSession: runningSession ?? firstSession,
     sourceLink,
     actionTargets: resolveActionTargets(sessions, optimistic),
+    pendingSandboxCleanup: sessions.filter((s) => s.sandbox_cleanup),
     sessionCount: sessions.length,
     sessionId: firstSession?.id,
     sessionTitle,

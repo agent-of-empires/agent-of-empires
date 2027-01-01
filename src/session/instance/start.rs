@@ -233,6 +233,7 @@ impl Instance {
             }
             self.ensure_startable()?;
         }
+        self.require_sandbox_cleanup_resolved()?;
         crate::session::config::enforce_sandbox(self.is_sandboxed())?;
         if let Some((key, allow_retry)) = handoff {
             anyhow::ensure!(allow_retry || !self.validate_terminal_handoff(storage, key)?.launch_started,
@@ -575,6 +576,7 @@ impl Instance {
                 LifecycleReservationError::Superseded
             );
             row.ensure_startable()?;
+            row.require_sandbox_cleanup_resolved()?;
             let generation = row
                 .lifecycle_generation
                 .checked_add(1)

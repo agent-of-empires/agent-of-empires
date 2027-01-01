@@ -555,29 +555,24 @@ pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()
     let pin = row
         .sandbox_pin
         .as_ref()
-        .filter(|pin| recorded == Some(pin.container_id.as_str()));
-    let stopped = match pin {
-        Some(pin) => pin.stop_recorded(deadline),
-        None if recorded.is_some() => Err(anyhow::anyhow!(
-            "the recorded sandbox container has no matching endpoint pin"
-        )),
-        None => Ok(()),
-    };
-    let switch = row.unsaved_container.as_deref();
-    let configured = if recorded.is_none() || switch.is_some() {
+        .filter(|pin| recorded == Some(pin.container_id.as_str()))
+        .ok_or_else(super::SandboxCleanupBlocked::manual_recovery)?;
+    if pin.supports_cleanup_retry() {
+        pin.retry_stop()?;
+    } else {
+        pin.stop_legacy_local_podman(deadline)?;
+    }
+    // A replacement may need its own stop, but it never proves what happened to the pin.
+    if let Some(switch) = row.unsaved_container.as_deref() {
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
             "sandbox stop deadline expired"
         );
         let runtime = crate::containers::get_container_runtime();
         let name = DockerContainer::generate_name(&row.id);
-        runtime.stop_configured_slot(&name, deadline, |_, label| {
-            recorded.is_none() || switch.is_some_and(|s| label == Some(s))
-        })
-    } else {
-        Ok(())
-    };
-    stopped.and(configured)
+        runtime.stop_configured_slot(&name, deadline, |_, label| label == Some(switch))?;
+    }
+    Ok(())
 }
 
 /// Inputs for an in-place worktree workdir edit.
@@ -1255,7 +1250,7 @@ mod tests {
     #[serial_test::serial]
     fn structured_stop_reaches_pinned_docker_without_preparing_slow_configured_podman() {
         use crate::session::test_support::{
-            fake_sandbox_pin, isolate_app_dir, path_prepended, write_script,
+            fake_retryable_docker_pin, isolate_app_dir, path_prepended, write_script,
         };
 
         let _app = isolate_app_dir();
@@ -1273,13 +1268,16 @@ mod tests {
             ),
         );
         let _path = path_prepended(root.path());
-        let (pin, docker_calls) = fake_sandbox_pin(root.path(), "recorded-id", 0, "");
-        let mut row = pinned_stop_row(true, Some("recorded-id"));
+        let (pin, docker_calls) = fake_retryable_docker_pin(root.path());
+        let mut row = pinned_stop_row(true, Some(&pin.container_id));
         row.sandbox_pin = Some(pin);
+        std::fs::write(root.path().join("allow"), "").unwrap();
 
         stop_pinned_sandbox_container(&row).unwrap();
-        let docker_calls = std::fs::read_to_string(docker_calls).unwrap();
-        assert_eq!(docker_calls.lines().last(), Some("stop -t 5 recorded-id"));
+        assert!(root.path().join("stopped").exists());
+        assert!(std::fs::read_to_string(docker_calls)
+            .unwrap()
+            .contains(" stop -t 5 "));
         assert!(
             !podman_calls.exists(),
             "configured Podman must not be probed"
@@ -1291,7 +1289,7 @@ mod tests {
     #[serial_test::serial]
     fn structured_stop_only_cleans_up_a_labelled_unsaved_switch_after_the_pin() {
         use crate::session::test_support::{
-            fake_sandbox_pin, isolate_app_dir, path_prepended, write_script,
+            fake_retryable_docker_pin, isolate_app_dir, path_prepended, write_script,
         };
 
         let _app = isolate_app_dir();
@@ -1300,7 +1298,9 @@ mod tests {
         })
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let (pin, docker_calls) = fake_sandbox_pin(root.path(), "recorded-id", 0, "");
+        let (pin, _) = fake_retryable_docker_pin(root.path());
+        let stopped = root.path().join("stopped");
+        std::fs::write(root.path().join("allow"), "").unwrap();
         let podman_calls = root.path().join("podman-calls");
         write_script(
             &root.path().join("podman"),
@@ -1308,17 +1308,17 @@ mod tests {
                 r#"printf '%s\n' "$*" >> '{}'
 case "$*" in
   'container inspect '*com.agent-of-empires.switch*)
-    grep -qx 'stop -t 5 recorded-id' '{}' || exit 1
+    test -e '{}' || exit 1
     printf '%s\n' 'switch-container-id|"actual-switch"';;
   inspect\ *|stop\ *) ;;
   *) exit 1;;
 esac"#,
                 podman_calls.display(),
-                docker_calls.display(),
+                stopped.display(),
             ),
         );
         let _path = path_prepended(root.path());
-        let mut row = pinned_stop_row(true, Some("recorded-id"));
+        let mut row = pinned_stop_row(true, Some(&pin.container_id));
         row.sandbox_pin = Some(pin);
 
         row.unsaved_container = Some("stale-switch".into());
@@ -1326,7 +1326,6 @@ esac"#,
         let log = std::fs::read_to_string(&podman_calls).unwrap();
         assert!(!log.lines().any(|line| line.starts_with("stop ")), "{log}");
         std::fs::remove_file(&podman_calls).unwrap();
-        std::fs::remove_file(&docker_calls).unwrap();
 
         row.unsaved_container = Some("actual-switch".into());
         stop_pinned_sandbox_container(&row).unwrap();
@@ -1360,62 +1359,17 @@ esac"#,
             ),
         );
         let _path = path_prepended(configured.path());
-        // (sandboxed, pin id, recorded id, runtime exit, runtime stderr, expect call, expect ok)
-        let cases = [
-            (true, Some("c1"), Some("c1"), 0, "", true, true),
-            (
-                true,
-                Some("c1"),
-                Some("c1"),
-                1,
-                "Error: No such container: c1",
-                true,
-                true,
-            ),
-            (
-                true,
-                Some("c1"),
-                Some("c1"),
-                1,
-                "permission denied",
-                true,
-                false,
-            ),
-            (true, None, Some("configured-id"), 0, "", false, false),
-            (true, None, None, 0, "", false, true),
-            (true, Some("c1"), Some("c2"), 0, "", false, false),
-            (false, Some("c1"), Some("c1"), 0, "", false, true),
-        ];
-        for (sandboxed, pinned, recorded, code, stderr, called, ok) in cases {
-            let _ = std::fs::remove_file(&configured_calls);
-            let dir = tempfile::tempdir().unwrap();
-            let (pin, calls) = crate::session::test_support::fake_sandbox_pin(
-                dir.path(),
-                pinned.unwrap_or("c1"),
-                code,
-                stderr,
-            );
-            let mut row = pinned_stop_row(sandboxed, recorded);
-            row.sandbox_pin = pinned.map(|_| pin);
-            let result = stop_pinned_sandbox_container(&row);
-            let label = format!("{sandboxed} {pinned:?} {recorded:?} {code} {stderr}");
-            assert_eq!(result.is_ok(), ok, "{label}");
-            let log = std::fs::read_to_string(&calls).unwrap_or_default();
-            assert_eq!(
-                log.trim(),
-                if called {
-                    "inspect --format {{json .Config.Entrypoint}}|{{json .HostConfig.Init}}|{{json .Config.StopTimeout}}|{{json .State.Pid}} c1\nstop -t 5 c1"
-                } else {
-                    ""
-                },
-                "{label}"
-            );
-            let configured_log = std::fs::read_to_string(&configured_calls).unwrap_or_default();
-            assert_eq!(
-                configured_log.lines().last() == Some("stop -t 5 configured-id"),
-                sandboxed && recorded.is_none(),
-                "{label}: {configured_log}"
-            );
+        let dir = tempfile::tempdir().unwrap();
+        let (pin, calls) = crate::session::test_support::fake_retryable_docker_pin(dir.path());
+        for recorded in [None, Some("different-id")] {
+            let mut row = pinned_stop_row(true, recorded);
+            row.sandbox_pin = Some(pin.clone());
+            // Even a switch marker cannot stand in for proof of the predecessor.
+            row.unsaved_container = Some("switch".into());
+            let error = stop_pinned_sandbox_container(&row).unwrap_err();
+            assert!(error.is::<crate::session::SandboxCleanupBlocked>());
+            assert!(!calls.exists());
+            assert!(!configured_calls.exists());
         }
     }
 

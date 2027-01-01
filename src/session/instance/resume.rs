@@ -603,6 +603,10 @@ impl Instance {
         }
         storage.check_available()?;
         if options.restart && self.is_sandboxed() {
+            self.require_sandbox_cleanup_resolved()?;
+            if let Some(row) = storage.load()?.into_iter().find(|row| row.id == self.id) {
+                row.require_sandbox_cleanup_resolved()?;
+            }
             // A `before_start` hook the sandbox login admission needs runs here, before the
             // title lock and lifecycle flock are taken (hooks may call `aoe` on this session)
             // and before anything is stopped or discarded: the checks below then decide on
@@ -658,6 +662,7 @@ impl Instance {
             }
         }
         // A pane that is still running was returned above; only a launch is refused.
+        self.require_sandbox_cleanup_resolved()?;
         crate::session::config::enforce_sandbox(self.is_sandboxed())?;
         if self.status == Status::Error {
             self.status = Status::Idle;

@@ -135,6 +135,9 @@ pub async fn acp_enable(
     if let Err(blocked) = instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
     }
+    if let Err(blocked) = instance.require_sandbox_cleanup_resolved() {
+        return super::sandbox_cleanup_blocked_response(blocked);
+    }
     if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
         return refused;
     }
@@ -242,6 +245,7 @@ async fn commit_structured_view(
             .find(|row| row.id == inst_for_transition.id)
             .ok_or(crate::session::SessionGone)?;
         current.ensure_startable()?;
+        current.require_sandbox_cleanup_resolved()?;
         // Again under the lock, before the terminal stops: the setting may have turned on since.
         crate::session::config::enforce_sandbox(current.is_sandboxed())?;
         anyhow::ensure!(
@@ -315,6 +319,12 @@ async fn commit_structured_view(
         Ok(Ok(generation)) => generation,
         Ok(Err(error)) if error.is::<crate::session::config::SandboxRequired>() => {
             return Err(crate::server::api::sandbox_policy_response(&error));
+        }
+        Ok(Err(error)) if error.is::<crate::session::SandboxCleanupBlocked>() => {
+            return Err(super::launch_error_response(
+                "terminal-to-ACP transition",
+                &error,
+            ));
         }
         Ok(Err(error)) => {
             tracing::error!(target: "acp.switch", session = %id, "terminal-to-ACP transition failed: {error:#}");
@@ -673,6 +683,9 @@ impl Drop for TerminalHandoff {
 }
 
 fn handoff_unavailable(error: &anyhow::Error) -> Response {
+    if let Some(blocked) = error.downcast_ref::<crate::session::SandboxCleanupBlocked>() {
+        return super::sandbox_cleanup_blocked_response(*blocked);
+    }
     if let Some(refusal) = error.downcast_ref::<crate::session::UnreceiptedTerminalPane>() {
         return (StatusCode::CONFLICT, refusal.to_string()).into_response();
     }
@@ -1688,6 +1701,11 @@ async fn terminal_handoff_request(
         drop(exclusion);
         return view_response(&state, id, View::Terminal).await;
     }
+    if durable.terminal_handoff.is_none() {
+        if let Err(blocked) = durable.require_sandbox_cleanup_resolved() {
+            return super::sandbox_cleanup_blocked_response(blocked);
+        }
+    }
     let source_event_seq = match source_event_seq {
         Ok(seq) => seq,
         Err(error) if durable.terminal_handoff.is_some() => return handoff_unavailable(&error),
@@ -1951,7 +1969,10 @@ fn drive_terminal_handoff(
                     // An archived or trashed row refuses the launch for good, and a claim bumps
                     // the lifecycle generation, so end the attempt before it claims anything.
                     match intent.stage {
-                        HandoffStage::TerminalLaunchOwed => row.ensure_startable()?,
+                        HandoffStage::TerminalLaunchOwed => {
+                            row.ensure_startable()?;
+                            row.require_sandbox_cleanup_resolved()?;
+                        }
                         // Once a stop has begun, only finishing the retirement settles it.
                         HandoffStage::RetirementPending
                             if state.acp_supervisor.has_unstopped_worker(&id) =>

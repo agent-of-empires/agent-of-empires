@@ -225,6 +225,12 @@ impl HomeView {
             })
             .ok_or_else(|| anyhow::anyhow!("Session is unknown to this view"))?;
         let only_if_running = intent.only_if_running();
+        if let Some(guidance) = self
+            .sandbox_cleanup_guidance(id)
+            .filter(|_| matches!(pane, NativePane::Agent) && !only_if_running)
+        {
+            anyhow::bail!("{guidance}");
+        }
         let preparation = match &pane {
             NativePane::Agent => {
                 self.session_feed
@@ -527,7 +533,7 @@ impl HomeView {
         size: Option<(u16, u16)>,
         restart_skip_on_launch: Option<bool>,
     ) {
-        if self.restart_in_flight.contains(id) {
+        if self.restart_in_flight.contains(id) || self.refuse_start_if_cleanup_required(id) {
             return;
         }
         let Some(instance) = self.get_instance(id) else {

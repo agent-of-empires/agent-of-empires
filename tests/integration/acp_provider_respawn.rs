@@ -148,6 +148,10 @@ mod managed_switch {
     use std::path::{Path, PathBuf};
     use tokio::process::{Child, Command};
 
+    const ORIGINAL_ID: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const TARGET_ID: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const NEXT_ID: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+
     struct Fixture {
         home: crate::common::TestHome,
         project: PathBuf,
@@ -217,7 +221,7 @@ mod managed_switch {
                 assert_eq!(runtime.endpoint, endpoint);
                 row.sandbox_pin = Some(agent_of_empires::session::SandboxPin {
                     runtime,
-                    container_id: "built-original".into(),
+                    container_id: ORIGINAL_ID.into(),
                     store: None,
                 });
             }
@@ -263,12 +267,12 @@ mod managed_switch {
                 &docker.replace("@ROOT@", &shell_path(root)),
             );
             let adapter = format!(
-                "#!/bin/sh\n[ \"${{1##*/}}\" != built-original ] || export CLAUDE_CODE_USE_VERTEX=1\nshift\nexec {} \"$@\"\n",
+                "#!/bin/sh\n[ \"${{1##*/}}\" != {ORIGINAL_ID} ] || export CLAUDE_CODE_USE_VERTEX=1\nshift\nexec {} \"$@\"\n",
                 shell_path(&bin.join("claude-agent-acp")),
             );
             write_executable(&root.join("provider-adapter"), &adapter);
             let name = agent_of_empires::containers::DockerContainer::generate_name(&row.id);
-            let original = root.join("resources/built-original");
+            let original = root.join("resources").join(ORIGINAL_ID);
             std::fs::create_dir_all(&original).unwrap();
             let generation = CURRENT_SANDBOX_STORE_GENERATION.to_string();
             let cwd = format!(
@@ -287,11 +291,11 @@ mod managed_switch {
             ] {
                 std::fs::write(original.join(file), value).unwrap();
             }
-            std::fs::write(root.join("next-id"), "built-target").unwrap();
+            std::fs::write(root.join("next-id"), TARGET_ID).unwrap();
             row.sandbox_store_generation = CURRENT_SANDBOX_STORE_GENERATION;
             row.sandbox_info = Some(SandboxInfo {
                 enabled: true,
-                container_id: Some("built-original".into()),
+                container_id: Some(ORIGINAL_ID.into()),
                 image: "alpine:latest".into(),
                 container_name: name,
                 container_workdir: Some(cwd),
@@ -439,13 +443,13 @@ mod managed_switch {
         }
 
         async fn stop(&self) {
-            self.http
-                .delete(self.acp())
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap();
+            let response = self.http.delete(self.acp()).send().await.unwrap();
+            assert!(
+                response.status().is_success(),
+                "{}: {}",
+                response.status(),
+                response.text().await.unwrap()
+            );
         }
 
         async fn kill_daemon(&mut self) {
@@ -544,7 +548,7 @@ mod managed_switch {
         ] {
             let mut fixture = Fixture::start(true, fail).await;
             let original_pin = fixture.stored().sandbox_pin.unwrap();
-            assert_eq!(original_pin.container_id, "built-original");
+            assert_eq!(original_pin.container_id, ORIGINAL_ID);
             let id = uuid::Uuid::new_v4().to_string();
             let mut switch = fixture.switch(&id);
             fixture.load_waiting(&mut switch).await;
@@ -559,10 +563,7 @@ mod managed_switch {
                 .await
                 .unwrap();
             assert_eq!(shell.status(), StatusCode::CONFLICT);
-            assert!(
-                fixture.container_exists("built-original")
-                    && fixture.container_exists("built-target")
-            );
+            assert!(fixture.container_exists(ORIGINAL_ID) && fixture.container_exists(TARGET_ID));
             assert_eq!(
                 fixture
                     .stored()
@@ -570,12 +571,12 @@ mod managed_switch {
                     .unwrap()
                     .container_id
                     .as_deref(),
-                Some("built-original")
+                Some(ORIGINAL_ID)
             );
             if cutoff {
                 fixture.kill_daemon().await;
                 assert!(switch.await.unwrap().is_err());
-                assert!(fixture.container_exists("built-original"));
+                assert!(fixture.container_exists(ORIGINAL_ID));
                 assert_eq!(fixture.stored().agent_provider.as_deref(), Some("vertex"));
                 fixture.serve().await;
                 let result = fixture.outcome(&id).await;
@@ -588,7 +589,7 @@ mod managed_switch {
                 // A new explicit operation can finish after recovery without reusing the
                 // interrupted attempt or leaving either predecessor container behind.
                 fixture.release();
-                std::fs::write(fixture.home.path().join("next-id"), "built-next").unwrap();
+                std::fs::write(fixture.home.path().join("next-id"), NEXT_ID).unwrap();
                 let retry = uuid::Uuid::new_v4().to_string();
                 let response = fixture.switch(&retry).await.unwrap().unwrap();
                 assert_eq!(
@@ -599,10 +600,9 @@ mod managed_switch {
                 );
                 assert_eq!(fixture.outcome(&id).await, result);
                 assert_eq!(fixture.outcome(&retry).await.state, Pending);
-                assert!(fixture.container_exists("built-next"));
+                assert!(fixture.container_exists(NEXT_ID));
                 assert!(
-                    !fixture.container_exists("built-original")
-                        && !fixture.container_exists("built-target")
+                    !fixture.container_exists(ORIGINAL_ID) && !fixture.container_exists(TARGET_ID)
                 );
             } else if disconnect {
                 // The switch outlives its request.
@@ -611,7 +611,7 @@ mod managed_switch {
                 fixture.release();
                 let saved = async {
                     while fixture.outcome(&id).await.state != Pending
-                        || fixture.container_exists("built-original")
+                        || fixture.container_exists(ORIGINAL_ID)
                     {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
@@ -619,7 +619,7 @@ mod managed_switch {
                 tokio::time::timeout(Duration::from_secs(20), saved)
                     .await
                     .expect("the switch was not saved after its client left");
-                assert!(fixture.container_exists("built-target"));
+                assert!(fixture.container_exists(TARGET_ID));
                 assert_eq!(fixture.stored().agent_provider.as_deref(), Some("api"));
             } else {
                 fixture.release();
@@ -632,9 +632,9 @@ mod managed_switch {
                     response.text().await.unwrap()
                 );
                 let (kept, removed, provider, state) = if fail {
-                    ("built-original", "built-target", "vertex", Failed)
+                    (ORIGINAL_ID, TARGET_ID, "vertex", Failed)
                 } else {
-                    ("built-target", "built-original", "api", Pending)
+                    (TARGET_ID, ORIGINAL_ID, "api", Pending)
                 };
                 assert!(fixture.container_exists(kept) && !fixture.container_exists(removed));
                 let stored = fixture.stored();

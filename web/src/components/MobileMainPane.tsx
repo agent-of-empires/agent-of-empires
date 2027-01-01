@@ -222,6 +222,7 @@ export function MobileMainPane({
                   acpAgent={session.acp_agent ?? null}
                   startedBefore={hasStartedBefore(session)}
                   sessionStopped={session.status === "Stopped"}
+                  sandboxCleanup={session.sandbox_cleanup}
                   acpProvider={session.acp_provider ?? null}
                   acpProviders={session.acp_providers}
                   agentProfile={session.agent_profile}

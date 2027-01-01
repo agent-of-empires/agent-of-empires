@@ -35,6 +35,7 @@ list_env() {
     printf ']'
 }
 printf '%s\n' "$*" >> "$root/calls"
+case "$0:$1" in */docker:--host=*) shift ;; esac
 case "$0:$1" in
     */container:system) exit 0 ;;
     */container:logs) find_resource "$2"; exit ;;
@@ -169,6 +170,7 @@ case "$1" in
         else
             case "$4" in
                 '{{.Id}}') printf '%s\n' "$id" ;;
+                '{{.Id}}|{{json .State.Running}}') printf '%s|%s\n' "$id" "$(cat "$resource/running")" ;;
                 '{{.State.Running}}') cat "$resource/running" ;;
                 '{{.State.StartedAt}}')
                     if [ -e "$resource/never-started" ]; then

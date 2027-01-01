@@ -4174,15 +4174,43 @@ export async function restoreSession(id: string): Promise<SessionMutation | null
   }
 }
 
-/** Stop a session, matching the TUI's `x` keybind: kills the tmux pane and
- *  stops (but does not remove) the Docker container for plain sessions, or
- *  shuts down the worker for structured-view sessions. The session record is
- *  preserved with status `Stopped` and can be resumed later. NOT a delete. */
-export async function stopSession(id: string): Promise<SessionResponse | null> {
+export type SessionStopFailure = { ok: false; status: number; code?: string; message?: string };
+
+export type StopSessionResult =
+  | { ok: true; session: SessionResponse; cursor: RuntimeCursor | null }
+  | SessionStopFailure;
+
+async function sessionStopFailure(res: Response): Promise<SessionStopFailure> {
+  const body = await readPayload(res);
+  return {
+    ok: false,
+    status: res.status,
+    code: res.headers.get("AoE-Error-Code") ?? stringField(body, "error"),
+    message: stringField(body, "message"),
+  };
+}
+
+/** Stop the Session's resources without deleting its record. A refusal may follow a committed Stop. */
+export async function stopSession(id: string): Promise<StopSessionResult> {
   try {
-    return await sessionUpdate(id, "stop", jsonInit("POST"));
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/stop`, jsonInit("POST"));
+    if (!res.ok) return await sessionStopFailure(res);
+    return { ok: true, session: (await res.json()) as SessionResponse, cursor: runtimeCursor(res) };
   } catch {
-    return null;
+    return { ok: false, status: 0 };
+  }
+}
+
+/** Retry only the sandbox cleanup identified by the Daemon's displayed attempt id. */
+export async function retrySandboxCleanup(id: string, attemptId: string): Promise<{ ok: true } | SessionStopFailure> {
+  try {
+    const res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/sandbox-cleanup/retry`,
+      jsonInit("POST", { attempt_id: attemptId }),
+    );
+    return res.status === 204 ? { ok: true } : await sessionStopFailure(res);
+  } catch {
+    return { ok: false, status: 0 };
   }
 }
 
@@ -4191,7 +4219,7 @@ export const isStartRefusal = (code: string | undefined) => code === "session_ar
 
 export type StartSessionResult =
   | { ok: true; session: SessionResponse }
-  | { ok: false; refused: boolean; message?: string };
+  | { ok: false; refused: boolean; code?: string; message?: string };
 
 /**
  * Start (resume) a stopped session, the inverse of stopSession: restarts a
@@ -4204,7 +4232,8 @@ export async function startSession(id: string): Promise<StartSessionResult> {
     const res = await fetch(`/api/sessions/${id}/start`, { method: "POST" });
     if (res.ok) return { ok: true, session: (await res.json()) as SessionResponse };
     const body = await readPayload(res);
-    return { ok: false, refused: isStartRefusal(stringField(body, "error")), message: stringField(body, "message") };
+    const code = res.headers.get("AoE-Error-Code") ?? stringField(body, "error");
+    return { ok: false, refused: isStartRefusal(code), code, message: stringField(body, "message") };
   } catch (e) {
     return { ok: false, refused: false, message: e instanceof Error ? e.message : "Network error" };
   }

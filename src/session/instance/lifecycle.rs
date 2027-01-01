@@ -39,6 +39,7 @@ pub enum LifecycleReservationError {
     Busy(LifecycleOperation),
     GenerationOverflow,
     Superseded,
+    SandboxCleanupBlocked(crate::session::SandboxCleanupBlocked),
 }
 
 impl std::fmt::Display for LifecycleReservationError {
@@ -47,11 +48,19 @@ impl std::fmt::Display for LifecycleReservationError {
             Self::Busy(operation) => f.write_str(&lifecycle_in_progress_reason(*operation)),
             Self::GenerationOverflow => f.write_str("lifecycle generation overflow"),
             Self::Superseded => f.write_str("lifecycle reservation was superseded"),
+            Self::SandboxCleanupBlocked(blocked) => write!(f, "{blocked}"),
         }
     }
 }
 
-impl std::error::Error for LifecycleReservationError {}
+impl std::error::Error for LifecycleReservationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SandboxCleanupBlocked(blocked) => Some(blocked),
+            _ => None,
+        }
+    }
+}
 
 impl Instance {
     /// Ordinary crashed owners expire; generation checks fence late commits.
@@ -132,6 +141,10 @@ impl Instance {
     ) -> Result<u64, LifecycleReservationError> {
         if operation != LifecycleOperation::Trash && self.has_pending_trash() {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Trash));
+        }
+        if operation == LifecycleOperation::Launch {
+            self.require_sandbox_cleanup_resolved()
+                .map_err(LifecycleReservationError::SandboxCleanupBlocked)?;
         }
         let generation = self.next_available_lifecycle_generation(ttl, now)?;
         self.lifecycle_generation = generation;
@@ -615,6 +628,7 @@ impl Instance {
                     LifecycleReservationError::GenerationOverflow => anyhow::Error::new(error)
                         .context(format!("session {} lifecycle generation overflow", self.id)),
                     LifecycleReservationError::Superseded => anyhow::Error::new(error),
+                    LifecycleReservationError::SandboxCleanupBlocked(blocked) => blocked.into(),
                 })?;
             if let Some(status) = status {
                 stored.status = status;
@@ -737,6 +751,9 @@ impl Instance {
         // The hooks ran without the lifecycle lock, so a peer may have archived or trashed the
         // row meanwhile. The reconcile above reread it under the lock we just took back.
         if let Err(blocked) = self.ensure_startable() {
+            return Err(self.release_blocked_launch(storage, generation, blocked.into()));
+        }
+        if let Err(blocked) = self.require_sandbox_cleanup_resolved() {
             return Err(self.release_blocked_launch(storage, generation, blocked.into()));
         }
         if let Err(error) = hook_result {

@@ -42,6 +42,9 @@ pub struct PromptDispatchResponse {
 /// 503 for a worker that could not be resumed; the client retries.
 fn resume_failed_response(err: &SupervisorError) -> Response {
     match err {
+        SupervisorError::SandboxCleanupBlocked(blocked) => {
+            super::sandbox_cleanup_blocked_response(*blocked)
+        }
         SupervisorError::CapacityFull { current, limit } => (
             StatusCode::SERVICE_UNAVAILABLE,
             format!("worker_capacity_full ({current}/{limit})"),
@@ -413,6 +416,11 @@ async fn submit_prompt_locked(
         PromptTouch::RevivalRefused => return Err(PromptSubmitError::RevivalRefused),
         PromptTouch::WorkerNotReady => return Err(PromptSubmitError::WorkerNotReady),
         PromptTouch::Blocked(blocked) => return Err(PromptSubmitError::Blocked(blocked)),
+        PromptTouch::SandboxCleanupBlocked(blocked) => {
+            return Err(PromptSubmitError::Turn(SendTurnError::ResumeFailed(
+                SupervisorError::SandboxCleanupBlocked(blocked),
+            )))
+        }
         PromptTouch::Ignored => return Err(PromptSubmitError::Ignored),
         PromptTouch::Sandbox(refused) => return Err(PromptSubmitError::Sandbox(refused)),
     };
@@ -840,6 +848,9 @@ pub async fn acp_prompt_diff_comments(
         PromptTouch::WorkerNotReady => return worker_not_ready(),
         PromptTouch::Blocked(blocked) => {
             return crate::server::api::start_blocked_response(blocked)
+        }
+        PromptTouch::SandboxCleanupBlocked(blocked) => {
+            return super::sandbox_cleanup_blocked_response(blocked)
         }
         PromptTouch::Ignored => return ignored_refused(),
         PromptTouch::Sandbox(refused) => return refused.response(),

@@ -255,6 +255,7 @@ pub(super) fn move_restored_shell_aside(
         RestoredShellCollision
     );
     // The launch this makes room for would be refused, so leave the shell where it is.
+    row.require_sandbox_cleanup_resolved()?;
     crate::session::config::enforce_sandbox(row.is_sandboxed())?;
     shell
         .move_aside(&name, &shell.destination())

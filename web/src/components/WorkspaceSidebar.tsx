@@ -133,6 +133,7 @@ interface Props {
   onRetryTrash: (target: TrashRecoveryTarget) => Promise<void>;
   onStopSession?: (sessionId: string) => void;
   onStartSession?: (sessionId: string) => void;
+  onRetrySandboxCleanup?: (sessionId: string, attemptId: string) => void;
   onSwitchView?: (sessionId: string, toStructured: boolean, deviceLocal?: boolean) => void;
   readOnly?: boolean;
   /** False in CityHall client mode, where the Daemon refuses grouping, sort and Custom order writes. Group moves
@@ -349,6 +350,7 @@ export function WorkspaceSidebar(props: Props) {
       onDelete: props.onDeleteSession,
       onStop: props.onStopSession,
       onStart: props.onStartSession,
+      onRetrySandboxCleanup: props.onRetrySandboxCleanup,
       onSwitchView: props.onSwitchView,
       canToggleMcp: props.canToggleMcp,
       readOnly,

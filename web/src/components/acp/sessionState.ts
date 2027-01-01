@@ -5,6 +5,8 @@ export interface SessionStateInput extends Pick<QueuedReasonInput, "agent" | "wa
   incompatible: string | null;
   /** What a gone container leaves Send to say; set only while the container is gone. */
   containerGone: string | null;
+  /** What Send says while sandbox cleanup blocks a restart. */
+  sandboxCleanup?: string | null;
   /** The Daemon refuses every send. */
   readOnly: boolean;
   /** The Daemon is unreachable; a send that fails then is marked in the transcript. */
@@ -53,10 +55,10 @@ export const SERVER_DOWN_LINE =
 
 /** Card precedence, first match wins. A start under way shows no Stopped card, as its own line covers it. */
 const CARD_ORDER: ReadonlyArray<[StateCardKind, (input: SessionStateInput, starting: boolean) => boolean]> = [
-  ["adapter", (input) => !!input.incompatible],
-  ["container-gone", (input) => !!input.containerGone],
+  ["adapter", (input) => !input.sandboxCleanup && !!input.incompatible],
+  ["container-gone", (input) => !input.sandboxCleanup && !!input.containerGone],
   ["offline", (input) => input.offline],
-  ["stopped", (input, starting) => !starting && input.stopped],
+  ["stopped", (input, starting) => !starting && input.stopped && !input.sandboxCleanup],
 ];
 
 /** The card and the line under the composer, from one precedence so they never disagree (#6872). For the line, a
@@ -69,6 +71,7 @@ export function sessionState(input: SessionStateInput): SessionState {
 }
 
 function reasonFor(input: SessionStateInput): ComposerReason | null {
+  if (input.sandboxCleanup) return { text: input.sandboxCleanup, blocking: true };
   if (input.incompatible) return { text: input.incompatible, blocking: true };
   if (input.containerGone) return { text: input.containerGone, blocking: true };
   if (input.readOnly) return { text: "This Daemon is read-only, so messages can't be sent.", blocking: true };

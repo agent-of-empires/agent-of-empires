@@ -1656,10 +1656,13 @@ impl HomeView {
                 None
             }
             "pull_sandbox_image" => self.pending_image_pull.take().map(Action::SpawnImagePull),
-            "switch_view" => self
-                .pending_switch_view_session
-                .take()
-                .map(Action::SwitchSessionView),
+            "switch_view" => {
+                let id = self.pending_switch_view_session.take()?;
+                if self.refuse_start_if_cleanup_required(&id) {
+                    return None;
+                }
+                Some(Action::SwitchSessionView(id))
+            }
             "quit_during_creation" => Some(Action::Quit),
             "quit" => Some(Action::Quit),
             _ => None,
@@ -3912,6 +3915,9 @@ impl HomeView {
             }
             ActionId::SendMessage => {
                 if let Some(id) = self.selected_structured_session() {
+                    if self.refuse_start_if_cleanup_required(&id) {
+                        return None;
+                    }
                     // Drain pending_paste into the structured composer so buffered
                     // paste or dictation is not lost when the legacy dialog is bypassed.
                     // Drafts are keyed by target session, so a second paste appends and a
@@ -4207,6 +4213,9 @@ impl HomeView {
         let Some(id) = self.selected_session.clone() else {
             return;
         };
+        if self.refuse_start_if_cleanup_required(&id) {
+            return;
+        }
         let Some(to_structured) = self.session_switch_view_target(&id).map(|s| !s) else {
             return;
         };
@@ -4954,6 +4963,30 @@ impl HomeView {
             let login = bindings::palette_id(ActionId::SandboxLogin);
             entries.retain(|entry| entry.id != login);
         }
+        if let Some((id, epoch)) = self
+            .selected_session
+            .as_ref()
+            .zip(self.session_feed.applied_epoch())
+        {
+            if let Some(cleanup) = self
+                .sandbox_cleanup_for(id)
+                .filter(|cleanup| cleanup.status == crate::daemon::SandboxCleanupStatus::Retryable)
+            {
+                entries.push(PaletteCommand {
+                    id: "retry-sandbox-cleanup",
+                    title: "Retry sandbox cleanup".to_owned(),
+                    group: PaletteGroup::Actions,
+                    keywords: vec!["retry", "sandbox", "cleanup"],
+                    hotkey: String::new(),
+                    state: None,
+                    payload: PaletteAction::RetrySandboxCleanup {
+                        id: id.clone(),
+                        epoch: epoch.to_owned(),
+                        attempt_id: cleanup.attempt_id.clone(),
+                    },
+                });
+            }
+        }
 
         if self.home_terminal().is_some() {
             let command = PaletteCommand {
@@ -5181,6 +5214,14 @@ impl HomeView {
             }
             PaletteAction::Activate => self.activate_selected_session(),
             PaletteAction::LiveSend => self.start_live_send(),
+            PaletteAction::RetrySandboxCleanup {
+                id,
+                epoch,
+                attempt_id,
+            } => {
+                self.retry_sandbox_cleanup(id, &epoch, attempt_id);
+                None
+            }
             PaletteAction::JumpToSession(id) => {
                 self.jump_to_session_id(&id);
                 None
@@ -7759,15 +7800,18 @@ impl HomeView {
     /// AI engine; submit restarts it, optionally migrating profile and/or swapping the
     /// engine. No-op with no selection or a mid-transition session.
     fn open_restart_dialog(&mut self) {
+        let Some(id) = self.selected_session.clone() else {
+            return;
+        };
+        if self.refuse_start_if_cleanup_required(&id) {
+            return;
+        }
         // Match the new-session paths: bail with the no-agents modal when no tool is
         // installed, rather than opening a picker with an empty tool list.
         if !self.available_tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
-        let Some(id) = self.selected_session.clone() else {
-            return;
-        };
         let Some(inst) = self.get_instance(&id) else {
             return;
         };
@@ -7810,6 +7854,11 @@ impl HomeView {
     /// Structured view has no pane to relay into, so this opens its view instead.
     pub(super) fn start_live_send(&mut self) -> Option<Action> {
         let id = self.selected_session.clone()?;
+        if matches!(self.view_mode, ViewMode::Structured)
+            && self.refuse_start_if_cleanup_required(&id)
+        {
+            return None;
+        }
         let inst = self.get_instance(&id)?;
         if inst.is_trashed() {
             return None;

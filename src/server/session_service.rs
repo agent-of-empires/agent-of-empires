@@ -743,6 +743,7 @@ pub(crate) enum PromptTouch {
     RevivalRefused,
     /// The session is archived or trashed; refused before any mutation.
     Blocked(crate::session::StartBlocked),
+    SandboxCleanupBlocked(crate::session::SandboxCleanupBlocked),
     /// The caller refuses ignored rows and this one is ignored; refused before
     /// any mutation. Checked under the per-session lock, so an ignore that
     /// committed after the caller's own read still wins.
@@ -1754,6 +1755,11 @@ impl SessionService {
                     return Err(SendTurnError::NotOwner);
                 }
             }
+            inst.require_sandbox_cleanup_resolved().map_err(|blocked| {
+                SendTurnError::ResumeFailed(
+                    crate::acp::supervisor::SupervisorError::SandboxCleanupBlocked(blocked),
+                )
+            })?;
             if inst.terminal_handoff.is_some() || !inst.launch_is_finalized() {
                 return Err(SendTurnError::WorkerNotReady);
             }
@@ -5250,6 +5256,9 @@ fn prompt_touch_rejection(
 ) -> Option<PromptTouch> {
     if let Err(blocked) = row.ensure_startable() {
         return Some(PromptTouch::Blocked(blocked));
+    }
+    if let Err(blocked) = row.require_sandbox_cleanup_resolved() {
+        return Some(PromptTouch::SandboxCleanupBlocked(blocked));
     }
     if row.lifecycle_generation != generation
         || row.title != title

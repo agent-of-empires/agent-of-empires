@@ -2514,6 +2514,25 @@ pub struct AgentProviderInfo {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxCleanupStatus {
+    Retryable,
+    Manual,
+}
+
+/// The cleanup decision and the opaque identity a client may retry. The runtime binding is private.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SandboxCleanup {
+    pub status: SandboxCleanupStatus,
+    pub attempt_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RetrySandboxCleanupBody {
+    pub attempt_id: String,
+}
+
 /// One session from the daemon. Only `id` is required when decoding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionResponse {
@@ -2636,6 +2655,8 @@ pub struct SessionResponse {
     pub plugin_prompts: Vec<PluginPromptInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_container_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_cleanup: Option<SandboxCleanup>,
     /// Negative so older daemon rows decode as repositories.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outside_repository: bool,

@@ -215,6 +215,8 @@ async fn target_outcome(response: axum::response::Response) -> RestartAllTargetO
         code @ (ApiErrorCode::StartFailed
         | ApiErrorCode::BeforeStartHookFailed
         | ApiErrorCode::SandboxLoginRequired
+        | ApiErrorCode::SandboxCleanupPending
+        | ApiErrorCode::SandboxCleanupRecoveryRequired
         | ApiErrorCode::SandboxLoginUnsupported
         | ApiErrorCode::AgentHooksNotApproved
         | ApiErrorCode::HostOnlyAgentInSandbox

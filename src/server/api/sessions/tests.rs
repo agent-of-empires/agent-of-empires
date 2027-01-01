@@ -7832,6 +7832,151 @@ impl PluginStatusFeed {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn sandbox_cleanup_survives_reload_and_retries_only_the_observed_attempt(
+) -> anyhow::Result<()> {
+    use crate::server::test_support as support;
+    use crate::session::test_support::{fake_retryable_docker_pin, isolate_app_dir};
+
+    let _home = isolate_app_dir();
+    let scratch = tempfile::tempdir()?;
+    let (pin, calls) = fake_retryable_docker_pin(scratch.path());
+    let id64 = pin.container_id.clone();
+    let program = pin.runtime.program.clone();
+    let mut row = Instance::new("Sandbox retry", scratch.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.view = crate::session::View::Structured;
+    row.status = Status::Running;
+    row.sandbox_info = Some(serde_json::from_value(
+        serde_json::json!({"enabled":true,"container_name":"fixture","container_id":id64,"image":"fixture"}),
+    )?);
+    row.sandbox_pin = Some(pin);
+    let id = row.id.clone();
+    async fn request(
+        app: axum::Router,
+        uri: String,
+        value: serde_json::Value,
+    ) -> axum::response::Response {
+        use tower::ServiceExt as _;
+        app.oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .extension(axum::extract::ConnectInfo(
+                    crate::server::peer::ConnectionPeer::UnixOwner {
+                        uid: nix::unistd::geteuid().as_raw(),
+                    },
+                ))
+                .body(axum::body::Body::from(value.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+    let first = support::build_test_app_state_with_policy(
+        vec![row],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    support::seed_native_rows_for_test(&first).await;
+    let stop = request(
+        support::build_router_for_test(first),
+        format!("/api/sessions/{id}/stop"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(stop.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stop.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    let stopped = support::load_instances_from_disk_for_test("default").remove(0);
+    assert_eq!(stopped.status, Status::Stopped);
+    assert!(stopped.lifecycle_reservation.is_none());
+    let token = stopped
+        .sandbox_cleanup
+        .as_ref()
+        .unwrap()
+        .attempt_id()
+        .to_owned();
+    let prior = std::fs::read_to_string(&calls)?;
+    let reopened = support::build_test_app_state_with_policy(
+        vec![stopped.clone()],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    support::refresh_canonical_metadata_for_test(&reopened).await;
+    let app = support::build_router_for_test(reopened);
+    let start = request(
+        app.clone(),
+        format!("/api/sessions/{id}/start"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        start.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    let retry = format!("/api/sessions/{id}/sandbox-cleanup/retry");
+    let stale = request(
+        app.clone(),
+        retry.clone(),
+        serde_json::json!({"attempt_id":"old"}),
+    )
+    .await;
+    assert_eq!(
+        stale.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "lifecycle_superseded"
+    );
+    assert_eq!(std::fs::read_to_string(&calls)?, prior);
+    let unavailable = scratch.path().join("unavailable");
+    std::fs::rename(&program, &unavailable)?;
+    let failed = request(
+        app.clone(),
+        retry.clone(),
+        serde_json::json!({"attempt_id":token}),
+    )
+    .await;
+    assert_eq!(failed.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        failed.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    assert_eq!(std::fs::read_to_string(&calls)?, prior);
+    assert_eq!(
+        support::load_instances_from_disk_for_test("default")[0].sandbox_cleanup,
+        stopped.sandbox_cleanup
+    );
+    std::fs::rename(&unavailable, &program)?;
+    std::fs::write(scratch.path().join("allow"), "")?;
+    let success = request(app, retry, serde_json::json!({"attempt_id":token})).await;
+    assert_eq!(success.status(), StatusCode::NO_CONTENT);
+    assert!(success
+        .headers()
+        .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
+    let current = support::load_instances_from_disk_for_test("default").remove(0);
+    assert!(current.sandbox_cleanup.is_none());
+    assert_eq!(current.status, Status::Stopped);
+    assert_eq!(current.lifecycle_generation, stopped.lifecycle_generation);
+    assert_eq!(current.sandbox_pin, stopped.sandbox_pin);
+    let after = std::fs::read_to_string(&calls)?;
+    let operations = after.strip_prefix(&prior).unwrap();
+    let stop = operations
+        .lines()
+        .filter(|line| line.contains(" stop "))
+        .collect::<Vec<_>>();
+    assert_eq!(stop.len(), 1);
+    assert!(stop[0].ends_with(&format!("stop -t 5 {id64}")));
+    assert!(scratch.path().join("stopped").exists());
+    Ok(())
+}
+
 /// The same gap for the explicit structured start, which flips the live row to `Idle`.
 #[tokio::test]
 async fn start_session_notifies_plugins() {

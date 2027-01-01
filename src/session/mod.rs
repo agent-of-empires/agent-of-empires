@@ -41,6 +41,8 @@ pub mod purge_owners;
 pub mod recovery;
 pub mod rename_transaction;
 pub mod restart;
+mod sandbox_cleanup;
+pub use sandbox_cleanup::{SandboxCleanupBlocked, SandboxCleanupRecord};
 pub mod sandbox_login;
 pub mod sandbox_store_reclaim;
 pub mod scratch;

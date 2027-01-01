@@ -1,0 +1,214 @@
+use aoe_daemon_client::{ApiErrorCode, SandboxCleanup, SandboxCleanupStatus};
+use serde::{Deserialize, Serialize};
+
+use super::{Instance, SandboxPin, Status};
+
+/// Cleanup authority captured during Stop. Only the safe projection leaves the daemon.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxCleanupRecord {
+    attempt_id: String,
+    stopped_generation: u64,
+    profile: String,
+    project_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<SandboxPin>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    manual_recovery: bool,
+}
+
+impl std::fmt::Debug for SandboxCleanupRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxCleanupRecord")
+            .field("attempt_id", &self.attempt_id)
+            .field("stopped_generation", &self.stopped_generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SandboxCleanupRecord {
+    /// Call on the durable stopped row before dispatching its sandbox cleanup.
+    pub fn for_stop(row: &Instance) -> Self {
+        Self {
+            attempt_id: uuid::Uuid::new_v4().to_string(),
+            stopped_generation: row.lifecycle_generation,
+            profile: row.source_profile.clone(),
+            project_path: row.project_path.clone(),
+            pin: Self::stop_pin(row).cloned(),
+            manual_recovery: false,
+        }
+    }
+
+    fn stop_pin(row: &Instance) -> Option<&SandboxPin> {
+        let sandbox = row.sandbox_info.as_ref()?;
+        let pin = row.sandbox_pin.as_ref()?;
+        (sandbox.enabled
+            && !row.is_trashed()
+            && row.status == Status::Stopped
+            && !row.source_profile.is_empty()
+            && row.unsaved_container.is_none()
+            && sandbox.container_id.as_deref() == Some(pin.container_id.as_str())
+            && pin.supports_cleanup_retry())
+        .then_some(pin)
+    }
+
+    pub fn attempt_id(&self) -> &str {
+        &self.attempt_id
+    }
+
+    pub fn require_manual_recovery(&mut self) {
+        self.manual_recovery = true;
+    }
+
+    /// Check the current durable row under lifecycle exclusion before using this pin.
+    pub fn retry_pin(&self, row: &Instance) -> Option<&SandboxPin> {
+        if self.manual_recovery
+            || row.lifecycle_generation != self.stopped_generation
+            || row.source_profile != self.profile
+            || row.project_path != self.project_path
+        {
+            return None;
+        }
+        self.pin
+            .as_ref()
+            .filter(|pin| Some(*pin) == Self::stop_pin(row))
+    }
+
+    fn status(&self, row: &Instance) -> SandboxCleanupStatus {
+        if self.retry_pin(row).is_some() {
+            SandboxCleanupStatus::Retryable
+        } else {
+            SandboxCleanupStatus::Manual
+        }
+    }
+
+    pub fn projection(&self, row: &Instance) -> SandboxCleanup {
+        SandboxCleanup {
+            status: self.status(row),
+            attempt_id: self.attempt_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxCleanupBlocked(SandboxCleanupStatus);
+
+impl SandboxCleanupBlocked {
+    pub(crate) const fn manual_recovery() -> Self {
+        Self(SandboxCleanupStatus::Manual)
+    }
+
+    pub const fn code(self) -> ApiErrorCode {
+        match self.0 {
+            SandboxCleanupStatus::Retryable => ApiErrorCode::SandboxCleanupPending,
+            SandboxCleanupStatus::Manual => ApiErrorCode::SandboxCleanupRecoveryRequired,
+        }
+    }
+}
+
+impl std::fmt::Display for SandboxCleanupBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            self.code()
+                .sandbox_cleanup_message()
+                .expect("sandbox cleanup refusal"),
+        )
+    }
+}
+
+impl std::error::Error for SandboxCleanupBlocked {}
+
+impl Instance {
+    pub fn require_sandbox_cleanup_resolved(&self) -> Result<(), SandboxCleanupBlocked> {
+        match &self.sandbox_cleanup {
+            Some(record) => Err(SandboxCleanupBlocked(record.status(self))),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{LifecycleOperation, LifecycleReservationError};
+
+    fn stopped_sandbox() -> Instance {
+        let mut row: Instance =
+            serde_json::from_value(crate::session::persisted_instance_sample()).unwrap();
+        let id = "a".repeat(64);
+        row.source_profile = "default".into();
+        row.status = Status::Stopped;
+        row.trashed_at = None;
+        row.unsaved_container = None;
+        row.sandbox_pin
+            .as_mut()
+            .unwrap()
+            .container_id
+            .clone_from(&id);
+        row.sandbox_info.as_mut().unwrap().container_id = Some(id);
+        row.sandbox_cleanup = Some(SandboxCleanupRecord::for_stop(&row));
+        row.terminal_handoff = None;
+        row.lifecycle_reservation = None;
+        row.pending_attach_move = None;
+        row
+    }
+
+    #[test]
+    fn retry_authority_does_not_follow_a_move_or_a_replacement() {
+        let row = stopped_sandbox();
+        let record = row.sandbox_cleanup.as_ref().unwrap();
+        assert_eq!(
+            record.projection(&row).status,
+            SandboxCleanupStatus::Retryable
+        );
+        let mut different_path = row.clone();
+        different_path.project_path.push_str("-moved");
+        let mut different_profile = row.clone();
+        different_profile.source_profile.push_str("-moved");
+        let mut different_generation = row.clone();
+        different_generation.lifecycle_generation += 1;
+        let mut different_pin = row.clone();
+        different_pin.sandbox_pin.as_mut().unwrap().runtime.program = "/changed/docker".into();
+        let mut switch = row.clone();
+        switch.unsaved_container = Some("unsaved".into());
+        for changed in [
+            different_path,
+            different_profile,
+            different_generation,
+            different_pin,
+            switch,
+        ] {
+            assert!(record.retry_pin(&changed).is_none());
+            assert_eq!(
+                record.projection(&changed).status,
+                SandboxCleanupStatus::Manual
+            );
+        }
+    }
+
+    #[test]
+    fn both_cleanup_states_block_launch_without_spending_the_generation() {
+        let mut row = stopped_sandbox();
+        let generation = row.lifecycle_generation;
+        for code in [
+            ApiErrorCode::SandboxCleanupPending,
+            ApiErrorCode::SandboxCleanupRecoveryRequired,
+        ] {
+            let Err(LifecycleReservationError::SandboxCleanupBlocked(blocked)) = row
+                .try_acquire_lifecycle_reservation(
+                    LifecycleOperation::Launch,
+                    Instance::LIFECYCLE_RESERVATION_TTL,
+                    crate::time::Timestamp::now(),
+                )
+            else {
+                panic!("cleanup should fence Launch");
+            };
+            assert_eq!(blocked.code(), code);
+            assert_eq!(row.lifecycle_generation, generation);
+            assert!(row.lifecycle_reservation.is_none());
+            row.sandbox_cleanup
+                .as_mut()
+                .unwrap()
+                .require_manual_recovery();
+        }
+    }
+}

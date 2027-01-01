@@ -48,6 +48,12 @@ export interface SessionSuggestion {
   source_url?: string | null;
 }
 
+/** Sandbox cleanup still owed by a stopped Session, as projected by the Daemon. */
+export interface SandboxCleanup {
+  status: "retryable" | "manual";
+  attempt_id: string;
+}
+
 export interface SessionResponse {
   id: string;
   idempotency_key?: string | null;
@@ -95,6 +101,7 @@ export interface SessionResponse {
   /** Token for a conditional diff-base write when `workspace_repos` is empty. */
   diff_base_generation?: number;
   is_sandboxed: boolean;
+  sandbox_cleanup?: SandboxCleanup | null;
   /** The Session's own aoe tools reach; absent means it inherits from its project, profile or the global setting. */
   mcp_access?: Exclude<McpAccessChoice, "inherit">;
   /** Sessions the user linked to this one, so its `tree` reach covers them without a shared parent. */

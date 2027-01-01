@@ -500,6 +500,7 @@ fn validate_launch(store: &dyn SessionStore, expected: &Instance) -> Result<()> 
         crate::session::LifecycleReservationError::Superseded
     );
     row.ensure_startable()?;
+    row.require_sandbox_cleanup_resolved()?;
     Ok(())
 }
 
@@ -2610,7 +2611,7 @@ mod tests {
                             .await
                             .unwrap();
                         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                        assert_eq!(body["error"], "teardown_pending", "{case}");
+                        assert_eq!(body["error"], "sandbox_cleanup_recovery_required", "{case}");
                     } else {
                         assert!(
                             response.status().is_success(),

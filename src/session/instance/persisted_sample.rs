@@ -243,6 +243,17 @@ pub(crate) fn instance() -> Value {
                 "options": ["overlay.mountopt=nodev"],
             },
         },
+        "sandbox_cleanup": {
+            "attempt_id": "67e55044-10b1-426f-9247-bb680e5fe0c8",
+            "stopped_generation": 5_000_000_000_u64,
+            "profile": "default",
+            "project_path": "/project",
+            "manual_recovery": true,
+            "pin": {
+                "runtime": crate::containers::persisted_sample(),
+                "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            },
+        },
         "unsaved_container": "s",
         "sandbox_store_generation": 200_u8,
         "sandbox_store_transition_paths": [{"source": "/a", "destination": "/b"}],

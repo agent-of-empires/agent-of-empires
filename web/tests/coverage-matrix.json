@@ -3332,6 +3332,24 @@
       ]
     },
     {
+      "id": "session.sandbox-cleanup-after-stop",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/lib/api.test.ts",
+        "src/components/__tests__/SessionRowSiblingTargets.test.tsx",
+        "src/components/acp/sessionState.test.ts"
+      ],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/lib/api.ts",
+        "web/src/lib/sandboxCleanup.ts",
+        "web/src/components/sidebar/SessionRowMenu.tsx",
+        "web/src/components/acp/StructuredView.tsx"
+      ],
+      "notes": "Stop keeps the Daemon's typed replies, including a distinct worker retirement refusal. A stopped row sends only the selected sandbox cleanup attempt to the retry endpoint. Manual or read-only recovery has no retry action. While cleanup is pending, Start is absent and structured Send is blocked."
+    },
+    {
       "id": "sidebar.trash-order",
       "kind": "vitest",
       "risk": "low",

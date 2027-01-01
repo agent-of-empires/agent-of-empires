@@ -263,6 +263,8 @@ pub enum SupervisorError {
     #[error(transparent)]
     Blocked(crate::session::StartBlocked),
     #[error(transparent)]
+    SandboxCleanupBlocked(crate::session::SandboxCleanupBlocked),
+    #[error(transparent)]
     SandboxRequired(crate::session::config::SandboxRequired),
     /// A newer stop fence refused an explicit resume.
     #[error("session {0:?} was stopped again; resume refused")]

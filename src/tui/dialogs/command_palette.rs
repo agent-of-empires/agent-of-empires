@@ -80,6 +80,12 @@ pub enum PaletteAction {
     /// Select this session's row. Rows can move while the palette is open, so entries name
     /// their target rather than its index.
     JumpToSession(String),
+    /// Retry the cleanup attempt displayed for this session when the palette opened.
+    RetrySandboxCleanup {
+        id: String,
+        epoch: String,
+        attempt_id: String,
+    },
     /// Select this group header's row. Header paths of different groupings can collide, so
     /// a pick made under another grouping selects nothing.
     JumpToGroup {

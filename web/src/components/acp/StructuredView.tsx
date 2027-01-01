@@ -30,7 +30,9 @@ import type {
   PendingApprovalSummary,
   PluginPrompt,
   PoolExhausted,
+  SandboxCleanup,
 } from "../../lib/types";
+import { sandboxCleanupGuidance } from "../../lib/sandboxCleanup";
 import type { SessionMutation } from "../../lib/api";
 import { AccessRequestCard } from "./AccessRequestCard";
 import { PluginPromptCard } from "./PluginPromptCard";
@@ -123,6 +125,7 @@ interface Props {
   startedBefore?: boolean;
   /** A durable Session stop from the list row. */
   sessionStopped?: boolean;
+  sandboxCleanup?: SandboxCleanup | null;
   acpProvider: string | null;
   acpProviders?: AgentProviderInfo[];
   /** Start this Session, for a queued row's "Start and send". */
@@ -293,6 +296,9 @@ function AcpChrome({
     !feedOnly && isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
       ? agentName(state.agent ?? acpAgent)
       : null;
+  const cleanupGuidance = view.sandboxCleanup
+    ? sandboxCleanupGuidance(view.sandboxCleanup, !!view.serverReadOnly)
+    : null;
   const notRunning = feedOnly ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
   const readOnly = !!view.trashedAt || !!view.archivedAt;
@@ -318,8 +324,10 @@ function AcpChrome({
   const [offlineCardInView, setOfflineCardInView] = useState(true);
   // Only a stop is known to need a launch: an absent Worker may be one the Daemon has yet to reattach.
   const hostRefused = useSandboxRequired(workerDown && state.workerStopped && view.isSandboxed === false);
+  const canRestart = !!view.canRestartAgent && !view.sandboxCleanup;
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
+    sandboxCleanup: cleanupGuidance,
     incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
     // A send would start the Session, which rebuilds the container without Recreate's warning.
     containerGone:
@@ -419,10 +427,16 @@ function AcpChrome({
           onSwitchToTerminal={view.onSwitchToTerminal}
           dismissError={ctx.dismissError}
           startingAgent={startingAgent}
-          canRestart={!!view.canRestartAgent}
+          canRestart={canRestart}
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
         />
+        <div
+          role="status"
+          className={cleanupGuidance ? `${TRANSCRIPT_COLUMN} px-4 py-2 text-meta text-text-secondary` : undefined}
+        >
+          {cleanupGuidance}
+        </div>
         {view.initialPromptError && (
           <div className={`${TRANSCRIPT_COLUMN} px-4 py-2`}>
             <PromptBlockedNote
@@ -451,7 +465,7 @@ function AcpChrome({
               <PromptBar viewportRef={viewportRef} contentRef={messagesContentRef} onGo={scrollToMessage} />
             )}
             <div ref={messagesContentRef} data-phone-transcript className={`${TRANSCRIPT_COLUMN} px-4 py-6`}>
-              {!readOnly && (
+              {!readOnly && !view.sandboxCleanup && (
                 <ThreadPrimitive.Empty>
                   {feedOnly ? (
                     <div data-testid="acp-empty-fed" className="mt-12 text-center text-sm text-text-muted">
@@ -600,7 +614,7 @@ function AcpChrome({
                 <ContainerGoneCard
                   sessionId={sessionId}
                   message={state.startupError}
-                  canRestart={!!view.canRestartAgent}
+                  canRestart={canRestart}
                   recreateContainer={view.recreateContainer}
                   newSession={view.newSessionLike}
                   onRestore={view.onRestore}
@@ -620,7 +634,7 @@ function AcpChrome({
                   start={start}
                   agent={agentName(state.agent ?? acpAgent)}
                   restartFailure={state.restartFailure}
-                  canRestart={!!view.canRestartAgent}
+                  canRestart={canRestart}
                   canSend={!view.serverReadOnly && !serverDown}
                   hostRefused={hostRefused}
                   startRef={keepFocus}
@@ -784,7 +798,7 @@ function ComposerDock({
             firstText: state.queuedPrompts[0]?.text,
             soloAliases,
           })}
-          onStartAndSend={view.onStartSession}
+          onStartAndSend={view.sandboxCleanup ? undefined : view.onStartSession}
           onStopTurn={ctx.stopTurn}
           blockedReason={blockedReason}
           soloAliases={soloAliases}
@@ -892,7 +906,7 @@ function ComposerDock({
             agentName: agentName(signInAgent),
             sandboxed: !!view.isSandboxed,
             onOpenTerminal: view.onOpenTerminal,
-            canRestart: !!view.canRestartAgent,
+            canRestart: !!view.canRestartAgent && !view.sandboxCleanup,
             unansweredPromptId: unansweredPromptId(state),
           }}
           availableCommands={state.availableCommands}

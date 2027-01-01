@@ -28,6 +28,11 @@ describe("sessionState", () => {
   it("picks one card and the line under the composer from one precedence, so they never disagree", () => {
     const rows: Array<[string, Partial<SessionStateInput>, Pick<SessionState, "card" | "reason">]> = [
       ["ready", {}, { card: null, reason: null }],
+      [
+        "sandbox cleanup blocks Start and Send",
+        { sandboxCleanup: "Sandbox cleanup needs manual recovery.", stopped: true, workerDown: true },
+        { card: null, reason: blocking("Sandbox cleanup needs manual recovery.") },
+      ],
       ["adapter refused", { incompatible: ADAPTER }, { card: "adapter", reason: blocking(ADAPTER) }],
       [
         "adapter out of date outranks everything",

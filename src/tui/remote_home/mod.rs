@@ -4,14 +4,16 @@ mod render;
 use std::io::Stdout;
 
 use crate::acp::client::HttpClient;
-use crate::daemon::DaemonEndpoint;
-use crate::daemon::SessionResponse;
+use crate::daemon::{
+    ApiErrorCode, DaemonClientError, DaemonEndpoint, SandboxCleanup, SandboxCleanupStatus,
+    SessionResponse,
+};
 use crate::plugin::ui_state::UiSnapshot;
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::plugin_ui::{self, SortSpec};
 use crate::tui::styles::Theme;
 use anyhow::Result;
-use crossterm::event::{Event as CrosstermEvent, EventStream, KeyCode, KeyEventKind};
+use crossterm::event::{Event as CrosstermEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -22,6 +24,26 @@ pub struct RemoteSession {
     pub title: String,
     pub project_path: String,
     pub status: String,
+    sandbox_cleanup: Option<SandboxCleanup>,
+}
+
+impl RemoteSession {
+    fn retryable_cleanup(&self) -> Option<&SandboxCleanup> {
+        self.sandbox_cleanup
+            .as_ref()
+            .filter(|cleanup| cleanup.status == SandboxCleanupStatus::Retryable)
+    }
+
+    fn cleanup_guidance(&self) -> Option<&'static str> {
+        match self.sandbox_cleanup.as_ref()?.status {
+            SandboxCleanupStatus::Retryable => Some(
+                "Sandbox may still be running. Press c to retry sandbox cleanup before opening.",
+            ),
+            SandboxCleanupStatus::Manual => {
+                ApiErrorCode::SandboxCleanupRecoveryRequired.sandbox_cleanup_message()
+            }
+        }
+    }
 }
 
 pub struct RemoteHomeState {
@@ -33,6 +55,8 @@ pub struct RemoteHomeState {
     pub last_error: Option<String>,
     pub loading: bool,
     pub plugin_ui: UiSnapshot,
+    /// Result text is scoped to the session that requested cleanup, even after sorting.
+    cleanup_notice: Option<(String, String)>,
     /// `(plugin_id, entry_id)` of the chosen `sort-key`; `None` sorts by title.
     /// Ephemeral, like the web sidebar's.
     active_sort: Option<(String, String)>,
@@ -50,6 +74,7 @@ impl RemoteHomeState {
             last_error: None,
             loading: true,
             plugin_ui: UiSnapshot::default(),
+            cleanup_notice: None,
             active_sort: None,
         })
     }
@@ -93,6 +118,22 @@ impl RemoteHomeState {
         if let Some(i) = selected.and_then(|id| self.sessions.iter().position(|s| s.id == id)) {
             self.cursor = i;
         }
+    }
+
+    fn selected(&self) -> Option<&RemoteSession> {
+        self.sessions.get(self.cursor)
+    }
+
+    fn cleanup_result(&self) -> Option<&str> {
+        let (id, message) = self.cleanup_notice.as_ref()?;
+        // If the refresh itself failed, keep the mutation result visible alongside that error.
+        (self.selected().is_some_and(|session| &session.id == id) || self.last_error.is_some())
+            .then_some(message.as_str())
+    }
+
+    fn cleanup_retry_target(&self) -> Option<(&str, &str)> {
+        let session = self.selected()?;
+        Some((&session.id, &session.retryable_cleanup()?.attempt_id))
     }
 
     pub fn move_cursor(&mut self, delta: i32) {
@@ -193,6 +234,7 @@ async fn run(
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
             KeyCode::Char('r') => {
+                state.cleanup_notice = None;
                 state.loading = true;
                 state.status_text = Some("refreshing…".to_string());
                 terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
@@ -201,8 +243,21 @@ async fn run(
             KeyCode::Char('s') => state.cycle_sort(),
             KeyCode::Down | KeyCode::Char('j') => state.move_cursor(1),
             KeyCode::Up | KeyCode::Char('k') => state.move_cursor(-1),
+            KeyCode::Char('c')
+                if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::NONE =>
+            {
+                if let Some((id, attempt_id)) = state.cleanup_retry_target() {
+                    let id = id.to_owned();
+                    let attempt_id = attempt_id.to_owned();
+                    state.cleanup_notice = Some((id.clone(), "Retrying sandbox cleanup…".into()));
+                    terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
+                    let message = retry_sandbox_cleanup(&state.client, &id, &attempt_id).await;
+                    refresh(&mut state).await;
+                    state.cleanup_notice = Some((id, message));
+                }
+            }
             KeyCode::Enter => {
-                if let Some(session) = state.sessions.get(state.cursor).cloned() {
+                if let Some(session) = state.selected().filter(|s| s.sandbox_cleanup.is_none()) {
                     let endpoint = state.endpoint.clone();
                     super::structured_view::run_for_endpoint(
                         terminal,
@@ -232,6 +287,7 @@ fn sessions_from_snapshot(wire_sessions: Vec<SessionResponse>) -> Vec<RemoteSess
             title: session.title,
             project_path: session.project_path,
             status: session.status,
+            sandbox_cleanup: session.sandbox_cleanup,
         })
         .collect();
     sessions.sort_by(|a, b| a.title.cmp(&b.title));
@@ -255,6 +311,26 @@ fn apply_session_result(state: &mut RemoteHomeState, result: Result<Vec<RemoteSe
         }
     }
 }
+async fn retry_sandbox_cleanup(client: &HttpClient, id: &str, attempt_id: &str) -> String {
+    let daemon = match client.single_attempt_daemon_client().await {
+        Ok(daemon) => daemon,
+        Err(error) => return format!("Sandbox cleanup not submitted: {error}"),
+    };
+    let error = match daemon.retry_sandbox_cleanup(id, attempt_id).await {
+        Ok(()) => return "Sandbox cleanup completed.".into(),
+        Err(error) => error,
+    };
+    if let DaemonClientError::Status { status, .. } = &error {
+        if *status == reqwest::StatusCode::UNAUTHORIZED {
+            client.forget_passphrase_session().await;
+        }
+        if status.is_client_error() && *status != reqwest::StatusCode::REQUEST_TIMEOUT {
+            return format!("Sandbox cleanup refused: {error}");
+        }
+    }
+    format!("Sandbox cleanup outcome unconfirmed: {error}. Press r to refresh.")
+}
+
 async fn refresh(state: &mut RemoteHomeState) {
     state.loading = true;
     state.last_error = None;
@@ -288,6 +364,7 @@ mod tests {
             title: id.to_string(),
             project_path: format!("/tmp/{id}"),
             status: "Stopped".to_string(),
+            sandbox_cleanup: None,
         }
     }
 
@@ -298,6 +375,33 @@ mod tests {
             Source::Env,
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn retry_target_follows_session_identity_and_excludes_manual_and_plain_stops() {
+        let mut state = state();
+        let mut retryable = session("retryable");
+        retryable.sandbox_cleanup = Some(SandboxCleanup {
+            status: SandboxCleanupStatus::Retryable,
+            attempt_id: "attempt-from-daemon".into(),
+        });
+        let mut manual = session("manual");
+        manual.sandbox_cleanup = Some(SandboxCleanup {
+            status: SandboxCleanupStatus::Manual,
+            attempt_id: "not-actionable".into(),
+        });
+        state.sessions = vec![retryable, manual, session("plain")];
+        state.cycle_sort();
+        assert_eq!(
+            state.cleanup_retry_target(),
+            Some(("retryable", "attempt-from-daemon"))
+        );
+        state.move_cursor(1);
+        assert_eq!(state.selected().unwrap().id, "manual");
+        assert!(state.cleanup_retry_target().is_none());
+        state.move_cursor(1);
+        assert_eq!(state.selected().unwrap().id, "plain");
+        assert!(state.cleanup_retry_target().is_none());
     }
 
     #[test]
