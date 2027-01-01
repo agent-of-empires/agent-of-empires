@@ -253,6 +253,12 @@ async fn show_pick(state: &Arc<AppState>, id: &str, config_id: &str, value: &str
         }
         let event = Event::ConfigOptionsUpdated { options };
         if let Some(stored) = supervisor.try_publish_if_seq(id, &event, seq) {
+            // No worker sent it, so a Retry that was refused before can still be taken up.
+            let owners = state.retry_starting.lock();
+            let mut owners = owners.unwrap_or_else(|e| e.into_inner());
+            if let Some(owner) = owners.get_mut(id).filter(|owner| owner.watermark == seq) {
+                owner.watermark = seq + 1;
+            }
             return stored;
         }
     }
@@ -460,9 +466,12 @@ pub async fn acp_set_config_option(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::startup_claim::RetryOrigin;
+    use crate::server::acp_events::RetryStartingGuard;
     use crate::server::api::find_instance;
     use crate::server::test_support as support;
     use crate::session::test_support::isolate_app_dir;
+    use crate::session::Status;
 
     /// The reconciler's per-process state across ticks.
     #[derive(Default)]
@@ -740,6 +749,14 @@ mod tests {
         state
     }
 
+    /// A Retry of a resumed stop that was refused and went back to Idle.
+    async fn refuse_a_retry(state: &Arc<AppState>, id: &str) {
+        state.instances.write().await[0].status = Status::Idle;
+        let retry = RetryStartingGuard::prepare(state, id, RetryOrigin::ResumedStop).await;
+        drop(retry.expect("the Retry starts"));
+        state.runtime.work.drain().await;
+    }
+
     async fn pick(state: &Arc<AppState>, config_id: &str, value: &str) -> StatusCode {
         answer(state, config_id, value).await.0
     }
@@ -803,9 +820,13 @@ mod tests {
         let mut model = effort_option(ConfigOptionCategory::Model, &["listed"]);
         model.id = "model".into();
         let state = stopped_session("claude", vec![model]).await;
+        let id = state.instances.read().await[0].id.clone();
+        refuse_a_retry(&state, &id).await;
         assert_eq!(pick(&state, "model", "a\0b").await, StatusCode::BAD_REQUEST);
         assert_eq!(pick(&state, "model", "other").await, StatusCode::ACCEPTED);
-        let id = state.instances.read().await[0].id.clone();
+        // The refused Retry can still be taken up after the pick.
+        let next = RetryStartingGuard::prepare(&state, &id, RetryOrigin::Error).await;
+        assert!(next.is_some());
         let fold = state.session_service.fold_control_state(&id).await.unwrap();
         let shown = &fold.config_options[0];
         assert_eq!(shown.current_value, "other");

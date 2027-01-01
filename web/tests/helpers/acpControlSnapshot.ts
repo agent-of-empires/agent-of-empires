@@ -1,4 +1,9 @@
-import type { AcpConnectionUnavailability, AcpState, ReducedState } from "../../src/lib/acpTypes";
+import type {
+  AcpConnectionUnavailability,
+  AcpState,
+  ConfigOptionSwitchFailure,
+  ReducedState,
+} from "../../src/lib/acpTypes";
 
 /** A fixture's declared current receipt, deliberately independent of replay/SIDs/socket-open. */
 export function currentControlSnapshot(
@@ -13,6 +18,11 @@ export function currentControlSnapshot(
 ): { kind: "reduced_state"; seq: number; state: ReducedState; unchanged: string[] } {
   const unavailable = receipt.unavailable ?? null;
   const refused = state.configOptionSwitchFailed;
+  const reported = (failure: ConfigOptionSwitchFailure) => ({
+    config_id: failure.configId,
+    value: failure.value,
+    reason: failure.reason,
+  });
   return {
     kind: "reduced_state",
     seq,
@@ -32,7 +42,7 @@ export function currentControlSnapshot(
       available_modes: state.availableModes,
       current_mode_id: state.currentModeId,
       config_option_switch_failed: refused
-        ? { config_id: refused.configId, value: refused.value, reason: refused.reason }
+        ? { ...reported(refused), earlier: refused.earlier?.map(reported) }
         : undefined,
       auth_status: state.authStatus,
       turn_active: !unavailable && state.serverTurnActive,

@@ -639,10 +639,16 @@ impl Session {
         };
         let id = self.finish_establishment(result, failure).await?;
         // The updates before the reply, all handled by now, can have the options that it lacks.
-        if let (false, Some(options)) = (offered, self.shared.notified_options(&id)) {
-            let modes = self.channels.available_mode_ids.take();
-            self.channels = SessionChannels::new(None, Some(&options));
-            self.channels.available_mode_ids = modes;
+        let notified = self.shared.take_notified_options(&id);
+        if let (false, Some(options)) = (offered, notified) {
+            let found = SessionChannels::new(None, Some(&options));
+            self.channels.thought_level_config_option_id = found.thought_level_config_option_id;
+            self.channels.model_option = found.model_option;
+            self.channels.model_config = found.model_config;
+            // That update was stored as history only, so a saved pick would still show as current.
+            if let Some(event) = config_options_event(Some(options)) {
+                self.emit_current(event).await;
+            }
         }
         if matches!(attempt.target, EstablishmentTarget::New) {
             if let (Some(mode), Some(option)) = (
@@ -878,6 +884,16 @@ impl Session {
             reason,
             ConfigOptionDispatchPurpose::Generic,
         );
+        self.emit_in(event, scope).await;
+    }
+
+    async fn emit_current(&self, event: Event) {
+        let control = self.control.as_ref();
+        let scope = control.and_then(|control| control.original_request_context());
+        self.emit_in(event, scope).await;
+    }
+
+    async fn emit_in(&self, event: Event, scope: Option<NativeRequestContext>) {
         let sender = if self.control.is_some() {
             self.shared.event_tx.with_context(scope.map(Arc::new))
         } else {

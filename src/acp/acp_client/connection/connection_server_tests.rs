@@ -2051,11 +2051,17 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                 config.default_model = model.map(Into::into);
                 config.default_effort = picked.or(high).map(Into::into);
                 config.default_effort_explicit = picked.is_some();
+                config.default_mode = Some("plan".into());
                 let (client, ()) = tokio::join!(scope.spawn(config, "s-effort"), async {
                     if in_update {
                         let id = open.recv().await.unwrap();
+                        let mut options = start_options();
+                        let mut mode = options[0].clone();
+                        mode["id"] = "mode".into();
+                        mode["category"] = "mode".into();
+                        options.as_array_mut().unwrap().push(mode);
                         for (session, options) in [
-                            ("s-effort", start_options()),
+                            ("s-effort", options),
                             ("s-other", serde_json::json!([])),
                         ] {
                             peer.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update",
@@ -2087,6 +2093,17 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                     let as_expected = shown.is_some() == expected.is_some()
                         && shown.is_none_or(|reason| reason.contains(expected.unwrap()));
                     assert!(as_expected, "{option}: {expected:?}, got {shown:?}");
+                }
+                if in_update {
+                    // What the agent runs with is shown, and its mode isn't touched.
+                    let service = &client.app_state().session_service;
+                    let fold = service.fold_control_state(&client.id).await.unwrap();
+                    let current = |id| fold.config_options.iter().find(|option| option.id == id);
+                    assert_eq!(current("effort").unwrap().current_value, "low");
+                    assert_eq!(current("model").unwrap().current_value, "old");
+                    let methods = peer.requests();
+                    let sets = methods.iter().filter(|m| m.contains("set_config_option"));
+                    assert_eq!(sets.count(), 2);
                 }
                 client.shutdown().await.unwrap();
             }
