@@ -110,7 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           for name in \
-            containers::runtime_base::tests::cgroup_probe_template_is_accepted_by_a_real_runtime \
+            containers::runtime_base::tests::docker_accepts_cgroup_probe_template \
             containers::runtime_base::tests::docker_missing_container_and_inspect_templates; do
             cargo test --lib "$name" -- --list --exact | grep -Fx "$name: test"
             cargo test --lib "$name" -- --exact

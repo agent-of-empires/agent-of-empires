@@ -2542,34 +2542,35 @@ mod tests {
         assert!(output.status.success(), "stop settings: {output:?}");
     }
 
-    /// Against a real daemon, when one is running; skipped otherwise.
+    fn assert_cgroup_probe_template(base: &RuntimeBase) {
+        let (query, _) = base.cgroup_probe.expect("cgroup probe template");
+        let mut cmd = base.command();
+        cmd.args(["info", "--format", query]);
+        let output = base.probe_output(&mut cmd).unwrap();
+        assert!(output.status.success(), "{}: {output:?}", base.name);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.split_whitespace().count() >= 2,
+            "{}: {stdout}",
+            base.name
+        );
+    }
+
     #[test]
     #[serial_test::parallel]
-    fn cgroup_probe_template_is_accepted_by_a_real_runtime() {
+    fn docker_accepts_cgroup_probe_template() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
-        let docker_available = real_docker_available();
-        for base in [&DOCKER, &PODMAN] {
-            let Some((query, _)) = base.cgroup_probe else {
-                continue;
-            };
-            // Docker is probed once, so it cannot drop out after the required check.
-            let available = match base.binary {
-                "docker" => docker_available,
-                _ => base.is_available() && base.is_daemon_running(),
-            };
-            if !available {
-                continue;
-            }
-            let mut cmd = base.command();
-            cmd.args(["info", "--format", query]);
-            let output = base.probe_output(&mut cmd).unwrap();
-            assert!(output.status.success(), "{}: {output:?}", base.name);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                stdout.split_whitespace().count() >= 2,
-                "{}: {stdout}",
-                base.name
-            );
+        if real_docker_available() {
+            assert_cgroup_probe_template(&DOCKER);
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel]
+    fn podman_accepts_cgroup_probe_template_when_available() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        if PODMAN.is_available() && PODMAN.is_daemon_running() {
+            assert_cgroup_probe_template(&PODMAN);
         }
     }
 }
