@@ -358,11 +358,41 @@ async fn spawn_acp_inner(
         Err(error) => return launch_error_response("sandbox login admission", &error),
     };
     let origin = retry_origin(&instance);
-    let (instance, resume_reservation) = match Box::pin(
-        crate::server::api::sessions::resume_structured_stop(&state, instance, None, retry.clone()),
-    )
-    .await
-    {
+    let resumed = if super::super::agent_policy().await.allows(&agent) {
+        let candidate = id.clone();
+        let bound = match tokio::task::spawn_blocking(move || {
+            crate::session::initial_launch::pending(&candidate)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result)
+        {
+            Ok(approval) => approval.is_some(),
+            Err(error) => return launch_error_response("first-start admission", &error),
+        };
+        // Unbound Starts keep their existing agent resolution path.
+        if bound {
+            if let Err(response) = validate_restart_agent(&state, &instance, &agent).await {
+                return response;
+            }
+        }
+        Box::pin(crate::server::api::sessions::resume_structured_start(
+            &state,
+            instance,
+            None,
+            retry.clone(),
+        ))
+        .await
+    } else {
+        Box::pin(crate::server::api::sessions::resume_structured_stop(
+            &state,
+            instance,
+            None,
+            retry.clone(),
+        ))
+        .await
+    };
+    let (instance, resume_reservation) = match resumed {
         Ok(instance) => instance,
         Err(response) => return response,
     };
@@ -827,8 +857,30 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
     }
+    // With no constructor or runner, admit the bound first start before arming its
+    // Native selection. The restart claim excludes competing daemon launches.
+    let direct_first_start = if !was_resuming && req.recovery.is_none() {
+        let owner = state.clone();
+        let candidate = id.clone();
+        match tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            if crate::session::initial_launch::pending(&candidate)?.is_none() {
+                return Ok(false);
+            }
+            let target = owner.acp_supervisor.capture_retirement(&candidate)?;
+            Ok(target.lease.is_none() && target.identity.is_none())
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result)
+        {
+            Ok(absent) => absent,
+            Err(error) => return restart_retirement_error("restart first-start admission", &error),
+        }
+    } else {
+        false
+    };
     // Running workers are stopped only after the submission barrier is held.
-    if !was_resuming {
+    if !was_resuming && !direct_first_start {
         match retire_restart_worker(
             &state,
             &instance,
@@ -912,21 +964,18 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             .into_response();
     }
     let origin = retry_origin(&instance);
-    let (instance, resume_reservation) = match Box::pin(
-        crate::server::api::sessions::resume_structured_stop_with_restart(
+    let (instance, resume_reservation) =
+        match Box::pin(crate::server::api::sessions::resume_structured_start(
             &state,
             instance,
-            None,
             Some(&restart),
             establishment.clone(),
-            true,
-        ),
-    )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(response) => return response,
-    };
+        ))
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(response) => return response,
+        };
     let establishment = resume_reservation
         .as_ref()
         .and_then(|reservation| reservation.establishment.clone())

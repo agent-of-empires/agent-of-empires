@@ -753,6 +753,93 @@ impl EstablishmentDelivery {
     }
 }
 
+/// Recognize only the release derived from this sealed original no-RPC failure.
+/// The reconstructed preimage is local comparison data and is never persisted.
+fn released_creation_matches(
+    row: &crate::session::Instance,
+    storage: &crate::session::Storage,
+    delivery: &EstablishmentDelivery,
+    original_producer: uuid::Uuid,
+) -> anyhow::Result<bool> {
+    use super::establishment::{
+        AcpEstablishment, CreationStage, EstablishmentDispatch, EstablishmentExpected,
+        EstablishmentOrigin,
+    };
+    let attempt = &delivery.attempt;
+    if !matches!(&row.acp_establishment,
+        Some(AcpEstablishment::Pending { attempt: released,
+            dispatch: Some(EstablishmentDispatch::Unissued) })
+            if released.id == attempt.id
+                && released.origin == (EstablishmentOrigin::Creation { stage: CreationStage::Ready })
+                && released.producer.is_none())
+    {
+        return Ok(false);
+    }
+    if !delivery.original
+        || delivery.receipt.is_some()
+        || delivery.failure != Some(EstablishmentBlockReason::NotIssued)
+        || !delivery.definitive_failure()
+        || attempt.origin
+            != (EstablishmentOrigin::Creation {
+                stage: CreationStage::Admitted,
+            })
+        || attempt.switch_source.is_some()
+        || !attempt.can_retry_unissued()
+        || attempt.producer != Some(original_producer)
+        || attempt.profile != storage.profile()
+        || attempt.session_id != row.id
+        || attempt.created_at != row.created_at
+        || attempt.generation != row.lifecycle_generation
+        || attempt.context != crate::acp::state::NativeEventContext::capture(row, storage)?
+        || !attempt.matches_physical_source(row, storage)?
+    {
+        return Ok(false);
+    }
+    let original = AcpEstablishment::Pending {
+        attempt: Box::new(attempt.as_ref().clone()),
+        dispatch: Some(EstablishmentDispatch::Unissued),
+    };
+    let before = EstablishmentExpected {
+        context: attempt.context,
+        choice: attempt.destination.clone(),
+        authority: Some(original.clone()),
+    };
+    let mut derived = row.clone();
+    derived.acp_establishment = Some(original);
+    if !before.matches(&derived, storage)? {
+        return Ok(false);
+    }
+    derived.release_unissued_acp_selection(storage, attempt)?;
+    if !matches!(&derived.acp_establishment,
+        Some(AcpEstablishment::Pending { attempt: released,
+            dispatch: Some(EstablishmentDispatch::Unissued) })
+            if released.id == attempt.id
+                && released.origin == (EstablishmentOrigin::Creation { stage: CreationStage::Ready })
+                && released.producer.is_none())
+    {
+        return Ok(false);
+    }
+    let after = EstablishmentExpected::capture(&derived, storage)?;
+    Ok(after.authority != before.authority && after.matches(row, storage)?)
+}
+
+/// Borrowed current-source comparison for an internal retiring checkpoint.
+/// This is not a persisted proof or authority to change the captured source.
+#[derive(Clone, Copy)]
+pub struct RetiringCheckpointSource<'a> {
+    pub producer: uuid::Uuid,
+    pub current: &'a crate::acp::state::NativeObservationScope,
+    pub expected_context: crate::acp::state::NativeEventContext,
+    pub expected_choice: &'a crate::acp::state::NativeBindingState,
+}
+
+impl RetiringCheckpointSource<'_> {
+    fn matches_original(&self) -> bool {
+        self.current.context == self.expected_context
+            && self.current.choice.as_deref() == Some(self.expected_choice)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RetirementCheckpoint {
     Native,
@@ -1122,6 +1209,32 @@ impl ProjectionState {
             .map(|window| Arc::clone(&window.attempt))
     }
 
+    /// Observe only the live original window, without settling or applying it.
+    /// Callers supply their existing cancellation and deadline around this wait.
+    pub(crate) async fn observed_original_receipt(
+        &self,
+    ) -> Option<Arc<NativeEstablishmentReceipt>> {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let emissions = self.emissions.lock().expect("SDK projection lock");
+                let window = emissions.window.as_ref()?;
+                if window.lost || !window.original {
+                    return None;
+                }
+                if let Some(receipt) = &window.receipt {
+                    return Some(Arc::clone(receipt));
+                }
+                if window.delivery.is_some() {
+                    return None;
+                }
+            }
+            changed.await;
+        }
+    }
+
     pub fn receipt_snapshot(&self) -> Option<Arc<NativeEstablishmentReceipt>> {
         self.emissions
             .lock()
@@ -1395,6 +1508,38 @@ impl ProjectionState {
             })
     }
 
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_take_retirement_delivery(&self) -> Option<Arc<EstablishmentDelivery>> {
+        assert!(
+            crate::test_mode::on(),
+            "retirement delivery hook requires test mode"
+        );
+        self.emissions
+            .lock()
+            .expect("SDK projection lock")
+            .window
+            .as_mut()?
+            .delivery
+            .take()
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_restore_retirement_delivery(&self, delivery: Arc<EstablishmentDelivery>) -> bool {
+        assert!(
+            crate::test_mode::on(),
+            "retirement delivery hook requires test mode"
+        );
+        let mut emissions = self.emissions.lock().expect("SDK projection lock");
+        let Some(window) = emissions.window.as_mut() else {
+            return false;
+        };
+        if window.delivery.is_some() || !Arc::ptr_eq(&window.attempt, &delivery.attempt) {
+            return false;
+        }
+        window.delivery = Some(delivery);
+        true
+    }
+
     pub fn finish_retirement_checkpoint(&self, delivery: &Arc<EstablishmentDelivery>) -> bool {
         let mut emissions = self.emissions.lock().expect("SDK projection lock");
         let Some(window) = emissions.window.as_mut() else {
@@ -1567,7 +1712,7 @@ impl ProjectionState {
         crate::acp::state::NativeObservationScope,
         u64,
     )> {
-        self.checkpoint(store, sink, destination, false)
+        self.checkpoint(store, sink, destination, None)
     }
 
     pub fn retirement_checkpoint_under_native_lock(
@@ -1575,12 +1720,13 @@ impl ProjectionState {
         store: &dyn crate::session::SessionStore,
         sink: &dyn crate::acp::supervisor::BroadcastSink,
         destination: &crate::acp::state::NativeObservationScope,
+        source: RetiringCheckpointSource<'_>,
     ) -> anyhow::Result<(
         EstablishmentResolution,
         crate::acp::state::NativeObservationScope,
         u64,
     )> {
-        self.checkpoint(store, sink, destination, true)
+        self.checkpoint(store, sink, destination, Some(source))
     }
 
     fn checkpoint(
@@ -1588,7 +1734,7 @@ impl ProjectionState {
         store: &dyn crate::session::SessionStore,
         sink: &dyn crate::acp::supervisor::BroadcastSink,
         destination: &crate::acp::state::NativeObservationScope,
-        retiring: bool,
+        source: Option<RetiringCheckpointSource<'_>>,
     ) -> anyhow::Result<(
         EstablishmentResolution,
         crate::acp::state::NativeObservationScope,
@@ -1597,6 +1743,7 @@ impl ProjectionState {
         use super::establishment::{
             AcpEstablishment, EstablishmentRefusal, NativeEstablishmentOutcome,
         };
+        let retiring = source.is_some();
         let delivery = self.delivery().ok_or(EstablishmentRefusal::Unconfirmed)?;
         let id = &delivery.attempt.session_id;
         let mut replay = self.take_replay().unwrap_or_else(|| {
@@ -1648,6 +1795,33 @@ impl ProjectionState {
             let already_restored = definitely_failed
                 && delivery.attempt.generation == row.lifecycle_generation
                 && row.matches_restored_acp_establishment(&delivery.attempt);
+            let already_released_creation = if let Some(source) =
+                source.filter(|source| source.matches_original())
+            {
+                let retained = {
+                    let emissions = self.emissions.lock().expect("SDK projection lock");
+                    emissions.window.as_ref().is_some_and(|window| {
+                        window.sealed
+                            && window.original
+                            && !window.lost
+                            && !window.rpc_possible
+                            && window.receipt.is_none()
+                            && Arc::ptr_eq(&window.attempt, &delivery.attempt)
+                            && !matches!(
+                                window.retirement_checkpoint,
+                                Some(RetirementCheckpoint::PermanentForget(_))
+                            )
+                            && window
+                                .delivery
+                                .as_ref()
+                                .is_some_and(|known| Arc::ptr_eq(known, &delivery))
+                    })
+                };
+                retained
+                    && released_creation_matches(row, store.storage(), &delivery, source.producer)?
+            } else {
+                false
+            };
             let pending_matches = matches!(&row.acp_establishment,
                 Some(AcpEstablishment::Pending { attempt, .. })
                     if attempt.same_source(&delivery.attempt)
@@ -1656,7 +1830,11 @@ impl ProjectionState {
                         && attempt.destination == delivery.attempt.destination
                         && attempt.destination.matches(row));
             anyhow::ensure!(
-                pending_matches || already_applied || already_blocked || already_restored,
+                pending_matches
+                    || already_applied
+                    || already_blocked
+                    || already_restored
+                    || already_released_creation,
                 EstablishmentRefusal::Superseded
             );
             anyhow::ensure!(
@@ -1664,10 +1842,21 @@ impl ProjectionState {
                     choice.matches(row) || (already_blocked && choice.selection_matches(row))
                 }) || already_applied
                     || already_restored
+                    || already_released_creation
                     || (delivery.unissued_live_fresh()
                         && destination.choice.as_deref() == Some(&delivery.attempt.preimage)),
                 EstablishmentRefusal::Superseded
             );
+            if already_released_creation {
+                // The exact released postimage still needs the durable no-op
+                // barrier below; it grants neither replay nor readiness.
+                resolved = Some((
+                    EstablishmentResolution::Blocked,
+                    crate::acp::state::NativeObservationScope::capture(row, store.storage())?,
+                    row.lifecycle_generation,
+                ));
+                return Ok(());
+            }
             if retiring && already_applied {
                 let postimage = receipt
                     .ok_or(EstablishmentRefusal::Unconfirmed)?
@@ -2372,6 +2561,410 @@ impl WeakEventSender {
 mod metadata_tests {
     use super::*;
     use crate::acp::state::BackgroundAgentStatus;
+
+    #[test]
+    #[serial_test::serial]
+    fn released_creation_retirement_requires_exact_original_failure() {
+        use crate::acp::establishment::{
+            AcpEstablishment, CreationStage, EstablishmentDispatch, EstablishmentOrigin,
+            EstablishmentTarget,
+        };
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let mut row = crate::session::Instance::new("released", home.path().to_str().unwrap());
+        row.runtime = crate::session::View::Structured;
+        row.status = crate::session::Status::Idle;
+        crate::acp::establishment::insert_created_instance(&mut Vec::new(), &mut row, &storage)
+            .unwrap();
+        let preparing = row
+            .acp_establishment
+            .as_ref()
+            .and_then(AcpEstablishment::attempt)
+            .unwrap()
+            .clone();
+        let original = row.finish_acp_creation(&storage, &preparing).unwrap();
+        assert_eq!(
+            original.origin,
+            EstablishmentOrigin::Creation {
+                stage: CreationStage::Admitted
+            }
+        );
+        let producer = uuid::Uuid::new_v4();
+        let original = row
+            .bind_acp_producer(&storage, &original, producer)
+            .unwrap();
+        let projection = ProjectionState::new(Some(Arc::new(original.clone())));
+        let delivery = projection.seal_retirement().unwrap();
+        assert!(!delivery.complete);
+        assert!(projection.retirement_checkpoint_pending());
+        row.release_unissued_acp_selection(&storage, &original)
+            .unwrap();
+        let unchanged = serde_json::to_value(&row).unwrap();
+        for _ in 0..2 {
+            assert!(released_creation_matches(&row, &storage, &delivery, producer).unwrap());
+            assert_eq!(serde_json::to_value(&row).unwrap(), unchanged);
+            assert!(projection.retirement_checkpoint_pending());
+        }
+        assert!(
+            !released_creation_matches(&row, &storage, &delivery, uuid::Uuid::new_v4()).unwrap()
+        );
+        // Every mutation keeps the same visible row and attempt identity where
+        // possible; none can be acknowledged as the complete derived release.
+        for field in 0..22 {
+            let mut changed = row.clone();
+            if field == 0 {
+                changed.lifecycle_generation += 1;
+            } else if field == 1 {
+                changed.acp_establishment = None;
+            } else {
+                let Some(AcpEstablishment::Pending { attempt, dispatch }) =
+                    &mut changed.acp_establishment
+                else {
+                    unreachable!();
+                };
+                match field {
+                    2 => attempt.producer = Some(producer),
+                    3 => attempt.producer = Some(uuid::Uuid::new_v4()),
+                    4 => *dispatch = None,
+                    5 => *dispatch = Some(EstablishmentDispatch::MayHaveIssued),
+                    6 => {
+                        attempt.origin = EstablishmentOrigin::Creation {
+                            stage: CreationStage::Admitted,
+                        }
+                    }
+                    7 => attempt.origin = EstablishmentOrigin::Fresh,
+                    8 => attempt.generation += 1,
+                    9 => attempt.profile.push_str("-other"),
+                    10 => attempt.session_id.push_str("-other"),
+                    11 => {
+                        attempt.target = EstablishmentTarget::Load {
+                            session_id: "other".into(),
+                            import: false,
+                        }
+                    }
+                    12 => attempt.destination = attempt.preimage.clone(),
+                    13 => attempt.preimage = attempt.destination.clone(),
+                    14 => attempt.id = uuid::Uuid::new_v4().to_string().parse().unwrap(),
+                    15 => attempt.created_at += crate::time::Duration::seconds(1),
+                    16 => {
+                        attempt.source_context =
+                            serde_json::from_value(serde_json::to_value([1_u8; 32]).unwrap())
+                                .unwrap()
+                    }
+                    17 => {
+                        attempt.context =
+                            serde_json::from_value(serde_json::to_value([2_u8; 32]).unwrap())
+                                .unwrap()
+                    }
+                    18 => {
+                        *dispatch = Some(EstablishmentDispatch::MayHaveIssuedBy(
+                            crate::acp::runner_lifecycle::RunnerIdentity::unattested(123, 1),
+                        ))
+                    }
+                    19 => attempt.destination.agent_provider = Some("other".into()),
+                    20 => attempt.destination.sandboxed = !attempt.destination.sandboxed,
+                    21 => {
+                        attempt.switch_source = Some(Box::new(
+                            serde_json::from_value(serde_json::json!({
+                                "binding": attempt.preimage,
+                                "model": null,
+                                "mode": null,
+                                "effort": null,
+                                "load_capable": null,
+                                "terminal_rebind_pending": false,
+                                "destination": null
+                            }))
+                            .unwrap(),
+                        ))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            assert!(
+                !released_creation_matches(&changed, &storage, &delivery, producer).unwrap(),
+                "field {field}"
+            );
+            assert!(projection.retirement_checkpoint_pending());
+        }
+        for field in 0..8 {
+            let mut changed = row.clone();
+            match field {
+                0 => changed.id.push_str("-other"),
+                1 => changed.project_path.push_str("/other"),
+                2 => changed.agent_name = Some("other".into()),
+                3 => changed.agent_provider = Some("other".into()),
+                4 => changed.acp_session_id = Some("other".into()),
+                5 => changed.fork_pending = Some("other".into()),
+                6 => changed.import_pending = Some(true),
+                7 => {
+                    changed.status = crate::session::Status::Stopped;
+                    changed.lifecycle_generation += 1;
+                    changed.rebase_acp_generation(&storage).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                !released_creation_matches(&changed, &storage, &delivery, producer).unwrap(),
+                "row {field}"
+            );
+            assert!(projection.retirement_checkpoint_pending());
+        }
+        let mut display_only = row.clone();
+        display_only.status = crate::session::Status::Stopped;
+        display_only.title.push_str(" renamed");
+        assert!(released_creation_matches(&display_only, &storage, &delivery, producer).unwrap());
+        let other_profile = crate::session::Storage::new_unwatched("other-profile").unwrap();
+        assert!(!released_creation_matches(&row, &other_profile, &delivery, producer).unwrap());
+        for field in 0..6 {
+            let evidence = ProjectionState::new(Some(Arc::new(original.clone())));
+            drop(evidence.seal_retirement().unwrap());
+            let mut emissions = evidence.emissions.lock().unwrap();
+            let candidate = Arc::get_mut(
+                emissions
+                    .window
+                    .as_mut()
+                    .unwrap()
+                    .delivery
+                    .as_mut()
+                    .unwrap(),
+            )
+            .unwrap();
+            match field {
+                0 => candidate.original = false,
+                1 => candidate.failure = Some(EstablishmentBlockReason::Rejected),
+                2 => candidate.sealed_unissued = false,
+                3 => Arc::make_mut(&mut candidate.attempt).producer = None,
+                4 => Arc::make_mut(&mut candidate.attempt).producer = Some(uuid::Uuid::new_v4()),
+                5 => {
+                    candidate.receipt = Some(Arc::new(
+                        crate::acp::establishment::NativeEstablishmentReceipt {
+                            attempt: Arc::clone(&candidate.attempt),
+                            owner: crate::acp::runner_lifecycle::RunnerIdentity::unattested(123, 1),
+                            store: None,
+                            transcript_shared_with_cli: None,
+                            outcome:
+                                crate::acp::establishment::NativeEstablishmentOutcome::Failed {
+                                    reason: EstablishmentBlockReason::Rejected,
+                                },
+                            replay: crate::acp::establishment::NativeReplayClosure {
+                                notifications: 0,
+                                closed: false,
+                                lost: true,
+                            },
+                        },
+                    ))
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                !released_creation_matches(&row, &storage, candidate, producer).unwrap(),
+                "evidence {field}"
+            );
+        }
+        struct NoPublication;
+        impl crate::acp::supervisor::BroadcastSink for NoPublication {
+            fn publish(&self, _: &str, _: u64, _: &AcpEventData) {
+                panic!("retirement must not publish readiness or replay");
+            }
+        }
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let destination =
+            crate::acp::state::NativeObservationScope::capture(&row, &storage).unwrap();
+        let source = RetiringCheckpointSource {
+            producer,
+            current: &destination,
+            expected_context: destination.context,
+            expected_choice: destination.choice.as_deref().unwrap(),
+        };
+        for field in 0..3 {
+            let mut changed_scope = destination.clone();
+            match field {
+                0 => {
+                    changed_scope.context =
+                        serde_json::from_value(serde_json::to_value([3_u8; 32]).unwrap()).unwrap()
+                }
+                1 => changed_scope.choice = None,
+                2 => {
+                    let mut choice = changed_scope.choice.as_deref().unwrap().clone();
+                    choice.agent_provider = Some("changed-before-checkpoint".into());
+                    changed_scope.choice = Some(Arc::new(choice));
+                }
+                _ => unreachable!(),
+            }
+            let stale_source = RetiringCheckpointSource {
+                current: &changed_scope,
+                ..source
+            };
+            assert!(
+                projection
+                    .retirement_checkpoint_under_native_lock(
+                        &storage,
+                        &NoPublication,
+                        &destination,
+                        stale_source
+                    )
+                    .is_err(),
+                "source {field}"
+            );
+            assert!(projection.retirement_checkpoint_pending());
+            assert_eq!(
+                serde_json::to_value(storage.load_instances_complete().unwrap().remove(0)).unwrap(),
+                unchanged
+            );
+        }
+        for field in 0..7 {
+            let evidence = ProjectionState::new(Some(Arc::new(original.clone())));
+            let exact = evidence.seal_retirement().unwrap();
+            {
+                let mut emissions = evidence.emissions.lock().unwrap();
+                let window = emissions.window.as_mut().unwrap();
+                match field {
+                    0 => window.original = false,
+                    1 => window.lost = true,
+                    2 => window.sealed = false,
+                    3 => {
+                        window.retirement_checkpoint =
+                            Some(RetirementCheckpoint::PermanentForget(uuid::Uuid::new_v4()))
+                    }
+                    4 => window.attempt = Arc::new(original.clone()),
+                    5 => window.delivery = None,
+                    6 => {
+                        window.receipt = Some(Arc::new(
+                            crate::acp::establishment::NativeEstablishmentReceipt {
+                                attempt: Arc::clone(&exact.attempt),
+                                owner: crate::acp::runner_lifecycle::RunnerIdentity::unattested(
+                                    123, 1,
+                                ),
+                                store: None,
+                                transcript_shared_with_cli: None,
+                                outcome:
+                                    crate::acp::establishment::NativeEstablishmentOutcome::Failed {
+                                        reason: EstablishmentBlockReason::Rejected,
+                                    },
+                                replay: crate::acp::establishment::NativeReplayClosure {
+                                    notifications: 0,
+                                    closed: false,
+                                    lost: true,
+                                },
+                            },
+                        ))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            assert!(
+                evidence
+                    .retirement_checkpoint_under_native_lock(
+                        &storage,
+                        &NoPublication,
+                        &destination,
+                        source
+                    )
+                    .is_err(),
+                "window {field}"
+            );
+            assert_eq!(
+                serde_json::to_value(storage.load_instances_complete().unwrap().remove(0)).unwrap(),
+                unchanged
+            );
+        }
+        for _ in 0..2 {
+            let (resolution, _, generation) = projection
+                .retirement_checkpoint_under_native_lock(
+                    &storage,
+                    &NoPublication,
+                    &destination,
+                    source,
+                )
+                .unwrap();
+            assert!(matches!(resolution, EstablishmentResolution::Blocked));
+            assert_eq!(generation, original.generation);
+            assert!(projection.retirement_checkpoint_pending());
+            assert_eq!(
+                serde_json::to_value(storage.load_instances_complete().unwrap().remove(0)).unwrap(),
+                unchanged
+            );
+        }
+        storage
+            .update(|rows, _| {
+                let stopped = rows.iter_mut().find(|stored| stored.id == row.id).unwrap();
+                stopped.status = crate::session::Status::Stopped;
+                stopped.lifecycle_generation += 1;
+                stopped.rebase_acp_generation(&storage)?;
+                Ok(())
+            })
+            .unwrap();
+        let stopped = storage.load_instances_complete().unwrap().remove(0);
+        let stopped_image = serde_json::to_value(&stopped).unwrap();
+        let stopped_bytes = std::fs::read(storage.sessions_path()).unwrap();
+        assert!(projection
+            .retirement_checkpoint_under_native_lock(&storage, &NoPublication, &destination, source)
+            .is_err());
+        assert!(projection.retirement_checkpoint_pending());
+        assert_eq!(
+            serde_json::to_value(storage.load_instances_complete().unwrap().remove(0)).unwrap(),
+            stopped_image
+        );
+        assert_eq!(
+            std::fs::read(storage.sessions_path()).unwrap(),
+            stopped_bytes
+        );
+        // The same profile spelling is not the bound store's filesystem identity.
+        // Both directories belong solely to this isolated fixture.
+        let profile_root = storage.sessions_path().parent().unwrap().to_path_buf();
+        let retained_root =
+            profile_root.with_file_name(format!("retained-{}", uuid::Uuid::new_v4()));
+        struct RestoreProfile {
+            current: std::path::PathBuf,
+            retained: std::path::PathBuf,
+        }
+        impl Drop for RestoreProfile {
+            fn drop(&mut self) {
+                if self.current.exists() {
+                    std::fs::remove_dir_all(&self.current).unwrap();
+                }
+                std::fs::rename(&self.retained, &self.current).unwrap();
+            }
+        }
+        std::fs::rename(&profile_root, &retained_root).unwrap();
+        let restore = RestoreProfile {
+            current: profile_root,
+            retained: retained_root,
+        };
+        let replacement = crate::session::Storage::new_unwatched("default").unwrap();
+        assert_eq!(storage.profile(), replacement.profile());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!(
+                std::fs::metadata(&restore.retained).unwrap().ino(),
+                std::fs::metadata(&restore.current).unwrap().ino(),
+            );
+        }
+        assert!(!matches!(
+            released_creation_matches(&row, &replacement, &delivery, producer),
+            Ok(true)
+        ));
+        assert!(projection.retirement_checkpoint_pending());
+        drop(replacement);
+        drop(restore);
+        let mut unsealed = ProjectionState::new(Some(Arc::new(original)));
+        let window = unsealed
+            .emissions
+            .get_mut()
+            .unwrap()
+            .window
+            .as_mut()
+            .unwrap();
+        window.rpc_possible = true;
+        assert!(unsealed.seal_retirement().is_none());
+        assert!(projection.retirement_checkpoint_pending());
+    }
 
     #[tokio::test]
     async fn proxy_fallback_seals_only_an_unissued_unverified_original_attempt() {

@@ -20,6 +20,10 @@ pub async fn list_agent_sessions(
     profile: &str,
     import: Option<ImportLaunch>,
     owned: &Owned,
+    accepted: Option<&(
+        crate::session::initial_launch::Acceptance,
+        std::sync::Arc<crate::plugin::PluginRegistry>,
+    )>,
 ) -> Result<ImportableList, ListSessionsError> {
     let profile_owned = profile.to_string();
     let (cfg, launch_cfg, command_override) = tokio::task::spawn_blocking(move || {
@@ -34,7 +38,11 @@ pub async fn list_agent_sessions(
     })
     .await
     .map_err(|e| ListSessionsError::Failed(format!("config load task failed: {e}")))?;
-    let registry = AgentRegistry::with_defaults();
+    // A create resolves its adapter only from the setup it was accepted under.
+    let registry = match accepted {
+        Some((_, plugins)) => AgentRegistry::with_snapshot(plugins),
+        None => AgentRegistry::with_defaults(),
+    };
     let row = listable_row(&registry, agent)?;
     let launch_cfg = launch_cfg.as_ref().unwrap_or(&cfg);
     let winner = launching_row(&registry, row, agent, launch_cfg, &command_override)
@@ -45,7 +53,8 @@ pub async fn list_agent_sessions(
     {
         return Err(ListSessionsError::NotInstalled);
     }
-    let list = list_from_row(agent, winner, &cfg, profile, owned).await?;
+    let acceptance = accepted.map(|(acceptance, _)| acceptance.clone());
+    let list = list_from_row(agent, winner, &cfg, profile, owned, acceptance).await?;
     // A plugin updated while its adapter answered may launch another one.
     if winner.source != AcpAgentSource::Builtin {
         let current = AgentRegistry::with_defaults();
@@ -113,6 +122,7 @@ async fn list_from_row(
     cfg: &crate::session::Config,
     profile: &str,
     owned: &Owned,
+    initial_acceptance: Option<crate::session::initial_launch::Acceptance>,
 ) -> Result<ImportableList, ListSessionsError> {
     let mut spec = row.spec.clone();
     if spec.command.contains("${aoe_data_dir}") {
@@ -142,6 +152,7 @@ async fn list_from_row(
     .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     let config = SpawnConfig {
         launch_lease: None,
+        initial_acceptance,
         wrapper_substitution: None,
         agent_key: agent.to_string(),
         tool: agent.to_string(),
@@ -271,7 +282,7 @@ mod tests {
         let owned = Owned::default();
         const COMPAT: &str = "\n[agent_integrations.acp.compat]\nexpected_agent_name = \"zeta\"\n";
         install_zeta_acp_plugin(&format!("{COMPAT}min_version = \"2.0.0\"\n"));
-        let error = list_agent_sessions("zeta", "", None, &owned)
+        let error = list_agent_sessions("zeta", "", None, &owned, None)
             .await
             .unwrap_err();
         assert!(
@@ -291,7 +302,7 @@ mod tests {
             })
         };
         for launch in [None, import()] {
-            let list = list_agent_sessions("zeta", "", launch, &owned)
+            let list = list_agent_sessions("zeta", "", launch, &owned, None)
                 .await
                 .unwrap();
             let [session] = list.sessions.as_slice() else {
@@ -305,7 +316,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            list_agent_sessions("zeta", "", import(), &owned).await,
+            list_agent_sessions("zeta", "", import(), &owned, None).await,
             Err(ListSessionsError::OtherAdapter)
         ));
 
@@ -327,11 +338,12 @@ mod tests {
             );
             std::fs::remove_file(&hold).unwrap();
         };
-        let (listed, ()) = tokio::join!(list_agent_sessions("zeta", "", None, &owned), replace);
+        let (listed, ()) =
+            tokio::join!(list_agent_sessions("zeta", "", None, &owned, None), replace);
         assert!(matches!(listed, Err(ListSessionsError::PluginChanged)));
 
         let cfg = crate::session::Config::default();
-        let gone = list_from_row("zeta", row, &cfg, "", &owned).await;
+        let gone = list_from_row("zeta", row, &cfg, "", &owned, None).await;
         assert!(matches!(gone, Err(ListSessionsError::PluginChanged)));
     }
 
@@ -364,7 +376,7 @@ done
             ],
             ..Default::default()
         };
-        let list = list_from_row("pi", &row, &cfg, "", &Owned::default())
+        let list = list_from_row("pi", &row, &cfg, "", &Owned::default(), None)
             .await
             .unwrap();
         assert_eq!(list.sessions[0].session_id, "pi-wrapper");

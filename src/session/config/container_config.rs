@@ -1322,9 +1322,27 @@ pub fn sandbox_content_roots(
     home: &Path,
     instance: &str,
 ) -> Result<Vec<crate::migrations::v033_isolate_sandbox_content::ContentRoot>> {
+    sandbox_content_roots_with_plugins(
+        tool,
+        command,
+        session,
+        home,
+        instance,
+        crate::plugin::registry(),
+    )
+}
+
+fn sandbox_content_roots_with_plugins(
+    tool: &str,
+    command: Option<&str>,
+    session: &super::SessionConfig,
+    home: &Path,
+    instance: &str,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
+) -> Result<Vec<crate::migrations::v033_isolate_sandbox_content::ContentRoot>> {
     use crate::migrations::v033_isolate_sandbox_content::{canonical_expected_path, ContentRoot};
     crate::session::validate_instance_id(instance)?;
-    let Some(agent) = resolve_active_agent(tool, command, session) else {
+    let Some(agent) = resolve_active_agent_with_plugins(tool, command, session, plugins) else {
         return Ok(Vec::new());
     };
     let declared = session.agent_config_dir_for(tool, home);
@@ -2161,12 +2179,13 @@ pub(crate) fn compute_workspace_volume_paths(
 }
 
 /// Whether the resolved agent shares credentials across its sandboxes.
-pub(crate) fn agent_shares_credential_file(
+pub(crate) fn agent_shares_credential_file_with_plugins(
     session_config: &super::SessionConfig,
     tool: &str,
     command: Option<&str>,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
 ) -> bool {
-    resolve_active_agent(tool, command, session_config)
+    resolve_active_agent_with_plugins(tool, command, session_config, plugins)
         .is_some_and(|agent| agent_mounts_share_credential_file(agent.name))
 }
 
@@ -2232,9 +2251,10 @@ fn login_target_in(
     session: &super::SessionConfig,
     tool: &str,
     command: Option<&str>,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
 ) -> Option<LoginTarget> {
     let home = dirs::home_dir()?;
-    let agent = resolve_active_agent(tool, command, session)?;
+    let agent = resolve_active_agent_with_plugins(tool, command, session, plugins)?;
     let mount = mounts
         .iter()
         .find(|m| m.tool_name == agent.name && m.login.is_some())?;
@@ -2280,14 +2300,25 @@ pub(crate) fn login_target_with_session(
     tool: &str,
     command: Option<&str>,
 ) -> Option<LoginTarget> {
-    let command = command
-        .filter(|c| !c.is_empty())
-        .map_or_else(|| session.launch_command_for(tool), str::to_string);
+    login_target_with_plugins(session, tool, command, crate::plugin::registry())
+}
+
+pub(crate) fn login_target_with_plugins(
+    session: &super::SessionConfig,
+    tool: &str,
+    command: Option<&str>,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
+) -> Option<LoginTarget> {
+    let command = command.filter(|c| !c.is_empty()).map_or_else(
+        || session.launch_command_for_plugins(tool, plugins.clone()),
+        str::to_string,
+    );
     login_target_in(
         agent_config_mounts(),
         session,
         tool,
         Some(command.as_str()).filter(|c| !c.is_empty()),
+        plugins,
     )
 }
 
@@ -2463,18 +2494,26 @@ pub fn refresh_agent_configs_for_instance<'a>(
     command: Option<&str>,
     fold: CredentialFold,
     context: impl RefreshContext<'a>,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
 ) {
     let auto_propagate = context.auto_propagate();
     let workspace = context.workspace();
     let Some(home) = dirs::home_dir() else {
         return;
     };
-    let Some(agent) = resolve_active_agent(tool, command, &profile_config.session) else {
+    let Some(agent) =
+        resolve_active_agent_with_plugins(tool, command, &profile_config.session, plugins.clone())
+    else {
         return;
     };
     let declared = profile_config.session.agent_config_dir_for(tool, &home);
     let fold = fold.under(profile_config.sandbox.shared_credential);
-    let plugin_agent = declared_sandbox_agent(tool, command, &profile_config.session);
+    let plugin_agent = declared_sandbox_agent_with_plugins(
+        tool,
+        command,
+        &profile_config.session,
+        plugins.clone(),
+    );
     let mounts = launch_config_mounts(plugin_agent.as_ref().map(|agent| agent.contribution()));
     for mount in mounts.iter().filter(|mount| mount.tool_name == agent.name) {
         let result = match declared.as_ref() {
@@ -2515,7 +2554,7 @@ pub fn refresh_agent_configs_for_instance<'a>(
     }
 }
 fn agent_format_is_codex_json(tool_name: &str) -> bool {
-    crate::agents::get_agent(tool_name)
+    crate::agents::native_definition(tool_name)
         .and_then(|agent| agent.hook_config.as_ref())
         .is_some_and(|config| config.format == crate::agents::HookFormat::CodexJson)
 }
@@ -2534,7 +2573,7 @@ fn refresh_codex_sandbox_hooks(
     sandbox_dir: &Path,
     profile_config: &super::Config,
 ) {
-    let Some(agent) = crate::agents::get_agent(mount.tool_name) else {
+    let Some(agent) = crate::agents::native_definition(mount.tool_name) else {
         return;
     };
 
@@ -2617,12 +2656,14 @@ pub(crate) fn ensure_folder_trust_config_for_active_agent(
     instance_id: &str,
     container_workspace_path: &str,
     is_yolo_mode: bool,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
 ) -> Result<()> {
     let Some(home) = dirs::home_dir() else {
         return Ok(());
     };
 
-    let declared = declared_sandbox_agent(tool, command, session_config);
+    let declared =
+        declared_sandbox_agent_with_plugins(tool, command, session_config, plugins.clone());
     if let Some(trust) = declared
         .as_ref()
         .and_then(|declared| declared.contribution().trust.clone())
@@ -2691,7 +2732,7 @@ pub(crate) fn ensure_folder_trust_config_for_active_agent(
         return Ok(());
     }
 
-    let active_agent = resolve_active_agent(tool, command, session_config);
+    let active_agent = resolve_active_agent_with_plugins(tool, command, session_config, plugins);
     let config_tool = active_agent.map_or(tool, |agent| agent.name);
     // A session whose agent reads its own config dir (a wrapper exporting
     // CLAUDE_CONFIG_DIR, say) is seeded there instead: the staged directory
@@ -2743,7 +2784,16 @@ pub(crate) fn resolve_active_agent(
     command: Option<&str>,
     session_config: &super::SessionConfig,
 ) -> Option<&'static crate::agents::AgentDef<'static>> {
-    resolve_executed_agent(tool, command, session_config).or_else(|| {
+    resolve_active_agent_with_plugins(tool, command, session_config, crate::plugin::registry())
+}
+
+fn resolve_active_agent_with_plugins(
+    tool: &str,
+    command: Option<&str>,
+    session_config: &super::SessionConfig,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
+) -> Option<&'static crate::agents::AgentDef<'static>> {
+    resolve_executed_agent(tool, command, session_config, plugins.clone()).or_else(|| {
         // Legacy status-only provisioning never grants native conversation authority.
         if session_config.agent_execution_as.contains_key(tool) {
             return None;
@@ -2751,9 +2801,8 @@ pub(crate) fn resolve_active_agent(
         match session_config.agent_detect_as.get(tool) {
             // A declaration takes the listing but not the detection it replaces,
             // so this keeps mounts and stores and grants no conversation authority.
-            Some(name) => {
-                crate::agents::get_agent(name).or_else(|| crate::agents::native_definition(name))
-            }
+            Some(name) => crate::agents::get_agent_with_snapshot(name, &plugins)
+                .or_else(|| crate::agents::native_definition(name)),
             None => crate::agents::native_definition(tool),
         }
     })
@@ -2763,22 +2812,27 @@ fn resolve_executed_agent(
     tool: &str,
     command: Option<&str>,
     session_config: &super::SessionConfig,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
 ) -> Option<&'static crate::agents::AgentDef<'static>> {
     let command = command
         .or_else(|| session_config.custom_agents.get(tool).map(String::as_str))
-        .or_else(|| crate::agents::get_agent(tool).map(|agent| agent.binary))
+        .or_else(|| {
+            crate::agents::get_agent_with_snapshot(tool, &plugins).map(|agent| agent.binary)
+        })
         .unwrap_or(tool);
-    crate::session::Instance::execution_agent_for(tool, command, session_config).ok()
+    crate::session::Instance::execution_agent_for_plugins(tool, command, session_config, plugins)
+        .ok()
 }
 
 /// The identity a sandbox container's agent config mounts are built for. Mounts
 /// follow the resolved agent and store roots follow the tool, so an alias
 /// carries both. Fails rather than defaulting: defaults drop config-only
 /// aliases, which would misread a valid container as built for another agent.
-pub(crate) fn container_agent_identity(
+pub(crate) fn container_agent_identity_with_plugins(
     tool: &str,
     command: Option<&str>,
     profile: &str,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
 ) -> Result<String> {
     let resolved_profile = super::effective_profile(profile);
     let session_config = super::profile_config::resolve_config(&resolved_profile)?.session;
@@ -2787,7 +2841,8 @@ pub(crate) fn container_agent_identity(
     // reused container is not rebuilt on every launch.
     Ok(agent_identity(
         tool,
-        resolve_active_agent(tool, command, &session_config).map_or(tool, |a| a.name),
+        resolve_active_agent_with_plugins(tool, command, &session_config, plugins)
+            .map_or(tool, |a| a.name),
     ))
 }
 
@@ -2810,7 +2865,13 @@ pub(crate) fn managed_codex_home(
 ) -> Result<Option<String>> {
     let resolved_profile = super::effective_profile(profile);
     let session_config = super::profile_config::resolve_config_or_warn(&resolved_profile).session;
-    managed_codex_home_from_config(tool, command, &session_config, instance_id)
+    managed_codex_home_from_config(
+        tool,
+        command,
+        &session_config,
+        instance_id,
+        crate::plugin::registry(),
+    )
 }
 
 pub(crate) fn managed_codex_home_from_config(
@@ -2818,11 +2879,13 @@ pub(crate) fn managed_codex_home_from_config(
     command: Option<&str>,
     session_config: &super::SessionConfig,
     instance_id: &str,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
 ) -> Result<Option<String>> {
     crate::session::validate_instance_id(instance_id).map_err(|e| {
         anyhow::anyhow!("refusing to build Codex home for unsafe AOE_INSTANCE_ID: {e}")
     })?;
-    let config_tool = resolve_active_agent(tool, command, session_config).map_or(tool, |a| a.name);
+    let config_tool = resolve_active_agent_with_plugins(tool, command, session_config, plugins)
+        .map_or(tool, |a| a.name);
     Ok((config_tool == "codex").then(|| format!("/root/.codex/{instance_id}")))
 }
 
@@ -2865,6 +2928,7 @@ fn agent_config_container_path(
 
 #[derive(Clone, Copy)]
 pub(crate) struct ContainerAgentSelection<'a> {
+    plugins: Option<&'a std::sync::Arc<crate::plugin::PluginRegistry>>,
     tool: &'a str,
     command: Option<&'a str>,
     /// The agent name a user selected via the agent's selected-agent flag (e.g.
@@ -2881,11 +2945,20 @@ pub(crate) struct ContainerAgentSelection<'a> {
 impl<'a> ContainerAgentSelection<'a> {
     pub(crate) fn new(tool: &'a str, command: Option<&'a str>) -> Self {
         Self {
+            plugins: None,
             tool,
             command,
             selected_agent: None,
             credential_fold: CredentialFold::Freshest,
         }
+    }
+
+    pub(crate) fn with_plugins(
+        mut self,
+        plugins: &'a std::sync::Arc<crate::plugin::PluginRegistry>,
+    ) -> Self {
+        self.plugins = Some(plugins);
+        self
     }
 
     /// Set how the launch treats the shared credential file (see
@@ -3220,7 +3293,16 @@ fn declared_sandbox_agent(
     command: Option<&str>,
     session_config: &super::SessionConfig,
 ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
-    if crate::agents::get_agent(tool).is_some()
+    declared_sandbox_agent_with_plugins(tool, command, session_config, crate::plugin::registry())
+}
+
+fn declared_sandbox_agent_with_plugins(
+    tool: &str,
+    command: Option<&str>,
+    session_config: &super::SessionConfig,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
+) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+    if crate::agents::get_agent_with_snapshot(tool, &plugins).is_some()
         || session_config
             .agent_command_override
             .get(tool)
@@ -3229,7 +3311,7 @@ fn declared_sandbox_agent(
         return None;
     }
     crate::plugin::agent_integration::declared_agent(
-        crate::plugin::registry(),
+        plugins,
         tool,
         session_config
             .custom_agents
@@ -3402,8 +3484,9 @@ pub(crate) fn discard_staged_declared_trust(
     command: Option<&str>,
     session_config: &super::SessionConfig,
     instance_id: &str,
+    plugins: std::sync::Arc<crate::plugin::PluginRegistry>,
 ) {
-    if declared_sandbox_agent(tool, command, session_config)
+    if declared_sandbox_agent_with_plugins(tool, command, session_config, plugins)
         .and_then(|declared| declared.contribution().trust.clone())
         .is_none()
     {
@@ -3569,16 +3652,22 @@ pub(crate) fn build_container_config(
     let project_path = Path::new(project_path_str);
     let profile_config = &launch_config.profile;
     let profile_session_config = &profile_config.session;
-    let plugin_agent = declared_sandbox_agent(
+    let plugins = agent_selection
+        .plugins
+        .cloned()
+        .unwrap_or_else(crate::plugin::registry);
+    let plugin_agent = declared_sandbox_agent_with_plugins(
         agent_selection.tool,
         agent_selection.command,
         profile_session_config,
+        plugins.clone(),
     );
     let active_agent = if plugin_agent.is_none() {
-        resolve_active_agent(
+        resolve_active_agent_with_plugins(
             agent_selection.tool,
             agent_selection.command,
             profile_session_config,
+            plugins.clone(),
         )
     } else {
         None
@@ -3658,6 +3747,7 @@ pub(crate) fn build_container_config(
             agent_selection.command,
             profile_session_config,
             instance_id,
+            plugins.clone(),
         )? {
             environment.push(EnvEntry::Literal {
                 key: "CODEX_HOME".to_string(),
@@ -3752,12 +3842,13 @@ pub(crate) fn build_container_config(
     let mut identity_publisher_path: Option<(PathBuf, String)> = None;
     let mut identity_output_path: Option<(PathBuf, String)> = None;
     let mut plugin_sidecar_publisher = false;
-    let content_roots = sandbox_content_roots(
+    let content_roots = sandbox_content_roots_with_plugins(
         agent_selection.tool,
         agent_selection.command,
         profile_session_config,
         &home,
         instance_id,
+        plugins.clone(),
     )?;
     let _content_admission = crate::migrations::v033_isolate_sandbox_content::ensure_fresh_content(
         &crate::session::get_app_dir()?,
@@ -4109,6 +4200,7 @@ pub(crate) fn build_container_config(
         instance_id,
         &workspace_path,
         yolo.enabled,
+        plugins.clone(),
     ) {
         tracing::warn!(target: "session.profile", "{e:#}");
     }
@@ -5771,6 +5863,7 @@ mod tests {
                 None,
                 CredentialFold::SeedOnly,
                 project_dir.path(),
+                crate::plugin::registry(),
             );
         };
 
@@ -6629,6 +6722,7 @@ volume_ignores_strategy = "named"
                         None,
                         CredentialFold::Freshest,
                         Path::new("/workspace"),
+                        crate::plugin::registry(),
                     );
                     for history in histories {
                         if fs::read_to_string(store.join(history)).unwrap() != format!("LOCAL_{id}")
@@ -6951,6 +7045,7 @@ sandbox = "SANDBOX"
             Some("example-helper"),
             &super::super::SessionConfig::default(),
             "declared-link",
+            crate::plugin::registry(),
         );
         let config = launch("declared-link", false);
         assert_eq!(fs::read_to_string(&outside).unwrap(), "{}");
@@ -7023,6 +7118,7 @@ sandbox = "SANDBOX"
                 "declared-revoke",
                 "/workspace/project",
                 yolo,
+                crate::plugin::registry(),
             )
         };
 
@@ -7070,6 +7166,7 @@ sandbox = "SANDBOX"
                 id,
                 "/workspace/project",
                 false,
+                crate::plugin::registry(),
             )
             .unwrap()
         };
@@ -7146,6 +7243,7 @@ sandbox = "SANDBOX"
             "declared-hardlink",
             "/workspace/project",
             false,
+            crate::plugin::registry(),
         )
         .expect_err("a hardlinked file cannot be blanked in place");
 
@@ -7181,6 +7279,7 @@ sandbox = "SANDBOX"
                 "declared-held",
                 "/workspace/project",
                 yolo,
+                crate::plugin::registry(),
             )
         };
         let file = crate::hooks::declared_sandbox_dir("declared-held")
@@ -7236,6 +7335,7 @@ sandbox = "SANDBOX"
                 "declared-retire",
                 "/workspace/project",
                 false,
+                crate::plugin::registry(),
             )
         };
         let file = crate::hooks::declared_sandbox_dir("declared-retire")
@@ -7293,6 +7393,7 @@ sandbox = "SANDBOX"
                 "declared-dropped",
                 "/workspace/project",
                 false,
+                crate::plugin::registry(),
             )
             .unwrap()
         };
@@ -7337,6 +7438,7 @@ sandbox = "SANDBOX"
                 "declared-renamed",
                 "/workspace/project",
                 false,
+                crate::plugin::registry(),
             )
         };
         let launch = || try_launch().unwrap();
@@ -7380,6 +7482,7 @@ sandbox = "SANDBOX"
                 Some("example-helper"),
                 &super::super::SessionConfig::default(),
                 "declared-renamed",
+                crate::plugin::registry(),
             );
             launch();
             assert!(fs::read_to_string(home.join(to))
@@ -8155,6 +8258,7 @@ trusted_hash = "keep"
             None,
             CredentialFold::Freshest,
             Path::new("/workspace"),
+            crate::plugin::registry(),
         );
 
         let config_text = fs::read_to_string(&sandbox_config_path).unwrap();

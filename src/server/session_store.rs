@@ -7,7 +7,7 @@ use crate::session::{
     Storage,
 };
 
-use super::state::AppState;
+use super::{reload::StatusCommit, state::AppState};
 #[cfg(test)]
 thread_local! {
     static BEFORE_ADOPTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -479,7 +479,7 @@ impl NativeSessionStore {
     fn commit_with_status(
         &self,
         mutation: &mut SessionMutation<'_>,
-        status: Option<super::reload::StatusCommit>,
+        mut status: Option<StatusCommit>,
         highest_seq: Option<(&str, u64)>,
         scope: CommitScope,
     ) -> Result<()> {
@@ -520,7 +520,35 @@ impl NativeSessionStore {
                 } else {
                     Ok(())
                 }
-                .and_then(|()| mutation(rows, groups));
+                .and_then(|()| {
+                    if !matches!(status, Some(StatusCommit::AcpRetryReapproval)) {
+                        return mutation(rows, groups);
+                    }
+                    let idle = |rows: &[Instance]| {
+                        let id = self.status_id.as_deref()?;
+                        let mut matching = rows.iter().filter(|row| row.id == id);
+                        let row = matching.next()?;
+                        (matching.next().is_none()
+                            && row.is_structured()
+                            && row.status == crate::session::Status::Idle
+                            && !row.is_idle_dormant()
+                            && !row.lifecycle_reservation_is_owned(
+                                crate::session::LifecycleOperation::Stop,
+                                row.lifecycle_generation,
+                            ))
+                        .then_some((row.created_at, row.lifecycle_generation))
+                    };
+                    let before = idle(rows);
+                    mutation(rows, groups)?;
+                    // The write itself must advance this Idle row, not just publish
+                    // a snapshot that happens to lie one generation ahead of the cache.
+                    if !matches!((before, idle(rows)), (Some((created, from)), Some((same, to)))
+                        if created == same && from.checked_add(1) == Some(to))
+                    {
+                        status = Some(StatusCommit::Lifecycle);
+                    }
+                    Ok(())
+                });
                 staged = result.is_ok();
                 rejected = result.is_err();
                 result
@@ -575,6 +603,20 @@ impl NativeSessionStore {
             return Err(anyhow::Error::new(error).context(crate::session::SessionCommitApplied));
         }
         Ok(())
+    }
+
+    /// Direct ACP Start/Restart with a reserved lease, exact approval, and no observed Stop.
+    /// A matching quiet Retry may follow the commit for presentation only.
+    pub(crate) fn commit_acp_retry_reapproval(
+        &self,
+        mutation: &mut SessionMutation<'_>,
+    ) -> Result<()> {
+        self.commit_with_status(
+            mutation,
+            Some(StatusCommit::AcpRetryReapproval),
+            None,
+            CommitScope::Launch,
+        )
     }
 
     fn commit_bound_metadata(

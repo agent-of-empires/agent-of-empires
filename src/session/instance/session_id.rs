@@ -751,7 +751,15 @@ impl Instance {
         let config = &resolved.config.session;
         let native = resolved
             .resolved
-            .then(|| Self::execution_agent_for(&self.tool, &self.get_tool_command(), config).ok())
+            .then(|| {
+                Self::execution_agent_for_plugins(
+                    &self.tool,
+                    &self.get_tool_command(),
+                    config,
+                    self.launch_plugins(),
+                )
+                .ok()
+            })
             .flatten();
         let Some(agent) = native
             .or_else(|| self.legacy_default_selector_agent_in(config))

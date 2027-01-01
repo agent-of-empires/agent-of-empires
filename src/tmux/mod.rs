@@ -665,15 +665,15 @@ pub(crate) fn run_new_session(cmd: &mut Command) -> std::io::Result<Output> {
     run_new_session_with_spawn(cmd, Command::spawn)
 }
 
-fn run_new_session_with_spawn(
+fn run_new_session_with_spawn<E: From<std::io::Error>>(
     cmd: &mut Command,
-    spawn: impl FnOnce(&mut Command) -> std::io::Result<std::process::Child>,
-) -> std::io::Result<Output> {
+    spawn: impl FnOnce(&mut Command) -> Result<std::process::Child, E>,
+) -> Result<Output, E> {
     let _alone = SERVER_LIFE.try_lock_for(TMUX_COMMAND_TIMEOUT);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    spawn(cmd)?.wait_with_output()
+    spawn(cmd)?.wait_with_output().map_err(E::from)
 }
 
 /// Runs a command that kills a session. If it was the last, also waits for the server to be gone.
@@ -3902,6 +3902,7 @@ impl AvailableTools {
             None,
             false,
             session.as_ref(),
+            &crate::plugin::registry(),
         )
     }
 
@@ -3911,14 +3912,31 @@ impl AvailableTools {
         let session = crate::session::config::Config::load()
             .ok()
             .map(load_session);
-        Self::from_detected(found, true, None, false, session.as_ref())
+        Self::from_detected(
+            found,
+            true,
+            None,
+            false,
+            session.as_ref(),
+            &crate::plugin::registry(),
+        )
     }
 
     pub fn detect_with_custom_agents(session: &crate::session::config::SessionConfig) -> Self {
+        Self::detect_with_custom_agents_with_snapshot(session, &crate::plugin::registry())
+    }
+
+    /// Detect the tools declared by one immutable plugin snapshot.
+    pub fn detect_with_custom_agents_with_snapshot(
+        session: &crate::session::config::SessionConfig,
+        plugins: &std::sync::Arc<crate::plugin::PluginRegistry>,
+    ) -> Self {
         session.warn_custom_agent_issues();
-        let refs: Vec<_> = crate::agents::listed_agents().collect();
+        let refs: Vec<_> = crate::agents::native_agents()
+            .filter(|agent| crate::agents::get_agent_with_snapshot(agent.name, plugins).is_some())
+            .collect();
         let found = probe_agents_available(&refs);
-        Self::from_detected(found, true, None, false, Some(session))
+        Self::from_detected(found, true, None, false, Some(session), plugins)
     }
 
     pub fn detect_cancellable(cancel: &tokio_util::sync::CancellationToken, force: bool) -> Self {
@@ -3927,7 +3945,14 @@ impl AvailableTools {
         let session = crate::session::config::Config::load()
             .ok()
             .map(load_session);
-        Self::from_detected(found, true, Some(cancel), force, session.as_ref())
+        Self::from_detected(
+            found,
+            true,
+            Some(cancel),
+            force,
+            session.as_ref(),
+            &crate::plugin::registry(),
+        )
     }
 
     fn from_detected(
@@ -3936,8 +3961,10 @@ impl AvailableTools {
         cancel: Option<&tokio_util::sync::CancellationToken>,
         force: bool,
         session_config: Option<&crate::session::config::SessionConfig>,
+        registry: &crate::plugin::PluginRegistry,
     ) -> Self {
-        let mut available: Vec<String> = crate::agents::listed_agents()
+        let mut available: Vec<String> = crate::agents::native_agents()
+            .filter(|agent| crate::agents::get_agent_with_snapshot(agent.name, registry).is_some())
             .filter(|agent| found.contains(agent.name))
             .map(|agent| agent.name.to_string())
             .collect();
@@ -3948,9 +3975,8 @@ impl AvailableTools {
         let mut global_custom = unlisted_custom_names(custom_agents, &available);
         available.extend(global_custom.iter().cloned());
 
-        let registry = crate::plugin::registry();
         let plugin_agents = crate::plugin::agent_integration::catalog(
-            &registry,
+            registry,
             crate::agents::builtin_tool_names(),
             [],
         );
@@ -4203,7 +4229,14 @@ pub(crate) mod tests {
         std::fs::write(&executable, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
         let found = HashSet::from(["codex".to_owned()]);
-        let cached = AvailableTools::from_detected(found, false, None, false, None);
+        let cached = AvailableTools::from_detected(
+            found,
+            false,
+            None,
+            false,
+            None,
+            &crate::plugin::registry(),
+        );
         assert_eq!(cached.available_list(), ["claude", "codex"]);
     }
 
@@ -4813,8 +4846,15 @@ pub(crate) mod tests {
             .collect(),
             ..Default::default()
         };
-        let cached = AvailableTools::from_detected(found, false, None, false, Some(&global))
-            .with_tool("plugin-agent");
+        let cached = AvailableTools::from_detected(
+            found,
+            false,
+            None,
+            false,
+            Some(&global),
+            &crate::plugin::registry(),
+        )
+        .with_tool("plugin-agent");
         assert_eq!(
             cached.available_list(),
             [
@@ -4916,8 +4956,14 @@ pub(crate) mod tests {
                 .into(),
             ..Default::default()
         };
-        let cached =
-            AvailableTools::from_detected(HashSet::new(), false, None, false, Some(&custom("cmd")));
+        let cached = AvailableTools::from_detected(
+            HashSet::new(),
+            false,
+            None,
+            false,
+            Some(&custom("cmd")),
+            &crate::plugin::registry(),
+        );
         let blanked = custom("");
         assert!(!cached.for_session(&blanked).any_available());
         assert_eq!(
@@ -4960,6 +5006,7 @@ pub(crate) mod tests {
                 None,
                 false,
                 Some(&session("wrapper")),
+                &crate::plugin::registry(),
             );
             assert_eq!(
                 cached.available_list(),

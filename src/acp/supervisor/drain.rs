@@ -204,6 +204,7 @@ impl<S> Drain<S> {
         super::ResumeReservation {
             lease,
             expected_lifecycle_generation: None,
+            initial_approval: None,
             manual_rate_limit_resume: None,
             establishment: None,
             attach_record: None,
@@ -1305,6 +1306,7 @@ impl<S: BroadcastSink> Drain<S> {
         let lifecycle = Arc::clone(&self.lifecycle);
         let original = lease.clone();
         let identity_only = self.identity_only;
+        let retiring_attempt = Arc::clone(&delivery.attempt);
         let checkpoint = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let _native = store.storage().acquire_instance_lifecycle_lock(&id)?;
             let (resolution, destination, generation) =
@@ -1313,6 +1315,12 @@ impl<S: BroadcastSink> Drain<S> {
                         store.as_ref(),
                         sink.as_ref(),
                         &destination,
+                        crate::acp::event_sender::RetiringCheckpointSource {
+                            producer: original.producer_id(),
+                            current: &source,
+                            expected_context: retiring_attempt.context,
+                            expected_choice: &retiring_attempt.destination,
+                        },
                     )?
                 } else {
                     projection.checkpoint_under_native_lock(

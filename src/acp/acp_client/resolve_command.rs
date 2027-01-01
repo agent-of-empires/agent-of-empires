@@ -131,12 +131,29 @@ pub fn derived_agent_cli_env(
     Ok(Some((key, path.to_string_lossy().into_owned())))
 }
 
+/// Check a bound first launch before preparation, including failed preparation.
+/// The durable generation belongs to the row, not the runner's lease epoch.
+pub fn check_initial_launch(config: &super::SpawnConfig) -> Result<(), super::AcpError> {
+    let Some(lease) = config.launch_lease.as_ref() else {
+        return Ok(());
+    };
+    if crate::acp::supervisor::launch::explicit_runner_birth_applies(lease)? {
+        return Ok(());
+    }
+    let Some(admission) = lease.admission() else {
+        return Ok(());
+    };
+    crate::session::initial_launch::check(lease.session_id(), admission.generation, None)
+        .map_err(super::AcpError::InitialLaunchRefused)
+}
+
 /// The final check before a process starts: it runs the plugin row its setup admitted,
 /// every field of it, or none. A plugin adapter that no row admitted, or whose row is gone,
 /// refuses, so a removed or disabled plugin's command never starts.
 pub fn check_admitted_plugin_adapter(
     config: &mut super::SpawnConfig,
 ) -> Result<(), super::AcpError> {
+    check_initial_launch(config)?;
     let Some(admitted) = config.admitted.as_deref() else {
         return match config.spec.plugin_adapter.as_ref() {
             Some(adapter) => Err(super::AcpError::AdapterDefinitionChanged {

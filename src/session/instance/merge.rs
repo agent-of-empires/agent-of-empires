@@ -73,6 +73,7 @@ impl Instance {
             }
         }
         self.inherit_acp_load_capability(&prior);
+        self.launch_plugins = prior.launch_plugins;
         self.last_start_time = prior.last_start_time;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
@@ -117,6 +118,7 @@ impl Instance {
         if src.lifecycle_generation < self.lifecycle_generation {
             return;
         }
+        self.launch_plugins.clone_from(&src.launch_plugins);
         if src.lifecycle_generation > self.lifecycle_generation {
             self.idle_entered_at = src.idle_entered_at;
             self.last_accessed_at = src.last_accessed_at;
@@ -196,6 +198,7 @@ impl Instance {
     /// Preserve runtime observations; newer lifecycle state owns status and pane liveness.
     /// A purge reservation retains its in-memory Deleting overlay.
     pub fn merge_runtime_from_reload(&mut self, previous: &Self) {
+        self.launch_plugins.clone_from(&previous.launch_plugins);
         self.agent_pane.clone_from(&previous.agent_pane);
         self.auxiliary.clone_from(&previous.auxiliary);
         let purge_in_flight = previous.status == Status::Deleting

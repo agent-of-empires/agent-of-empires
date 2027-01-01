@@ -23,6 +23,8 @@ pub(crate) mod disk_watch;
 pub mod exposure_auth;
 pub(crate) mod idle_reap;
 pub(crate) mod ingress;
+#[cfg(test)]
+mod initial_launch_tests;
 pub(crate) mod ip_discovery;
 pub mod lifecycle_feed;
 pub mod live_ws;

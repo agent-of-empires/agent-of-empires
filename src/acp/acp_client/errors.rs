@@ -8,6 +8,9 @@ use thiserror::Error;
 pub enum AcpError {
     #[error("agent spawn failed: {0}")]
     Spawn(String),
+    /// Preserve the durable first-start refusal through runner and supervisor mapping.
+    #[error("{0}")]
+    InitialLaunchRefused(#[source] anyhow::Error),
     /// The agent refused to start for want of a login.
     #[error("agent spawn failed: {0}")]
     AuthRequired(String),
@@ -45,6 +48,9 @@ pub enum AcpError {
     /// instead of burning the respawn budget against the same limit.
     #[error("agent is rate-limited during startup: {}", .0.status)]
     RateLimited(Box<crate::acp::state::RateLimitInfo>),
+    /// An admitted explicit construction was refused before runner dispatch.
+    #[error(transparent)]
+    RunnerBirthAdmission(Box<crate::acp::supervisor::SupervisorError>),
     /// The plugin's adapter definition changed after setup admitted it; nothing started.
     #[error("plugin `{plugin_id}` changed its adapter while the session was starting")]
     AdapterDefinitionChanged { plugin_id: String },

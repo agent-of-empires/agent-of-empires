@@ -358,6 +358,23 @@ fn set_resume_target_in(
         .context(ResumeRefused));
     }
     let snapshot = inst;
+    let carry_approval = if pending_recovery.is_some() {
+        match crate::session::initial_launch::check(id, snapshot.lifecycle_generation, None) {
+            Ok(()) => true,
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<crate::session::initial_launch::Refused>(),
+                    Some(crate::session::initial_launch::Refused::ChangedSetup)
+                ) =>
+            {
+                false
+            }
+            Err(error) => return Err(error.context(ResumeRefused)),
+        }
+    } else {
+        false
+    };
+    let mut carried_generation = None;
     store.commit_metadata(&mut |instances, _groups| {
         let result = (|| {
             let inst = instances
@@ -422,11 +439,32 @@ fn set_resume_target_in(
                     pending.stage = crate::session::TerminalHandoffStage::TerminalLaunchOwed;
                 }
                 // Keep pending.launch as prior-attempt evidence, not proof of an unrecorded birth.
+                // Selecting a target is not new consent. Carry matching approval and leave
+                // stale approval untouched, so it cannot authorize the next launch.
+                carried_generation = Some(generation);
             }
             Ok(())
         })();
         result.map_err(|error: anyhow::Error| error.context(ResumeRefused))
-    })
+    })?;
+    if let Some(generation) = carried_generation.filter(|_| carry_approval) {
+        match crate::session::initial_launch::with_resume(id, snapshot.lifecycle_generation, || {
+            Ok(((), generation))
+        }) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<crate::session::initial_launch::Refused>(),
+                    Some(crate::session::initial_launch::Refused::ChangedSetup)
+                ) => {}
+            Err(error) => {
+                return Err(error
+                    .context(crate::session::SessionCommitApplied)
+                    .context(ResumeRefused));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -712,6 +750,9 @@ mod session_mutation_tests {
             "#!/bin/sh\nexit 0\n",
         );
         let _takeover = super::super::tests::claude_takeover();
+        use crate::session::initial_launch;
+        let acceptance = initial_launch::Acceptance::capture("original daemon epoch");
+        initial_launch::record(&id, 1, &acceptance).unwrap();
         let before = std::fs::read(storage.sessions_path()).unwrap();
         let error = set_session_id_for_test(profile, &id, SID_A, None)
             .await
@@ -724,12 +765,36 @@ mod session_mutation_tests {
             session_id: String::new(),
             store: None,
         };
+        let accepted = initial_launch::pending(&id).unwrap();
+        let fault = storage.at_launch_commit_for_test(
+            &id,
+            false,
+            crate::session::CommitCutForTest::BeforeReplace,
+            |_, _| anyhow::bail!("injected resume-target row replacement failure"),
+        );
+        let error = set_session_id(profile, args()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("injected resume-target row replacement failure"));
+        drop(fault);
+        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+        assert_eq!(
+            initial_launch::pending(&id).unwrap(),
+            accepted,
+            "failed target replacement cannot advance approval ahead of the persisted handoff"
+        );
         set_session_id(profile, args()).await.unwrap();
         let repaired = stored(&storage, &id);
         let handoff = repaired.terminal_handoff.unwrap();
         assert_eq!(handoff.id, intent_id);
         assert_eq!(handoff.generation, 2);
         assert_eq!(handoff.terminal.unwrap().intent, ResumeIntent::Cleared);
+        assert_eq!(
+            initial_launch::pending(&id).unwrap(),
+            Some(initial_launch::Admission {
+                generation: 2,
+                acceptance,
+            }),
+            "target selection carries, but never replaces, first-start consent"
+        );
         storage
             .update(|rows, _| {
                 rows[0].terminal_handoff.as_mut().unwrap().launch_started = true;

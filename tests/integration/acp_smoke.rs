@@ -34,6 +34,7 @@ async fn shim_agent_round_trips_approval_allow() {
             let config = SpawnConfig {
                 workspace_info: None,
                 launch_lease: None,
+                initial_acceptance: None,
                 provider_routing: Vec::new(),
                 mcp_credentials: Default::default(),
                 wrapper_substitution: None,
@@ -173,6 +174,7 @@ async fn shim_agent_round_trips_a_question_option_list() {
             let config = SpawnConfig {
                 workspace_info: None,
                 launch_lease: None,
+                initial_acceptance: None,
                 provider_routing: Vec::new(),
                 mcp_credentials: Default::default(),
                 generation: 0,
@@ -309,6 +311,7 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
             let config = SpawnConfig {
                 workspace_info: None,
                 launch_lease: None,
+                initial_acceptance: None,
                 provider_routing: Vec::new(),
                 mcp_credentials: Default::default(),
                 generation: 0,
@@ -423,6 +426,7 @@ async fn shim_agent_round_trips_fs() {
             let config = SpawnConfig {
                 workspace_info: None,
                 launch_lease: None,
+                initial_acceptance: None,
                 provider_routing: Vec::new(),
                 mcp_credentials: Default::default(),
                 wrapper_substitution: None,
@@ -543,6 +547,7 @@ async fn shim_usage_updates_preserve_cost_before_real_prompt_completion() {
             let config = SpawnConfig {
                 workspace_info: None,
                 launch_lease: None,
+                initial_acceptance: None,
                 provider_routing: Vec::new(),
                 mcp_credentials: Default::default(),
                 wrapper_substitution: None,

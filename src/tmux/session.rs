@@ -624,7 +624,7 @@ impl Session {
             container_env,
             scope,
             crate::daemon::PromptOrigin::Unknown,
-            std::process::Command::spawn,
+            |command| command.spawn().map_err(anyhow::Error::new),
         )
     }
 
@@ -644,7 +644,7 @@ impl Session {
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
         client: crate::daemon::PromptOrigin,
-        spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<std::process::Child>,
+        spawn: impl FnOnce(&mut std::process::Command) -> Result<std::process::Child>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
         if self.exists_live() {
             return Ok(None);
@@ -772,6 +772,14 @@ impl Session {
         }
         env_file.disarm();
         super::refresh_session_cache();
+        #[cfg(test)]
+        let output = {
+            let mut output = output;
+            if super::test_helpers::created_pane_receipt_fails(&self.name) {
+                output.stdout.clear();
+            }
+            output
+        };
 
         Ok(
             match super::utils::created_pane_observation(&output.stdout) {

@@ -509,7 +509,11 @@ fn starts_structured_in_tui(config: &crate::session::Config, tool: &str) -> bool
 fn compute_structured_capable(tool: &str, config: &crate::session::Config) -> bool {
     // Shared with `session_switch_view_target`.
     config.acp.structured_view.is_offered()
-        && crate::session::builder::structured::tool_acp_capable(tool, config)
+        && crate::session::builder::structured::tool_acp_capable(
+            tool,
+            config,
+            &crate::acp::AgentRegistry::with_defaults(),
+        )
 }
 
 /// Build label/value pairs for non-default inherited sandbox settings.
@@ -3051,8 +3055,11 @@ impl NewSessionDialog {
         let profile = self.selected_profile().to_string();
         let config = self.resolve_config_for_path(&profile);
         let path = path_input::expand_tilde(self.path.value().trim());
+        let plugins = crate::plugin::registry();
+        let registry = crate::acp::AgentRegistry::with_snapshot(&plugins);
         let choice = crate::session::builder::structured::StructuredChoice {
             tool: self.selected_tool(),
+            plugins: &plugins,
             agent_name: None,
             command_override: self.command_override.value(),
             sandboxed: self.sandbox_enabled,
@@ -3070,9 +3077,9 @@ impl NewSessionDialog {
                 )
             },
         };
-        if let Err(e) =
-            crate::session::builder::structured::validate_structured_choice(&choice, &config)
-        {
+        if let Err(e) = crate::session::builder::structured::validate_structured_choice(
+            &choice, &config, &registry,
+        ) {
             self.error_message = Some(e.to_string());
             self.reveal(|fields| fields.structured);
             return false;

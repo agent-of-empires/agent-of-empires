@@ -64,9 +64,9 @@ pub use reset::ResetSessionOutcome;
 #[cfg(any(test, debug_assertions))]
 pub use resolve_command::skip_fixed_search_dirs;
 pub use resolve_command::{
-    adapter_needing_setup, check_admitted_plugin_adapter, derived_agent_cli_env, find_agent_binary,
-    inject_agent_cli_env, install_pinned_adapter, is_bare_command, on_agent_path,
-    resolve_agent_command, ResolvedAgentCommand, Unresolved,
+    adapter_needing_setup, check_admitted_plugin_adapter, check_initial_launch,
+    derived_agent_cli_env, find_agent_binary, inject_agent_cli_env, install_pinned_adapter,
+    is_bare_command, on_agent_path, resolve_agent_command, ResolvedAgentCommand, Unresolved,
 };
 pub(crate) use runner::wrap_in_scope;
 #[cfg(any(test, debug_assertions))]
@@ -622,6 +622,26 @@ impl Launch {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
+pub static OWNED_BIRTH_GATE: std::sync::Mutex<
+    Option<(
+        tokio::sync::oneshot::Sender<crate::acp::runner_lifecycle::Lease>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+> = std::sync::Mutex::new(None);
+
+/// Evidence produced only by the durable gate which spawned this owned child.
+/// It contains no lease, so retained connection custody cannot form a cycle.
+#[derive(Clone)]
+pub(crate) struct OriginalRunnerBirth {
+    /// An original create still owes settlement at its handshake; an explicit
+    /// Start/Restart already committed its own approval before dispatch.
+    pub(crate) approval: Option<crate::session::initial_launch::ExactApproval>,
+    pub(crate) admission: crate::acp::supervisor::LaunchAdmission,
+    pub(crate) producer: uuid::Uuid,
+    pub(crate) owner: crate::acp::runner_lifecycle::RunnerIdentity,
+}
+
 /// The original connection phase, with no strong lifecycle lease.
 pub struct PendingRunnerConnection {
     socket_path: PathBuf,
@@ -629,6 +649,10 @@ pub struct PendingRunnerConnection {
     owner: crate::acp::runner_lifecycle::RunnerIdentity,
     native_store: Option<crate::session::ExecutionBinding>,
     newborn: bool,
+    original_birth: Option<OriginalRunnerBirth>,
+    initialize_succeeded: bool,
+    original_establishment_succeeded: bool,
+    terminal_handshake_failed: bool,
     runner_exit: Option<RunnerExit>,
     client: Option<AcpClient>,
     handshake:
@@ -658,6 +682,10 @@ impl PendingRunnerConnection {
             owner,
             native_store,
             newborn,
+            original_birth: None,
+            initialize_succeeded: false,
+            original_establishment_succeeded: false,
+            terminal_handshake_failed: false,
             runner_exit,
             client: None,
             handshake: None,
@@ -671,6 +699,19 @@ impl PendingRunnerConnection {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), AcpError> {
         let owned = self.newborn;
+        if self.terminal_handshake_failed {
+            return Err(crate::acp::establishment::EstablishmentRefusal::Unconfirmed.into());
+        }
+        if self.initialize_succeeded {
+            return Ok(());
+        }
+        if self.launch.is_none() && self.handshake.is_none() {
+            return Err(AcpError::RetainedRuntimeUnavailable(Box::new(
+                crate::process::worker_registry::ControlAdmissionRefusal::unconfirmed(Some(
+                    self.owner,
+                )),
+            )));
+        }
         if let Some(launch) = self.launch.as_ref() {
             let label = launch.session_id.0.clone();
             let terminal_claim = launch.state.terminal_claim.clone();
@@ -759,6 +800,8 @@ impl PendingRunnerConnection {
             None => handshake.await,
         };
         self.handshake.take();
+        self.initialize_succeeded = result.is_ok();
+        self.terminal_handshake_failed = result.is_err();
         if let Err(error) = result {
             let client = self.client.as_ref().expect("original SDK actor");
             if matches!(
@@ -792,6 +835,107 @@ impl PendingRunnerConnection {
             .0
             .take();
         Ok(())
+    }
+
+    /// Initialize publishes ownership before New/Load finishes. Deferred approval
+    /// settlement additionally needs this original's successful native outcome;
+    /// installing a drain is still responsible for applying its receipt/readiness.
+    pub(crate) async fn confirm_original_handshake(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), AcpError> {
+        let owner = self.owner;
+        let unconfirmed = move || {
+            AcpError::RetainedRuntimeUnavailable(Box::new(
+                crate::process::worker_registry::ControlAdmissionRefusal::unconfirmed(Some(owner)),
+            ))
+        };
+        if !self.initialize_succeeded || !self.newborn {
+            return Err(unconfirmed());
+        }
+        let proof = self.original_birth.as_ref().ok_or_else(unconfirmed)?;
+        let expected = proof
+            .admission
+            .establishment
+            .as_ref()
+            .ok_or_else(unconfirmed)?;
+        let client = self.client.as_ref().ok_or_else(unconfirmed)?;
+        let projection = client.establishment_projection().ok_or_else(unconfirmed)?;
+        let receipt = tokio::select! {
+            biased;
+            receipt = tokio::time::timeout_at(deadline, projection.observed_original_receipt()) => {
+                receipt.map_err(|_| AcpError::RegistryBusy)?
+                    .ok_or(AcpError::Establishment(crate::acp::establishment::EstablishmentRefusal::Unconfirmed))?
+            }
+            _ = client.connection_state.wait_callback_end() => {
+                return Err(client.connection_unavailable().map_or(AcpError::NotRunning, AcpError::ConnectionUnavailable));
+            }
+            _ = client.connection_shutdown.cancelled() => return Err(AcpError::NotRunning),
+        };
+        if !receipt.attempt.same_source(expected)
+            || receipt.attempt.generation != expected.generation
+            || receipt.attempt.context != expected.context
+            || receipt.attempt.destination != expected.destination
+            || expected.producer != Some(proof.producer)
+            || receipt.owner != proof.owner
+            || Some(receipt.owner) != client.connected_runner()
+            || receipt.owner.birth_fingerprint.is_none()
+        {
+            return Err(crate::acp::establishment::EstablishmentRefusal::Superseded.into());
+        }
+        if !matches!(
+            receipt.outcome,
+            crate::acp::establishment::NativeEstablishmentOutcome::Succeeded { .. }
+        ) || !receipt.replay.closed
+            || receipt.replay.lost
+            || receipt.store != client.native_store
+            || receipt
+                .store
+                .as_ref()
+                .map(|store| store.exported_default_store)
+                != client
+                    .native_store
+                    .as_ref()
+                    .map(|store| store.exported_default_store)
+        {
+            // Preserve the first refusal's evidence. The next continuation
+            // retires this terminal original rather than waiting or issuing again.
+            self.terminal_handshake_failed = true;
+            return Err(unconfirmed());
+        }
+        // The native receipt already closes its replay range. Waiting for SDK
+        // replay application here would fill its uninstalled inbound receiver;
+        // Installation still owns replay settlement and all readiness checks.
+        if projection.receipt_snapshot().as_deref() != Some(receipt.as_ref()) {
+            return Err(unconfirmed());
+        }
+        self.original_establishment_succeeded = true;
+        Ok(())
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn test_forget_original_birth_fingerprint(&mut self) {
+        self.original_birth
+            .as_mut()
+            .expect("original gated birth")
+            .owner
+            .birth_fingerprint = None;
+    }
+
+    pub(crate) fn original_birth(&self) -> Option<&OriginalRunnerBirth> {
+        if self.newborn {
+            self.original_birth.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn handshake_succeeded(&self) -> bool {
+        self.initialize_succeeded && self.original_establishment_succeeded
+    }
+
+    pub(crate) fn connected_runner(&self) -> Option<crate::acp::runner_lifecycle::RunnerIdentity> {
+        self.client.as_ref().and_then(AcpClient::connected_runner)
     }
 
     pub fn attest_owner(
@@ -1304,8 +1448,16 @@ impl AcpClient {
             if cancellation.is_cancelled() {
                 return Err(AcpError::Spawn("launch cancelled before spawning".into()));
             }
+            #[cfg(any(test, debug_assertions))]
+            {
+                let gate = OWNED_BIRTH_GATE.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    _ = entered.send(config.launch_lease.clone().expect("owned birth lease"));
+                    _ = release.await;
+                }
+            }
             let runner_sandbox = sandbox.as_ref().map(|(handle, _)| handle);
-            let (runner_identity, native_store, runner_exit) =
+            let (runner_identity, native_store, runner_exit, original_birth) =
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
             #[cfg(any(test, debug_assertions))]
@@ -1338,6 +1490,7 @@ impl AcpClient {
                 Some(runner_exit),
             )?;
             pending.reattach = Some(Box::new(reattach));
+            pending.original_birth = original_birth;
             let advanced = pending.advance(None).await;
             if let (Some(lease), Some(projection)) = (
                 config.launch_lease.as_ref(),
@@ -1368,6 +1521,17 @@ impl AcpClient {
             return Ok(pending.take_client());
         }
 
+        if config
+            .launch_lease
+            .as_ref()
+            .map(crate::acp::supervisor::launch::explicit_runner_birth_applies)
+            .transpose()?
+            .unwrap_or(false)
+        {
+            return Err(AcpError::Spawn(
+                "explicit Start/Restart requires an owned runner".into(),
+            ));
+        }
         let dispatch = Arc::clone(&establishment);
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let storage = crate::session::Storage::open_reference(&dispatch.profile)?;

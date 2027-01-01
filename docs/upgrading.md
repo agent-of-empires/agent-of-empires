@@ -55,6 +55,43 @@ aoe migrate --restore-tool-journal /backup/tool-retirements.json --confirm-compl
 
 Run only the matching restore command. Restore modes are mutually exclusive and require explicit confirmation. They restore authority only: no startup, process stop, cleanup, row removal or schema-marker update. Healthy or unsupported destinations are refused. Corrupt destination bytes remain in private quarantine files. A durability error can occur after publication; inspect the result rather than overwriting a now-healthy journal. Without a complete original backup, retain the fence. Never initialize an empty journal or manufacture missing proof.
 
+### Recover the first-start approval journal
+
+An unreadable or missing `initial-launch-admissions.json`, or a leftover
+`.initial-launch-admissions.rollback` in the application directory, blocks new
+agent launches even for Sessions without a saved approval. Start, Restart, and
+`aoe migrate` do not repair the journal.
+
+Stop the Daemon and quiesce all publishers as described above. Keep separate,
+owner-only copies of both files if present before changing either one. AoE
+creates the rollback file with mode `0600`; keep the recovered file and your
+copies owned by the Daemon user with owner-only permissions.
+
+App directories written by an unreleased first-start approval preview are not
+supported upgrade sources. Keep their journals and backups intact; do not remove
+approval evidence to make an upgrade proceed.
+
+A complete rollback copy does not establish whether the canonical change was
+committed. In particular, an older or smaller approvals map is not safer to
+restore: it can remove approval bindings. Do not choose a copy using completeness,
+timestamps, current Session status, or a readback after a failed sync. An old
+unlabelled pair from an earlier release is deliberately ambiguous.
+
+- Restore a preimage only with independent evidence proving its durable authority,
+  not merely a complete rollback copy.
+- A proven cleanup-only leftover can be removed only after establishing that the
+  canonical change was durable. Sync the containing directory through the same
+  anchored directory handle after removing the name.
+- A positively identified partial prepare that never touched canonical can be
+  cleaned only with intact canonical data and proof of that interruption point.
+  The rollback file and its directory are synced before canonical replacement;
+  file length alone is not proof of which steps completed.
+
+If you cannot establish the history, keep the launch block in place until
+consistent authoritative backup evidence can be restored. Do not automatically
+select a backup, union approvals, reset an unreadable journal, delete uncertain
+rollback evidence, or create an empty journal to make launches proceed.
+
 ### Resolve legacy unknown scopes
 
 Stop, remove, purge and start resolve a pre-upgrade terminal session's scopes themselves. Units in the naming format earlier releases used, `aoe-session-<id>-<start_ms>.scope`, are adopted and stopped as those releases did. Any other live unknown unit is retained, not adopted or stopped. For worker and journal-held debt, repair unreadable components, restore required journals and run `aoe migrate`; a current schema marker is not proof.

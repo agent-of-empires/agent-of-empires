@@ -273,13 +273,6 @@ impl<'a> ForkParentRef<'a> {
     }
 }
 
-/// Process-wide default ACP registry, used only to answer "does this built-in tool have an ACP
-/// adapter?" for capability checks that have no profile-resolved config handy.
-pub(crate) fn builtin_acp_registry() -> &'static crate::acp::AgentRegistry {
-    static REG: std::sync::OnceLock<crate::acp::AgentRegistry> = std::sync::OnceLock::new();
-    REG.get_or_init(crate::acp::AgentRegistry::with_defaults)
-}
-
 /// True when the `registry` row that `tool`/`agent_name` launches has an adapter that supports
 /// ACP `session/fork`. User config can replace any row but a built-in one, so for the others
 /// [`configured_structured_fork_capable`] answers.

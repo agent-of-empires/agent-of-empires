@@ -132,6 +132,36 @@ impl Drop for WriteFailureGuard {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitCutForTest {
+    BeforeReplace,
+    AfterReplace,
+    AfterSync,
+}
+
+#[cfg(any(test, debug_assertions))]
+struct CommitHookForTest {
+    id: String,
+    matches: Box<dyn Fn(&Instance, &Instance) -> bool + Send>,
+    cut: CommitCutForTest,
+    hook: Box<dyn FnOnce(&Instance, &Instance) -> Result<()> + Send>,
+}
+
+#[cfg(any(test, debug_assertions))]
+static COMMIT_HOOKS_FOR_TEST: std::sync::LazyLock<Mutex<HashMap<PathBuf, CommitHookForTest>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(any(test, debug_assertions))]
+pub struct CommitHookGuardForTest(PathBuf);
+
+#[cfg(any(test, debug_assertions))]
+impl Drop for CommitHookGuardForTest {
+    fn drop(&mut self) {
+        COMMIT_HOOKS_FOR_TEST.lock().unwrap().remove(&self.0);
+    }
+}
+
 use crate::file_watch::FileWatchService;
 
 use super::{
@@ -1420,7 +1450,7 @@ pub fn try_acquire_storage_flock(dir: &Path, name: &str) -> Result<Option<Storag
     try_acquire_open_storage_flock(file)
 }
 
-fn try_acquire_open_storage_flock(file: fs::File) -> Result<Option<StorageFlock>> {
+pub(super) fn try_acquire_open_storage_flock(file: fs::File) -> Result<Option<StorageFlock>> {
     match file.try_lock_exclusive() {
         Ok(()) => Ok(Some(StorageFlock { file })),
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
@@ -2451,6 +2481,86 @@ impl Storage {
         crate::session::storage::WriteFailureGuard { path }
     }
 
+    /// One exact Session's next advancing launch commit, scoped to this profile file.
+    #[cfg(any(test, debug_assertions))]
+    pub fn at_launch_commit_for_test(
+        &self,
+        id: &str,
+        reservation: bool,
+        cut: CommitCutForTest,
+        hook: impl FnOnce(&Instance, &Instance) -> Result<()> + Send + 'static,
+    ) -> CommitHookGuardForTest {
+        self.at_session_commit_for_test(
+            id,
+            cut,
+            move |before, after| {
+                (after.lifecycle_generation != before.lifecycle_generation
+                    || (before.lifecycle_reservation.is_some()
+                        && after.lifecycle_reservation.is_none()))
+                    && after.lifecycle_reservation.is_some() == reservation
+            },
+            hook,
+        )
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn at_session_commit_for_test(
+        &self,
+        id: &str,
+        cut: CommitCutForTest,
+        matches: impl Fn(&Instance, &Instance) -> bool + Send + 'static,
+        hook: impl FnOnce(&Instance, &Instance) -> Result<()> + Send + 'static,
+    ) -> CommitHookGuardForTest {
+        let path = self.sessions_path.clone();
+        let old = COMMIT_HOOKS_FOR_TEST.lock().unwrap().insert(
+            path.clone(),
+            CommitHookForTest {
+                id: id.into(),
+                matches: Box::new(matches),
+                cut,
+                hook: Box::new(hook),
+            },
+        );
+        assert!(old.is_none(), "one launch commit hook per profile");
+        CommitHookGuardForTest(path)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn launch_commit_cut_for_test(
+        &self,
+        cut: CommitCutForTest,
+        before: &[Instance],
+        after: &[Instance],
+    ) -> Result<()> {
+        if !crate::test_mode::on() {
+            return Ok(());
+        }
+        let selected = {
+            let mut hooks = COMMIT_HOOKS_FOR_TEST.lock().unwrap();
+            let Some(hook) = hooks.get(&self.sessions_path) else {
+                return Ok(());
+            };
+            if hook.cut != cut {
+                return Ok(());
+            }
+            let pair = before
+                .iter()
+                .find(|row| row.id == hook.id)
+                .zip(after.iter().find(|row| row.id == hook.id));
+            let Some((before, after)) = pair else {
+                return Ok(());
+            };
+            if !(hook.matches)(before, after) {
+                return Ok(());
+            }
+            let before = before.clone();
+            let after = after.clone();
+            let hook = hooks.remove(&self.sessions_path).unwrap();
+            (hook, before, after)
+        };
+        (selected.0.hook)(&selected.1, &selected.2)
+    }
+
     pub fn profile(&self) -> &str {
         &self.profile
     }
@@ -3375,6 +3485,12 @@ impl Storage {
             test_crash_point("update-groups");
         }
         if write_sessions {
+            #[cfg(any(test, debug_assertions))]
+            self.launch_commit_cut_for_test(
+                CommitCutForTest::BeforeReplace,
+                &rows_before,
+                &instances,
+            )?;
             if let Err(error) = self.replace_sessions(policy, &instances_buf) {
                 if groups_changed {
                     write_groups(&groups_before).with_context(|| {
@@ -3383,6 +3499,12 @@ impl Storage {
                 }
                 return Err(error);
             }
+            #[cfg(any(test, debug_assertions))]
+            self.launch_commit_cut_for_test(
+                CommitCutForTest::AfterReplace,
+                &rows_before,
+                &instances,
+            )?;
             self.file_watch.notify_local_change(&self.sessions_path);
         }
         // A skipped write syncs too: an earlier replacement may have failed to.
@@ -3390,6 +3512,10 @@ impl Storage {
             if let Some(files) = self.profile_files(policy) {
                 files.sessions.sync_parent()?;
             }
+        }
+        #[cfg(any(test, debug_assertions))]
+        if write_sessions {
+            self.launch_commit_cut_for_test(CommitCutForTest::AfterSync, &rows_before, &instances)?;
         }
         if staged != groups {
             if let Err(error) = write_groups(&groups) {

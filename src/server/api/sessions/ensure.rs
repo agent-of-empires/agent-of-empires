@@ -258,6 +258,18 @@ pub(super) fn move_restored_shell_aside(
     // Leave the shell in place if the launch this makes room for would be refused.
     crate::session::config::enforce_sandbox(row.is_sandboxed())?;
     row.check_resume_attempt(resume_policy)?;
+    if resume_policy == crate::session::ResumeAttemptPolicy::ExplicitTerminalStart {
+        crate::session::initial_launch::ExactApproval::capture_for(
+            &row.id,
+            row.lifecycle_generation,
+        )?;
+    } else {
+        crate::session::initial_launch::check(
+            &row.id,
+            row.lifecycle_generation,
+            Some(state.runtime.epoch()),
+        )?;
+    }
     shell
         .move_aside(&name, &shell.destination())
         .map_err(|_| RestoredShellCollision)?;

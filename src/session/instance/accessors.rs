@@ -60,6 +60,7 @@ pub(super) fn hook_publisher_allowed(agent: &crate::agents::AgentDef, words: &[S
 impl Instance {
     pub fn new(title: &str, project_path: &str) -> Self {
         Self {
+            launch_plugins: None,
             id: generate_id(),
             title: title.to_string(),
             terminal_scopes: Some(Vec::new()),
@@ -376,7 +377,7 @@ impl Instance {
             } else {
                 std::borrow::Cow::Borrowed(self.command.as_str())
             };
-            Self::execution_agent_for(&self.tool, &command, config)
+            Self::execution_agent_for_plugins(&self.tool, &command, config, self.launch_plugins())
                 .map_or_else(|_| self.tool.clone(), |agent| agent.name.to_string())
         };
         crate::agents::acp_transcript_cli_resumable(registry, &identity, acp_agent)
@@ -405,10 +406,8 @@ impl Instance {
         if let Some(name) = self.agent_name.as_deref().filter(|name| !name.is_empty()) {
             return name.to_string();
         }
-        if crate::session::fork::builtin_acp_registry()
-            .get(&self.tool)
-            .is_some()
-        {
+        let registry = crate::acp::AgentRegistry::with_snapshot(&self.launch_plugins());
+        if registry.get(&self.tool).is_some() {
             return self.tool.clone();
         }
         let session = session();
@@ -420,7 +419,8 @@ impl Instance {
         {
             return self.tool.clone();
         }
-        crate::acp::inherited_acp_base(&self.tool, &session.agent_detect_as)
+        registry
+            .inherited_base(&self.tool, &session.agent_detect_as)
             .unwrap_or_else(|| self.tool.clone())
     }
 
@@ -527,7 +527,7 @@ impl Instance {
         config: &crate::session::config::SessionConfig,
     ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         crate::plugin::agent_integration::declared_agent(
-            crate::plugin::registry(),
+            self.launch_plugins(),
             &self.tool,
             config
                 .custom_agents
@@ -586,11 +586,9 @@ impl Instance {
 
     /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.
     pub(crate) fn may_be_declared(&self) -> bool {
-        crate::agents::get_agent(&self.tool).is_none()
-            && crate::plugin::agent_integration::registry_declares(
-                &crate::plugin::registry(),
-                &self.tool,
-            )
+        let plugins = self.launch_plugins();
+        crate::agents::get_agent_with_snapshot(&self.tool, &plugins).is_none()
+            && crate::plugin::agent_integration::registry_declares(&plugins, &self.tool)
     }
 
     /// The pause to leave between typing into this session's pane and Enter.
@@ -757,9 +755,12 @@ impl Instance {
     }
 
     pub(crate) fn status_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
+        let plugins = self.launch_plugins();
         self.resolved_agent()
-            .or_else(|| crate::agents::get_agent(&self.tool))
-            .or_else(|| crate::agents::get_agent(&self.effective_detect_as()))
+            .or_else(|| crate::agents::get_agent_with_snapshot(&self.tool, &plugins))
+            .or_else(|| {
+                crate::agents::get_agent_with_snapshot(&self.effective_detect_as(), &plugins)
+            })
     }
 
     pub(super) fn effective_detect_as_in<'a>(
@@ -780,8 +781,10 @@ impl Instance {
         &self,
         config: &crate::session::config::SessionConfig,
     ) -> Option<&'static crate::agents::AgentDef<'static>> {
-        crate::agents::get_agent(&self.tool)
-            .or_else(|| crate::agents::get_agent(self.effective_detect_as_in(config)))
+        let plugins = self.launch_plugins();
+        crate::agents::get_agent_with_snapshot(&self.tool, &plugins).or_else(|| {
+            crate::agents::get_agent_with_snapshot(self.effective_detect_as_in(config), &plugins)
+        })
     }
 
     /// The built-in identity used to compare capture stores and aliases.
@@ -1219,7 +1222,8 @@ impl Instance {
         config: &crate::session::config::Config,
         home: &Path,
     ) -> bool {
-        let agent = crate::agents::get_agent(&self.tool)
+        let plugins = self.launch_plugins();
+        let agent = crate::agents::get_agent_with_snapshot(&self.tool, &plugins)
             .or_else(|| self.resolved_agent())
             .or_else(|| {
                 let detect_as = if self.detect_as.is_empty() {
@@ -1227,7 +1231,7 @@ impl Instance {
                 } else {
                     &self.detect_as
                 };
-                crate::agents::get_agent(detect_as)
+                crate::agents::get_agent_with_snapshot(detect_as, &plugins)
             });
         let Some(agent) = agent else { return false };
         if !self

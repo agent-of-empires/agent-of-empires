@@ -627,6 +627,7 @@ pub(crate) enum StatusCommit {
     Passive,
     Lifecycle,
     LaunchReady,
+    AcpRetryReapproval,
 }
 
 pub(super) fn replace_committed_profiles<const N: usize>(
@@ -692,7 +693,9 @@ pub(super) fn replace_committed_profiles<const N: usize>(
                             previous.lifecycle_generation == row.lifecycle_generation
                                 && previous.status == crate::session::Status::Starting
                         }
-                        StatusCommit::Passive | StatusCommit::Lifecycle => true,
+                        StatusCommit::Passive
+                        | StatusCommit::Lifecycle
+                        | StatusCommit::AcpRetryReapproval => true,
                     };
                     if owns_status {
                         row.status = status;
@@ -872,6 +875,48 @@ fn apply_retry_adoption(state: &AppState, current: &mut [Instance], plan: RetryA
     }
 }
 
+/// Stage a quiet rollback's existing display owner before canonical replacement can prune it.
+/// The store marks only a same-row Idle-to-Idle reapproval with this status intent.
+fn plan_acp_retry_reapproval<'a>(
+    state: &AppState,
+    current: &[Instance],
+    committed: &[(&'a str, Vec<Instance>, Vec<crate::session::Group>)],
+    id: &str,
+) -> Option<(
+    crate::acp::startup_claim::RetryAttempt,
+    &'a str,
+    crate::time::Timestamp,
+    u64,
+)> {
+    let [(profile, rows, _)] = committed else {
+        return None;
+    };
+    let mut previous = current.iter().filter(|row| row.id == id);
+    let before = previous.next()?;
+    let after = rows.iter().find(|row| row.id == id)?;
+    if previous.next().is_some()
+        || !before.is_structured()
+        || before.source_profile != *profile
+        || before.created_at != after.created_at
+        || before.lifecycle_generation.checked_add(1) != Some(after.lifecycle_generation)
+    {
+        return None;
+    }
+    let owners = state
+        .retry_starting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let owner = owners.get(id).filter(|owner| {
+        owner.was_resumed_idle(before) && owner.watermark == state.acp_supervisor.latest_seq(id)
+    })?;
+    Some((
+        owner.clone(),
+        *profile,
+        after.created_at,
+        after.lifecycle_generation,
+    ))
+}
+
 /// The reload gate must cover disk sampling through canonical adoption.
 pub(crate) async fn adopt_committed_profiles<const N: usize>(
     state: &Arc<AppState>,
@@ -932,8 +977,36 @@ pub(super) async fn adopt_committed_profiles_with_moves<const N: usize>(
                 })
         },
     );
+    let reapproval = prior_statuses.iter().find_map(|(id, _)| {
+        if !matches!(committed_status(id), Some(StatusCommit::AcpRetryReapproval)) {
+            return None;
+        }
+        let proof = plan_acp_retry_reapproval(state, &current, &committed, id)?;
+        Some((id, proof))
+    });
     replace_committed_profiles(&mut current, &mut metadata, committed, committed_status)?;
     apply_retry_adoption(state, &mut current, retries);
+    if let Some((id, (earlier, profile, created_at, generation))) = reapproval {
+        if let Some(row) = current.iter().find(|row| {
+            row.id == *id
+                && row.source_profile == profile
+                && row.created_at == created_at
+                && row.lifecycle_generation == generation
+                && row.is_structured()
+                && row.status == crate::session::Status::Idle
+                && !row.is_idle_dormant()
+        }) {
+            let mut owners = state
+                .retry_starting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(owner) = owners.get_mut(id).filter(|owner| {
+                **owner == earlier && state.acp_supervisor.latest_seq(id) == earlier.watermark
+            }) {
+                owner.resumed_row = Some(crate::acp::startup_claim::RetryRowIdentity::of(row));
+            }
+        }
+    }
     crate::server::acp_events::prune_superseded_resumed_retries(&state.retry_starting, &current);
     state.note_row_mutation();
     state.runtime.request_publish();

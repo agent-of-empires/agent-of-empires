@@ -1122,6 +1122,17 @@ impl Lease {
         true
     }
 
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_resolve_establishment_scope(
+        &self,
+        source: &crate::acp::state::NativeObservationScope,
+        destination: crate::acp::state::NativeObservationScope,
+        generation: u64,
+    ) -> bool {
+        assert!(crate::test_mode::on());
+        self.resolve_establishment_scope(source, destination, generation)
+    }
+
     pub(crate) fn resolve_establishment_scope(
         &self,
         source: &crate::acp::state::NativeObservationScope,

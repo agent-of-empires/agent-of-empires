@@ -106,6 +106,7 @@ mod v091_mcp_drift_stores;
 mod v092_reconcile_acp;
 mod v093_instance_runtime;
 mod v094_handoff_native_history;
+mod v095_initial_launch_admissions;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -140,7 +141,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 94;
+const CURRENT_VERSION: u32 = 95;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -436,6 +437,11 @@ const MIGRATIONS: &[Migration] = &[
         94,
         "handoff_native_history",
         v094_handoff_native_history::run,
+    ),
+    (
+        95,
+        "initial_launch_admissions",
+        v095_initial_launch_admissions::run,
     ),
 ];
 
@@ -869,6 +875,40 @@ mod tests {
         .unwrap();
         assert_eq!(journal["version"], 3);
         assert_eq!(journal["owners"], serde_json::json!([]));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn approval_upgrade_separates_main_from_preview_and_preserves_known_loss() -> Result<()> {
+        const FILE: &str = "initial-launch-admissions.json";
+        for preview in [false, true] {
+            let home = tempfile::tempdir()?;
+            let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+            let app = crate::session::get_app_dir()?;
+            let journal = app.join(FILE);
+            set_version(94)?;
+            if preview {
+                // The preview created a permanent runtime sidecar before publishing.
+                assert!(crate::session::initial_launch::pending("test-session")?.is_none());
+            }
+            fs::remove_file(&journal)?;
+            if preview {
+                let error = run_migrations().unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("first-start approval evidence from a preview"),
+                    "{error:#}"
+                );
+                assert_eq!(get_current_version(), 94);
+            } else {
+                run_migrations()?;
+                assert_eq!(get_current_version(), 95);
+                assert!(crate::session::initial_launch::pending("test-session")?.is_none());
+                fs::remove_file(&journal)?;
+                assert!(crate::session::initial_launch::pending("test-session").is_err());
+            }
+            assert!(!journal.try_exists()?);
+        }
+        Ok(())
     }
 
     #[test]

@@ -34,7 +34,11 @@ pub fn default_preset(config: &Config) -> Preset {
     let structured = config
         .acp
         .starts_structured_for(&agent, crate::session::config::AutoView::Structured)
-        && crate::session::builder::structured::tool_acp_capable(&agent, config);
+        && crate::session::builder::structured::tool_acp_capable(
+            &agent,
+            config,
+            &crate::acp::AgentRegistry::with_defaults(),
+        );
     Preset {
         view: if structured {
             PresetView::Structured

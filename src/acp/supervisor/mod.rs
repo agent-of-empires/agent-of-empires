@@ -35,6 +35,7 @@ use super::state::AcpSessionId;
 use crate::daemon::{AcpWorkerStart, AcpWorkerStartKind, AcpWorkerState};
 use crate::session::SandboxInfo;
 pub use launch::probe_mcp;
+pub(crate) use launch::with_original_runner_birth;
 use teardown::OrphanStops;
 pub use teardown::{NativeBindingCheckpoint, Observed, RetirementResources, RetirementTarget};
 
@@ -606,6 +607,9 @@ impl DeferredConstruction {
 pub struct ResumeReservation {
     lease: Lease,
     pub expected_lifecycle_generation: Option<u64>,
+    /// Exact approval captured by an admitted explicit Start or Restart. Never set on
+    /// attach, deferred continuation, or automatic/retry reservations.
+    pub initial_approval: Option<crate::session::initial_launch::ExactApproval>,
     /// Set only after the explicit restart has secured the next turn on disk.
     pub manual_rate_limit_resume: Option<crate::time::Timestamp>,
     pub establishment: Option<Arc<crate::acp::establishment::EstablishmentAttempt>>,
@@ -961,6 +965,38 @@ impl std::fmt::Debug for LaunchAdmission {
 }
 
 impl<S: BroadcastSink> Supervisor<S> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_deferred_registration(&self, session_id: &str) -> Option<bool> {
+        let lifecycle = lock_recover(&self.lifecycle);
+        let lease = lifecycle.current_lease(session_id)?;
+        let pending = lease.retirement().take_deferred()?;
+        let registered = match &pending {
+            DeferredConstruction::Registration { connection, .. } => {
+                Some(connection.handshake_succeeded())
+            }
+            _ => None,
+        };
+        lease.retirement().put_deferred(pending);
+        lease.retirement().release_deferred_claim();
+        registered
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_forget_deferred_birth_fingerprint(&self, session_id: &str) {
+        let lifecycle = lock_recover(&self.lifecycle);
+        let lease = lifecycle.current_lease(session_id).expect("original lease");
+        let mut pending = lease
+            .retirement()
+            .take_deferred()
+            .expect("retained registration");
+        let DeferredConstruction::Registration { connection, .. } = &mut pending else {
+            panic!("original registration phase");
+        };
+        connection.test_forget_original_birth_fingerprint();
+        lease.retirement().put_deferred(pending);
+        lease.retirement().release_deferred_claim();
+    }
+
     /// Constructor with no concurrency cap.
     pub fn new(sink: Arc<S>) -> Self {
         Self::with_capacity(sink, u32::MAX)

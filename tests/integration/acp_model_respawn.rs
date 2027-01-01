@@ -30,6 +30,7 @@ fn spawn_config(
 ) -> SpawnConfig {
     SpawnConfig {
         launch_lease: None,
+        initial_acceptance: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,
