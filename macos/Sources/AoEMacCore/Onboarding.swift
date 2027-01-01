@@ -512,7 +512,7 @@ public struct OnboardingProbe: @unchecked Sendable {
             })?.url
             let remoteMode = (daemonStatus.mode ?? "").contains("tailnet")
                 || (daemonStatus.mode ?? "").contains("funnel")
-            if let url = tailnetURL ?? (remoteMode ? daemonStatus.primaryURL : nil) {
+            if let url = tailnetURL ?? (remoteMode ? daemonStatus.phoneURL : nil) {
                 return OnboardingItem(
                     id: "tailscale",
                     title: title,
