@@ -90,7 +90,7 @@ import { buildCreateRequest, launchEligible } from "./createRequest";
 import { commandMapsFromSettings, EMPTY_COMMAND_MAPS, type CommandMaps } from "./commandMaps";
 import { profileDefaults, type ProfileDefaults } from "./profileDefaults";
 import { useSandboxImageRowStatus } from "./useSandboxImageRowStatus";
-import { useLatestRef } from "../../hooks/useLatestRef";
+import { useLatestReader, useLatestRef } from "../../hooks/useLatestRef";
 import {
   PULL_GATED_HINT,
   PULL_LATEST_HINT,
@@ -600,7 +600,12 @@ export function SessionWizard({
   const [defaultsFailed, setDefaultsFailed] = useState<string | null>(null);
   // A retry after the first load failed, rerun without resetting the form's edits.
   const [defaultsReload, setDefaultsReload] = useState(0);
+  // A plain First message typed before the settings confirmed the runtime. It stays shown
+  // when the loaded settings pick Terminal, so the user can copy or discard it.
+  const [unconfirmedPromptTyped, setUnconfirmedPromptTyped] = useState(false);
   const defaultsReady = defaultsProfile !== null && defaultsProfile === (state.data.profile || servedProfile);
+  // Read inside handleChange without a new callback identity.
+  const settingsReadNow = useLatestReader(defaultsReady && commandMaps !== EMPTY_COMMAND_MAPS);
   const defaultsGeneration = useRef(0);
   const overridesFor = useRef<string | null>(null);
   const seedOverrides = (profile: string, overrides: ProjectOverrides | undefined, path?: string) => {
@@ -869,12 +874,21 @@ export function SessionWizard({
     };
   }, [probePath]);
 
-  const handleChange = useCallback((field: string, value: unknown) => {
-    editsSincePick.current.add(field);
-    editedRef.current.add(field);
-    touchedRef.current = true;
-    dispatch({ type: "SET_FIELD", field, value });
-  }, []);
+  const handleChange = useCallback(
+    (field: string, value: unknown) => {
+      editsSincePick.current.add(field);
+      editedRef.current.add(field);
+      touchedRef.current = true;
+      // A direct Agent or override edit picks the runtime, so its hide of First message is explicit.
+      if (field === "tool" || field === "commandOverride") setUnconfirmedPromptTyped(false);
+      if (field === "initialPrompt" && !showPrompt) {
+        if (String(value).trim() === "") setUnconfirmedPromptTyped(false);
+        else if (!settingsReadNow() && !nameOnly) setUnconfirmedPromptTyped(true);
+      }
+      dispatch({ type: "SET_FIELD", field, value });
+    },
+    [showPrompt, nameOnly, settingsReadNow],
+  );
 
   const adoptSavedProject = (profile: string, overrides: ProjectOverrides | null | undefined, path: string) => {
     const key = normalizeProjectPathKey(path);
@@ -1336,6 +1350,16 @@ export function SessionWizard({
       });
       return;
     }
+    // A First message held from an unconfirmed runtime is not dropped when the settings pick
+    // Terminal: launch waits until the user clears or discards it.
+    if (!showPrompt && !nameOnly && firstTurn && unconfirmedPromptTyped && !(structured && edited.useStructuredView)) {
+      dispatch({
+        type: "SUBMIT_ERROR",
+        error:
+          "First message will not be sent in Terminal view. Copy it and clear First message to launch without it, or choose a Profile that uses Structured view.",
+      });
+      return;
+    }
     const predictedView = structured && edited.useStructuredView ? "structured" : "terminal";
     // Without the profile settings, preserve the runtime the form showed so its displayed
     // permissions stay the ones the launch gets. Import and a manual view already send one.
@@ -1765,10 +1789,19 @@ export function SessionWizard({
     (!!d.initialPrompt.trim() || (d.includeIssueText && !!issueText?.trim())) &&
     (selectedAgent?.kind === "custom" || !!d.commandOverride);
   const agentCustomized = !!(d.extraArgs || d.commandOverride || d.customInstruction);
+  const firstTurnText = d.initialPrompt.trim() !== "" || (d.includeIssueText && !!issueText?.trim());
+  // A First message typed before the settings confirmed the runtime stays shown, editable, when
+  // the loaded settings no longer send it, so the user can copy or discard it before Launch.
+  const heldMessage =
+    unconfirmedPromptTyped && !showPrompt && !nameOnly && firstTurnText && !structuredOn && !viewPending;
   // Held in place, disabled, while the view is pending, so the form doesn't grow when it resolves.
-  const messageShown = !nameOnly && (showPrompt || structuredOn || (viewPending && d.useStructuredView));
-  const messageHeld = messageShown && !showPrompt && !structuredOn;
-  const plainMessageReady = messageShown && !messageHeld && !showPrompt && (d.scratch || !!d.path);
+  const messageShown = !nameOnly && (showPrompt || structuredOn || (viewPending && d.useStructuredView) || heldMessage);
+  const messageHeld = messageShown && !showPrompt && !structuredOn && !heldMessage;
+  const plainMessageReady = messageShown && !messageHeld && !heldMessage && !showPrompt && (d.scratch || !!d.path);
+  const discardHeldMessage = () => {
+    handleChange("initialPrompt", "");
+    if (d.includeIssueText) handleChange("includeIssueText", false);
+  };
   // Once, when a preselected project's First message appears; only from the Project row focused on open.
   useEffect(() => {
     // The project and the agent list that shows the field arrive asynchronously, with no handler to do this in.
@@ -1933,6 +1966,18 @@ export function SessionWizard({
             rows={4}
             className={`${ROW_INPUT} block resize-y px-4 md:px-3`}
           />
+        )}
+        {heldMessage && (
+          <p
+            data-testid="wizard-prompt-held"
+            className="px-4 md:px-3 pb-2 text-[11px] md:text-meta text-status-warning-text"
+          >
+            First message will not be sent in Terminal view. Copy it, then clear the field to launch, or choose a
+            Profile that uses Structured view.
+            <button type="button" onClick={discardHeldMessage} className={`${BUTTON_INLINE} ml-2`}>
+              Discard message
+            </button>
+          </p>
         )}
         {promptUndeliverable && (
           <p

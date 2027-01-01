@@ -2576,6 +2576,30 @@ describe("SessionWizard First message", () => {
     expect(payload()).toMatchObject({ initial_prompt: "fix the test", worktree_enabled: true });
   });
 
+  it("keeps a held First message when retry recovers to Terminal view, and launches after discard", async () => {
+    vi.mocked(fetchSettings)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({ acp: { structured_view: "auto" } } as never);
+    renderWizard();
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry defaults" }));
+    await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
+    expect(field()?.value).toBe("fix the test");
+    expect(field()?.disabled).toBe(false);
+    await launch();
+    await waitFor(() =>
+      expect(screen.getByTestId("session-wizard").textContent).toContain("First message will not be sent"),
+    );
+    expect(createSession).not.toHaveBeenCalled();
+    expect(field()?.value).toBe("fix the test");
+    fireEvent.click(screen.getByRole("button", { name: "Discard message" }));
+    await waitFor(() => expect(field()).toBeNull());
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload().initial_prompt).toBeUndefined();
+  });
+
   it("preserves the displayed runtime for an empty First message when the settings cannot confirm it", async () => {
     const ownPi = agent("own-pi", { kind: "custom", always_yolo: true, acp_always_yolo: false });
     vi.mocked(fetchProfileAgents).mockResolvedValue([ownPi]);
