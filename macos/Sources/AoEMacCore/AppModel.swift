@@ -1,23 +1,22 @@
 import AppKit
 import Foundation
 import SwiftUI
-import AoEMacCore
 
 @MainActor
-final class AppModel: ObservableObject {
-    @Published private(set) var status: DaemonStatus = .stopped
-    @Published private(set) var version: String?
-    @Published private(set) var message: String?
-    @Published private(set) var probeError: String?
-    @Published private(set) var serviceNotice: String?
-    @Published private(set) var busy = false
-    @Published private(set) var loginItemState: LoginItemState = .notRegistered
-    @Published private(set) var binaryPath: String?
-    @Published private(set) var onboarding: OnboardingState?
-    @Published private(set) var onboardingBusy = false
-    @Published private(set) var pairing: PairingPhase = .idle
-    @Published private(set) var daemonOwnedByApp = false
-    @Published private(set) var upgradePending = false
+public final class AppModel: ObservableObject {
+    @Published public private(set) var status: DaemonStatus = .stopped
+    @Published public private(set) var version: String?
+    @Published public private(set) var message: String?
+    @Published public private(set) var probeError: String?
+    @Published public private(set) var serviceNotice: String?
+    @Published public private(set) var busy = false
+    @Published public private(set) var loginItemState: LoginItemState = .notRegistered
+    @Published public private(set) var binaryPath: String?
+    @Published public private(set) var onboarding: OnboardingState?
+    @Published public private(set) var onboardingBusy = false
+    @Published public private(set) var pairing: PairingPhase = .idle
+    @Published public private(set) var daemonOwnedByApp = false
+    @Published public private(set) var upgradePending = false
 
     private let controller: DaemonController?
     private let loginItem: LoginItemControlling
@@ -28,14 +27,14 @@ final class AppModel: ObservableObject {
     private var didAutoStart = false
     private var refreshing = false
     private var onboardingRefreshing = false
-    private var upgrading = false
     private var pairingTask: Task<Void, Never>?
     private var pairTask: Task<Void, Never>?
     private var pairGeneration = 0
     private var activePairCode: PairCode?
     private var onboardingNeedsRefresh = false
+    private var statusGeneration = 0
 
-    init(
+    public init(
         controller: DaemonController? = nil,
         loginItem: LoginItemControlling = SystemLoginItem()
     ) {
@@ -78,15 +77,15 @@ final class AppModel: ObservableObject {
         self.message = installMessage
     }
 
-    var binaryMissing: Bool {
+    public var binaryMissing: Bool {
         controller == nil
     }
 
-    var tailnetAvailable: Bool {
+    public var tailnetAvailable: Bool {
         Tailscale.isInstalled()
     }
 
-    func startMonitoring() {
+    public func startMonitoring() {
         monitoringWindows += 1
         guard timer == nil else { return }
         refresh()
@@ -104,14 +103,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func stopMonitoring() {
+    public func stopMonitoring() {
         monitoringWindows = max(0, monitoringWindows - 1)
         guard monitoringWindows == 0 else { return }
         timer?.invalidate()
         timer = nil
     }
 
-    func refresh() {
+    public func refresh() {
         guard let controller, !busy, !refreshing else { return }
         refreshing = true
         Task { @MainActor [weak self] in
@@ -129,10 +128,11 @@ final class AppModel: ObservableObject {
             switch result {
             case .success(let (status, version)):
                 self.status = status
+                self.statusGeneration += 1
                 self.version = version
+                self.probeError = nil
                 self.syncOwnership(status: status, version: version)
                 if status.running {
-                    self.maybeAutoUpgrade()
                     self.serviceNotice = nil
                 } else {
                     self.upgradePending = false
@@ -140,6 +140,7 @@ final class AppModel: ObservableObject {
                 self.probeError = nil
             case .failure(let error):
                 self.status = .unknown
+                self.statusGeneration += 1
                 self.probeError = error.localizedDescription
                 self.daemonOwnedByApp = false
                 self.upgradePending = false
@@ -162,47 +163,35 @@ final class AppModel: ObservableObject {
         upgradePending = version != nil && marker.version != version
     }
 
-    private func maybeAutoUpgrade() {
-        guard upgradePending, daemonOwnedByApp, !busy, !upgrading, let controller else { return }
-        upgrading = true
-        Task { @MainActor [weak self] in
-            let idle = await Task.detached(priority: .utility) { () -> Bool in
-                (try? controller.isIdle()) ?? false
-            }.value
-            guard let self else { return }
-            self.upgrading = false
-            guard idle, self.upgradePending, self.daemonOwnedByApp, !self.busy else { return }
-            self.restartOwnedDaemon()
-        }
-    }
-
-    func startDaemon() {
+    public func startDaemon() {
         let tailnet = tailnetAvailable
         let markerURL = markerURL
         perform { controller in
             let start = try controller.startOrAttach(tailnet: tailnet)
             let version = try? controller.version()
             var owned = start.ownedByApp
-            if let pid = start.status.pid {
-                if start.ownedByApp {
-                    DaemonMarker.save(OwnedDaemon(pid: pid, version: version), to: markerURL)
-                } else if DaemonMarker.load(from: markerURL)?.pid == pid {
-                    owned = true
-                } else {
-                    owned = false
-                }
+            if start.ownedByApp, let pid = start.launchedPid {
+                DaemonMarker.save(OwnedDaemon(pid: pid, version: version), to: markerURL)
+            } else if let pid = start.status.pid,
+                      DaemonMarker.load(from: markerURL)?.pid == pid {
+                owned = true
+            } else {
+                owned = false
             }
             return (start.status, version, owned)
         }
     }
 
-    func stopDaemon() {
+    public func stopDaemon() {
         guard daemonOwnedByApp else {
             message = "This Daemon was started outside Agent of Empires. Stop it with `aoe serve --stop`."
             return
         }
         let markerURL = markerURL
-        let expectedPid = DaemonMarker.load(from: markerURL)?.pid
+        guard let expectedPid = DaemonMarker.load(from: markerURL)?.pid else {
+            message = "Could not verify which Daemon this app started. Refresh, then try again."
+            return
+        }
         perform { controller in
             try controller.stop(expectedPid: expectedPid)
             DaemonMarker.clear(at: markerURL)
@@ -210,7 +199,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func restartDaemon() {
+    public func restartDaemon() {
         guard !status.running || daemonOwnedByApp else {
             message = "This Daemon was started outside Agent of Empires. Use `aoe serve --stop` and start it again from this app."
             return
@@ -221,20 +210,34 @@ final class AppModel: ObservableObject {
     private func restartOwnedDaemon() {
         let tailnet = tailnetAvailable
         let markerURL = markerURL
-        let expectedPid = DaemonMarker.load(from: markerURL)?.pid
+        let expectedPid: Int?
+        if status.running {
+            guard let pid = DaemonMarker.load(from: markerURL)?.pid else {
+                message = "Could not verify which Daemon this app started. Refresh, then try again."
+                return
+            }
+            expectedPid = pid
+        } else {
+            expectedPid = nil
+        }
         perform { controller in
-            let status = try controller.restart(tailnet: tailnet, expectedPid: expectedPid)
+            let start = try controller.restart(tailnet: tailnet, expectedPid: expectedPid)
             let version = try? controller.version()
-            if let pid = status.pid {
+            var owned = start.ownedByApp
+            if start.ownedByApp, let pid = start.launchedPid {
                 DaemonMarker.save(OwnedDaemon(pid: pid, version: version), to: markerURL)
+            } else if let pid = start.status.pid,
+                      DaemonMarker.load(from: markerURL)?.pid == pid {
+                owned = true
             } else {
                 DaemonMarker.clear(at: markerURL)
+                owned = false
             }
-            return (status, version, true)
+            return (start.status, version, owned)
         }
     }
 
-    func setLoginItem(_ enabled: Bool) {
+    public func setLoginItem(_ enabled: Bool) {
         do {
             if enabled {
                 try loginItem.register()
@@ -249,7 +252,7 @@ final class AppModel: ObservableObject {
     }
     
     /// Refreshes the login-item state when the app becomes active.
-    func refreshLoginItemState() {
+    public func refreshLoginItemState() {
         loginItemState = loginItem.state
     }
 
@@ -270,6 +273,7 @@ final class AppModel: ObservableObject {
             switch result {
             case .success(let (status, version, ownedByApp)):
                 self.status = status
+                self.statusGeneration += 1
                 if let version { self.version = version }
                 self.daemonOwnedByApp = ownedByApp
                 self.upgradePending = false
@@ -289,7 +293,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func refreshOnboarding() {
+    public func refreshOnboarding() {
         if onboardingRefreshing {
             onboardingNeedsRefresh = true
             return
@@ -297,13 +301,19 @@ final class AppModel: ObservableObject {
         onboardingRefreshing = true
         let probe = self.probe
         let daemonStatus = self.status
+        let generation = statusGeneration
         Task { @MainActor [weak self] in
             let probeState = await Task.detached(priority: .utility) {
                 probe.inspect(daemonStatus: daemonStatus)
             }.value
             guard let self else { return }
-            self.onboarding = probeState
             self.onboardingRefreshing = false
+            if generation != self.statusGeneration {
+                self.onboardingNeedsRefresh = false
+                self.refreshOnboarding()
+                return
+            }
+            self.onboarding = probeState
             if self.onboardingNeedsRefresh {
                 self.onboardingNeedsRefresh = false
                 self.refreshOnboarding()
@@ -311,7 +321,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func performOnboardingAction(_ action: OnboardingAction) {
+    public func performOnboardingAction(_ action: OnboardingAction) {
         switch action {
         case .installTmuxWithHomebrew:
             installTmux()
@@ -366,7 +376,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func startPairing() {
+    public func startPairing() {
         guard let controller else {
             pairing = .failed("Could not find the aoe program. Reinstall Agent of Empires.")
             return
@@ -472,7 +482,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func allowPairing() {
+    public func allowPairing() {
         guard let controller, case .claimed(let code, _, _, _) = pairing,
               activePairCode?.id == code.id
         else { return }
@@ -507,7 +517,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func recheckPairing() {
+    public func recheckPairing() {
         guard let controller, case .unconfirmed(let code, _) = pairing,
               activePairCode?.id == code.id
         else { return }
@@ -562,15 +572,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func closePairing() {
+    public func closePairing() {
         finishPairing(pending: "Closing the code...", done: "That code was closed. Get a new code.")
     }
 
-    func denyPairing() {
+    public func denyPairing() {
         finishPairing(pending: "Refusing the device...", done: "That device was refused. Get a new code.")
     }
 
-    func dismissPairing() {
+    public func dismissPairing() {
         if activePairCode != nil {
             closePairing()
         } else {
@@ -619,10 +629,20 @@ final class AppModel: ObservableObject {
             case .closed:
                 self.activePairCode = nil
                 self.pairing = .ended(done)
+            case .alreadyEnded:
+                self.activePairCode = nil
+                self.pairing = .ended("That code had already ended. Get a new code.")
             case .alreadyApproved(let state):
                 switch state {
                 case .allowed:
                     self.pairing = .allowed(code)
+                    self.pairTask = Task { @MainActor [weak self] in
+                        await self?.pollPairing(
+                            client: client,
+                            code: code,
+                            generation: generation
+                        )
+                    }
                 case .signedIn:
                     self.activePairCode = nil
                     self.pairing = .signedIn
@@ -655,7 +675,7 @@ final class AppModel: ObservableObject {
         let result = await closeOutcome(client: client, id: id)
         if let error = result.error { return error }
         switch result.outcome {
-        case .closed:
+        case .closed, .alreadyEnded:
             return nil
         case .alreadyApproved:
             return "The code was already approved and remains active; Close does not undo an approval."

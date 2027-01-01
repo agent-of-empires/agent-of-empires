@@ -43,13 +43,16 @@ final class BinaryUpgradeTests: XCTestCase {
     func testSessionIdleParserReadsRuntimeStatusNotStorageState() {
         XCTAssertTrue(SessionIdleParser.isIdle(json: "[]"))
         XCTAssertTrue(SessionIdleParser.isIdle(
-            json: #"[{"state":"live","status":"idle"},{"state":"live","status":"stopped"},{"state":"live","status":"error"}]"#
+            json: #"[{"state":"live","status":"idle"},{"state":"live","status":"stopped"}]"#
         ))
-        for status in ["running", "waiting", "starting", "creating", "deleting", "unknown"] {
+        for status in ["running", "waiting", "starting", "creating", "deleting", "unknown", "error"] {
             XCTAssertFalse(SessionIdleParser.isIdle(
                 json: #"[{"state":"live","status":"idle"},{"state":"live","status":"\#(status)"}]"#
             ))
         }
+        XCTAssertFalse(SessionIdleParser.isIdle(
+            json: #"[{"state":"live","status":"idle"},{"state":"archived","status":"idle"}]"#
+        ))
         XCTAssertFalse(SessionIdleParser.isIdle(
             json: #"[{"state":"live","status":"idle"},{"title":"missing status"}]"#
         ))

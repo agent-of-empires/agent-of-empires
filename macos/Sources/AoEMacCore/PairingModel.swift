@@ -2,7 +2,7 @@ import Foundation
 import AoEMacCore
 
 /// The iPhone pairing screen's state.
-enum PairingPhase: Equatable {
+public enum PairingPhase: Equatable {
     case idle
     case loading
     case showing(PairCode)
@@ -15,7 +15,7 @@ enum PairingPhase: Equatable {
     case ended(String)
     case failed(String)
 
-    var codeID: String? {
+    public var codeID: String? {
         switch self {
         case .showing(let code), .claimed(let code, _, _, _), .deciding(let code),
              .allowed(let code), .closing(let code, _), .unconfirmed(let code, _):

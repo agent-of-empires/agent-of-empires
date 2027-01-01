@@ -124,7 +124,7 @@ public enum DaemonControllerError: Error, LocalizedError {
 /// Arguments for starting the local Daemon. The passphrase never appears in
 /// argv: it goes over stdin through `--passphrase-stdin`.
 public enum DaemonLaunch {
-    public static func arguments(tailnet: Bool) -> [String] {
+    public static func arguments(tailnet: Bool, launchReport: String? = nil) -> [String] {
         var arguments = [
             "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
             "--passphrase-stdin",
@@ -132,18 +132,29 @@ public enum DaemonLaunch {
         if tailnet {
             arguments.append("--tailnet")
         }
+        if let launchReport {
+            arguments.append(contentsOf: ["--launch-report", launchReport])
+        }
         return arguments
     }
+}
+
+/// What the CLI reported about a start request.
+private struct LaunchReport: Decodable {
+    let outcome: String
+    let pid: Int?
 }
 
 /// The result of starting or attaching: whether this call started the Daemon.
 public struct DaemonStart: Equatable, Sendable {
     public let status: DaemonStatus
     public let ownedByApp: Bool
+    public let launchedPid: Int?
 
-    public init(status: DaemonStatus, ownedByApp: Bool) {
+    public init(status: DaemonStatus, ownedByApp: Bool, launchedPid: Int? = nil) {
         self.status = status
         self.ownedByApp = ownedByApp
+        self.launchedPid = launchedPid
     }
 }
 
@@ -198,7 +209,14 @@ public final class DaemonController: @unchecked Sendable {
             return DaemonStart(status: current, ownedByApp: false)
         }
         let passphrase = try vault.passphrase()
-        let result = try run(DaemonLaunch.arguments(tailnet: tailnet), stdin: passphrase + "\n")
+        let reportURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aoe-launch-\(UUID().uuidString).json")
+        try? FileManager.default.removeItem(at: reportURL)
+        defer { try? FileManager.default.removeItem(at: reportURL) }
+        let result = try run(
+            DaemonLaunch.arguments(tailnet: tailnet, launchReport: reportURL.path),
+            stdin: passphrase + "\n"
+        )
         guard result.exitCode == 0 else {
             throw DaemonControllerError.startFailed(detail: Self.detail(result))
         }
@@ -206,7 +224,30 @@ public final class DaemonController: @unchecked Sendable {
         guard started.running else {
             throw DaemonControllerError.startFailed(detail: Self.detail(result))
         }
-        return DaemonStart(status: started, ownedByApp: true)
+        guard
+            let data = try? Data(contentsOf: reportURL),
+            let report = try? JSONDecoder().decode(LaunchReport.self, from: data)
+        else {
+            throw DaemonControllerError.startFailed(
+                detail: "The aoe command did not report whether it started the Daemon."
+            )
+        }
+        switch report.outcome {
+        case "started":
+            let pid = report.pid ?? started.pid
+            guard let pid, started.pid == nil || started.pid == pid else {
+                throw DaemonControllerError.startFailed(
+                    detail: "The running Daemon does not match the reported launch."
+                )
+            }
+            return DaemonStart(status: started, ownedByApp: true, launchedPid: pid)
+        case "attached":
+            return DaemonStart(status: started, ownedByApp: false, launchedPid: nil)
+        default:
+            throw DaemonControllerError.startFailed(
+                detail: "The aoe command reported an unknown launch outcome."
+            )
+        }
     }
 
     /// True when every live session in every profile reports a quiet runtime
@@ -225,32 +266,48 @@ public final class DaemonController: @unchecked Sendable {
         if let expectedPid, current.pid != expectedPid {
             throw DaemonControllerError.daemonChanged
         }
-        let result = try run(["serve", "--stop"], stdin: nil)
+        var arguments = ["serve", "--stop"]
+        if let expectedPid {
+            arguments.append(contentsOf: ["--expected-pid", String(expectedPid)])
+        }
+        let result = try run(arguments, stdin: nil)
         guard result.exitCode == 0 else {
-            throw DaemonControllerError.stopFailed(detail: Self.detail(result))
+            let detail = Self.detail(result)
+            if detail.contains("different Daemon") {
+                throw DaemonControllerError.daemonChanged
+            }
+            throw DaemonControllerError.stopFailed(detail: detail)
         }
     }
 
     /// Restarts a running Daemon with its recorded launch options, or starts
     /// one when none is running. With `expectedPid`, refuses a different
-    /// running Daemon.
-    public func restart(tailnet: Bool, expectedPid: Int? = nil) throws -> DaemonStatus {
+    /// running Daemon. An attachment reports `ownedByApp: false`.
+    public func restart(tailnet: Bool, expectedPid: Int? = nil) throws -> DaemonStart {
         let current = try status()
         guard current.running else {
-            return try start(tailnet: tailnet)
+            return try startOrAttach(tailnet: tailnet)
         }
         if let expectedPid, current.pid != expectedPid {
             throw DaemonControllerError.daemonChanged
         }
-        let result = try run(["serve", "--restart"], stdin: nil)
+        var arguments = ["serve", "--restart"]
+        if let expectedPid {
+            arguments.append(contentsOf: ["--expected-pid", String(expectedPid)])
+        }
+        let result = try run(arguments, stdin: nil)
         guard result.exitCode == 0 else {
-            throw DaemonControllerError.restartFailed(detail: Self.detail(result))
+            let detail = Self.detail(result)
+            if detail.contains("different Daemon") {
+                throw DaemonControllerError.daemonChanged
+            }
+            throw DaemonControllerError.restartFailed(detail: detail)
         }
         let restarted = try status()
         guard restarted.running else {
             throw DaemonControllerError.restartFailed(detail: Self.detail(result))
         }
-        return restarted
+        return DaemonStart(status: restarted, ownedByApp: true, launchedPid: restarted.pid)
     }
 
     private func run(_ arguments: [String], stdin: String?) throws -> CommandResult {

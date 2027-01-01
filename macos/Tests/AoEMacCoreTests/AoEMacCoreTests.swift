@@ -46,7 +46,14 @@ final class FakeRunner: CommandRunning, @unchecked Sendable {
             environment: environment
         )
         invocations.append(invocation)
-        return try handler(invocation)
+        let result = try handler(invocation)
+        if result.exitCode == 0,
+           let index = arguments.firstIndex(of: "--launch-report"),
+           arguments.indices.contains(index + 1) {
+            try Data(#"{"outcome":"started","pid":77}"#.utf8)
+                .write(to: URL(fileURLWithPath: arguments[index + 1]))
+        }
+        return result
     }
 }
 
@@ -124,10 +131,14 @@ final class DaemonControllerTests: XCTestCase {
         let start = try XCTUnwrap(runner.invocations.first(where: { $0.arguments.contains("serve")
             && $0.arguments != ["serve", "--status"] }))
         XCTAssertEqual(start.executable, binary)
-        XCTAssertEqual(start.arguments, [
-            "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
-            "--passphrase-stdin", "--tailnet",
-        ])
+        XCTAssertEqual(
+            Array(start.arguments.prefix(7)),
+            [
+                "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
+                "--passphrase-stdin", "--tailnet",
+            ]
+        )
+        XCTAssertTrue(start.arguments.contains("--launch-report"))
         let passphrase = try XCTUnwrap(start.stdin)
         XCTAssertTrue(passphrase.hasSuffix("\n"))
         XCTAssertFalse(start.arguments.joined(separator: " ").contains(passphrase.trimmingCharacters(in: .newlines)))
@@ -193,7 +204,8 @@ final class DaemonControllerTests: XCTestCase {
         try controller.stop()
         XCTAssertTrue(runner.invocations.contains { $0.arguments == ["serve", "--stop"] })
         let restarted = try controller.restart(tailnet: true)
-        XCTAssertTrue(restarted.running)
+        XCTAssertTrue(restarted.status.running)
+        XCTAssertTrue(restarted.ownedByApp)
         XCTAssertTrue(runner.invocations.contains { $0.arguments == ["serve", "--restart"] })
         XCTAssertFalse(runner.invocations.contains { $0.arguments.contains("serve")
             && $0.arguments.contains("--no-open") })
@@ -222,11 +234,14 @@ final class DaemonControllerTests: XCTestCase {
             runner: runner
         )
         let restarted = try controller.restart(tailnet: false)
-        XCTAssertTrue(restarted.running)
-        XCTAssertTrue(runner.invocations.contains { $0.arguments == [
-            "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
-            "--passphrase-stdin",
-        ] })
+        XCTAssertTrue(restarted.status.running)
+        XCTAssertTrue(restarted.ownedByApp)
+        XCTAssertTrue(runner.invocations.contains { invocation in
+            Array(invocation.arguments.prefix(6)) == [
+                "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
+                "--passphrase-stdin",
+            ] && invocation.arguments.contains("--launch-report")
+        })
     }
 
     func testFailedStatusProbeIsUnknownAndBlocksStartAndStop() throws {

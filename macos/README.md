@@ -48,8 +48,10 @@ rebuilds the ZIP after stapling.
   `aoe serve --stop`, and restarts it. It attaches to a Daemon that the CLI or
   TUI already started instead of starting a second one, and leaves stopping
   and restarting to the app that started it. After an app update, an app-started
-  Daemon using the old binary restarts when `aoe list --json --state=live` shows
-  no running, waiting or starting session.
+  Daemon using the old binary marks the upgrade pending and keeps running; it uses
+  the new binary after an explicit Restart or the next start. The upgrade
+  check reads `aoe list --json --all` and treats every profile as idle only when
+  each row is a live session with status `idle` or `stopped`.
 - Registers the app itself as a login item with `SMAppService.mainApp`.
 - Shows an onboarding checklist for tmux (detect, or install with Homebrew when
   available), a signed-in agent CLI (Claude Code, Codex, OpenCode, OMP, Pi,

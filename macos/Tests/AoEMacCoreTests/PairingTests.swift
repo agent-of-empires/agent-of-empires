@@ -107,5 +107,16 @@ final class PairingTests: XCTestCase {
         }
         let client = PairingClient(binary: binary, runner: runner)
         XCTAssertEqual(try client.close(id: "abc"), .alreadyApproved(.allowed))
+
+        let endedRunner = FakeRunner()
+        endedRunner.handler = { _ in
+            CommandResult(
+                stdout: #"{"ok":true,"state":"ended"}"#,
+                stderr: "",
+                exitCode: 0
+            )
+        }
+        let endedClient = PairingClient(binary: binary, runner: endedRunner)
+        XCTAssertEqual(try endedClient.close(id: "abc"), .alreadyEnded)
     }
 }

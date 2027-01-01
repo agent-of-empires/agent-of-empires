@@ -258,6 +258,14 @@ pub struct ServeArgs {
     #[arg(long, hide = true, conflicts_with_all = ["stop", "status", "restart", "rollback", "daemon_child"])]
     pub attach_if_running: bool,
 
+    /// Internal: write the launch outcome and PID as JSON to this file.
+    #[arg(long = "launch-report", value_name = "PATH", hide = true, conflicts_with_all = ["stop", "status", "restart", "rollback", "daemon_child"])]
+    pub launch_report: Option<PathBuf>,
+
+    /// Internal: refuse `--stop` or `--restart` for a Daemon with another PID.
+    #[arg(long = "expected-pid", value_name = "PID", hide = true)]
+    pub expected_pid: Option<u32>,
+
     /// Preserve missing defaults only during automatic read acquisition.
     #[arg(long, hide = true, requires = "daemon_child")]
     pub read_acquisition: bool,
@@ -786,6 +794,9 @@ pub async fn lock_for_startup(
     }
     if let DaemonStatus::Verified(pid) = status {
         if args.attach_if_running && pid != std::process::id() {
+            if let Some(path) = args.launch_report.as_deref() {
+                write_launch_report(path, "attached", pid)?;
+            }
             return Ok(None);
         }
         if pid != std::process::id() && announce && args.requests_serve_settings() {
@@ -910,6 +921,8 @@ fn to_serve_args(launch: &ServeLaunch, passphrase: Option<String>) -> ServeArgs 
         no_open: false,
         daemon_child: false,
         attach_if_running: false,
+        launch_report: None,
+        expected_pid: None,
         read_acquisition: false,
         restart: false,
         rollback: false,
@@ -1503,11 +1516,11 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
 /// Dispatch lifecycle controls before startup migrations and profile validation.
 pub async fn run_control(args: &ServeArgs) -> Option<Result<()>> {
     if args.stop {
-        Some(stop_daemon().await)
+        Some(stop_daemon_with(args.expected_pid).await)
     } else if args.status {
         Some(print_status().await)
     } else if args.restart {
-        Some(restart_daemon().await)
+        Some(restart_daemon_with(args.expected_pid).await)
     } else if args.rollback {
         Some(rollback_daemon().await)
     } else {
@@ -1584,6 +1597,9 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     if let Ok(path) = pid_file_path() {
         publish_serve_pid(&path)?;
         tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
+    }
+    if let Some(path) = args.launch_report.as_deref() {
+        write_launch_report(path, "started", std::process::id())?;
     }
 
     let result = crate::server::start_server(
@@ -2313,12 +2329,21 @@ async fn start_daemon(
         return Err(error);
     }
 
+    if let Some(path) = args.launch_report.as_deref() {
+        write_launch_report(path, "started", pid)?;
+    }
     if announce {
         // The Daemon's own notice went to its log.
         clear_tmux_secrets().await;
         print_serve_endpoint(pid, args, &read_serve_urls());
     }
     Ok(())
+}
+
+fn write_launch_report(path: &std::path::Path, outcome: &str, pid: u32) -> Result<()> {
+    let body = serde_json::json!({ "outcome": outcome, "pid": pid });
+    std::fs::write(path, body.to_string())
+        .with_context(|| format!("Could not write launch report to {}", path.display()))
 }
 
 fn serve_launch_warnings(args: &ServeArgs) -> Vec<String> {
@@ -2482,15 +2507,29 @@ async fn migrate_managed_launch_reporting(
 /// Replay the managed launch with the current executable, retaining it before stop.
 #[tracing::instrument(target = "serve.lifecycle", skip_all)]
 pub async fn restart_daemon() -> Result<()> {
-    restart_daemon_with_receipt(None, true).await.map(|_| ())
+    restart_daemon_with(None).await
+}
+
+async fn restart_daemon_with(expected_pid: Option<u32>) -> Result<()> {
+    restart_daemon_with_receipt_expected(None, true, expected_pid)
+        .await
+        .map(|_| ())
 }
 
 pub(crate) async fn restart_daemon_with_receipt(
     override_args: Option<ServeArgs>,
     announce: bool,
 ) -> Result<ServeLaunch> {
+    restart_daemon_with_receipt_expected(override_args, announce, None).await
+}
+
+async fn restart_daemon_with_receipt_expected(
+    override_args: Option<ServeArgs>,
+    announce: bool,
+    expected_pid: Option<u32>,
+) -> Result<ServeLaunch> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    replay_managed_launch(transaction, override_args, announce, None).await
+    replay_managed_launch(transaction, override_args, announce, None, expected_pid).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2522,7 +2561,7 @@ async fn restart_daemon_if_current(
     if current != Some(expected) {
         return Ok(TuiRestart::DaemonChanged);
     }
-    replay_managed_launch(transaction, None, false, Some(progress)).await?;
+    replay_managed_launch(transaction, None, false, Some(progress), None).await?;
     Ok(TuiRestart::Restarted)
 }
 
@@ -2550,6 +2589,7 @@ async fn replay_managed_launch(
     override_args: Option<ServeArgs>,
     announce: bool,
     progress: Option<crate::migrations::progress::Reporter>,
+    expected_pid: Option<u32>,
 ) -> Result<ServeLaunch> {
     let Some(pid) = tokio::task::spawn_blocking(daemon_pid).await? else {
         bail!(
@@ -2557,6 +2597,12 @@ async fn replay_managed_launch(
              Start one with: aoe serve"
         );
     };
+    if let Some(expected) = expected_pid {
+        anyhow::ensure!(
+            pid == expected,
+            "A different Daemon is running now (PID {pid}). Refresh, then try again."
+        );
+    }
     let transaction = migrate_managed_launch(transaction, false).await?;
 
     let (launch, predecessor_passphrase) = tokio::task::spawn_blocking(move || {
@@ -3360,7 +3406,7 @@ impl TuiControlLease {
     }
 
     async fn restart(self, args: ServeArgs) -> Result<ServeLaunch> {
-        replay_managed_launch(self.transaction, Some(args), false, None).await
+        replay_managed_launch(self.transaction, Some(args), false, None, None).await
     }
 }
 
@@ -3502,8 +3548,12 @@ fn bail_foreign_pid(pid: i32) -> Result<()> {
 
 #[tracing::instrument(target = "serve.shutdown", skip_all)]
 pub(crate) async fn stop_daemon() -> Result<()> {
+    stop_daemon_with(None).await
+}
+
+async fn stop_daemon_with(expected_pid: Option<u32>) -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    stop_daemon_locked(&transaction, AfterStop::Nothing, true).await
+    stop_daemon_locked_with(&transaction, AfterStop::Nothing, true, expected_pid).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3568,6 +3618,15 @@ async fn stop_daemon_locked(
     next: AfterStop,
     announce: bool,
 ) -> Result<()> {
+    stop_daemon_locked_with(transaction, next, announce, None).await
+}
+
+async fn stop_daemon_locked_with(
+    transaction: &crate::daemon::lifecycle::Transaction,
+    next: AfterStop,
+    announce: bool,
+    expected_pid: Option<u32>,
+) -> Result<()> {
     let path = pid_file_path()?;
 
     if !path.exists() {
@@ -3583,6 +3642,12 @@ async fn stop_daemon_locked(
         .with_context(|| format!("PID file disappeared at {}", path.display()))?;
     let pid = parse_positive_pid(&pid_str)
         .ok_or_else(|| anyhow::anyhow!("Invalid PID in {}: {}", path.display(), pid_str.trim()))?;
+    if let Some(expected) = expected_pid {
+        anyhow::ensure!(
+            pid == expected as i32,
+            "A different Daemon is running now (PID {pid}). Refresh, then try again."
+        );
+    }
     let probe = classify_daemon_probe(nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(pid),
         None,

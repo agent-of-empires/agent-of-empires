@@ -208,13 +208,16 @@ async fn close(client: &HttpClient, args: IdArgs) -> Result<()> {
     // reply arrived) is already closed, so treat DeviceCodeEnded as success.
     let value = match call_coded(client, Method::DELETE, &format!("{CODES}/{id}")).await {
         Ok(value) => value,
-        Err(error) if is_ended(&error) => serde_json::json!({ "ok": true }),
+        Err(error) if is_ended(&error) => serde_json::json!({ "ok": true, "state": "ended" }),
         Err(error) => return Err(coded_error(error)),
     };
     let closed = value.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+    let already_ended = value.get("state").and_then(serde_json::Value::as_str) == Some("ended");
 
     if args.json {
         println!("{}", serde_json::to_string(&value)?);
+    } else if already_ended {
+        println!("The code had already ended.");
     } else if closed {
         println!("Closed the code.");
     } else {

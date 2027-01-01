@@ -25,7 +25,7 @@ final class OnboardingTests: XCTestCase {
             displayName: "OMP",
             command: "omp",
             signInCommand: "omp",
-            credentialPaths: [".omp/agent/auth.json", ".omp/auth.json", ".config/omp/auth.json"]
+            credentialPaths: []
         ),
         AgentCandidate(
             id: "pi",
@@ -48,6 +48,7 @@ final class OnboardingTests: XCTestCase {
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
             fileExists: { files.contains($0) },
+            isExecutable: { files.contains($0) },
             fileContents: { path in
                 files.contains(path) ? Data("{\"token\":\"x\"}".utf8) : nil
             },
@@ -93,6 +94,40 @@ final class OnboardingTests: XCTestCase {
             withoutBrew.inspect().tmux.action,
             .openURL("https://github.com/tmux/tmux/wiki")
         )
+
+        let nonExecutable = OnboardingProbe(
+            bundleURL: bundle,
+            homeDirectory: home,
+            pathEnvironment: "/usr/bin",
+            fileExists: { $0 == "/Users/ada/.local/bin/tmux" },
+            isExecutable: { _ in false }
+        ).inspect().tmux
+        XCTAssertEqual(nonExecutable.status, .needsSetup)
+    }
+
+    func testSignInCommandQuotesAssignmentValues() {
+        let candidate = AgentCandidate(
+            id: "claude",
+            displayName: "Claude Code",
+            command: "claude",
+            signInCommand: "PROFILE=Team A claude",
+            credentialPaths: [".claude/.credentials.json"]
+        )
+        let command = OnboardingProbe(
+            bundleURL: bundle,
+            homeDirectory: home,
+            pathEnvironment: "/usr/bin",
+            fileExists: { $0 == "/opt/homebrew/bin/claude" },
+            isExecutable: { $0 == "/opt/homebrew/bin/claude" },
+            declaredAgents: [candidate]
+        ).inspect().agent.action
+        XCTAssertEqual(
+            command,
+            .openAgentSignIn(
+                agent: "Claude Code",
+                command: "PROFILE='Team A' '/opt/homebrew/bin/claude'"
+            )
+        )
     }
 
     func testAgentDetectionNeedsASignedInAgent() {
@@ -116,11 +151,8 @@ final class OnboardingTests: XCTestCase {
         XCTAssertEqual(ready.status, .ready)
         XCTAssertTrue(ready.detail.contains("Claude Code"))
 
-        let ompAuth = makeProbe(files: [
-            "/opt/homebrew/bin/omp",
-            home.appendingPathComponent(".omp/agent/auth.json").path,
-        ])
-        XCTAssertEqual(ompAuth.inspect().agent.status, .ready)
+        let ompInstalled = makeProbe(files: ["/opt/homebrew/bin/omp"])
+        XCTAssertEqual(ompInstalled.inspect().agent.status, .unknown)
 
         let piAuth = makeProbe(files: [
             "/opt/homebrew/bin/pi",
@@ -130,7 +162,7 @@ final class OnboardingTests: XCTestCase {
 
         let none = makeProbe(files: []).inspect().agent
         XCTAssertEqual(none.status, .needsSetup)
-        XCTAssertEqual(none.action, .openURL("https://www.agent-of-empires.com/docs/quick-start/"))
+        XCTAssertEqual(none.action, .openURL("https://docs.claude.com/en/docs/claude-code/setup"))
     }
 
     func testAgentListComesFromAoeAgentsJson() {
@@ -157,6 +189,7 @@ final class OnboardingTests: XCTestCase {
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
             fileExists: { [aoe, claude, credentials].contains($0) },
+            isExecutable: { [aoe, claude].contains($0) },
             fileContents: { path in
                 path == credentials ? Data("{\"token\":\"x\"}".utf8) : nil
             },
@@ -197,5 +230,13 @@ final class OnboardingTests: XCTestCase {
             cliLogin.action,
             .openAgentSignIn(agent: "Tailscale", command: "'/opt/homebrew/bin/tailscale' up")
         )
+
+        let failingRunner = FakeRunner()
+        failingRunner.handler = { _ in
+            CommandResult(stdout: "", stderr: "failed to connect to local tailscaled", exitCode: 1)
+        }
+        let unavailable = makeProbe(files: [cli], runner: failingRunner).inspect().tailscale
+        XCTAssertEqual(unavailable.status, .unknown)
+        XCTAssertEqual(unavailable.action, .retry)
     }
 }

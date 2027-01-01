@@ -129,10 +129,11 @@ public enum VersionParser {
     }
 }
 
-/// Reads `aoe list --json --all` and says whether every session row reports
-/// a quiet runtime `status`. A missing or unfamiliar status is not idle.
+/// Reads `aoe list --json --all` and says whether every session row is a
+/// live row with a quiet runtime `status`. `error` is not proof of exit, and
+/// an archived row may retain an active pane, so neither counts as idle.
 public enum SessionIdleParser {
-    private static let idleStates: Set<String> = ["idle", "stopped", "error"]
+    private static let idleStates: Set<String> = ["idle", "stopped"]
 
     public static func isIdle(json: String) -> Bool {
         guard let data = json.data(using: .utf8),
@@ -141,7 +142,11 @@ public enum SessionIdleParser {
             return false
         }
         return rows.allSatisfy { row in
-            guard let status = row["status"] as? String else { return false }
+            guard let state = row["state"] as? String, state.lowercased() == "live",
+                  let status = row["status"] as? String
+            else {
+                return false
+            }
             return idleStates.contains(status.lowercased())
         }
     }

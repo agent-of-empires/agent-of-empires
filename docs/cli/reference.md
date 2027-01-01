@@ -2612,7 +2612,7 @@ Make or answer a one-time code that adds a device
 * `create` — Make a one-time code that adds a device
 * `status` — Show whether a device claimed the code and whether it signed in
 * `allow` — Allow the device that claimed the code
-* `close` — End the code and refuse the device that claimed it
+* `close` — End the code and refuse the device that claimed it; an allowed code stays usable
 
 
 
@@ -2662,7 +2662,7 @@ Allow the device that claimed the code
 
 ## `aoe pair close`
 
-End the code and refuse the device that claimed it
+End the code and refuse the device that claimed it; an allowed code stays usable
 
 **Usage:** `aoe pair close [OPTIONS] <ID>`
 
