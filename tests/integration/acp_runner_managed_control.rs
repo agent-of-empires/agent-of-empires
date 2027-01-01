@@ -191,7 +191,10 @@ async fn runner_owns_handshake_and_caches_across_attaches() {
         let before_receipt = original.actual().establishment_projection().unwrap().receipt_snapshot().unwrap();
         let store = original.app_state().acp_event_store.clone();
         let before = store.highest_seq(&original.id).unwrap();
-        inspection.query("observe-producer").await;
+        assert_eq!(
+            inspection.query("observe-producer").await,
+            json!({"observing":true})
+        );
         original.send_prompt("complete before replacement attaches", &[]).await.unwrap();
         let prompt_id = control_deadline(prompt_received).await.unwrap();
         native.send(json!({"jsonrpc":"2.0","id":prompt_id,"result":{"stopReason":"end_turn"}})).await;

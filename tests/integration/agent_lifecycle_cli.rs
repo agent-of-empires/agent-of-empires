@@ -112,7 +112,7 @@ fn cli_builtin_launch_keeps_prompt_and_project_path_literal() {
     impl Drop for LaunchCleanup<'_> {
         fn drop(&mut self) {
             let _ = run_aoe(self.0, self.1, self.2, &["serve", "--stop"]);
-            let _ = Command::new("tmux")
+            _ = Command::new("tmux")
                 .arg("-S")
                 .arg(self.0.join("tmux.sock"))
                 .arg("kill-server")

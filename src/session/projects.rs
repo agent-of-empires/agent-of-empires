@@ -1110,7 +1110,7 @@ mod tests {
                                 ..Default::default()
                             },
                         );
-                        let _ = finished.send(());
+                        _ = finished.send(());
                         result
                     }));
                     let escaped = completion
@@ -1193,8 +1193,8 @@ mod tests {
         let _app_dir = isolate_app_dir_at(temp.path());
         let repo = temp.path().join("Mixed");
         let other = temp.path().join("Other");
-        let _ = git2::Repository::init(&repo);
-        let _ = git2::Repository::init(&other);
+        git2::Repository::init(&repo)?;
+        git2::Repository::init(&other)?;
         let global = ProjectScope::Global;
         let path = repo.to_string_lossy().to_string();
 
@@ -1320,7 +1320,7 @@ mod tests {
         let _app_dir = isolate_app_dir_at(temp.path());
         fs::create_dir_all(profile_path("default")?.parent().unwrap())?;
         let repo = temp.path().join("repoZ");
-        let _ = git2::Repository::init(&repo);
+        git2::Repository::init(&repo)?;
 
         add(
             "default",
@@ -1353,8 +1353,8 @@ mod tests {
         let _app_dir = isolate_app_dir_at(temp.path());
         let repo = temp.path().join("repoT");
         let other = temp.path().join("repoU");
-        let _ = git2::Repository::init(&repo);
-        let _ = git2::Repository::init(&other);
+        git2::Repository::init(&repo)?;
+        git2::Repository::init(&other)?;
         let global = ProjectScope::Global;
         let repo_path = repo.to_string_lossy().to_string();
         add(
@@ -1406,7 +1406,7 @@ mod tests {
         let temp = tempdir()?;
         let _app_dir = isolate_app_dir_at(temp.path());
         let repo = temp.path().join("repoG");
-        let _ = git2::Repository::init(&repo);
+        git2::Repository::init(&repo)?;
         let path = repo.to_string_lossy().to_string();
         let depth = |v: i64| {
             BTreeMap::from([(
@@ -1494,7 +1494,7 @@ mod tests {
         let temp = tempdir()?;
         let _app_dir = isolate_app_dir_at(temp.path());
         let repo = temp.path().join("repoC");
-        let _ = git2::Repository::init(&repo);
+        git2::Repository::init(&repo)?;
         add(
             "default",
             ProjectScope::Global,

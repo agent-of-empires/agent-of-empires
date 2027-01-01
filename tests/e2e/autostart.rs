@@ -80,7 +80,7 @@ mod cold_profiles {
                 .args(["list-panes", "-a", "-F", "#{pane_pid}"])
                 .output()
                 .ok();
-            let _ = self.0.tmux().arg("kill-server").output();
+            _ = self.0.tmux().arg("kill-server").output();
             if let Some(panes) = panes {
                 let pids: Vec<i32> = String::from_utf8_lossy(&panes.stdout)
                     .lines()

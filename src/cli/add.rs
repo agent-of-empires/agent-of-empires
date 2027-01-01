@@ -1157,7 +1157,9 @@ mod tests {
             drop(failure);
             state.shutdown.cancel();
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "{error}");
+            }
             finalized.unwrap();
             let result = result.unwrap().unwrap();
             if fail_write {
