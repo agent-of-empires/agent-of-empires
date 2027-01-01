@@ -2880,6 +2880,8 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
             let (arrived, release) = state.session_service.arm_native_prompt_send_gate();
             let lost = async {
                 arrived.await.unwrap();
+                // Or the worker can be gone before the prompt finds out, which is a 404.
+                let pause = live.client.pause_drain().await;
                 live.native.close_stdout().await;
                 while state
                     .session_service
@@ -2891,13 +2893,14 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
                     tokio::task::yield_now().await;
                 }
                 release.send(()).unwrap();
+                pause
             };
-            let (status, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            let (status, _pause) = tokio::time::timeout(Duration::from_secs(20), async {
                 tokio::join!(send("read this"), lost)
             })
             .await
             .unwrap();
-            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(status, StatusCode::CONFLICT);
             assert!(!files.join("2").exists());
             // Another Session can get that number, so it is not this one's.
             drain().await.unwrap();
