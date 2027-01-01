@@ -175,6 +175,12 @@ pub(super) async fn drain_session_id_updates_in_state(state: &Arc<AppState>) {
                     apply_drained_lifecycle_if_unchanged(dst, src, identity_baseline);
                 }
             }
+            if !lifecycle_advanced.is_empty() {
+                crate::server::acp_events::prune_superseded_resumed_retries(
+                    &state.retry_starting,
+                    &guard,
+                );
+            }
             state.runtime.bump_projection();
         }
         Ok(_) => {}
