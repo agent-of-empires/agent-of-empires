@@ -1683,13 +1683,17 @@ mod tests {
             &[("set", true), ("cleared", false), ("old", false)],
             workspace("old", "old"),
         );
-        let fork = side(
+        let mut fork = side(
             &[("set", true), ("cleared", false), ("new", false)],
             workspace("new", "new"),
         );
+        for repo in &mut fork.workspace_info.as_mut().unwrap().repos {
+            repo.worktree_path = format!("/link/{}", repo.name);
+            repo.diff_base_generation = 0;
+        }
         let mut row = side(
             &[("set", false), ("added", false), ("old", false)],
-            workspace("old", "picked"),
+            workspace("old", "old"),
         );
         row.workspace_info.as_mut().unwrap().repos[1].diff_base_generation = 2;
 
@@ -1699,7 +1703,7 @@ mod tests {
         assert_eq!(row.mcp_toggles, want.into());
         let bases = row.all_repos().iter();
         let bases = bases.map(|r| (r.base_branch_override.as_deref(), r.diff_base_generation));
-        assert!(bases.eq([(Some("new"), 2), (Some("picked"), 2)]));
+        assert!(bases.eq([(Some("new"), 2), (Some("old"), 2)]));
     }
 
     #[tokio::test]

@@ -5738,7 +5738,7 @@ async fn create_judges_a_cross_profile_fork_by_the_checkout_it_plans() {
         extra
     };
     for (mapped, other) in [(&admin, &repo), (&repo, &admin)] {
-        let _ = std::fs::remove_dir_all(other.join(".agent-of-empires"));
+        std::fs::remove_dir_all(other.join(".agent-of-empires")).ok();
         map_wrapper_in_repo(mapped);
         let new = serde_json::json!({ "worktree_enabled": true, "create_new_branch": true });
         let reused = serde_json::json!({ "worktree_branch": "linked" });
