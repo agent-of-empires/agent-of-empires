@@ -1,11 +1,12 @@
 //! Files sent with a prompt that the agent cannot take inline. They lie in the Session's worktree,
 //! which a sandbox mounts too, until the Session is deleted.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 use anyhow::Result;
 use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -48,11 +49,12 @@ impl SavedFiles {
         })
     }
 
-    /// Keeps the files until the Session is deleted, and returns the numbers of their directories.
-    pub fn keep(mut self) -> BTreeSet<u32> {
+    /// Keeps the files until the Session is deleted, and returns their directories.
+    pub fn keep(mut self) -> Numbers {
         let paths = std::mem::take(&mut self.paths);
         let dirs = paths.values().filter_map(|path| path.parent());
-        dirs.filter_map(number).collect()
+        dirs.filter_map(|dir| Some((number(dir)?, created(&self.worktree, dir))))
+            .collect()
     }
 }
 
@@ -75,9 +77,13 @@ pub struct AttachmentRoot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admin: Option<PathBuf>,
     /// The Session's numbered directories, to know them when their markers can't be read.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub numbers: BTreeSet<u32>,
+    #[serde(default, skip_serializing_if = "Numbers::is_empty")]
+    pub numbers: Numbers,
 }
+
+/// Each directory with the time it was created, where the file system keeps that: once it is gone,
+/// another Session can get its number.
+pub type Numbers = BTreeMap<u32, Option<SystemTime>>;
 
 /// What failed, with the path that it is about.
 type Failure = (PathBuf, anyhow::Error);
@@ -87,12 +93,8 @@ impl AttachmentRoot {
     pub fn new(folder: &Path) -> Result<Self> {
         let folder = folder.canonicalize()?;
         numbered(&AnchoredDir::open_traversal(&folder)?)?;
-        let linked = folder.ancestors().find_map(|dir| {
-            let admin = GitWorktree::linked_admin(dir)?;
-            // A submodule has one too, and may be in a linked worktree.
-            GitWorktree::find_main_repo_from_worktree_gitdir(&admin)?;
-            Some((dir, admin))
-        });
+        let mut dirs = folder.ancestors();
+        let linked = dirs.find_map(|dir| Some((dir, linked_worktree(dir)?)));
         let (checkout, admin) = linked.unzip();
         let checkout = checkout.unwrap_or(&folder).to_path_buf();
         let path = folder.strip_prefix(&checkout)?.to_path_buf();
@@ -100,7 +102,7 @@ impl AttachmentRoot {
             checkout,
             path,
             admin,
-            numbers: BTreeSet::new(),
+            numbers: Numbers::new(),
         })
     }
 
@@ -267,7 +269,7 @@ pub fn missing_note(files: &[AttachmentBlob]) -> String {
 }
 
 /// Removes the files that the Session saved in `folder`. `numbers` are its directories there.
-fn remove_from(folder: &Path, session_id: &str, numbers: &BTreeSet<u32>) -> Result<(), Failure> {
+fn remove_from(folder: &Path, session_id: &str, numbers: &Numbers) -> Result<(), Failure> {
     let listed = |error| (folder.join(DIR), error);
     let Some(worktree) = AnchoredDir::find(folder).map_err(listed)? else {
         return Ok(());
@@ -275,7 +277,11 @@ fn remove_from(folder: &Path, session_id: &str, numbers: &BTreeSet<u32>) -> Resu
     let mut result = Ok(());
     for dir in numbered(&worktree).map_err(listed)? {
         let marker = dir.join(MARKER);
-        let own = number(&dir).is_some_and(|number| numbers.contains(&number));
+        let known = number(&dir).and_then(|number| numbers.get(&number));
+        let own = known.is_some_and(|known| {
+            let now = created(&worktree, &dir);
+            known.is_none() || now.is_none() || *known == now
+        });
         let removed = match saved_file(&worktree, &dir) {
             Ok(Saved::File(name, text)) if marked_session(&text) == Some(session_id) => {
                 let file = dir.join(name);
@@ -333,17 +339,19 @@ fn is_unchanged(
     Ok(text.is_some_and(|text| text.as_bytes() == marker))
 }
 
-/// The files in `folder` that were changed, whichever Session saved them. Git hides them until the
-/// marker beside them is deleted, also in `moved`: directories elsewhere that may hold a marker.
-pub(crate) fn changed(folder: &Path, moved: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+/// The files in `folder` that were changed, whichever Session saved them and wherever an agent
+/// moved them with their marker. Git hides them until the marker is deleted.
+pub(crate) fn changed(folder: &Path) -> Result<Vec<PathBuf>> {
     let mut changed = Vec::new();
     let Some(worktree) = AnchoredDir::find(folder)? else {
         return Ok(changed);
     };
+    // First, because it can take a while in a large checkout.
+    let mut moved = moved(worktree.path());
+    moved.retain(|dir| worktree.regular_exists(&dir.join(MARKER)));
     let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let mut dirs = directories(&worktree)?;
-    let marked = |dir: &PathBuf| worktree.regular_exists(&dir.join(MARKER));
-    dirs.extend(moved.into_iter().filter(marked));
+    dirs.extend(moved);
     for dir in dirs {
         let (name, marker) = match saved_file(&worktree, &dir)? {
             Saved::File(name, marker) => (name, marker),
@@ -367,6 +375,44 @@ pub(crate) fn changed(folder: &Path, moved: Vec<PathBuf>) -> Result<Vec<PathBuf>
         }
     }
     Ok(changed)
+}
+
+/// The directories elsewhere in `folder` that may hold a marker. `git status` doesn't name those
+/// in an ignored directory or in another repository. Like git, skips what it can't read.
+fn moved(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut left = vec![PathBuf::new()];
+    while let Some(dir) = left.pop() {
+        let path = folder.join(&dir);
+        // Another worktree in it has Sessions of its own.
+        if !dir.as_os_str().is_empty() && linked_worktree(&path).is_some() {
+            continue;
+        }
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if is_dir && name != ".git" {
+                left.push(dir.join(name));
+            } else if !is_dir && name == MARKER && dir.parent() != Some(DIR.as_ref()) {
+                found.push(dir.clone());
+            }
+        }
+    }
+    found
+}
+
+/// The directory in the repository of the linked worktree that `dir` is the top of.
+fn linked_worktree(dir: &Path) -> Option<PathBuf> {
+    let admin = GitWorktree::linked_admin(dir)?;
+    // A submodule has one too, and may be in a linked worktree.
+    GitWorktree::find_main_repo_from_worktree_gitdir(&admin)?;
+    Some(admin)
+}
+
+/// When a directory was created, also one that can't be opened.
+fn created(worktree: &AnchoredDir, dir: &Path) -> Option<SystemTime> {
+    let found = worktree.path().join(dir).symlink_metadata().ok()?;
+    found.created().ok()
 }
 
 /// The number of a directory, unless it has another name.
@@ -489,7 +535,7 @@ pub(crate) mod tests {
         set_mode(&closed, 0);
 
         let mut root = AttachmentRoot::new(repo.path()).unwrap();
-        root.numbers = [2, 4, 6, 7].into();
+        root.numbers = [2, 4, 6, 7].map(|number| (number, None)).into();
         // Neither says that the file was changed, so the Session stays for another try.
         for whole_folder in [false, true] {
             let file = save_in(repo.path(), "session", name);
@@ -533,6 +579,36 @@ pub(crate) mod tests {
             assert_eq!(left.as_deref(), expected, "{path}");
         }
         assert!(!files.join("6").exists() && !files.join("7").exists());
+    }
+
+    #[test]
+    fn another_sessions_directory_with_a_freed_number_is_left_alone() {
+        if nix::unistd::geteuid().is_root() {
+            return; // root reads every marker
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let mut root = AttachmentRoot::new(repo.path()).unwrap();
+        for name in ["a.csv", "b.csv"] {
+            let saved = try_save(repo.path(), "session", Some(name)).unwrap();
+            root.numbers.extend(saved.keep());
+        }
+        let [first, second] = ["1", "2"].map(|dir| repo.path().join(DIR).join(dir));
+        let set_mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
+        };
+        set_mode(&second, 0);
+        let (path, _) = root.remove("session").unwrap_err();
+        assert!(path.ends_with("2/.gitignore") && !first.exists());
+
+        let others = save_in(repo.path(), "other", None);
+        assert!(others.starts_with(&first));
+        set_mode(&first, 0);
+        let (path, _) = root.remove("session").unwrap_err();
+        assert!(path.ends_with("2/.gitignore"), "its own still counts");
+        set_mode(&second, 0o700);
+        root.remove("session").unwrap();
+        set_mode(&first, 0o700);
+        assert!(others.exists() && !second.exists());
     }
 
     #[test]

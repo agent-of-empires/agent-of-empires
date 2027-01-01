@@ -544,9 +544,12 @@
         {
           "admin": "string",
           "checkout": "string",
-          "numbers": [
-            "number"
-          ],
+          "numbers": {
+            "1": {
+              "nanos_since_epoch": "number",
+              "secs_since_epoch": "number"
+            }
+          },
           "path": "string"
         }
       ],

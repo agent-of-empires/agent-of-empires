@@ -6082,7 +6082,7 @@ mod tests {
             let _app_guard = crate::session::test_support::isolate_app_dir();
             crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
                 .unwrap();
-            let (_tmp, _main_repo, worktree, mut instance) =
+            let (_tmp, main_repo, worktree, mut instance) =
                 build_sandboxed_worktree("feature/attached");
             instance.sandbox_info = None;
             instance.attachment_roots = vec![AttachmentRoot::new(&worktree).unwrap()];
@@ -6104,7 +6104,13 @@ mod tests {
             let dir = edited.parent().unwrap();
             let marker = edited.with_file_name(".gitignore");
             let text = std::fs::read_to_string(&marker).unwrap();
-            for moved in [".aoe-attachments/final", ".aoe-attachments/a/3", "a/b"] {
+            // Also where git doesn't look.
+            std::fs::write(main_repo.join(".git/info/exclude"), "/build\n").unwrap();
+            git2::Repository::init(worktree.join("build/repo")).unwrap();
+            std::os::unix::fs::symlink("none", worktree.join("build/.gitignore")).unwrap();
+            let within = [".aoe-attachments/final", ".aoe-attachments/a/3", "a/b"];
+            let ignored = ["build/b", "build/deep/3", "build/repo/b"];
+            for moved in within.into_iter().chain(ignored) {
                 let to = worktree.join(moved);
                 std::fs::create_dir_all(to.parent().unwrap()).unwrap();
                 std::fs::rename(dir, &to).unwrap();

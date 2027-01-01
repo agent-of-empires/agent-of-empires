@@ -2870,7 +2870,8 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
             assert_eq!(std::fs::read(&saved).unwrap(), b"cells");
             live.finish_prompt(&request, None).await;
             let mut root = AttachmentRoot::new(project).unwrap();
-            root.numbers = [1].into();
+            let created = files.join("1").metadata().unwrap().created().ok();
+            root.numbers = [(1, created)].into();
             let drain = || tokio::time::timeout(Duration::from_secs(5), state.runtime.work.drain());
             drain().await.unwrap();
             assert_eq!(recorded(), [root.clone()]);
