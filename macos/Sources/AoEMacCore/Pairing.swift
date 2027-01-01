@@ -75,6 +75,7 @@ public enum DeviceCodeState: Equatable, Sendable {
 
 public enum PairCloseOutcome: Equatable, Sendable {
     case closed
+    case alreadyEnded
     case alreadyApproved(DeviceCodeState)
 }
 
@@ -154,7 +155,9 @@ public struct PairingClient: Sendable {
         else {
             throw PairingError.unexpectedAnswer
         }
-        if ok { return .closed }
+        if ok {
+            return object["state"] as? String == "ended" ? .alreadyEnded : .closed
+        }
         switch object["state"] as? String {
         case "allowed": return .alreadyApproved(.allowed)
         case "signed_in": return .alreadyApproved(.signedIn)

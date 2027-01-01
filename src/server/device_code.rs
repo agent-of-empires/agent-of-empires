@@ -98,6 +98,7 @@ pub(super) struct DeviceCodes {
 
 pub(super) enum CloseOutcome {
     Closed,
+    Missing,
     AlreadyApproved(DeviceCodeStatus),
 }
 
@@ -220,7 +221,7 @@ impl DeviceCodes {
     pub fn close(&self, id: &str, owner: Option<&str>, now: Instant) -> CloseOutcome {
         let mut codes = self.live(now);
         let Some(index) = codes.iter().position(|code| code.is(id, owner)) else {
-            return CloseOutcome::Closed;
+            return CloseOutcome::Missing;
         };
         let approved = match &codes[index].stage {
             Stage::Allowed(_) => Some(DeviceCodeStatus::Allowed),
@@ -469,6 +470,9 @@ pub async fn close_handler(
         .close(&id, owner_id(&owner), Instant::now());
     match outcome {
         CloseOutcome::Closed => Json(serde_json::json!({ "ok": true })).into_response(),
+        CloseOutcome::Missing => {
+            Json(serde_json::json!({ "ok": true, "state": "ended" })).into_response()
+        }
         CloseOutcome::AlreadyApproved(status) => {
             let state = match status {
                 DeviceCodeStatus::Allowed => "allowed",
@@ -769,6 +773,18 @@ mod tests {
         assert_eq!(codes.may_collect(&new.code, &PHONE, now), Some(true));
         assert_eq!(codes.status(&new.id, OWNER, after), None);
         assert_eq!(codes.collect(&new.code, &PHONE, after), Collect::Ended);
+    }
+
+    #[test]
+    fn close_distinguishes_a_live_code_from_a_missing_one() {
+        let now = Instant::now();
+        let (codes, new) = started(now);
+        codes.claim(&new.code, &PHONE, "phone", ip(), now).unwrap();
+        assert!(matches!(codes.close(&new.id, OWNER, now), CloseOutcome::Closed));
+        assert!(matches!(
+            codes.close(&new.id, OWNER, now),
+            CloseOutcome::Missing
+        ));
     }
 
     #[test]

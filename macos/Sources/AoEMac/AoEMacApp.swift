@@ -1,4 +1,5 @@
 import SwiftUI
+import AoEMacCore
 
 @main
 struct AoEMacApp: App {
