@@ -620,10 +620,11 @@ impl Session {
                             )
                             .await;
                     }
-                    if let Some(event) = config_options_event(options) {
-                        // No update lands in between, and one that is already out is newer.
+                    if let Some(options) = options {
+                        // An update that is already out is newer, and no other lands in between.
                         let _fence = self.shared.ingress.fence.write().await;
-                        if !self.shared.has_current_options(&id) {
+                        let newest = self.shared.current_options(&id).unwrap_or(options);
+                        if let Some(event) = config_options_event(Some(newest)) {
                             self.shared
                                 .emit_with_constructor(event, constructor.clone())
                                 .await;

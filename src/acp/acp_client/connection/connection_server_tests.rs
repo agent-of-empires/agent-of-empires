@@ -2059,7 +2059,7 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                 config.default_effort = picked.or(high).map(Into::into);
                 config.default_effort_explicit = picked.is_some();
                 config.default_mode = Some("plan".into());
-                let (gate, release, mut reached) = scope.gate();
+                let (gate, release, reached) = scope.gate();
                 if late {
                     scope.configure_sdk(SdkTestOptions {
                         establishment_usable: Some(gate),
@@ -2109,26 +2109,30 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                         peer.send(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
                             .await;
                     }
-                    if racing {
-                        (&mut reached).await.unwrap();
-                        notify().await;
-                        // The update arrives while the reply waits.
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        assert!(release.release());
-                    }
                 });
                 let mut client = client.unwrap();
-                if late {
-                    reached.await.unwrap();
-                    notify().await;
-                    let shown = async {
+                if late || racing {
+                    let arrived = async {
+                        reached.await.unwrap();
+                        notify().await;
+                        if racing {
+                            // Both updates wait for the reply.
+                            let ingress = Arc::clone(&client.actual().test_control().ingress);
+                            while ingress
+                                .test_pending_footprint(false)
+                                .is_none_or(|(_, updates, ..)| updates < 2)
+                            {
+                                tokio::task::yield_now().await;
+                            }
+                            return;
+                        }
                         while !matches!(
                             client.next_event().await.expect("the update"),
                             Event::ConfigOptionsUpdated { options } if !options.is_empty()
                         ) {}
                     };
-                    let waited = tokio::time::timeout(Duration::from_secs(10), shown).await;
-                    waited.expect("the update is shown");
+                    let waited = tokio::time::timeout(Duration::from_secs(10), arrived).await;
+                    waited.expect("the updates arrive");
                     assert!(release.release());
                 }
                 client.ready().await;
