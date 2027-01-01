@@ -1108,6 +1108,7 @@ export function useAcpSession(
       queuedPromptId?: string,
       afterEarlier = false,
       authorizedSnoozeWake = false,
+      recoveryExpected?: string,
     ): Promise<PromptSendResult> => {
       if (!sessionId) return { kind: "retryable_failure", message: null, reason: "" };
       const previews = attachmentPreviews(attachments);
@@ -1118,7 +1119,12 @@ export function useAcpSession(
         attachments: previews.length > 0 ? previews : undefined,
         keepErrors: afterEarlier,
       });
-      if (!requireNativeInput(undefined, authorizedSnoozeWake ? "authorized_snooze_wake" : "prompt_intent")) {
+      if (
+        !requireNativeInput(
+          undefined,
+          recoveryExpected !== undefined ? "native" : authorizedSnoozeWake ? "authorized_snooze_wake" : "prompt_intent",
+        )
+      ) {
         dispatchQueueAction(sessionId, { kind: "prompt_send_rejected", id: promptId });
         dispatchQueueAction(sessionId, { kind: "prompt_answered", promptId });
         return { kind: "non_retryable_failure", message: NATIVE_INPUT_UNCONFIRMED, reason: NATIVE_INPUT_UNCONFIRMED };
@@ -1129,6 +1135,7 @@ export function useAcpSession(
           {
             text,
             prompt_id: promptId,
+            ...(recoveryExpected !== undefined ? { no_revive: true, recovery_expected: recoveryExpected } : {}),
             ...(queuedPromptId ? { queued_prompt_id: queuedPromptId } : {}),
             attachments: (attachments ?? []).map((a) => ({
               kind: a.kind,
@@ -1142,7 +1149,8 @@ export function useAcpSession(
         const url = acpUrl(sessionId, "prompt");
         // A transport failure can come after admission. Retry the same submission once.
         let retried = false;
-        const res = await fetch(url, request).catch(() => {
+        const res = await fetch(url, request).catch((error: unknown) => {
+          if (recoveryExpected !== undefined) throw error;
           retried = true;
           return fetch(url, request);
         });
@@ -1367,6 +1375,57 @@ export function useAcpSession(
       return outcome;
     },
     [sessionId, archivedAtRef, snoozedUntilRef, dispatchPromptNow, requireNativeInput],
+  );
+
+  const retryOperationInFlightRef = useRef(false);
+  const retryOperation = useCallback(
+    async (
+      text: string,
+      attachments: PromptAttachmentInput[] | undefined,
+      observeExpected: string,
+    ): Promise<boolean> => {
+      if (!sessionId || retryOperationInFlightRef.current) return false;
+      const current = inputStateRef.current;
+      if (
+        connectionStatusRef.current !== "open" ||
+        !nativeInputAvailable(current) ||
+        !observeExpected ||
+        current.recovery?.observe_expected !== observeExpected ||
+        !current.recovery.actions.retry_operation
+      ) {
+        dispatch({ kind: "error", message: "Operation retry is no longer offered; no input sent." });
+        return false;
+      }
+      retryOperationInFlightRef.current = true;
+      try {
+        const promptId = newRandomId();
+        const result = await dispatchPromptNow(promptId, text, attachments, undefined, false, false, observeExpected);
+        if (result.kind === "retryable_failure" || result.kind === "unconfirmed" || result.kind === "queued") {
+          dispatchQueueAction(sessionId, {
+            kind: "mark_prompt_unconfirmed",
+            id: promptId,
+            text,
+            attachments: attachmentPreviews(attachments),
+            message: "Delivery of this operation is unconfirmed. Inspect the conversation before sending again.",
+          });
+          // Consume this draft: another Send must not repeat possibly delivered input under a new ID.
+          return true;
+        }
+        if (result.kind !== "dispatched") {
+          dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: promptId });
+          dispatchQueueAction(sessionId, { kind: "prompt_answered", promptId });
+        }
+        if (result.kind === "worker_not_ready") {
+          dispatch({ kind: "error", message: "The existing Agent is unavailable; input was not queued or replayed." });
+        } else if (result.kind === "non_retryable_failure" && result.message) {
+          dispatch({ kind: "error", message: result.message });
+        }
+        return result.kind === "dispatched";
+      } finally {
+        retryOperationInFlightRef.current = false;
+      }
+    },
+    [inputStateRef, connectionStatusRef, dispatchPromptNow, sessionId],
   );
 
   const queueMigrationEligible = status === "open" && canSubmitPromptIntent(state);
@@ -1826,6 +1885,7 @@ export function useAcpSession(
     resolveApproval,
     resolveElicitation,
     sendPrompt,
+    retryOperation,
     retryRejectedPrompt,
     cancelPrompt,
     cancelSubagent: cancelSubagentById,

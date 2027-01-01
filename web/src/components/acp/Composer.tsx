@@ -4,7 +4,16 @@
 import { ComposerPrimitive } from "@assistant-ui/react";
 import { BUTTON_INLINE, MENU, MENU_OPTION_ROW } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { AtSign, Paperclip, Pencil, Plus, Slash } from "lucide-react";
 
 import { useDictation } from "../../hooks/useDictation";
@@ -81,6 +90,8 @@ import {
   useQueueRecall,
   useTriggerAdapters,
   type ComposerClient,
+  type ComposerCompositionControl,
+  type CompositionSendResult,
 } from "./useComposerHooks";
 import { useDictationBurstGuard } from "./useDictationBurstGuard";
 import { useProviderSwitch } from "./useProviderSwitch";
@@ -134,7 +145,10 @@ interface Props {
   /** Mid-turn the textarea stays editable and sends go through the queue. */
   turnActive: boolean;
   /** Queue path used by the custom send buttons and mid-turn Enter, which the primitive blocks. */
-  enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<unknown>;
+  enqueuePrompt: (
+    text: string,
+    attachments?: PromptAttachmentInput[],
+  ) => void | CompositionSendResult | Promise<unknown>;
   queueClearState: AcpContext["queueClearState"];
   resumeAfterClear: () => void;
   promptCapabilities: PromptCapabilities | null;
@@ -145,6 +159,9 @@ interface Props {
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
   /** After a send: empties the box and clears stored files only while they are this tab's. */
   clearSentAttachments: () => void;
+  operationRetryActive: boolean;
+  compositionControlRef: React.RefObject<ComposerCompositionControl | null>;
+  attachmentReadGenerationRef: React.RefObject<number>;
   /** Replaces the text and focuses; a fresh `id` re-applies the same text. */
   primerPrefill?: { id: string; text: string } | null;
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
@@ -159,12 +176,24 @@ const STOP_AND_SAVE = "Stop and save";
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
 
 export function Composer(props: Props) {
-  const { sessionId, turnActive, connected, canSubmit, promptCapabilities, queuedPrompts } = props;
+  const { sessionId, turnActive, connected, canSubmit, promptCapabilities, queuedPrompts, compositionControlRef } =
+    props;
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const { client, composerText, draftTextRef } = useComposerClient();
+  const { client, composerText, draftTextRef, compositionRevisionRef } = useComposerClient();
+  useLayoutEffect(() => {
+    compositionRevisionRef.current += 1;
+    return () => {
+      compositionRevisionRef.current += 1;
+    };
+  }, [sessionId, props.pendingAttachments, compositionRevisionRef]);
   const loadText = useLoadText(client, taRef);
-  const attachments = useAttachments(promptCapabilities, props.pendingAttachments, props.setPendingAttachments);
+  const attachments = useAttachments(
+    promptCapabilities,
+    props.pendingAttachments,
+    props.setPendingAttachments,
+    props.attachmentReadGenerationRef,
+  );
   const { fileAdapter, slashAdapter } = useTriggerAdapters(sessionId, props.availableCommands);
   const skillIndex = useSkillIndex();
   const isMobile = useIsMobileInput();
@@ -209,7 +238,11 @@ export function Composer(props: Props) {
       },
     },
     // A recalled queued message is another text than the draft, so recalling or leaving it drops a recording.
-    { hints: props.sessionTitle ? [props.sessionTitle] : [], enabled: dictating, scope: recall.recallId },
+    {
+      hints: props.sessionTitle ? [props.sessionTitle] : [],
+      enabled: dictating,
+      scope: props.operationRetryActive ? "operation-retry" : recall.recallId,
+    },
   );
   const pendingSend = useRef<{
     sessionId: string;
@@ -226,7 +259,7 @@ export function Composer(props: Props) {
   };
   // The strip above the field says why Send is off while a Clear stays unconfirmed or settles over a recalled message.
   const offForClear = clearUnconfirmed || (clearing && !!recall.recallInfo);
-  const scheduled = props.scheduled;
+  const scheduled = props.operationRetryActive ? undefined : props.scheduled;
   const scheduleAttempt = useScheduleAttempt(sessionId);
   const awaitingSave = scheduleAttempt?.text.trim() === composerText.trim();
   const scheduleSendBlocked = !!scheduled?.pending || awaitingSave;
@@ -262,6 +295,28 @@ export function Composer(props: Props) {
     props.blockedReason ??
     (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
   const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
+  const { invalidateReads } = attachments;
+  const { applyRecall } = recall;
+  const captureOwnership = useCallback(() => {
+    const submittedRevision = compositionRevisionRef.current;
+    return () => compositionRevisionRef.current === submittedRevision;
+  }, [compositionRevisionRef]);
+  useLayoutEffect(() => {
+    const control: ComposerCompositionControl = {
+      reset: () => {
+        invalidateReads();
+        cancelPendingSend();
+        applyRecall(null);
+        loadText("");
+      },
+      restoreText: loadText,
+      captureOwnership,
+    };
+    compositionControlRef.current = control;
+    return () => {
+      if (compositionControlRef.current === control) compositionControlRef.current = null;
+    };
+  }, [invalidateReads, loadText, compositionControlRef, applyRecall, captureOwnership, cancelPendingSend]);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
   const scheduleLifetime = useRef<AbortSignal | null>(null);
   useEffect(() => {
@@ -355,7 +410,7 @@ export function Composer(props: Props) {
     )
       return;
     const cur = recall.recallRef.current;
-    if (cur) {
+    if (cur && !props.operationRetryActive) {
       if (clearing) return;
       const prompt = queuedPrompts.find((p) => p.id === cur.id);
       if (prompt?.held) {
@@ -380,15 +435,23 @@ export function Composer(props: Props) {
     }
     if (!canSubmit) return;
     if (clearing) {
+      if (props.operationRetryActive) return;
       const text = client.getState().text;
       const files = attachments.supported;
       if (text.trim() || files.length) pendingSend.current = { sessionId, text, files, dictated: dictation.latest() };
       return;
     }
     pendingSend.current = null;
-    retireDictation();
-    sendFromTextarea(taRef, client, props.enqueuePrompt, sessionId, attachments.supported, () =>
-      props.clearSentAttachments(),
+    if (!props.operationRetryActive) retireDictation();
+    void sendFromTextarea(
+      taRef,
+      client,
+      props.enqueuePrompt,
+      sessionId,
+      attachments.supported,
+      props.clearSentAttachments,
+      props.operationRetryActive,
+      captureOwnership(),
     );
   }, [
     canSubmit,
@@ -403,6 +466,7 @@ export function Composer(props: Props) {
     dictation,
     retireDictation,
     keepRecalled,
+    captureOwnership,
   ]);
 
   /** A save stays a save: once the message can't be edited, its text must not go out as a new one. */
@@ -456,7 +520,7 @@ export function Composer(props: Props) {
   useEffect(() => {
     if (!composerFieldRef) return;
     const field = {
-      occupied: () => client.getState().text.trim() !== "" || recallRef.current !== null,
+      occupied: () => props.operationRetryActive || client.getState().text.trim() !== "" || recallRef.current !== null,
       load: (text: string) => loadEdit(text, false),
       sending: (text: string) => {
         const settle = settling.current.get(text);
@@ -468,8 +532,8 @@ export function Composer(props: Props) {
     return () => {
       if (composerFieldRef.current === field) composerFieldRef.current = null;
     };
-  }, [composerFieldRef, client, loadEdit, recallRef]);
-  usePrimerPrefill(props.primerPrefill, loadEdit);
+  }, [composerFieldRef, client, loadEdit, recallRef, props.operationRetryActive]);
+  usePrimerPrefill(props.operationRetryActive ? null : props.primerPrefill, loadEdit);
   const readDraftText = useCallback(
     () => recallRef.current?.stashedDraft ?? draftTextRef.current,
     [draftTextRef, recallRef],
@@ -477,7 +541,7 @@ export function Composer(props: Props) {
   useDraftPersistence(sessionId, client, composerText, readDraftText, taRef, cancelPendingSend, dictated);
   const consumePrefill = useEffectEvent(() => {
     // Neither a recalled queued edit nor an unfinished recording is the Session draft.
-    if (recallRef.current || dictation.running()) return;
+    if (props.operationRetryActive || recallRef.current || dictation.running()) return;
     const text = consumeComposerPrefill(sessionId, draftTextRef.current);
     if (text !== null) loadEdit(text);
   });
@@ -486,7 +550,7 @@ export function Composer(props: Props) {
     const unsubscribe = subscribeComposerPrefill(consume);
     consume();
     return unsubscribe;
-  }, [sessionId, recall.recallId, dictation.busy]);
+  }, [sessionId, recall.recallId, dictation.busy, props.operationRetryActive]);
   useInitialFocus(isMobile, taRef);
   // Sidebar session selection focuses the composer even when already mounted.
   useFocusTerminalTarget("composer", taRef, props.active);
@@ -534,7 +598,7 @@ export function Composer(props: Props) {
       browsing,
       queueLen: editableQueue.length,
     });
-    if (!clearing && !dictation.busy && recallAction !== "default") {
+    if (!props.operationRetryActive && !clearing && !dictation.busy && recallAction !== "default") {
       e.preventDefault();
       e.stopPropagation();
       recall.recall(recallAction);
@@ -556,7 +620,7 @@ export function Composer(props: Props) {
     if (
       decideEnterAction(keys, {
         isMobile,
-        intercept: turnActive || browsing || attachmentOnly || scheduleSendBlocked,
+        intercept: props.operationRetryActive || turnActive || browsing || attachmentOnly || scheduleSendBlocked,
       }) === "default"
     )
       return;
@@ -586,7 +650,8 @@ export function Composer(props: Props) {
             onSubmit={(e) => {
               // A form in a portal, such as the Speech server's setup, bubbles its submit here too.
               if (e.target !== e.currentTarget) return;
-              if (canSubmit && !clearing && !dictation.busy && !recall.recallRef.current) return retireDictation();
+              if (!props.operationRetryActive && canSubmit && !clearing && !dictation.busy && !recall.recallRef.current)
+                return retireDictation();
               e.preventDefault();
               submitComposer();
             }}
@@ -673,6 +738,7 @@ export function Composer(props: Props) {
                     return;
                   }
                   if (e.nativeEvent.isTrusted) markEdited();
+                  compositionRevisionRef.current += 1;
                   cancelPendingSend();
                   // defaultPrevented makes the primitive skip its controlled-value flush during dictation.
                   if (dictationGuard.shouldSuppressUpstream(e.currentTarget.value)) e.preventDefault();
@@ -1107,11 +1173,11 @@ function usePrimerPrefill(primerPrefill: Props["primerPrefill"], loadText: (text
   // Mirrored into refs so the effect keys on the id alone.
   const primerIdRef = useRef(primerId);
   const primerTextRef = useRef(primerText);
-  useEffect(() => {
+  useLayoutEffect(() => {
     primerIdRef.current = primerId;
     primerTextRef.current = primerText;
   }, [primerId, primerText]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!primerIdRef.current || primerTextRef.current == null) return;
     loadText(primerTextRef.current);
   }, [loadText, primerId]);
@@ -1134,19 +1200,21 @@ function useInitialFocus(isMobile: boolean, taRef: React.RefObject<HTMLTextAreaE
   }, [isMobile, taRef]);
 }
 
-/** Send text and staged attachments through the queue, then clear the composer.
- *  The persisted draft clears synchronously so a racing remount cannot restore it. */
-function sendFromTextarea(
+/** Explicit Retry clears its submitted composition only if admission succeeds before any revision. */
+async function sendFromTextarea(
   taRef: React.RefObject<HTMLTextAreaElement | null>,
   client: ComposerClient,
   enqueuePrompt: Props["enqueuePrompt"],
   sessionId: string,
   attachments: PromptAttachmentInput[],
   clearAttachments: () => void,
-): void {
+  preserveUntilAccepted: boolean,
+  ownsComposition: () => boolean,
+): Promise<void> {
   const text = client.getState().text.trim();
   if (!text && attachments.length === 0) return;
-  void enqueuePrompt(text, attachments.length > 0 ? attachments : undefined);
+  const admission = enqueuePrompt(text, attachments.length > 0 ? attachments : undefined);
+  if (preserveUntilAccepted && ((await admission) !== "consumed" || !ownsComposition())) return;
   client.setText("");
   clearSentDraft(sessionId);
   clearAttachments();

@@ -11,6 +11,7 @@ import {
   type AcpEvent,
   type AcpState,
   type RateLimitInfo,
+  type SessionRecovery,
 } from "../../src/lib/acpTypes";
 import { currentControlSnapshot } from "./acpControlSnapshot";
 import { profileFor } from "../../src/lib/__tests__/agentProfileFixtures";
@@ -51,6 +52,7 @@ export interface AcpSessionMockOptions {
   reducedState?: Record<string, unknown>;
   /** The Session's Agent. Defaults to the neutral `fake-agent`; pass "claude" for a spec that asserts Claude's own behavior. */
   agent?: string;
+  recovery?: SessionRecovery | null;
   /** This fixture's current native receipt, independent of historical events/SIDs. */
   nativeAvailable?: boolean;
   nativeUnavailability?: AcpConnectionUnavailability | null;
@@ -205,6 +207,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       opts.reducedState?.rate_limit_park === "armed" || opts.reducedState?.rate_limit_park === "exhausted"
         ? opts.reducedState.rate_limit_park
         : "none",
+    recovery: opts.recovery,
   };
   const sendNativeSnapshot = (atSeq = seq, patch: Record<string, unknown> = {}) => {
     const snapshot = currentControlSnapshot(controlState, nativeReceipt, atSeq);

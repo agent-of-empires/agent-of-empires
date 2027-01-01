@@ -7,7 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { useCancelEscalation } from "../components/acp/useCancelEscalation";
 import { BackgroundAgentsPanel } from "../components/acp/BackgroundAgentsPanel";
 import { StopSession } from "../components/acp/subagents/StopSession";
-import { emptyAcpState, nativeInputAvailable, type SubagentRecord, type PromptAttachmentInput } from "../lib/acpTypes";
+import {
+  emptyAcpState,
+  nativeInputAvailable,
+  type SessionRecovery,
+  type SubagentRecord,
+  type PromptAttachmentInput,
+} from "../lib/acpTypes";
 import {
   PENDING_DONE_KEY_PREFIX,
   PENDING_KEY_PREFIX,
@@ -97,6 +103,127 @@ async function openSession(...args: HookArgs) {
 }
 
 const posts = (fragment: string) => calls.filter((c) => c.method === "POST" && c.url.includes(fragment));
+
+it("never wakes or queues an explicit recovery retry after refusal, lost Native input, or changed selection", async () => {
+  calls = installAcpFakes(({ method, url }) =>
+    method === "POST" && url.endsWith("/acp/prompt")
+      ? new Response("worker_not_ready: existing Agent unavailable", { status: 503 })
+      : undefined,
+  );
+  const { result, unmount } = await openSession("retry-existing", "running", null, "2099-01-01T00:00:00Z");
+  const projection: SessionRecovery = {
+    reason: "operation_failed",
+    diagnostic: "Provider rejected the operation.",
+    evidence: null,
+    runtime: "acp_transport_ready",
+    work_in_progress: false,
+    uncertainty: null,
+    guidance: "Use explicit input without revival.",
+    actions: { attach: true, retry_operation: true, restart_same: false, stop: true, fresh: false },
+    expected: "durable-selection",
+    observe_expected: "runner-a",
+  };
+  const receipt = (recovery: SessionRecovery, ready = true) => {
+    const snapshot = currentControlSnapshot(result.current.state, { ready, wakeEligible: !ready });
+    lastSocket().message({ ...snapshot, state: { ...snapshot.state, recovery } });
+  };
+  receipt(projection);
+  await flushAsync();
+  await act(async () =>
+    expect(await result.current.retryOperation("explicit new input", undefined, "runner-a")).toBe(false),
+  );
+  expect(posts("/acp/prompt")).toHaveLength(1);
+  expect(posts("/queue")).toEqual([]);
+  expect(calls.filter((call) => call.method === "PATCH" && call.url.endsWith("/snooze"))).toEqual([]);
+  for (const [current, ready] of [
+    [{ ...projection, observe_expected: "runner-b" }, true],
+    [{ ...projection, observe_expected: null }, true],
+    [{ ...projection, work_in_progress: true, actions: { ...projection.actions, retry_operation: false } }, true],
+    [projection, false],
+  ] as const) {
+    receipt(current, ready);
+    await flushAsync();
+    await act(async () =>
+      expect(await result.current.retryOperation("must not dispatch", undefined, "runner-a")).toBe(false),
+    );
+  }
+  expect(posts("/acp/prompt")).toHaveLength(1);
+  expect(posts("/queue")).toEqual([]);
+  expect(calls.filter((call) => call.method === "PATCH" && call.url.endsWith("/snooze"))).toEqual([]);
+  unmount();
+});
+
+it("keeps explicit recovery retry single-flight until acceptance, then rechecks each later selection", async () => {
+  const heldResponse = Promise.withResolvers<Response>();
+  const requestStarted = Promise.withResolvers<void>();
+  let holdResponse = true;
+  calls = installAcpFakes(({ method, url }) => {
+    if (method !== "POST" || !url.endsWith("/acp/prompt")) return undefined;
+    requestStarted.resolve();
+    return holdResponse ? heldResponse.promise : json({ disposition: "sent" }, 202);
+  });
+  const { result, unmount } = await openSession("retry-single-flight");
+  const projection: SessionRecovery = {
+    reason: "operation_failed",
+    diagnostic: "Provider rejected the operation.",
+    evidence: null,
+    runtime: "acp_transport_ready",
+    work_in_progress: false,
+    uncertainty: null,
+    guidance: "Use explicit input without revival.",
+    actions: { attach: true, retry_operation: true, restart_same: false, stop: true, fresh: false },
+    expected: "durable-selection",
+    observe_expected: "runner-a",
+  };
+  const receipt = (observe_expected: string) => {
+    const snapshot = currentControlSnapshot(result.current.state, { ready: true });
+    lastSocket().message({ ...snapshot, state: { ...snapshot.state, recovery: { ...projection, observe_expected } } });
+  };
+  receipt("runner-a");
+  await flushAsync();
+  const retry = result.current.retryOperation;
+  let first!: Promise<boolean>;
+  let duplicate!: Promise<boolean>;
+  act(() => {
+    first = retry("explicit input", undefined, "runner-a");
+    duplicate = retry("explicit input", undefined, "runner-a");
+  });
+  await act(async () => {
+    await requestStarted.promise;
+    expect(await duplicate).toBe(false);
+  });
+  expect(posts("/acp/prompt")).toHaveLength(1);
+  expect(JSON.parse(posts("/acp/prompt")[0]!.body!)).toMatchObject({
+    text: "explicit input",
+    prompt_id: expect.any(String),
+    no_revive: true,
+    recovery_expected: "runner-a",
+  });
+
+  receipt("runner-b");
+  await act(async () => {
+    holdResponse = false;
+    heldResponse.resolve(json({ disposition: "sent" }, 202));
+    expect(await first).toBe(true);
+  });
+  await act(async () => {
+    expect(await retry("stale input", undefined, "runner-a")).toBe(false);
+  });
+  expect(posts("/acp/prompt")).toHaveLength(1);
+  expect(posts("/queue")).toEqual([]);
+  expect(calls.filter((call) => call.method === "PATCH" && call.url.endsWith("/snooze"))).toEqual([]);
+
+  await act(async () => {
+    expect(await result.current.retryOperation("later explicit input", undefined, "runner-b")).toBe(true);
+  });
+  expect(posts("/acp/prompt")).toHaveLength(2);
+  expect(JSON.parse(posts("/acp/prompt")[1]!.body!)).toMatchObject({
+    text: "later explicit input",
+    no_revive: true,
+    recovery_expected: "runner-b",
+  });
+  unmount();
+});
 
 describe("durable Stop during startup Retry", () => {
   it("retires the owning session's Retry only after a non-stopped row was seen", () => {

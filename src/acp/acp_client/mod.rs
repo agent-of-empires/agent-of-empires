@@ -55,6 +55,7 @@ pub use commands::{InitialPromptCancellation, PreparedInitialPrompt};
 pub use connection::CANCEL_ESCALATION_GRACE;
 pub use control::ControlLoss;
 pub use delete::DeleteSessionOutcome;
+pub(crate) use errors::public_diagnostic;
 pub use errors::{is_authentication_failure, AcpError, IncompatibleAgentError};
 pub use list::probe_option_catalog;
 pub use list::{list_native_sessions, ListSessionsError};
@@ -140,6 +141,12 @@ impl Drop for ShutdownTask<'_> {
     }
 }
 
+struct SandboxSave {
+    conversation_id: String,
+    activity_seq: u64,
+    used: bool,
+}
+
 pub struct AcpClient {
     pub session_id: AcpSessionId,
     /// Taken by the supervisor's drain task so polling events never holds the
@@ -163,6 +170,7 @@ pub struct AcpClient {
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
+    sandbox_save: Arc<std::sync::Mutex<Option<SandboxSave>>>,
     turns: Arc<TurnTracker>,
     claims: Arc<aoe_ingress::Claims>,
     /// Prompts accepted before the session exists.
@@ -396,6 +404,11 @@ impl SessionResources {
     }
 }
 
+/// The next runner launch is treated as sandboxed here and records no store.
+#[cfg(any(test, debug_assertions))]
+pub static TEST_LAUNCH_SANDBOX: std::sync::Mutex<Option<(SessionSandbox, SandboxPathMap)>> =
+    std::sync::Mutex::new(None);
+
 #[cfg(any(test, debug_assertions))]
 pub static OWNED_REGISTRATION_GATE: std::sync::Mutex<
     Option<(
@@ -615,6 +628,7 @@ impl Launch {
             _prime_runtime: None,
             control_loss: None,
             reattach: None,
+            sandbox_save: Arc::default(),
             turns: self.state.turns.clone(),
             claims: self.state.claims.clone(),
             pre_assignment,
@@ -859,6 +873,7 @@ impl AcpClient {
             _prime_runtime: None,
             control_loss: None,
             reattach: None,
+            sandbox_save: Arc::default(),
             turns: Arc::default(),
             claims: Arc::default(),
             pre_assignment: Arc::new(PreAssignment::new(true)),
@@ -1312,6 +1327,11 @@ impl AcpClient {
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
             #[cfg(any(test, debug_assertions))]
+            let (sandbox, native_store) = match TEST_LAUNCH_SANDBOX.lock().unwrap().take() {
+                Some(test_sandbox) => (Some(test_sandbox), None),
+                None => (sandbox, native_store),
+            };
+            #[cfg(any(test, debug_assertions))]
             let gate = { OWNED_REGISTRATION_GATE.lock().unwrap().take() };
             #[cfg(any(test, debug_assertions))]
             if let Some((entered, release)) = gate {
@@ -1673,19 +1693,101 @@ impl AcpClient {
             .map_or(true, |pending| !pending.is_empty())
     }
 
-    pub(crate) fn has_native_save_evidence(&self) -> bool {
-        use crate::session::capture::store;
-        let Some(projection) = self.establishment_projection() else {
-            return false;
-        };
-        let Some(receipt) = projection.receipt_snapshot().filter(|receipt| {
+    fn applied_receipt(
+        &self,
+    ) -> Option<Arc<crate::acp::establishment::NativeEstablishmentReceipt>> {
+        let projection = self.establishment_projection()?;
+        projection.receipt_snapshot().filter(|receipt| {
             receipt.owner.birth_fingerprint.is_some()
                 && Some(receipt.owner) == self.connected_runner
                 && projection.applied().is_some_and(|applied| {
                     applied.attempt_id == receipt.attempt.id
                         && applied.choice.acp_session_id.as_deref() == receipt.session_id()
                 })
-        }) else {
+        })
+    }
+
+    /// Host evidence, or the sandbox's answer for this conversation and activity.
+    pub(crate) fn has_idle_save_evidence(&self, activity_seq: u64) -> bool {
+        self.has_native_save_evidence()
+            || self
+                .sandbox_save
+                .lock()
+                .expect("sandbox save lock")
+                .as_ref()
+                .is_some_and(|save| self.sandbox_save_matches(save, activity_seq))
+    }
+
+    /// Starts a stop attempt. A sandbox's answer serves one attempt, because the transcript can
+    /// change before the next.
+    pub(crate) fn begin_idle_stop(&self, activity_seq: u64) -> bool {
+        if self.has_native_save_evidence() {
+            return true;
+        }
+        let mut answer = self.sandbox_save.lock().expect("sandbox save lock");
+        answer
+            .as_mut()
+            .filter(|save| !save.used && self.sandbox_save_matches(save, activity_seq))
+            .map(|save| save.used = true)
+            .is_some()
+    }
+
+    fn sandbox_save_matches(&self, save: &SandboxSave, activity_seq: u64) -> bool {
+        save.activity_seq == activity_seq
+            && self
+                .applied_receipt()
+                .is_some_and(|receipt| receipt.session_id() == Some(&save.conversation_id))
+    }
+
+    /// A running check holds its own handle on the answer.
+    pub fn sandbox_check_running(&self) -> bool {
+        Arc::strong_count(&self.sandbox_save) > 1
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_note_sandbox_save(&self, conversation_id: &str, activity_seq: u64) {
+        *self.sandbox_save.lock().unwrap() = Some(SandboxSave {
+            conversation_id: conversation_id.into(),
+            activity_seq,
+            used: false,
+        });
+    }
+
+    pub(crate) fn check_sandbox_save(&self, activity_seq: u64, reply_id: Option<&str>) {
+        if self.sandbox_check_running() {
+            return;
+        }
+        let Some(reply_id) = reply_id.map(str::to_owned) else {
+            return;
+        };
+        let Some(spec) = self.reattach.as_ref() else {
+            return;
+        };
+        let Some((sandbox, _)) = spec.sandbox.clone() else {
+            return;
+        };
+        let Some(id) = self
+            .applied_receipt()
+            .and_then(|receipt| receipt.session_id().map(str::to_owned))
+        else {
+            return;
+        };
+        let agent_key = spec.agent_key.clone();
+        let saved = Arc::clone(&self.sandbox_save);
+        tokio::task::spawn_blocking(move || {
+            if sandbox.has_saved(&agent_key, &id, &reply_id) {
+                *saved.lock().expect("sandbox save lock") = Some(SandboxSave {
+                    conversation_id: id,
+                    activity_seq,
+                    used: false,
+                });
+            }
+        });
+    }
+
+    pub(crate) fn has_native_save_evidence(&self) -> bool {
+        use crate::session::capture::store;
+        let Some(receipt) = self.applied_receipt() else {
             return false;
         };
         let saved = || -> Option<bool> {

@@ -11,9 +11,10 @@ interface Props {
   exitedText: string;
   onRetry: () => void;
   onRestart?: () => Promise<unknown> | void;
+  observeAllowed?: boolean;
 }
 
-export function TerminalConnectionBanners({ banner, exitedText, onRetry, onRestart }: Props) {
+export function TerminalConnectionBanners({ banner, exitedText, onRetry, onRestart, observeAllowed = true }: Props) {
   const [restarting, setRestarting] = useState(false);
   const restart = () => {
     const pending = onRestart?.();
@@ -52,7 +53,7 @@ export function TerminalConnectionBanners({ banner, exitedText, onRetry, onResta
     return (
       <div className="bg-status-error/10 border-b border-status-error/30 px-4 py-1.5 flex items-center gap-2 shrink-0">
         <span className="text-xs md:text-meta text-status-error">Connection lost</span>
-        <button type="button" onClick={onRetry} className={BUTTON_INLINE}>
+        <button type="button" onClick={onRetry} disabled={!observeAllowed} className={BUTTON_INLINE}>
           Retry
         </button>
       </div>

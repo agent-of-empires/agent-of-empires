@@ -2,6 +2,96 @@
   "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
+      "id": "session.shared-recovery-diagnostics",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/components/acp/__tests__/SessionRecovery.test.tsx",
+        "src/components/acp/__tests__/SessionBanners.test.tsx",
+        "src/components/acp/Composer.test.tsx",
+        "src/hooks/useAcpSession.test.ts",
+        "src/components/__tests__/LiveTerminalView.recover.test.tsx",
+        "src/components/__tests__/LiveTerminalView.restart.test.tsx",
+        "src/lib/acpTypes.reducer.test.ts",
+        "src/hooks/acpSession/stateCache.test.ts",
+        "src/hooks/useSessions.test.ts",
+        "src/lib/api.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/SessionBanners.tsx",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/hooks/useAcpSession.ts",
+        "web/src/components/acp/RecoveryActionRow.tsx",
+        "web/src/components/LiveTerminalView.tsx",
+        "web/src/components/TerminalConnectionBanners.tsx",
+        "web/src/components/TerminalComposeSheet.tsx",
+        "web/src/components/TerminalView.tsx",
+        "web/src/components/TerminalSessionStack.tsx",
+        "web/src/components/MobileMainPane.tsx",
+        "web/src/hooks/useSessions.ts",
+        "web/src/lib/acpTypes.ts",
+        "web/src/lib/types.ts",
+        "web/src/lib/api.ts"
+      ],
+      "notes": "#5055: server-owned provider failure, authentication intervention, ongoing Agent retry/work, unknown runtime liveness, confirmed process exit, and unattested/undeclared wrapper cases retain safe diagnostic, operation/blocking scope, current observation, uncertainty and guidance. Channel readiness never proves OS liveness. Actions require current server admission; cache/reopen, missing projection, disconnect, partial status pushes and namespace changes revoke permissions without erasing diagnostics. Same/Fresh relay exact opaque selection, Stop uses its existing endpoint, Fresh requires confirmation and never promises wrapper-native history. Explicit retry opens blank composition without loading or replaying a stored prompt. Terminal Attach opens only a read-only stream with exact conversation and pane witnesses; changing the pane witness disconnects it without ensure, input or resize. Real WebSocket/tmux regressions cover missing/stale witnesses, retained Error output, forbidden writes and generation revocation. Exited sockets do not disable server-authorized Same; agent recovery never changes paired/tool terminals. Original request custody and C native input remain independent."
+    },
+    {
+      "id": "session.shared-recovery-composition",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": [
+        "tests/acp-structured-view.spec.ts",
+        "src/components/acp/__tests__/OperationRetry.test.tsx",
+        "src/components/acp/__tests__/AcpRuntime.test.tsx",
+        "src/hooks/useAcpSession.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/AcpRuntime.tsx",
+        "web/src/components/acp/useComposerHooks.ts",
+        "web/src/App.tsx"
+      ],
+      "notes": "#5055: explicit Retry synchronously blanks text, exits queue recall without server queue writes, and fences both stored attachment hydration and already-running file reads. Deliberate new files work normally. Held admission and Native-unavailable refusal retain the new unsent composition. Lost retry permission never turns that draft into an ordinary wakeable send; explicit Cancel retry discards it without sending and frees normal composition. Existing native no_revive admission, Original custody and ordinary draft/unmount behavior remain covered. Browser composition never performs implicit ensure, spawn, Same, Fresh or old-prompt replay."
+    },
+    {
+      "id": "session.shared-recovery-live",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/agent-status.spec.ts"],
+      "components": ["web/src/components/acp/SessionBanners.tsx", "web/src/components/acp/StructuredView.tsx"],
+      "notes": "#5055: isolated real server/Native RPC stories induce provider and auth failures, reopen the browser, observe the retained transcript, then send new explicit input. They assert safe visible diagnostic, operation scope, channel-not-process observation, conservative retry refusal without affirmative retryability, exact session/native identity and no implicit Fresh, ensure, spawn or blocked-prompt replay. Active work, unknown liveness, confirmed exit and wrapper admission permutations also have component coverage in session.shared-recovery-diagnostics; full controlled Native/browser proof belongs to integration."
+    },
+    {
+      "id": "acp.operation-error-evidence",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/lib/acpTypes.reducer.test.ts",
+        "src/hooks/acpSession/reducer.test.ts",
+        "src/hooks/acpSession/stateCache.test.ts",
+        "src/hooks/useAcpSession.test.ts",
+        "src/components/acp/__tests__/SessionBanners.test.tsx",
+        "src/components/acp/ApprovalCard.test.tsx",
+        "src/components/acp/AskUserQuestionCard.test.tsx",
+        "src/components/acp/SessionConfigControls.test.tsx"
+      ],
+      "components": [
+        "web/src/lib/acpTypes.ts",
+        "web/src/hooks/acpSession/reducer.ts",
+        "web/src/hooks/acpSession/stateCache.ts",
+        "web/src/hooks/acpSession/useAcpConnection.ts",
+        "web/src/hooks/useAcpSession.ts",
+        "web/src/components/acp/SessionBanners.tsx",
+        "web/src/components/acp/ApprovalCard.tsx",
+        "web/src/components/acp/AskUserQuestionCard.tsx",
+        "web/src/components/acp/OptionPreview.tsx",
+        "web/src/lib/types.ts",
+        "web/src/components/acp/SystemNotices.tsx"
+      ],
+      "notes": "Request-local prompt failure preserves the canonical diagnostic without a startup failure or stopped-worker claim. Typed and legacy missing/null failures survive retained-card resolution and A-to-transient-B-to-resolution compound failures. Hook/card consumers cover HTTP and network rejection, enabled retry of the same nonce, and success or named-404 resolution revealing the canonical banner; destructive approval retries require a fresh full hold. HTTP errors are not relabelled as network failures. Matching request errors clear independently and reveal the canonical banner; transient errors are not persisted. Reattach and optimistic retry retain diagnostics; accepted prompts and intentional clear/switch retire them. Session responses forward optional terminal evidence without a new retry policy. Current wrapper receipts, including same-seq refresh and seq zero, are distinct from raw history/socket/cache authority. Cache reopen and disconnect revoke native authority without erasing diagnostics; generic Unknown/refused/lost owners cannot queue or wake, while explicit current governed wake eligibility remains separate from native config/actionability. Header-before-catch-up regressions retain configuration results, usage baselines, capability/park state, diagnostics and client-only history without replacing current controls. Safe queue listing preserves unconfirmed cached intent; migration waits for current native or explicit governed eligibility, including an eligibility change after refusal. A runner-record management refusal preserves retained turn/tool/callback history and raw replay turn context while native controls remain unavailable; actual native loss still retires impossible controls."
+    },
+    {
       "id": "acp.current-native-authority",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -79,33 +169,6 @@
         "web/src/components/acp/StructuredView.tsx"
       ],
       "notes": "Which surface a Client draws is this device's choice, not the Session's runtime: the dashboard reads the Session's surface document and keeps the choice in this browser's storage as a default for every Session, defaulting to the runtime's own surface. The resolver tests pin each fallback: a pending or failed read draws the runtime's own surface rather than a preference nothing has confirmed, except where this device already drew that Session, whose drawn surface stands while a re-read is in flight. A pane is remembered for the stack's keep-alive only once a document has answered. The hook test fails the first read and watches the panel hold the terminal, then asks again and draws cards; it re-reads when the Session's agent changes, when a plugin is installed, and when the registry revision changes without new UI entries, but not when a poll changes only the Session's status. A failed re-read keeps the document already drawn instead of swapping the cards for a terminal, a document whose runtime disagrees with the Session row is discarded until the row catches up, it asks again when the connection returns, drops the drawn surface when the Session changes runtime, and follows another tab's choice through storage. The keyboard rule is a pure function too: selecting a Session raises a phone's keyboard for a terminal or a worker's cards with their composer, not for a pane's plugin-fed cards, which carry no composer and would otherwise leave keys waiting for a terminal this device is not drawing. The surface a selection predicts is a third pure function, and it is the one the tap has to spend its gesture on: a Session this device has not read draws the surface its runtime serves, or the cards this device already drew for it, because a pane's cards need a feed no preference can stand in for. The same predicate covers the sidebar row and the workspace row, which select through the same helper. The command palette's two labels name the device default rather than the open Session. A pane runtime's structured surface draws only where its plugin feeds a transcript; the feed-only spec asserts that panel's own empty copy, the absence of the worker's not-running panel and of the composer, and that the transcript is where the palette hands focus back; the palette spec pins that handoff against a retained view, whose stack wrapper is `inert`, so focus lands on the surface on screen rather than an earlier Session's. The stack's candidate rule is a pure function, tested for workers, for panes this device drew as cards, and for panes it did not. The mocked mobile keyboard spec exercises a phone selecting card-mode panes through the production request path: a stale pane tap holds its read pending and keeps the keyboard proxy focused through a terminal answer."
-    },
-    {
-      "id": "acp.operation-error-evidence",
-      "kind": "vitest",
-      "risk": "high",
-      "specs": [
-        "src/lib/acpTypes.reducer.test.ts",
-        "src/hooks/acpSession/reducer.test.ts",
-        "src/hooks/acpSession/stateCache.test.ts",
-        "src/hooks/useAcpSession.test.ts",
-        "src/components/acp/__tests__/SessionBanners.test.tsx",
-        "src/components/acp/ApprovalCard.test.tsx",
-        "src/components/acp/AskUserQuestionCard.test.tsx"
-      ],
-      "components": [
-        "web/src/lib/acpTypes.ts",
-        "web/src/hooks/acpSession/reducer.ts",
-        "web/src/hooks/acpSession/stateCache.ts",
-        "web/src/hooks/useAcpSession.ts",
-        "web/src/components/acp/SessionBanners.tsx",
-        "web/src/components/acp/ApprovalCard.tsx",
-        "web/src/components/acp/AskUserQuestionCard.tsx",
-        "web/src/components/acp/OptionPreview.tsx",
-        "web/src/lib/types.ts",
-        "web/src/components/acp/SystemNotices.tsx"
-      ],
-      "notes": "Request-local prompt failure preserves the canonical diagnostic without a startup failure or stopped-worker claim. Typed and legacy missing/null failures survive retained-card resolution and A-to-transient-B-to-resolution compound failures. Hook/card consumers cover HTTP and network rejection, enabled retry of the same nonce, and success or named-404 resolution revealing the canonical banner; destructive approval retries require a fresh full hold. HTTP errors are not relabelled as network failures. Matching request errors clear independently and reveal the canonical banner; transient errors are not persisted. Reattach and optimistic retry retain diagnostics; accepted prompts and intentional clear/switch retire them. Raw replay through transport loss and reassignment does not reopen a failed turn. Session responses forward optional terminal evidence without a new retry policy."
     },
     {
       "id": "acp.operation-error-native-continuity",
@@ -6938,6 +7001,7 @@
       "risk": "medium",
       "specs": ["tests/acp-sign-in-steps.spec.ts"],
       "components": [
+        "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/ComposerControls.tsx",
         "web/src/components/acp/SignInPopover.tsx",
         "web/src/components/acp/signInSteps.ts",
