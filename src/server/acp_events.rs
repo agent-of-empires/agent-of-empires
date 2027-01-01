@@ -5163,7 +5163,8 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        let temp = tempfile::tempdir().expect("tempdir");
+        // The real ownership probe needs a short control socket path even with a long TMPDIR.
+        let temp = tempfile::tempdir_in("/tmp").expect("tempdir");
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
         let deadline = Duration::from_secs(10);
         let mut inst = stopped_structured_instance();
