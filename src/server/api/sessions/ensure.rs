@@ -654,6 +654,9 @@ fn agent_pane_in<T>(
         return Ok(None);
     };
     if !instance.pane_is_ready(&pane, trust_hook_status)? {
+        if instance.sandbox_startup_screen_idle(&pane)? == Some(false) {
+            return Err(crate::session::LaunchIndeterminateCause::StabilizationExpired.into());
+        }
         return Ok(None);
     }
     let agent_process_confirmed = !instance.expects_shell()

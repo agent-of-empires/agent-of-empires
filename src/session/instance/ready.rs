@@ -219,6 +219,19 @@ impl Instance {
         Ok(true)
     }
 
+    /// A sandboxed launch that has not produced its manifest idle screen is not
+    /// ready yet. `None` when this row is not a sandboxed launch still settling.
+    pub fn sandbox_startup_screen_idle(
+        &self,
+        pane: &crate::tmux::PaneMetadata,
+    ) -> Result<Option<bool>> {
+        if !self.is_sandboxed() || self.status != Status::Starting {
+            return Ok(None);
+        }
+        let session = self.tmux_session()?;
+        Ok(self.screen_reads_idle(&session, &pane.pane_id))
+    }
+
     fn pane_is_ready_before(
         &self,
         pane: &crate::tmux::PaneMetadata,
@@ -226,6 +239,9 @@ impl Instance {
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<bool> {
         if !self.pane_is_live(pane)? {
+            return Ok(false);
+        }
+        if self.sandbox_startup_screen_idle(pane)? == Some(false) {
             return Ok(false);
         }
         if self.expects_shell() || !self.launches_agent_for_terminal_pane() {
@@ -441,6 +457,112 @@ mod tests {
         );
         assert_eq!(instance.status, Status::Running);
         assert_eq!(instance.last_start_time, None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sandboxed_startup_retry_waits_for_idle_evidence_without_relaunch() {
+        crate::tmux::test_helpers::require_tmux!();
+        let Ok(python) = which::which("python3") else {
+            crate::test_require::skip_or_fail("python3 not available");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let mut instance = Instance::new("sandbox-ready-retry", root.path().to_str().unwrap());
+        instance.tool = "claude".into();
+        instance.command = "claude".into();
+        instance.source_profile = "sandbox-ready-retry".into();
+        instance.status = Status::Starting;
+        instance.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "alpine".to_string(),
+            container_name: "sandbox-ready-retry".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        let script = root.path().join("ready_probe.py");
+        let trigger = root.path().join("idle-evidence");
+        std::fs::write(
+            &script,
+            "import pathlib, sys, time\nsys.stdout.write('working\\n'); sys.stdout.flush()\ntrigger = pathlib.Path(sys.argv[1])\nwhile not trigger.exists(): time.sleep(0.02)\nsys.stdout.write('────────\\n❯ \\n────────\\n'); sys.stdout.flush()\ntime.sleep(60)\n",
+        )
+        .unwrap();
+        let name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        let launch = format!(
+            "{} {} {}",
+            crate::session::environment::shell_escape_script_word(&python.to_string_lossy()),
+            crate::session::environment::shell_escape_script_word(&script.to_string_lossy()),
+            crate::session::environment::shell_escape_script_word(&trigger.to_string_lossy())
+        );
+        assert!(crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", &name, &launch])
+            .status()
+            .unwrap()
+            .success());
+        let pane_id = crate::tmux::test_helpers::only_pane_id(&name);
+        crate::tmux::test_helpers::wait_for_pane_command(&pane_id, "python3");
+        let pid = crate::tmux::test_helpers::pane_field(&pane_id, "#{pane_pid}")
+            .parse::<u32>()
+            .unwrap();
+        let birth = crate::process::process_birth_identity(pid)
+            .unwrap()
+            .unwrap();
+        let conversation = instance.conversation_state();
+        let generation = instance.lifecycle_generation;
+        assert_eq!(
+            instance.ensure_pane_ready().unwrap(),
+            EnsureReadyOutcome::Indeterminate {
+                cause: LaunchIndeterminateCause::StabilizationExpired,
+            }
+        );
+        assert_eq!(crate::tmux::test_helpers::only_pane_id(&name), pane_id);
+        assert_eq!(
+            crate::tmux::test_helpers::pane_field(&pane_id, "#{pane_pid}")
+                .parse::<u32>()
+                .unwrap(),
+            pid
+        );
+        assert_eq!(instance.conversation_state(), conversation);
+        assert_eq!(instance.lifecycle_generation, generation);
+        assert_eq!(
+            crate::process::process_birth_identity(pid).unwrap(),
+            Some(birth)
+        );
+        std::fs::write(&trigger, b"go").unwrap();
+        let session = crate::tmux::Session::from_name(&name);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while instance.screen_reads_idle(&session, &pane_id) != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "idle screen never arrived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            instance.ensure_pane_ready().unwrap(),
+            EnsureReadyOutcome::AlreadyAlive
+        );
+        assert_eq!(crate::tmux::test_helpers::only_pane_id(&name), pane_id);
+        assert_eq!(
+            crate::tmux::test_helpers::pane_field(&pane_id, "#{pane_pid}")
+                .parse::<u32>()
+                .unwrap(),
+            pid
+        );
+        assert_eq!(instance.conversation_state(), conversation);
+        assert_eq!(instance.lifecycle_generation, generation);
+        assert_eq!(
+            crate::process::process_birth_identity(pid).unwrap(),
+            Some(birth)
+        );
     }
 
     #[test]
