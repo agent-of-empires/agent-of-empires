@@ -9,6 +9,7 @@ use crate::acp::protocol::{
 };
 use crate::acp::state::StartupCause;
 use crate::server::api::{find_instance, instance_exists};
+use crate::session::initial_launch;
 use crate::session::{
     Held, Instance, ManagedResumeCause, ManagedResumeRefused, ResumeAttemptPolicy, ResumeIntent,
     SessionStore, Status, TerminalContextResume, Unserved, View,
@@ -108,7 +109,7 @@ fn structured_seed_for(
     } else {
         selected_session_id.or(instance.agent_session_id.as_deref())
     };
-    let registry = crate::acp::AgentRegistry::with_defaults();
+    let registry = crate::acp::AgentRegistry::with_snapshot(&instance.launch_plugins());
     let identity = instance.execution_identity_name(&registry, agent_name);
     let cli_resumable =
         crate::agents::acp_transcript_cli_resumable(&registry, &identity, agent_name);
@@ -281,6 +282,7 @@ async fn commit_structured_view(
     let inst_for_transition = instance.clone();
     let profile = instance.source_profile.clone();
     let commit_state = state.clone();
+    let epoch = state.runtime.epoch().to_owned();
     let binding_for_transition = selected_binding.cloned();
     let agent_for_transition = agent_name.to_owned();
     let (inst_for_transition, agent_for_transition, kind) = tokio::task::spawn_blocking(move || {
@@ -366,6 +368,7 @@ async fn commit_structured_view(
         );
         // Again under the lock, before the terminal stops: the setting may have turned on since.
         crate::session::config::enforce_sandbox(current.is_sandboxed())?;
+        initial_launch::check(&current.id, current.lifecycle_generation, Some(&epoch))?;
         if let Err(e) = inst_for_transition.kill_locked() {
             tracing::warn!(target: "acp.switch", session = %inst_for_transition.id, "kill tmux failed: {e}");
         }
@@ -378,7 +381,7 @@ async fn commit_structured_view(
         // The verified Terminal source no longer owns an ACP reload. Clear
         // the hint before committing the new Structured selection.
         crate::acp::mcp_stamp::McpStamp::release_reload(&inst_for_transition.id);
-        (&storage as &dyn crate::session::SessionStore).update(|all, _groups| {
+        let committed = (&storage as &dyn crate::session::SessionStore).update(|all, _groups| {
             let Some(slot) = all
                 .iter_mut()
                 .find(|candidate| candidate.id == inst_for_transition.id)
@@ -415,7 +418,12 @@ async fn commit_structured_view(
             let mut committed = slot.clone();
             committed.source_profile.clone_from(&profile);
             Ok((committed, seed.import_terminal))
+        })?;
+        // A failed or unconfirmed row commit must not advance the approval.
+        initial_launch::with_resume(&current.id, current.lifecycle_generation, || {
+            Ok((committed, generation))
         })
+        .map_err(|error| error.context(crate::session::SessionCommitApplied))
     })
     .await;
     let id = instance.id.clone();
@@ -441,6 +449,12 @@ async fn commit_structured_view(
                     "enable refused",
                     &(*refusal).into(),
                 ));
+            }
+            if let Some(refusal) = error
+                .downcast_ref::<initial_launch::Refused>()
+                .filter(|_| !error.is::<crate::session::SessionCommitApplied>())
+            {
+                return Err(initial_launch_refusal_response(refusal));
             }
             tracing::error!(target: "acp.switch", session = %id, "terminal-to-ACP transition failed: {error:#}");
             return Err(internal_error(
@@ -572,6 +586,24 @@ async fn deferred_enable_request(
             && row.source_profile == expected.source_profile
             && row.ensure_startable().is_ok()
     })?;
+    let epoch = state.runtime.epoch().to_owned();
+    let bound = tokio::task::spawn_blocking(move || {
+        let mut instance = instance;
+        crate::server::session_spawn::bind_initial_plugins_for_launch(&mut instance, &epoch)?;
+        Ok::<_, anyhow::Error>(instance)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|result| result);
+    let instance = match bound {
+        Ok(instance) => instance,
+        Err(error) => {
+            return Some(Err(EnableFailure::Other {
+                message: error.to_string(),
+                cause: None,
+            }));
+        }
+    };
     let (native, exclusion) = match launch_store_for(state, &instance, exclusion).await {
         Ok(store) => store,
         Err(_) => {
@@ -620,6 +652,9 @@ async fn deferred_enable_request(
         namespace: Some(state.profile_namespace.clone()),
         native_scope: None,
     };
+    let initial_plugins = instance
+        .has_initial_plugins()
+        .then(|| instance.launch_plugins());
     let mut instance = match exclusion
         .prepare_native_establishment(&state.acp_supervisor, &mut admission, reservation)
         .await
@@ -632,6 +667,9 @@ async fn deferred_enable_request(
             }));
         }
     };
+    if let Some(plugins) = initial_plugins {
+        instance.bind_initial_plugins(plugins);
+    }
     let (sandbox_info, exclusion) =
         match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
             native,
@@ -677,7 +715,7 @@ async fn deferred_enable_request(
         );
     if import_terminal
         && instance.agent_session_id.as_deref().is_some_and(|sid| {
-            let registry = crate::acp::AgentRegistry::with_defaults();
+            let registry = crate::acp::AgentRegistry::with_snapshot(&instance.launch_plugins());
             let identity = instance.execution_identity_name(&registry, &agent_name);
             !enable_import_transcript_present(&instance, &identity, sid)
         })
@@ -838,17 +876,17 @@ impl Drop for TerminalHandoff {
     }
 }
 
+fn initial_launch_refusal_response(refusal: &initial_launch::Refused) -> Response {
+    let code = match refusal {
+        initial_launch::Refused::ChangedSetup => crate::daemon::ApiErrorCode::PluginsChanged,
+        initial_launch::Refused::Unreadable { .. } => crate::daemon::ApiErrorCode::StartFailed,
+    };
+    crate::server::api::text_error_with_code_header(code, refusal.to_string())
+}
+
 fn handoff_unavailable(error: &anyhow::Error) -> Response {
-    if let Some(refusal) = error.downcast_ref::<crate::session::initial_launch::Refused>() {
-        let code = match refusal {
-            crate::session::initial_launch::Refused::ChangedSetup => {
-                crate::daemon::ApiErrorCode::PluginsChanged
-            }
-            crate::session::initial_launch::Refused::Unreadable { .. } => {
-                crate::daemon::ApiErrorCode::StartFailed
-            }
-        };
-        return crate::server::api::text_error_with_code_header(code, refusal.to_string());
+    if let Some(refusal) = error.downcast_ref::<initial_launch::Refused>() {
+        return initial_launch_refusal_response(refusal);
     }
     if let Some(refusal) = error.downcast_ref::<crate::session::UnreceiptedTerminalPane>() {
         return (StatusCode::CONFLICT, refusal.to_string()).into_response();
@@ -9003,6 +9041,77 @@ mod tests {
         );
         state.runtime.work.drain().await;
         assert_eq!(*launches.lock().unwrap(), [(None, false)]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_enable_carries_only_unchanged_first_start_approval() -> anyhow::Result<()> {
+        for case in ["same setup", "reloaded registry", "previous epoch"] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let mut registry = crate::plugin::install_test_registry(Vec::new());
+            // CLI Terminal creation leaves a stopped row without an issued worker or conversation.
+            let mut row = structured_claude_row("first start", home.path().to_str().unwrap(), None);
+            row.runtime = View::Terminal;
+            row.status = Status::Stopped;
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![row.clone()],
+            );
+            let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+            let state = crate::server::test_support::build_test_app_state_with_launcher(
+                vec![row.clone()],
+                launcher,
+            );
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let epoch = if case == "previous epoch" {
+                "previous-daemon"
+            } else {
+                state.runtime.epoch()
+            };
+            let acceptance = initial_launch::Acceptance::capture(epoch);
+            initial_launch::record(&row.id, row.lifecycle_generation, &acceptance)?;
+            if case == "reloaded registry" {
+                drop(registry);
+                registry = crate::plugin::install_test_registry(Vec::new());
+            }
+
+            let response = Box::pin(acp_enable(State(state.clone()), Path(row.id.clone())))
+                .await
+                .into_response();
+            state.runtime.work.drain().await;
+            let stored = crate::session::Storage::open_unwatched("default")?
+                .load()?
+                .remove(0);
+            let same_setup = case == "same setup";
+            if same_setup {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(stored.runtime, View::Structured);
+            } else {
+                assert_eq!(response.status(), StatusCode::CONFLICT, "{case}");
+                assert_eq!(
+                    response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                    "plugins_changed"
+                );
+                assert_eq!(stored.runtime, View::Terminal);
+                assert_eq!(stored.status, Status::Stopped);
+            }
+            assert_eq!(
+                launches.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(same_setup),
+                "only unchanged setup reaches the launcher: {case}"
+            );
+            let generation = row.lifecycle_generation + u64::from(same_setup);
+            assert_eq!(stored.lifecycle_generation, generation);
+            assert_eq!(
+                initial_launch::pending(&row.id)?,
+                Some(initial_launch::Admission {
+                    generation,
+                    acceptance,
+                })
+            );
+            drop(registry);
+        }
+        Ok(())
     }
 
     #[tokio::test]

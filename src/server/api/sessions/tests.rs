@@ -2892,12 +2892,20 @@ mod restored_shell_recovery {
         }
 
         async fn with_default_command(command: &str) -> anyhow::Result<Option<Self>> {
+            Self::with_row(command, |_| {}).await
+        }
+
+        async fn with_row(
+            command: &str,
+            configure: impl FnOnce(&mut Instance),
+        ) -> anyhow::Result<Option<Self>> {
             if !crate::tmux::is_tmux_available() {
                 crate::test_require::skip_or_fail("tmux not available");
                 return Ok(None);
             }
             let home = crate::session::test_support::isolate_app_dir();
             let mut row = session_row(home.path());
+            configure(&mut row);
             let target = TmuxTestSession::from_name(crate::tmux::Session::generate_name(
                 &row.id, &row.title,
             ));
@@ -3072,6 +3080,7 @@ mod restored_shell_recovery {
             &fixture.state,
             captured.observation(),
             ResumeAttemptPolicy::Automatic,
+            None,
         )?);
         assert_eq!(pane_field(&fixture.pane, "#{session_name}"), destination);
         assert_eq!(fixture.identity(), identity);
@@ -3080,6 +3089,82 @@ mod restored_shell_recovery {
         assert_eq!(only_pane_id(&neighbor_name), neighbor_pane);
         assert!(crate::tmux::unique_agent_session_name(&fixture.row.id)?.is_none());
         assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn plain_start_reapproves_changed_setup_with_a_restored_shell_but_ensure_does_not(
+    ) -> anyhow::Result<()> {
+        use crate::session::initial_launch::{self, Acceptance};
+
+        let Some(fixture) = Fixture::with_row("", |row| {
+            row.agent_session_id = None;
+            row.agent_session_binding = None;
+            row.queued_prompts.clear();
+        })
+        .await?
+        else {
+            return Ok(());
+        };
+        let _registry = crate::plugin::ReloadRegistryOnDrop;
+        let marker = fixture.home.path().join("agent-launched");
+        let script = format!(
+            "#!/bin/sh\necho launched > {}\nexec sleep 60\n",
+            shell_words::quote(marker.to_str().context("fixture path must be UTF-8")?),
+        );
+        let _agent = crate::session::test_support::install_login_shell_path_command(
+            fixture.home.path(),
+            "omp",
+            &script,
+        );
+        let id = &fixture.row.id;
+        let epoch = fixture.state.runtime.epoch();
+        let acceptance = Acceptance::capture(epoch);
+        initial_launch::record(id, fixture.row.lifecycle_generation, &acceptance)?;
+        let approval = initial_launch::pending(id)?.expect("bound first start");
+        crate::plugin::reload_registry();
+        assert_ne!(acceptance.registry, crate::plugin::registry_identity());
+
+        let captured = fixture.observe().await?;
+        let identity = fixture.identity();
+        let before = std::fs::read(fixture.storage.sessions_path())?;
+        let destination = captured.destination();
+        let _aside = TmuxTestSession::from_name(pane_field(&fixture.pane, "#{session_id}"));
+        Box::pin(fixture.refuse_ensure("plugins_changed")).await;
+        assert_eq!(fixture.identity(), identity);
+        assert_eq!(
+            pane_field(&fixture.pane, "#{session_name}"),
+            fixture.target.name()
+        );
+        assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
+        assert_eq!(initial_launch::pending(id)?.as_ref(), Some(&approval));
+        assert!(!marker.exists());
+
+        let response = Box::pin(start_session(
+            State(fixture.state.clone()),
+            Path(id.clone()),
+            HeaderMap::new(),
+            None,
+            Ok(None),
+        ))
+        .await
+        .into_response();
+        assert_response_status(response, StatusCode::OK, "plain Start with restored shell").await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if std::fs::read_to_string(&marker).is_ok_and(|text| text == "launched\n") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("plain Start did not run the test agent")?;
+        assert_eq!(pane_field(&fixture.pane, "#{session_name}"), destination);
+        assert_eq!(fixture.identity(), identity);
+        assert!(crate::tmux::unique_agent_session_name(id)?.is_some());
+        assert!(initial_launch::pending(id)?.is_none());
         Ok(())
     }
 
@@ -3288,6 +3373,7 @@ mod restored_shell_recovery {
                     &fixture.state,
                     captured.observation(),
                     ResumeAttemptPolicy::Automatic,
+                    None,
                 )?,
                 "{command:?}"
             );
@@ -3301,6 +3387,7 @@ mod restored_shell_recovery {
                 &fixture.state,
                 captured.observation(),
                 ResumeAttemptPolicy::Automatic,
+                None,
             )?);
         }
         configured.extra_args.clear();
@@ -3312,6 +3399,7 @@ mod restored_shell_recovery {
             &fixture.state,
             captured.observation(),
             ResumeAttemptPolicy::Automatic,
+            None,
         )?);
 
         let name = fixture.target.name();

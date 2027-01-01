@@ -7018,6 +7018,7 @@ async fn prepare_agent_session_inner(
                             &worker_state,
                             pane,
                             resume_policy,
+                            initial_approval.as_ref().filter(|_| terminal_start),
                         )? {
                             // The preserved shell is never a revival or input target.
                             return Ok((None, false));
