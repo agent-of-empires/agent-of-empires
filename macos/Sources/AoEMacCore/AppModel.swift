@@ -3,15 +3,15 @@ import SwiftUI
 import AoEMacCore
 
 @MainActor
-final class AppModel: ObservableObject {
-    @Published private(set) var status: DaemonStatus = .stopped
-    @Published private(set) var version: String?
-    @Published private(set) var message: String?
-    @Published private(set) var probeError: String?
-    @Published private(set) var serviceNotice: String?
-    @Published private(set) var busy = false
-    @Published private(set) var loginItemState: LoginItemState = .notRegistered
-    @Published private(set) var binaryPath: String?
+public final class AppModel: ObservableObject {
+    @Published public private(set) var status: DaemonStatus = .stopped
+    @Published public private(set) var version: String?
+    @Published public private(set) var message: String?
+    @Published public private(set) var probeError: String?
+    @Published public private(set) var serviceNotice: String?
+    @Published public private(set) var busy = false
+    @Published public private(set) var loginItemState: LoginItemState = .notRegistered
+    @Published public private(set) var binaryPath: String?
 
     private let controller: DaemonController?
     private let loginItem: LoginItemControlling
@@ -20,7 +20,7 @@ final class AppModel: ObservableObject {
     private var didAutoStart = false
     private var refreshing = false
 
-    init(
+    public init(
         controller: DaemonController? = nil,
         loginItem: LoginItemControlling = SystemLoginItem()
     ) {
@@ -48,15 +48,15 @@ final class AppModel: ObservableObject {
         self.loginItemState = loginItem.state
     }
 
-    var binaryMissing: Bool {
+    public var binaryMissing: Bool {
         controller == nil
     }
 
-    var tailnetAvailable: Bool {
+    public var tailnetAvailable: Bool {
         Tailscale.isInstalled()
     }
 
-    func startMonitoring() {
+    public func startMonitoring() {
         monitoringWindows += 1
         guard timer == nil else { return }
         refresh()
@@ -73,14 +73,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func stopMonitoring() {
+    public func stopMonitoring() {
         monitoringWindows = max(0, monitoringWindows - 1)
         guard monitoringWindows == 0 else { return }
         timer?.invalidate()
         timer = nil
     }
 
-    func refresh() {
+    public func refresh() {
         guard let controller, !busy, !refreshing else { return }
         refreshing = true
         Task.detached(priority: .utility) { [weak self] in
@@ -109,7 +109,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func startDaemon() {
+    public func startDaemon() {
         let tailnet = tailnetAvailable
         perform { controller in
             let status = try controller.start(tailnet: tailnet)
@@ -117,14 +117,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func stopDaemon() {
+    public func stopDaemon() {
         perform { controller in
             try controller.stop()
             return (try controller.status(), try? controller.version())
         }
     }
 
-    func restartDaemon() {
+    public func restartDaemon() {
         let tailnet = tailnetAvailable
         perform { controller in
             let status = try controller.restart(tailnet: tailnet)
@@ -132,7 +132,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func setLoginItem(_ enabled: Bool) {
+    public func setLoginItem(_ enabled: Bool) {
         do {
             if enabled {
                 try loginItem.register()
@@ -147,7 +147,7 @@ final class AppModel: ObservableObject {
     }
     
     /// Refreshes the login-item state when the app becomes active.
-    func refreshLoginItemState() {
+    public func refreshLoginItemState() {
         loginItemState = loginItem.state
     }
 
