@@ -540,10 +540,10 @@ fn run_pipe_from(stdin_fd: std::os::fd::RawFd, socket: &str) -> std::io::Result<
     // stdin (pane output) -> socket
     std::thread::spawn(move || {
         pump_pane_output(stdin_fd, &sock_w, ctl);
-        let _ = sock_w.shutdown(std::net::Shutdown::Write);
+        _ = sock_w.shutdown(std::net::Shutdown::Write);
     });
 
-    let _ = std::io::copy(&mut &sock_r, &mut std::io::sink());
+    _ = std::io::copy(&mut &sock_r, &mut std::io::sink());
     Ok(())
 }
 
@@ -564,7 +564,6 @@ fn pump_pane_output(stdin_fd: std::os::fd::RawFd, sock_w: &UnixStream, ctl: Opti
     pump_pane_output_with_hook(stdin_fd, sock_w, ctl, &mut || {});
 }
 
-#[deny(clippy::let_underscore_must_use)]
 fn pump_pane_output_with_hook<F: FnMut()>(
     stdin_fd: std::os::fd::RawFd,
     mut sock_w: &UnixStream,
@@ -692,7 +691,6 @@ fn drain_forwarder(control: &Mutex<DrainControl>) -> bool {
     drain_forwarder_with_io(control, Instant::now, |stream| read_drain_frame(stream))
 }
 
-#[deny(clippy::let_underscore_must_use)]
 fn drain_forwarder_with_io(
     control: &Mutex<DrainControl>,
     now: impl Fn() -> Instant,
@@ -1752,7 +1750,7 @@ fn cached_tmux_support(
     let Some(supported) = probe() else {
         return false;
     };
-    let _ = cache.set(supported);
+    _ = cache.set(supported);
     supported
 }
 
@@ -2117,7 +2115,7 @@ impl ReaderCtx {
         #[cfg(test)]
         if let Some(contended) = &self.snapshot_contended {
             return crate::session::test_support::lock_reporting_contention(&self.snapshot, || {
-                let _ = contended.send(());
+                _ = contended.send(());
             });
         }
         self.snapshot.lock()
@@ -2147,7 +2145,7 @@ impl ReaderCtx {
 
 fn stop_and_wake_reader(stop: &AtomicBool, sock_path: &std::path::Path) {
     stop.store(true, Ordering::Relaxed);
-    let _ = UnixStream::connect(sock_path);
+    _ = UnixStream::connect(sock_path);
 }
 
 /// Pump the forwarder's output into the grid until it closes or we stop.
@@ -2670,7 +2668,12 @@ impl VtChannel {
         // the socket's own mode is ignored).
         let n = SOCK_COUNTER.fetch_add(1, Ordering::Relaxed);
         let sock_dir = std::env::temp_dir().join(format!("aoe-vt-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&sock_dir);
+        if let Err(error) = std::fs::remove_dir_all(&sock_dir) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                session.release_vt_owner_with_deadline(&owner, deadline);
+                return Err(VtUnavailable::Other);
+            }
+        }
         let setup = || -> Option<(PathBuf, UnixListener, PathBuf, UnixListener)> {
             std::fs::create_dir_all(&sock_dir).ok()?;
             {
@@ -2687,12 +2690,12 @@ impl VtChannel {
             ))
         };
         let Some((sock_path, listener, control_path, control_listener)) = setup() else {
-            let _ = std::fs::remove_dir_all(&sock_dir);
+            _ = std::fs::remove_dir_all(&sock_dir);
             session.release_vt_owner_with_deadline(&owner, deadline);
             return Err(VtUnavailable::Other);
         };
         let Some(exe) = std::env::current_exe().ok() else {
-            let _ = std::fs::remove_dir_all(&sock_dir);
+            _ = std::fs::remove_dir_all(&sock_dir);
             session.release_vt_owner_with_deadline(&owner, deadline);
             return Err(VtUnavailable::Other);
         };
@@ -2748,8 +2751,8 @@ impl VtChannel {
             // Free the owner lock we claimed above so another process can arm
             // right away instead of waiting out the TTL on our failed attempt.
             session.release_vt_pipe_owner_with_deadline(&owner, &target, deadline);
-            let _ = reader.join();
-            let _ = std::fs::remove_dir_all(&sock_dir);
+            _ = reader.join();
+            _ = std::fs::remove_dir_all(&sock_dir);
             return Err(VtUnavailable::Other);
         }
         let control_stop = stop.clone();
@@ -2766,10 +2769,10 @@ impl VtChannel {
             if Instant::now() >= connect_deadline {
                 tracing::warn!(%target, "vt: forwarder did not connect; falling back to capture");
                 stop_and_wake_reader(&stop, &sock_path);
-                let _ = UnixStream::connect(&control_path);
+                _ = UnixStream::connect(&control_path);
                 session.release_vt_pipe_owner_with_deadline(&owner, &target, deadline);
-                let _ = reader.join();
-                let _ = std::fs::remove_dir_all(&sock_dir);
+                _ = reader.join();
+                _ = std::fs::remove_dir_all(&sock_dir);
                 return Err(VtUnavailable::Other);
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -2823,10 +2826,10 @@ impl VtChannel {
                 "vt: initial seed failed; falling back to capture"
             );
             stop_and_wake_reader(&stop, &sock_path);
-            let _ = UnixStream::connect(&control_path);
+            _ = UnixStream::connect(&control_path);
             session.release_vt_pipe_owner_with_deadline(&owner, &target, deadline);
-            let _ = reader.join();
-            let _ = std::fs::remove_dir_all(&sock_dir);
+            _ = reader.join();
+            _ = std::fs::remove_dir_all(&sock_dir);
             return Err(VtUnavailable::Other);
         }
         tracing::info!(
@@ -3424,15 +3427,15 @@ impl VtChannel {
             &self.target,
             deadline,
         );
-        let _ = UnixStream::connect(&self.sock_path);
-        let _ = UnixStream::connect(self.sock_dir.join("c.sock"));
+        _ = UnixStream::connect(&self.sock_path);
+        _ = UnixStream::connect(self.sock_dir.join("c.sock"));
         if let Some(reader) = self.reader.lock().unwrap().take() {
-            let _ = reader.join();
+            _ = reader.join();
         }
         // The reader's end is closed; drop ours so the forwarder sees EOF.
         *self.stream.lock().unwrap() = None;
         self.drain.lock().unwrap().stream = None;
-        let _ = std::fs::remove_dir_all(&self.sock_dir);
+        _ = std::fs::remove_dir_all(&self.sock_dir);
     }
 }
 impl Drop for VtChannel {
@@ -3571,12 +3574,12 @@ impl Osc52Channel {
             Some((sock_path.clone(), UnixListener::bind(sock_path).ok()?))
         };
         let Some((sock_path, listener)) = setup() else {
-            let _ = std::fs::remove_dir_all(&sock_dir);
+            _ = std::fs::remove_dir_all(&sock_dir);
             session.release_vt_owner_with_deadline(&owner, deadline);
             return None;
         };
         let Some(exe) = std::env::current_exe().ok() else {
-            let _ = std::fs::remove_dir_all(&sock_dir);
+            _ = std::fs::remove_dir_all(&sock_dir);
             session.release_vt_owner_with_deadline(&owner, deadline);
             return None;
         };
@@ -3607,9 +3610,9 @@ impl Osc52Channel {
         if !armed {
             stop.store(true, Ordering::Relaxed);
             session.release_vt_pipe_owner_with_deadline(&owner, &target, deadline);
-            let _ = UnixStream::connect(&sock_path);
-            let _ = reader.join();
-            let _ = std::fs::remove_dir_all(&sock_dir);
+            _ = UnixStream::connect(&sock_path);
+            _ = reader.join();
+            _ = std::fs::remove_dir_all(&sock_dir);
             return None;
         }
         let connect_deadline = (Instant::now() + Duration::from_millis(500)).min(deadline.deadline);
@@ -3617,9 +3620,9 @@ impl Osc52Channel {
             if Instant::now() >= connect_deadline {
                 stop.store(true, Ordering::Relaxed);
                 session.release_vt_pipe_owner_with_deadline(&owner, &target, deadline);
-                let _ = UnixStream::connect(&sock_path);
-                let _ = reader.join();
-                let _ = std::fs::remove_dir_all(&sock_dir);
+                _ = UnixStream::connect(&sock_path);
+                _ = reader.join();
+                _ = std::fs::remove_dir_all(&sock_dir);
                 return None;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -3698,11 +3701,11 @@ impl Osc52Channel {
         }
         let session = release_session(self.receipt.as_ref(), &self.name);
         session.release_vt_pipe_owner_with_deadline(&self.owner_id, &self.target, deadline);
-        let _ = UnixStream::connect(&self.sock_path);
+        _ = UnixStream::connect(&self.sock_path);
         if let Some(reader) = self.reader.lock().unwrap().take() {
-            let _ = reader.join();
+            _ = reader.join();
         }
-        let _ = std::fs::remove_dir_all(&self.sock_dir);
+        _ = std::fs::remove_dir_all(&self.sock_dir);
     }
 }
 
@@ -3731,8 +3734,12 @@ fn run_osc52_reader(
     let Ok((mut conn, _)) = listener.accept() else {
         return;
     };
+    // Shutdown joins the observer even when the connected pane is idle.
+    if let Err(error) = conn.set_read_timeout(Some(Duration::from_millis(200))) {
+        tracing::warn!(%error, "vt: cannot bound the OSC 52 observer's idle read");
+        return;
+    }
     alive.store(true, Ordering::Relaxed);
-    let _ = conn.set_read_timeout(Some(Duration::from_millis(200)));
     let mut scanner = Osc52Scanner::new();
     let mut buf = [0u8; 8192];
     while !stop.load(Ordering::Relaxed) {
@@ -4984,7 +4991,7 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         drop(conn);
-        let _ = reader.join();
+        reader.join().expect("join the reader");
     }
 
     #[test]
@@ -5162,7 +5169,7 @@ mod tests {
             for opt in ["@aoe_vt_owner", "@aoe_vt_pipe_owner", "@aoe_vt_pipe_pid"] {
                 assert_eq!(show(&format!("#{{{opt}}}")), "", "{opt} {name}");
             }
-            let _ = crate::tmux::tmux_command()
+            _ = crate::tmux::tmux_command()
                 .args(["pipe-pane", "-t", &pane])
                 .output();
         }
@@ -5182,14 +5189,15 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let path = sock.to_string_lossy().into_owned();
         std::thread::spawn(move || {
-            let _ = run_pipe_from(stdin_fd, &path);
-            let _ = done_tx.send(());
+            let result = run_pipe_from(stdin_fd, &path);
+            _ = done_tx.send(result);
         });
         let (conn, _) = listener.accept().expect("accept");
         drop(conn);
         done_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("forwarder lingered after the reader closed the socket");
+            .expect("forwarder lingered after the reader closed the socket")
+            .expect("run the forwarder");
     }
 
     #[test]
@@ -5380,6 +5388,6 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         drop(conn);
-        let _ = reader.join();
+        reader.join().expect("join the reader");
     }
 }

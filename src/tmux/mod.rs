@@ -988,7 +988,7 @@ pub fn refresh_session_cache() -> SessionCacheRefresh {
         .is_ok_and(|out| out.stderr.trim_ascii() == b"server exited unexpectedly")
     {
         // The connection was lost, which does not prove that the server is gone. Ask once more.
-        let _ = wait_for_settled_server(Duration::from_secs(2));
+        _ = wait_for_settled_server(Duration::from_secs(2));
         output = scan();
     }
     let (new_data, outcome) = match output {
@@ -1307,10 +1307,10 @@ impl LiveSessionSnapshot {
         names: Option<Vec<MarkedSessionName>>,
         panes: Option<HashMap<String, PaneMetadata>>,
     ) -> Self {
-        let snapshot = Self::new();
-        let _ = snapshot.sessions.set(names);
-        let _ = snapshot.panes.set(panes);
-        snapshot
+        Self {
+            sessions: OnceLock::from(names),
+            panes: OnceLock::from(panes),
+        }
     }
 
     /// `None` for an unknown observation; a missing server is an empty list.
@@ -2430,7 +2430,7 @@ impl Drop for BlockedProbeWorker<'_> {
     fn drop(&mut self) {
         drop(self.guard.take());
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            _ = handle.join();
         }
     }
 }
@@ -3008,7 +3008,9 @@ fn spawn_passive_resize_worker() {
     let spawn_result = std::thread::Builder::new()
         .name("aoe-passive-resize".to_string())
         .spawn(|| {
-            let _ = PASSIVE_RESIZE_WORKER_THREAD.set(std::thread::current());
+            PASSIVE_RESIZE_WORKER_THREAD
+                .set(std::thread::current())
+                .expect("only the passive resize worker sets this cell");
             loop {
                 if std::panic::catch_unwind(execute_passive_resizes).is_err() {
                     clear_all_passive_resizes_in_flight();
@@ -3033,7 +3035,7 @@ fn spawn_passive_resize_worker() {
 fn refresh_display_snapshots() {
     refresh_session_cache_if_due();
     if pane_snapshot_refresh_due() {
-        let _ = refresh_pane_meta_cache();
+        _ = refresh_pane_meta_cache();
     }
 }
 /// Background poller that keeps the session and pane metadata snapshots fresh
@@ -3782,8 +3784,8 @@ fn probe_agents_available_inner(
 
     #[cfg(test)]
     if let Some((entered, resume)) = AGENT_PROBE_MISS_GATE.with(|gate| gate.borrow_mut().take()) {
-        let _ = entered.send(());
-        let _ = resume.recv();
+        _ = entered.send(());
+        _ = resume.recv();
     }
 
     // A queued caller must consume the preceding probe's publication before starting another.
@@ -5055,7 +5057,7 @@ pub(crate) mod tests {
         struct ReleaseProbe(std::path::PathBuf);
         impl Drop for ReleaseProbe {
             fn drop(&mut self) {
-                let _ = std::fs::write(&self.0, "release");
+                _ = std::fs::write(&self.0, "release");
             }
         }
         for (executable, timeout) in [
@@ -5098,7 +5100,7 @@ pub(crate) mod tests {
                 scope.spawn(move || {
                     let found =
                         probe_agents_available(&[crate::agents::get_agent("vibe").unwrap()]);
-                    let _ = holder_tx.send(("holder", Some(found)));
+                    _ = holder_tx.send(("holder", Some(found)));
                 });
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while !ready.exists() {
@@ -5109,11 +5111,11 @@ pub(crate) mod tests {
                 scope.spawn(move || {
                     let found =
                         probe_agents_available(&[crate::agents::get_agent("claude").unwrap()]);
-                    let _ = waiter_tx.send(("waiter", Some(found)));
+                    _ = waiter_tx.send(("waiter", Some(found)));
                 });
                 scope.spawn(move || {
                     invalidate_agent_availability();
-                    let _ = done_tx.send(("invalidator", None));
+                    _ = done_tx.send(("invalidator", None));
                 });
                 let deadline = Instant::now() + timeout * 2 + Duration::from_secs(2);
                 let mut completed = Vec::new();

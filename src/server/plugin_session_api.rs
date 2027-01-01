@@ -1287,7 +1287,7 @@ async fn append_transcript(
             None,
         );
         frame.recorded_at = Some(recorded_at);
-        let _ = deps.acp_events_tx.send(frame);
+        _ = deps.acp_events_tx.send(frame);
     }
     Ok(TranscriptAppendResponse {
         appended: true,
@@ -2321,8 +2321,24 @@ mod tests {
                 )
                 .await;
                 let id = live.id().to_owned();
+                let state = live.state.clone();
+                let mut status_updates = state.status_tx.subscribe();
+                let listener = scope
+                    .spawn_helper(crate::server::acp_events::acp_event_listener(state.clone()));
                 let _request = live.start_prompt("go").await;
-                let state = &live.state;
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        if state.instances.read().await.iter().any(|row| {
+                            row.id == id && row.status == crate::session::Status::Running
+                        }) {
+                            break;
+                        }
+                        status_updates.recv().await.unwrap();
+                    }
+                })
+                .await
+                .expect("live status must be published before simulating a stale row");
+                listener.abort();
                 state.acp_control_cache.forget(&id);
                 {
                     let mut rows = state.instances.write().await;
@@ -2333,7 +2349,7 @@ mod tests {
                     rows.push(other);
                 }
                 let dir = scope.tempdir();
-                let deps = deps_for_state(state, &dir.path().join("plugin_events.db"), "test");
+                let deps = deps_for_state(&state, &dir.path().join("plugin_events.db"), "test");
                 let _seeding = crate::server::acp_events::seed_acp_statuses(state.clone()).await;
 
                 let ctx = ctx_with(&["session.read"]);
@@ -3630,7 +3646,9 @@ mod tests {
             );
             crate::session::config::update_config(|c| c.host_hooks.before_start = vec![hook])
                 .unwrap();
-            let _ = std::fs::remove_file(&counter);
+            if let Err(error) = std::fs::remove_file(&counter) {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
             let id = format!("sess-hook-msg-{n}");
             let mut row = Instance::new("login", project.to_str().unwrap());
             row.id = id.clone();

@@ -92,7 +92,8 @@ async fn probe(http: &OAuthHttp, resource: &Url) -> Result<WWWAuthenticateParams
                 .filter(|value| value.to_str().is_ok())
                 .cloned()
             {
-                let _ = http
+                // Closing the probe session is best-effort; the resource is still unprotected.
+                _ = http
                     .0
                     .delete(resource.clone())
                     .header("mcp-session-id", session)
