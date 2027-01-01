@@ -453,6 +453,7 @@ mod tests {
         use crate::session::test_support::{
             isolate_app_dir, local_exec_container_runtime, EnvGuard,
         };
+        use std::os::unix::fs::PermissionsExt as _;
         let _app = isolate_app_dir();
         let tmp = tempfile::tempdir().unwrap();
         let (_runtime, _, failing) = local_exec_container_runtime(tmp.path());
@@ -529,6 +530,13 @@ mod tests {
         assert!(
             resources.has_saved("claude", "sid", "msg_2"),
             "default folder"
+        );
+        let tail = tmp.path().join("runtime-bin/tail");
+        std::fs::write(&tail, format!("#!/bin/sh\necho '{latest}'\nexit 1\n")).unwrap();
+        std::fs::set_permissions(&tail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !resources.has_saved("claude", "sid", "msg_2"),
+            "read fails after the reply's text"
         );
     }
 
