@@ -99,9 +99,9 @@ If an upgrade stops at a schema or Daemon check, see [Upgrades and recovery](upg
 On macOS and Linux, `aoe` can run its Daemon as a login service: a launchd
 agent on macOS, a systemd user unit on Linux. The service runs
 `aoe serve --foreground --no-open` at login and does not restart on its own
-when it exits. For a profile other than
-the default, it passes `-p <profile>` and uses a service name for that profile.
-Debug builds use a separate name and do not replace the release service.
+when it exits. It always passes `-p <profile>` for the profile installed, so a
+later change to the default profile does not retarget the service. Debug builds
+use a separate name and do not replace the release service.
 
 ```bash
 aoe service install       # write, load and start the service
@@ -119,7 +119,9 @@ its panes alive.
 
 Run `aoe service install` again after an update to restart a running service
 with the new binary; for a non-default profile pass it too, as in
-`aoe -p work service install`. Installation refuses when a Daemon is already running and
+`aoe -p work service install`. If you installed with `--binary PATH`, repeat
+that option to keep it; otherwise reinstall uses the running executable, or its
+stable Homebrew link. Installation refuses when a Daemon is already running and
 holds the app directory; stop it with `aoe serve --stop` first. The service
 only creates and removes files marked as its own. To replace or remove a
 hand-written unit at the same path, pass `--adopt`.

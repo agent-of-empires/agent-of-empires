@@ -63,9 +63,6 @@ pub struct ServiceDefinition {
     pub profile: String,
     /// Whether the installed name is the default-profile name.
     pub is_default_profile: bool,
-    /// Whether the daemon args must omit `-p` because the profile is the
-    /// current default.
-    pub runs_as_default: bool,
     pub binary: PathBuf,
     pub home: PathBuf,
     pub log_path: PathBuf,
@@ -91,11 +88,15 @@ pub trait ServiceBackend {
             .lines()
             .any(|line| line.trim() == self.managed_marker())
     }
+    /// Verify any loaded job with this name comes from `unit_path` before
+    /// replacing it, unless `adopt` explicitly accepts a different origin.
+    fn check_job_origin(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()>;
     /// Write is already done. Start the job, or restart it when it is already
     /// running, so an applying install always uses the definition on disk.
-    fn load(&self, name: &str, unit_path: &Path) -> Result<()>;
-    /// Stop and disable the job. Ok only when the job is confirmed absent.
-    fn stop_and_disable(&self, name: &str) -> Result<()>;
+    fn load(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()>;
+    /// Stop and disable the job after checking its origin. Ok only when the job
+    /// is confirmed absent.
+    fn stop_and_disable(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()>;
     fn reload(&self) -> Result<()>;
     fn is_active(&self, name: &str) -> Result<bool>;
 }

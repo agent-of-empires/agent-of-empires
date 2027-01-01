@@ -153,6 +153,36 @@ pub mod service {
             }
             Ok(output)
         }
+
+        fn show_property(&self, name: &str, property: &str) -> Result<CommandOutput> {
+            let property = format!("--property={property}");
+            let output = self
+                .runner
+                .run("systemctl", &["--user", "show", &property, "--value", name])?;
+            if !output.success {
+                bail!(
+                    "could not query {property} for {name}: {}",
+                    failure_detail(&output)
+                );
+            }
+            Ok(output)
+        }
+
+        fn active_state(&self, name: &str) -> Result<String> {
+            Ok(self
+                .show_property(name, "ActiveState")?
+                .stdout
+                .trim()
+                .to_string())
+        }
+
+        fn same_path(left: &Path, right: &Path) -> bool {
+            left == right
+                || match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+                    (Ok(left), Ok(right)) => left == right,
+                    _ => false,
+                }
+        }
     }
 
     impl<R: CommandRunner> ServiceBackend for LinuxBackend<R> {
@@ -192,8 +222,29 @@ pub mod service {
             MANAGED_MARKER
         }
 
-        fn load(&self, name: &str, unit_path: &Path) -> Result<()> {
+        fn check_job_origin(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
+            if adopt {
+                return Ok(());
+            }
+            let fragment = self.show_property(name, "FragmentPath")?.stdout;
+            let fragment = fragment.trim();
+            if fragment.is_empty() {
+                return Ok(());
+            }
+            let fragment = Path::new(fragment);
+            if !Self::same_path(fragment, unit_path) {
+                bail!(
+                    "Refusing to replace or stop {name}: the loaded job comes from {}, not {}. Pass --adopt to replace it.",
+                    fragment.display(),
+                    unit_path.display()
+                );
+            }
+            Ok(())
+        }
+
+        fn load(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
             self.run_checked(&["--user", "daemon-reload"])?;
+            self.check_job_origin(name, unit_path, adopt)?;
             let active = self
                 .runner
                 .run("systemctl", &["--user", "is-active", "--quiet", name])?
@@ -208,22 +259,20 @@ pub mod service {
             Ok(())
         }
 
-        fn stop_and_disable(&self, name: &str) -> Result<()> {
+        fn stop_and_disable(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
+            self.check_job_origin(name, unit_path, adopt)?;
             let output = self
                 .runner
                 .run("systemctl", &["--user", "disable", "--now", name])?;
             if !output.success {
-                let state = self.runner.run(
-                    "systemctl",
-                    &["--user", "show", "--property=LoadState", "--value", name],
-                )?;
-                let absent = state.success && state.stdout.trim() == "not-found";
-                // LoadState=not-found alone is not proof the job is inactive: an
-                // active unit whose definition file has been deleted still runs
-                // until the manager forgets it. If the unit is still active, the
-                // removal record must be kept so the caller can retry; otherwise
-                // the file is truly gone and we can proceed.
-                if !absent || self.is_active(name)? {
+                let load_state = self.show_property(name, "LoadState")?;
+                let active_state = self.active_state(name)?;
+                // A failed disable is acceptable only when the manager says the
+                // definition is gone and the job is explicitly inactive. An
+                // active or transitioning job, or an unreadable state, keeps the
+                // removal record so the caller can retry.
+                let absent = load_state.stdout.trim() == "not-found";
+                if !absent || active_state != "inactive" {
                     bail!(
                         "systemctl --user disable --now {name} failed: {}",
                         failure_detail(&output)
@@ -239,19 +288,13 @@ pub mod service {
         }
 
         fn is_active(&self, name: &str) -> Result<bool> {
-            // Read ActiveState explicitly: is-active --quiet exits non-zero
-            // both for an inactive unit and for a query failure (e.g. the
-            // user bus being unavailable), and the two must not look the same.
-            let output = self
-                .runner
-                .run("systemctl", &["--user", "show", "--property=ActiveState", "--value", name])?;
-            if !output.success {
-                bail!(
-                    "could not query whether {name} is active: {}",
-                    failure_detail(&output)
-                );
+            match self.active_state(name)?.as_str() {
+                "active" | "activating" | "reloading" | "deactivating" => Ok(true),
+                "inactive" | "failed" => Ok(false),
+                state => bail!(
+                    "unexpected ActiveState {state:?} for {name}; cannot determine whether the job is active"
+                ),
             }
-            Ok(output.stdout.trim() == "active")
         }
     }
 
@@ -288,7 +331,6 @@ pub mod service {
                 namespace: BuildNamespace::Release,
                 profile: profile.to_string(),
                 is_default_profile,
-                runs_as_default: is_default_profile,
                 binary: PathBuf::from("/opt/homebrew/bin/aoe"),
                 home: PathBuf::from("/home/ada"),
                 log_path: PathBuf::from("/home/ada/.agent-of-empires/service.log"),
@@ -337,7 +379,8 @@ pub mod service {
             assert!(unit.contains("Type=notify"));
             assert!(unit.contains("KillMode=process"));
             assert!(!unit.contains("Restart="));
-            assert!(unit.contains("ExecStart=/opt/homebrew/bin/aoe serve --foreground --no-open"));
+            assert!(unit
+                .contains("ExecStart=/opt/homebrew/bin/aoe -p main serve --foreground --no-open"));
             assert!(unit.contains("Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\""));
             assert!(unit.contains("Environment=\"XDG_CONFIG_HOME=/home/ada/custom\""));
             assert!(unit.contains("WantedBy=default.target"));
@@ -366,24 +409,57 @@ pub mod service {
         fn load_restarts_an_active_job_when_the_definition_changes() {
             let runner = TestRunner {
                 calls: RefCell::new(Vec::new()),
-                script: Box::new(|_, _| {
-                    Ok(CommandOutput {
-                        success: true,
-                        stdout: "".into(),
-                        stderr: "".into(),
-                    })
+                script: Box::new(|_, args| {
+                    if args.contains(&"--property=FragmentPath") {
+                        Ok(output(true, "/tmp/aoe.service\n", ""))
+                    } else {
+                        Ok(output(true, "", ""))
+                    }
                 }),
             };
             let backend = LinuxBackend::with_runner(runner);
             backend
-                .load("aoe.service", Path::new("/tmp/aoe.service"))
+                .load("aoe.service", Path::new("/tmp/aoe.service"), false)
                 .unwrap();
             let calls = backend.runner.calls.borrow();
             assert_eq!(calls[0], "systemctl --user daemon-reload");
-            assert_eq!(calls[1], "systemctl --user is-active --quiet aoe.service");
-            assert_eq!(calls[2], "systemctl --user enable /tmp/aoe.service");
-            assert_eq!(calls[3], "systemctl --user daemon-reload");
-            assert_eq!(calls[4], "systemctl --user restart aoe.service");
+            assert_eq!(
+                calls[1],
+                "systemctl --user show --property=FragmentPath --value aoe.service"
+            );
+            assert_eq!(calls[2], "systemctl --user is-active --quiet aoe.service");
+            assert_eq!(calls[3], "systemctl --user enable /tmp/aoe.service");
+            assert_eq!(calls[4], "systemctl --user daemon-reload");
+            assert_eq!(calls[5], "systemctl --user restart aoe.service");
+        }
+
+        #[test]
+        fn load_refuses_a_job_registered_from_another_definition() {
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"--property=FragmentPath") {
+                        Ok(output(
+                            true,
+                            "/home/ada/.config/systemd/user/aoe.service\n",
+                            "",
+                        ))
+                    } else {
+                        Ok(output(true, "", ""))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            let error = backend
+                .load("aoe.service", Path::new("/custom/aoe.service"), false)
+                .unwrap_err();
+            assert!(error.to_string().contains("--adopt"));
+            assert!(backend
+                .runner
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| !call.contains("enable") && !call.contains("restart")));
         }
 
         #[test]
@@ -391,29 +467,64 @@ pub mod service {
             let runner = TestRunner {
                 calls: RefCell::new(Vec::new()),
                 script: Box::new(|_, args| {
-                    if args.contains(&"show") {
-                        Ok(output(true, "loaded\n", ""))
+                    if args.contains(&"--property=LoadState") {
+                        Ok(output(true, "not-found\n", ""))
+                    } else if args.contains(&"--property=ActiveState") {
+                        Ok(output(true, "active\n", ""))
+                    } else if args.contains(&"--property=FragmentPath") {
+                        Ok(output(true, "/tmp/aoe.service\n", ""))
                     } else {
                         Ok(output(false, "", "Failed to connect to bus"))
                     }
                 }),
             };
             let backend = LinuxBackend::with_runner(runner);
-            let error = backend.stop_and_disable("aoe.service").unwrap_err();
+            let error = backend
+                .stop_and_disable("aoe.service", Path::new("/tmp/aoe.service"), false)
+                .unwrap_err();
             assert!(error.to_string().contains("disable --now"));
 
             let runner = TestRunner {
                 calls: RefCell::new(Vec::new()),
                 script: Box::new(|_, args| {
-                    if args.contains(&"show") {
+                    if args.contains(&"--property=LoadState") {
                         Ok(output(true, "not-found\n", ""))
+                    } else if args.contains(&"--property=ActiveState") {
+                        Ok(output(true, "inactive\n", ""))
+                    } else if args.contains(&"--property=FragmentPath") {
+                        Ok(output(true, "/tmp/aoe.service\n", ""))
                     } else {
                         Ok(output(false, "", "Unit aoe.service not loaded"))
                     }
                 }),
             };
             let backend = LinuxBackend::with_runner(runner);
-            backend.stop_and_disable("aoe.service").unwrap();
+            backend
+                .stop_and_disable("aoe.service", Path::new("/tmp/aoe.service"), false)
+                .unwrap();
+        }
+
+        #[test]
+        fn removal_refuses_a_query_error_after_failed_disable() {
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"--property=FragmentPath") {
+                        Ok(output(true, "/tmp/aoe.service\n", ""))
+                    } else if args.contains(&"--property=LoadState") {
+                        Ok(output(true, "not-found\n", ""))
+                    } else if args.contains(&"--property=ActiveState") {
+                        Ok(output(false, "", "Failed to connect to bus"))
+                    } else {
+                        Ok(output(false, "", "Failed to connect to bus"))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            let error = backend
+                .stop_and_disable("aoe.service", Path::new("/tmp/aoe.service"), false)
+                .unwrap_err();
+            assert!(error.to_string().contains("ActiveState"));
         }
     }
 }
