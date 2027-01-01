@@ -368,7 +368,7 @@ public struct OnboardingProbe: @unchecked Sendable {
                 status: .ready
             )
         }
-        if let (candidate, executable, verdict) = installed.first {
+        if let (candidate, _, verdict) = installed.first {
             let detail: String
             switch verdict {
             case .unknown:
