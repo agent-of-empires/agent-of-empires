@@ -110,16 +110,16 @@ pub use sessions::{
     attach_session_project, cancel_creation, create_session, create_session_entry,
     create_session_progress, creation_outcome, delete_session, delete_session_entry,
     delete_workspace, empty_trash, ensure_container_terminal, ensure_session, ensure_terminal,
-    ensure_tool, force_smart_rename, get_recent_projects, kill_terminal, launch_session_import,
-    list_session_dir, list_sessions, move_session_entry, paste_image, plan_session_import,
-    plan_worktree_cleanup, preview_volume_ignores_globs, read_output, reclaim_session_ownership,
-    recreate_container, remove_session_link, rename_session, resolve_access_request,
-    resolve_plugin_prompt, restart_all_sessions, restart_session, restore_session,
-    review_creation_trust, save_session_file, search_sessions, select_session_diff_base,
-    send_message, serve_session_artifact, session_account_targets, session_diff_file,
-    session_diff_file_raw, session_diff_files, session_file, session_file_raw, session_surfaces,
-    set_resume_target, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
-    stop_session, stop_terminal_session, summarize_session, terminal_attach_target,
+    ensure_tool, force_smart_rename, get_recent_projects, get_sessions_summary, kill_terminal,
+    launch_session_import, list_session_dir, list_sessions, move_session_entry, paste_image,
+    plan_session_import, plan_worktree_cleanup, preview_volume_ignores_globs, read_output,
+    reclaim_session_ownership, recreate_container, remove_session_link, rename_session,
+    resolve_access_request, resolve_plugin_prompt, restart_all_sessions, restart_session,
+    restore_session, review_creation_trust, save_session_file, search_sessions,
+    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
+    session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
+    session_surfaces, set_resume_target, set_session_diff_base, set_worktree_name, start_session,
+    stop_auxiliary, stop_session, stop_terminal_session, summarize_session, terminal_attach_target,
     touch_session_access, trash_session, update_session_archive, update_session_diff_base,
     update_session_group, update_session_hidden, update_session_ignored, update_session_mcp_access,
     update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
@@ -385,6 +385,23 @@ pub(crate) fn text_error_with_code_header(
     let mut response = (code.status(), message.into()).into_response();
     insert_code_header(&mut response, code);
     response
+}
+
+pub(crate) fn set_managed_resume_cause(
+    response: &mut axum::response::Response,
+    cause: crate::daemon::ManagedResumeCause,
+) {
+    use axum::http::HeaderValue;
+    response.headers_mut().insert(
+        crate::daemon::MANAGED_RESUME_CAUSE_HEADER,
+        HeaderValue::from_static(cause.as_str()),
+    );
+    if let crate::daemon::ManagedResumeCause::UnsupportedManagedArguments(Some(selector)) = cause {
+        response.headers_mut().insert(
+            crate::daemon::MANAGED_RESUME_ARGUMENT_HEADER,
+            HeaderValue::from_static(selector),
+        );
+    }
 }
 
 fn insert_code_header(response: &mut axum::response::Response, code: crate::daemon::ApiErrorCode) {
