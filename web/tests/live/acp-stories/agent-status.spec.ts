@@ -280,18 +280,28 @@ for (const incident of [
     });
     const rejected = `original blocked operation ${incident.name}`;
     await openStructuredView(page, serve, sessionId, rejected);
-    let diagnostic = "";
+    const diagnostic = incident.message;
+    const evidence = {
+      operation: "prompt",
+      blocking_scope: "operation",
+      runtime: "unknown",
+      reported_code: -32603,
+    };
     await expect
       .poll(
         async () => {
           const current = (await listSessions(serve.baseUrl)).find((row) => row.id === sessionId)!;
-          const projection = current.recovery as SessionRecovery | null | undefined;
-          diagnostic = projection?.diagnostic ?? "";
-          return projection?.reason;
+          return current.recovery as SessionRecovery | null | undefined;
         },
         { timeout: 20_000 },
       )
-      .toBe("operation_failed");
+      .toMatchObject({
+        reason: "operation_failed",
+        diagnostic,
+        evidence,
+        runtime: "acp_transport_ready",
+        actions: { attach: true, retry_operation: false },
+      });
     const banner = page.getByTestId("session-recovery");
     await expect(banner).toHaveAttribute("data-session-id", sessionId);
     await expect(banner).toHaveAttribute("data-reason", "operation_failed");
@@ -308,6 +318,15 @@ for (const incident of [
     const reopened = (await listSessions(serve.baseUrl)).find((row) => row.id === sessionId)!;
     expect(reopened.acp_session_id).toBe(before.acp_session_id);
     expect(reopened.id).toBe(before.id);
+    expect(reopened.recovery).toMatchObject({ reason: "operation_failed", diagnostic, evidence });
+    const nativePrompts = () =>
+      readFileSync(join(serve.home, "fake-acp.log"), "utf8")
+        .split("\n")
+        .flatMap((line) => {
+          const payload = line.match(/session\/prompt prompt=(.+)$/)?.[1];
+          return payload ? [JSON.parse(payload)] : [];
+        });
+    expect(nativePrompts()).toEqual([[{ type: "text", text: rejected }]]);
     expect(mutations.filter(({ path }) => /\/(?:restart|ensure|spawn)$/.test(path))).toEqual([]);
     expect(mutations.filter(({ path }) => path.endsWith("/acp/prompt")).map(({ body }) => body)).toEqual([
       expect.objectContaining({ text: rejected }),
@@ -321,6 +340,7 @@ for (const incident of [
     await expect(banner).toHaveCount(0);
     const after = (await listSessions(serve.baseUrl)).find((row) => row.id === sessionId)!;
     expect(after.acp_session_id).toBe(before.acp_session_id);
+    expect(nativePrompts()).toEqual([[{ type: "text", text: rejected }], [{ type: "text", text: explicit }]]);
     expect(mutations.filter(({ path }) => path.endsWith("/acp/prompt")).map(({ body }) => body)).toEqual([
       expect.objectContaining({ text: rejected }),
       expect.objectContaining({ text: explicit }),

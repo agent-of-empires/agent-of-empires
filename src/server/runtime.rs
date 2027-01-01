@@ -301,6 +301,16 @@ impl NativeRuntime {
         );
         let inputs = self.projection_inputs(state).await;
         let mutation_epoch = inputs.mutation_epoch;
+        // An Error row can have a durable operation diagnostic even when a
+        // concurrent row change or the recovery budget prevents a current sample.
+        // Leave the next normal publisher tick eligible to resample it.
+        let recovery_pending = state.instances.read().await.iter().any(|row| {
+            row.is_structured()
+                && row.status == crate::session::Status::Error
+                && recovery
+                    .get(&row.id)
+                    .is_none_or(|sample| sample.native_probe_pending || !sample.matches(row))
+        });
         let health = state.canonical_health.read().await.clone();
         let project_started = std::time::Instant::now();
         let mut sessions = super::api::sessions::project_sessions_with_recovery(
@@ -365,7 +375,7 @@ impl NativeRuntime {
                 tracing::debug!(target: "server.runtime", project_ms, changed = false, "projected");
                 self.hooks
                     .reconcile(&contents.sessions, &metadata.status_hooks);
-                self.record_projected(inputs);
+                self.record_projected(inputs, recovery_pending);
                 *lane = Some((started, previous.clone()));
                 return Ok(previous.clone());
             }
@@ -391,7 +401,7 @@ impl NativeRuntime {
             mutation_epoch,
         });
         self.snapshots.send_replace(Some(published.clone()));
-        self.record_projected(inputs);
+        self.record_projected(inputs, recovery_pending);
         self.hooks
             .reconcile(&published.value.contents.sessions, &metadata.status_hooks);
         let mut hooks = Vec::new();
@@ -529,11 +539,12 @@ impl NativeRuntime {
         }
     }
 
-    fn record_projected(&self, inputs: ProjectionInputs) {
+    fn record_projected(&self, inputs: ProjectionInputs, recovery_pending: bool) {
         *self
             .projected
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((inputs, Instant::now()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (!recovery_pending).then(|| (inputs, Instant::now()));
     }
 
     /// Call when changing a projection input that does not trigger a publish.

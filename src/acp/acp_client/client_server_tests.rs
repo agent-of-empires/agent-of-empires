@@ -1744,9 +1744,15 @@ mod reset {
                 assert!(futures_util::poll!(later.as_mut()).is_pending());
                 if expire {
                     let outcome = reset.as_mut().await.unwrap();
-                    assert!(matches!(outcome, ResetSessionOutcome::Failed { message }
-                        if message == "reset deadline expired while callbacks were in flight"
-                            || message == "agent did not settle session/new before the reset deadline"));
+                    match outcome {
+                        ResetSessionOutcome::Failed { message } => {
+                            assert_eq!(message, "reset deadline expired while callbacks were in flight");
+                        }
+                        ResetSessionOutcome::Unknown { message } => {
+                            assert_eq!(message, "agent did not settle session/new before the reset deadline");
+                        }
+                        outcome => panic!("reset bypassed the callback fence: {outcome:?}"),
+                    }
                     assert!(held.is_some());
                     drop(later.as_mut().await);
                     native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{

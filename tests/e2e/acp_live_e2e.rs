@@ -378,20 +378,15 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
     let prompt = "please proceed";
 
     let log = app_dir_in(h.home_path()).join("fake-acp.log");
-    wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
-        let rows = h.read_sessions();
-        let row = rows
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == session_id)
-            .unwrap();
+    let attempt = wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
+        let row = acp_session_row(&h, &session_id);
         let evidence = &row["acp_establishment"];
         (evidence["reason"] == "outcome_unknown"
-            || (evidence["dispatch"] == "may_have_issued" && row["status"] == "Error"))
-            .then_some(())
+            || (evidence["dispatch"] == "may_have_issued" && row["status"] == "error"))
+            .then(|| evidence["attempt"]["id"].clone())
             .ok_or_else(|| format!("waiting for the issued handshake to settle: {row}"))
     });
+    assert!(!attempt.is_null());
     let (status, body) = runtime.block_on(async {
         let response = client
             .post(&url)
@@ -403,11 +398,23 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
     });
     assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
     let refusal = serde_json::from_str::<serde_json::Value>(&body).ok();
-    // A live control failure may surface before the unresolved establishment refusal.
-    if let Some(refusal) = refusal.filter(|value| value["error"] == "acp_connection_unavailable") {
-        assert_eq!(
-            refusal["unavailability"],
-            serde_json::json!({"source":"native","cause":"stdout_eof","phase":"establishing"})
+    // The live actor can report EOF. Once it is gone, runner teardown can
+    // leave ownership temporarily unconfirmed before the establishment refusal.
+    if let Some(refusal) = refusal {
+        assert_eq!(refusal["error"], "acp_connection_unavailable", "{body}");
+        assert_eq!(refusal["disposition"], "unavailable", "{body}");
+        let expected = [
+            ("native", "stdout_eof"),
+            ("runner_record", "ownership_unconfirmed"),
+        ];
+        assert!(
+            expected.into_iter().any(|(source, cause)| {
+                refusal["unavailability"]
+                    == serde_json::json!({
+                        "source": source, "cause": cause, "phase": "establishing"
+                    })
+            }),
+            "{body}"
         );
     } else {
         assert!(
@@ -421,9 +428,12 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
     let row = rows.iter().find(|row| row.id == session_id).unwrap();
     assert!(row.queued_prompts.is_empty());
     assert!(row.acp_session_id.is_none());
+    let establishment = serde_json::to_value(&row.acp_establishment).unwrap();
+    assert_eq!(establishment["attempt"]["id"], attempt);
     let contents = std::fs::read_to_string(&log).unwrap();
-    assert!(
-        contents.contains("handleRequest method=session/new"),
+    assert_eq!(
+        contents.matches("handleRequest method=session/new").count(),
+        1,
         "{contents}"
     );
     assert!(!contents.contains("session/prompt prompt="), "{contents}");
