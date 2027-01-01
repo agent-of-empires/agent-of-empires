@@ -67,10 +67,25 @@ pub struct UsageBaseline {
 
 impl UsageBaseline {
     pub fn from_reported(reported: &ReportedUsage) -> Self {
+        Self::default().merged(reported)
+    }
+
+    /// Merge a report into this baseline. A counter the report omits keeps its
+    /// previous value: absent means "not reported", not zero or reset.
+    pub fn merged(&self, reported: &ReportedUsage) -> Self {
+        let (cost_amount, cost_currency) = match &reported.cost {
+            Some(cost) => (Some(cost.amount), Some(cost.currency.clone())),
+            None => (self.cost_amount, self.cost_currency.clone()),
+        };
         Self {
-            tokens: reported.tokens,
-            cost_amount: reported.cost.as_ref().map(|c| c.amount),
-            cost_currency: reported.cost.as_ref().map(|c| c.currency.clone()),
+            tokens: TokenCounts {
+                input: reported.tokens.input.or(self.tokens.input),
+                output: reported.tokens.output.or(self.tokens.output),
+                cached_read: reported.tokens.cached_read.or(self.tokens.cached_read),
+                cached_write: reported.tokens.cached_write.or(self.tokens.cached_write),
+            },
+            cost_amount,
+            cost_currency,
         }
     }
 }
@@ -90,7 +105,8 @@ pub struct ReportedUsage {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnDelta {
     pub tokens: TokenCounts,
-    /// Positive cost change only; a reset or an unchanged total reports none.
+    /// Cost change since the previous baseline, zero when a reported total did
+    /// not change. `None` when the source reported no cost at all.
     pub cost: Option<UsageCost>,
 }
 
@@ -118,21 +134,17 @@ pub fn delta_from_baseline(previous: &UsageBaseline, current: &ReportedUsage) ->
         cached_read: delta(previous.tokens.cached_read, current.tokens.cached_read),
         cached_write: delta(previous.tokens.cached_write, current.tokens.cached_write),
     };
-    let cost = match &current.cost {
-        None => None,
-        Some(cur) => {
-            let same_currency = previous.cost_currency.as_deref() == Some(cur.currency.as_str());
-            let delta = match (previous.cost_amount, same_currency) {
-                (Some(old), true) if cur.amount >= old => cur.amount - old,
-                (Some(_), true) => cur.amount,
-                _ => cur.amount,
-            };
-            (delta > 0.0).then(|| UsageCost {
-                amount: delta,
-                currency: cur.currency.clone(),
-            })
+    let cost = current.cost.as_ref().map(|cur| {
+        let same_currency = previous.cost_currency.as_deref() == Some(cur.currency.as_str());
+        let delta = match (previous.cost_amount, same_currency) {
+            (Some(old), true) if cur.amount >= old => cur.amount - old,
+            _ => cur.amount,
+        };
+        UsageCost {
+            amount: delta,
+            currency: cur.currency.clone(),
         }
-    };
+    });
     TurnDelta { tokens, cost }
 }
 
@@ -540,6 +552,68 @@ mod tests {
                 currency: "credits".into()
             })
         );
+    }
+
+    #[test]
+    fn an_explicit_zero_cost_is_kept_and_an_unreported_cost_is_none() {
+        let current = ReportedUsage {
+            tokens: TokenCounts {
+                input: Some(10),
+                ..TokenCounts::default()
+            },
+            cost: Some(UsageCost {
+                amount: 0.0,
+                currency: "USD".into(),
+            }),
+            ..ReportedUsage::default()
+        };
+        let delta = delta_from_baseline(&UsageBaseline::default(), &current);
+        assert_eq!(
+            delta.cost,
+            Some(UsageCost {
+                amount: 0.0,
+                currency: "USD".into()
+            })
+        );
+        let unreported = ReportedUsage {
+            cost: None,
+            ..current
+        };
+        assert_eq!(
+            delta_from_baseline(&UsageBaseline::default(), &unreported).cost,
+            None
+        );
+    }
+
+    #[test]
+    fn a_baseline_keeps_counters_a_later_report_omits() {
+        let first = ReportedUsage {
+            tokens: TokenCounts {
+                input: Some(100),
+                output: Some(50),
+                cached_read: None,
+                cached_write: None,
+            },
+            cost: Some(UsageCost {
+                amount: 0.5,
+                currency: "USD".into(),
+            }),
+            ..ReportedUsage::default()
+        };
+        let baseline = UsageBaseline::from_reported(&first);
+        let omitted = ReportedUsage {
+            tokens: TokenCounts {
+                input: Some(150),
+                ..TokenCounts::default()
+            },
+            ..ReportedUsage::default()
+        };
+        let merged = baseline.merged(&omitted);
+        assert_eq!(merged.tokens.input, Some(150));
+        assert_eq!(merged.tokens.output, Some(50));
+        assert_eq!(merged.cost_amount, Some(0.5));
+        assert_eq!(merged.cost_currency.as_deref(), Some("USD"));
+        assert_eq!(baseline.merged(&ReportedUsage::default()), baseline);
     }
 
     #[test]

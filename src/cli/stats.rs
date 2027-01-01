@@ -42,7 +42,7 @@ pub async fn run(args: StatsArgs) -> Result<()> {
 fn print_table(stats: &UsageStats) {
     println!("By {}", stats.by.as_str());
     println!(
-        "{:<28} {:>6} {:>10} {:>10} {:>10} {:>10}  Cost",
+        "{:<28} {:>6} {:>10} {:>10} {:>10} {:>10}  Reported cost",
         "Key", "Turns", "Input", "Output", "Cached R", "Cached W"
     );
     for row in &stats.rows {
@@ -73,6 +73,6 @@ fn print_table(stats: &UsageStats) {
             .map(format_cost)
             .collect::<Vec<_>>()
             .join(", ");
-        println!("Total cost: {total}");
+        println!("Total reported cost: {total}");
     }
 }

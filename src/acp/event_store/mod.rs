@@ -505,6 +505,7 @@ impl EventStore {
                      ADD COLUMN known INTEGER NOT NULL DEFAULT 1 CHECK (known IN (0,1));",
                 )?;
                 Self::create_establishment_metadata(&tx)?;
+                usage::ensure_schema(&tx).context("create usage turns table")?;
                 tx.commit()?;
             }
             EventTableShape::Scoped => {
@@ -533,7 +534,6 @@ impl EventStore {
             transcript_grouping::clear(&conn)?;
         }
         account_limits::ensure_schema(&conn).context("create account limits table")?;
-        usage::ensure_schema(&conn).context("create usage turns table")?;
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
         transcript_checkpoint::ensure_schema(&conn)
             .context("create transcript checkpoint table")?;

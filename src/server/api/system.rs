@@ -2588,11 +2588,29 @@ pub async fn system_usage(
     };
     let store = Arc::clone(&state.acp_event_store);
     let stats = tokio::task::spawn_blocking(move || {
-        let turns = store.usage_turns(since_ms.unwrap_or(0));
-        crate::process::usage::aggregate_usage(&turns, by, since_ms)
+        let turns = store.usage_turns(since_ms.unwrap_or(0))?;
+        Ok::<_, rusqlite::Error>(crate::process::usage::aggregate_usage(&turns, by, since_ms))
     })
-    .await
-    .unwrap_or_else(|_| crate::process::usage::aggregate_usage(&[], by, since_ms));
+    .await;
+    let stats = match stats {
+        Ok(Ok(stats)) => stats,
+        Ok(Err(error)) => {
+            tracing::warn!(target: "server.api", "read usage history: {error}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "usage_unavailable",
+                "usage history could not be read".to_string(),
+            );
+        }
+        Err(error) => {
+            tracing::warn!(target: "server.api", "usage aggregation task failed: {error}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "usage_unavailable",
+                "usage history could not be read".to_string(),
+            );
+        }
+    };
     Json(stats).into_response()
 }
 

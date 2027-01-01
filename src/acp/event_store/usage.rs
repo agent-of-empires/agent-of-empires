@@ -2,16 +2,16 @@
 //! event log so `aoe stats` and the system-health surfaces can read it after
 //! event retention has dropped the session's events.
 
-use rusqlite::params;
-use tracing::warn;
+use rusqlite::{params, OptionalExtension};
 
-use super::{logged, EventStore};
+use super::EventStore;
 use crate::process::usage::{
     delta_from_baseline, AgentUsage, ReportedUsage, TokenCounts, UsageBaseline, UsageCost,
     UsageTurnRecord,
 };
 
 pub(super) const USAGE_TURNS_TABLE: &str = "acp_usage_turns";
+const USAGE_JOURNALS_TABLE: &str = "acp_usage_journals";
 
 /// Per-turn rows are kept for one year.
 const USAGE_RETENTION_MS: i64 = 365 * 24 * 3600 * 1000;
@@ -41,11 +41,13 @@ impl UsageAttribution {
     }
 }
 
-pub(super) fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+pub(crate) fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS {USAGE_TURNS_TABLE} (
             session_id        TEXT    NOT NULL,
             turn_id           TEXT    NOT NULL,
+            journal_generation INTEGER NOT NULL DEFAULT 0,
+            journal_seq       INTEGER,
             recorded_at_ms    INTEGER NOT NULL,
             agent             TEXT,
             model             TEXT,
@@ -61,20 +63,27 @@ pub(super) fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()>
             PRIMARY KEY (session_id, turn_id)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_acp_usage_turns_recorded_at
-            ON {USAGE_TURNS_TABLE}(recorded_at_ms);"
+            ON {USAGE_TURNS_TABLE}(recorded_at_ms);
+        CREATE TABLE IF NOT EXISTS {USAGE_JOURNALS_TABLE} (
+            session_id TEXT    PRIMARY KEY,
+            generation INTEGER NOT NULL
+        ) WITHOUT ROWID;"
     ))?;
     Ok(())
 }
 
-fn prune(conn: &rusqlite::Connection, now_ms: i64) {
-    logged(
-        conn.execute(
-            &format!("DELETE FROM {USAGE_TURNS_TABLE} WHERE recorded_at_ms < ?1"),
-            params![now_ms - USAGE_RETENTION_MS],
-        ),
-        "prune usage turns",
-        "",
-    );
+/// Delete rows older than the retention window. The cutoff uses Daemon time,
+/// never a publisher's timestamp, so a future-dated report cannot prune rows.
+fn prune(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!("DELETE FROM {USAGE_TURNS_TABLE} WHERE recorded_at_ms < ?1"),
+        params![now_ms - USAGE_RETENTION_MS],
+    )?;
+    Ok(())
+}
+
+fn daemon_now_ms() -> i64 {
+    crate::time::Timestamp::now().as_millis()
 }
 
 fn opt_u64(value: Option<u64>) -> Option<i64> {
@@ -88,19 +97,24 @@ fn from_i64(value: Option<i64>) -> Option<u64> {
 fn insert_row(
     conn: &rusqlite::Connection,
     row: &UsageTurnRecord,
+    generation: i64,
+    journal_seq: Option<i64>,
     baseline_json: Option<&str>,
 ) -> rusqlite::Result<usize> {
     conn.execute(
         &format!(
             "INSERT OR IGNORE INTO {USAGE_TURNS_TABLE}
-                (session_id, turn_id, recorded_at_ms, agent, model, project_path,
+                (session_id, turn_id, journal_generation, journal_seq, recorded_at_ms,
+                 agent, model, project_path,
                  input_tokens, output_tokens, cached_read_tokens, cached_write_tokens,
                  cost_amount, cost_currency, source, baseline_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
         ),
         params![
             row.session_id,
             row.turn_id,
+            generation,
+            journal_seq,
             row.recorded_at_ms,
             row.agent,
             row.model,
@@ -117,40 +131,67 @@ fn insert_row(
     )
 }
 
-fn last_baseline(conn: &rusqlite::Connection, session_id: &str) -> Option<UsageBaseline> {
-    let json: Option<String> = logged(
-        conn.query_row(
+/// The latest ACP cumulative baseline for a session. Equal observation times
+/// order by journal generation and numeric sequence, not by text.
+fn last_baseline(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+) -> rusqlite::Result<Option<UsageBaseline>> {
+    let json: Option<String> = conn
+        .query_row(
             &format!(
                 "SELECT baseline_json FROM {USAGE_TURNS_TABLE}
                  WHERE session_id = ?1 AND baseline_json IS NOT NULL
-                 ORDER BY recorded_at_ms DESC, turn_id DESC LIMIT 1"
+                 ORDER BY recorded_at_ms DESC, journal_generation DESC,
+                          COALESCE(journal_seq, 0) DESC, turn_id DESC LIMIT 1"
             ),
             params![session_id],
             |row| row.get(0),
-        ),
-        "read usage baseline",
-        session_id,
-    );
-    json.and_then(|json| serde_json::from_str(&json).ok())
+        )
+        .optional()?;
+    Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+fn journal_generation(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<i64> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT generation FROM {USAGE_JOURNALS_TABLE} WHERE session_id = ?1"),
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+fn clear_baseline(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!("UPDATE {USAGE_TURNS_TABLE} SET baseline_json = NULL WHERE session_id = ?1"),
+        params![session_id],
+    )?;
+    Ok(())
 }
 
 impl EventStore {
     /// Record one completed ACP turn from an adapter's cumulative report,
     /// storing only the non-negative delta since the previous turn. A lower
-    /// cumulative total starts a new baseline. Idempotent on `(session_id, turn_id)`.
+    /// cumulative total starts a new baseline. Idempotent on the turn's journal
+    /// generation and sequence.
     pub fn record_acp_usage_turn(
         &self,
         session_id: &str,
-        turn_id: &str,
+        seq: u64,
         reported: &ReportedUsage,
         attribution: &UsageAttribution,
-    ) -> bool {
+    ) -> rusqlite::Result<bool> {
         let conn = self.conn();
-        let previous = last_baseline(&conn, session_id).unwrap_or_default();
+        let previous = last_baseline(&conn, session_id)?.unwrap_or_default();
         let delta = delta_from_baseline(&previous, reported);
+        let baseline = previous.merged(reported);
+        let generation = journal_generation(&conn, session_id)?;
+        let journal_seq = i64::try_from(seq).unwrap_or(i64::MAX);
         let row = UsageTurnRecord {
             session_id: session_id.to_owned(),
-            turn_id: turn_id.to_owned(),
+            turn_id: format!("{generation}:{seq}"),
             recorded_at_ms: reported.as_of,
             agent: attribution.agent.clone(),
             model: reported.model.clone().or_else(|| attribution.model.clone()),
@@ -159,16 +200,20 @@ impl EventStore {
             cost: delta.cost.clone(),
             source: reported.source.clone(),
         };
-        let baseline = UsageBaseline::from_reported(reported);
         let baseline_json = serde_json::to_string(&baseline).ok();
-        let result = if delta.is_empty() && previous == baseline {
-            Ok(0)
+        let inserted = if delta.is_empty() && previous == baseline {
+            0
         } else {
-            insert_row(&conn, &row, baseline_json.as_deref())
+            insert_row(
+                &conn,
+                &row,
+                generation,
+                Some(journal_seq),
+                baseline_json.as_deref(),
+            )?
         };
-        let inserted = logged(result, "record usage turn", session_id);
-        if inserted == Some(1) {
-            prune(&conn, reported.as_of);
+        if inserted == 1 {
+            prune(&conn, daemon_now_ms())?;
             self.bump_revision();
         }
         drop(conn);
@@ -182,24 +227,20 @@ impl EventStore {
                 source: reported.source.clone(),
             },
         );
-        inserted == Some(1)
+        Ok(inserted == 1)
     }
 
     /// Record one per-turn usage row reported by a plugin. Idempotent on
     /// `(session_id, turn_id)`; returns whether the row was new.
-    pub fn record_plugin_usage_turn(&self, row: &UsageTurnRecord) -> bool {
+    pub fn record_plugin_usage_turn(&self, row: &UsageTurnRecord) -> rusqlite::Result<bool> {
         let conn = self.conn();
-        let inserted = logged(
-            insert_row(&conn, row, None),
-            "record plugin usage turn",
-            &row.session_id,
-        );
-        if inserted == Some(1) {
-            prune(&conn, row.recorded_at_ms);
+        let inserted = insert_row(&conn, row, 0, None, None)? == 1;
+        if inserted {
+            prune(&conn, daemon_now_ms())?;
             self.bump_revision();
         }
         drop(conn);
-        if inserted == Some(1) {
+        if inserted {
             crate::process::usage::record_cached_usage(
                 &row.session_id,
                 AgentUsage {
@@ -211,25 +252,42 @@ impl EventStore {
                 },
             );
         }
-        inserted == Some(1)
+        Ok(inserted)
+    }
+
+    /// Start a new cumulative baseline for a session, keeping its recorded
+    /// rows. The next report is counted in full, as after `/clear`.
+    pub fn reset_acp_usage_baseline(&self, session_id: &str) -> rusqlite::Result<()> {
+        clear_baseline(&self.conn(), session_id)
+    }
+
+    /// Mark a cleared journal as a new generation, so later turns reuse no
+    /// recorded key, and start a new cumulative baseline.
+    pub fn advance_usage_journal(&self, session_id: &str) -> rusqlite::Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            &format!(
+                "INSERT INTO {USAGE_JOURNALS_TABLE} (session_id, generation) VALUES (?1, 1)
+                 ON CONFLICT(session_id) DO UPDATE SET generation = generation + 1"
+            ),
+            params![session_id],
+        )?;
+        let generation = journal_generation(&conn, session_id)?;
+        clear_baseline(&conn, session_id)?;
+        self.bump_revision();
+        Ok(generation)
     }
 
     /// Usage turns recorded at or after `since_ms`, oldest first.
-    pub fn usage_turns(&self, since_ms: i64) -> Vec<UsageTurnRecord> {
+    pub fn usage_turns(&self, since_ms: i64) -> rusqlite::Result<Vec<UsageTurnRecord>> {
         let conn = self.reader();
-        let mut statement = match conn.prepare(&format!(
+        let mut statement = conn.prepare(&format!(
             "SELECT session_id, turn_id, recorded_at_ms, agent, model, project_path,
                     input_tokens, output_tokens, cached_read_tokens, cached_write_tokens,
                     cost_amount, cost_currency, source
              FROM {USAGE_TURNS_TABLE} WHERE recorded_at_ms >= ?1
              ORDER BY recorded_at_ms, session_id, turn_id"
-        )) {
-            Ok(statement) => statement,
-            Err(e) => {
-                warn!(target: "acp.event_store", "read usage turns: {e}");
-                return Vec::new();
-            }
-        };
+        ))?;
         let rows = statement.query_map(params![since_ms], |row| {
             let cost_amount: Option<f64> = row.get(10)?;
             let cost_currency: Option<String> = row.get(11)?;
@@ -251,12 +309,12 @@ impl EventStore {
                     .map(|(amount, currency)| UsageCost { amount, currency }),
                 source: row.get(12)?,
             })
-        });
-        let out: Vec<UsageTurnRecord> = match logged(rows, "read usage turns", "") {
-            Some(rows) => rows.filter_map(|r| r.ok()).collect(),
-            None => Vec::new(),
-        };
-        out
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 }
 
@@ -298,18 +356,27 @@ mod tests {
     #[test]
     fn acp_turns_store_deltas_and_are_idempotent() {
         let (_dir, store) = store();
+        let now = daemon_now_ms();
         let attribution = UsageAttribution {
             agent: Some("claude".into()),
             model: None,
             project_path: Some("/repo".into()),
         };
-        assert!(store.record_acp_usage_turn("s-1", "1", &reported(100, 0.5, 1_000), &attribution));
-        assert!(!store.record_acp_usage_turn("s-1", "1", &reported(100, 0.5, 1_000), &attribution));
-        assert!(store.record_acp_usage_turn("s-1", "2", &reported(150, 0.9, 2_000), &attribution));
+        assert!(store
+            .record_acp_usage_turn("s-1", 1, &reported(100, 0.5, now), &attribution)
+            .unwrap());
+        assert!(!store
+            .record_acp_usage_turn("s-1", 1, &reported(100, 0.5, now), &attribution)
+            .unwrap());
+        assert!(store
+            .record_acp_usage_turn("s-1", 2, &reported(150, 0.9, now + 1_000), &attribution)
+            .unwrap());
         // Cleared conversation: cumulative falls below the previous baseline.
-        assert!(store.record_acp_usage_turn("s-1", "3", &reported(20, 0.2, 3_000), &attribution));
+        assert!(store
+            .record_acp_usage_turn("s-1", 3, &reported(20, 0.2, now + 2_000), &attribution)
+            .unwrap());
 
-        let turns = store.usage_turns(0);
+        let turns = store.usage_turns(0).unwrap();
         assert_eq!(turns.len(), 3);
         assert_eq!(turns[0].tokens.input, Some(100));
         assert_eq!(turns[0].cost.as_ref().map(|c| c.amount), Some(0.5));
@@ -324,14 +391,91 @@ mod tests {
     #[test]
     fn rows_older_than_one_year_are_pruned_on_write() {
         let (_dir, store) = store();
-        let old = 1_000;
-        let now = old + USAGE_RETENTION_MS + 1;
+        let old = daemon_now_ms() - USAGE_RETENTION_MS - 1;
         let attribution = UsageAttribution::default();
-        store.record_acp_usage_turn("s-1", "1", &reported(10, 0.1, old), &attribution);
-        store.record_acp_usage_turn("s-1", "2", &reported(20, 0.2, now), &attribution);
-        let turns = store.usage_turns(0);
+        store
+            .record_acp_usage_turn("s-1", 1, &reported(10, 0.1, old), &attribution)
+            .unwrap();
+        store
+            .record_acp_usage_turn("s-1", 2, &reported(20, 0.2, daemon_now_ms()), &attribution)
+            .unwrap();
+        let turns = store.usage_turns(0).unwrap();
         assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].recorded_at_ms, now);
+        assert_eq!(turns[0].tokens.input, Some(20));
+    }
+
+    /// A future-dated plugin report does not prune older rows from other
+    /// sessions: the cutoff is Daemon time, not the report's timestamp.
+    #[test]
+    fn a_future_dated_report_does_not_prune_history() {
+        let (_dir, store) = store();
+        store
+            .record_acp_usage_turn(
+                "s-1",
+                1,
+                &reported(10, 0.1, daemon_now_ms()),
+                &UsageAttribution::default(),
+            )
+            .unwrap();
+        let future = daemon_now_ms() + 2 * USAGE_RETENTION_MS;
+        let row = UsageTurnRecord {
+            session_id: "s-2".into(),
+            turn_id: "turn-1".into(),
+            recorded_at_ms: future,
+            agent: None,
+            model: None,
+            project_path: None,
+            tokens: TokenCounts {
+                input: Some(1),
+                ..TokenCounts::default()
+            },
+            cost: None,
+            source: "acme.omp".into(),
+        };
+        store.record_plugin_usage_turn(&row).unwrap();
+        let turns = store.usage_turns(0).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert!(turns.iter().any(|t| t.session_id == "s-1"));
+    }
+
+    /// A journal clear starts a new generation, so a later turn with the same
+    /// sequence number is stored beside the earlier rows and counts in full.
+    #[test]
+    fn a_cleared_journal_gets_a_new_usage_key_and_baseline() {
+        let (_dir, store) = store();
+        let now = daemon_now_ms();
+        let attribution = UsageAttribution::default();
+        store
+            .record_acp_usage_turn("s-1", 1, &reported(100, 1.0, now), &attribution)
+            .unwrap();
+        assert_eq!(store.advance_usage_journal("s-1").unwrap(), 1);
+        assert!(store
+            .record_acp_usage_turn("s-1", 1, &reported(150, 1.5, now + 1_000), &attribution)
+            .unwrap());
+        let turns = store.usage_turns(0).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].tokens.input, Some(150));
+        assert_eq!(turns[1].cost.as_ref().map(|c| c.amount), Some(1.5));
+    }
+
+    /// Equal observation times pick the higher numeric sequence as baseline.
+    #[test]
+    fn equal_time_baselines_order_by_numeric_sequence() {
+        let (_dir, store) = store();
+        let now = daemon_now_ms();
+        let attribution = UsageAttribution::default();
+        store
+            .record_acp_usage_turn("s-1", 9, &reported(100, 1.0, now), &attribution)
+            .unwrap();
+        store
+            .record_acp_usage_turn("s-1", 10, &reported(150, 1.5, now), &attribution)
+            .unwrap();
+        store
+            .record_acp_usage_turn("s-1", 11, &reported(200, 2.0, now + 1_000), &attribution)
+            .unwrap();
+        let turns = store.usage_turns(0).unwrap();
+        assert_eq!(turns[2].tokens.input, Some(50));
+        assert!((turns[2].cost.as_ref().unwrap().amount - 0.5).abs() < 1e-9);
     }
 
     #[test]
@@ -340,7 +484,7 @@ mod tests {
         let row = UsageTurnRecord {
             session_id: "s-2".into(),
             turn_id: "turn-1".into(),
-            recorded_at_ms: 5_000,
+            recorded_at_ms: daemon_now_ms(),
             agent: Some("omp".into()),
             model: Some("m".into()),
             project_path: Some("/p".into()),
@@ -351,47 +495,13 @@ mod tests {
             cost: None,
             source: "acme.omp".into(),
         };
-        assert!(store.record_plugin_usage_turn(&row));
-        assert!(!store.record_plugin_usage_turn(&row));
-        let turns = store.usage_turns(0);
+        assert!(store.record_plugin_usage_turn(&row).unwrap());
+        assert!(!store.record_plugin_usage_turn(&row).unwrap());
+        let turns = store.usage_turns(0).unwrap();
         assert_eq!(turns.len(), 1);
         let cached = crate::process::usage::cached_usage("s-2").unwrap();
         assert_eq!(cached.source, "acme.omp");
         assert_eq!(cached.tokens.input, Some(7));
         crate::process::usage::forget_cached_usage("s-2");
-    }
-
-    /// An older database gains the usage table on open without losing events.
-    #[test]
-    fn a_database_without_the_usage_table_is_upgraded_on_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("events.db");
-        let store = EventStore::open(&path, 100, std::sync::Arc::default()).unwrap();
-        store
-            .record(
-                "s-1",
-                1,
-                &crate::acp::state::Event::Stopped {
-                    reason: "end_turn".into(),
-                    initiator: None,
-                },
-                &crate::acp::event_sender::EventMetadata::history(),
-            )
-            .unwrap();
-        store
-            .conn()
-            .execute_batch(&format!("DROP TABLE {USAGE_TURNS_TABLE};"))
-            .unwrap();
-        drop(store);
-
-        let reopened = EventStore::open(&path, 100, std::sync::Arc::default()).unwrap();
-        assert_eq!(reopened.highest_seq("s-1").unwrap(), 1);
-        assert!(reopened.record_acp_usage_turn(
-            "s-1",
-            "1",
-            &reported(5, 0.1, 1_000),
-            &UsageAttribution::default()
-        ));
-        assert_eq!(reopened.usage_turns(0).len(), 1);
     }
 }

@@ -1288,6 +1288,7 @@ async fn publish_usage(
     let store = Arc::clone(&deps.session_service.acp_event_store);
     let recorded = tokio::task::spawn_blocking(move || store.record_plugin_usage_turn(&row))
         .await
+        .map_err(|e| DispatchError::internal(format!("usage publish failed: {e}")))?
         .map_err(|e| DispatchError::internal(format!("usage publish failed: {e}")))?;
     Ok(UsagePublishResponse { recorded })
 }
@@ -4476,7 +4477,7 @@ api_version = 76
             .await
             .expect("same turn is idempotent");
         assert_eq!(again["recorded"], false);
-        let rows = deps.session_service.acp_event_store.usage_turns(0);
+        let rows = deps.session_service.acp_event_store.usage_turns(0).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].tokens.input, Some(10));
         assert_eq!(rows[0].source, "cron");
