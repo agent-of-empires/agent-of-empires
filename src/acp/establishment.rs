@@ -1493,11 +1493,35 @@ impl NativeRequestContext {
         self.stop_terminal.is_some()
     }
 
+    pub(super) fn matches_submitted_stop_turn(
+        &self,
+        original: &Self,
+        claim: &std::sync::Arc<super::acp_client::lifecycle::TerminalClaim>,
+        epoch: u64,
+    ) -> bool {
+        self.stop_terminal.as_ref().is_some_and(|stop| {
+            stop.epoch == epoch
+                && std::sync::Arc::ptr_eq(&stop.claim, claim)
+                && Some(stop.prompt) == original.correlation()
+                && self.continues_turn(original)
+        })
+    }
+
     /// A host terminal may follow its unchanged turn across an auxiliary
     /// generation. The drain keeps both exclusions through the durable append.
     pub(super) fn stop_terminal_guard(
         &self,
         nonblocking: bool,
+    ) -> anyhow::Result<StopTerminalGuard<'_>> {
+        self.stop_terminal_guard_with(nonblocking, || true)
+    }
+
+    /// Let the disconnected owner claim the original terminal only after
+    /// acquiring the same exclusions used by an SDK-published Stop.
+    pub(super) fn stop_terminal_guard_with(
+        &self,
+        nonblocking: bool,
+        claim: impl FnOnce() -> bool,
     ) -> anyhow::Result<StopTerminalGuard<'_>> {
         let terminal = self
             .stop_terminal
@@ -1516,7 +1540,7 @@ impl NativeRequestContext {
                 .session
                 .lock_effect_guard(receipt, nonblocking, true)?;
         anyhow::ensure!(
-            terminal.claim.claimed_turn() == Some(terminal.epoch),
+            claim() && terminal.claim.claimed_turn() == Some(terminal.epoch),
             EstablishmentRefusal::Superseded
         );
         Ok(StopTerminalGuard {

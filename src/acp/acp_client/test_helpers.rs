@@ -31,6 +31,11 @@ pub type SdkTestGate = (
     tokio::sync::oneshot::Receiver<()>,
 );
 
+pub(super) type ReattachDialObservation = (
+    Option<std::path::PathBuf>,
+    tokio::sync::mpsc::UnboundedSender<()>,
+);
+
 pub struct TrackingObservation {
     pub tasks: std::sync::Arc<crate::acp::task_transcript::ActiveTasks>,
     pub agents: std::sync::Arc<crate::acp::background_agent::ActiveAgents>,
@@ -96,6 +101,20 @@ impl Future for SdkTaskObservation {
 }
 
 impl super::AcpClient {
+    pub fn test_observe_reattach_dials(
+        &self,
+        socket_path: Option<std::path::PathBuf>,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<()> {
+        let (attempts, observed) = tokio::sync::mpsc::unbounded_channel();
+        assert!(self
+            .test_reattach_dial
+            .lock()
+            .unwrap()
+            .replace((socket_path, attempts))
+            .is_none());
+        observed
+    }
+
     pub fn test_session_state(&self) -> std::sync::Arc<super::SessionState> {
         self.reattach.as_ref().unwrap().state.clone()
     }

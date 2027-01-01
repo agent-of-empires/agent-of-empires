@@ -26,9 +26,10 @@ use super::{
     ResumeReservation, SeqMap, SharedSet, Supervisor, SupervisorError, WorkerKind, Workers,
     MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
 };
-use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
-use crate::acp::event_sender::{AcpEventData, EventScope, SdkEvent};
+use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, LostAdoptedForce, SpawnConfig};
+use crate::acp::event_sender::{AcpEventData, EventMetadata, EventScope, SdkEvent};
 use crate::acp::mcp_stamp::McpStamp;
+use crate::acp::protocol::{AcpOperationMetadata, AcpPromptObservation};
 use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
 };
@@ -237,6 +238,12 @@ struct Recovery {
     attempts: u32,
 }
 
+enum ControlRecovery {
+    Reattached(mpsc::Receiver<SdkEvent>),
+    Lost,
+    Forced(NativeEventOrigin),
+}
+
 /// Only the authority and persistence inputs travel to the shared writer.
 struct PublicationAuthority<S> {
     session_id: String,
@@ -429,7 +436,7 @@ impl<S: BroadcastSink> Drain<S> {
 
     async fn run(mut self, mut lease: Lease, mut inbound: mpsc::Receiver<SdkEvent>) {
         loop {
-            let (returned, end) = self.pump(inbound, &lease).await;
+            let (returned, mut end) = self.pump(inbound, &lease).await;
             self = returned;
             if self.identity_only
                 || lease
@@ -477,7 +484,7 @@ impl<S: BroadcastSink> Drain<S> {
             }
             let probe = self.probe_container(&lease).await;
             if matches!(probe, Some((ContainerState::Gone, _))) {
-                self.retire_closed_handle(&lease, true).await;
+                self.retire_closed_handle(&lease, true, None).await;
                 return;
             }
             let reload_unconfirmed =
@@ -511,11 +518,27 @@ impl<S: BroadcastSink> Drain<S> {
                 return;
             }
             if !end.agent_unresponsive {
-                let (returned, next_inbound) = self.recover_control_loss(&lease, &end).await;
+                let (returned, recovery) = self.recover_control_loss(&lease, &end).await;
                 self = returned;
-                if let Some(next_inbound) = next_inbound {
-                    inbound = next_inbound;
-                    continue;
+                match recovery {
+                    ControlRecovery::Reattached(next_inbound) => {
+                        inbound = next_inbound;
+                        continue;
+                    }
+                    ControlRecovery::Forced(origin) => {
+                        // The ordered writer signalled under the exact Native and registry
+                        // guards. Do not let a budget decision detach an unproved runner.
+                        let owner = origin
+                            .owner
+                            .expect("submitted Force owns an attested runner");
+                        wait_for_exit(&*self.process_control, owner, Duration::from_secs(3)).await;
+                        if self.process_control.is_alive(owner) {
+                            self.retire_closed_handle(&lease, false, Some(owner)).await;
+                            return;
+                        }
+                        end.escalated_stop = Some(origin);
+                    }
+                    ControlRecovery::Lost => {}
                 }
             }
             self.recovery = None;
@@ -1114,6 +1137,105 @@ impl<S: BroadcastSink> Drain<S> {
 }
 
 impl<S: BroadcastSink> PublicationAuthority<S> {
+    fn try_publish_recovered_force(
+        &self,
+        lease: &Lease,
+        client: &AcpClient,
+        force: &LostAdoptedForce,
+        control: &dyn ProcessControl,
+    ) -> Result<Option<NativeEventOrigin>, PublicationWait> {
+        let Some(owner) = client.connected_runner().filter(|owner| {
+            lease.spawned_runner() == Some(*owner) && owner.birth_fingerprint.is_some()
+        }) else {
+            return Ok(None);
+        };
+        let Some(correlation) = force.scope.correlation() else {
+            return Ok(None);
+        };
+        let workers = self
+            .workers
+            .try_lock()
+            .map_err(|_| PublicationWait::Workers(Arc::clone(&self.workers)))?;
+        let lifecycle = super::try_lock_recover(&self.lifecycle)
+            .ok_or_else(|| PublicationWait::Lifecycle(Arc::clone(&self.lifecycle)))?;
+        if self.identity_only
+            || lease.cancellation().is_cancelled()
+            || lease.retirement().identity_scope().is_some()
+            || lease.retirement().binding_checkpoint().is_some()
+            || lease
+                .retirement()
+                .detaching
+                .load(std::sync::atomic::Ordering::Acquire)
+            || !force.scope.receipt.as_ref().is_some_and(|receipt| {
+                receipt.owner == owner && receipt.attempt.session_id == self.session_id
+            })
+            || !lifecycle
+                .running(&self.session_id)
+                .is_some_and(|(current, identity)| current == *lease && identity == Some(owner))
+            || !workers.get(&self.session_id).is_some_and(|handle| {
+                handle.lease == *lease && std::ptr::eq(handle.client.as_ref(), client)
+            })
+        {
+            return Ok(None);
+        }
+        let stop = match force.scope.stop_terminal_guard_with(true, || {
+            !lease.cancellation().is_cancelled()
+                && worker_registry::peek_restart_marker(&self.session_id) != Some(owner.generation)
+                && client.claim_lost_adopted_force(force)
+        }) {
+            Ok(stop) => stop,
+            Err(error) if error.is::<worker_registry::RegistryBusy>() => {
+                return Err(PublicationWait::StopTerminal {
+                    context: Arc::new(force.scope.clone()),
+                    id: self.session_id.clone(),
+                });
+            }
+            Err(_) => return Ok(None),
+        };
+        let mut data = AcpEventData::from_host(Event::Stopped {
+            reason: "user_forced".into(),
+            initiator: None,
+        });
+        data.metadata = EventMetadata {
+            scope: EventScope::OperationCurrent,
+            native_origin: Some(stop.origin),
+            operation: Some(AcpOperationMetadata {
+                correlation,
+                outcome: None,
+            }),
+            stopped_prompt: Some(stop.prompt),
+            prompt_observation: Some(AcpPromptObservation::Written {
+                window_id: force.head.window_id,
+            }),
+            ..EventMetadata::history()
+        };
+        let (slot, seq) =
+            super::with_session_sequence(&self.next_seqs, &self.session_id, |slot, current| {
+                *current = current.saturating_add(1);
+                (Arc::clone(slot), *current)
+            });
+        // No await or registry unlock between the exact-turn claim and TERM.
+        // Even a failed append or a refused replacement cannot detach this owner alive.
+        _ = control.terminate_group(owner);
+        drop(lifecycle);
+        drop(workers);
+        let (stored_seq, persisted) = self.sink.publish_replay_from_worker(
+            &self.session_id,
+            seq,
+            &data,
+            lease.epoch(),
+            None,
+            None,
+        );
+        if persisted && stored_seq < seq {
+            slot.rollback(seq);
+        }
+        if !persisted {
+            warn!(target: "acp.supervisor", session = %self.session_id, "recovered Force terminal was not persisted; retiring its runner anyway");
+        }
+        Ok(Some(stop.origin))
+    }
+
     fn try_publish_connection_loss(
         &self,
         lease: &Lease,
@@ -1779,13 +1901,18 @@ impl<S: BroadcastSink> Drain<S> {
 
     /// Keep ownership until a native, requested, or unprovable teardown settles.
     async fn drop_handle(&self, lease: &Lease) {
-        self.retire_closed_handle(lease, false).await;
+        self.retire_closed_handle(lease, false, None).await;
     }
 
-    async fn retire_closed_handle(&self, lease: &Lease, gone: bool) {
+    async fn retire_closed_handle(
+        &self,
+        lease: &Lease,
+        gone: bool,
+        forced: Option<RunnerIdentity>,
+    ) {
         let mut detached = false;
         let (lease, gone) = loop {
-            match self.try_drop_handle(lease, gone, detached).await {
+            match self.try_drop_handle(lease, gone, detached, forced).await {
                 Ok(ClosedHandle::Done) => return,
                 Ok(ClosedHandle::Retire(lease, gone)) => break (lease, gone),
                 Ok(ClosedHandle::DetachWork) => {
@@ -1825,6 +1952,7 @@ impl<S: BroadcastSink> Drain<S> {
         lease: &Lease,
         gone: bool,
         detached: bool,
+        forced: Option<RunnerIdentity>,
     ) -> Result<ClosedHandle, ()> {
         let mut workers = self.workers.lock().await;
         let mut lifecycle = lock_recover(&self.lifecycle);
@@ -1869,7 +1997,13 @@ impl<S: BroadcastSink> Drain<S> {
             && identity.is_none_or(|owner| {
                 worker_registry::peek_restart_marker(&self.session_id) != Some(owner.generation)
             });
-        let needs_retirement = requested || owner_ended
+        let force_owns_runner = forced.is_some_and(|owner| {
+            identity == Some(owner)
+                && record
+                    .as_ref()
+                    .is_none_or(|record| owner.owns_record(record))
+        });
+        let needs_retirement = requested || owner_ended || force_owns_runner
             || record.as_ref().is_some_and(|record|
                 record.agent_key == "prime-agent" || record.prime_runtime.is_some())
             || workers.get(&self.session_id).is_some_and(|handle| matches!(
@@ -1927,7 +2061,7 @@ impl<S: BroadcastSink> Drain<S> {
         mut self,
         lease: &Lease,
         end: &StreamEnd,
-    ) -> (Self, Option<mpsc::Receiver<SdkEvent>>) {
+    ) -> (Self, ControlRecovery) {
         let recovery = self.recovery.take().filter(|_| !end.established);
         let observed = {
             let workers = self.workers.lock().await;
@@ -1946,19 +2080,18 @@ impl<S: BroadcastSink> Drain<S> {
                 .map(|handle| (Arc::clone(&handle.client), handle.client.control_loss()))
         };
         let Some((client, observed)) = observed else {
-            return (self, None);
+            return (self, ControlRecovery::Lost);
         };
         let (loss, attempts) = match recovery {
             Some(recovery) if end.startup_failed || observed.is_some() => {
                 (recovery.loss, recovery.attempts)
             }
             Some(recovery) => {
-                self = self.report_control_loss(lease, client, recovery.loss).await;
-                return (self, None);
+                return self.finish_control_loss(lease, client, recovery.loss).await;
             }
             None => match observed {
                 Some(loss) => (loss, 0),
-                None => return (self, None),
+                None => return (self, ControlRecovery::Lost),
             },
         };
         match self
@@ -1967,13 +2100,56 @@ impl<S: BroadcastSink> Drain<S> {
         {
             Some((inbound, recovery)) => {
                 self.recovery = Some(recovery);
-                (self, Some(inbound))
+                (self, ControlRecovery::Reattached(inbound))
             }
-            None => {
-                self = self.report_control_loss(lease, client, loss).await;
-                (self, None)
+            None => self.finish_control_loss(lease, client, loss).await,
+        }
+    }
+
+    async fn finish_control_loss(
+        self,
+        lease: &Lease,
+        client: Arc<AcpClient>,
+        loss: ControlLoss,
+    ) -> (Self, ControlRecovery) {
+        // Claim and retire before the generic lost terminal can consume the turn.
+        if let Some(force) = client.lost_adopted_force(loss) {
+            let authority = self.publication_authority();
+            loop {
+                let attempt = Arc::clone(&authority);
+                let lease = lease.clone();
+                let force = force.clone();
+                let client = Arc::clone(&client);
+                let control = Arc::clone(&self.process_control);
+                let result = super::sink::write_worker(
+                    self.sink.as_ref(),
+                    move || attempt.try_publish_recovered_force(&lease, &client, &force, &*control),
+                    #[cfg(any(test, debug_assertions))]
+                    None,
+                )
+                .await
+                .expect("event writer dropped recovered Force publication attempt");
+                match result {
+                    Ok(Some(origin)) => return (self, ControlRecovery::Forced(origin)),
+                    Ok(None) => break,
+                    Err(wait) => {
+                        if !wait
+                            .settled(
+                                #[cfg(any(test, debug_assertions))]
+                                None,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                }
             }
         }
+        (
+            self.report_control_loss(lease, client, loss).await,
+            ControlRecovery::Lost,
+        )
     }
 
     async fn report_control_loss(
@@ -3678,6 +3854,16 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub fn test_drain_lifecycle_available(&self) -> bool {
         self.lifecycle.try_lock().is_ok()
     }
+    pub async fn test_fill_restart_budget(&self, lease: &Lease) {
+        let mut workers = self.workers.lock().await;
+        let handle = workers
+            .get_mut(lease.session_id())
+            .expect("installed worker");
+        assert_eq!(&handle.lease, lease);
+        assert!(handle.restart_history.is_empty());
+        handle.restart_history = vec![Instant::now(); MAX_RESPAWNS_IN_WINDOW as usize];
+    }
+
     pub async fn test_drain_restart_count(&self, id: &str) -> Option<usize> {
         self.workers
             .lock()

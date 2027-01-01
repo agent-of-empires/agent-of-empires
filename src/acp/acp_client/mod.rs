@@ -162,7 +162,11 @@ pub struct AcpClient {
     shutdown_gate: Mutex<()>,
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     control_loss: Option<control::ControlLossHandle>,
+    // Retain the last ordered prompt slot without keeping the control socket alive.
+    control_completion: Option<Arc<std::sync::Mutex<control::PromptCompletion>>>,
     reattach: Option<Box<ReattachSpec>>,
+    #[cfg(any(test, debug_assertions))]
+    test_reattach_dial: std::sync::Mutex<Option<test_helpers::ReattachDialObservation>>,
     turns: Arc<TurnTracker>,
     claims: Arc<aoe_ingress::Claims>,
     /// Prompts accepted before the session exists.
@@ -196,7 +200,18 @@ pub struct CancelGrace {
     pub scope: Option<crate::acp::establishment::NativeRequestContext>,
     adopted_window: Option<crate::acp::protocol::AcpPromptWindowId>,
     force_stopped: bool,
+    force_head: Option<crate::acp::control_protocol::NativePromptHead>,
 }
+
+/// The exact adopted prompt still owed an accepted Force after Control EOF.
+#[derive(Clone)]
+pub(super) struct LostAdoptedForce {
+    pub scope: crate::acp::establishment::NativeRequestContext,
+    pub head: crate::acp::control_protocol::NativePromptHead,
+    epoch: u64,
+    turn: crate::acp::state::TurnIdentity,
+}
+
 /// The neutral profile when a failed proxy left the adapter unmediated.
 fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::AgentProfile {
     if degraded {
@@ -488,6 +503,9 @@ impl Launch {
             ConnectMode::Resume { .. }
         )));
         let connected_runner = runner.as_ref().map(|runner| runner.control.peer_identity());
+        let control_completion = runner
+            .as_ref()
+            .map(|runner| Arc::clone(&runner.control.completion));
         let projection = self.projection;
         let _ = connection_state.projection.set(Arc::clone(&projection));
         let event_tx = EventSender::tracked(event_tx, Arc::clone(&projection), connected_runner);
@@ -613,7 +631,10 @@ impl Launch {
             connection_task: std::sync::Mutex::new(Some(task)),
             _prime_runtime: None,
             control_loss: None,
+            control_completion,
             reattach: None,
+            #[cfg(any(test, debug_assertions))]
+            test_reattach_dial: Default::default(),
             turns: self.state.turns.clone(),
             claims: self.state.claims.clone(),
             pre_assignment,
@@ -857,7 +878,10 @@ impl AcpClient {
             connection_task: std::sync::Mutex::new(None),
             _prime_runtime: None,
             control_loss: None,
+            control_completion: None,
             reattach: None,
+            #[cfg(any(test, debug_assertions))]
+            test_reattach_dial: Default::default(),
             turns: Arc::default(),
             claims: Arc::default(),
             pre_assignment: Arc::new(PreAssignment::new(true)),
@@ -1783,6 +1807,110 @@ impl AcpClient {
                 .is_none_or(|spec| spec.state.terminal_claim.claim())
     }
 
+    pub(super) fn lost_adopted_force(&self, loss: ControlLoss) -> Option<LostAdoptedForce> {
+        if !loss.turn_in_flight
+            || self.connection_state.is_stopping()
+            || self.connection_unavailable().is_none_or(|unavailable| {
+                unavailable.source != crate::acp::state::AcpConnectionSource::Control
+            })
+        {
+            return None;
+        }
+        let state = &self.reattach.as_ref()?.state;
+        let completion = self.control_completion.as_ref()?.lock().unwrap();
+        let control::PromptCompletion::Adopted(Some(head)) = &*completion else {
+            return None;
+        };
+        let epoch = state.terminal_claim.current_turn();
+        if state.terminal_claim.claimed() {
+            return None;
+        }
+        let grace = state.cancel_deadline.lock().unwrap();
+        let grace = grace.as_ref().filter(|grace| {
+            grace.force_stopped && grace.turn == epoch && grace.force_head.as_ref() == Some(head)
+        })?;
+        let scope = grace.scope.as_ref()?;
+        let projection = self.establishment_projection()?;
+        let receipt = projection.receipt_snapshot()?;
+        let applied = projection.applied()?;
+        if receipt.owner.birth_fingerprint.is_none()
+            || self.connected_runner != Some(receipt.owner)
+            || applied.attempt_id != receipt.attempt.id
+            || applied.choice.acp_session_id.as_deref() != receipt.session_id()
+            || !scope.receipt.as_ref().is_some_and(|captured| {
+                captured == &receipt && captured.same_store(receipt.store.as_ref())
+            })
+            || !scope.matches_submitted_stop_turn(
+                &crate::acp::establishment::NativeRequestContext::new(
+                    head.scope.clone(),
+                    Some(receipt),
+                ),
+                &state.terminal_claim,
+                epoch,
+            )
+        {
+            return None;
+        }
+        Some(LostAdoptedForce {
+            scope: scope.clone(),
+            head: head.clone(),
+            epoch,
+            // Resume may have reprojected the UI turn. The frozen native head
+            // and claim epoch, not that projection's ordinal, prove continuity.
+            turn: state.turns.current()?,
+        })
+    }
+
+    /// Only the latest ordered head on this disconnected client is known here.
+    /// A native result already observed by the SDK must win over the fallback.
+    pub(super) fn claim_lost_adopted_force(&self, force: &LostAdoptedForce) -> bool {
+        let Some((state, completion)) = self
+            .reattach
+            .as_ref()
+            .zip(self.control_completion.as_ref())
+            .map(|(spec, completion)| (&spec.state, completion))
+        else {
+            return false;
+        };
+        let completion = completion.lock().unwrap();
+        if !matches!(&*completion, control::PromptCompletion::Adopted(Some(head)) if head == &force.head)
+        {
+            return false;
+        }
+        let claimed = state.terminal_claim.claim_and_publish(
+            force.epoch,
+            || {
+                !self.connection_state.is_stopping()
+                    && state.turns.current() == Some(force.turn)
+                    && state
+                        .cancel_deadline
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|grace| {
+                            grace.force_stopped
+                                && grace.turn == force.epoch
+                                && grace.force_head.as_ref() == Some(&force.head)
+                                && grace.scope.as_ref().is_some_and(|scope| {
+                                    scope.scope == force.scope.scope
+                                        && scope
+                                            .receipt
+                                            .as_ref()
+                                            .zip(force.scope.receipt.as_ref())
+                                            .is_some_and(|(current, captured)| {
+                                                Arc::ptr_eq(current, captured)
+                                            })
+                                })
+                        })
+            },
+            || *state.cancel_deadline.lock().unwrap() = None,
+        );
+        if claimed {
+            state.turns.end(Some(force.turn));
+        }
+        claimed
+    }
+
     /// Dial the same runner again after [`Self::control_loss`]. Ready before
     /// the resume, whose replay the caller must drain; `AcpSessionAssigned`
     /// confirms it.
@@ -1794,6 +1922,18 @@ impl AcpClient {
         launch_lease: crate::acp::runner_lifecycle::Lease,
     ) -> Result<Self, AcpError> {
         let spec = *self.reattach.clone().ok_or(AcpError::NotRunning)?;
+        #[cfg(any(test, debug_assertions))]
+        let spec = if let Some((path, attempts)) = self.test_reattach_dial.lock().unwrap().as_ref()
+        {
+            _ = attempts.send(());
+            let mut spec = spec;
+            if let Some(path) = path {
+                spec.socket_path.clone_from(path);
+            }
+            spec
+        } else {
+            spec
+        };
         let unsuccessful_main = spec.state.terminal_claim.failed();
         let mode = ConnectMode::Resume {
             acp_session_id: stored_acp_session_id,

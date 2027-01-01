@@ -1319,13 +1319,22 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
         bounded(outcome).await.unwrap()
     }
 
-    // None lets the native response win before Force stop executes.
-    for (stop_first, queued_prompt, control_eof) in [
-        (Some(false), false, false),
-        (Some(true), false, false),
-        (Some(false), true, false),
-        (Some(false), false, true),
-        (None, false, false),
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Reconnect {
+        Succeeds,
+        BudgetRefused,
+        Exhausted,
+    }
+
+    // None for stop_first lets the native response win before Force executes.
+    for (stop_first, queued_prompt, reconnect) in [
+        (Some(false), false, None),
+        (Some(true), false, None),
+        (Some(false), true, None),
+        (Some(false), false, Some(Reconnect::Succeeds)),
+        (Some(false), false, Some(Reconnect::BudgetRefused)),
+        (Some(false), false, Some(Reconnect::Exhausted)),
+        (None, false, None),
     ] {
         with_managed(|scope| {
             Box::pin(async move {
@@ -1390,14 +1399,29 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
                     runner.observe_cancel().await;
                 }
                 let state = runner.state();
-                let queue_gate = (queued_prompt || control_eof).then(|| {
+                let queue_gate = (queued_prompt || reconnect.is_some()).then(|| {
                     let (gate, release, entered) = scope.gate();
                     *state.cancel_after_send.lock().unwrap() = Some(gate);
                     (release, entered)
                 });
+                let mut dials = if let Some(reconnect) = reconnect {
+                    if reconnect == Reconnect::BudgetRefused {
+                        scope.state.acp_supervisor.test_fill_restart_budget(&runner.client.lease).await;
+                    }
+                    let dial_path = (reconnect == Reconnect::Exhausted).then(|| {
+                        // A file in the parent path returns ENOTDIR immediately. The real
+                        // reattach still checks the live registry owner and dials a socket.
+                        let parent = runner.directory.path().join("no-dir");
+                        std::fs::write(&parent, "not a directory").unwrap();
+                        parent.join("r")
+                    });
+                    Some(actual.test_observe_reattach_dials(dial_path))
+                } else {
+                    None
+                };
                 bounded(scope.state.acp_supervisor.force_end_turn(&id)).await;
                 let forced = runner.observe_cancel().await;
-                if control_eof {
+                if reconnect.is_some() {
                     let (release, entered) = queue_gate.unwrap();
                     bounded(entered).await.unwrap();
                     let grace = state.cancel_deadline.lock().unwrap().clone()
@@ -1490,6 +1514,19 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
                     .collect();
                 assert_eq!(terminals.len(), 1);
                 let stop = &terminals[0].metadata;
+                if let Some(dials) = &mut dials {
+                    // The terminal is downstream of successful resume or the final
+                    // fallback decision. Subsequent replacement is not a reattach.
+                    let mut attempts = 0;
+                    while dials.try_recv().is_ok() {
+                        attempts += 1;
+                    }
+                    assert_eq!(attempts, match reconnect.unwrap() {
+                        Reconnect::Succeeds => 1,
+                        Reconnect::BudgetRefused => 0,
+                        Reconnect::Exhausted => 3,
+                    }, "{reconnect:?}");
+                }
                 // The old implementation published an unscoped host terminal
                 // and left the runner alive. Retire it through the public path
                 // before reporting red, so the harness still proves cleanup.
@@ -1506,6 +1543,37 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
                 let folded = scope.state.session_service.fold_control_state(&id).await.unwrap();
                 assert!(!folded.turn_active);
                 assert!(!folded.cancelling);
+
+                if reconnect == Some(Reconnect::BudgetRefused) {
+                    use crate::acp::supervisor::test_support::{runner_record, wait_original_reaped};
+
+                    runner.event_since(start, |event| matches!(event,
+                        Event::SessionNotice { key: Some(key), .. } if key == "restart-budget"
+                    )).await;
+                    let owner = actual.connected_runner().unwrap();
+                    assert_eq!(predecessor.physical.spawned_runner(), Some(owner));
+                    let mut waited = predecessor.physical.test_child_wait_completed();
+                    assert_eq!(*bounded(waited.wait_for(Option::is_some)).await.unwrap(), Some(true));
+                    wait_original_reaped(owner.pid, owner.birth_fingerprint.unwrap()).await;
+                    let native = scope.original_native_proof(&predecessor.physical);
+                    assert_eq!(native.runner, owner);
+                    wait_original_reaped(native.pid, crate::process::process_birth_fingerprint(&native.birth)).await;
+                    bounded(async {
+                        while scope.state.acp_supervisor.test_drain_restart_count(&id).await.is_some()
+                            || runner_record(&id).await.is_some()
+                        {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }).await;
+                    assert!(scope.state.acp_supervisor.running_lease(&id).is_none());
+                    assert_eq!(runner.native.requests(), ["initialize", "session/new", "session/prompt", "session/cancel"]);
+                    assert!(replacement_peer.requests().is_empty(), "budget refusal must not dispatch Load");
+                    let persisted = runner.store.replay_from(&id, original.prefix).unwrap();
+                    assert_eq!(persisted.iter().filter(|stored|
+                        matches!(stored.event.as_ref(), Event::Stopped { .. })
+                    ).count(), 1);
+                    return;
+                }
 
                 bounded(reconcile_until(&scope.state, &runner.client.lease, async {
                     loop {

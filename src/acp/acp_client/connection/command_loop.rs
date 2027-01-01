@@ -728,7 +728,7 @@ impl Session {
                                 if let Some(entered) = shared.connection_state
                                     .test_cancel_reservation_pending.lock().unwrap().take()
                                 {
-                                    let _ = entered.send(());
+                                    _ = entered.send(());
                                 }
                             }
                             result
@@ -745,11 +745,11 @@ impl Session {
                                     let gate = shared.connection_state
                                         .test_cancel_before_admission.lock().unwrap().take();
                                     if let Some((entered, release)) = gate {
-                                        let _ = entered.send(());
+                                        _ = entered.send(());
                                         // Model OS preemption in this synchronous guarded
                                         // section without yielding the enclosing SDK poll.
                                         std::thread::scope(|scope| {
-                                            let _ = scope.spawn(|| release.blocking_recv()).join();
+                                            _ = scope.spawn(|| release.blocking_recv()).join();
                                         });
                                     }
                                 }
@@ -779,7 +779,7 @@ impl Session {
                                     if let Some(refused) = shared.connection_state
                                         .test_cancel_admission_refused.lock().unwrap().take()
                                     {
-                                        let _ = refused.send(());
+                                        _ = refused.send(());
                                     }
                                 }
                                 match admitted {
@@ -984,8 +984,8 @@ impl Session {
                             shared.wait_after_cancel_send().await;
                         }
                         let (stop, window) = adopted_stop
-                            .map_or((None, None), |(context, window)| {
-                                (Some(context), Some(window))
+                            .map_or((None, None), |(context, head)| {
+                                (Some(context), Some(head.window_id))
                             });
                         let armed = self.arm_cancel_grace(&stop, turn, claimed, window);
                         if let Some((deadline, true)) = armed {
@@ -1048,7 +1048,7 @@ impl Session {
                         match self.adopted_stop_scope(&scope, turn) {
                             Ok(stop) => stop,
                             Err(error) => {
-                                let _ = respond_to.send(Err(control_write_failed(&error)));
+                                _ = respond_to.send(Err(control_write_failed(&error)));
                                 continue;
                             }
                         }
@@ -1060,10 +1060,8 @@ impl Session {
                         continue;
                     }
                     if adopted {
-                        let (scope, adopted_window) = adopted_stop
-                            .map_or((None, None), |(context, window)| {
-                                (Some(context), Some(window))
-                            });
+                        let (scope, force_head) = adopted_stop.unzip();
+                        let adopted_window = force_head.as_ref().map(|head| head.window_id);
                         // Force stop uses the same exact-turn publication and runner
                         // retirement as an expired adopted Cancel, without its grace.
                         shared.terminal_claim.with_current_epoch(turn, || {
@@ -1075,10 +1073,11 @@ impl Session {
                                         scope,
                                         adopted_window,
                                         force_stopped: true,
+                                        force_head,
                                     });
                             }
                         });
-                        let _ = respond_to.send(Ok(ForceStopOutcome::Active));
+                        _ = respond_to.send(Ok(ForceStopOutcome::Active));
                         #[cfg(any(test, debug_assertions))]
                         shared.wait_after_cancel_send().await;
                         continue;
@@ -1159,7 +1158,7 @@ impl Session {
     ) -> Result<
         Option<(
             NativeRequestContext,
-            crate::acp::protocol::AcpPromptWindowId,
+            crate::acp::control_protocol::NativePromptHead,
         )>,
         agent_client_protocol::Error,
     > {
@@ -1180,7 +1179,7 @@ impl Session {
             .clone()
             .with_submitted_stop_terminal(&original, Arc::clone(&self.shared.terminal_claim), turn)
             .ok_or_else(invalid)?;
-        Ok(Some((stop, head.window_id)))
+        Ok(Some((stop, head.clone())))
     }
 
     /// Claim an idle terminal without overriding an already-completed turn.

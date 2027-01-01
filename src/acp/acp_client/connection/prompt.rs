@@ -998,6 +998,7 @@ impl Session {
                             scope: scope.clone(),
                             adopted_window,
                             force_stopped: false,
+                            force_head: None,
                         });
                         Some((deadline, true))
                     }
