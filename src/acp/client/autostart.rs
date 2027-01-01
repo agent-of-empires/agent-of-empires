@@ -40,7 +40,7 @@ fn saved_port_in(dir: &Path) -> Option<u16> {
 fn load_or_generate_port_in(dir: &Path) -> u16 {
     saved_port_in(dir).unwrap_or_else(|| {
         let port = random_port();
-        let _ = std::fs::write(dir.join("serve.last_port"), port.to_string());
+        _ = std::fs::write(dir.join("serve.last_port"), port.to_string());
         port
     })
 }

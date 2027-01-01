@@ -199,7 +199,7 @@ pub fn save_repo_config(project_path: &Path, config: &RepoConfig) -> Result<()> 
             tracing::info!(target: "session.store", "Removed legacy .aoe/config.toml after migrating to .agent-of-empires/");
         }
         // Only succeeds when empty.
-        let _ = fs::remove_dir(project_path.join(".aoe"));
+        _ = fs::remove_dir(project_path.join(".aoe"));
     }
     Ok(())
 }

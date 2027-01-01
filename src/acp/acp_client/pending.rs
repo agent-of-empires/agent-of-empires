@@ -211,7 +211,7 @@ impl PendingRequestPublication {
 
     pub fn mark_published(&self, seq: u64) {
         if seq != 0 {
-            let _ = self
+            _ = self
                 .seq
                 .compare_exchange(0, seq, Ordering::AcqRel, Ordering::Acquire);
         }

@@ -105,7 +105,7 @@ impl AccessRequests {
             return false;
         }
         if let Some(entry) = map.remove(session) {
-            let _ = entry.answer.send(answer);
+            _ = entry.answer.send(answer);
         }
         true
     }
@@ -159,7 +159,7 @@ impl AccessRequests {
         });
         if covered {
             if let Some(entry) = map.remove(session) {
-                let _ = entry.answer.send(AccessAnswer::Accepted {
+                _ = entry.answer.send(AccessAnswer::Accepted {
                     level: Some(level),
                     found: None,
                 });
