@@ -202,7 +202,7 @@ fn as_fork_of(instance: &Instance, parent: &Instance, own_workspace: bool) -> In
 }
 
 /// Gives the stored `row` what `fork` inherits from its source, keeping the MCP toggles and diff
-/// bases changed since `planned`.
+/// bases changed since `planned`. A diff base it replaces moves the row's own generation on.
 fn move_to_source(row: &mut Instance, planned: &Instance, fork: &Instance) {
     let mut toggles = fork.mcp_toggles.clone();
     for key in row.mcp_toggles.keys().chain(planned.mcp_toggles.keys()) {
@@ -218,13 +218,17 @@ fn move_to_source(row: &mut Instance, planned: &Instance, fork: &Instance) {
     let mut workspace = fork.workspace_info.clone();
     for repo in workspace.iter_mut().flat_map(|info| &mut info.repos) {
         let find = |side: &Instance| {
-            let mut repos = side.all_repos().iter();
-            let same = repos.find(|other| other.worktree_path == repo.worktree_path)?;
+            let same = side.all_repos().iter().find(|it| it.name == repo.name)?;
             Some((same.base_branch_override.clone(), same.diff_base_generation))
         };
-        if let Some(edited) = find(row).filter(|current| find(planned).as_ref() != Some(current)) {
-            (repo.base_branch_override, repo.diff_base_generation) = edited;
+        let Some((base, generation)) = find(row) else {
+            continue;
+        };
+        if find(planned) != Some((base.clone(), generation)) {
+            repo.base_branch_override = base.clone();
         }
+        let replaced = repo.base_branch_override != base;
+        repo.diff_base_generation = generation.saturating_add(replaced.into());
     }
     row.mcp_toggles = toggles;
     row.workspace_info = workspace;
@@ -1665,6 +1669,7 @@ mod tests {
             );
             for (repo, base) in info.repos.iter_mut().zip([api, web]) {
                 repo.base_branch_override = Some(base.into());
+                repo.diff_base_generation = 1;
             }
             Some(info)
         };
@@ -1686,16 +1691,15 @@ mod tests {
             &[("set", false), ("added", false), ("old", false)],
             workspace("old", "picked"),
         );
-        row.workspace_info.as_mut().unwrap().repos[1].diff_base_generation = 1;
+        row.workspace_info.as_mut().unwrap().repos[1].diff_base_generation = 2;
 
         move_to_source(&mut row, &planned, &fork);
 
         let want = ["set", "added", "new"].map(|key| (key.to_string(), false));
         assert_eq!(row.mcp_toggles, want.into());
-        let repos = row.all_repos();
-        assert_eq!(repos[0].base_branch_override.as_deref(), Some("new"));
-        assert_eq!(repos[1].base_branch_override.as_deref(), Some("picked"));
-        assert_eq!(repos[1].diff_base_generation, 1);
+        let bases = row.all_repos().iter();
+        let bases = bases.map(|r| (r.base_branch_override.as_deref(), r.diff_base_generation));
+        assert!(bases.eq([(Some("new"), 2), (Some("picked"), 2)]));
     }
 
     #[tokio::test]
