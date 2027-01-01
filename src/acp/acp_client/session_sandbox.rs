@@ -531,9 +531,29 @@ mod tests {
             resources.has_saved("claude", "sid", "msg_2"),
             "default folder"
         );
-        let tail = tmp.path().join("runtime-bin/tail");
-        std::fs::write(&tail, format!("#!/bin/sh\necho '{latest}'\nexit 1\n")).unwrap();
-        std::fs::set_permissions(&tail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake = |name: &str, body: &str| {
+            let path = tmp.path().join("runtime-bin").join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let other = tmp.path().join(".claude/projects/other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("sid.jsonl"), earlier).unwrap();
+        assert!(
+            resources.has_saved("claude", "sid", "msg_2"),
+            "another project without the reply"
+        );
+        let grep = fake(
+            "grep",
+            "case \"$*\" in */other/*) exit 2;; esac; PATH=${PATH#*:}; exec grep \"$@\"",
+        );
+        assert!(
+            !resources.has_saved("claude", "sid", "msg_2"),
+            "another project can't be read"
+        );
+        std::fs::remove_file(grep).unwrap();
+        fake("tail", &format!("echo '{latest}'; exit 1"));
         assert!(
             !resources.has_saved("claude", "sid", "msg_2"),
             "read fails after the reply's text"

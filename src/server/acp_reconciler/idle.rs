@@ -640,11 +640,26 @@ mod tests {
                 idle_pass(&live).await;
                 assert_eq!(
                     supervisor.running_lease(&id),
-                    Some(lease),
+                    Some(lease.clone()),
                     "second turn unsaved"
                 );
 
-                std::fs::write(&transcript, line("msg_1") + &line("msg_2")).unwrap();
+                let saved = line("msg_1") + &line("msg_2");
+                std::fs::write(&transcript, &saved).unwrap();
+                idle_pass(&live).await;
+                let busy = worker_registry::try_registry_lock(&id).unwrap();
+                idle_pass(&live).await;
+                drop(busy);
+                std::fs::write(&transcript, "").unwrap();
+                idle_pass(&live).await;
+                idle_pass(&live).await;
+                assert_eq!(
+                    supervisor.running_lease(&id),
+                    Some(lease),
+                    "emptied after a refused stop"
+                );
+
+                std::fs::write(&transcript, &saved).unwrap();
                 idle_pass(&live).await;
                 idle_pass(&live).await;
                 assert_eq!(supervisor.running_lease(&id), None);
