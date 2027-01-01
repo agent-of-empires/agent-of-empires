@@ -904,6 +904,7 @@ export function useSessions() {
           const held = state.pushed.get(session.id);
           return (
             !!observed &&
+            !observed.floorOnly &&
             observed.epoch === state.epoch &&
             (!held || (held.cursor.epoch === observed.epoch && !outranks(held, observed)))
           );
