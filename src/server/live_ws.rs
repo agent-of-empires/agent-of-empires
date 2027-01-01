@@ -1263,6 +1263,7 @@ impl LiveInputRoute {
     }
 
     fn send_bytes(&self, name: &str, bytes: &[u8], accepted: impl FnMut()) -> anyhow::Result<()> {
+        let _writing = captures::writing(&self.pane);
         #[cfg(unix)]
         if let Some(app_cursor) = crate::tmux::vt::cursor_mode_for_pane(name, &self.pane) {
             let bytes = translate_cursor_keys(bytes, app_cursor);
@@ -1281,8 +1282,11 @@ impl LiveInputRoute {
         stop: &tokio_util::sync::CancellationToken,
         mut accepted: impl FnMut(),
     ) -> anyhow::Result<()> {
-        crate::tmux::Session::send_observed_input_body(&self.pane, text, submit)?;
-        accepted();
+        {
+            let _writing = captures::writing(&self.pane);
+            crate::tmux::Session::send_observed_input_body(&self.pane, text, submit)?;
+            accepted();
+        }
         if submit {
             Self::wait_before_submit(delay);
             anyhow::ensure!(!stop.is_cancelled(), "the connection ended before Enter");
@@ -5082,8 +5086,8 @@ mod tests {
         Ok(())
     }
 
-    /// Input acceptance closes earlier captures; the delayed Enter additionally
-    /// prevents joining mid-write captures before its acknowledgement is delivered.
+    /// While an input write is still being acknowledged, even a new capture must
+    /// not be joinable. Check each raw chunk, the paste body and the delayed Enter.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -5129,18 +5133,18 @@ mod tests {
             tokio_tungstenite::connect_async(format!("ws://{}/live", server.address)).await?;
         let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
         assert!(resize_owner(&mut client, timeout).await);
-        for (input, admissions) in [
-            (Ws::Binary(vec![b'x'; 7000].into()), &[true, true, true][..]),
+        for (input, writes) in [
+            (Ws::Binary(vec![b'x'; 7000].into()), 3),
             (
                 Ws::Text(r#"{"type":"paste","text":"BODY","submit":true}"#.into()),
-                &[true, false][..],
+                2,
             ),
         ] {
             ws_send(&mut client, input).await;
-            for &before in admissions {
+            for _ in 0..writes {
                 assert_eq!(
                     tokio::time::timeout(timeout, seen.recv()).await?,
-                    Some((before, false)),
+                    Some((false, false)),
                     "a capture stayed joinable across input acceptance"
                 );
             }
