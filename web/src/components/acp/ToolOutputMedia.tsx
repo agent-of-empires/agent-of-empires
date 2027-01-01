@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { FileDown, Image as ImageIcon, Link as LinkIcon, Music } from "lucide-react";
 
 import type { ToolOutputBlock } from "../../lib/acpTypes";
@@ -7,6 +7,7 @@ import { openInNewTab } from "../../lib/openInNewTab";
 import { ExpandableImage } from "./artifactMedia";
 import { CopyRow } from "./CopyRow";
 import { SAFE_LINK_SCHEMES, SAFE_MEDIA_SCHEMES, safeUri } from "./ToolCardChrome";
+import { TranscriptActiveContext } from "./transcriptActive";
 
 /** Structured completion payload rendered under any tool card, or with `bare`
  *  inside a card body that already supplies the box. A block with no usable
@@ -74,64 +75,78 @@ function StoredMediaView({
   children: (src: string) => ReactNode;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const [near, setNear] = useState(() => typeof IntersectionObserver === "undefined");
+  const active = useContext(TranscriptActiveContext);
   const [loaded, setLoaded] = useState<{ src: string } | "failed" | "missing" | null>(null);
 
   useEffect(() => {
     const el = box.current;
-    if (near || !el) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) setNear(true);
-      },
-      // rootMargin only widens the root, and the transcript scrolls inside its own viewport.
-      { root: el.closest('[data-testid="acp-viewport"]'), rootMargin: "800px 0px" },
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [near]);
-
-  useEffect(() => {
-    if (!near || loaded !== null) return;
-    let live = true;
-    const load = async () => {
+    if (!active || loaded !== null || !el) return;
+    const abandoned = new AbortController();
+    const request = async () => {
       try {
-        const res = await fetch(url);
+        const res = await fetch(url, { signal: abandoned.signal });
         if (!res.ok) return res.status === 404 ? "missing" : "failed";
         return { src: dataUri(mimeType, await fileToBase64(await res.blob())) };
       } catch {
         return "failed";
       }
     };
-    void load().then((next) => {
-      if (live) setLoaded(next);
-    });
-    return () => {
-      live = false;
+    const load = async () => {
+      const next = await request();
+      if (!abandoned.signal.aborted) setLoaded(next);
     };
-  }, [near, loaded, url, mimeType]);
+    if (typeof IntersectionObserver === "undefined") {
+      void load();
+      return () => abandoned.abort();
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        observer.disconnect();
+        void load();
+      },
+      // rootMargin only widens the root, and the transcript scrolls inside its own viewport.
+      { root: el.closest('[data-testid="acp-viewport"]'), rootMargin: "800px 0px" },
+    );
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      abandoned.abort();
+    };
+  }, [active, loaded, url, mimeType]);
 
-  const style = size && boxStyle(size);
-  if (typeof loaded === "object" && loaded) return <div style={style}>{children(loaded.src)}</div>;
+  const src = typeof loaded === "object" ? loaded?.src : undefined;
+  // `min-h-11` holds one line of label or Try again, which can be taller than the image itself.
   return (
-    <div ref={box} className="grid">
-      <div className={`[grid-area:1/1] ${size ? "" : reserve}`} style={style} />
-      <div className="[grid-area:1/1]">
-        {loaded === "failed" ? (
-          <button type="button" onClick={() => setLoaded(null)} className="block min-h-11 cursor-pointer md:min-h-8">
-            <MediaPlaceholder
-              icon={icon}
-              label={
-                <span>
-                  {label} couldn't load. <span className="text-accent-500 underline">Try again</span>
-                </span>
-              }
-            />
-          </button>
-        ) : (
-          <MediaPlaceholder icon={icon} label={label} />
-        )}
+    <div ref={box} className={`grid grid-cols-[minmax(0,1fr)] ${size ? "min-h-11" : reserve}`}>
+      <div className="[grid-area:1/1]" style={size && boxStyle(size)}>
+        {src && children(src)}
       </div>
+      {!src && (
+        <div className="[grid-area:1/1]">
+          {loaded === "failed" ? (
+            <button
+              type="button"
+              onClick={() => setLoaded(null)}
+              className="block min-h-11 max-w-full cursor-pointer whitespace-nowrap"
+            >
+              <MediaPlaceholder
+                icon={icon}
+                label={
+                  <>
+                    <span className="truncate">{label}</span>
+                    <span>
+                      couldn't load. <span className="text-accent-500 underline">Try again</span>
+                    </span>
+                  </>
+                }
+              />
+            </button>
+          ) : (
+            <MediaPlaceholder icon={icon} label={<span className="truncate">{label}</span>} />
+          )}
+        </div>
+      )}
     </div>
   );
 }

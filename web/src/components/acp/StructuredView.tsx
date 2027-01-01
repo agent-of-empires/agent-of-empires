@@ -77,6 +77,7 @@ import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
 import { unansweredPromptId } from "./signInSteps";
+import { TranscriptActiveContext } from "./transcriptActive";
 import { useTranscriptScroll } from "./useTranscriptScroll";
 import { WorkingSpinner } from "./WorkingSpinner";
 import type { ShellMode } from "../PairedTerminal";
@@ -217,14 +218,16 @@ export function StructuredView(props: Props) {
                     readOnly: !!props.serverReadOnly || !!props.trashedAt || !!props.archivedAt,
                   }}
                 >
-                  <AcpChrome
-                    view={props}
-                    ctx={ctx}
-                    showClearedTurns={showClearedTurns}
-                    onToggleClearedTurns={() => setShowClearedTurns((v) => !v)}
-                    toolDensity={toolDensity}
-                    onToggleToolDensity={toggleToolDensity}
-                  />
+                  <TranscriptActiveContext.Provider value={inView}>
+                    <AcpChrome
+                      view={props}
+                      ctx={ctx}
+                      showClearedTurns={showClearedTurns}
+                      onToggleClearedTurns={() => setShowClearedTurns((v) => !v)}
+                      toolDensity={toolDensity}
+                      onToggleToolDensity={toggleToolDensity}
+                    />
+                  </TranscriptActiveContext.Provider>
                 </BackgroundAgentsContext.Provider>
               )}
             </AcpRuntime>
