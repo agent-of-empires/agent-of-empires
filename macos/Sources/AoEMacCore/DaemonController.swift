@@ -288,13 +288,20 @@ public final class DaemonController: @unchecked Sendable {
         guard current.running else {
             return try startOrAttach(tailnet: tailnet)
         }
-        if let expectedPid, current.pid != expectedPid {
+        guard let expectedPid else {
             throw DaemonControllerError.daemonChanged
         }
-        var arguments = ["serve", "--restart"]
-        if let expectedPid {
-            arguments.append(contentsOf: ["--expected-pid", String(expectedPid)])
+        if current.pid != expectedPid {
+            throw DaemonControllerError.daemonChanged
         }
+        let reportURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aoe-restart-\(UUID().uuidString).json")
+        try? FileManager.default.removeItem(at: reportURL)
+        defer { try? FileManager.default.removeItem(at: reportURL) }
+        let arguments = [
+            "serve", "--restart", "--expected-pid", String(expectedPid),
+            "--launch-report", reportURL.path,
+        ]
         let result = try run(arguments, stdin: nil)
         guard result.exitCode == 0 else {
             let detail = Self.detail(result)
@@ -307,7 +314,20 @@ public final class DaemonController: @unchecked Sendable {
         guard restarted.running else {
             throw DaemonControllerError.restartFailed(detail: Self.detail(result))
         }
-        return DaemonStart(status: restarted, ownedByApp: true, launchedPid: restarted.pid)
+        guard
+            let data = try? Data(contentsOf: reportURL),
+            let report = try? JSONDecoder().decode(LaunchReport.self, from: data),
+            report.outcome == "started",
+            let launchedPid = report.pid
+        else {
+            throw DaemonControllerError.restartFailed(
+                detail: "The aoe command did not report which Daemon it restarted."
+            )
+        }
+        guard restarted.pid == launchedPid else {
+            throw DaemonControllerError.daemonChanged
+        }
+        return DaemonStart(status: restarted, ownedByApp: true, launchedPid: launchedPid)
     }
 
     private func run(_ arguments: [String], stdin: String?) throws -> CommandResult {

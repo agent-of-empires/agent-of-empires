@@ -259,7 +259,7 @@ pub struct ServeArgs {
     pub attach_if_running: bool,
 
     /// Internal: write the launch outcome and PID as JSON to this file.
-    #[arg(long = "launch-report", value_name = "PATH", hide = true, conflicts_with_all = ["stop", "status", "restart", "rollback", "daemon_child"])]
+    #[arg(long = "launch-report", value_name = "PATH", hide = true, conflicts_with_all = ["stop", "status", "rollback", "daemon_child"])]
     pub launch_report: Option<PathBuf>,
 
     /// Internal: refuse `--stop` or `--restart` for a Daemon with another PID.
@@ -1520,7 +1520,7 @@ pub async fn run_control(args: &ServeArgs) -> Option<Result<()>> {
     } else if args.status {
         Some(print_status().await)
     } else if args.restart {
-        Some(restart_daemon_with(args.expected_pid).await)
+        Some(restart_daemon_with(args.expected_pid, args.launch_report.as_deref()).await)
     } else if args.rollback {
         Some(rollback_daemon().await)
     } else {
@@ -2507,13 +2507,16 @@ async fn migrate_managed_launch_reporting(
 /// Replay the managed launch with the current executable, retaining it before stop.
 #[tracing::instrument(target = "serve.lifecycle", skip_all)]
 pub async fn restart_daemon() -> Result<()> {
-    restart_daemon_with(None).await
+    restart_daemon_with(None, None).await
 }
 
-async fn restart_daemon_with(expected_pid: Option<u32>) -> Result<()> {
-    restart_daemon_with_receipt_expected(None, true, expected_pid)
-        .await
-        .map(|_| ())
+async fn restart_daemon_with(
+    expected_pid: Option<u32>,
+    launch_report: Option<&std::path::Path>,
+) -> Result<()> {
+    let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+    replay_managed_launch(transaction, None, true, None, expected_pid, launch_report).await?;
+    Ok(())
 }
 
 pub(crate) async fn restart_daemon_with_receipt(
@@ -2529,7 +2532,15 @@ async fn restart_daemon_with_receipt_expected(
     expected_pid: Option<u32>,
 ) -> Result<ServeLaunch> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    replay_managed_launch(transaction, override_args, announce, None, expected_pid).await
+    replay_managed_launch(
+        transaction,
+        override_args,
+        announce,
+        None,
+        expected_pid,
+        None,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2561,7 +2572,7 @@ async fn restart_daemon_if_current(
     if current != Some(expected) {
         return Ok(TuiRestart::DaemonChanged);
     }
-    replay_managed_launch(transaction, None, false, Some(progress), None).await?;
+    replay_managed_launch(transaction, None, false, Some(progress), None, None).await?;
     Ok(TuiRestart::Restarted)
 }
 
@@ -2590,6 +2601,7 @@ async fn replay_managed_launch(
     announce: bool,
     progress: Option<crate::migrations::progress::Reporter>,
     expected_pid: Option<u32>,
+    launch_report: Option<&std::path::Path>,
 ) -> Result<ServeLaunch> {
     let Some(pid) = tokio::task::spawn_blocking(daemon_pid).await? else {
         bail!(
@@ -2611,7 +2623,7 @@ async fn replay_managed_launch(
         Ok::<_, anyhow::Error>((launch, passphrase))
     })
     .await??;
-    let args = replay_args(
+    let mut args = replay_args(
         &launch,
         override_args,
         predecessor_passphrase.as_deref(),
@@ -2620,6 +2632,9 @@ async fn replay_managed_launch(
             args.resolve_funnel_port()
         },
     )?;
+    if let Some(path) = launch_report {
+        args.launch_report = Some(path.to_path_buf());
+    }
     replace_managed_launch(
         transaction,
         (launch, predecessor_passphrase),
@@ -3406,7 +3421,7 @@ impl TuiControlLease {
     }
 
     async fn restart(self, args: ServeArgs) -> Result<ServeLaunch> {
-        replay_managed_launch(self.transaction, Some(args), false, None, None).await
+        replay_managed_launch(self.transaction, Some(args), false, None, None, None).await
     }
 }
 
