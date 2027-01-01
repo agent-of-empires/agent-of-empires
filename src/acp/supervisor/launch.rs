@@ -505,6 +505,13 @@ impl LiveFreshProposal {
     }
 }
 
+/// Copy only the immutable evidence; the Send-only original actor stays in its reservation.
+struct RegistrationObservation {
+    birth: Option<crate::acp::acp_client::OriginalRunnerBirth>,
+    handshake_succeeded: bool,
+    connected_runner: Option<RunnerIdentity>,
+}
+
 pub(super) fn registry_error(error: anyhow::Error) -> SupervisorError {
     if error.is::<worker_registry::RegistryBusy>() {
         SupervisorError::RegistryBusy
@@ -721,18 +728,65 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     pub fn validate_reserved_resume(&self, lease: &Lease) -> Result<(), SupervisorError> {
+        self.with_reserved_resume(lease, || Ok(()))
+            .map_err(|error| {
+                error
+                    .downcast::<SupervisorError>()
+                    .expect("no-op resume validation only returns SupervisorError")
+            })
+    }
+
+    /// Run one pre-journal operation while the exact pending reservation remains current.
+    /// Contention never waits, and the operation retains lifecycle exclusion until it returns.
+    pub fn with_reserved_resume<T>(
+        &self,
+        lease: &Lease,
+        operation: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let lifecycle = match self.lifecycle.try_lock() {
             Ok(lifecycle) => lifecycle,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Err(SupervisorError::RegistryBusy),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(SupervisorError::RegistryBusy.into());
+            }
         };
         if !lifecycle.construction_is_pending(lease)
             || lifecycle.current_lease(lease.session_id()).as_ref() != Some(lease)
+            || lease.cancellation().is_cancelled()
             || lifecycle.cancel_requested(lease).is_some()
         {
-            return Err(SupervisorError::spawn_cancelled(lease.session_id()));
+            return Err(SupervisorError::spawn_cancelled(lease.session_id()).into());
         }
-        Ok(())
+        operation()
+    }
+
+    /// Release a fresh, unborn reservation before asking the reconciler to try again.
+    /// A concurrent Stop or a different lease owns the decision instead.
+    pub fn requeue_unborn_resume(&self, reservation: ResumeReservation) -> bool {
+        let lease = reservation.lease();
+        let id = lease.session_id();
+        let mut lifecycle = lock_recover(&self.lifecycle);
+        if lease.is_borrowed_attach()
+            || !lifecycle.construction_is_pending(lease)
+            || lease.cancellation().is_cancelled()
+            || lifecycle.cancel_requested(lease).is_some()
+            || lease.retirement_runners().next().is_some()
+        {
+            return false;
+        }
+        let Ok(Some(registry)) = worker_registry::try_registry_lock(id) else {
+            return false;
+        };
+        if !matches!(registry.stop(), Ok(None))
+            || !lifecycle.abandon(lease)
+            || lifecycle.current_lease(id).is_some()
+        {
+            return false;
+        }
+        lease.cancellation().cancel();
+        self.request_respawn(id);
+        self.worker_notify.notify_waiters();
+        true
     }
 
     pub async fn consume_resume_stop(
@@ -1075,6 +1129,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     return Ok(Some(ResumeReservation {
                         lease,
                         expected_lifecycle_generation: None,
+                        initial_approval: None,
                         manual_rate_limit_resume: None,
                         establishment: None,
                         attach_record,
@@ -1145,14 +1200,29 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub fn spawn_inner(
         &self,
         mut req: SpawnRequest,
-        reservation: ResumeReservation,
+        mut reservation: ResumeReservation,
     ) -> futures_util::future::BoxFuture<'_, Result<(), SupervisorError>> {
         Box::pin(async move {
             let lease = reservation.lease().clone();
             let producer = lease.producer_id();
+            let explicit_birth = reservation
+                .initial_approval
+                .take()
+                .map(|approval| {
+                    if lease.session_id() != req.session_id {
+                        return Err(SupervisorError::Superseded(req.session_id.clone()));
+                    }
+                    ExplicitRunnerBirth::new(&reservation, approval)
+                })
+                .transpose()?;
+            let explicit = explicit_birth.is_some();
             let mut constructing = false;
-            let result = Box::pin(self.poll_spawn(&mut req, reservation, &mut constructing)).await;
-            if let (Err(error), Some(admission)) = (&result, req.launch_admission) {
+            let spawn = Box::pin(self.poll_spawn(&mut req, reservation, &mut constructing));
+            let result = match explicit_birth {
+                Some(birth) => birth.scope(spawn).await,
+                None => spawn.await,
+            };
+            if let (Err(error), Some(admission)) = (&result, req.launch_admission.take()) {
                 let unissued = !constructing
                     || (lease.original_constructor_completed()
                         && !lease.retirement().has_deferred()
@@ -1183,6 +1253,26 @@ impl<S: BroadcastSink> Supervisor<S> {
                 if unissued {
                     admission.release_unissued_selection(producer).await;
                 }
+            }
+            if !explicit
+                && result.as_ref().is_err_and(|error| {
+                    !matches!(
+                        error,
+                        SupervisorError::RegistryBusy
+                            | SupervisorError::Acp(
+                                AcpError::RegistryBusy | AcpError::RetainedRuntimeUnavailable(_)
+                            )
+                    ) || !lease.retirement().retains_original_registration(&lease)
+                })
+            {
+                // Preparation errors must not disguise a reload/removal as an adapter
+                // failure which ordinary restart policy could readmit.
+                crate::session::initial_launch::check(
+                    &req.session_id,
+                    req.expected_lifecycle_generation,
+                    None,
+                )
+                .map_err(|error| admission_error(error, &req.session_id))?;
             }
             result
         })
@@ -1253,10 +1343,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         } else {
             None
         };
+        let explicit = explicit_runner_birth_applies(&lease)?;
+        if explicit && req.launch_admission.is_none() {
+            return Err(SupervisorError::NativeStoreUnavailable);
+        }
         lease.set_admission(req.launch_admission.clone());
         match await_resume_to_completion(
             reservation.cancellation(),
-            admit_durable_launch(req.launch_admission.as_ref(), &req.session_id),
+            admit_prepared_launch(req.launch_admission.as_ref(), &req.session_id, explicit),
         )
         .await
         {
@@ -1291,6 +1385,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                     return Err(self.cancelled_spawn(&lease).await);
                 }
             };
+        // Setup must check the durable lifecycle generation, not the runner epoch.
+        config.launch_lease = Some(lease.clone());
         let publish = |event: Event| {
             self.publish_next(session_id, event);
         };
@@ -1339,7 +1435,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         // The hooks above may re-enter aoe, so the lifecycle lock is taken only for each check.
         match await_resume_to_completion(
             reservation.cancellation(),
-            admit_durable_launch(req.launch_admission.as_ref(), &req.session_id),
+            admit_prepared_launch(req.launch_admission.as_ref(), &req.session_id, explicit),
         )
         .await
         {
@@ -1355,11 +1451,16 @@ impl<S: BroadcastSink> Supervisor<S> {
             let sink = Arc::clone(&self.sink);
             let id = req.session_id.clone();
             let next_seqs = Arc::clone(&self.next_seqs);
-            with_durable_launch(req.launch_admission.clone(), id.clone(), move || {
-                sink.clear_session_events(&id, next_seqs).map_err(|error| {
-                    AcpError::Spawn(format!("import replay clear failed: {error}"))
-                })
-            })
+            with_durable_row(
+                req.launch_admission.clone(),
+                id.clone(),
+                preparation_mode(explicit),
+                move |_| {
+                    sink.clear_session_events(&id, next_seqs).map_err(|error| {
+                        AcpError::Spawn(format!("import replay clear failed: {error}"))
+                    })
+                },
+            )
             .await?;
         }
         for notice in mcp_notices {
@@ -1372,6 +1473,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         *constructing = true;
         let mut launched =
             (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
+        // If a launcher returned before taking the one-shot birth, neither plugin redefinition
+        // nor neutral boot may inherit the explicit request's approval.
+        if explicit {
+            drop(take_explicit_runner_birth(&lease));
+        }
         let mut restarted = false;
         if definition_changed(&launched) {
             restarted = true;
@@ -1400,18 +1506,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         let mut degraded = None;
         let (retry, moves) = (!restarted, readmission.moves);
-        let fallback = fall_back_after_failure(
-            &self.lifecycle,
-            &*self.process_control,
-            &self.launcher,
-            installer,
-            &mut config,
-            &mut launched,
-            retry.then_some(&mut readmission),
-            reservation.cancellation(),
-            publish,
-        )
-        .await;
+        let fallback = if explicit && !launched.as_ref().is_err_and(is_proxy_failure) {
+            // Do not let the original-create check in fallback hide a refusal
+            // (including contention) at the exact explicit birth gate.
+            Ok(None)
+        } else {
+            fall_back_after_failure(
+                &self.lifecycle,
+                &*self.process_control,
+                &self.launcher,
+                installer,
+                &mut config,
+                &mut launched,
+                retry.then_some(&mut readmission),
+                reservation.cancellation(),
+                publish,
+            )
+            .await
+        };
         let fallback = match fallback {
             Ok(fallback) => fallback,
             Err(error) => {
@@ -1474,6 +1586,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         });
         let mut client = match launched {
             Ok(c) => c,
+            Err(AcpError::RunnerBirthAdmission(error)) => {
+                // No dispatch was issued at this refused cut. Preserve the typed
+                // row/Stop refusal rather than reporting a failed handshake.
+                *constructing = false;
+                return Err(*error);
+            }
             Err(err) => {
                 // A stop that landed during the launch owns the outcome.
                 let cancelled = lock_recover(&self.lifecycle)
@@ -1546,8 +1664,26 @@ impl<S: BroadcastSink> Supervisor<S> {
                 })
                 .unwrap_or_else(|| RunnerIdentity::unattested(pid, lease.epoch()))
         });
+        // The birth gate attested the accepted inputs and the runner is now proven.
+        // A later reload must not turn this already-started worker into a new launch.
+        if let Some(admission) = req.launch_admission.as_ref().filter(|_| !explicit) {
+            if let Err(error) =
+                crate::session::initial_launch::complete(session_id, admission.generation)
+            {
+                warn!(target: "acp.supervisor", session = %session_id, %error,
+                    "accepted runner retained its first-start approval; a future launch still requires it");
+            }
+        }
         // A peer that archived or trashed the row during the handshake wins: retire the runner.
-        match admit_durable_launch(req.launch_admission.as_ref(), &req.session_id).await {
+        // Keep launch sandbox policy without reapproving this original's plugin birth.
+        match with_durable_row(
+            req.launch_admission.clone(),
+            req.session_id.clone(),
+            DurableRowAdmission::PostBirthLaunch,
+            |_| Ok(()),
+        )
+        .await
+        {
             Ok(()) => {}
             Err(refused) => {
                 super::teardown::retire_client(&self.lifecycle, &lease, &client, identity).await;
@@ -1654,6 +1790,35 @@ impl<S: BroadcastSink> Supervisor<S> {
         ),
         SupervisorError,
     > {
+        // Capture the identity with the registry. Never prepare from a new registry
+        // merely because the lifecycle generation advanced while this create waited.
+        let (identity, plugins) = crate::plugin::registry_snapshot();
+        let explicit = lease
+            .map(|lease| explicit_runner_registry(lease, &identity))
+            .transpose()?
+            .flatten();
+        let pending = if explicit.is_none() {
+            crate::session::initial_launch::pending(&req.session_id)
+                .map_err(|error| admission_error(error, &req.session_id))?
+        } else {
+            None
+        };
+        let bound = explicit.unwrap_or_else(|| pending.is_some());
+        let initial_plugins = bound.then(|| plugins.clone());
+        if let Some(pending) = pending {
+            crate::session::initial_launch::check(
+                &req.session_id,
+                req.expected_lifecycle_generation,
+                None,
+            )
+            .map_err(|error| admission_error(error, &req.session_id))?;
+            if pending.acceptance.registry != identity {
+                return Err(admission_error(
+                    crate::session::initial_launch::Refused::ChangedSetup.into(),
+                    &req.session_id,
+                ));
+            }
+        }
         let sandboxed = req.sandbox_info.as_ref().is_some_and(|info| info.enabled);
         tokio::task::spawn_blocking(move || crate::session::config::enforce_sandbox(sandboxed))
             .await
@@ -1680,6 +1845,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             req.config_path.clone(),
             req.agent_command_override.as_ref(),
             req.proxy.clone(),
+            Some(plugins),
         )
         .await?;
         if let Some((wrapper, base)) = &wrapper_substitution {
@@ -1746,7 +1912,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             SupervisorError::Acp(AcpError::Spawn(format!("worker socket path: {e:#}")))
         })?;
         let (resolved_mcp, unanswered) =
-            crate::acp::mcp_rewrite::noting_unanswered(resolve_mcp_servers(
+            crate::acp::mcp_rewrite::noting_unanswered(resolve_mcp_servers_from(
                 McpAgent {
                     key: discovery_key(req.sandbox_info.is_some(), &req.agent, native),
                     adapter: native,
@@ -1770,8 +1936,27 @@ impl<S: BroadcastSink> Supervisor<S> {
                     runtime: Default::default(),
                 },
                 "MCP resolution task failed",
+                initial_plugins,
             ))
             .await;
+        if bound {
+            if let Some(lease) = lease.filter(|_| explicit.is_some()) {
+                explicit_runner_birth_applies(lease)?;
+            } else {
+                crate::session::initial_launch::check(
+                    &req.session_id,
+                    req.expected_lifecycle_generation,
+                    None,
+                )
+                .map_err(|error| admission_error(error, &req.session_id))?;
+            }
+            if unanswered {
+                return Err(admission_error(
+                    crate::session::initial_launch::Refused::ChangedSetup.into(),
+                    &req.session_id,
+                ));
+            }
+        }
         let (resolved_mcp, require_load) = record_mcp_launch(
             &req.session_id,
             resolved_mcp,
@@ -1879,6 +2064,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
         Ok((
             SpawnConfig {
+                initial_acceptance: None,
                 launch_lease: None,
                 agent_key: req.agent.clone(),
                 tool: req.tool.clone(),
@@ -2346,6 +2532,193 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(client)
     }
 
+    async fn admit_deferred_original(
+        &self,
+        lease: &Lease,
+        registration: Option<RegistrationObservation>,
+        settle: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), SupervisorError> {
+        let Some(registration) = registration else {
+            return with_durable_row(
+                lease.admission(),
+                lease.session_id().to_owned(),
+                DurableRowAdmission::DeferredLaunch,
+                |_| Ok(()),
+            )
+            .await;
+        };
+        let unconfirmed = || {
+            AcpError::RetainedRuntimeUnavailable(Box::new(
+                worker_registry::ControlAdmissionRefusal::unconfirmed(lease.spawned_runner()),
+            ))
+        };
+        let proof = registration.birth.ok_or_else(unconfirmed)?;
+        if lease.is_borrowed_attach()
+            || !tokio::time::timeout_at(deadline, lease.attest_runner())
+                .await
+                .map_err(|_| SupervisorError::RegistryBusy)?
+        {
+            return Err(unconfirmed().into());
+        }
+        let owner = lease
+            .spawned_runner()
+            .filter(|owner| owner.birth_fingerprint.is_some())
+            .ok_or_else(unconfirmed)?;
+        let admission = lease.admission().ok_or_else(unconfirmed)?;
+        if proof.producer != lease.producer_id()
+            || proof.owner.pid != owner.pid
+            || proof.owner.generation != owner.generation
+            || proof.owner.birth_fingerprint.is_none()
+            || proof.owner.birth_fingerprint != owner.birth_fingerprint
+            || owner.generation != lease.epoch()
+            || proof.admission.generation != admission.generation
+            || !Arc::ptr_eq(&proof.admission.store, &admission.store)
+            || proof.admission.establishment != admission.establishment
+            || proof
+                .admission
+                .native_scope
+                .as_ref()
+                .map(|scope| (&scope.context, &scope.choice))
+                != admission
+                    .native_scope
+                    .as_ref()
+                    .map(|scope| (&scope.context, &scope.choice))
+            || proof
+                .admission
+                .establishment
+                .as_ref()
+                .is_none_or(|attempt| attempt.producer != Some(lease.producer_id()))
+            || registration
+                .connected_runner
+                .is_some_and(|connected| connected != owner)
+        {
+            return Err(crate::acp::establishment::EstablishmentRefusal::Superseded.into());
+        }
+        if settle
+            && (!registration.handshake_succeeded || registration.connected_runner != Some(owner))
+        {
+            return Err(unconfirmed().into());
+        }
+        // A newly approved request consumed its observation at dispatch. A retained
+        // original-create proof still owes its independent, post-handshake settlement.
+        let approval = proof.approval.filter(|_| settle);
+        let lifecycle = self.lifecycle.clone();
+        let lease = lease.clone();
+        let id = lease.session_id().to_owned();
+        with_durable_row(
+            Some(admission),
+            id.clone(),
+            DurableRowAdmission::DeferredLaunch,
+            move |_| {
+                let verify =
+                    |commit: Option<&mut dyn FnMut() -> anyhow::Result<()>>| -> anyhow::Result<()> {
+                        let mut lifecycle = match lifecycle.try_lock() {
+                            Ok(lifecycle) => lifecycle,
+                            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                return Err(worker_registry::RegistryBusy.into());
+                            }
+                        };
+                        anyhow::ensure!(
+                            lifecycle.current_lease(&id).as_ref() == Some(&lease)
+                                && !lease.cancellation().is_cancelled()
+                                && !lease.retirement().deferred_cancellation().is_cancelled(),
+                            crate::acp::establishment::EstablishmentRefusal::Superseded
+                        );
+                        let registry = worker_registry::try_registry_lock(&id)?
+                            .ok_or(worker_registry::RegistryBusy)?;
+                        if claimed_stop_for_lease(&registry, &lease, Some(owner))?.is_some() {
+                            lifecycle.begin_stop(&id, "user_stopped", false);
+                            return Err(
+                                crate::acp::establishment::EstablishmentRefusal::Superseded.into(),
+                            );
+                        }
+                        let record = registry.record()?.ok_or_else(|| {
+                            AcpError::RetainedRuntimeUnavailable(Box::new(
+                                worker_registry::ControlAdmissionRefusal::unconfirmed(Some(owner)),
+                            ))
+                        })?;
+                        anyhow::ensure!(
+                            owner.owns_record(&record),
+                            crate::acp::establishment::EstablishmentRefusal::Superseded
+                        );
+                        registry
+                            .revalidate_control_record(&record)
+                            .map_err(|refusal| {
+                                AcpError::RetainedRuntimeUnavailable(Box::new(refusal))
+                            })?;
+                        if let Some(commit) = commit {
+                            commit()?;
+                        }
+                        Ok(())
+                    };
+                let result = match approval {
+                    Some(approval) => approval
+                        .try_with_birth(&id, |commit| verify(Some(commit)))
+                        .and_then(|result| {
+                            result.ok_or_else(|| worker_registry::RegistryBusy.into())
+                        }),
+                    None => verify(None),
+                };
+                result.map_err(|error| {
+                    if error.is::<worker_registry::RegistryBusy>() {
+                        AcpError::RegistryBusy
+                    } else {
+                        match error.downcast::<AcpError>() {
+                            Ok(error) => error,
+                            Err(error) => match error
+                                .downcast::<crate::acp::establishment::EstablishmentRefusal>()
+                            {
+                                Ok(error) => AcpError::Establishment(error),
+                                Err(error) => AcpError::InitialLaunchRefused(error),
+                            },
+                        }
+                    }
+                })
+            },
+        )
+        .await
+    }
+
+    async fn check_deferred_original(
+        &self,
+        reservation: &mut ResumeReservation,
+        settle: bool,
+    ) -> Result<(), SupervisorError> {
+        let lease = reservation.lease.clone();
+        let registration = match reservation.deferred.as_ref().expect("retained original") {
+            super::DeferredConstruction::Registration { connection, .. } => {
+                Some(RegistrationObservation {
+                    birth: connection.original_birth().cloned(),
+                    handshake_succeeded: connection.handshake_succeeded(),
+                    connected_runner: connection.connected_runner(),
+                })
+            }
+            _ => None,
+        };
+        let result = self
+            .admit_deferred_original(&lease, registration, settle, reservation.registry_deadline)
+            .await;
+        if matches!(
+            &result,
+            Err(SupervisorError::SessionGone(_)
+                | SupervisorError::Blocked(_)
+                | SupervisorError::SpawnCancelled(_)
+                | SupervisorError::Superseded(_)
+                | SupervisorError::Establishment(
+                    crate::acp::establishment::EstablishmentRefusal::Superseded
+                )
+                | SupervisorError::Acp(AcpError::Establishment(
+                    crate::acp::establishment::EstablishmentRefusal::Superseded
+                )))
+        ) {
+            reservation.yield_to_retirement();
+            self.reap_failed_launch(&lease).await;
+        }
+        result
+    }
+
     /// Continue an already admitted actor, never a second launch or capacity charge.
     pub async fn resume_deferred(&self, session_id: &str) -> Result<bool, SupervisorError> {
         let mut _original_constructor = None;
@@ -2376,6 +2749,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         let mut reservation = ResumeReservation {
             expected_lifecycle_generation: lease.admission().map(|admission| admission.generation),
+            initial_approval: None,
             manual_rate_limit_resume: None,
             establishment: lease
                 .admission()
@@ -2400,37 +2774,27 @@ impl<S: BroadcastSink> Supervisor<S> {
             gate = lease.retirement().claim_deferred_gate() => gate,
         });
         let admission = lease.admission();
-        let admit = || {
-            with_durable_row(
-                admission.clone(),
-                session_id.to_owned(),
-                DurableRowAdmission::DeferredLaunch,
-                || Ok(()),
-            )
-        };
+        // Every retained phase follows an already dispatched original actor.
+        // A plugin reload cannot turn attachment into permission for another birth.
+        // Durable-row admission remains nonblocking on the reconciliation pass.
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
-            result = admit() => result?,
+            result = self.check_deferred_original(&mut reservation, false) => result?,
         }
         if let Some(Pending::Registration { connection, .. }) = reservation.deferred.as_mut() {
-            let attested = tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
-                attested = lease.attest_runner() => attested,
-            };
-            if !attested {
-                return Err(SupervisorError::TeardownPending(session_id.to_owned()));
-            }
-            connection.attest_owner(
-                lease
-                    .spawned_runner()
-                    .expect("owned connection's physical runner"),
-            )?;
+            let owner = lease
+                .spawned_runner()
+                .filter(|owner| owner.birth_fingerprint.is_some())
+                .ok_or_else(|| SupervisorError::TeardownPending(session_id.to_owned()))?;
+            connection.attest_owner(owner)?;
             let outcome = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err(AcpError::Spawn("runner construction cancelled".into())),
-                result = connection.advance(Some(reservation.registry_deadline)) => result,
+                result = async {
+                    connection.advance(Some(reservation.registry_deadline)).await?;
+                    connection.confirm_original_handshake(reservation.registry_deadline).await
+                } => result,
             };
             if let Err(error) = outcome {
                 if matches!(
@@ -2447,6 +2811,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                 self.reap_failed_launch(&lease).await;
                 return Err(error.into());
             }
+            // advance may tolerate a lost connection. Only the actual successful
+            // original handshake can settle the approval captured at its birth.
+            self.check_deferred_original(&mut reservation, true).await?;
             let constructor;
             let pending = reservation.deferred.take();
             let pending = {
@@ -2466,6 +2833,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             let inbound = client.take_inbound().expect("original SDK event receiver");
             let client = Arc::new(client);
             lease.retirement().record_client(&client, false);
+            #[cfg(any(test, debug_assertions))]
+            {
+                let gate = OWNED_INSTALL_GATE.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    _ = entered.send(client.clone());
+                    _ = release.await;
+                }
+            }
             reservation.deferred = Some(Pending::Installation(Box::new(
                 super::ConstructionInstallation {
                     client,
@@ -2484,7 +2859,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
-            result = admit() => result?,
+            result = with_durable_row(admission, session_id.to_owned(), DurableRowAdmission::DeferredLaunch, |_| Ok(())) => result?,
         }
         self.finish_construction(session_id, reservation).await?;
         Ok(true)
@@ -2832,6 +3207,22 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.reap_failed_launch(&lease).await;
             return Err(refused);
         }
+        // Reattachment starts no process. Only the matching durable admission may
+        // be completed; an unrelated lifecycle generation keeps its gate.
+        if let Some(admission) = admission.as_ref() {
+            let cleanup =
+                crate::session::initial_launch::pending(&session_id).and_then(|pending| {
+                    if pending.is_some_and(|pending| pending.generation == admission.generation) {
+                        crate::session::initial_launch::complete(&session_id, admission.generation)
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(error) = cleanup {
+                warn!(target: "acp.supervisor", session = %session_id, %error,
+                    "attached runner retained its first-start approval; a future launch still requires it");
+            }
+        }
         #[cfg(any(test, debug_assertions))]
         let gate = { ATTACH_INSTALL_GATE.lock().unwrap().take() };
         #[cfg(any(test, debug_assertions))]
@@ -2989,10 +3380,21 @@ pub(super) async fn fall_back_after_failure(
     cancellation: &CancellationToken,
     publish: impl FnMut(Event),
 ) -> Result<Option<String>, SupervisorError> {
-    let Some(lease) = config.launch_lease.clone() else {
+    let Err(err) = &*launched else {
         return Ok(None);
     };
-    let Err(err) = &*launched else {
+    if matches!(
+        err,
+        AcpError::RegistryBusy | AcpError::RetainedRuntimeUnavailable(_)
+    ) && config
+        .launch_lease
+        .as_ref()
+        .is_some_and(|lease| lease.retirement().retains_original_registration(lease))
+    {
+        return Ok(None);
+    }
+    crate::acp::acp_client::check_initial_launch(config)?;
+    let Some(lease) = config.launch_lease.clone() else {
         return Ok(None);
     };
     let Some(name) = neutral_boot_fallback(lifecycle, process_control, &lease, config, err).await
@@ -3036,6 +3438,7 @@ async fn launch_definition(
     config_path: PathBuf,
     command_override: Option<&super::AgentCommandOverride>,
     proxy: Option<crate::acp::acp_client::ProxySpec>,
+    plugins: Option<Arc<crate::plugin::PluginRegistry>>,
 ) -> Result<(crate::session::Config, LaunchDefinition), SupervisorError> {
     let profile = source_profile.unwrap_or_default();
     let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
@@ -3046,7 +3449,8 @@ async fn launch_definition(
     })
     .await
     .map_err(|e| SupervisorError::InvalidAgentCommand(format!("config load task failed: {e}")))?;
-    let registry = crate::acp::AgentRegistry::with_defaults();
+    let plugins = plugins.unwrap_or_else(crate::plugin::registry);
+    let registry = crate::acp::AgentRegistry::with_snapshot(&plugins);
     let SpawnSpec {
         mut spec,
         from_registry: spec_from_registry,
@@ -3091,6 +3495,22 @@ pub(super) async fn redefine(
     source_profile: Option<String>,
     proxy: Option<crate::acp::acp_client::ProxySpec>,
 ) -> Result<crate::acp::agent_profiles::SessionProfile, SupervisorError> {
+    crate::acp::acp_client::check_initial_launch(config)?;
+    let (identity, plugins) = crate::plugin::registry_snapshot();
+    if let Some(lease) = config.launch_lease.as_ref() {
+        if explicit_runner_registry(lease, &identity)?.is_none() {
+            if let Some(pending) = crate::session::initial_launch::pending(lease.session_id())
+                .map_err(|error| admission_error(error, lease.session_id()))?
+            {
+                if pending.acceptance.registry != identity {
+                    return Err(admission_error(
+                        crate::session::initial_launch::Refused::ChangedSetup.into(),
+                        lease.session_id(),
+                    ));
+                }
+            }
+        }
+    }
     let (resolved_cfg, current) = launch_definition(
         &config.agent_key,
         &config.tool,
@@ -3098,6 +3518,7 @@ pub(super) async fn redefine(
         config.config_path.clone(),
         config.command_override.as_ref(),
         proxy,
+        Some(plugins),
     )
     .await?;
     let admitted = config.admitted.as_deref();
@@ -3416,7 +3837,8 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::startup_error(payload.message.clone()));
         }
-        AcpError::AgentCliMissing { .. }
+        AcpError::InitialLaunchRefused(_)
+        | AcpError::AgentCliMissing { .. }
         | AcpError::AdapterUnavailable { .. }
         | AcpError::AdapterSetup { .. } => publish(Event::AgentStartupError {
             native_subject: None,
@@ -3549,7 +3971,9 @@ fn stop_refusal(
 
 #[track_caller]
 fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
-    if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
+    if error.is::<crate::session::initial_launch::Refused>() {
+        SupervisorError::Acp(AcpError::InitialLaunchRefused(error))
+    } else if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         SupervisorError::Blocked(*blocked)
     } else if let Some(required) = error.downcast_ref() {
         SupervisorError::SandboxRequired(*required)
@@ -3930,7 +4354,7 @@ async fn capture_attach_store(
         Some(admission),
         session_id.to_owned(),
         DurableRowAdmission::Attach,
-        move || {
+        move |_| {
             let validate = || -> anyhow::Result<Option<crate::session::ExecutionBinding>> {
                 let row = captured
                     .store
@@ -3981,9 +4405,257 @@ async fn admit_durable_attach(
         admission.cloned(),
         session_id.to_owned(),
         DurableRowAdmission::Attach,
-        || Ok(()),
+        |_| Ok(()),
     )
     .await
+}
+
+fn preparation_mode(explicit: bool) -> DurableRowAdmission {
+    if explicit {
+        // Apply the same durable row checks, but the original-create plugin identity
+        // is not the identity selected by the new request. Only birth can compare
+        // and commit that request's journal observation.
+        DurableRowAdmission::PostBirthLaunch
+    } else {
+        DurableRowAdmission::Launch
+    }
+}
+
+async fn admit_prepared_launch(
+    admission: Option<&super::LaunchAdmission>,
+    session_id: &str,
+    explicit: bool,
+) -> Result<(), SupervisorError> {
+    with_durable_row(
+        admission.cloned(),
+        session_id.to_owned(),
+        preparation_mode(explicit),
+        |_| Ok(()),
+    )
+    .await
+}
+
+/// One admitted request, not part of SpawnConfig, LaunchAdmission or the Lease's
+/// retained state. Cloneable runner configs and deferred actors cannot inherit it.
+pub(crate) struct ExplicitRunnerBirth {
+    approval: crate::session::initial_launch::ExactApproval,
+    lease: Lease,
+    lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
+    deadline: tokio::time::Instant,
+    registry: Option<crate::plugin::RegistryIdentity>,
+}
+
+impl ExplicitRunnerBirth {
+    pub(crate) fn new(
+        reservation: &ResumeReservation,
+        approval: crate::session::initial_launch::ExactApproval,
+    ) -> Result<Self, SupervisorError> {
+        let lease = reservation.lease();
+        if lease.is_borrowed_attach()
+            || reservation.resume_authority != worker_registry::ResumeAuthority::Explicit
+            || reservation.deferred.is_some()
+        {
+            return Err(SupervisorError::Superseded(lease.session_id().into()));
+        }
+        Ok(Self {
+            registry: approval.is_bound().then(crate::plugin::registry_identity),
+            approval,
+            lease: lease.clone(),
+            lifecycle: reservation.lifecycle.clone(),
+            deadline: reservation.registry_deadline,
+        })
+    }
+
+    pub(crate) async fn scope<F: Future>(self, launch: F) -> F::Output {
+        EXPLICIT_RUNNER_BIRTH.scope(Some(self).into(), launch).await
+    }
+
+    fn check_registry(&self, identity: &crate::plugin::RegistryIdentity) -> Result<(), AcpError> {
+        if self
+            .registry
+            .as_ref()
+            .is_some_and(|expected| expected != identity)
+        {
+            return Err(AcpError::InitialLaunchRefused(
+                crate::session::initial_launch::Refused::ChangedSetup.into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// The existing Launcher seam takes a cloneable SpawnConfig. Scope the approval to
+// the launching future instead of caching it in that config (or propagating it to
+// a spawned task). Only the owned physical producer can take the observation.
+tokio::task_local! {
+    static EXPLICIT_RUNNER_BIRTH: std::cell::RefCell<Option<ExplicitRunnerBirth>>;
+}
+
+fn explicit_runner_registry(
+    lease: &Lease,
+    identity: &crate::plugin::RegistryIdentity,
+) -> Result<Option<bool>, AcpError> {
+    EXPLICIT_RUNNER_BIRTH
+        .try_with(|birth| {
+            birth
+                .borrow()
+                .as_ref()
+                .filter(|birth| &birth.lease == lease)
+                .map(|birth| {
+                    birth.check_registry(identity)?;
+                    Ok(birth.approval.is_bound())
+                })
+                .transpose()
+        })
+        .unwrap_or(Ok(None))
+}
+
+pub(crate) fn explicit_runner_birth_applies(lease: &Lease) -> Result<bool, AcpError> {
+    EXPLICIT_RUNNER_BIRTH
+        .try_with(|birth| {
+            let birth = birth.borrow();
+            let Some(birth) = birth.as_ref().filter(|birth| &birth.lease == lease) else {
+                return Ok(false);
+            };
+            if birth.registry.is_some() {
+                birth.check_registry(&crate::plugin::registry_identity())?;
+            }
+            Ok(true)
+        })
+        .unwrap_or(Ok(false))
+}
+
+pub(crate) fn take_explicit_runner_birth(lease: &Lease) -> Option<ExplicitRunnerBirth> {
+    EXPLICIT_RUNNER_BIRTH
+        .try_with(|birth| {
+            let mut birth = birth.borrow_mut();
+            if birth.as_ref().is_some_and(|birth| &birth.lease == lease) {
+                birth.take()
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+/// Try the exact explicit birth against the same reservation and durable row on
+/// every pre-entry contention retry. No guard is held while waiting. The runner
+/// calls `commit` after its own birth/cancellation checks, immediately before spawn.
+pub(crate) async fn with_explicit_runner_birth<T: Send + 'static>(
+    birth: ExplicitRunnerBirth,
+    admission: super::LaunchAdmission,
+    session_id: String,
+    operation: impl FnOnce(&mut dyn FnMut() -> Result<(), AcpError>) -> Result<T, AcpError>
+        + Send
+        + 'static,
+) -> Result<T, SupervisorError> {
+    if birth.lease.session_id() != session_id {
+        return Err(SupervisorError::Superseded(session_id));
+    }
+    let deadline = birth.deadline;
+    let cancellation = birth.lease.cancellation().clone();
+    let state = Arc::new((birth, std::sync::Mutex::new(Some(operation))));
+    let mut retry = false;
+    loop {
+        let attempt = state.clone();
+        let id = session_id.clone();
+        let result = with_durable_row(
+            Some(admission.clone()),
+            session_id.clone(),
+            DurableRowAdmission::ExplicitRunnerBirth,
+            move |_| {
+                if retry && tokio::time::Instant::now() >= deadline {
+                    return Err(AcpError::RegistryBusy);
+                }
+                let (birth, operation) = &*attempt;
+                birth.try_dispatch(&id, operation)
+            },
+        )
+        .await;
+        match result {
+            Ok(Some(value)) => return Ok(value),
+            Ok(None) | Err(SupervisorError::RegistryBusy) => {}
+            Err(error) => return Err(error),
+        }
+        // Only a try-lock/try-read refusal above is retried. Preserve an error
+        // from journal entry, commit or spawn even if that error reports Busy.
+        retry = true;
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(&session_id)),
+            _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(10))) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(SupervisorError::RegistryBusy);
+                }
+            }
+        }
+    }
+}
+
+impl ExplicitRunnerBirth {
+    fn try_dispatch<T, F>(
+        &self,
+        id: &str,
+        operation: &std::sync::Mutex<Option<F>>,
+    ) -> Result<Option<T>, AcpError>
+    where
+        F: FnOnce(&mut dyn FnMut() -> Result<(), AcpError>) -> Result<T, AcpError>,
+    {
+        let refuse = |error| AcpError::RunnerBirthAdmission(Box::new(error));
+        let lifecycle = match self.lifecycle.try_lock() {
+            Ok(lifecycle) => lifecycle,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        };
+        let lease = &self.lease;
+        if !lifecycle.construction_is_pending(lease)
+            || lease.cancellation().is_cancelled()
+            || lifecycle.cancel_requested(lease).is_some()
+            || lease.spawned_runner().is_some()
+        {
+            return Err(refuse(SupervisorError::spawn_cancelled(id)));
+        }
+        let Some(registry) = worker_registry::try_registry_lock(id)
+            .map_err(|error| refuse(registry_error(error)))?
+        else {
+            return Ok(None);
+        };
+        registry
+            .verify_resume(worker_registry::ResumeAuthority::Automatic, &None)
+            .map_err(|error| refuse(resume_registry_error(error, id)))?;
+        // Fresh-runner cleanup already happened. A new record owns any
+        // further decision; do not overwrite it or adopt it at this cut.
+        if let Some(record) = registry
+            .record()
+            .map_err(|error| refuse(registry_error(error)))?
+        {
+            return Err(AcpError::RetainedRuntimeUnavailable(Box::new(
+                worker_registry::ControlAdmissionRefusal::unconfirmed(Some(
+                    RunnerIdentity::from_record(&record),
+                )),
+            )));
+        }
+        // This acquisition cannot wait behind journal holders while the
+        // table and worker registry are held. Plugin registry follows journal.
+        self.approval
+            .try_with_birth(id, |commit| {
+                let _plugins = if self.registry.is_some() {
+                    let plugins = crate::plugin::hold_registry();
+                    self.check_registry(&crate::plugin::registry_identity_held(&plugins))?;
+                    Some(plugins)
+                } else {
+                    None
+                };
+                let operation = lock_recover(operation).take().expect("one explicit birth");
+                operation(&mut || commit().map_err(AcpError::InitialLaunchRefused))
+                    .map_err(anyhow::Error::new)
+            })
+            .map_err(|error| match error.downcast::<AcpError>() {
+                Ok(error) => error,
+                Err(error) => AcpError::InitialLaunchRefused(error),
+            })
+    }
 }
 
 /// The blocking producer owns the native birth check, child spawn and publication.
@@ -3992,10 +4664,25 @@ pub async fn with_durable_launch<T: Send + 'static>(
     session_id: String,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
+    with_durable_row(admission, session_id, DurableRowAdmission::Launch, |_| {
+        operation()
+    })
+    .await
+}
+
+/// Capture the exact approval in the same gate that admits the original child.
+/// The snapshot is request-local evidence, never authority for a replacement.
+pub(crate) async fn with_original_runner_birth<T: Send + 'static>(
+    admission: Option<super::LaunchAdmission>,
+    session_id: String,
+    operation: impl FnOnce(Option<crate::session::initial_launch::ExactApproval>) -> Result<T, AcpError>
+        + Send
+        + 'static,
+) -> Result<T, SupervisorError> {
     with_durable_row(
         admission,
         session_id,
-        DurableRowAdmission::Launch,
+        DurableRowAdmission::OriginalRunnerBirth,
         operation,
     )
     .await
@@ -4004,6 +4691,9 @@ pub async fn with_durable_launch<T: Send + 'static>(
 enum DurableRowAdmission {
     Attach,
     Launch,
+    OriginalRunnerBirth,
+    ExplicitRunnerBirth,
+    PostBirthLaunch,
     DeferredLaunch,
 }
 
@@ -4011,12 +4701,33 @@ async fn with_durable_row<T: Send + 'static>(
     admission: Option<super::LaunchAdmission>,
     session_id: String,
     mode: DurableRowAdmission,
-    operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
+    operation: impl FnOnce(Option<crate::session::initial_launch::ExactApproval>) -> Result<T, AcpError>
+        + Send
+        + 'static,
 ) -> Result<T, SupervisorError> {
+    let starts_process = matches!(
+        mode,
+        DurableRowAdmission::Launch | DurableRowAdmission::OriginalRunnerBirth
+    );
+    let capture_approval = matches!(mode, DurableRowAdmission::OriginalRunnerBirth);
     let Some(mut admission) = admission else {
-        return operation().map_err(SupervisorError::Acp);
+        // Untracked test/legacy starts cannot borrow a tracked create's approval.
+        if starts_process
+            && crate::session::initial_launch::pending(&session_id)
+                .map_err(|error| admission_error(error, &session_id))?
+                .is_some()
+        {
+            return Err(admission_error(
+                crate::session::initial_launch::Refused::ChangedSetup.into(),
+                &session_id,
+            ));
+        }
+        return operation(None).map_err(SupervisorError::Acp);
     };
-    let nonblocking = matches!(mode, DurableRowAdmission::DeferredLaunch);
+    let nonblocking = matches!(
+        mode,
+        DurableRowAdmission::DeferredLaunch | DurableRowAdmission::ExplicitRunnerBirth
+    );
     let namespace = match admission.namespace.take() {
         Some(namespace) if nonblocking => Some(
             namespace
@@ -4054,6 +4765,10 @@ async fn with_durable_row<T: Send + 'static>(
         match rows.into_iter().find(|row| row.id == session_id) {
             None => Err(SupervisorError::SessionGone(session_id)),
             Some(row) => {
+                if starts_process {
+                    crate::session::initial_launch::check(&session_id, admission.generation, None)
+                        .map_err(|error| admission_error(error, &session_id))?;
+                }
                 row.ensure_startable().map_err(SupervisorError::Blocked)?;
                 use crate::acp::establishment::{AcpEstablishment, EstablishmentRefusal};
                 match (&row.acp_establishment, &admission.establishment) {
@@ -4107,7 +4822,27 @@ async fn with_durable_row<T: Send + 'static>(
                         "structured session launch is not finalized".into(),
                     )));
                 }
-                operation().map_err(SupervisorError::Acp)
+                if starts_process {
+                    let result = if capture_approval {
+                        crate::session::initial_launch::with_birth_capture(
+                            &session_id,
+                            admission.generation,
+                            |approval| operation(Some(approval)).map_err(anyhow::Error::new),
+                        )
+                    } else {
+                        crate::session::initial_launch::with_birth(
+                            &session_id,
+                            admission.generation,
+                            || operation(None).map_err(anyhow::Error::new),
+                        )
+                    };
+                    result.map_err(|error| match error.downcast::<AcpError>() {
+                        Ok(error) => SupervisorError::Acp(error),
+                        Err(error) => admission_error(error, &session_id),
+                    })
+                } else {
+                    operation(None).map_err(SupervisorError::Acp)
+                }
             }
         }
     })
@@ -4482,6 +5217,11 @@ pub(super) async fn record_mcp_launch(
     let cancellation = lease.as_ref().map(Lease::cancellation);
     let predecessor = lease.as_ref().and_then(Lease::previous_runner);
     let stopped = || AcpError::Spawn("The agent was stopped before it could restart.".into());
+    let explicit = lease
+        .as_ref()
+        .map(explicit_runner_birth_applies)
+        .transpose()?
+        .unwrap_or(false);
     loop {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err(stopped().into());
@@ -4489,32 +5229,37 @@ pub(super) async fn record_mcp_launch(
         let id = session_id.to_owned();
         let attempt = admission.as_ref().and_then(|a| a.establishment.clone());
         let commit_cancellation = cancellation.cloned();
-        let (candidate, held) = with_durable_launch(admission.clone(), id.clone(), move || {
-            let Some(registry) =
-                worker_registry::try_registry_lock(&id).map_err(mcp_launch_error)?
-            else {
-                return Ok((resolved, None));
-            };
-            if commit_cancellation
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-                || registry.stop().map_err(mcp_launch_error)?.is_some()
-            {
-                return Err(stopped());
-            }
-            if let (Some(owner), Some(attempt)) = (predecessor, attempt.as_deref()) {
-                if !crash_predecessor_unchanged(&registry, owner, &attempt.profile)
-                    .map_err(mcp_launch_error)?
+        let (candidate, held) = with_durable_row(
+            admission.clone(),
+            id.clone(),
+            preparation_mode(explicit),
+            move |_| {
+                let Some(registry) =
+                    worker_registry::try_registry_lock(&id).map_err(mcp_launch_error)?
+                else {
+                    return Ok((resolved, None));
+                };
+                if commit_cancellation
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                    || registry.stop().map_err(mcp_launch_error)?.is_some()
                 {
-                    return Err(AcpError::Spawn(
-                        crate::acp::establishment::EstablishmentRefusal::Superseded.to_string(),
-                    ));
+                    return Err(stopped());
                 }
-            }
-            let held =
-                commit_mcp_stamp(&id, resolved.stamp.as_ref(), unanswered, attempt.as_deref())?;
-            Ok((resolved, Some(held)))
-        })
+                if let (Some(owner), Some(attempt)) = (predecessor, attempt.as_deref()) {
+                    if !crash_predecessor_unchanged(&registry, owner, &attempt.profile)
+                        .map_err(mcp_launch_error)?
+                    {
+                        return Err(AcpError::Spawn(
+                            crate::acp::establishment::EstablishmentRefusal::Superseded.to_string(),
+                        ));
+                    }
+                }
+                let held =
+                    commit_mcp_stamp(&id, resolved.stamp.as_ref(), unanswered, attempt.as_deref())?;
+                Ok((resolved, Some(held)))
+            },
+        )
         .await?;
         if let Some(held) = held {
             return Ok((candidate, held));
@@ -4600,6 +5345,27 @@ pub(super) async fn resolve_mcp_servers(
     scope: McpSandboxScope<'_>,
     failure: &'static str,
 ) -> ResolvedMcp {
+    resolve_mcp_servers_from(
+        agent, session_id, profile, paths, host, scope, failure, None,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate frozen input of one launch"
+)]
+async fn resolve_mcp_servers_from(
+    agent: McpAgent<'_>,
+    session_id: &str,
+    profile: Option<String>,
+    paths: McpPaths,
+    host: McpHostEnv,
+    scope: McpSandboxScope<'_>,
+    failure: &'static str,
+    plugins: Option<Arc<crate::plugin::PluginRegistry>>,
+) -> ResolvedMcp {
+    let rewriter = plugins.map(crate::acp::mcp_rewrite::rewriter_from_snapshot);
     let McpAgent {
         key: agent_key,
         adapter,
@@ -4636,7 +5402,14 @@ pub(super) async fn resolve_mcp_servers(
         skipped: Default::default(),
     };
     let workspace_info = scope.workspace_info.cloned();
-    let hook_applies = crate::acp::mcp_rewrite::rewriter_applies(true);
+    let hook_applies = rewriter.as_ref().map_or_else(
+        || crate::acp::mcp_rewrite::rewriter_applies(true),
+        |rewriter| {
+            rewriter
+                .as_ref()
+                .is_some_and(|rewriter| rewriter.applies(true))
+        },
+    );
     let scope_runtime = scope.runtime;
     // `None` for an agent that takes no credential by reference: it gets no minted entry.
     let env_refs = crate::acp::agent_profiles::resolve(adapter).mcp_env_refs;
@@ -4763,8 +5536,12 @@ pub(super) async fn resolve_mcp_servers(
         env_refs,
         toggles: toggles.clone(),
     };
-    (ctx.plugin_served, ctx.unreachable_notified) =
-        crate::plugin::mcp_serve::session_plugin_entries(&ctx).await;
+    (ctx.plugin_served, ctx.unreachable_notified) = match rewriter.as_ref() {
+        Some(rewriter) => {
+            crate::plugin::mcp_serve::session_plugin_entries_from(&ctx, rewriter.as_deref()).await
+        }
+        None => crate::plugin::mcp_serve::session_plugin_entries(&ctx).await,
+    };
     // An agent that cannot expand credential references gets no plugin-served entries. They are
     // not injected at all, so none replaces a server the user configured under its key.
     // The daemon's own server goes to the same agents, unless a server already holds its key.
@@ -4821,7 +5598,10 @@ pub(super) async fn resolve_mcp_servers(
             Some((def.name.clone(), (def.clone(), provenance)))
         })
         .collect();
-    let rewritten = crate::acp::mcp_rewrite::rewrite_servers(&ctx, defs).await;
+    let rewritten = match rewriter {
+        Some(rewriter) => crate::acp::mcp_rewrite::rewrite_servers_with(rewriter, &ctx, defs).await,
+        None => crate::acp::mcp_rewrite::rewrite_servers(&ctx, defs).await,
+    };
     let mut served_by = rewritten.served_by;
     let defs = rewritten.servers;
     let mut minted: Vec<crate::acp::mcp_rewrite::McpCredentialVar> = ctx
@@ -5349,6 +6129,112 @@ pub(super) mod tests {
     use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
     use crate::daemon::AcpWorkerState;
     use std::time::Duration;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reserved_resume_holds_exclusion_and_preserves_operation_errors() {
+        let (_home, _tmp) = isolate_home();
+        let supervisor = Supervisor::new(VecSink::new());
+        let reservation = supervisor
+            .reserve_spawn(
+                "reserved-operation",
+                ResumeKind::Spawn,
+                worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+            .unwrap();
+        let lease = reservation.lease();
+        let value = supervisor
+            .with_reserved_resume(lease, || {
+                assert!(matches!(
+                    supervisor.lifecycle.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                Ok(17)
+            })
+            .unwrap();
+        assert_eq!(value, 17);
+        let error = supervisor
+            .with_reserved_resume(lease, || Err::<(), _>(crate::session::SessionGone.into()))
+            .unwrap_err();
+        assert!(error.is::<crate::session::SessionGone>());
+        supervisor.validate_reserved_resume(lease).unwrap();
+
+        let lifecycle = supervisor.lifecycle.lock().unwrap();
+        let error = supervisor
+            .with_reserved_resume(lease, || -> anyhow::Result<()> {
+                panic!("a contended reservation must not enter the operation")
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<SupervisorError>(),
+            Some(SupervisorError::RegistryBusy)
+        ));
+        assert!(matches!(
+            supervisor.validate_reserved_resume(lease),
+            Err(SupervisorError::RegistryBusy)
+        ));
+        drop(lifecycle);
+
+        lease.cancellation().cancel();
+        let error = supervisor
+            .with_reserved_resume(lease, || -> anyhow::Result<()> {
+                panic!("cancellation must prevent the operation")
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<SupervisorError>(),
+            Some(SupervisorError::SpawnCancelled(_))
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reserved_resume_rejects_a_displaced_original_lease() {
+        let (_home, _tmp) = isolate_home();
+        let supervisor = Supervisor::new(VecSink::new());
+        let reservation = supervisor
+            .reserve_spawn(
+                "displaced-reservation",
+                ResumeKind::Spawn,
+                worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+            .unwrap();
+        let lease = reservation.lease().clone();
+        assert!(lock_recover(&supervisor.lifecycle).abandon(&lease));
+        let replacement = supervisor
+            .reserve_spawn(
+                lease.session_id(),
+                ResumeKind::Spawn,
+                worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+            .unwrap();
+        assert_ne!(replacement.lease(), &lease);
+        let error = supervisor
+            .with_reserved_resume(&lease, || -> anyhow::Result<()> {
+                panic!("a displaced lease must not enter the operation")
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<SupervisorError>(),
+            Some(SupervisorError::SpawnCancelled(_))
+        ));
+        supervisor
+            .validate_reserved_resume(replacement.lease())
+            .unwrap();
+        lock_recover(&supervisor.lifecycle).begin_stop(lease.session_id(), "user_stopped", false);
+        let error = supervisor
+            .with_reserved_resume(replacement.lease(), || -> anyhow::Result<()> {
+                panic!("Stop must revoke the operation before it enters")
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<SupervisorError>(),
+            Some(SupervisorError::SpawnCancelled(_))
+        ));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial]
@@ -9003,6 +9889,42 @@ time.sleep(60)
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn first_start_refusal_is_not_a_proxy_fallback_but_ordinary_failure_still_is() {
+        let refusal = AcpError::InitialLaunchRefused(
+            crate::session::initial_launch::Refused::ChangedSetup.into(),
+        );
+        let (result, configs, events) = spawn_with_proxy(
+            "s-initial-refused-proxy",
+            ProxyFailurePolicy::NeutralBoot,
+            vec![Err(refusal)],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SupervisorError::Acp(AcpError::InitialLaunchRefused(_)))
+        ));
+        assert_eq!(
+            configs.len(),
+            1,
+            "an admission refusal never earns a raw retry"
+        );
+        assert!(degraded_notices(&events).is_empty());
+
+        let (result, configs, events) = spawn_with_proxy(
+            "s-ordinary-proxy-fallback",
+            ProxyFailurePolicy::NeutralBoot,
+            vec![Err(bad_hello()), Ok(())],
+        )
+        .await;
+        result.expect("an ordinary proxy failure still permits neutral boot");
+        assert_eq!(configs.len(), 2);
+        assert!(configs[0].proxy.is_some());
+        assert!(configs[1].proxy.is_none());
+        assert_eq!(degraded_notices(&events), ["Fake features unavailable"]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_launch_that_cannot_read_its_session_toggles_posts_a_notice() {
         let (result, _, events) =
             spawn_with_proxy("s-unread", ProxyFailurePolicy::Refuse, vec![Ok(())]).await;
@@ -9382,8 +10304,179 @@ time.sleep(60)
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_successful_first_launch_survives_plugin_reload_during_handshake() {
+        use crate::session::initial_launch;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_home, project) = isolate_home();
+        crate::session::test_support::install_zeta_acp_plugin("");
+        let mut row =
+            crate::session::Instance::new("initial-ready", project.path().to_str().unwrap());
+        row.runtime = crate::session::View::Structured;
+        row.source_profile = "default".into();
+        row.tool = "zeta".into();
+        row.agent_name = Some("zeta".into());
+        row.acp_session_id = Some("retained-conversation".into());
+        row.resume_intent = crate::session::ResumeIntent::Use("retained-conversation".into());
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let accepted = initial_launch::Acceptance::capture("ready-daemon");
+        initial_launch::record(&row.id, row.lifecycle_generation, &accepted).unwrap();
+        let control = Arc::new(FakeProcessControl::default());
+        control.alive(4345);
+        let supervisor = Supervisor::new(VecSink::new())
+            .with_process_control(control.clone())
+            .without_adapter_installs()
+            .with_launcher(Arc::new(move |mut config, id| {
+                crate::acp::acp_client::check_admitted_plugin_adapter(&mut config).unwrap();
+                assert_eq!(
+                    initial_launch::pending(&id.0).unwrap().unwrap().acceptance,
+                    accepted
+                );
+                let worker = accepted
+                    .with_birth(|| Ok(successful_test_runner(&config, id)))
+                    .unwrap();
+                crate::plugin::reload_registry();
+                assert_ne!(crate::plugin::registry_snapshot().0, accepted.registry);
+                Box::pin(async move { Ok(worker) })
+            }));
+        let request = SpawnRequest {
+            source_profile: Some(row.source_profile),
+            expected_lifecycle_generation: row.lifecycle_generation,
+            agent: "zeta".into(),
+            tool: "zeta".into(),
+            cwd: project.path().into(),
+            config_path: project.path().into(),
+            stored_acp_session_id: row.acp_session_id,
+            ..spawn_request(&row.id)
+        };
+        supervisor
+            .spawn(request, worker_registry::ResumeAuthority::Automatic)
+            .await
+            .expect("a successful handshake must not be re-admitted after reload");
+        assert_eq!(
+            supervisor.worker_state(&row.id).await,
+            AcpWorkerState::Running
+        );
+        assert_eq!(supervisor.running_identity(&row.id).unwrap().pid, 4345);
+        assert!(
+            control.signals().is_empty(),
+            "the started runner was not retired"
+        );
+        assert!(initial_launch::pending(&row.id).unwrap().is_none());
+        _ = supervisor.shutdown(&row.id).await;
+    }
+
     /// A plugin update during the adapter's cold install moves the launch to it before
     /// anything starts; another update during that setup refuses the launch.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_initial_launch_reload_during_setup_does_not_readmit() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_home, temp) = isolate_home();
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let version = |pin: &str| {
+            format!(
+            "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\nupstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+        )
+        };
+        crate::session::test_support::install_zeta_acp_plugin(&version("1.0.0"));
+        let mut row = crate::session::Instance::new("initial-setup", temp.path().to_str().unwrap());
+        row.id = "initial-setup".into();
+        row.runtime = crate::session::View::Structured;
+        let storage = Arc::new(crate::session::Storage::new_unwatched("").unwrap());
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let accepted = crate::session::initial_launch::Acceptance::capture("setup-daemon");
+        let sup = Supervisor::new(VecSink::new()).without_adapter_installs();
+        let mut request = spawn_request(&row.id);
+        (request.agent, request.tool) = ("zeta".into(), "zeta".into());
+        let (mut config, ..) = sup.spawn_config(&request, 1).await.unwrap();
+        crate::session::initial_launch::record(&row.id, row.lifecycle_generation, &accepted)
+            .unwrap();
+        let pending = crate::session::initial_launch::pending(&row.id).unwrap();
+        let mut lifecycle = LifecycleTable::new(1);
+        let lease = lifecycle.admit(&row.id, ResumeKind::SpawnFirst).unwrap();
+        lease.set_admission(Some(super::super::LaunchAdmission {
+            store: storage,
+            generation: row.lifecycle_generation,
+            namespace: None,
+            establishment: None,
+            native_scope: None,
+        }));
+        config.launch_lease = Some(lease);
+        let installs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = installs.clone();
+        let installer: super::super::AdapterInstaller = Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::session::test_support::install_zeta_acp_plugin(&version("2.0.0"));
+            Box::pin(async { Ok(()) })
+        });
+        let (launcher, launches) = counting_failing_launcher();
+        let result = set_up_and_launch(
+            &launcher,
+            Some(&installer),
+            &mut config,
+            &row.id,
+            &CancellationToken::new(),
+            |_| {},
+            &mut Readmission::new(None, None),
+        )
+        .await;
+        assert!(
+            matches!(&result, Ok(Err(AcpError::InitialLaunchRefused(cause))) if cause.is::<crate::session::initial_launch::Refused>())
+        );
+        assert_eq!(installs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            crate::session::initial_launch::pending(&row.id).unwrap(),
+            pending
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_explicit_capacity_refusal_preserves_the_initial_launch_binding() {
+        let (_home, _temp) = isolate_home();
+        let sup = Supervisor::with_capacity(VecSink::new(), 1);
+        sup.test_insert_worker("capacity-owner").await;
+        let accepted = crate::session::initial_launch::Acceptance::capture("capacity-daemon");
+        crate::session::initial_launch::record("initial-at-capacity", 7, &accepted).unwrap();
+        let pending = crate::session::initial_launch::pending("initial-at-capacity").unwrap();
+        let result = sup
+            .begin_resume(
+                "initial-at-capacity",
+                ResumeKind::SpawnFirst,
+                worker_registry::ResumeAuthority::Explicit,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(SupervisorError::CapacityFull {
+                current: 1,
+                limit: 1
+            })
+        ));
+        assert_eq!(
+            crate::session::initial_launch::pending("initial-at-capacity").unwrap(),
+            pending
+        );
+        assert_eq!(
+            sup.worker_state("initial-at-capacity").await,
+            AcpWorkerState::Absent
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn a_definition_change_during_setup_starts_the_current_definition() {

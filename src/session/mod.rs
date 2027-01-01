@@ -24,6 +24,7 @@ pub mod fork;
 mod groups;
 pub mod idle_reap;
 pub mod import;
+pub mod initial_launch;
 mod instance;
 
 #[derive(Debug, thiserror::Error)]
@@ -152,8 +153,6 @@ pub use instance::{
 pub use instance::{TmuxAbsence, TMUX_SESSION_GONE_LEAD};
 #[cfg(any(test, debug_assertions))]
 pub use move_journal::{record as record_move_journal, MoveJournalEntry, MOVE_JOURNAL_VERSION};
-#[cfg(any(test, debug_assertions))]
-pub use storage::observe_lock_contention_for_test;
 #[cfg(unix)]
 pub(crate) use storage::replace_file_no_follow_as;
 pub use storage::{
@@ -163,6 +162,8 @@ pub use storage::{
 pub use storage::{
     duplicate_reports, reconcile_profile_duplicates, DuplicateIdReport, ProfileMovePlan,
 };
+#[cfg(any(test, debug_assertions))]
+pub use storage::{observe_lock_contention_for_test, CommitCutForTest, CommitHookGuardForTest};
 pub use storage::{
     try_acquire_terminal_handoff_driver, with_storages_locked, TerminalHandoffDriver,
 };
@@ -1666,6 +1667,7 @@ mod tests {
     fn test_drift_none_when_release_empty() {
         let temp = isolate_app_dir();
         let release = release_dir_in(&temp);
+        fs::remove_dir_all(app_dir(&temp)).unwrap();
         fs::create_dir_all(&release).unwrap();
         // Release dir exists but has no content; user has no prior state
         // to lose visibility of, so don't nag them.
@@ -1676,6 +1678,7 @@ mod tests {
     #[serial_test::serial]
     fn test_drift_fires_when_release_populated_and_dev_absent() {
         let temp = isolate_app_dir();
+        fs::remove_dir_all(app_dir(&temp)).unwrap();
         let release = release_dir_in(&temp);
         fs::create_dir_all(release.join("profiles")).unwrap();
 

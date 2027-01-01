@@ -793,6 +793,7 @@ pub(super) fn wizard_create_body(
         retry_origin: None,
         parent_session_id: None,
         mcp_access: Some(data.mcp_access).filter(|level| !level.is_inherit()),
+        plugin_revision: None,
         cli: None,
     }
 }

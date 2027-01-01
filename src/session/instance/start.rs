@@ -8,6 +8,7 @@ pub(super) mod test_support {
 
     #[derive(Clone, Copy)]
     pub(in crate::session::instance) enum FinalizePhase {
+        BeforeBirth,
         Before,
         After,
     }
@@ -53,6 +54,12 @@ pub(super) mod test_support {
         });
     }
 }
+
+// Daemon tests run the launcher on a blocking thread, with core built as a dependency.
+#[cfg(debug_assertions)]
+type BeforeBirthHook = (String, Box<dyn FnOnce() + Send>);
+#[cfg(debug_assertions)]
+static BEFORE_BIRTH_HOOK: std::sync::Mutex<Option<BeforeBirthHook>> = std::sync::Mutex::new(None);
 
 /// Outcome of `start_with_resume_fallback`.
 ///
@@ -145,7 +152,7 @@ impl Instance {
         skip_on_launch: bool,
         storage: &dyn crate::session::SessionStore,
         require_tracked_row: bool,
-        mut handoff: Option<(TerminalHandoffKey, bool, ResumeAttemptPolicy)>,
+        mut handoff: Option<(TerminalHandoffKey, bool, ResumeAttemptPolicy, &str)>,
     ) -> Result<LaunchSidOutcome> {
         storage.check_available()?;
 
@@ -161,7 +168,7 @@ impl Instance {
         if handoff.is_none() && self.terminal_handoff.is_some() {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Launch).into());
         }
-        if let Some((key, _, _)) = handoff {
+        if let Some((key, _, _, _)) = handoff {
             self.validate_terminal_handoff(storage, key)?;
         }
         if self.is_structured() {
@@ -185,13 +192,13 @@ impl Instance {
                     })
                 };
                 anyhow::ensure!(!unproven_birth, LaunchIndeterminateCause::OwnershipUnproven);
-                if let Some((key, _, _)) = handoff {
+                if let Some((key, _, _, _)) = handoff {
                     self.complete_terminal_handoff_live_in(storage, key)?;
                 }
                 return Ok(LaunchSidOutcome::Skipped);
             }
             Some(crate::tmux::utils::PaneProbe::Dead) => {
-                if let Some((key, _, _)) = handoff {
+                if let Some((key, _, _, _)) = handoff {
                     if let Some(launch) = self
                         .validate_terminal_handoff(storage, key)?
                         .launch
@@ -214,19 +221,41 @@ impl Instance {
             }
             self.ensure_startable()?;
         }
+        if let Some((key, _, _, epoch)) = handoff {
+            // A live birth is settled above without asking permission to launch. Any
+            // path that could create another pane must still use the accepted setup.
+            if let Some(admission) = crate::session::initial_launch::pending(&self.id)? {
+                let (identity, plugins) = crate::plugin::registry_snapshot();
+                anyhow::ensure!(
+                    admission.generation == key.generation
+                        && admission.acceptance.registry == identity
+                        && admission.acceptance.daemon_epoch == epoch,
+                    crate::session::initial_launch::Refused::ChangedSetup
+                );
+                self.bind_initial_plugins(plugins);
+            }
+        }
         crate::session::config::enforce_sandbox(self.is_sandboxed())?;
         let policy = handoff.map_or(
             ResumeAttemptPolicy::ExplicitTerminalStart,
-            |(_, _, policy)| policy,
+            |(_, _, policy, _)| policy,
         );
         self.check_resume_attempt(policy)?;
-        if let Some((key, allow_retry, _)) = handoff {
+        if let Some((key, allow_retry, _, _)) = handoff {
             anyhow::ensure!(allow_retry || !self.validate_terminal_handoff(storage, key)?.launch_started,
                 "previous terminal launch did not remain live; retry disable explicitly after correcting its error");
             self.prepare_terminal_handoff_retry_in(storage, key)?;
             self.validate_terminal_handoff_target(storage, key)?;
         }
-        let generation = if let Some((key, allow_retry, policy)) = handoff {
+        let initial_approval = if handoff.is_none() {
+            Some(crate::session::initial_launch::ExactApproval::capture_for(
+                &self.id,
+                self.lifecycle_generation,
+            )?)
+        } else {
+            None
+        };
+        let generation = if let Some((key, allow_retry, policy, epoch)) = handoff {
             let generation = self.acquire_terminal_handoff_launch_reservation(storage, key)?;
             handoff = Some((
                 TerminalHandoffKey {
@@ -235,6 +264,7 @@ impl Instance {
                 },
                 allow_retry,
                 policy,
+                epoch,
             ));
             generation
         } else {
@@ -245,6 +275,11 @@ impl Instance {
             )?
         };
 
+        // A view handoff (including automatic recovery) carries the original approval;
+        // only a direct Start may approve changed setup.
+        if initial_approval.is_some() {
+            self.clear_initial_plugins();
+        }
         // Hooks may invoke aoe; retain the token, not the flocks, across them.
         drop(lifecycle_lock);
         drop(title_lock);
@@ -263,7 +298,8 @@ impl Instance {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
-        if let Some((key, _, _)) = handoff {
+        if let Some((key, _, _, epoch)) = handoff {
+            crate::session::initial_launch::check(&self.id, key.generation, Some(epoch))?;
             self.validate_terminal_handoff_target(storage, key)?;
         }
         self.reconcile_sidecar_into_disk_in(storage)?;
@@ -302,14 +338,15 @@ impl Instance {
                     publication,
                 )?;
             }
-            let (outcome, probe) = match self.spawn_prepared_launch(size, storage, prepared) {
-                Ok(spawned) => spawned,
-                Err(failure) => {
-                    let resume::LaunchFailure { error, born } = *failure;
-                    failed_birth = born.map(|(probe, prior)| (probe, Some(prior)));
-                    return Err(error);
-                }
-            };
+            let (outcome, probe) =
+                match self.spawn_prepared_launch(size, storage, prepared, initial_approval) {
+                    Ok(spawned) => spawned,
+                    Err(failure) => {
+                        let resume::LaunchFailure { error, born } = *failure;
+                        failed_birth = born.map(|(probe, prior)| (probe, Some(prior)));
+                        return Err(error);
+                    }
+                };
             if let Err(error) = self.commit_lifecycle_launch(storage, generation, false, None) {
                 failed_birth = Some((probe, None));
                 return Err(error);
@@ -362,14 +399,30 @@ impl Instance {
         driver: &crate::session::TerminalHandoffDriver,
         allow_retry: bool,
         policy: ResumeAttemptPolicy,
+        daemon_epoch: &str,
     ) -> Result<()> {
         crate::session::validate_instance_id(&self.id)?;
         anyhow::ensure!(
             driver.session_id() == self.id.as_str(),
             LifecycleReservationError::Superseded
         );
-        self.start_with_size_opts_in(None, false, storage, true, Some((key, allow_retry, policy)))
-            .map(|_| ())
+        self.start_with_size_opts_in(
+            None,
+            false,
+            storage,
+            true,
+            Some((key, allow_retry, policy, daemon_epoch)),
+        )
+        .map(|_| ())
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn before_terminal_birth_for_test(id: String, hook: impl FnOnce() + Send + 'static) {
+        assert!(crate::test_mode::on());
+        let mut armed = BEFORE_BIRTH_HOOK.lock().unwrap();
+        assert!(armed.is_none());
+        *armed = Some((id, Box::new(hook)));
     }
 
     fn validate_terminal_handoff(
@@ -548,6 +601,8 @@ impl Instance {
         let id = self.id.clone();
         let profile = storage.storage().profile().to_owned();
         let identity = storage.storage().bound_profile_identity()?;
+        let previous_generation = key.generation;
+        crate::session::initial_launch::check(&id, previous_generation, None)?;
         let mut candidate = None;
         let result = storage.update(|rows, _| {
             let row = rows
@@ -619,6 +674,14 @@ impl Instance {
                 candidate.ok_or_else(|| anyhow::anyhow!("launch mutation not invoked"))?;
         }
         result?;
+        if let Err(error) =
+            crate::session::initial_launch::with_resume(&id, previous_generation, || {
+                Ok(((), self.lifecycle_generation))
+            })
+        {
+            self.fail_reserved_launch(storage, self.lifecycle_generation, &error, None, None);
+            return Err(error.context(crate::session::SessionCommitApplied));
+        }
         self.reconcile_from_store(storage)?;
         Ok(self.lifecycle_generation)
     }
@@ -719,7 +782,30 @@ impl Instance {
         if self.lifecycle_reservation_is_owned(LifecycleOperation::Launch, key.generation) {
             self.commit_lifecycle_launch(storage, key.generation, false, None)?;
         }
+        // A recovery claim can carry approval forward, but a stale claim leaves it
+        // at the earlier generation. Consume only approval owned by this attempt.
+        match crate::session::initial_launch::pending(&self.id) {
+            Ok(Some(admission))
+                if (launch.generation..=key.generation).contains(&admission.generation) =>
+            {
+                self.complete_proven_initial_launch(admission.generation);
+            }
+            Err(error) => self.warn_initial_launch_retained(&error),
+            _ => {}
+        }
         Ok(())
+    }
+
+    fn complete_proven_initial_launch(&mut self, generation: u64) {
+        match crate::session::initial_launch::complete(&self.id, generation) {
+            Ok(()) => self.clear_initial_plugins(),
+            Err(error) => self.warn_initial_launch_retained(&error),
+        }
+    }
+
+    fn warn_initial_launch_retained(&self, error: &anyhow::Error) {
+        tracing::warn!(target: "session.lifecycle", session = %self.id, %error,
+            "accepted terminal launch retained its first-start approval; a future launch still requires it");
     }
 
     fn validate_terminal_handoff_target(
@@ -785,11 +871,14 @@ impl Instance {
         size: Option<(u16, u16)>,
         storage: &dyn crate::session::SessionStore,
         mut prepared: PreparedLaunch,
+        initial_approval: Option<crate::session::initial_launch::ExactApproval>,
     ) -> std::result::Result<(LaunchSidOutcome, resume::LaunchProbe), Box<resume::LaunchFailure>>
     {
+        let explicit_approval = initial_approval.is_some();
         let prior_capture_started_at = self.capture_started_at;
         let mut prior_launch = None;
         let mut born = None;
+        let mut dispatched = false;
         let result: Result<(LaunchSidOutcome, resume::LaunchProbe)> = (|| {
             crate::session::config::enforce_sandbox(self.is_sandboxed())?;
             let profile = storage.storage().profile();
@@ -1001,37 +1090,166 @@ impl Instance {
             if handoff_key.is_none() {
                 self.unproven_native_birth_generation = Some(generation);
             }
-            if handoff_key.is_some() {
-                self.terminal_handoff
+            let prior_handoff_launch = if handoff_key.is_some() {
+                let intent = self
+                    .terminal_handoff
                     .as_mut()
-                    .ok_or(LifecycleReservationError::Superseded)?
-                    .launch = handoff_launch;
-            }
+                    .ok_or(LifecycleReservationError::Superseded)?;
+                std::mem::replace(&mut intent.launch, handoff_launch)
+            } else {
+                None
+            };
             let mut retain_declaration = true;
-            let pane = session
-                .create_with_pane_spawn(
-                    &self.project_path,
-                    prepared.command.as_deref(),
-                    size,
-                    profile,
-                    &prepared.launch_env.pane,
-                    &prepared.launch_env.container,
-                    scope.as_ref(),
-                    self.created_from,
-                    |command| match prepared
-                        .execution
-                        .as_ref()
-                        .map(|execution| &execution.agent)
-                    {
-                        Some(super::execution::NativeAgent::Declared(agent)) => agent
-                            .dispatch_with_host_terminal_grant(|approved| {
+            let pane = session.create_with_pane_spawn(
+                &self.project_path,
+                prepared.command.as_deref(),
+                size,
+                profile,
+                &prepared.launch_env.pane,
+                &prepared.launch_env.container,
+                scope.as_ref(),
+                self.created_from,
+                |command| {
+                    #[cfg(test)]
+                    test_support::observe(self, test_support::FinalizePhase::BeforeBirth);
+                    #[cfg(debug_assertions)]
+                    if crate::test_mode::on() {
+                        let mut armed = BEFORE_BIRTH_HOOK.lock().unwrap();
+                        if armed.as_ref().is_some_and(|(id, _)| id == &self.id) {
+                            let (_, hook) = armed.take().unwrap();
+                            drop(armed);
+                            hook();
+                        }
+                    }
+                    let mut dispatch = || {
+                        dispatched = true;
+                        command.spawn().map_err(anyhow::Error::new)
+                    };
+                    let declared =
+                        prepared
+                            .execution
+                            .as_ref()
+                            .and_then(|execution| match &execution.agent {
+                                super::execution::NativeAgent::Declared(agent) => Some(agent),
+                                _ => None,
+                            });
+                    if let Some(approval) = initial_approval {
+                        let bound = approval.is_bound();
+                        // The journal is held before grant validation takes the registry.
+                        // Commit only inside the approved synchronous dispatch callback.
+                        approval.with_birth(&self.id, |commit| match declared {
+                            Some(agent) => agent.dispatch_with_host_terminal_grant(|approved| {
+                                anyhow::ensure!(
+                                    !bound || approved,
+                                    crate::session::initial_launch::Refused::ChangedSetup
+                                );
                                 retain_declaration = approved;
-                                command.spawn()
+                                commit()?;
+                                dispatch()
                             }),
-                        _ => command.spawn(),
-                    },
-                )?
-                .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
+                            None => {
+                                commit()?;
+                                dispatch()
+                            }
+                        })
+                    } else if crate::session::initial_launch::pending(&self.id)?.is_some() {
+                        let plugins = self.launch_plugins();
+                        // Lock order: journal, registry, then synchronous dispatch.
+                        // Snapshot grant validation must not acquire the registry again.
+                        crate::session::initial_launch::with_birth(
+                            &self.id,
+                            self.lifecycle_generation,
+                            || match declared {
+                                Some(agent) => agent.dispatch_with_host_terminal_grant_from(
+                                    &plugins,
+                                    |approved| {
+                                        anyhow::ensure!(
+                                            approved,
+                                            crate::session::initial_launch::Refused::ChangedSetup
+                                        );
+                                        retain_declaration = approved;
+                                        dispatch()
+                                    },
+                                ),
+                                None => dispatch(),
+                            },
+                        )
+                    } else {
+                        match declared {
+                            Some(agent) => agent.dispatch_with_host_terminal_grant(|approved| {
+                                retain_declaration = approved;
+                                dispatch()
+                            }),
+                            None => dispatch(),
+                        }
+                    }
+                },
+            );
+            if handoff_key.is_none() && !dispatched && pane.is_err() {
+                // This invocation durably wrote the unborn checkpoint and the synchronous
+                // dispatch callback proves no new-session command was issued.
+                let release = storage.update(|rows, _| {
+                    let row = rows
+                        .iter_mut()
+                        .find(|row| row.id == self.id)
+                        .ok_or(LifecycleReservationError::Superseded)?;
+                    anyhow::ensure!(
+                        row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation)
+                            && row.unproven_native_birth_generation == Some(generation)
+                            && row.native_birth_checkpoint.is_none(),
+                        LifecycleReservationError::Superseded
+                    );
+                    row.unproven_native_birth_generation = None;
+                    Ok(())
+                });
+                match release {
+                    Ok(()) => self.unproven_native_birth_generation = None,
+                    Err(error) => {
+                        tracing::warn!(target: "session.lifecycle", session = %self.id, %error,
+                        "could not release the refused native birth checkpoint")
+                    }
+                }
+            }
+            if let (Some(key), Err(error)) = (handoff_key, &pane) {
+                if !dispatched && error.is::<crate::session::initial_launch::Refused>() {
+                    // This exact reservation wrote the payload, and we know tmux new-session
+                    // was never dispatched. Restore any earlier attempt's evidence untouched.
+                    let release = storage.update(|rows, _| {
+                        let row = rows
+                            .iter_mut()
+                            .find(|row| row.id == self.id)
+                            .ok_or(LifecycleReservationError::Superseded)?;
+                        let intent = row.validate_terminal_handoff(storage, key)?;
+                        anyhow::ensure!(
+                            row.lifecycle_reservation_is_owned(
+                                LifecycleOperation::Launch,
+                                key.generation
+                            ) && intent.launch.as_ref().is_some_and(|launch| {
+                                launch.generation == key.generation && launch.receipt.is_none()
+                            }),
+                            LifecycleReservationError::Superseded
+                        );
+                        row.terminal_handoff
+                            .as_mut()
+                            .expect("validated handoff")
+                            .launch = prior_handoff_launch.clone();
+                        Ok(())
+                    });
+                    match release {
+                        Ok(()) => {
+                            self.terminal_handoff
+                                .as_mut()
+                                .expect("validated handoff")
+                                .launch = prior_handoff_launch;
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "session.lifecycle", session = %self.id, %error,
+                            "could not release the refused handoff birth checkpoint")
+                        }
+                    }
+                }
+            }
+            let pane = pane?.ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
             if !retain_declaration {
                 prepared.launch_declaration = None;
             }
@@ -1148,6 +1366,9 @@ impl Instance {
                 omp_capture_metadata,
                 canonicalized || prepared.require_conversation_publication,
             )?;
+            if !explicit_approval {
+                self.complete_proven_initial_launch(generation);
+            }
 
             #[cfg(test)]
             test_support::observe(self, test_support::FinalizePhase::After);
@@ -1161,6 +1382,14 @@ impl Instance {
             Ok((outcome, probe))
         })();
         result.map_err(|error| {
+            // A possible dispatch keeps its actual outcome and recovery evidence.
+            let error = if explicit_approval || dispatched {
+                error
+            } else {
+                crate::session::initial_launch::check(&self.id, self.lifecycle_generation, None)
+                    .err()
+                    .unwrap_or(error)
+            };
             let prior = prepared.expected_conversation;
             let born = match born {
                 Some(probe) => Some((probe, prior)),
@@ -1224,6 +1453,7 @@ impl Instance {
                 true,
             )?;
         }
+        self.complete_proven_initial_launch(generation);
         self.release_indeterminate_launch(storage, generation, &probe, None)
     }
 
@@ -3143,11 +3373,295 @@ preassign = true
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
         after_prepare();
         _ = row
-            .spawn_prepared_launch(None, &storage, prepared)
+            .spawn_prepared_launch(None, &storage, prepared, None)
             .unwrap_or_else(|failure| panic!("{:#}", failure.error));
         row.commit_lifecycle_launch(&storage, generation, false, None)
             .unwrap();
         stores.map(|store| store.join("settings.json").exists())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn explicit_terminal_start_retains_exact_approval_across_prebirth_write_cuts() {
+        use crate::session::initial_launch;
+        use crate::session::storage::CommitCutForTest;
+        for cut in [
+            CommitCutForTest::BeforeReplace,
+            CommitCutForTest::AfterReplace,
+            CommitCutForTest::AfterSync,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut row, _env) = claude_row_in(directory.path());
+            let Some(_tmux) = hook_launch_env(directory.path()) else {
+                return;
+            };
+            super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+            let acceptance = initial_launch::Acceptance::capture("original creator");
+            initial_launch::record(&row.id, row.lifecycle_generation, &acceptance).unwrap();
+            let prior = initial_launch::pending(&row.id).unwrap();
+            let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+            let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let observed_at_cut = observed.clone();
+            let _cut = storage.at_session_commit_for_test(
+                &row.id,
+                cut,
+                |before, after| {
+                    before.unproven_native_birth_generation.is_none()
+                        && after.unproven_native_birth_generation.is_some()
+                },
+                move |_, _| {
+                    observed_at_cut.store(true, std::sync::atomic::Ordering::SeqCst);
+                    anyhow::bail!("injected prebirth checkpoint failure");
+                },
+            );
+            row.start_with_size_opts_in(None, true, &storage, true, None)
+                .unwrap_err();
+            assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(initial_launch::pending(&row.id).unwrap(), prior);
+            let saved = storage.load().unwrap().remove(0);
+            assert!(saved.lifecycle_generation > prior.unwrap().generation);
+            assert!(initial_launch::check(&saved.id, saved.lifecycle_generation, None).is_err());
+            assert_eq!(
+                saved.unproven_native_birth_generation.is_some(),
+                cut != CommitCutForTest::BeforeReplace,
+                "an uncertain checkpoint write must retain its evidence"
+            );
+            assert_eq!(
+                crate::tmux::unique_agent_session_presence(&row.id).unwrap(),
+                crate::tmux::SessionExistence::Absent
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn handoff_launch_carries_approval_only_after_row_commit() {
+        use crate::session::{initial_launch, storage::CommitCutForTest};
+        for cut in [
+            Some(CommitCutForTest::BeforeReplace),
+            Some(CommitCutForTest::AfterReplace),
+            Some(CommitCutForTest::AfterSync),
+            None,
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let _registry = crate::plugin::install_test_registry(Vec::new());
+            let storage = crate::session::Storage::new_unwatched("default").unwrap();
+            let mut row = Instance::new("handoff", "/tmp");
+            row.source_profile = "default".into();
+            row.runtime = View::Terminal;
+            let mut handoff = crate::session::test_support::launch_owed_handoff(&row);
+            handoff.profile_identity = storage.bound_profile_identity().unwrap();
+            handoff.final_event_seq = Some(1);
+            handoff.runner = crate::session::purge_owners::RunnerCapture::CancelledBeforeBirth {
+                producer_epoch: 1,
+                producer_id: uuid::Uuid::new_v4(),
+                scopes: Vec::new(),
+            };
+            let key = TerminalHandoffKey {
+                id: handoff.id,
+                generation: handoff.generation,
+            };
+            row.terminal_handoff = Some(Box::new(handoff));
+            storage
+                .update(|rows, _| {
+                    rows.push(row.clone());
+                    Ok(())
+                })
+                .unwrap();
+            initial_launch::record(
+                &row.id,
+                row.lifecycle_generation,
+                &initial_launch::Acceptance::capture("creator"),
+            )
+            .unwrap();
+            let prior = initial_launch::pending(&row.id).unwrap();
+            let _cut = cut.map(|cut| {
+                storage.at_session_commit_for_test(
+                    &row.id,
+                    cut,
+                    |before, after| after.lifecycle_generation > before.lifecycle_generation,
+                    |_, _| anyhow::bail!("injected handoff reservation write failure"),
+                )
+            });
+            let result = row.acquire_terminal_handoff_launch_reservation(&storage, key);
+            let saved = storage.load().unwrap().remove(0);
+            if cut.is_some() {
+                assert!(result.is_err());
+                assert_eq!(initial_launch::pending(&row.id).unwrap(), prior);
+                assert_eq!(
+                    saved.lifecycle_generation,
+                    key.generation + u64::from(cut != Some(CommitCutForTest::BeforeReplace))
+                );
+            } else {
+                assert_eq!(result.unwrap(), saved.lifecycle_generation);
+                assert_eq!(
+                    initial_launch::pending(&row.id)
+                        .unwrap()
+                        .unwrap()
+                        .generation,
+                    saved.lifecycle_generation
+                );
+                assert!(saved.lifecycle_reservation_is_owned(
+                    LifecycleOperation::Launch,
+                    saved.lifecycle_generation
+                ));
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn dispatched_receipt_failure_survives_plugin_reload() {
+        use crate::session::initial_launch;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        let generation = row
+            .acquire_lifecycle_reservation(
+                &storage,
+                LifecycleOperation::Launch,
+                Some(Status::Starting),
+            )
+            .unwrap();
+        initial_launch::record(
+            &row.id,
+            generation,
+            &initial_launch::Acceptance::capture("creator"),
+        )
+        .unwrap();
+        let prior = initial_launch::pending(&row.id).unwrap();
+        let mut prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        prepared.command = Some("exec sleep 60".into());
+        let name = row.tmux_session().unwrap().name().to_owned();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        crate::tmux::test_helpers::fail_created_pane_receipt(&name, || {
+            crate::plugin::reload_registry();
+        });
+        let Err(failure) = row.spawn_prepared_launch(None, &storage, prepared, None) else {
+            panic!("a lost pane receipt must remain indeterminate");
+        };
+        assert_eq!(
+            failure.error.downcast_ref::<LaunchIndeterminateCause>(),
+            Some(&LaunchIndeterminateCause::OwnershipUnproven)
+        );
+        assert!(failure.born.is_none());
+        let saved = storage.load().unwrap().remove(0);
+        assert_eq!(saved.lifecycle_generation, generation);
+        assert_eq!(saved.unproven_native_birth_generation, Some(generation));
+        assert_eq!(initial_launch::pending(&row.id).unwrap(), prior);
+        assert!(initial_launch::check(&row.id, generation, None).is_err());
+        assert_eq!(
+            crate::tmux::unique_agent_session_presence(&row.id).unwrap(),
+            crate::tmux::SessionExistence::Present
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn explicit_terminal_approval_is_present_at_checkpoint_and_cleared_only_for_dispatch() {
+        use crate::session::initial_launch;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        let acceptance = initial_launch::Acceptance::capture("original creator");
+        initial_launch::record(&row.id, row.lifecycle_generation, &acceptance).unwrap();
+        let prior = initial_launch::pending(&row.id).unwrap();
+        let approval =
+            initial_launch::ExactApproval::capture_for(&row.id, row.lifecycle_generation).unwrap();
+        let generation = row
+            .acquire_lifecycle_reservation(
+                &storage,
+                LifecycleOperation::Launch,
+                Some(Status::Starting),
+            )
+            .unwrap();
+        let mut prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        prepared.command = Some("exec sleep 60".into());
+        let name = row.tmux_session().unwrap().name().to_owned();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed_at_birth = observed.clone();
+        let _observer =
+            test_support::FinalizeObserver::install(row.id.clone(), move |row, phase| {
+                if matches!(phase, test_support::FinalizePhase::BeforeBirth) {
+                    assert_eq!(initial_launch::pending(&row.id).unwrap(), prior);
+                    assert_eq!(row.unproven_native_birth_generation, Some(generation));
+                    observed_at_birth.set(true);
+                }
+            });
+        _ = row
+            .spawn_prepared_launch(None, &storage, prepared, Some(approval))
+            .unwrap_or_else(|failure| panic!("{:#}", failure.error));
+        assert!(observed.get());
+        assert!(initial_launch::pending(&row.id).unwrap().is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn changed_exact_terminal_approval_refuses_dispatch_and_releases_only_unborn_checkpoint() {
+        use crate::session::initial_launch;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        let Some(_tmux) = hook_launch_env(directory.path()) else {
+            return;
+        };
+        super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        let original_generation = row.lifecycle_generation;
+        let acceptance = initial_launch::Acceptance::capture("original creator");
+        initial_launch::record(&row.id, original_generation, &acceptance).unwrap();
+        let approval =
+            initial_launch::ExactApproval::capture_for(&row.id, original_generation).unwrap();
+        let generation = row
+            .acquire_lifecycle_reservation(
+                &storage,
+                LifecycleOperation::Launch,
+                Some(Status::Starting),
+            )
+            .unwrap();
+        let mut prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        prepared.command = Some("exec sleep 60".into());
+        let replacement = initial_launch::Acceptance::capture("different creator");
+        let replacement_at_birth = replacement.clone();
+        let _observer =
+            test_support::FinalizeObserver::install(row.id.clone(), move |row, phase| {
+                if matches!(phase, test_support::FinalizePhase::BeforeBirth) {
+                    initial_launch::complete(&row.id, original_generation).unwrap();
+                    initial_launch::record(&row.id, original_generation, &replacement_at_birth)
+                        .unwrap();
+                }
+            });
+        let Err(failure) = row.spawn_prepared_launch(None, &storage, prepared, Some(approval))
+        else {
+            panic!("changed exact approval must refuse birth");
+        };
+        assert!(failure.error.is::<initial_launch::Refused>());
+        assert!(failure.born.is_none());
+        let saved = storage.load().unwrap().remove(0);
+        assert_eq!(saved.lifecycle_generation, generation);
+        assert!(saved.unproven_native_birth_generation.is_none());
+        assert!(saved.native_birth_checkpoint.is_none());
+        let retained = initial_launch::pending(&row.id).unwrap().unwrap();
+        assert_eq!(retained.generation, original_generation);
+        assert_eq!(retained.acceptance, replacement);
+        assert_eq!(
+            crate::tmux::unique_agent_session_presence(&row.id).unwrap(),
+            crate::tmux::SessionExistence::Absent
+        );
     }
 
     /// A Daemon that dies before the commit leaves recovery the id of the launch that runs.
@@ -3179,14 +3693,22 @@ preassign = true
         prepared.sandbox_launch = Some(record("launch-2"));
         let name = row.tmux_session().unwrap().name().to_owned();
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        use crate::session::initial_launch;
+        let acceptance = initial_launch::Acceptance::capture("producer epoch");
+        let generation = row.lifecycle_generation;
+        initial_launch::record(&row.id, generation, &acceptance).unwrap();
         _ = row
-            .spawn_prepared_launch(None, &storage, prepared)
+            .spawn_prepared_launch(None, &storage, prepared, None)
             .unwrap_or_else(|failure| panic!("{:#}", failure.error));
+        // Model the durable evidence left if the first-start approval clear did not land.
+        initial_launch::record(&row.id, generation, &acceptance).unwrap();
+        assert!(storage.load().unwrap()[0].native_birth_checkpoint.is_some());
 
         row.recover_native_birth_in(&storage).unwrap();
         let stored = storage.load().unwrap().remove(0);
         assert!(stored.lifecycle_reservation.is_none(), "recovery settled");
         assert_eq!(stored.sandbox_launch, Some(record("launch-2")));
+        assert!(initial_launch::pending(&stored.id).unwrap().is_none());
     }
 
     #[test]

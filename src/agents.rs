@@ -1836,7 +1836,16 @@ pub fn labels_for(tool: &str) -> Option<(String, String)> {
 }
 
 pub fn get_agent(name: &str) -> Option<&'static AgentDef<'static>> {
-    listed_agents().find(|a| a.name == name)
+    get_agent_with_snapshot(name, &crate::plugin::registry())
+}
+
+/// The listed native identity under one accepted plugin registry snapshot.
+pub fn get_agent_with_snapshot(
+    name: &str,
+    plugins: &crate::plugin::PluginRegistry,
+) -> Option<&'static AgentDef<'static>> {
+    native_definition(name)
+        .filter(|agent| !crate::plugin::bundled_agents::taken_over(plugins, agent.name))
 }
 
 /// The native identity for `name`, whether or not a declaration supersedes it
@@ -2335,8 +2344,18 @@ fn command_agent(words: &[String]) -> Option<Option<&'static str>> {
 /// Otherwise the longest agent name in `cmd` wins.
 /// `None` for an agent a plugin has taken over.
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
+    resolve_tool_name_with_snapshot(cmd, &crate::plugin::registry())
+}
+
+/// Resolve a command using only the listed identities of this plugin snapshot.
+pub fn resolve_tool_name_with_snapshot(
+    cmd: &str,
+    plugins: &crate::plugin::PluginRegistry,
+) -> Option<&'static str> {
+    let listed =
+        || native_agents().filter(|agent| get_agent_with_snapshot(agent.name, plugins).is_some());
     if let Some(launched) = launched_agent(cmd) {
-        return listed_agents()
+        return listed()
             .map(|agent| agent.name)
             .find(|name| *name == launched);
     }
@@ -2345,7 +2364,7 @@ pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
         return Some("claude");
     }
     let mut best: Option<(usize, &'static str)> = None;
-    for agent in listed_agents() {
+    for agent in listed() {
         for token in std::iter::once(agent.name).chain(agent.aliases.iter().copied()) {
             if lower.contains(token) && best.is_none_or(|(len, _)| token.len() > len) {
                 best = Some((token.len(), agent.name));
@@ -2363,10 +2382,22 @@ pub fn resolve_default_tool(
     configured: Option<String>,
     available: &[String],
 ) -> anyhow::Result<String> {
+    resolve_default_tool_with_snapshot(configured, available, &crate::plugin::registry())
+}
+
+fn resolve_default_tool_with_snapshot(
+    configured: Option<String>,
+    available: &[String],
+    plugins: &crate::plugin::PluginRegistry,
+) -> anyhow::Result<String> {
     configured
         .filter(|name| !name.trim().is_empty())
         .or_else(|| available.first().cloned())
-        .or_else(|| listed_agents().next().map(|agent| agent.name.to_owned()))
+        .or_else(|| {
+            native_agents()
+                .find(|agent| get_agent_with_snapshot(agent.name, plugins).is_some())
+                .map(|agent| agent.name.to_owned())
+        })
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "No agent is available. Install one, or set session.default_tool to a configured agent"
@@ -2386,21 +2417,32 @@ pub fn resolve_session_default(
     session: &crate::session::config::SessionConfig,
     available: &[String],
 ) -> Result<String, DefaultToolError> {
+    resolve_session_default_with_snapshot(session, available, &crate::plugin::registry())
+}
+
+/// Resolve a default without consulting a later plugin registry.
+pub fn resolve_session_default_with_snapshot(
+    session: &crate::session::config::SessionConfig,
+    available: &[String],
+    plugins: &crate::plugin::PluginRegistry,
+) -> Result<String, DefaultToolError> {
     let named = session
         .default_tool
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(|name| named_default(session, available, name))
+        .map(|name| named_default(session, available, name, plugins))
         .transpose()?;
-    let tool = resolve_default_tool(named, available).map_err(DefaultToolError::NoneAvailable)?;
-    Ok(canonical_tool(session, tool))
+    let tool = resolve_default_tool_with_snapshot(named, available, plugins)
+        .map_err(DefaultToolError::NoneAvailable)?;
+    Ok(canonical_tool(session, tool, plugins))
 }
 
 fn named_default(
     session: &crate::session::config::SessionConfig,
     available: &[String],
     name: &str,
+    plugins: &crate::plugin::PluginRegistry,
 ) -> Result<String, DefaultToolError> {
     let has_command = |command: &String| !command.trim().is_empty();
     if session.custom_agents.get(name).is_some_and(has_command)
@@ -2410,7 +2452,9 @@ fn named_default(
     }
     // Exact names and aliases only: substring matching is for commands, so a default of
     // "retired-agent" must not launch Cursor.
-    if let Some(agent) = canonical_agent_name(name).and_then(get_agent) {
+    if let Some(agent) =
+        canonical_agent_name(name).and_then(|name| get_agent_with_snapshot(name, plugins))
+    {
         return Ok(agent.name.to_owned());
     }
     let custom_names = session
@@ -2418,15 +2462,12 @@ fn named_default(
         .iter()
         .filter(|(_, command)| has_command(command))
         .map(|(custom, _)| custom.as_str());
-    crate::plugin::agent_integration::resolve_declared_name(
-        &crate::plugin::registry(),
-        name,
-        custom_names,
+    crate::plugin::agent_integration::resolve_declared_name(plugins, name, custom_names).map_err(
+        |held| DefaultToolError::Unresolved {
+            name: name.to_owned(),
+            held,
+        },
     )
-    .map_err(|held| DefaultToolError::Unresolved {
-        name: name.to_owned(),
-        held,
-    })
 }
 
 /// The agent a session inherits from its parent. Unlike a default, an unknown name is kept.
@@ -2435,16 +2476,31 @@ pub fn resolve_inherited_tool(
     tool: String,
     available: &[String],
 ) -> anyhow::Result<String> {
-    resolve_default_tool(Some(tool), available).map(|tool| canonical_tool(session, tool))
+    resolve_inherited_tool_with_snapshot(session, tool, available, &crate::plugin::registry())
+}
+
+/// Resolve an inherited tool against the same snapshot used for its availability.
+pub fn resolve_inherited_tool_with_snapshot(
+    session: &crate::session::config::SessionConfig,
+    tool: String,
+    available: &[String],
+    plugins: &crate::plugin::PluginRegistry,
+) -> anyhow::Result<String> {
+    resolve_default_tool_with_snapshot(Some(tool), available, plugins)
+        .map(|tool| canonical_tool(session, tool, plugins))
 }
 
 /// The bundled agent `tool` names exactly, by name or alias; any custom agent keeps its name.
-fn canonical_tool(session: &crate::session::config::SessionConfig, tool: String) -> String {
+fn canonical_tool(
+    session: &crate::session::config::SessionConfig,
+    tool: String,
+    plugins: &crate::plugin::PluginRegistry,
+) -> String {
     if session.custom_agents.contains_key(&tool) {
         return tool;
     }
     canonical_agent_name(tool.trim())
-        .and_then(get_agent)
+        .and_then(|name| get_agent_with_snapshot(name, plugins))
         .map_or(tool, |agent| agent.name.to_owned())
 }
 

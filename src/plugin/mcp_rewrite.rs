@@ -225,22 +225,41 @@ async fn run_hooks(
 
 pub struct PluginMcpRewriter {
     host: Option<Arc<PluginHost>>,
+    registry: Option<Arc<crate::plugin::PluginRegistry>>,
 }
 
 impl PluginMcpRewriter {
     pub fn new(host: Option<Arc<PluginHost>>) -> Self {
-        Self { host }
+        Self {
+            host,
+            registry: None,
+        }
+    }
+
+    fn registry(&self) -> Arc<crate::plugin::PluginRegistry> {
+        self.registry
+            .clone()
+            .unwrap_or_else(crate::plugin::registry)
     }
 }
 
 impl McpRewriter for PluginMcpRewriter {
+    fn with_registry_snapshot(
+        &self,
+        registry: Arc<crate::plugin::PluginRegistry>,
+    ) -> Option<Arc<dyn McpRewriter>> {
+        Some(Arc::new(Self {
+            host: self.host.clone(),
+            registry: Some(registry),
+        }))
+    }
     fn rewrite<'a>(
         &'a self,
         ctx: &'a McpRewriteContext,
         servers: Vec<ProjectMcpServer>,
     ) -> RewriteFuture<'a> {
         Box::pin(async move {
-            let registry = crate::plugin::registry();
+            let registry = self.registry();
             if ctx.sandboxed() {
                 if let Some(plugin) = registry.paused_sandbox_rewriter() {
                     return Err(RewriteError {
@@ -263,7 +282,7 @@ impl McpRewriter for PluginMcpRewriter {
     }
 
     fn applies(&self, sandboxed: bool) -> bool {
-        let registry = crate::plugin::registry();
+        let registry = self.registry();
         wants_layout(
             registry
                 .active()
@@ -277,8 +296,21 @@ impl McpRewriter for PluginMcpRewriter {
         ctx: &'a McpRewriteContext,
     ) -> BoxFuture<'a, Vec<ServedServer>> {
         Box::pin(async move {
-            let registry = crate::plugin::registry();
+            let registry = self.registry();
             let caller = self.host.as_deref().map(|h| h as &dyn WorkerCall);
+            if self.registry.is_some()
+                && caller.is_none()
+                && wants_layout(
+                    registry
+                        .active()
+                        .map(|p| (&p.manifest, p.manifest_hash.as_str())),
+                    ctx.sandboxed(),
+                )
+            {
+                // A bound create must not silently lose accepted workers when its
+                // host cannot supply them. Ordinary listing/reload behavior is unchanged.
+                crate::acp::mcp_rewrite::note_unanswered();
+            }
             servers_for_session(
                 caller,
                 registry
@@ -292,7 +324,7 @@ impl McpRewriter for PluginMcpRewriter {
 
     fn list_served<'a>(&'a self, ctx: &'a McpRewriteContext) -> BoxFuture<'a, Vec<PluginListing>> {
         Box::pin(async move {
-            let registry = crate::plugin::registry();
+            let registry = self.registry();
             let caller = self.host.as_deref().map(|h| h as &dyn WorkerCall);
             list_with(
                 caller,
@@ -326,6 +358,43 @@ mod tests {
     use crate::session::mcp::project_mcp::ProjectMcpTransport;
     use futures_util::future::BoxFuture;
     use serde_json::{json, Value};
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn snapshot_mcp_resolution_does_not_replace_missing_accepted_workers_with_current_ones() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::plugin::install_test_registry(Vec::new());
+        let accepted = Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
+            crate::plugin::LoadedPlugin {
+                manifest: crate::plugin::mcp_serve::test_support::manifest("acme.accepted", true),
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Community,
+                source: None,
+                dir: None,
+                manifest_hash: "sha256:accepted-worker".into(),
+                granted: true,
+            },
+        ]));
+        let rewriter = PluginMcpRewriter::new(None);
+        let pinned = rewriter.with_registry_snapshot(accepted).unwrap();
+        let ctx = host_ctx();
+        let (served, unanswered) = crate::acp::mcp_rewrite::noting_unanswered(
+            crate::plugin::mcp_serve::session_plugin_entries_from(&ctx, Some(pinned.as_ref())),
+        )
+        .await;
+        assert!(
+            unanswered,
+            "the accepted worker was unavailable, not an empty current selection"
+        );
+        assert!(served.0.is_empty());
+        let (_, unanswered) =
+            crate::acp::mcp_rewrite::noting_unanswered(rewriter.served_servers(&ctx)).await;
+        assert!(
+            !unanswered,
+            "ordinary resolution still follows the live empty registry"
+        );
+    }
     use std::sync::Mutex;
 
     fn manifest(id: &str, scope: &str, with_cap: bool, with_hook: bool) -> PluginManifest {

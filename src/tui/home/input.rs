@@ -4188,7 +4188,11 @@ impl HomeView {
         );
         // The reverse direction stays available regardless, so a session can always get out.
         (config.acp.structured_view.is_offered()
-            && crate::session::builder::structured::tool_acp_capable(&inst.tool, &config))
+            && crate::session::builder::structured::tool_acp_capable(
+                &inst.tool,
+                &config,
+                &crate::acp::AgentRegistry::with_snapshot(&inst.launch_plugins()),
+            ))
         .then_some(false)
     }
 

@@ -320,6 +320,7 @@ type DetachedRunner = (
     crate::acp::runner_lifecycle::RunnerIdentity,
     Option<crate::session::ExecutionBinding>,
     tokio::sync::watch::Receiver<Option<String>>,
+    Option<super::OriginalRunnerBirth>,
 );
 
 async fn poll_runner_spawn(
@@ -723,10 +724,26 @@ async fn poll_runner_spawn(
         "spawning detached structured view runner"
     );
 
+    #[cfg(test)]
+    tests::before_birth(&session_id);
     let lease = config.launch_lease.clone();
     let admission = lease.as_ref().and_then(|lease| lease.admission());
     let generation = config.generation;
-    let identity = crate::acp::supervisor::with_durable_launch(admission, session_id, move || {
+    let original_admission = admission.clone();
+    let producer = lease.as_ref().map(|lease| lease.producer_id());
+    let explicit = lease
+        .as_ref()
+        .and_then(crate::acp::supervisor::launch::take_explicit_runner_birth);
+    if explicit.is_some()
+        && lease
+            .as_ref()
+            .is_some_and(|lease| lease.epoch() != generation)
+    {
+        return Err(AcpError::Establishment(
+            crate::acp::establishment::EstablishmentRefusal::Superseded,
+        ));
+    }
+    let spawn = move |approval, commit: &mut dyn FnMut() -> Result<(), AcpError>| {
         let mut birth = lease.as_ref().map(|lease| lease.lock_birth());
         if lease
             .as_ref()
@@ -736,6 +753,7 @@ async fn poll_runner_spawn(
                 "launch cancelled before physical spawn".into(),
             ));
         }
+        commit()?;
         if let Some(scopes) = birth.as_mut() {
             if !scopes.contains(&scope) {
                 scopes.push(scope);
@@ -770,17 +788,285 @@ async fn poll_runner_spawn(
                 _ = exited_tx.send(Some(status));
             });
         }
-        Ok(identity)
-    })
-    .await
-    .map_err(|error| AcpError::Spawn(error.to_string()))?;
-    Ok((identity, native_store, exited_rx))
+        let original_birth = match (original_admission, producer) {
+            (Some(admission), Some(producer)) => Some(super::OriginalRunnerBirth {
+                approval,
+                admission,
+                producer,
+                owner: identity,
+            }),
+            _ => None,
+        };
+        Ok((identity, original_birth))
+    };
+    use crate::acp::supervisor::SupervisorError;
+    let (identity, original_birth) = if let Some(explicit) = explicit {
+        let admission = admission.ok_or(AcpError::RunnerBirthAdmission(Box::new(
+            SupervisorError::NativeStoreUnavailable,
+        )))?;
+        crate::acp::supervisor::launch::with_explicit_runner_birth(
+            explicit,
+            admission,
+            session_id,
+            move |commit| spawn(None, commit),
+        )
+        .await
+        .map_err(|error| match error {
+            SupervisorError::Acp(error) => error,
+            SupervisorError::RegistryBusy => AcpError::RegistryBusy,
+            error => AcpError::RunnerBirthAdmission(Box::new(error)),
+        })?
+    } else {
+        crate::acp::supervisor::with_original_runner_birth(admission, session_id, move |approval| {
+            spawn(approval, &mut || Ok(()))
+        })
+        .await
+        .map_err(|error| match error {
+            SupervisorError::Acp(error) => error,
+            error => AcpError::Spawn(error.to_string()),
+        })?
+    };
+    Ok((identity, native_store, exited_rx, original_birth))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::process::systemd::ScopePrefix;
+    type BirthCallback = Box<dyn FnOnce()>;
+    thread_local! {
+        static BEFORE_BIRTH: std::cell::RefCell<Option<(String, BirthCallback)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct BirthObserver;
+
+    impl Drop for BirthObserver {
+        fn drop(&mut self) {
+            BEFORE_BIRTH.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    pub(super) fn before_birth(session_id: &str) {
+        let callback = BEFORE_BIRTH.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|(id, _)| id == session_id) {
+                slot.take().map(|(_, callback)| callback)
+            } else {
+                None
+            }
+        });
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_initial_launch_reload_immediately_before_runner_birth_starts_nothing() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| config.systemd.enabled = false).unwrap();
+        let mut row =
+            crate::session::Instance::new("initial-runner-birth", home.path().to_str().unwrap());
+        row.runtime = crate::session::View::Structured;
+        row.source_profile = "default".into();
+        row.status = crate::session::Status::Starting;
+        let storage =
+            std::sync::Arc::new(crate::session::Storage::new_unwatched("default").unwrap());
+        let mut lifecycle = crate::acp::runner_lifecycle::LifecycleTable::new(1);
+        let lease = lifecycle
+            .admit(
+                &row.id,
+                crate::acp::runner_lifecycle::ResumeKind::SpawnFirst,
+            )
+            .unwrap();
+        let fresh = crate::acp::establishment::EstablishmentRecovery {
+            expected: crate::acp::establishment::EstablishmentExpected::capture(&row, &storage)
+                .unwrap(),
+            action: crate::acp::establishment::EstablishmentRecoveryAction::Fresh,
+        };
+        let attempt = row.arm_acp_establishment(&storage, Some(&fresh)).unwrap();
+        let attempt = row
+            .bind_acp_producer(&storage, &attempt, lease.producer_id())
+            .unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let accepted = crate::session::initial_launch::Acceptance::capture("birth-daemon");
+        crate::session::initial_launch::record(&row.id, row.lifecycle_generation, &accepted)
+            .unwrap();
+        let pending = crate::session::initial_launch::pending(&row.id).unwrap();
+        lease.set_admission(Some(crate::acp::supervisor::LaunchAdmission {
+            store: storage,
+            generation: row.lifecycle_generation,
+            namespace: None,
+            establishment: Some(std::sync::Arc::new(attempt)),
+            native_scope: None,
+        }));
+        let mut config =
+            super::super::test_helpers::env_test_spawn_config(home.path().to_path_buf());
+        config.spec.command = "/bin/sh".into();
+        config.launch_lease = Some(lease.clone());
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = reached.clone();
+        BEFORE_BIRTH.with(|slot| {
+            *slot.borrow_mut() = Some((
+                row.id.clone(),
+                Box::new(move || {
+                    observed.set(true);
+                    crate::plugin::reload_registry();
+                }),
+            ));
+        });
+        let _observer = BirthObserver;
+        let socket = home.path().join("initial-runner.sock");
+        let error = match spawn_runner_detached(&config, &socket, row.id.clone(), None).await {
+            Err(error) => error,
+            Ok(_) => panic!("reload must refuse birth"),
+        };
+        assert!(
+            reached.get(),
+            "the fully prepared runner reached physical admission"
+        );
+        assert!(
+            matches!(&error, AcpError::InitialLaunchRefused(cause) if cause.is::<crate::session::initial_launch::Refused>()),
+            "{error:?}"
+        );
+        assert!(lease.spawned_runner().is_none());
+        assert!(
+            lease.scopes().is_empty(),
+            "no native birth ownership was recorded"
+        );
+        assert!(!socket.exists());
+        assert_eq!(
+            crate::session::initial_launch::pending(&row.id).unwrap(),
+            pending
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn explicit_runner_birth_consumes_only_at_physical_dispatch() {
+        use crate::acp::establishment::{
+            EstablishmentExpected, EstablishmentRecovery, EstablishmentRecoveryAction,
+        };
+        use crate::acp::supervisor::{
+            launch::ExplicitRunnerBirth, LaunchAdmission, ResumeKind, Supervisor, SupervisorError,
+        };
+        use crate::process::worker_registry::ResumeAuthority;
+        use crate::session::initial_launch::{self, Acceptance, ExactApproval};
+        use std::sync::Arc;
+
+        struct NoopSink;
+        impl crate::acp::supervisor::BroadcastSink for NoopSink {
+            fn publish(&self, _: &str, _: u64, _: &crate::acp::event_sender::AcpEventData) {}
+        }
+
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| config.systemd.enabled = false).unwrap();
+        let storage = Arc::new(crate::session::Storage::new_unwatched("default").unwrap());
+        let supervisor = Supervisor::new(Arc::new(NoopSink));
+        for cancel in [true, false] {
+            let mut row = crate::session::Instance::new(
+                "explicit-runner-birth",
+                home.path().to_str().unwrap(),
+            );
+            row.runtime = crate::session::View::Structured;
+            row.source_profile = "default".into();
+            row.status = crate::session::Status::Starting;
+            let mut reservation = supervisor
+                .reserve_spawn(&row.id, ResumeKind::SpawnFirst, ResumeAuthority::Explicit)
+                .await
+                .unwrap();
+            supervisor
+                .consume_resume_stop(&mut reservation)
+                .await
+                .unwrap();
+            let lease = reservation.lease().clone();
+            let fresh = EstablishmentRecovery {
+                expected: EstablishmentExpected::capture(&row, &storage).unwrap(),
+                action: EstablishmentRecoveryAction::Fresh,
+            };
+            let attempt = row.arm_acp_establishment(&storage, Some(&fresh)).unwrap();
+            let attempt = row
+                .bind_acp_producer(&storage, &attempt, lease.producer_id())
+                .unwrap();
+            storage
+                .update(|rows, _| {
+                    rows.push(row.clone());
+                    Ok(())
+                })
+                .unwrap();
+            let accepted = Acceptance::capture("original-daemon");
+            initial_launch::record(&row.id, row.lifecycle_generation, &accepted).unwrap();
+            let approval = ExactApproval::capture_for(&row.id, row.lifecycle_generation).unwrap();
+            let pending = initial_launch::pending(&row.id).unwrap();
+            // Explicit admission can prepare the new setup without discarding the old
+            // observation. Ordinary first-start admission would reject this revision.
+            crate::plugin::reload_registry();
+            let birth = ExplicitRunnerBirth::new(&reservation, approval).unwrap();
+            lease.set_admission(Some(LaunchAdmission {
+                store: storage.clone(),
+                generation: row.lifecycle_generation,
+                namespace: None,
+                establishment: Some(Arc::new(attempt)),
+                native_scope: None,
+            }));
+            let mut config =
+                super::super::test_helpers::env_test_spawn_config(home.path().to_path_buf());
+            config.spec.command = "/bin/sh".into();
+            config.generation = lease.epoch();
+            config.launch_lease = Some(lease.clone());
+            let cancellation = lease.cancellation().clone();
+            let at_cut = pending.clone();
+            let id = row.id.clone();
+            BEFORE_BIRTH.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    id.clone(),
+                    Box::new(move || {
+                        assert_eq!(initial_launch::pending(&id).unwrap(), at_cut);
+                        if cancel {
+                            cancellation.cancel();
+                        }
+                    }),
+                ));
+            });
+            let _observer = BirthObserver;
+            let socket = home.path().join("explicit-runner.sock");
+            let launched = birth
+                .scope(TEST_RUNNER.scope(
+                    TestRunner::Executable("/bin/echo".into()),
+                    spawn_runner_detached(&config, &socket, row.id.clone(), None),
+                ))
+                .await;
+            if cancel {
+                assert!(matches!(
+                    launched, Err(AcpError::RunnerBirthAdmission(error))
+                        if matches!(*error, SupervisorError::SpawnCancelled(_))
+                ));
+                assert!(lease.spawned_runner().is_none());
+                assert_eq!(initial_launch::pending(&row.id).unwrap(), pending);
+            } else {
+                let (owner, _, mut exit, proof) = launched.unwrap();
+                assert_eq!(lease.spawned_runner(), Some(owner));
+                assert!(proof.is_some_and(|proof| proof.owner == owner && proof.approval.is_none()));
+                assert_eq!(initial_launch::pending(&row.id).unwrap(), None);
+                assert!(lease.attest_runner().await);
+                let exited = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    exit.wait_for(Option::is_some),
+                )
+                .await
+                .expect("test runner was reaped")
+                .unwrap();
+                assert!(exited.is_some());
+            }
+        }
+    }
 
     /// Minted MCP credentials reach a host agent through the owner-only carrier, after the
     /// configured environment, and never through the carrier of a sandboxed one.

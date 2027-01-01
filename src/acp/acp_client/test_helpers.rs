@@ -347,6 +347,7 @@ pub fn compaction_chunk(id: &str, text: &str) -> SessionUpdate {
 pub fn env_test_spawn_config(cwd: std::path::PathBuf) -> SpawnConfig {
     SpawnConfig {
         launch_lease: None,
+        initial_acceptance: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,
@@ -408,6 +409,7 @@ pub fn env_test_spawn_config(cwd: std::path::PathBuf) -> SpawnConfig {
 pub fn reset_fake_spawn_config(script: &std::path::Path, cwd: &std::path::Path) -> SpawnConfig {
     SpawnConfig {
         launch_lease: None,
+        initial_acceptance: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,

@@ -500,6 +500,27 @@ pub(crate) fn input_capture_fails(pane: &str) -> bool {
         .any(|p| p == pane)
 }
 
+#[cfg(test)]
+static FAILED_CREATED_PANE_RECEIPTS: HookRegistry = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn fail_created_pane_receipt(name: &str, hook: impl FnOnce() + Send + 'static) {
+    FAILED_CREATED_PANE_RECEIPTS
+        .lock()
+        .unwrap()
+        .push((name.to_owned(), Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn created_pane_receipt_fails(name: &str) -> bool {
+    let hooks = take_hooks(&FAILED_CREATED_PANE_RECEIPTS, name);
+    let fails = !hooks.is_empty();
+    for hook in hooks {
+        hook();
+    }
+    fails
+}
+
 static FAILED_SCREEN_CAPTURES: std::sync::Mutex<Vec<(String, usize)>> =
     std::sync::Mutex::new(Vec::new());
 

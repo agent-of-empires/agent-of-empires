@@ -2628,6 +2628,118 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         receipt
     }
 
+    pub(crate) async fn prepare_observed_original_retirement(&mut self, lease: &Lease) {
+        assert!(
+            self.leases.lock().unwrap().contains(lease),
+            "the original must belong to this actual launcher"
+        );
+        assert_eq!(
+            self.state
+                .acp_supervisor
+                .current_lease(lease.session_id())
+                .as_ref(),
+            Some(lease),
+            "prepare retirement while the exact original is still current"
+        );
+        let retirement = self
+            .retirements
+            .iter()
+            .find(|retirement| {
+                retirement.target.lease.as_ref() == Some(lease)
+                    && Arc::ptr_eq(&retirement.state, &self.state)
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                let retirement = Arc::new(ManagedRetirement::capture(
+                    self.state.clone(),
+                    lease.clone(),
+                ));
+                self.retirements.push(retirement.clone());
+                retirement
+            });
+        let prepared = retirement
+            .prepare()
+            .await
+            .unwrap_or_else(|error| panic!("prepare exact original retirement: {error:#}"))
+            .expect("the current original needs its native controller checkpoint");
+        assert_eq!(prepared.target.lease.as_ref(), Some(lease));
+        self.state
+            .acp_supervisor
+            .register_delegated_binding_retirement(&prepared.target, prepared.checkpoint.clone())
+            .expect("retain the original producer until this controller acknowledges it");
+    }
+
+    pub(crate) fn prepared_observed_original_retirement(
+        &self,
+        lease: &Lease,
+    ) -> Arc<crate::server::acp_events::BindingRetirement> {
+        self.retirements
+            .iter()
+            .find(|retirement| {
+                retirement.target.lease.as_ref() == Some(lease)
+                    && Arc::ptr_eq(&retirement.state, &self.state)
+            })
+            .expect("the original retirement was captured before the race")
+            .prepared
+            .get()
+            .expect("reuse the exact prepared original, never recapture its changed row")
+            .clone()
+    }
+
+    pub(crate) async fn retire_observed_original(&self, lease: &Lease) {
+        let retirement = self
+            .retirements
+            .iter()
+            .find(|retirement| {
+                retirement.target.lease.as_ref() == Some(lease)
+                    && Arc::ptr_eq(&retirement.state, &self.state)
+            })
+            .expect("retirement was captured and prepared before the original could fail");
+        assert!(
+            retirement.prepared.get().is_some(),
+            "reuse the exact prepared checkpoint"
+        );
+        if let Err(error) = retirement.retire().await {
+            let prepared = retirement.prepared.get().expect("cached checkpoint");
+            let storage = crate::session::Storage::open_unwatched("test").unwrap();
+            let row = storage
+                .load()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == lease.session_id())
+                .expect("original durable row");
+            let original = lease.native_scope().unwrap();
+            let projection = lease.retirement().establishment_projection();
+            let delivery = projection
+                .as_ref()
+                .and_then(|projection| projection.delivery());
+            eprintln!("exact retirement refusal: current_original={} producer_current={} row_generation={} row_establishment={:?}",
+                self.state.acp_supervisor.current_lease(lease.session_id()).as_ref() == Some(lease),
+                self.state.acp_supervisor.binding_producer_is_current(&prepared.target),
+                row.lifecycle_generation, row.acp_establishment);
+            if let (Some(checkpoint), Some(original), Some(delivery)) =
+                (&prepared.checkpoint, original, delivery)
+            {
+                eprintln!("exact retirement guards: physical_source={:?} destination_context={} original_source_context={} original_source_choice={} source_attempt={} original_attempt={} destination_choice={} failure={:?} receipt_outcome={:?}",
+                    delivery.attempt.matches_physical_source(&row, &storage),
+                    checkpoint.destination.context == crate::acp::state::NativeEventContext::capture(&row, &storage).unwrap(),
+                    original.context == checkpoint.source_context,
+                    original.choice.as_deref() == Some(checkpoint.source.as_ref()),
+                    checkpoint.source.authority.is_some_and(|key| key.id == delivery.attempt.id),
+                    original.choice.as_ref().is_some_and(|choice| choice.authority.is_some_and(|key| key.id == delivery.attempt.id)),
+                    checkpoint.destination.choice.as_ref().is_some_and(|choice| choice.matches(&row)),
+                    delivery.failure, delivery.receipt.as_ref().map(|receipt| &receipt.outcome));
+            }
+            panic!("retire exact prepared original: {error:#}");
+        }
+        if let Some(owner) = retirement.target.identity {
+            assert!(
+                !self.state.acp_supervisor.process_control.is_alive(owner),
+                "the captured original runner is physically retired"
+            );
+        }
+    }
+
     pub(crate) async fn stop_observed_original(&mut self, lease: &Lease) {
         assert!(
             self.leases.lock().unwrap().contains(lease),

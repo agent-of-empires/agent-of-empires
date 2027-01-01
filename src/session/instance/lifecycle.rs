@@ -757,6 +757,10 @@ impl Instance {
         if let Err(blocked) = self.ensure_startable() {
             return Err(self.release_blocked_launch(storage, generation, blocked.into()));
         }
+        if let Err(error) = self.check_initial_plugins(generation) {
+            self.fail_reserved_launch(storage, generation, &error, None, None);
+            return Err(error);
+        }
         if let Err(error) = hook_result {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
@@ -1023,7 +1027,11 @@ impl Instance {
             storage,
             LifecycleOperation::Launch,
             generation,
-            Status::Error,
+            if error.is::<crate::session::initial_launch::Refused>() {
+                Status::Stopped
+            } else {
+                Status::Error
+            },
         ) {
             tracing::warn!(target: "session.lifecycle", session = %self.id, error = %commit_error,
                 "launch-failure status commit failed"

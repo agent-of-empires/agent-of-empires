@@ -443,6 +443,52 @@ impl RetirementResources {
             .is_some_and(super::DeferredConstruction::complete)
     }
 
+    /// Includes Registration before its constructor supplies the installation finish.
+    /// A retryable error alone is not evidence that this lease retained its original.
+    pub(super) fn retains_original_registration(&self, lease: &Lease) -> bool {
+        if lease.is_borrowed_attach() {
+            return false;
+        }
+        let Some(owner) = lease
+            .spawned_runner()
+            .filter(|owner| owner.birth_fingerprint.is_some() && owner.generation == lease.epoch())
+        else {
+            return false;
+        };
+        let Some(admission) = lease.admission() else {
+            return false;
+        };
+        let pending = lock_recover(&self.deferred);
+        let Some(super::DeferredConstruction::Registration { connection, .. }) = pending.as_ref()
+        else {
+            return false;
+        };
+        connection.original_birth().is_some_and(|birth| {
+            birth.producer == lease.producer_id()
+                && birth.owner == owner
+                && birth.admission.generation == admission.generation
+                && Arc::ptr_eq(&birth.admission.store, &admission.store)
+                && birth.admission.establishment == admission.establishment
+                && birth
+                    .admission
+                    .native_scope
+                    .as_ref()
+                    .map(|scope| (&scope.context, &scope.choice))
+                    == admission
+                        .native_scope
+                        .as_ref()
+                        .map(|scope| (&scope.context, &scope.choice))
+                && birth
+                    .admission
+                    .establishment
+                    .as_ref()
+                    .is_some_and(|attempt| {
+                        attempt.producer == Some(birth.producer)
+                            && attempt.session_id == lease.session_id()
+                    })
+        })
+    }
+
     pub fn deferred_is_claimed(&self) -> bool {
         self.deferred_claimed
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1559,6 +1605,12 @@ impl<S: BroadcastSink> Supervisor<S> {
                 native,
                 self.sink.as_ref(),
                 &checkpoint.destination,
+                crate::acp::event_sender::RetiringCheckpointSource {
+                    producer: lease.producer_id(),
+                    current: &original,
+                    expected_context: checkpoint.source_context,
+                    expected_choice: checkpoint.source.as_ref(),
+                },
             )?;
         anyhow::ensure!(
             self.binding_producer_is_current(target)

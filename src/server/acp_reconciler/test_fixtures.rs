@@ -57,7 +57,7 @@ pub(super) fn queued_prompt() -> crate::daemon::QueuedPromptEntry {
 
 /// The reconciler's per-process state across ticks.
 #[derive(Default)]
-pub(super) struct Tick {
+pub(crate) struct Tick {
     pub(super) attempted: HashSet<String>,
     pub(super) respawn_history: HashMap<String, Vec<Instant>>,
     pub(super) parked: HashSet<String>,
@@ -68,7 +68,7 @@ pub(super) struct Tick {
 
 impl Tick {
     /// Runs one tick with the cadence-gated passes sitting out.
-    pub(super) async fn run(&mut self, state: &Arc<AppState>) {
+    pub(crate) async fn run(&mut self, state: &Arc<AppState>) {
         self.run_with_rate_limit_pass(state, Some(Instant::now()))
             .await;
     }

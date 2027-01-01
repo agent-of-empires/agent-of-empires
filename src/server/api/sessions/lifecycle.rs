@@ -2416,6 +2416,34 @@ pub(crate) async fn resume_structured_stop_with_restart(
     .await
 }
 
+/// An ACP Start/Restart, which alone approves a changed first-start setup.
+pub(crate) async fn resume_structured_start(
+    state: &Arc<AppState>,
+    expected: Instance,
+    restart: Option<&crate::acp::supervisor::RestartRequestGuard>,
+    establishment: Option<Arc<crate::acp::establishment::EstablishmentAttempt>>,
+) -> Result<(Instance, Option<crate::acp::supervisor::ResumeReservation>), axum::response::Response>
+{
+    Box::pin(begin_structured_resume(
+        state,
+        expected,
+        None,
+        restart,
+        establishment,
+        StructuredResumePolicy {
+            selection: ResumeSelection::Current,
+            allow_explicit_stop: true,
+            retry_active: false,
+            validate_start_selection: false,
+            restart_body: None,
+            approve_initial_launch: true,
+            carry_acp_retry_presentation: true,
+        },
+    ))
+    .await
+    .map(|(row, reservation, _)| (row, reservation))
+}
+
 /// Admit a prompt wake on the preferred pool account when it can keep the retained conversation.
 pub(crate) async fn resume_structured_prompt_wake(
     state: &Arc<AppState>,
@@ -2483,6 +2511,8 @@ async fn resume_structured_stop_inner(
             retry_active: false,
             validate_start_selection: false,
             restart_body: None,
+            approve_initial_launch: false,
+            carry_acp_retry_presentation: false,
         },
     ))
     .await
@@ -2495,6 +2525,8 @@ struct StructuredResumePolicy {
     retry_active: bool,
     validate_start_selection: bool,
     restart_body: Option<Arc<crate::daemon::RestartSessionBody>>,
+    approve_initial_launch: bool,
+    carry_acp_retry_presentation: bool,
 }
 
 async fn begin_structured_resume(
@@ -2518,6 +2550,8 @@ async fn begin_structured_resume(
         retry_active,
         validate_start_selection,
         restart_body,
+        approve_initial_launch,
+        carry_acp_retry_presentation,
     } = policy;
     use crate::process::worker_registry::{self, ResumeAuthority};
     use crate::session::SessionStore;
@@ -2545,8 +2579,19 @@ async fn begin_structured_resume(
         }
         structured_lifecycle_error(state, &error)
     };
+    let reapprove = if approve_initial_launch {
+        let id = expected.id.clone();
+        tokio::task::spawn_blocking(move || crate::session::initial_launch::pending(&id))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+            .map_err(resume_error)?
+            .is_some()
+    } else {
+        false
+    };
     let stopped_or_dormant = expected.status == Status::Stopped || expected.is_idle_dormant();
-    if !stopped_or_dormant && !retry_active {
+    if !stopped_or_dormant && !retry_active && !reapprove {
         return Ok((expected, None, None));
     }
     let probe_state = state.clone();
@@ -2762,10 +2807,17 @@ async fn begin_structured_resume(
         let _lifecycle = native
             .storage()
             .acquire_instance_lifecycle_lock(&expected.id)?;
+        let initial_approval = reapprove
+            .then(|| crate::session::initial_launch::ExactApproval::capture_for(&expected.id, expected_generation))
+            .transpose()?;
+        if !reapprove {
+            crate::session::initial_launch::check(&expected.id, expected_generation, None)?;
+        }
         let registry = worker_registry::try_registry_lock(&expected.id)?
             .ok_or(worker_registry::RegistryBusy)?;
         registry.verify_resume(ResumeAuthority::Explicit, &observed_stop)?;
-        let resumed = (&native as &dyn SessionStore).update(|rows, _| {
+        let mut resumed = None;
+        let mut mutation = |rows: &mut Vec<Instance>, _: &mut Vec<crate::session::Group>| {
             let row = rows
                 .iter_mut()
                 .find(|row| row.id == expected.id)
@@ -2820,12 +2872,47 @@ async fn begin_structured_resume(
             }
             row.resume_structured_after_retirement(expected_generation)?;
             row.rebase_acp_generation(native.storage())?;
-            Ok(row.clone())
-        })?;
+            resumed = Some(row.clone());
+            Ok(())
+        };
+        if carry_acp_retry_presentation && initial_approval.is_some() && observed_stop.is_none() {
+            native.commit_acp_retry_reapproval(&mut mutation)?;
+        } else {
+            native.commit(&mut mutation)?;
+        }
+        let mut resumed = resumed.ok_or_else(|| anyhow::anyhow!("resume mutation was not applied"))?;
+        if !reapprove {
+            crate::session::initial_launch::with_resume(
+                &expected.id,
+                expected_generation,
+                || Ok(((), resumed.lifecycle_generation)),
+            )
+            .map_err(|error| error.context(crate::session::SessionCommitApplied))?;
+        }
+        #[cfg(test)]
+        initial_approval_cut_for_test::check(&expected.id, false)?;
         registry
             .admit_resume(ResumeAuthority::Explicit, &observed_stop)
             .map_err(|error| error.context(crate::session::SessionCommitApplied))?;
         reservation.stop_committed();
+        #[cfg(test)]
+        initial_approval_cut_for_test::check(&expected.id, true)?;
+        drop(registry);
+        if let Some(initial_approval) = initial_approval {
+            drop(_lifecycle);
+            drop(_title);
+            let _ownership = verify_structured_initial_approval(
+                &native,
+                &supervisor,
+                &reservation,
+                &resumed,
+                &initial_approval,
+            )
+            .map_err(|error| error.context(crate::session::SessionCommitApplied))?;
+            reservation.initial_approval = Some(initial_approval);
+            resumed.clear_initial_plugins();
+            supervisor.note_explicit_retry(&expected.id);
+        }
         reservation.expected_lifecycle_generation = Some(resumed.lifecycle_generation);
         reservation.establishment = resumed
             .acp_establishment
@@ -4719,8 +4806,10 @@ fn reserve_structured_restart(
     crate::server::session_store::NativeSessionStore,
     Instance,
     crate::server::acp_events::BindingRetirement,
+    Option<crate::acp::supervisor::ResumeReservation>,
+    Option<crate::session::initial_launch::ExactApproval>,
 )> {
-    use crate::acp::supervisor::SupervisorError;
+    use crate::acp::supervisor::{ResumeKind, SupervisorError};
     use crate::process::worker_registry::{self, ResumeAuthority};
     use crate::session::SessionStore;
 
@@ -4730,7 +4819,33 @@ fn reserve_structured_restart(
         Some(instance.id.clone()),
     )?;
     native.configuration(Some(&instance.source_profile))?;
-    let (_identity, _title, _lifecycle, target, registry) =
+    // Reserve capacity before changing a bound first start with no producer to retire.
+    let early = if matches!(restart_origin, RestartOrigin::Explicit)
+        && crate::session::initial_launch::pending(&instance.id)?.is_some()
+    {
+        let target = blocking_retirement_capture(&instance.id, || {
+            Ok(state.acp_supervisor.capture_retirement(&instance.id)?)
+        })?;
+        if target.lease.is_none() && target.identity.is_none() {
+            let reservation = tokio::runtime::Handle::current().block_on(
+                state.acp_supervisor.reserve_spawn_with_restart(
+                    &instance.id,
+                    ResumeKind::spawn(instance.acp_session_id.is_some()),
+                    ResumeAuthority::Explicit,
+                    None,
+                    pending
+                        .as_ref()
+                        .map(|pending| pending.observed_stop.clone()),
+                ),
+            )?;
+            Some((target, reservation))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (_identity, _title, _lifecycle, target, registry, initial_approval) =
         blocking_retirement_capture(&instance.id, || {
             let identity = crate::session::acquire_session_identity_lock()?;
             let title = crate::session::acquire_session_title_lock(&instance.id)?;
@@ -4748,21 +4863,51 @@ fn reserve_structured_restart(
                 restart_origin,
                 pending.is_some(),
             )?;
-            let target = state.acp_supervisor.capture_retirement(&instance.id)?;
-            let registry = pending
+            let initial_approval = matches!(restart_origin, RestartOrigin::Explicit)
+                .then(|| {
+                    crate::session::initial_launch::ExactApproval::capture_for(
+                        &instance.id,
+                        instance.lifecycle_generation,
+                    )
+                })
+                .transpose()?;
+            let target = match &early {
+                Some((target, _)) => target.clone(),
+                None => state.acp_supervisor.capture_retirement(&instance.id)?,
+            };
+            let observed_stop = early
                 .as_ref()
-                .map(|pending| -> anyhow::Result<_> {
+                .and_then(|(_, reservation)| reservation.observed_stop())
+                .or_else(|| pending.as_ref().map(|pending| &pending.observed_stop));
+            let registry = observed_stop
+                .map(|observed_stop| -> anyhow::Result<_> {
                     anyhow::ensure!(
                         target.identity.is_none() && target.lease.is_none(),
                         crate::session::LifecycleReservationError::Superseded
                     );
                     let registry = worker_registry::try_registry_lock(&instance.id)?
                         .ok_or(SupervisorError::RegistryBusy)?;
-                    registry.verify_resume(ResumeAuthority::Explicit, &pending.observed_stop)?;
+                    registry.verify_resume(ResumeAuthority::Explicit, observed_stop)?;
+                    if let Some((_, reservation)) = &early {
+                        state
+                            .acp_supervisor
+                            .validate_reserved_resume(reservation.lease())?;
+                        anyhow::ensure!(
+                            registry.record()?.is_none(),
+                            crate::session::LifecycleReservationError::Superseded
+                        );
+                    }
                     Ok(registry)
                 })
                 .transpose()?;
-            Ok((identity, title, lifecycle, target, registry))
+            Ok((
+                identity,
+                title,
+                lifecycle,
+                target,
+                registry,
+                initial_approval,
+            ))
         })?;
     let mut binding = None;
     let reserved = (&native as &dyn SessionStore).update(|rows, _| {
@@ -4789,20 +4934,26 @@ fn reserve_structured_restart(
         {
             return Err(LifecycleTargetError::Busy.into());
         }
-        if let Some(pending) = &pending {
-            anyhow::ensure!(
-                crate::acp::state::NativeEventContext::capture(row, native.storage())?
-                    == pending.context,
-                crate::session::LifecycleReservationError::Superseded
-            );
-            row.resume_structured_after_retirement(instance.lifecycle_generation)?;
-        }
         let mut prepared = crate::server::acp_events::BindingRetirement::prepare_captured(
             &state,
             target,
             row,
             native.storage(),
         )?;
+        if let Some(pending) = &pending {
+            anyhow::ensure!(
+                crate::acp::state::NativeEventContext::capture(row, native.storage())?
+                    == pending.context,
+                crate::session::LifecycleReservationError::Superseded
+            );
+        }
+        // Arm the unissued creation only after capacity admission and before rebasing it.
+        if early.is_some() && row.ready_acp_creation() {
+            row.arm_acp_establishment(native.storage(), None)?;
+        }
+        if pending.is_some() {
+            row.resume_structured_after_retirement(instance.lifecycle_generation)?;
+        }
         row.try_acquire_lifecycle_reservation(
             LifecycleOperation::Launch,
             Instance::LIFECYCLE_RESERVATION_TTL,
@@ -4814,11 +4965,25 @@ fn reserve_structured_restart(
         binding = Some(prepared);
         Ok(row.clone())
     });
+    let mut reservation = early.map(|(_, reservation)| reservation);
     let reserved = reserved.and_then(|row| {
-        if let Some((registry, pending)) = registry.as_ref().zip(pending.as_ref()) {
+        #[cfg(test)]
+        initial_approval_cut_for_test::check(&row.id, false)?;
+        if let Some(registry) = &registry {
+            let observed_stop = reservation
+                .as_ref()
+                .and_then(|reservation| reservation.observed_stop())
+                .or_else(|| pending.as_ref().map(|pending| &pending.observed_stop))
+                .ok_or(crate::session::LifecycleReservationError::Superseded)
+                .map_err(|error| {
+                    anyhow::Error::from(error).context(crate::session::SessionCommitApplied)
+                })?;
             registry
-                .admit_resume(ResumeAuthority::Explicit, &pending.observed_stop)
+                .admit_resume(ResumeAuthority::Explicit, observed_stop)
                 .map_err(|error| error.context(crate::session::SessionCommitApplied))?;
+            if let Some(reservation) = &mut reservation {
+                reservation.stop_committed();
+            }
         }
         Ok(row)
     });
@@ -4854,8 +5019,114 @@ fn reserve_structured_restart(
             return Err(error);
         }
     };
+    #[cfg(test)]
+    initial_approval_cut_for_test::check(&reserved.id, true)?;
     let binding = binding.ok_or_else(|| anyhow::anyhow!("restart binding checkpoint missing"))?;
-    Ok((native, reserved, binding))
+    Ok((native, reserved, binding, reservation, initial_approval))
+}
+
+/// Recheck the committed row and approval before preparing the reserved launch.
+/// Only the runner's dispatch gate can consume approval.
+fn verify_structured_initial_approval(
+    native: &crate::server::session_store::NativeSessionStore,
+    supervisor: &crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>,
+    reservation: &crate::acp::supervisor::ResumeReservation,
+    committed: &Instance,
+    approval: &crate::session::initial_launch::ExactApproval,
+) -> anyhow::Result<(crate::session::StorageFlock, crate::session::StorageFlock)> {
+    use crate::acp::supervisor::SupervisorError;
+    use crate::process::worker_registry::{self, ResumeAuthority};
+    use crate::session::SessionStore;
+
+    let persisted_postimage = |row: &Instance| -> anyhow::Result<_> {
+        let mut value = serde_json::to_value(row)?;
+        // This persisted HashSet serializes as an unordered array. Compare it
+        // semantically below; every other persisted field remains exact.
+        value
+            .as_object_mut()
+            .expect("an Instance serializes as an object")
+            .remove("retroactive_capture_excludes");
+        Ok(value)
+    };
+    let postimage = persisted_postimage(committed)?;
+    let deadline = reservation.admission_deadline();
+    #[cfg(test)]
+    tokio::runtime::Handle::current().block_on(launch_hook_gate::pause(
+        &committed.id,
+        launch_hook_gate::Stage::BeforeInitialApproval,
+    ));
+    loop {
+        let attempt = (|| -> anyhow::Result<_> {
+            let Some(title) = crate::session::try_acquire_session_title_lock(&committed.id)? else {
+                return Ok(None);
+            };
+            let Some(lifecycle) = native
+                .storage()
+                .try_acquire_instance_lifecycle_lock(&committed.id)?
+            else {
+                return Ok(None);
+            };
+            let Some(rows) = native.try_load()? else {
+                return Ok(None);
+            };
+            let current = rows
+                .into_iter()
+                .find(|row| row.id == committed.id)
+                .ok_or(crate::session::SessionGone)?;
+            current.ensure_startable()?;
+            crate::session::config::enforce_sandbox(current.is_sandboxed())?;
+            anyhow::ensure!(
+                current.retroactive_capture_excludes == committed.retroactive_capture_excludes
+                    && persisted_postimage(&current)? == postimage,
+                crate::session::LifecycleReservationError::Superseded
+            );
+            let mut entered = false;
+            let result = supervisor.with_reserved_resume(reservation.lease(), || {
+                entered = true;
+                let Some(registry) = worker_registry::try_registry_lock(&committed.id)? else {
+                    return Ok(None);
+                };
+                registry.verify_resume(ResumeAuthority::Automatic, &None)?;
+                // A contended journal has not been entered. Never wait for it
+                // while holding the table or registry, and never retry an error.
+                match approval.try_with_birth(&committed.id, |_| Ok(()))? {
+                    Some(()) => Ok(Some((title, lifecycle))),
+                    None => Ok(None),
+                }
+            });
+            match result {
+                Err(error) if !entered && is_retirement_capture_busy(&error) => Ok(None),
+                result => result,
+            }
+        })()?;
+        if let Some(ownership) = attempt {
+            return Ok(ownership);
+        }
+        // Every attempt guard has dropped before the hook or bounded wait.
+        tokio::runtime::Handle::current().block_on(async {
+            #[cfg(test)]
+            launch_hook_gate::pause(&committed.id, launch_hook_gate::Stage::InitialApprovalBusy)
+                .await;
+            if reservation.cancellation().is_cancelled() {
+                return Err(SupervisorError::SpawnCancelled(committed.id.clone()).into());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SupervisorError::RegistryBusy.into());
+            }
+            tokio::select! {
+                biased;
+                _ = reservation.cancellation().cancelled() => {
+                    Err(SupervisorError::SpawnCancelled(committed.id.clone()).into())
+                }
+                _ = tokio::time::sleep_until(deadline.min(
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(10),
+                )) => {
+                    anyhow::ensure!(tokio::time::Instant::now() < deadline, SupervisorError::RegistryBusy);
+                    Ok(())
+                }
+            }
+        })?;
+    }
 }
 
 struct PreparedQuotaRestart {
@@ -4873,6 +5144,7 @@ struct StructuredRestartLaunch {
     account_swap: bool,
     carry: Option<crate::session::conversation_carry::ConversationCarry>,
     reservation: Option<crate::acp::supervisor::ResumeReservation>,
+    initial_approval: Option<crate::session::initial_launch::ExactApproval>,
     /// The row before and after admission, for a carry that fails.
     admission: Option<(Box<Instance>, Box<Instance>)>,
     reason: &'static str,
@@ -5087,6 +5359,7 @@ async fn finish_structured_restart(
             account_swap,
             carry,
             reservation,
+            initial_approval,
             admission,
             reason: _,
             quota,
@@ -5094,6 +5367,7 @@ async fn finish_structured_restart(
             user_requested,
         } = launch;
         let quota = if account_swap { quota } else { None };
+        let early_admission = reservation.is_some();
         let mut reservation = match reservation {
             Some(reservation) => reservation,
             None => {
@@ -5109,21 +5383,35 @@ async fn finish_structured_restart(
         reservation.expected_lifecycle_generation = Some(generation);
         let (started, native, reservation) = tokio::task::spawn_blocking(move || {
             let sandbox_info = started.sandbox_info.take();
-            let ownership =
+            let mut ownership =
                 match started.reacquire_launch_locks_after_hooks(&native, generation, hooks) {
-                    Ok(ownership) => ownership,
+                    Ok(ownership) => Some(ownership),
                     Err(error) => {
                         native.adopt_runtime_fields(&started)?;
                         return Err(error);
                     }
                 };
             started.sandbox_info = sandbox_info;
+            let mut final_commit_attempted = false;
             let prepared = (|| {
-                supervisor.validate_reserved_resume(reservation.lease())?;
                 if let Some(carry) = carry {
                     carry.run_for(&mut started)?;
                 }
-                (&native as &dyn SessionStore).update(|rows, _| {
+                let registry = early_admission
+                    .then(|| -> anyhow::Result<_> {
+                        crate::process::worker_registry::try_registry_lock(&started.id)?
+                            .ok_or_else(|| crate::process::worker_registry::RegistryBusy.into())
+                    })
+                    .transpose()?;
+                if let Some(registry) = &registry {
+                    registry.verify_resume(
+                        crate::process::worker_registry::ResumeAuthority::Explicit,
+                        reservation.observed_stop().unwrap_or(&None),
+                    )?;
+                }
+                supervisor.validate_reserved_resume(reservation.lease())?;
+                final_commit_attempted = true;
+                let committed = (&native as &dyn SessionStore).update(|rows, _| {
                     let row = rows
                         .iter_mut()
                         .find(|row| row.id == started.id)
@@ -5141,12 +5429,29 @@ async fn finish_structured_restart(
                         LifecycleOperation::Launch,
                         generation,
                     );
-                    Ok(())
-                })
+                    Ok(row.clone())
+                })?;
+                drop(registry);
+                if let Some(initial_approval) = initial_approval {
+                    drop(ownership.take());
+                    ownership = Some(verify_structured_initial_approval(
+                        &native,
+                        &supervisor,
+                        &reservation,
+                        &committed,
+                        &initial_approval,
+                    ).map_err(|error| error.context(crate::session::SessionCommitApplied))?);
+                    reservation.initial_approval = Some(initial_approval);
+                }
+                Ok::<_, anyhow::Error>(())
             })();
 
             if let Err(error) = prepared {
                 drop(ownership);
+                // The final update may have landed and released the reservation.
+                if final_commit_attempted {
+                    return Err(error);
+                }
                 let carry_failed =
                     error.is::<crate::session::conversation_carry::CarryFailed>();
                 // A row archived meanwhile refuses first, which would drop the cause.
@@ -5180,6 +5485,9 @@ async fn finish_structured_restart(
             }
             started.status = Status::Starting;
             started.lifecycle_reservation = None;
+            if user_requested {
+                started.clear_initial_plugins();
+            }
             native.adopt_runtime_fields(&started)?;
             Ok::<_, anyhow::Error>((started, Arc::new(native), reservation))
         })
@@ -6165,12 +6473,17 @@ async fn prepare_agent_session_inner(
     // is an owner stop that automatic work must not consume.
     let mut pending_resume = None;
     let mut resume_reservation = None;
+    let mut restart_initial_approval = None;
     // Explicit Start also reaches a prepared selection left on an active row
     // by a daemon exit. It must retire that exact owner before binding a retry.
     let retry_active = preparation == AgentPreparation::Start && prepared_retry.is_some();
+    let approve_initial_launch = restart.is_none() && preparation == AgentPreparation::Start;
     if instance.is_structured()
         && explicit
-        && (instance.status == Status::Stopped || instance.is_idle_dormant() || retry_active)
+        && (instance.status == Status::Stopped
+            || instance.is_idle_dormant()
+            || retry_active
+            || approve_initial_launch)
     {
         let establishment = prepared_retry.cloned().map(Arc::new);
         (instance, resume_reservation, pending_resume) = match Box::pin(begin_structured_resume(
@@ -6189,6 +6502,8 @@ async fn prepare_agent_session_inner(
                 retry_active,
                 validate_start_selection: preparation == AgentPreparation::Start,
                 restart_body: restart.clone(),
+                approve_initial_launch,
+                carry_acp_retry_presentation: false,
             },
         ))
         .await
@@ -6215,7 +6530,7 @@ async fn prepare_agent_session_inner(
             )
         })
         .await;
-        let (native, reserved, binding) = match reserved {
+        let (native, reserved, binding, early_reservation, initial_approval) = match reserved {
             Ok(Ok(reserved)) => reserved,
             Ok(Err(error)) if is_retirement_capture_busy(&error) => {
                 let mut response = crate::server::api::acp::restart_busy_response();
@@ -6226,11 +6541,20 @@ async fn prepare_agent_session_inner(
                 return structured_lifecycle_error(&state, &error);
             }
             Ok(Err(error)) => {
+                if let Some(error) = error.downcast_ref::<crate::acp::supervisor::SupervisorError>()
+                {
+                    return crate::server::api::acp::supervisor_error_response(
+                        "restart admission failed",
+                        error,
+                    );
+                }
                 return lifecycle_rejection(&state, &error)
                     .unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
+        resume_reservation = early_reservation;
+        restart_initial_approval = initial_approval;
         let binding_target = binding.target.clone();
         let needs_retirement = resume_reservation.is_none();
         if let Some(claim) = &failover_claim {
@@ -6330,6 +6654,8 @@ async fn prepare_agent_session_inner(
         .or(expected_generation);
     let worker_restart = restart.clone();
     let explicit_restart = matches!(restart_origin, RestartOrigin::Explicit);
+    // Start and Restart approve a new first-start setup; Ensure, which opens a pane, does not.
+    let explicit_start = explicit_restart && preparation != AgentPreparation::Ensure;
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
     let worker_send = send_admission.clone();
@@ -6560,7 +6886,19 @@ async fn prepare_agent_session_inner(
                 outgoing.capture_before_restart_in(&native)?;
             }
         }
+        let initial_approval = match restart_initial_approval {
+            Some(approval) => Some(approval),
+            None => explicit_start
+                .then(|| {
+                    crate::session::initial_launch::ExactApproval::capture_for(
+                        &instance.id,
+                        outgoing.lifecycle_generation,
+                    )
+                })
+                .transpose()?,
+        };
         let mut restart_before = None;
+        let mut initial_plugins = None;
         let mut started = if let (Some(body), Some(target_native)) =
             (&worker_restart, target_native)
         {
@@ -6680,6 +7018,7 @@ async fn prepare_agent_session_inner(
                             &worker_state,
                             pane,
                             resume_policy,
+                            initial_approval.as_ref().filter(|_| terminal_start),
                         )? {
                             // The preserved shell is never a revival or input target.
                             return Ok((None, false));
@@ -6720,7 +7059,8 @@ async fn prepare_agent_session_inner(
             } else {
                 None
             };
-            store.update(|rows, _| {
+            let mut carried_generation = None;
+            let result = store.update(|rows, _| {
                 let row = rows
                     .iter_mut()
                     .find(|row| row.id == instance.id)
@@ -6738,6 +7078,13 @@ async fn prepare_agent_session_inner(
                         &profile,
                         expected_terminal_profile.as_deref(),
                     )?;
+                    if !explicit_start {
+                        crate::session::initial_launch::check(
+                            &row.id,
+                            row.lifecycle_generation,
+                            None,
+                        )?;
+                    }
                     restart_before = Some(Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
                     admit_restart(
@@ -6798,16 +7145,40 @@ async fn prepare_agent_session_inner(
                 if !row.is_structured() {
                     row.check_resume_attempt(resume_policy)?;
                 }
-                let generation = row.try_acquire_lifecycle_reservation(
-                    LifecycleOperation::Launch,
-                    Instance::LIFECYCLE_RESERVATION_TTL,
-                    now,
-                )?;
+                let generation = if explicit_start {
+                    row.try_acquire_lifecycle_reservation(
+                        LifecycleOperation::Launch,
+                        Instance::LIFECYCLE_RESERVATION_TTL,
+                        now,
+                    )?
+                } else {
+                    // Reconstitute the accepted snapshot before reserving, so a refusal leaves
+                    // the row alone. Carry only the generation to the new admission.
+                    crate::server::session_spawn::bind_initial_plugins_for_launch(
+                        row,
+                        worker_state.runtime.epoch(),
+                    )?;
+                    initial_plugins = row.has_initial_plugins().then(|| row.launch_plugins());
+                    let source_generation = row.lifecycle_generation;
+                    crate::session::initial_launch::check(
+                        &instance.id,
+                        source_generation,
+                        None,
+                    )?;
+                    let generation = row.try_acquire_lifecycle_reservation(
+                        LifecycleOperation::Launch,
+                        Instance::LIFECYCLE_RESERVATION_TTL,
+                        now,
+                    )?;
+                    carried_generation = Some((source_generation, generation));
+                    generation
+                };
                 row.idle_dormant_since = None;
                 row.set_idle_entry(None);
                 row.last_error.clear();
                 row.last_error_evidence = None;
                 if row.is_structured() {
+                    // The reconciler launches this one, so the approval ends here.
                     row.status = Status::Idle;
                     row.release_lifecycle_reservation_if_owned(
                         LifecycleOperation::Launch,
@@ -6817,7 +7188,29 @@ async fn prepare_agent_session_inner(
                 }
                 row.status = Status::Starting;
                 Ok(Some(row.clone()))
-            })?
+            })?;
+            if let Some((source_generation, generation)) = carried_generation {
+                if let Err(error) = crate::session::initial_launch::with_resume(
+                    &instance.id,
+                    source_generation,
+                    || Ok(((), generation)),
+                ) {
+                    if let Err(cleanup) = store.update(|rows, _| {
+                        if let Some(row) = rows.iter_mut().find(|row| row.id == instance.id) {
+                            row.release_lifecycle_reservation_if_owned(
+                                LifecycleOperation::Launch,
+                                generation,
+                            );
+                        }
+                        Ok(())
+                    }) {
+                        tracing::warn!(target: "session.lifecycle", session = %instance.id, %cleanup,
+                            "could not release the launch reservation after approval carry failed");
+                    }
+                    return Err(error.context(crate::session::SessionCommitApplied));
+                }
+            }
+            result
         };
         let Some(mut started) = started.take() else {
             return Ok(None);
@@ -6868,6 +7261,12 @@ async fn prepare_agent_session_inner(
                 launch_hook_gate::Stage::BeforeSandboxRetirement,
             ));
         }
+        // The reused runtime fields can carry an older launch snapshot.
+        if let Some(plugins) = initial_plugins {
+            started.bind_initial_plugins(plugins);
+        } else if explicit_start || worker_restart.is_none() {
+            started.clear_initial_plugins();
+        }
         let reservation = match started.prepare_reserved_launch_hooks(
             store,
             worker_restart.is_none(),
@@ -6877,6 +7276,7 @@ async fn prepare_agent_session_inner(
                 revival,
                 title_lock,
                 lifecycle_lock,
+                initial_approval,
             },
         ) {
             Ok(reservation) => reservation,
@@ -6944,7 +7344,9 @@ async fn prepare_agent_session_inner(
         Err(error) => Err(error),
     };
     let hooked = match hooked {
-        Ok(Ok(Some((reservation, started, native, hooks, carry)))) if started.is_structured() => {
+        Ok(Ok(Some((mut reservation, started, native, hooks, carry))))
+            if started.is_structured() =>
+        {
             return Box::pin(finish_structured_restart(
                 &state,
                 &id,
@@ -6956,6 +7358,7 @@ async fn prepare_agent_session_inner(
                     account_swap: carry.0,
                     carry: carry.1,
                     reservation: resume_reservation,
+                    initial_approval: reservation.take_initial_approval(),
                     quota,
                     admission: carry.3,
                     reason,
@@ -7015,6 +7418,9 @@ async fn prepare_agent_session_inner(
                 };
                 let (outcome, send_pane) = match finalized {
                     Ok((outcome, pane)) => (Ok(outcome), pane),
+                    Err(error) if error.is::<crate::session::initial_launch::CleanupUnconfirmed>() => {
+                        return Err(error);
+                    }
                     Err(error) => (Err(error), None),
                 };
                 let pending = outcome.as_ref().err().and_then(
@@ -7258,6 +7664,15 @@ async fn prepare_agent_session_inner(
                     ApiErrorCode::StartFailed,
                     refusal.to_string(),
                 )
+            } else if let Some(refusal) =
+                crate::server::session_spawn::initial_launch_refusal(&error)
+            {
+                use crate::session::initial_launch::Refused;
+                let code = match refusal {
+                    Refused::ChangedSetup => ApiErrorCode::PluginsChanged,
+                    Refused::Unreadable { .. } => ApiErrorCode::StartFailed,
+                };
+                crate::server::api::api_error_with_code_header(code, refusal.to_string())
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()
             {
@@ -7673,7 +8088,17 @@ mod restart_reason_tests {
     }
 }
 
-/// Holds one session's restart at a named point, so a test can run another operation there.
+#[cfg(test)]
+pub(crate) fn arm_after_agent_preparation_for_test(
+    id: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    launch_hook_gate::arm(id, launch_hook_gate::Stage::BeforeHooks)
+}
+
+/// Holds one session's launch at a named point, so a test can run another operation there.
 #[cfg(test)]
 pub(super) mod launch_hook_gate {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7693,6 +8118,10 @@ pub(super) mod launch_hook_gate {
         RetirementRegistryBusy,
         /// After binding the Launch reservation and exact retirement target.
         BeforeRestartRetirement,
+        /// The row is committed and native exclusion released, before approval admission.
+        BeforeInitialApproval,
+        /// A pre-journal contention attempt has dropped all of its guards.
+        InitialApprovalBusy,
     }
 
     type Gate = (
@@ -7838,7 +8267,7 @@ mod durable_stop_tests {
         assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
         drop(held);
         release.send(()).unwrap();
-        let (_, reserved, binding) = reserve.await.unwrap().unwrap();
+        let (_, reserved, binding, _, _) = reserve.await.unwrap().unwrap();
         assert!(binding.target.lease.as_ref() == Some(&lease));
         assert_eq!(reserved.acp_session_id, row.acp_session_id);
         assert_eq!(reserved.lifecycle_generation, row.lifecycle_generation + 1);
@@ -7846,6 +8275,263 @@ mod durable_stop_tests {
             LifecycleOperation::Launch,
             reserved.lifecycle_generation,
         ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn initial_approval_retry_revalidates_committed_row_stop_lease_and_original_deadline() {
+        #[derive(Clone, Copy, Debug)]
+        enum Cut {
+            RegistryRelease,
+            NativeRelease,
+            Deadline,
+            Cancel,
+            ChangedRow,
+            ChangedExclusions,
+            ReplacementStop,
+            JournalError,
+            OldUncontended,
+        }
+        for cut in [
+            Cut::RegistryRelease,
+            Cut::NativeRelease,
+            Cut::Deadline,
+            Cut::Cancel,
+            Cut::ChangedRow,
+            Cut::ChangedExclusions,
+            Cut::ReplacementStop,
+            Cut::JournalError,
+            Cut::OldUncontended,
+        ] {
+            tokio::time::pause();
+            let _home = crate::session::test_support::isolate_app_dir();
+            let _registry = crate::plugin::install_test_registry(Vec::new());
+            let project = tempfile::tempdir().unwrap();
+            let mut row = Instance::new("committed approval", project.path().to_str().unwrap());
+            row.source_profile = "default".into();
+            row.runtime = crate::session::View::Structured;
+            row.status = Status::Idle;
+            // Every successful cut also proves that independently deserialized
+            // multi-entry exclusion sets do not falsely supersede the row.
+            for index in 0..8 {
+                row.retroactive_capture_excludes.insert(
+                    crate::session::ConversationBinding::unknown(format!("excluded-{index}")),
+                );
+            }
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![row.clone()],
+            );
+            let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let storage = Storage::open_unwatched("default").unwrap();
+            let acceptance =
+                crate::session::initial_launch::Acceptance::capture(state.runtime.epoch());
+            crate::session::initial_launch::record(&row.id, row.lifecycle_generation, &acceptance)
+                .unwrap();
+            let accepted = crate::session::initial_launch::pending(&row.id).unwrap();
+            let approval = crate::session::initial_launch::ExactApproval::capture_for(
+                &row.id,
+                row.lifecycle_generation,
+            )
+            .unwrap();
+            let reservation = state
+                .acp_supervisor
+                .reserve_spawn(
+                    &row.id,
+                    crate::acp::supervisor::ResumeKind::SpawnFirst,
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .unwrap();
+            let lease = reservation.lease().clone();
+            let deadline = reservation.admission_deadline();
+            let before = std::fs::read(storage.sessions_path()).unwrap();
+            let (entered, release) = arm_initial_approval_for_test(&row.id, false);
+            let worker = state.clone();
+            let committed = row.clone();
+            let mut finish = tokio::task::spawn_blocking(move || {
+                let native = crate::server::session_store::NativeSessionStore::open(
+                    worker.clone(),
+                    "default",
+                    Some(committed.id.clone()),
+                )?;
+                verify_structured_initial_approval(
+                    &native,
+                    &worker.acp_supervisor,
+                    &reservation,
+                    &committed,
+                    &approval,
+                )
+                .map(drop)
+            });
+            tokio::select! {
+                result = entered => result.unwrap(),
+                result = &mut finish => panic!("approval returned before its admission gate: {result:?}"),
+            }
+            let journal_path = crate::session::get_app_dir()
+                .unwrap()
+                .join("initial-launch-admissions.json");
+            let journal_before = std::fs::read(&journal_path).unwrap();
+            if matches!(cut, Cut::OldUncontended) {
+                tokio::time::advance(
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                )
+                .await;
+                tokio::time::resume();
+                release.send(()).unwrap();
+            } else {
+                let held_registry = (!matches!(cut, Cut::NativeRelease)).then(|| {
+                    worker_registry::try_registry_lock(&row.id)
+                        .unwrap()
+                        .unwrap()
+                });
+                let held_native = matches!(cut, Cut::NativeRelease)
+                    .then(|| storage.acquire_instance_lifecycle_lock(&row.id).unwrap());
+                let (busy, retry) = arm_initial_approval_for_test(&row.id, true);
+                release.send(()).unwrap();
+                tokio::select! {
+                    result = busy => result.unwrap(),
+                    result = &mut finish => panic!("approval returned without witnessing contention: {result:?}"),
+                }
+                assert!(
+                    crate::session::try_acquire_session_title_lock(&row.id)
+                        .unwrap()
+                        .is_some(),
+                    "{cut:?}"
+                );
+                if held_native.is_none() {
+                    assert!(
+                        storage
+                            .try_acquire_instance_lifecycle_lock(&row.id)
+                            .unwrap()
+                            .is_some(),
+                        "{cut:?}"
+                    );
+                }
+                state
+                    .acp_supervisor
+                    .validate_reserved_resume(&lease)
+                    .unwrap();
+                assert_eq!(
+                    std::fs::read(storage.sessions_path()).unwrap(),
+                    before,
+                    "{cut:?}"
+                );
+                assert_eq!(
+                    std::fs::read(&journal_path).unwrap(),
+                    journal_before,
+                    "{cut:?}"
+                );
+                match cut {
+                    Cut::Deadline => {
+                        tokio::time::advance(
+                            deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        )
+                        .await;
+                    }
+                    Cut::Cancel => lease.cancellation().cancel(),
+                    Cut::ChangedRow => {
+                        storage
+                            .update(|rows, _| {
+                                rows[0].title.push_str(" changed");
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                    Cut::ChangedExclusions => {
+                        storage
+                            .update(|rows, _| {
+                                let exclusions = &mut rows[0].retroactive_capture_excludes;
+                                exclusions.retain(|binding| binding.session_id != "excluded-0");
+                                exclusions.insert(crate::session::ConversationBinding::unknown(
+                                    "replacement-exclusion",
+                                ));
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                    Cut::ReplacementStop => {
+                        let workers = worker_registry::workers_dir().unwrap();
+                        std::fs::create_dir_all(&workers).unwrap();
+                        std::fs::write(
+                            workers.join(format!("{}.stop", row.id)),
+                            serde_json::to_vec(&serde_json::json!({
+                                "pid": u32::MAX, "generation": 1, "token": "new-stop",
+                            }))
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    Cut::JournalError => {
+                        std::fs::write(&journal_path, b"unreadable journal").unwrap()
+                    }
+                    _ => {}
+                }
+                drop(held_native);
+                drop(held_registry);
+                // A running spawn_blocking task prevents Tokio's paused clock
+                // from auto-advancing through the helper's retry timer.
+                tokio::time::resume();
+                retry.send(()).unwrap();
+            }
+            let result = finish.await.unwrap();
+            if matches!(
+                cut,
+                Cut::RegistryRelease | Cut::NativeRelease | Cut::OldUncontended
+            ) {
+                result.unwrap();
+                assert!(
+                    crate::session::initial_launch::pending(&row.id).unwrap() == accepted,
+                    "a successful recheck is not dispatch: {cut:?}"
+                );
+            } else {
+                let error = result.unwrap_err();
+                match cut {
+                    Cut::Deadline => assert!(is_retirement_capture_busy(&error), "{error:#}"),
+                    Cut::Cancel => assert!(
+                        matches!(
+                            error.downcast_ref(),
+                            Some(crate::acp::supervisor::SupervisorError::SpawnCancelled(_))
+                        ),
+                        "{error:#}"
+                    ),
+                    Cut::ChangedRow | Cut::ChangedExclusions => assert!(
+                        matches!(
+                            error.downcast_ref(),
+                            Some(crate::session::LifecycleReservationError::Superseded)
+                        ),
+                        "{error:#}"
+                    ),
+                    Cut::ReplacementStop => {
+                        assert!(error.is::<worker_registry::StopSuperseded>(), "{error:#}")
+                    }
+                    Cut::JournalError => assert!(
+                        error.is::<crate::session::initial_launch::Refused>(),
+                        "{error:#}"
+                    ),
+                    _ => unreachable!(),
+                }
+                if !matches!(cut, Cut::JournalError) {
+                    assert_eq!(
+                        crate::session::initial_launch::pending(&row.id).unwrap(),
+                        accepted,
+                        "{cut:?}"
+                    );
+                }
+            }
+            if !matches!(cut, Cut::ChangedRow | Cut::ChangedExclusions) {
+                assert_eq!(
+                    std::fs::read(storage.sessions_path()).unwrap(),
+                    before,
+                    "{cut:?}"
+                );
+            }
+            assert!(
+                lease.spawned_runner().is_none(),
+                "approval admission must never dispatch: {cut:?}"
+            );
+        }
     }
 
     type AdoptionGate = (
@@ -9790,6 +10476,7 @@ mod restart_quota_tests {
                         account_swap: true,
                         carry: None,
                         reservation: None,
+                        initial_approval: None,
                         admission: None,
                         reason: "user",
                         defers_rate_limit: false,
@@ -9852,4 +10539,87 @@ mod restart_quota_tests {
         })
         .await;
     }
+}
+
+#[cfg(test)]
+pub(crate) mod initial_approval_cut_for_test {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    type Key = (PathBuf, String, bool);
+    static CUTS: LazyLock<Mutex<HashMap<Key, Arc<AtomicBool>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(crate) struct Guard {
+        key: Key,
+        reached: Arc<AtomicBool>,
+    }
+
+    impl Guard {
+        pub(crate) fn was_reached(&self) -> bool {
+            self.reached.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CUTS.lock().unwrap().remove(&self.key);
+        }
+    }
+
+    pub(crate) fn fail(id: &str, stop_committed: bool) -> Guard {
+        let key = (
+            crate::session::get_app_dir().unwrap(),
+            id.to_owned(),
+            stop_committed,
+        );
+        let reached = Arc::new(AtomicBool::new(false));
+        assert!(CUTS
+            .lock()
+            .unwrap()
+            .insert(key.clone(), reached.clone())
+            .is_none());
+        Guard { key, reached }
+    }
+
+    pub(super) fn check(id: &str, stop_committed: bool) -> anyhow::Result<()> {
+        let key = (
+            crate::session::get_app_dir()?,
+            id.to_owned(),
+            stop_committed,
+        );
+        if let Some(reached) = CUTS.lock().unwrap().remove(&key) {
+            reached.store(true, Ordering::SeqCst);
+            anyhow::bail!("injected first-start cut: stop_committed={stop_committed}");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn arm_initial_approval_for_test(
+    id: &str,
+    busy: bool,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    launch_hook_gate::arm(
+        id,
+        if busy {
+            launch_hook_gate::Stage::InitialApprovalBusy
+        } else {
+            launch_hook_gate::Stage::BeforeInitialApproval
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn fail_initial_approval_for_test(
+    id: &str,
+    stop_committed: bool,
+) -> initial_approval_cut_for_test::Guard {
+    initial_approval_cut_for_test::fail(id, stop_committed)
 }

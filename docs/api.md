@@ -1132,6 +1132,37 @@ comes from that published snapshot. The session and its group hierarchy are
 committed before the receipt. A native client must apply a snapshot from the
 same epoch at or beyond that revision before acting on the new row.
 
+A Client that showed launch choices from the installed plugins passes
+`plugin_revision`, read from `GET /api/plugins/ui-state`. If the Daemon restarted
+or its plugins changed since, it creates nothing and returns `409` with
+`aoe-error-code: plugins_changed`. Refresh the choices and ask again. A request
+without `plugin_revision` is not checked.
+
+The initial launch is held to that accepted setup too. A change before the
+create commits returns the same refusal if rollback is confirmed. If removal
+cannot be confirmed, the Daemon returns `409` `create_outcome_unknown`; check
+whether the Session exists before retrying. After the create commits, a setup
+refusal keeps the Session stopped with its first prompt and a startup error.
+If the agent may already have launched, a later plugin reload does not turn
+that launch into a refusal or authorize another agent.
+Neither queued work nor Daemon recovery can launch a replacement definition. Only an
+admitted Start or Restart approves the current setup; direct messages and
+plugin sends do not. A refused request keeps the saved approval. An agent already
+launched under the accepted setup can finish connecting after a reload; this
+continues that same agent, not a replacement. When an interrupted first start
+finds that the accepted setup has changed before launch, it waits for
+that explicit start instead of launching automatically. Until then, `/ensure`
+on such a Terminal session returns `409` `plugins_changed`; use `/start` or
+`/restart`. If a switch from Structured to Terminal view was already admitted,
+recovery can finish the switch without starting a replacement agent. If it
+proves the original agent is still running, it keeps that agent. Otherwise the
+Session remains stopped with its initial prompt, queued work, and Structured
+history intact.
+
+If the first-start approval journal is unreadable, even Start and Restart
+cannot approve a setup. [Recover the journal](upgrading.md#recover-the-first-start-approval-journal)
+before trying to start a Session again.
+
 An omitted `profile` targets the served profile reported by `GET /api/about`, not
 the machine-default profile. Load project registries and launch defaults for that
 same profile until an explicit profile is selected.

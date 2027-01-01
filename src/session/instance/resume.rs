@@ -55,6 +55,7 @@ pub enum ResumeAttemptPolicy {
 }
 
 pub struct LaunchReservation {
+    pub initial_approval: Option<crate::session::initial_launch::ExactApproval>,
     pub generation: u64,
     pub revival: Option<RevivalTarget>,
     pub title_lock: crate::session::storage::StorageFlock,
@@ -73,9 +74,18 @@ impl RevivalTarget {
 }
 
 pub struct PreparedLaunchReservation {
+    initial_approval: Option<crate::session::initial_launch::ExactApproval>,
     pub generation: u64,
     pub(super) revival: Option<RevivalTarget>,
     retired: Option<Option<PrimeRootPublication>>,
+}
+
+impl PreparedLaunchReservation {
+    pub fn take_initial_approval(
+        &mut self,
+    ) -> Option<crate::session::initial_launch::ExactApproval> {
+        self.initial_approval.take()
+    }
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -266,6 +276,11 @@ impl Instance {
                 discard_sandbox_container: false,
                 conversation_carry: None,
             },
+            matches!(
+                resume_policy,
+                ResumeAttemptPolicy::HonorAutoResumeSetting
+                    | ResumeAttemptPolicy::ExplicitTerminalStart
+            ),
             on_retry,
         )
     }
@@ -291,6 +306,7 @@ impl Instance {
                 discard_sandbox_container,
                 conversation_carry,
             },
+            true,
             || {},
         )
     }
@@ -486,6 +502,7 @@ impl Instance {
                 discard_sandbox_container: false,
                 conversation_carry: None,
             },
+            resume_policy == ResumeAttemptPolicy::ExplicitTerminalStart,
             || {},
         )
     }
@@ -495,12 +512,19 @@ impl Instance {
         size: Option<(u16, u16)>,
         skip_on_launch: bool,
         options: ResumeLaunchOptions,
+        approve_initial_launch: bool,
         on_retry: impl FnOnce(),
     ) -> Result<StartOutcome> {
         let profile = self.effective_profile();
         let storage = crate::session::storage::Storage::new(&profile, self.resolve_file_watch())
             .context("failed to open lifecycle lock storage")?;
-        let outcome = self.orchestrate_resume_launch_in(&storage, size, skip_on_launch, options);
+        let outcome = self.orchestrate_resume_launch_with_approval_in(
+            &storage,
+            size,
+            skip_on_launch,
+            options,
+            approve_initial_launch,
+        );
         if let Some(pending) = outcome
             .as_ref()
             .err()
@@ -561,7 +585,24 @@ impl Instance {
         storage: &dyn crate::session::SessionStore,
         size: Option<(u16, u16)>,
         skip_on_launch: bool,
+        options: ResumeLaunchOptions,
+    ) -> Result<StartOutcome> {
+        self.orchestrate_resume_launch_with_approval_in(
+            storage,
+            size,
+            skip_on_launch,
+            options,
+            false,
+        )
+    }
+
+    fn orchestrate_resume_launch_with_approval_in(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        size: Option<(u16, u16)>,
+        skip_on_launch: bool,
         mut options: ResumeLaunchOptions,
+        approve_initial_launch: bool,
     ) -> Result<StartOutcome> {
         crate::session::validate_instance_id(&self.id)
             .context("refusing to start: AOE_INSTANCE_ID failed validation")?;
@@ -633,11 +674,33 @@ impl Instance {
             self.last_error_evidence = None;
             self.last_error_check = None;
         }
+        let initial_approval = if approve_initial_launch {
+            Some(crate::session::initial_launch::ExactApproval::capture_for(
+                &self.id,
+                self.lifecycle_generation,
+            )?)
+        } else {
+            None
+        };
+        let previous_generation = self.lifecycle_generation;
+        if !approve_initial_launch {
+            crate::session::initial_launch::check(&self.id, previous_generation, None)?;
+        }
         let generation = self.acquire_lifecycle_reservation(
             storage,
             LifecycleOperation::Launch,
             Some(Status::Starting),
         )?;
+        if !approve_initial_launch {
+            if let Err(error) =
+                crate::session::initial_launch::with_resume(&self.id, previous_generation, || {
+                    Ok(((), generation))
+                })
+            {
+                self.fail_reserved_launch(storage, generation, &error, None, None);
+                return Err(error);
+            }
+        }
         let (title_lock, lifecycle_lock) = if promoted_restart && self.is_sandboxed() {
             // Refresh admission without replacing the captured physical restart target.
             drop(lifecycle_lock);
@@ -654,11 +717,17 @@ impl Instance {
                 return Err(error);
             }
         }
+        // Mechanical restarts (including dead-pane promotion and directory moves)
+        // are not consent. Only the Start/Restart entry points pass approval intent.
+        if approve_initial_launch {
+            self.clear_initial_plugins();
+        }
         self.resume_reserved_launch(
             storage,
             size,
             skip_on_launch,
             LaunchReservation {
+                initial_approval,
                 generation,
                 revival,
                 title_lock,
@@ -861,11 +930,16 @@ impl Instance {
         reservation: LaunchReservation,
     ) -> Result<PreparedLaunchReservation> {
         let LaunchReservation {
+            initial_approval,
             generation,
             revival,
             title_lock,
             lifecycle_lock,
         } = reservation;
+        if let Err(error) = self.check_initial_plugins(generation) {
+            self.fail_reserved_launch(storage, generation, &error, None, None);
+            return Err(error);
+        }
         if restart {
             if let Err(error) = self.capture_before_restart_in(storage) {
                 self.fail_reserved_launch(storage, generation, &error, None, None);
@@ -893,6 +967,7 @@ impl Instance {
         drop(lifecycle_lock);
         drop(title_lock);
         Ok(PreparedLaunchReservation {
+            initial_approval,
             generation,
             revival,
             retired,
@@ -1155,6 +1230,7 @@ impl Instance {
         check_admission: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<(StartOutcome, Option<std::sync::Arc<LegacyToolObservation>>)> {
         let PreparedLaunchReservation {
+            initial_approval,
             generation,
             revival,
             retired,
@@ -1231,7 +1307,9 @@ impl Instance {
                 retired,
             )
             .map_err(|error| Box::new(LaunchFailure { error, born: None }))
-            .and_then(|prepared| self.spawn_prepared_launch(size, storage, prepared));
+            .and_then(|prepared| {
+                self.spawn_prepared_launch(size, storage, prepared, initial_approval)
+            });
         let (launch_outcome, probe) = match spawned {
             Ok(spawned) => spawned,
             Err(failure) => {
@@ -2436,6 +2514,204 @@ command = "prime-agent"
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn an_initial_launch_reload_immediately_before_terminal_birth_starts_nothing() {
+        use crate::session::instance::start::test_support::{FinalizeObserver, FinalizePhase};
+
+        crate::tmux::test_helpers::require_tmux!();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let root = tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _env = isolate_resume_environment(root.path());
+        let marker = root.path().join("agent-started");
+        let _agent = install_fake_claude(
+            root.path(),
+            &format!(
+            "#!/bin/sh\ncase \"$1\" in --help|--version) exit 1 ;; esac\ntouch {}\nexec sleep 60\n",
+            crate::session::environment::shell_escape_script_word(&marker.to_string_lossy()),
+        ),
+        );
+        crate::session::config::update_config(|config| {
+            config.systemd.enabled = false;
+            config.session.agent_hooks = false;
+            config.session.smart_rename = false;
+        })
+        .unwrap();
+        let mut instance = Instance::new("initial-terminal-birth", root.path().to_str().unwrap());
+        instance.tool = "claude".into();
+        instance.command = "claude".into();
+        let (identity, plugins) = crate::plugin::registry_snapshot();
+        instance.bind_initial_plugins(plugins);
+        let storage = crate::session::Storage::new_unwatched(&instance.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(instance.clone());
+                Ok(())
+            })
+            .unwrap();
+        let accepted = crate::session::initial_launch::Acceptance {
+            daemon_epoch: "terminal-daemon".into(),
+            registry: identity,
+        };
+        crate::session::initial_launch::record(
+            &instance.id,
+            instance.lifecycle_generation,
+            &accepted,
+        )
+        .unwrap();
+        let pending = crate::session::initial_launch::pending(&instance.id).unwrap();
+        let pending = pending.map(|mut admission| {
+            admission.generation += 1;
+            admission
+        });
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = reached.clone();
+        let _observer = FinalizeObserver::install(instance.id.clone(), move |_, phase| {
+            if matches!(phase, FinalizePhase::BeforeBirth) {
+                assert!(!observed.replace(true), "the refused birth must not retry");
+                crate::plugin::reload_registry();
+            }
+        });
+        let session = instance.tmux_session().unwrap();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+        let result = instance.orchestrate_resume_launch_in(
+            &storage,
+            None,
+            true,
+            ResumeLaunchOptions {
+                resume_policy: ResumeAttemptPolicy::Allow,
+                restart: false,
+                discard_sandbox_container: false,
+                conversation_carry: None,
+            },
+        );
+        let error = result.unwrap_err();
+        assert!(
+            reached.get(),
+            "terminal setup must reach the native spawn callback"
+        );
+        assert!(
+            error.is::<crate::session::initial_launch::Refused>(),
+            "{error:#}"
+        );
+        assert!(
+            !session.exists(),
+            "the accepted native command was never dispatched"
+        );
+        assert!(!marker.exists());
+        assert_eq!(
+            crate::session::initial_launch::pending(&instance.id).unwrap(),
+            pending
+        );
+        let stored = storage.load().unwrap().remove(0);
+        assert_eq!(stored.status, Status::Stopped);
+        assert!(stored.lifecycle_reservation.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn a_proven_terminal_birth_survives_failed_first_start_approval_cleanup() {
+        use crate::session::instance::start::test_support::{FinalizeObserver, FinalizePhase};
+        use std::os::unix::fs::PermissionsExt;
+
+        crate::tmux::test_helpers::require_tmux!();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let root = tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _env = isolate_resume_environment(root.path());
+        let _agent = install_fake_claude(
+            root.path(),
+            "#!/bin/sh\ncase \"$1\" in --help|--version) exit 1 ;; esac\nexec sleep 60\n",
+        );
+        crate::session::config::update_config(|config| {
+            config.systemd.enabled = false;
+            config.session.agent_hooks = false;
+            config.session.smart_rename = false;
+        })
+        .unwrap();
+        let mut instance = Instance::new("initial-terminal-cleanup", root.path().to_str().unwrap());
+        instance.tool = "claude".into();
+        instance.command = "claude".into();
+        let (identity, plugins) = crate::plugin::registry_snapshot();
+        instance.bind_initial_plugins(plugins);
+        let storage = crate::session::Storage::new_unwatched(&instance.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(instance.clone());
+                Ok(())
+            })
+            .unwrap();
+        let generation = instance.lifecycle_generation + 1;
+        crate::session::initial_launch::record(
+            &instance.id,
+            instance.lifecycle_generation,
+            &crate::session::initial_launch::Acceptance {
+                daemon_epoch: "terminal-daemon".into(),
+                registry: identity,
+            },
+        )
+        .unwrap();
+        let pending = crate::session::initial_launch::pending(&instance.id).unwrap();
+        let pending = pending.map(|mut admission| {
+            admission.generation += 1;
+            admission
+        });
+        let journal = crate::session::get_app_dir()
+            .unwrap()
+            .join("initial-launch-admissions.json");
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = reached.clone();
+        let _observer = FinalizeObserver::install(instance.id.clone(), move |_, phase| {
+            if matches!(phase, FinalizePhase::Before) {
+                assert!(!observed.replace(true), "only one accepted physical birth");
+                std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o400)).unwrap();
+            }
+        });
+        let session = instance.tmux_session().unwrap();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
+        let outcome = instance
+            .orchestrate_resume_launch_in(
+                &storage,
+                None,
+                true,
+                ResumeLaunchOptions {
+                    resume_policy: ResumeAttemptPolicy::Allow,
+                    restart: false,
+                    discard_sandbox_container: false,
+                    conversation_carry: None,
+                },
+            )
+            .expect("cleanup failure must not report a live accepted agent as unstarted");
+        assert!(
+            reached.get(),
+            "the physical receipt preceded failed cleanup"
+        );
+        assert!(matches!(outcome, StartOutcome::Fresh));
+        assert!(session.exists());
+        assert!(!session.is_pane_dead());
+        assert_eq!(
+            crate::session::initial_launch::pending(&instance.id).unwrap(),
+            pending
+        );
+        let stored = storage.load().unwrap().remove(0);
+        assert_ne!(stored.status, Status::Stopped);
+        assert_ne!(stored.status, Status::Error);
+        assert!(stored.lifecycle_reservation.is_none());
+        crate::plugin::reload_registry();
+        assert!(
+            crate::session::initial_launch::check(&instance.id, generation, None)
+                .unwrap_err()
+                .is::<crate::session::initial_launch::Refused>()
+        );
+        assert!(
+            session.exists(),
+            "a retained future-birth gate does not stop accepted A"
+        );
+    }
+
     fn isolate_resume_environment(
         root: &std::path::Path,
     ) -> crate::session::test_support::EnvGuard {
@@ -2445,6 +2721,7 @@ command = "prime-agent"
             ("CLAUDE_CONFIG_DIR", root.join(".claude")),
         ];
         let guard = crate::session::test_support::EnvGuard::set(&roots);
+        crate::session::test_support::initialize_first_start_approvals();
         crate::session::config::update_app_state(|state| {
             state.has_acknowledged_agent_hooks = true;
         })
@@ -4065,6 +4342,7 @@ command = "prime-agent"
         seed_disk_for_sidecar_test(profile, &inst);
         let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
         let reservation = LaunchReservation {
+            initial_approval: None,
             generation: inst.lifecycle_generation,
             title_lock: crate::session::acquire_session_title_lock(&inst.id).unwrap(),
             lifecycle_lock: storage.acquire_instance_lifecycle_lock(&inst.id).unwrap(),

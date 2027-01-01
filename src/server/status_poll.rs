@@ -326,6 +326,7 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
                 Some(&command),
                 CredentialFold::SeedOnly,
                 auto_propagate,
+                row.launch_plugins(),
             );
             Ok(())
         })

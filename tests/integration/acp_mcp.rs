@@ -23,6 +23,7 @@ fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnC
     let shim = shim_path();
     SpawnConfig {
         launch_lease: None,
+        initial_acceptance: None,
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         wrapper_substitution: None,

@@ -233,6 +233,7 @@ pub(super) fn move_restored_shell_aside(
     state: &AppState,
     pane: &crate::daemon::LegacyToolObservation,
     resume_policy: crate::session::ResumeAttemptPolicy,
+    initial_approval: Option<&crate::session::initial_launch::ExactApproval>,
 ) -> anyhow::Result<bool> {
     if row.is_structured()
         || row.is_sandboxed()
@@ -258,10 +259,31 @@ pub(super) fn move_restored_shell_aside(
     // Leave the shell in place if the launch this makes room for would be refused.
     crate::session::config::enforce_sandbox(row.is_sandboxed())?;
     row.check_resume_attempt(resume_policy)?;
-    shell
-        .move_aside(&name, &shell.destination())
-        .map_err(|_| RestoredShellCollision)?;
-    Ok(true)
+    let move_aside = || -> anyhow::Result<bool> {
+        shell
+            .move_aside(&name, &shell.destination())
+            .map_err(|_| RestoredShellCollision)?;
+        Ok(true)
+    };
+    if let Some(approval) = initial_approval {
+        // Compare the request's observation without consuming it. Only guarded
+        // dispatch may consume the same approval, after hooks and launch checks.
+        approval
+            .try_with_birth(&row.id, |_| move_aside())?
+            .ok_or_else(|| {
+                crate::session::LifecycleReservationError::Busy(
+                    crate::session::LifecycleOperation::Launch,
+                )
+                .into()
+            })
+    } else {
+        crate::session::initial_launch::check(
+            &row.id,
+            row.lifecycle_generation,
+            Some(state.runtime.epoch()),
+        )?;
+        move_aside()
+    }
 }
 
 pub async fn ensure_session(

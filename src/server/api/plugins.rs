@@ -696,6 +696,21 @@ pub async fn plugin_commands(State(state): State<std::sync::Arc<AppState>>) -> R
     Json(json!({ "commands": commands })).into_response()
 }
 
+/// The plugin registry of this Daemon boot, which a restart or a reload replaces.
+#[cfg(test)]
+pub(crate) fn plugin_revision(state: &AppState) -> String {
+    format_plugin_revision(state, plugin::registry_identity().revision)
+}
+
+fn format_plugin_revision(state: &AppState, revision: u64) -> String {
+    format!("{}:{revision}", state.runtime.epoch())
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static BEFORE_PLUGIN_UI_STATE_RESPONSE: fn();
+}
+
 /// `GET /api/plugins/ui-state`: the plugin host's aggregated UI-state snapshot
 /// Includes worker slots, notifications, and active plugin pages.
 pub async fn plugin_ui_state(
@@ -706,7 +721,7 @@ pub async fn plugin_ui_state(
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    let registry = plugin::registry();
+    let (registry_identity, registry) = plugin::registry_snapshot();
     // Clients poll this route, so read the config only for a page that depends on a setting.
     let enabled = || registry.all().iter().filter(|p| p.enabled);
     let config = if enabled().any(|p| p.has_conditional_page()) {
@@ -746,12 +761,19 @@ pub async fn plugin_ui_state(
         }),
         None => empty(),
     };
+    #[cfg(test)]
+    {
+        _ = BEFORE_PLUGIN_UI_STATE_RESPONSE.try_with(|reload| reload());
+    }
+
     body["pages"] = json!(pages);
     body["terminal_pages"] = json!(terminal_pages);
-    body["registry_revision"] = json!(plugin::registry_revision());
+    // A Client can approve only the registry used to build this response.
+    body["registry_revision"] = json!(registry_identity.revision);
+    body["plugin_revision"] = json!(format_plugin_revision(&state, registry_identity.revision));
     body["config_revision"] = json!(crate::session::config::config_revision());
-    mark_lazy_panes(&mut body);
-    annotate_entry_plugin_names(&mut body);
+    mark_lazy_panes(&mut body, &registry);
+    annotate_entry_plugin_names(&mut body, &registry);
     // The snapshot is ordered, so equal state serializes to equal bytes. `no-cache` makes the browser revalidate
     // and reuse its stored body on a 304.
     let bytes = serde_json::to_vec(&body).unwrap_or_default();
@@ -806,7 +828,7 @@ async fn with_stopped_pages(
 }
 
 /// Tells the dashboard which pane entries are stubs whose content it fetches on open.
-fn mark_lazy_panes(body: &mut serde_json::Value) {
+fn mark_lazy_panes(body: &mut serde_json::Value, registry: &plugin::PluginRegistry) {
     let Some(entries) = body["entries"].as_array_mut() else {
         return;
     };
@@ -816,7 +838,7 @@ fn mark_lazy_panes(body: &mut serde_json::Value) {
                 .as_str()
                 .zip(entry["id"].as_str())
                 .is_some_and(|(plugin_id, id)| {
-                    plugin::registry()
+                    registry
                         .get(plugin_id)
                         .is_some_and(|p| p.manifest.pane_lazy(id))
                 });
@@ -827,11 +849,10 @@ fn mark_lazy_panes(body: &mut serde_json::Value) {
 }
 
 /// Adds each entry's plugin display name and whether its row links may open.
-fn annotate_entry_plugin_names(body: &mut serde_json::Value) {
+fn annotate_entry_plugin_names(body: &mut serde_json::Value, registry: &plugin::PluginRegistry) {
     let Some(entries) = body["entries"].as_array_mut() else {
         return;
     };
-    let registry = plugin::registry();
     for entry in entries {
         let id = entry["plugin_id"].as_str().unwrap_or_default();
         let plugin = registry.get(id);
@@ -2816,6 +2837,74 @@ mod tests {
         host.shutdown().await;
         assert!(new.is_some());
         assert_ne!(new, old);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn plugin_ui_state_late_reload_keeps_create_token_bound_to_shown_plugins() {
+        let _reload = plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sent = tempfile::NamedTempFile::new().unwrap();
+        install_notes(sent.path(), "[\"bin/view\"]");
+        plugin::reload_registry();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let read_ui = || plugin_ui_state(State(state.clone()), None, Default::default());
+        let shown_revision = plugin::registry_revision();
+        let shown_token = plugin_revision(&state);
+
+        let response = BEFORE_PLUGIN_UI_STATE_RESPONSE
+            .scope(
+                || {
+                    update_config(|config| {
+                        config.plugins.get_mut("acme.notes").unwrap().enabled = false;
+                    })
+                    .unwrap();
+                    plugin::reload_registry();
+                },
+                read_ui(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let shown: serde_json::Value = decode(response).await;
+        let has_notes = |body: &serde_json::Value| {
+            body["pages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|page| page["plugin_id"] == "acme.notes")
+        };
+        assert!(has_notes(&shown));
+        assert_eq!(shown["registry_revision"], shown_revision);
+        assert_eq!(shown["plugin_revision"], shown_token);
+
+        let current: serde_json::Value = decode(read_ui().await).await;
+        assert!(!has_notes(&current));
+        assert_eq!(current["plugin_revision"], plugin_revision(&state));
+        assert_ne!(shown["plugin_revision"], current["plugin_revision"]);
+
+        let create = Box::pin(super::super::create_session(
+            State(state.clone()),
+            Query(super::super::sessions::CreateSessionQuery { wait: None }),
+            None,
+            None,
+            None,
+            Default::default(),
+            Ok(Json(
+                serde_json::from_value(json!({
+                    "path": "", "tool": "zzunknown", "scratch": true,
+                    "plugin_revision": shown["plugin_revision"],
+                }))
+                .unwrap(),
+            )),
+        ))
+        .await
+        .into_response();
+        assert_eq!(create.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            create.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "plugins_changed"
+        );
     }
 
     #[cfg(unix)]

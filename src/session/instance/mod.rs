@@ -690,8 +690,22 @@ pub struct LaunchDeclaration {
     pub command: String,
 }
 
+#[derive(Clone)]
+struct InitialPlugins(std::sync::Arc<crate::plugin::PluginRegistry>);
+
+impl std::fmt::Debug for InitialPlugins {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InitialPlugins")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
+    /// Registry accepted for an initial create, retained only until its first launch settles.
+    #[serde(skip)]
+    launch_plugins: Option<InitialPlugins>,
     pub id: String,
     pub title: String,
     /// Exact terminal launch units retained until physical retirement; None is unresolved legacy authority.
@@ -1437,6 +1451,36 @@ impl aoe_daemon_client::SessionRef for Instance {
 }
 
 impl Instance {
+    /// Bind preparation and launch to the registry accepted by this initial create.
+    pub fn bind_initial_plugins(&mut self, plugins: std::sync::Arc<crate::plugin::PluginRegistry>) {
+        self.launch_plugins = Some(InitialPlugins(plugins));
+    }
+
+    /// Ordinary launches resolve current plugins; an initial create keeps its accepted snapshot.
+    pub fn launch_plugins(&self) -> std::sync::Arc<crate::plugin::PluginRegistry> {
+        self.launch_plugins
+            .as_ref()
+            .map(|plugins| plugins.0.clone())
+            .unwrap_or_else(crate::plugin::registry)
+    }
+
+    pub fn has_initial_plugins(&self) -> bool {
+        self.launch_plugins.is_some()
+    }
+
+    /// Fails a bound initial create early. Physical birth is the gate for every launch.
+    pub(crate) fn check_initial_plugins(&self, generation: u64) -> anyhow::Result<()> {
+        if self.has_initial_plugins() {
+            crate::session::initial_launch::check(&self.id, generation, None)?;
+        }
+        Ok(())
+    }
+
+    /// Finish initial-create binding before a later explicit start or restart.
+    pub fn clear_initial_plugins(&mut self) {
+        self.launch_plugins = None;
+    }
+
     pub fn record_failed_purge(&mut self, forced: bool) {
         self.failed_purge = self.trashed_at.zip(self.trash_lifecycle_id.as_ref()).map(
             |(trashed_at, trash_lifecycle_id)| FailedPurge {

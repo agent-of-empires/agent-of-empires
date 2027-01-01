@@ -681,6 +681,14 @@ pub struct SessionService {
     creation_commit_barrier: std::sync::Mutex<
         Option<tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<()>)>>,
     >,
+    #[cfg(test)]
+    initial_launch_barrier: std::sync::Mutex<
+        Option<tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<()>)>>,
+    >,
+    #[cfg(test)]
+    creation_provision_barrier: std::sync::Mutex<
+        Option<tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<()>)>>,
+    >,
 }
 
 /// Who is asking the session service to act. Constructed only by the
@@ -1015,6 +1023,10 @@ impl SessionService {
             install_barrier: std::sync::Mutex::new(None),
             #[cfg(test)]
             creation_commit_barrier: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            initial_launch_barrier: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            creation_provision_barrier: std::sync::Mutex::new(None),
             #[cfg(test)]
             native_prompt_send_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -3140,12 +3152,36 @@ impl SessionService {
         };
         let text = turn.text.clone();
         let probe = instance.clone();
-        let ready =
-            tokio::task::spawn_blocking(move || wait_for_terminal_agent(&probe, ready_budget))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result);
+        let ready = tokio::task::spawn_blocking(move || {
+            // Approval can refuse a birth, not input to an already-running agent.
+            if let Err(refusal) =
+                crate::session::initial_launch::check(&probe.id, probe.lifecycle_generation, None)
+            {
+                if crate::server::api::sessions::ready_agent_pane_for_automatic_input(&probe)?
+                    .is_none()
+                {
+                    return Err(refusal);
+                }
+            }
+            wait_for_terminal_agent(&probe, ready_budget)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
         if let Err(error) = ready {
+            if crate::server::session_spawn::initial_launch_refusal(&error).is_some() {
+                if let Ok(state) = self.native_state() {
+                    crate::server::session_spawn::refuse_initial_launch(
+                        &state,
+                        id,
+                        &instance.source_profile,
+                        instance.lifecycle_generation,
+                        error,
+                    )
+                    .await;
+                }
+                return false;
+            }
             return match self.undelivered_terminal_turn(id).await {
                 Some((current, current_turn))
                     if same_terminal_turn(&current, &current_turn.text, &instance, &text) =>
@@ -3224,8 +3260,19 @@ impl SessionService {
                     return Ok(false);
                 }
             }
-            let pane = crate::server::api::sessions::ready_agent_pane_for_automatic_input(&target)?
-                .ok_or_else(|| anyhow::anyhow!("the agent is no longer running"))?;
+            let pane = match crate::server::api::sessions::ready_agent_pane_for_automatic_input(
+                &target,
+            )? {
+                Some(pane) => pane,
+                None => {
+                    crate::session::initial_launch::check(
+                        &target.id,
+                        target.lifecycle_generation,
+                        None,
+                    )?;
+                    anyhow::bail!("the agent is no longer running");
+                }
+            };
             // The waits ran before these guards; what is on screen now decides.
             // Check, capture and type address the pane the process check saw.
             let tmux = target.tmux_session()?;
@@ -3261,7 +3308,23 @@ impl SessionService {
                         inst.abandon_first_turn_handoff(&turn_key);
                     }
                 }
-                self.report_undelivered_turn(&current, &text, &error).await;
+                if crate::server::session_spawn::initial_launch_refusal(&error).is_some() {
+                    drop(_guard);
+                    drop(_submission);
+                    drop(_namespace);
+                    if let Ok(state) = self.native_state() {
+                        crate::server::session_spawn::refuse_initial_launch(
+                            &state,
+                            id,
+                            &current.source_profile,
+                            current.lifecycle_generation,
+                            error,
+                        )
+                        .await;
+                    }
+                } else {
+                    self.report_undelivered_turn(&current, &text, &error).await;
+                }
             }
         }
         false
@@ -6150,6 +6213,64 @@ impl SessionService {
     }
 
     #[cfg(test)]
+    pub(crate) fn arm_creation_provision(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<(String, tokio::sync::oneshot::Sender<()>)> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self
+            .creation_provision_barrier
+            .lock()
+            .expect("creation provision barrier poisoned") = Some(tx);
+        rx
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_creation_provision(&self, id: &str) {
+        let sender = self
+            .creation_provision_barrier
+            .lock()
+            .expect("creation provision barrier poisoned")
+            .take();
+        if let Some(sender) = sender {
+            let (ack, released) = tokio::sync::oneshot::channel();
+            if sender.send((id.to_owned(), ack)).is_ok() {
+                released
+                    .blocking_recv()
+                    .expect("creation provision barrier released");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_initial_launch(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<(String, tokio::sync::oneshot::Sender<()>)> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self
+            .initial_launch_barrier
+            .lock()
+            .expect("initial launch barrier poisoned") = Some(tx);
+        rx
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_initial_launch(&self, id: &str) {
+        let sender = self
+            .initial_launch_barrier
+            .lock()
+            .expect("initial launch barrier poisoned")
+            .take();
+        if let Some(sender) = sender {
+            let (ack, released) = tokio::sync::oneshot::channel();
+            if sender.send((id.to_owned(), ack)).is_ok() {
+                released
+                    .blocking_recv()
+                    .expect("initial launch barrier released");
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn arm_creation_commit(
         &self,
     ) -> tokio::sync::mpsc::UnboundedReceiver<(String, tokio::sync::oneshot::Sender<()>)> {
@@ -6708,7 +6829,10 @@ impl CreationGuard {
         }
     }
 
-    pub(super) fn commit(&self) -> Result<(), CreationCancelled> {
+    pub(super) fn commit(
+        &self,
+        acceptance: Option<&crate::session::initial_launch::Acceptance>,
+    ) -> anyhow::Result<()> {
         #[cfg(test)]
         if let Some(tx) = self
             .service
@@ -6724,13 +6848,19 @@ impl CreationGuard {
                     .expect("creation commit barrier released");
             }
         }
-        let mut entry = self.entry.lock().expect("creation entry poisoned");
-        match entry.lifecycle {
-            CreationLifecycle::Cancelled => Err(CreationCancelled),
-            CreationLifecycle::Running | CreationLifecycle::Committed => {
-                entry.lifecycle = CreationLifecycle::Committed;
-                Ok(())
+        let commit = || {
+            let mut entry = self.entry.lock().expect("creation entry poisoned");
+            match entry.lifecycle {
+                CreationLifecycle::Cancelled => Err(CreationCancelled.into()),
+                CreationLifecycle::Running | CreationLifecycle::Committed => {
+                    entry.lifecycle = CreationLifecycle::Committed;
+                    Ok(())
+                }
             }
+        };
+        match acceptance {
+            Some(acceptance) => acceptance.with_birth(commit),
+            None => commit(),
         }
     }
 
@@ -7424,6 +7554,7 @@ mod tests {
 
     fn test_spec() -> StructuredSessionSpec {
         StructuredSessionSpec {
+            accepted_plugins: None,
             title: Some("nightly".to_string()),
             title_typed: false,
             size: None,
@@ -10282,12 +10413,19 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
             vec![inst.clone()],
         );
         let profile = inst.source_profile.clone();
-        let pane = start_terminal_pane(&inst, READY_AGENT_SCRIPT, false);
-        let service = crate::server::test_support::build_test_app_state(vec![inst])
-            .session_service
-            .clone();
-
+        let generation = inst.lifecycle_generation;
         let budget = std::time::Duration::from_secs(10);
+        let pane = start_terminal_pane(&inst, READY_AGENT_SCRIPT, false);
+        wait_for_terminal_agent(&inst, budget).unwrap();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        let service = state.session_service.clone();
+        let _registry = crate::plugin::ReloadRegistryOnDrop;
+        let accepted = crate::session::initial_launch::Acceptance::capture(state.runtime.epoch());
+        crate::session::initial_launch::record("sess-term-ready", generation, &accepted).unwrap();
+        crate::plugin::reload_registry();
+        assert!(
+            crate::session::initial_launch::check("sess-term-ready", generation, None).is_err()
+        );
         tokio::join!(
             service.drain_terminal_initial_turn_within("sess-term-ready", budget),
             service.drain_terminal_initial_turn_within("sess-term-ready", budget),
@@ -10302,11 +10440,19 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
             pane_text(&pane)
         );
         assert!(pending_turn(&service, "sess-term-ready").await.is_none());
+        assert_ne!(
+            service.instances.read().await[0].status,
+            crate::session::Status::Stopped
+        );
         let on_disk = crate::session::Storage::new_unwatched(&profile)
             .unwrap()
             .load()
             .unwrap();
         assert!(on_disk[0].pending_initial_turn.is_none());
+        assert_ne!(on_disk[0].status, crate::session::Status::Stopped);
+        assert!(crate::session::initial_launch::pending("sess-term-ready")
+            .unwrap()
+            .is_some());
     }
 
     /// Stable output is not readiness: a bare shell or a dead pane is never

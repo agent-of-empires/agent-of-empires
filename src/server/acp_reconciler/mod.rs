@@ -8,7 +8,7 @@ mod resume;
 #[cfg(test)]
 pub(crate) use resume::seed_in_flight_status;
 #[cfg(test)]
-mod test_fixtures;
+pub(super) mod test_fixtures;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1538,10 +1538,14 @@ mod tests {
         };
         let stop_deferred = !matches!(outcome, ConstructorOutcome::Resume);
         let _home = crate::session::test_support::isolate_app_dir();
+        // The real CLI runner must see a migrated app before the fixture opens the journal.
+        crate::migrations::run_migrations()
+            .expect("migrate isolated app before spawning the CLI runner");
         crate::session::config::update_app_state(|state| state.has_acknowledged_agent_hooks = true)
             .expect("acknowledge fixture hooks");
         let project = tempfile::tempdir().unwrap();
         let spec = crate::server::session_spawn::StructuredSessionSpec {
+            accepted_plugins: None,
             session_id: None,
             suggestion: None,
             title: Some("owned-constructor-registry-deferral".into()),

@@ -191,6 +191,7 @@ async fn deferred_installation_reuses_the_exact_running_original_after_its_deadl
                             Err(error) if error.is_registry_busy() => {
                                 assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
                                 assert!(lease.retirement().has_deferred());
+                                assert!(supervisor.process_control.is_alive(owner));
                                 tokio::task::yield_now().await;
                             }
                             result => break result,
@@ -223,6 +224,751 @@ async fn deferred_installation_reuses_the_exact_running_original_after_its_deadl
                 eprintln!("deferred installation {mode} assertions completed before cleanup: {id}");
             })).await;
     }
+}
+
+// Bind immediately before the controlled physical dispatch, then contend on the
+// real registry so the retained payload is Registration rather than Installation.
+async fn deferred_original_registration_case(mode: &'static str) {
+    managed::with_managed(|scope| Box::pin(async move {
+        use crate::session::initial_launch;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let directory = scope.tempdir();
+        let (config, peer) = scope.native_peer(directory.path().into(), "gemini", "gemini", move |request| {
+            if mode == "handshake" && request["method"] == "initialize" {
+                return Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":"initialization failed"}}));
+            }
+            if mode == "tolerated-handshake" && request["method"] == "session/new" {
+                return Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":"session establishment failed"}}));
+            }
+            let result = match request["method"].as_str()? {
+                "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{}}),
+                "session/new" => serde_json::json!({"sessionId":"deferred-bound-original"}),
+                "session/prompt" => panic!("retained setup must not deliver a prompt"),
+                _ => return None,
+            };
+            Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+        });
+        let mut interrupted_options = None;
+        let interrupted = if mode == "interrupted" {
+            let (gate, release, observed) = scope.gate();
+            interrupted_options = Some(crate::acp::acp_client::SdkTestOptions {
+                initialize_response_application: Some(gate),
+                ..Default::default()
+            });
+            Some((observed, release))
+        } else { None };
+        let (born, birth) = tokio::sync::oneshot::channel();
+        let (release_birth, released_birth) = tokio::sync::oneshot::channel();
+        let release_birth = scope.hold_release(release_birth);
+        assert!(crate::acp::acp_client::OWNED_BIRTH_GATE.lock().unwrap().replace((born, released_birth)).is_none());
+        let (registered, registration) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let release = scope.hold_release(release);
+        assert!(crate::acp::acp_client::OWNED_REGISTRATION_GATE.lock().unwrap().replace((registered, released)).is_none());
+        let (id, frames) = scope.create_observed(config, mode).await;
+        let lease = tokio::time::timeout(Duration::from_secs(10), birth).await.unwrap().unwrap();
+        let admission = lease.admission().unwrap();
+        assert_eq!(lease.session_id(), id);
+        initial_launch::record(&id, admission.generation, &initial_launch::Acceptance::capture("deferred-original")).unwrap();
+        let expected = initial_launch::pending(&id).unwrap();
+        release_birth.release();
+        let owner = tokio::time::timeout(Duration::from_secs(10), registration).await.unwrap().unwrap();
+        assert!(owner.birth_fingerprint.is_some());
+        let record = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match worker_registry::load_strict(&id) {
+                    Ok(Some(record)) if owner.owns_record(&record) => break record,
+                    Ok(_) => {}
+                    Err(error) if error.is::<worker_registry::RegistryBusy>() => {}
+                    Err(error) => panic!("original registration observation failed: {error:#}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let registry = worker_registry::acquire_registry_lock(&id).unwrap();
+        if mode == "reload-before-deferral" {
+            // The original was admitted and born, but its first Registration
+            // deferral has not returned through fallback or spawn error handling.
+            crate::plugin::reload_registry();
+            assert_ne!(initial_launch::Acceptance::capture("reloaded").registry, expected.as_ref().unwrap().acceptance.registry);
+        }
+        release.release();
+        tokio::time::timeout(Duration::from_secs(20), scope.state.session_service.work.drain()).await.unwrap();
+        let supervisor = scope.state.acp_supervisor.clone();
+        assert_eq!(supervisor.test_deferred_registration(&id), Some(false));
+        assert_eq!(initial_launch::pending(&id).unwrap(), expected);
+        assert!(peer.requests().is_empty(), "the original connection has not initialized");
+        let contended = supervisor.resume_deferred(&id).await;
+        assert!(matches!(&contended, Err(error) if error.is_registry_busy()),
+            "the exact retained original must defer on registry contention: {contended:?}");
+        assert_eq!(supervisor.current_lease(&id), Some(lease.clone()));
+        drop(registry);
+        if mode != "reload-before-deferral" {
+            crate::plugin::reload_registry();
+        }
+        assert_ne!(initial_launch::Acceptance::capture("reloaded").registry, expected.as_ref().unwrap().acceptance.registry);
+        let original_row = admission.store.storage().load().unwrap().into_iter().find(|row| row.id == id).unwrap();
+        if !matches!(mode, "resume" | "reload-before-deferral") {
+            scope.prepare_observed_original_retirement(&lease).await;
+        }
+        let mut injected_generation = None;
+        match mode {
+            "generation" | "producer" | "archive" | "trash" => {
+                admission.store.storage().update(|rows, _| {
+                    let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                    match mode {
+                        "generation" => {
+                            row.lifecycle_generation += 1;
+                            row.rebase_acp_generation(admission.store.storage())?;
+                            injected_generation = Some((row.lifecycle_generation, row.acp_establishment.clone()));
+                        }
+                        "archive" => row.archived_at = Some(crate::time::Timestamp::now()),
+                        "trash" => row.trashed_at = Some(crate::time::Timestamp::now()),
+                        "producer" => {
+                            let Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. }) = &mut row.acp_establishment else { panic!("original Pending attempt"); };
+                            attempt.producer = Some(uuid::Uuid::new_v4());
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                }).unwrap();
+            }
+            "record" | "fingerprint" => {
+                let mut successor = record.clone();
+                if mode == "record" { successor.generation += 1; }
+                else { successor.runner_identity = None; }
+                worker_registry::save(&successor).unwrap();
+            }
+            "approval" => {
+                initial_launch::complete(&id, admission.generation).unwrap();
+                initial_launch::record(&id, admission.generation, &initial_launch::Acceptance::capture("different-approval")).unwrap();
+            }
+            "original-fingerprint" => supervisor.test_forget_deferred_birth_fingerprint(&id),
+            "stop" => { worker_registry::request_stop(&record).unwrap(); }
+            "cancel" => lease.cancellation().cancel(),
+            _ => {}
+        }
+        let retained = initial_launch::pending(&id).unwrap();
+        if !matches!(mode, "resume" | "reload-before-deferral") {
+            let resumed = match interrupted_options.take() {
+                Some(options) => AcpClient::with_sdk_test_options(options, supervisor.resume_deferred(&id)).await,
+                None => supervisor.resume_deferred(&id).await,
+            };
+            assert!(resumed.is_err(), "{mode}: {resumed:?}");
+            assert_eq!(initial_launch::pending(&id).unwrap(), retained, "{mode}");
+            if let Some((interrupted, release)) = interrupted {
+                tokio::time::timeout(Duration::from_secs(5), interrupted).await.unwrap().unwrap();
+                assert_eq!(supervisor.test_deferred_registration(&id), Some(false));
+                assert_eq!(peer.requests(), ["initialize"], "an interrupted handshake cannot issue New");
+                lease.cancellation().cancel();
+                release.release();
+            }
+            if mode == "handshake" {
+                assert_eq!(supervisor.test_deferred_registration(&id), None,
+                    "owned Native initialization failure retires the original Registration");
+                assert!(!supervisor.process_control.is_alive(owner),
+                    "the failed initializing original has been physically retired");
+            }
+            if mode == "tolerated-handshake" {
+                assert_eq!(supervisor.test_deferred_registration(&id), Some(false),
+                    "a tolerated establishment failure is not successful Registration");
+                assert_eq!(supervisor.current_lease(&id), Some(lease.clone()));
+                assert!(supervisor.resume_deferred(&id).await.is_err(),
+                    "retrying a completed failed handshake cannot issue it again");
+                assert_eq!(supervisor.test_deferred_registration(&id), None,
+                    "the second refusal retires terminal Registration rather than pinning it");
+                assert_eq!(initial_launch::pending(&id).unwrap(), retained,
+                    "terminal retirement cannot consume the original approval");
+                assert_eq!(peer.requests(), ["initialize", "session/new"]);
+            }
+            assert!(!peer.requests().iter().any(|method| method == "session/prompt"));
+            assert!(peer.requests().iter().filter(|method| method.as_str() == "initialize").count() <= 1);
+            assert!(peer.requests().iter().filter(|method| method.as_str() == "session/new").count() <= 1);
+            // Undo only the deliberately injected fixture fields. Preserve any
+            // retirement, publication or registry deletion performed by the actor.
+            if matches!(mode, "generation" | "producer" | "archive" | "trash") {
+                admission.store.storage().update(|rows, _| {
+                    let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                    match mode {
+                        "generation" => {
+                            let (generation, authority) = injected_generation.as_ref().expect("captured synthetic rebase");
+                            if row.lifecycle_generation == *generation && &row.acp_establishment == authority {
+                                let (
+                                    Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. }),
+                                    Some(crate::acp::establishment::AcpEstablishment::Pending { attempt: original, .. }),
+                                ) = (&mut row.acp_establishment, &original_row.acp_establishment) else {
+                                    panic!("the exact injected Pending authority remains unchanged");
+                                };
+                                attempt.generation = original.generation;
+                                attempt.context = original.context;
+                                row.lifecycle_generation = original_row.lifecycle_generation;
+                            }
+                        }
+                        "archive" => row.archived_at = original_row.archived_at,
+                        "trash" => row.trashed_at = original_row.trashed_at,
+                        "producer" => {
+                            if let (
+                                Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. }),
+                                Some(crate::acp::establishment::AcpEstablishment::Pending { attempt: original, .. }),
+                            ) = (&mut row.acp_establishment, &original_row.acp_establishment) {
+                                if attempt.id == original.id { attempt.producer = original.producer; }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                }).unwrap();
+            }
+            if matches!(mode, "record" | "fingerprint") {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        match worker_registry::load_strict(&id) {
+                            Ok(Some(mut current)) => {
+                                if current.pid == record.pid {
+                                    if mode == "record" && current.generation == record.generation + 1 {
+                                        current.generation = record.generation;
+                                        worker_registry::save(&current).unwrap();
+                                    } else if mode == "fingerprint" && current.runner_identity.is_none() {
+                                        current.runner_identity.clone_from(&record.runner_identity);
+                                        worker_registry::save(&current).unwrap();
+                                    }
+                                }
+                                break;
+                            }
+                            Ok(None) => break,
+                            Err(error) if error.is::<worker_registry::RegistryBusy>() => tokio::task::yield_now().await,
+                            Err(error) => panic!("restore injected registration fields: {error:#}"),
+                        }
+                    }
+                }).await.unwrap();
+            }
+            assert_eq!(supervisor.current_lease(&id), Some(lease.clone()),
+                "the native controller still owns this original's retirement ACK: {mode}");
+            if mode == "stop" {
+                // The raw marker exercises refusal before a public Stop driver
+                // exists. Complete that same original's cancellation/teardown;
+                // keep its marker and leave the native ACK to the prepared owner.
+                lease.cancellation().cancel();
+                supervisor.reap_failed_launch(&lease).await;
+            }
+            eprintln!("deferred Registration negative {mode}: settling its exact prepared retirement");
+            scope.retire_observed_original(&lease).await;
+            eprintln!("deferred Registration negative {mode}: original physical and native retirement settled");
+            return;
+        }
+        let (installed, installation) = tokio::sync::oneshot::channel();
+        let (release_install, released_install) = tokio::sync::oneshot::channel();
+        let release_install = scope.hold_release(release_install);
+        assert!(crate::acp::supervisor::launch::OWNED_INSTALL_GATE.lock().unwrap().replace((installed, released_install)).is_none());
+        let retry = tokio::spawn({
+            let supervisor = supervisor.clone();
+            let id = id.clone();
+            async move { supervisor.resume_deferred(&id).await }
+        });
+        let original = tokio::time::timeout(Duration::from_secs(10), installation).await.unwrap().unwrap();
+        assert_eq!(original.connected_runner(), Some(owner));
+        assert!(initial_launch::pending(&id).unwrap().is_none());
+        let workers = supervisor.workers.lock().await;
+        crate::plugin::reload_registry();
+        release_install.release();
+        assert!(matches!(retry.await.unwrap(), Err(SupervisorError::RegistryBusy)));
+        drop(workers);
+        assert!(supervisor.resume_deferred(&id).await.unwrap());
+        let managed = scope.observe_external_resume(id.clone(), frames).await;
+        supervisor.test_assert_installed_client(&id, &original).await;
+        managed.ready().await;
+        assert_eq!(supervisor.running_lease(&id), Some(lease));
+        assert_eq!(original.connected_runner(), Some(owner));
+        assert_eq!(peer.requests(), ["initialize", "session/new"]);
+        assert!(initial_launch::pending(&id).unwrap().is_none());
+        assert!(!supervisor.resume_deferred(&id).await.unwrap());
+        let flush = supervisor.clone();
+        tokio::task::spawn_blocking(move || flush.flush_events()).await.unwrap();
+        let rows = scope.state.acp_event_store.replay_from(&id, 0).unwrap();
+        assert_eq!(rows.iter().filter(|row| matches!(row.event.as_ref(), Event::AcpSessionAssigned { .. })).count(), 1);
+        managed.stop_session().await;
+    })).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn deferred_registration_settles_only_its_original_bound_handshake_across_reload() {
+    deferred_original_registration_case("resume").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn deferred_registration_survives_reload_before_its_first_deferral_returns() {
+    deferred_original_registration_case("reload-before-deferral").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn deferred_registration_refuses_stale_or_failed_originals_without_consuming_approval() {
+    deferred_original_registration_case("handshake").await;
+}
+
+macro_rules! deferred_registration_negative {
+    ($($name:ident => $mode:literal),+ $(,)?) => {
+        $(
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            #[serial_test::serial]
+            async fn $name() {
+                deferred_original_registration_case($mode).await;
+            }
+        )+
+    };
+}
+
+deferred_registration_negative! {
+    deferred_registration_refuses_tolerated_handshake => "tolerated-handshake",
+    deferred_registration_refuses_interrupted_handshake => "interrupted",
+    deferred_registration_refuses_changed_generation => "generation",
+    deferred_registration_refuses_changed_producer => "producer",
+    deferred_registration_refuses_successor_record => "record",
+    deferred_registration_refuses_missing_registry_fingerprint => "fingerprint",
+    deferred_registration_refuses_missing_original_fingerprint => "original-fingerprint",
+    deferred_registration_refuses_replaced_approval => "approval",
+    deferred_registration_refuses_archived_original => "archive",
+    deferred_registration_refuses_trashed_original => "trash",
+    deferred_registration_refuses_stop => "stop",
+    deferred_registration_refuses_cancel => "cancel",
+}
+
+struct RetirementCheckpointStore {
+    inner: Arc<dyn crate::session::SessionStore>,
+    before_commit_failure: bool,
+    after_commit: std::sync::Mutex<Option<Box<dyn FnOnce() -> anyhow::Result<()> + Send>>>,
+    committed: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::session::SessionStore for RetirementCheckpointStore {
+    fn storage(&self) -> &crate::session::Storage {
+        self.inner.storage()
+    }
+
+    fn load(&self) -> anyhow::Result<Vec<crate::session::Instance>> {
+        self.inner.load()
+    }
+
+    fn try_load(&self) -> anyhow::Result<Option<Vec<crate::session::Instance>>> {
+        self.inner.try_load()
+    }
+
+    fn check_available(&self) -> anyhow::Result<()> {
+        self.inner.check_available()
+    }
+
+    fn configuration(
+        &self,
+        profile: Option<&str>,
+    ) -> anyhow::Result<crate::session::config::Config> {
+        self.inner.configuration(profile)
+    }
+
+    fn commit(&self, mutation: &mut crate::session::SessionMutation<'_>) -> anyhow::Result<()> {
+        self.inner.commit(mutation)
+    }
+
+    fn managed_capture_store_is_exclusive(
+        &self,
+        current: &crate::session::Instance,
+        backend: crate::agents::SessionCaptureBackend,
+        current_store: &std::path::Path,
+    ) -> anyhow::Result<bool> {
+        self.inner
+            .managed_capture_store_is_exclusive(current, backend, current_store)
+    }
+
+    fn commit_sandbox_checkpoint(
+        &self,
+        checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<'_>,
+    ) -> anyhow::Result<()> {
+        self.inner.commit_sandbox_checkpoint(checkpoint)
+    }
+
+    fn migrate_sandbox_store(
+        &self,
+        id: &str,
+        runtime: &crate::containers::ContainerRuntime,
+    ) -> anyhow::Result<()> {
+        self.inner.migrate_sandbox_store(id, runtime)
+    }
+
+    fn commit_metadata_checkpoint(
+        &self,
+        mutation: &mut crate::session::SessionMutation<'_>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.before_commit_failure,
+            "injected pre-checkpoint storage failure"
+        );
+        self.inner.commit_metadata_checkpoint(mutation)?;
+        self.committed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(after) = self.after_commit.lock().unwrap().take() {
+            after()?;
+        }
+        Ok(())
+    }
+}
+
+async fn checkpoint_prepared_original(
+    prepared: Arc<crate::server::acp_events::BindingRetirement>,
+    store: Arc<dyn crate::session::SessionStore>,
+) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let id = prepared.target.lease.as_ref().unwrap().session_id();
+        let _native = store.storage().acquire_instance_lifecycle_lock(id)?;
+        prepared.commit_under_native_lock(store.as_ref())
+    })
+    .await
+    .unwrap()
+}
+
+// Stop at the actual Registration boundary, before Initialize or any native
+// establishment RPC, and retain this constructor's controller checkpoint.
+async fn prepare_creation_retirement_race(
+    scope: &mut managed::ManagedScope,
+    failed_initialize: bool,
+) -> (crate::acp::runner_lifecycle::Lease, managed::NativePeer) {
+    let directory = scope.tempdir();
+    let (config, peer) = scope.native_peer(
+        directory.path().into(),
+        "gemini",
+        "gemini",
+        move |request| {
+            match request["method"].as_str()? {
+                "initialize" => {}
+                "session/new" | "session/load" | "session/prompt" => {
+                    panic!("retirement cannot issue New, Load or a prompt")
+                }
+                _ => return None,
+            }
+            if failed_initialize {
+                Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":"initialization failed"}}))
+            } else {
+                Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}}))
+            }
+        },
+    );
+    let (born, birth) = tokio::sync::oneshot::channel();
+    let (release_birth, released_birth) = tokio::sync::oneshot::channel();
+    let release_birth = scope.hold_release(release_birth);
+    assert!(crate::acp::acp_client::OWNED_BIRTH_GATE
+        .lock()
+        .unwrap()
+        .replace((born, released_birth))
+        .is_none());
+    let (registered, registration) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let release = scope.hold_release(release);
+    assert!(crate::acp::acp_client::OWNED_REGISTRATION_GATE
+        .lock()
+        .unwrap()
+        .replace((registered, released))
+        .is_none());
+    let (id, _frames) = scope
+        .create_observed(config, "released-creation-race")
+        .await;
+    let lease = tokio::time::timeout(Duration::from_secs(10), birth)
+        .await
+        .unwrap()
+        .unwrap();
+    let admission = lease.admission().unwrap();
+    crate::session::initial_launch::record(
+        &id,
+        admission.generation,
+        &crate::session::initial_launch::Acceptance::capture("retirement-race-original"),
+    )
+    .unwrap();
+    release_birth.release();
+    let owner = tokio::time::timeout(Duration::from_secs(10), registration)
+        .await
+        .unwrap()
+        .unwrap();
+    let record = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match worker_registry::load_strict(&id) {
+                Ok(Some(record)) if owner.owns_record(&record) => break record,
+                Ok(_) => {}
+                Err(error) if error.is::<worker_registry::RegistryBusy>() => {}
+                Err(error) => panic!("original registration observation: {error:#}"),
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(owner.owns_record(&record));
+    let registry = worker_registry::acquire_registry_lock(&id).unwrap();
+    release.release();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        scope.state.session_service.work.drain(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scope.state.acp_supervisor.test_deferred_registration(&id),
+        Some(false)
+    );
+    assert!(peer.requests().is_empty());
+    drop(registry);
+    scope.prepare_observed_original_retirement(&lease).await;
+    (lease, peer)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn released_creation_ack_rechecks_original_custody() {
+    managed::with_managed(|scope| Box::pin(async move {
+        use crate::acp::establishment::{AcpEstablishment, CreationStage, EstablishmentBlockReason, EstablishmentDispatch, EstablishmentOrigin};
+        let (lease, peer) = prepare_creation_retirement_race(scope, true).await;
+        let id = lease.session_id().to_owned();
+        let supervisor = scope.state.acp_supervisor.clone();
+        let admission = lease.admission().unwrap();
+        let approval = crate::session::initial_launch::pending(&id).unwrap();
+        assert!(supervisor.resume_deferred(&id).await.is_err());
+        let prepared = scope.prepared_observed_original_retirement(&lease);
+        let projection = lease.retirement().establishment_projection().unwrap();
+        let delivery = projection.delivery().unwrap();
+        assert_eq!(delivery.failure, Some(EstablishmentBlockReason::NotIssued));
+        assert!(delivery.receipt.is_none());
+        assert!(delivery.original);
+        assert_eq!(peer.requests(), ["initialize"], "the actual original failed before any New/Load RPC");
+        assert!(!supervisor.process_control.is_alive(lease.spawned_runner().unwrap()));
+        let row = admission.store.storage().load().unwrap().into_iter().find(|row| row.id == id).unwrap();
+        assert!(matches!(&row.acp_establishment,
+            Some(AcpEstablishment::Pending { attempt, dispatch: Some(EstablishmentDispatch::Unissued) })
+                if matches!(attempt.origin, EstablishmentOrigin::Creation { stage: CreationStage::Ready })
+                    && attempt.producer.is_none() && attempt.id == delivery.attempt.id));
+        let row_before = serde_json::to_value(&row).unwrap();
+        let prefix = scope.state.acp_event_store.highest_seq(&id).unwrap();
+        let source = lease.native_scope().unwrap().unwrap();
+        let retargeted_context = crate::acp::state::NativeEventContext::capture_identity(
+            &id,
+            row.created_at,
+            row.lifecycle_generation + 1,
+            admission.store.storage(),
+        ).unwrap();
+        assert_ne!(retargeted_context, source.context);
+        // Every refusal below leaves this same genuine original's row and
+        // native checkpoint debt unchanged; only injected transient custody is restored.
+        for mode in [
+            "scope-before-checkpoint",
+            "scope-choice-before-checkpoint",
+            "successor-before-checkpoint",
+            "scope-cas",
+            "projection-cas",
+            "successor-cas",
+            "before-commit",
+            "after-commit",
+        ] {
+            let removed_delivery = Arc::new(std::sync::Mutex::new(None));
+            let replaced_lifecycle = Arc::new(std::sync::Mutex::new(None));
+            let changed_scope = Arc::new(std::sync::Mutex::new(None));
+            let after_commit: Box<dyn FnOnce() -> anyhow::Result<()> + Send> = {
+                let lease = lease.clone();
+                let projection = projection.clone();
+                let supervisor = supervisor.clone();
+                let source = source.clone();
+                let removed_delivery = removed_delivery.clone();
+                let replaced_lifecycle = replaced_lifecycle.clone();
+                let changed_scope = changed_scope.clone();
+                Box::new(move || {
+                    match mode {
+                        "scope-before-checkpoint" | "scope-choice-before-checkpoint" | "scope-cas" => {
+                            let current = lease.native_scope().unwrap().unwrap();
+                            assert_eq!(current.context, source.context);
+                            assert_eq!(current.choice, source.choice);
+                            let mut changed = source.clone();
+                            if mode == "scope-choice-before-checkpoint" {
+                                Arc::make_mut(changed.choice.as_mut().unwrap()).project_path.push_str("/retargeted");
+                            } else {
+                                changed.context = retargeted_context;
+                            }
+                            let original_authority = source.choice.as_ref().unwrap().authority;
+                            assert!(original_authority.is_some());
+                            assert_eq!(changed.choice.as_ref().unwrap().authority, original_authority,
+                                "the changed scope must retain the exact attempt authority id");
+                            assert!(lease.test_resolve_establishment_scope(&source, changed.clone(), admission.generation));
+                            let current = lease.native_scope().unwrap().unwrap();
+                            assert_eq!(current.context, changed.context);
+                            assert_eq!(current.choice, changed.choice);
+                            *changed_scope.lock().unwrap() = Some(changed);
+                        }
+                        "projection-cas" => {
+                            *removed_delivery.lock().unwrap() = projection.test_take_retirement_delivery();
+                            assert!(removed_delivery.lock().unwrap().is_some());
+                        }
+                        "successor-before-checkpoint" | "successor-cas" => {
+                            let mut table = supervisor.lifecycle.lock().unwrap();
+                            let original = std::mem::replace(&mut *table, crate::acp::runner_lifecycle::LifecycleTable::new(lease.epoch() + 1));
+                            let successor = table.admit(lease.session_id(), ResumeKind::Spawn).unwrap();
+                            assert_ne!(successor.producer_id(), lease.producer_id());
+                            *replaced_lifecycle.lock().unwrap() = Some((original, successor));
+                        }
+                        "after-commit" => return Err(crate::session::SessionCommitApplied.into()),
+                        "before-commit" => unreachable!(),
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                })
+            };
+            let before_checkpoint = matches!(mode, "scope-before-checkpoint" | "scope-choice-before-checkpoint" | "successor-before-checkpoint");
+            let after_commit = if before_checkpoint {
+                after_commit().unwrap();
+                None
+            } else {
+                Some(after_commit)
+            };
+            let store = Arc::new(RetirementCheckpointStore {
+                inner: admission.store.clone(),
+                before_commit_failure: mode == "before-commit",
+                after_commit: std::sync::Mutex::new(after_commit),
+                committed: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let result = checkpoint_prepared_original(prepared.clone(), store.clone()).await;
+            assert!(result.is_err(), "{mode}: a stale or uncertain checkpoint cannot ACK");
+            if mode == "after-commit" {
+                assert!(result.unwrap_err().is::<crate::session::SessionCommitApplied>());
+            }
+            assert_eq!(store.committed.load(std::sync::atomic::Ordering::SeqCst), usize::from(mode != "before-commit" && !before_checkpoint));
+            if mode == "projection-cas" {
+                let original = removed_delivery.lock().unwrap().take().unwrap();
+                assert!(Arc::ptr_eq(&original, &delivery));
+                assert!(projection.test_restore_retirement_delivery(original));
+            }
+            assert!(projection.retirement_checkpoint_pending(), "{mode}: native checkpoint debt remains");
+            assert!(supervisor.acknowledge_retirement(&prepared.target).is_err());
+            if matches!(mode, "successor-before-checkpoint" | "successor-cas") {
+                let (original, successor) = replaced_lifecycle.lock().unwrap().take().unwrap();
+                assert_eq!(supervisor.current_lease(&id), Some(successor));
+                *supervisor.lifecycle.lock().unwrap() = original;
+            }
+            if let Some(changed) = changed_scope.lock().unwrap().take() {
+                let current = lease.native_scope().unwrap().unwrap();
+                assert_eq!(current.context, changed.context);
+                assert_eq!(current.choice, changed.choice);
+                assert!(lease.test_resolve_establishment_scope(&changed, source.clone(), admission.generation));
+                let current = lease.native_scope().unwrap().unwrap();
+                assert_eq!(current.context, source.context);
+                assert_eq!(current.choice, source.choice);
+                assert_eq!(lease.admission().unwrap().generation, admission.generation);
+            }
+            assert_eq!(serde_json::to_value(admission.store.storage().load().unwrap().into_iter().find(|row| row.id == id).unwrap()).unwrap(), row_before);
+            assert_eq!(crate::session::initial_launch::pending(&id).unwrap(), approval);
+            assert_eq!(peer.requests(), ["initialize"]);
+            assert!(Arc::ptr_eq(&projection.delivery().unwrap(), &delivery));
+            assert_eq!(scope.state.acp_event_store.highest_seq(&id).unwrap(), prefix,
+                "a refused or no-op metadata checkpoint cannot publish replay or readiness");
+            assert_eq!(supervisor.current_lease(&id), Some(lease.clone()));
+            assert!(projection.retirement_checkpoint_pending());
+        }
+        // Finish the same prepared original once, after every refusal has
+        // demonstrated that it preserved this exact pending checkpoint.
+        scope.retire_observed_original(&lease).await;
+        assert!(!projection.retirement_checkpoint_pending());
+        assert!(supervisor.current_lease(&id).is_none());
+        assert_eq!(crate::session::initial_launch::pending(&id).unwrap(), approval);
+        assert_eq!(peer.requests(), ["initialize"]);
+        assert_eq!(serde_json::to_value(admission.store.storage().load().unwrap().into_iter().find(|row| row.id == id).unwrap()).unwrap(), row_before);
+    })).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn released_creation_metadata_does_not_ack_a_live_original() {
+    managed::with_managed(|scope| Box::pin(async move {
+        let (gate, release, entered) = scope.gate();
+        let options = crate::acp::acp_client::SdkTestOptions {
+            initialize_response_application: Some(gate),
+            ..Default::default()
+        };
+        let (lease, peer) = prepare_creation_retirement_race(scope, false).await;
+        let id = lease.session_id().to_owned();
+        let supervisor = scope.state.acp_supervisor.clone();
+        let admission = lease.admission().unwrap();
+        let approval = crate::session::initial_launch::pending(&id).unwrap();
+        let prepared = scope.prepared_observed_original_retirement(&lease);
+        let retry = scope.spawn_helper({
+            let supervisor = supervisor.clone();
+            let id = id.clone();
+            async move {
+                AcpClient::with_sdk_test_options(options, async move {
+                    assert!(supervisor.resume_deferred(&id).await.is_err());
+                }).await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered).await.unwrap().unwrap();
+        let projection = lease.retirement().establishment_projection().unwrap();
+        let attempt = projection.attempt().unwrap();
+        assert!(projection.seal_unissued_establishment(&attempt, lease.producer_id()));
+        let delivery = projection.seal_retirement().unwrap();
+        assert_eq!(delivery.failure, Some(crate::acp::establishment::EstablishmentBlockReason::NotIssued));
+        assert!(delivery.original);
+        assert!(!delivery.complete);
+        assert!(delivery.receipt.is_none());
+        assert_eq!(peer.requests(), ["initialize"], "the real response gate still prevents every establishment RPC");
+        let source = lease.native_scope().unwrap().unwrap();
+        let store = admission.store.clone();
+        let sink = supervisor.sink.clone();
+        let original = lease.clone();
+        let projecting = projection.clone();
+        tokio::task::spawn_blocking(move || {
+            let _native = store.storage().acquire_instance_lifecycle_lock(original.session_id()).unwrap();
+            let current = original.native_scope().unwrap().unwrap();
+            let (_, destination, generation) = projecting.retirement_checkpoint_under_native_lock(
+                store.as_ref(), sink.as_ref(), &source,
+                crate::acp::event_sender::RetiringCheckpointSource {
+                    producer: original.producer_id(),
+                    current: &current,
+                    expected_context: source.context,
+                    expected_choice: source.choice.as_deref().unwrap(),
+                },
+            ).unwrap();
+            assert_eq!(destination.context, source.context);
+            assert_eq!(destination.choice, source.choice);
+            assert_eq!(generation, original.admission().unwrap().generation);
+            let current = original.native_scope().unwrap().unwrap();
+            projecting.retirement_checkpoint_under_native_lock(
+                store.as_ref(), sink.as_ref(), &destination,
+                crate::acp::event_sender::RetiringCheckpointSource {
+                    producer: original.producer_id(),
+                    current: &current,
+                    expected_context: source.context,
+                    expected_choice: source.choice.as_deref().unwrap(),
+                },
+            ).expect("the exact released metadata is recognized while physical retirement is incomplete");
+        }).await.unwrap();
+        let released = serde_json::to_value(admission.store.storage().load().unwrap().into_iter().find(|row| row.id == id).unwrap()).unwrap();
+        let owner = lease.spawned_runner().unwrap();
+        assert!(supervisor.process_control.is_alive(owner));
+        assert!(supervisor.acknowledge_retirement(&prepared.target).is_err());
+        assert_eq!(supervisor.current_lease(&id), Some(lease.clone()));
+        assert!(projection.retirement_checkpoint_pending());
+        assert_eq!(peer.requests(), ["initialize"]);
+        let physical = scope.spawn_helper({
+            let supervisor = supervisor.clone();
+            let id = id.clone();
+            let target = prepared.target.clone();
+            async move {
+                supervisor.shutdown_captured_and_wait(&id, &target, Duration::from_secs(10)).await.unwrap();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), lease.cancellation().cancelled()).await.unwrap();
+        release.release();
+        tokio::time::timeout(Duration::from_secs(10), retry).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), physical).await.unwrap().unwrap();
+        scope.retire_observed_original(&lease).await;
+        assert!(!supervisor.process_control.is_alive(owner));
+        assert!(supervisor.current_lease(&id).is_none());
+        assert!(!projection.retirement_checkpoint_pending());
+        assert_eq!(peer.requests(), ["initialize"]);
+        assert_eq!(crate::session::initial_launch::pending(&id).unwrap(), approval);
+        assert_eq!(serde_json::to_value(admission.store.storage().load().unwrap().into_iter().find(|row| row.id == id).unwrap()).unwrap(), released);
+    })).await;
 }
 
 async fn managed_attach_original(
