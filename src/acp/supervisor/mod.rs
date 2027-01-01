@@ -33,6 +33,7 @@ use super::runner_lifecycle::{
 };
 use super::state::AcpSessionId;
 use crate::daemon::{AcpWorkerStart, AcpWorkerStartKind, AcpWorkerState};
+use crate::process::worker_registry;
 use crate::session::SandboxInfo;
 pub use launch::probe_mcp;
 use teardown::OrphanStops;
@@ -138,6 +139,8 @@ impl SeqCounter {
     }
 }
 type SharedSet = Arc<std::sync::Mutex<HashSet<String>>>;
+// A forced retirement tags its requeue with the retiring slot's epoch.
+type StartupRequeues = Arc<std::sync::Mutex<HashMap<String, Option<u64>>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McpRevision(u64, u64);
@@ -509,7 +512,7 @@ pub struct Supervisor<S: BroadcastSink> {
     /// Explicit starts that ended in a retry; the reconciler lets them past the container hold once more.
     explicit_retries: SharedSet,
     /// Reconsider canonical admission next tick without resetting budgets or granting creation.
-    startup_requeues: SharedSet,
+    startup_requeues: StartupRequeues,
     /// Signalled once a worker has ended on a provider rate limit, so the reconciler reacts at once.
     rate_limit_wake: Arc<tokio::sync::Notify>,
     /// Sessions whose isolated native identity is not durable yet.
@@ -1157,9 +1160,29 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub fn take_startup_requeues(&self) -> Vec<String> {
         // RetirementComplete still owns a slot until the durable ACK.
         let lifecycle = lock_recover(&self.lifecycle);
-        lock_recover(&self.startup_requeues)
-            .extract_if(|id| lifecycle.can_reuse_or_admit(id) && !lifecycle.is_running(id))
-            .collect()
+        let mut ready = Vec::new();
+        lock_recover(&self.startup_requeues).retain(|id, epoch| {
+            if epoch.is_some_and(|epoch| lifecycle.slot_epoch(id) != epoch) {
+                return false;
+            }
+            if !lifecycle.can_reuse_or_admit(id) || lifecycle.is_running(id) {
+                return true;
+            }
+            if epoch.is_some() {
+                // A disk-only replacement or Stop may have won during teardown.
+                let Ok(Some(registry)) = worker_registry::try_registry_lock(id) else {
+                    return true;
+                };
+                match (registry.record(), registry.stop()) {
+                    (Ok(None), Ok(None)) => {}
+                    (Ok(Some(_)), _) | (_, Ok(Some(_))) => return false,
+                    _ => return true,
+                }
+            }
+            ready.push(id.clone());
+            false
+        });
+        ready
     }
 
     pub fn take_respawned_in_place(&self) -> Vec<String> {

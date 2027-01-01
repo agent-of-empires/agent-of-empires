@@ -23,8 +23,8 @@ use super::teardown::{
 };
 use super::{
     lock_recover, with_publication_seq, BroadcastSink, Launcher, PendingContextReset,
-    ResumeReservation, SeqMap, SharedSet, Supervisor, SupervisorError, WorkerKind, Workers,
-    MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
+    ResumeReservation, SeqMap, SharedSet, StartupRequeues, Supervisor, SupervisorError, WorkerKind,
+    Workers, MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
 };
 use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, LostAdoptedForce, SpawnConfig};
 use crate::acp::event_sender::{AcpEventData, EventMetadata, EventScope, SdkEvent};
@@ -187,7 +187,7 @@ pub(super) struct Drain<S> {
     launcher: Launcher,
     adapter_installer: Option<super::AdapterInstaller>,
     notify: Arc<tokio::sync::Notify>,
-    startup_requeues: SharedSet,
+    startup_requeues: StartupRequeues,
     startup_failures: SharedSet,
     orphan_stops: Arc<OrphanStops>,
     rate_limit_wake: Arc<tokio::sync::Notify>,
@@ -307,6 +307,12 @@ enum ClosedHandle {
     Done,
     DetachWork,
     Retire(Lease, bool),
+}
+
+#[derive(Clone, Copy)]
+struct ForcedRetirement {
+    owner: RunnerIdentity,
+    requeue: bool,
 }
 
 enum OwnedPublication {
@@ -512,7 +518,7 @@ impl<S: BroadcastSink> Drain<S> {
                         return;
                     }
                     lock_recover(&self.startup_failures).insert(self.session_id.clone());
-                    lock_recover(&self.startup_requeues).insert(self.session_id.clone());
+                    lock_recover(&self.startup_requeues).insert(self.session_id.clone(), None);
                 }
                 self.drop_handle(&lease).await;
                 return;
@@ -526,14 +532,13 @@ impl<S: BroadcastSink> Drain<S> {
                         continue;
                     }
                     ControlRecovery::Forced(origin) => {
-                        // The ordered writer signalled under the exact Native and registry
-                        // guards. Do not let a budget decision detach an unproved runner.
                         let owner = origin
                             .owner
                             .expect("submitted Force owns an attested runner");
-                        wait_for_exit(&*self.process_control, owner, Duration::from_secs(3)).await;
-                        if self.process_control.is_alive(owner) {
-                            self.retire_closed_handle(&lease, false, Some(owner)).await;
+                        if self
+                            .retire_slow_forced_owner(&lease, owner, !reload_unconfirmed)
+                            .await
+                        {
                             return;
                         }
                         end.escalated_stop = Some(origin);
@@ -1904,11 +1909,28 @@ impl<S: BroadcastSink> Drain<S> {
         self.retire_closed_handle(lease, false, None).await;
     }
 
+    /// The ordered writer already sent TERM. A surviving runner must go through
+    /// retirement even when there is no budget left to resume it.
+    async fn retire_slow_forced_owner(
+        &self,
+        lease: &Lease,
+        owner: RunnerIdentity,
+        requeue: bool,
+    ) -> bool {
+        wait_for_exit(&*self.process_control, owner, Duration::from_secs(3)).await;
+        if !self.process_control.is_alive(owner) {
+            return false;
+        }
+        self.retire_closed_handle(lease, false, Some(ForcedRetirement { owner, requeue }))
+            .await;
+        true
+    }
+
     async fn retire_closed_handle(
         &self,
         lease: &Lease,
         gone: bool,
-        forced: Option<RunnerIdentity>,
+        forced: Option<ForcedRetirement>,
     ) {
         let mut detached = false;
         let (lease, gone) = loop {
@@ -1952,7 +1974,7 @@ impl<S: BroadcastSink> Drain<S> {
         lease: &Lease,
         gone: bool,
         detached: bool,
-        forced: Option<RunnerIdentity>,
+        forced: Option<ForcedRetirement>,
     ) -> Result<ClosedHandle, ()> {
         let mut workers = self.workers.lock().await;
         let mut lifecycle = lock_recover(&self.lifecycle);
@@ -1960,6 +1982,7 @@ impl<S: BroadcastSink> Drain<S> {
             return Ok(ClosedHandle::Done);
         };
         if &current != lease
+            || forced.is_some_and(|force| identity != Some(force.owner))
             || workers
                 .get(&self.session_id)
                 .is_some_and(|handle| handle.lease != *lease)
@@ -1978,7 +2001,7 @@ impl<S: BroadcastSink> Drain<S> {
         });
         let requested = match super::launch::claimed_stop_for_lease(&registry, lease, identity) {
             Ok(requested) => requested.is_some(),
-            Err(_) if owner_ended => false,
+            Err(_) if owner_ended || forced.is_some() => false,
             Err(_) => {
                 #[cfg(any(test, debug_assertions))]
                 if let Some(entered) = DEFERRED_REGISTRY_OBSERVED.lock().unwrap().take() {
@@ -1989,7 +2012,7 @@ impl<S: BroadcastSink> Drain<S> {
         };
         let record = match registry.record() {
             Ok(record) => record,
-            Err(_) if owner_ended => None,
+            Err(_) if owner_ended && forced.is_none() => None,
             Err(_) => return Err(()),
         };
         let gone = gone
@@ -1997,13 +2020,7 @@ impl<S: BroadcastSink> Drain<S> {
             && identity.is_none_or(|owner| {
                 worker_registry::peek_restart_marker(&self.session_id) != Some(owner.generation)
             });
-        let force_owns_runner = forced.is_some_and(|owner| {
-            identity == Some(owner)
-                && record
-                    .as_ref()
-                    .is_none_or(|record| owner.owns_record(record))
-        });
-        let needs_retirement = requested || owner_ended || force_owns_runner
+        let needs_retirement = requested || owner_ended || forced.is_some()
             || record.as_ref().is_some_and(|record|
                 record.agent_key == "prime-agent" || record.prime_runtime.is_some())
             || workers.get(&self.session_id).is_some_and(|handle| matches!(
@@ -2029,7 +2046,25 @@ impl<S: BroadcastSink> Drain<S> {
         else {
             return Ok(ClosedHandle::Done);
         };
-        if let Some(handle) = workers.remove(&self.session_id) {
+        let mut handle = workers.remove(&self.session_id);
+        if let Some(force) = forced {
+            let mut requeues = lock_recover(&self.startup_requeues);
+            requeues.remove(&self.session_id);
+            if force.requeue
+                && !requested
+                && matches!(registry.stop(), Ok(None))
+                && record
+                    .as_ref()
+                    .is_none_or(|record| force.owner.owns_record(record))
+                && handle.as_mut().is_some_and(|handle| {
+                    record_restart_attempt(&mut handle.restart_history) <= MAX_RESPAWNS_IN_WINDOW
+                })
+            {
+                // Arm this only after transferring the exact lease to Stopping.
+                requeues.insert(self.session_id.clone(), Some(lease.epoch()));
+            }
+        }
+        if let Some(handle) = handle {
             super::teardown::capture_adapter_route_from_record(
                 &lease,
                 &handle.client,
@@ -2617,7 +2652,7 @@ impl<S: BroadcastSink> Drain<S> {
                     return (self, None);
                 }
                 lock_recover(&self.startup_failures).insert(session_id.clone());
-                lock_recover(&self.startup_requeues).insert(session_id.clone());
+                lock_recover(&self.startup_requeues).insert(session_id.clone(), None);
             }
             RestartDecision::Gone => return (self, None),
             RestartDecision::Fenced => {
@@ -3589,7 +3624,8 @@ impl<S: BroadcastSink> Drain<S> {
                     if abandoned {
                         workers.remove(&self.session_id);
                         if original.admission().is_some() {
-                            lock_recover(&self.startup_requeues).insert(self.session_id.clone());
+                            lock_recover(&self.startup_requeues)
+                                .insert(self.session_id.clone(), None);
                         }
                     }
                     abandoned
@@ -3769,14 +3805,9 @@ async fn try_restart_decision(
             _ => return Ok(RestartDecision::Fenced),
         }
     }
-    let now = Instant::now();
     let pre_count = handle.restart_history.len();
-    handle
-        .restart_history
-        .retain(|t| *t >= now - RESTART_WINDOW);
-    let pruned = pre_count - handle.restart_history.len();
-    handle.restart_history.push(now);
-    let count = handle.restart_history.len() as u32;
+    let count = record_restart_attempt(&mut handle.restart_history);
+    let pruned = pre_count + 1 - count as usize;
     debug!(
         target: "acp.supervisor",
         session = %session_id,
@@ -3797,6 +3828,13 @@ async fn try_restart_decision(
         #[cfg(any(test, debug_assertions))]
         WorkerKind::Stdio => RestartDecision::BudgetBurned,
     })
+}
+
+fn record_restart_attempt(history: &mut Vec<Instant>) -> u32 {
+    let now = Instant::now();
+    history.retain(|t| *t >= now - RESTART_WINDOW);
+    history.push(now);
+    history.len() as u32
 }
 
 /// Fence only the runner belonging to the ended connection.
@@ -5111,6 +5149,82 @@ mod tests {
     #[serial_test::serial]
     async fn superseded_queued_restart_budget_advisory_allocates_no_sequence() {
         budget_publication_probe(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn slow_recovered_force_requeues_only_the_retired_admissible_lease() {
+        use crate::acp::runner_lifecycle::{
+            test_support::FakeProcessControl, AdmitError, ResumeKind,
+        };
+
+        let _home = isolate_home();
+        let owner = attested_test_identity(4242, 3);
+        for id in ["eligible", "budget", "stop", "disk-stop", "superseded"] {
+            let control = Arc::new(FakeProcessControl::default());
+            control.immortal(owner.pid);
+            let sup = Supervisor::new(VecSink::new()).with_process_control(control.clone());
+            save_attested_test_record(id, owner.pid, owner.generation);
+            let mut record = worker_registry::load(id).unwrap().unwrap();
+            record.stored_acp_session_id = Some("saved-native".into());
+            worker_registry::save(&record).unwrap();
+            sup.test_install_attached(id, owner).await;
+            let lease = sup.running_lease(id).unwrap();
+            lease.record_scope(record.scope.clone());
+            if id == "budget" {
+                sup.test_fill_restart_budget(&lease).await;
+                sup.note_startup_requeue(id);
+            }
+
+            // Enter at the ordered writer's successful fallback, after its TERM.
+            assert!(control.terminate_group(owner));
+            assert!(
+                recovery_test_drain(&sup, id)
+                    .retire_slow_forced_owner(&lease, owner, true)
+                    .await
+            );
+            assert!(control.signals().contains(&(owner.pid, "KILL")), "{id}");
+            assert_eq!(sup.worker_state(id).await, AcpWorkerState::Stopping, "{id}");
+            assert!(lease.adapter_route().is_some(), "{id}");
+            assert!(
+                matches!(
+                    lock_recover(&sup.lifecycle).admit(id, ResumeKind::Spawn),
+                    Err(AdmitError::TeardownPending)
+                ),
+                "{id}"
+            );
+            assert!(sup.take_startup_requeues().is_empty(), "{id}");
+            if id == "eligible" {
+                assert!(lock_recover(&sup.lifecycle).require_retirement_ack(&lease));
+            }
+
+            if id == "stop" {
+                sup.shutdown(id).await.unwrap();
+                assert_eq!(lease.test_stop_reason().as_deref(), Some("user_stopped"));
+            } else if id == "disk-stop" {
+                worker_registry::request_stop(&record).unwrap();
+            }
+            control.exit(owner.pid);
+            sup.retry_pending_teardowns().await;
+            assert!(worker_registry::load(id).unwrap().is_none(), "{id}");
+            if id == "eligible" {
+                assert!(sup.take_startup_requeues().is_empty(), "waiting for ACK");
+                assert!(lock_recover(&sup.lifecycle).acknowledge_retirement(&lease));
+            }
+            assert!(!sup.is_owned(id).await, "{id}");
+            if id == "superseded" {
+                sup.test_install_attached(id, attested_test_identity(4343, 4))
+                    .await;
+                sup.test_remove_worker(id).await;
+            }
+            let requeues = sup.take_startup_requeues();
+            if id == "eligible" {
+                assert_eq!(requeues, [id]);
+                assert!(sup.take_startup_requeues().is_empty());
+            } else {
+                assert!(requeues.is_empty(), "{id}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -128,7 +128,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// The drain's minimal requeue signal; it does not grant native creation.
     pub fn note_startup_requeue(&self, session_id: &str) {
-        lock_recover(&self.startup_requeues).insert(session_id.to_string());
+        lock_recover(&self.startup_requeues).insert(session_id.to_string(), None);
     }
 
     /// Leave the session mid-teardown, where an unproven settlement parks it.

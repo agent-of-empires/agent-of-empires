@@ -2555,6 +2555,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         if captured_lease.is_some_and(|lease| !lifecycle.is_live(lease)) {
             // The captured producer is already settled and awaits its journal ACK.
+            self.cancel_forced_requeue(session_id);
             return Ok(None);
         }
         // Settings and plugin changes cannot land between accepting the comparison
@@ -2600,13 +2601,17 @@ impl<S: BroadcastSink> Supervisor<S> {
                 .mark_restart_for(record)
                 .map_err(super::launch::registry_error)?;
         }
-        let (lease, identity) = match lifecycle.begin_stop_with_initiator(
+        let decision = lifecycle.begin_stop_with_initiator(
             session_id,
             stop_reason,
             fence.initiator,
             delete_adapter_state,
             fence.terminal.unwrap_or(StopTerminal::Publish),
-        ) {
+        );
+        if !matches!(&decision, StopDecision::NotOwned) {
+            self.cancel_forced_requeue(session_id);
+        }
+        let (lease, identity) = match decision {
             StopDecision::TearDown { lease, identity } => (lease, identity),
             StopDecision::CancelRequested | StopDecision::AlreadyStopping => return Ok(None),
             StopDecision::NotOwned => {
@@ -2687,6 +2692,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             .zip(term_grace)
             .map(|(runner, grace)| lease.drive_stop(runner, grace));
         Ok(Some((lease, driver)))
+    }
+
+    // Called with lifecycle exclusion when an explicit Stop wins.
+    fn cancel_forced_requeue(&self, session_id: &str) {
+        let mut requeues = lock_recover(&self.startup_requeues);
+        if requeues.get(session_id).is_some_and(Option::is_some) {
+            requeues.remove(session_id);
+        }
     }
 
     /// Drop every worker handle without killing the runners (daemon restart).
@@ -3101,7 +3114,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                         .establishment_projection()
                         .is_some_and(|projection| projection.applied().is_some())
                 {
-                    lock_recover(&self.startup_requeues).insert(id.clone());
+                    lock_recover(&self.startup_requeues).insert(id.clone(), None);
                 }
                 capture_adapter_route_from_record(
                     &lease,
