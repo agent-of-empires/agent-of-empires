@@ -160,7 +160,17 @@ fn needs_nothing(
     id: &str,
     profile: &str,
 ) -> Result<String, String> {
-    let prefill = match prefill_for(host, provider, id, None) {
+    let prefill = match prefill_for(
+        host,
+        provider,
+        id,
+        None,
+        suggestions::StartGuard {
+            trigger: None,
+            manual: false,
+        },
+        Some(profile),
+    ) {
         Ok(Some(Ok(prefill))) => prefill,
         Ok(Some(Err(PrepareRefusal::Stale))) | Ok(None) => {
             return Err("it is no longer open".into())
@@ -601,6 +611,7 @@ async fn sweep_criterion(
                 expected_profile: None,
                 provider_id: provider.id.clone(),
                 id: item.id.clone(),
+                trigger: None,
                 project: None,
                 approve_hooks: false,
                 review_fingerprint: None,

@@ -1527,6 +1527,7 @@ pub(super) async fn claim_suggestion_link(
     session_id: &str,
     via: crate::plugin::suggestions::StartedVia,
     auto_start: Option<&crate::plugin::suggestions::AutoOrigin>,
+    suggestion_guard: crate::plugin::suggestions::StartGuard<'_>,
 ) -> Result<Option<SuggestionLink>, axum::response::Response> {
     use crate::plugin::suggestions::Claim;
     let (Some(origin), Some(host)) = (origin, state.plugin_host.clone()) else {
@@ -1540,6 +1541,8 @@ pub(super) async fn claim_suggestion_link(
     let starting = crate::plugin::suggestions::mark_starting(session_id);
     let (item, claim_id) = (origin.clone(), session_id.to_owned());
     let auto_start = auto_start.cloned();
+    let trigger = suggestion_guard.trigger.map(str::to_owned);
+    let manual = suggestion_guard.manual;
     let claimed = tokio::task::spawn_blocking(move || {
         // Liveness is read under the instances lock the claim holds, so a Session
         // a concurrent start just recorded cannot be judged gone.
@@ -1547,8 +1550,11 @@ pub(super) async fn claim_suggestion_link(
         // Read on the claim's own connection and profile; a failed lookup leaves
         // the source unset.
         let mut source_url = None;
-        let claim = host.with_suggestions_db(|conn, _current| {
-            let claim = crate::plugin::suggestions::claim_link(
+        let claim = host.with_suggestions_db(|conn, current| {
+            if trigger.is_some() && current != profile {
+                return Ok(Claim::Stale);
+            }
+            let claim = crate::plugin::suggestions::claim_link_with_trigger(
                 conn,
                 &profile,
                 &item.provider_id,
@@ -1557,6 +1563,10 @@ pub(super) async fn claim_suggestion_link(
                     session_id: &claim_id,
                     via,
                     auto_start: auto_start.as_ref(),
+                },
+                crate::plugin::suggestions::StartGuard {
+                    trigger: trigger.as_deref(),
+                    manual,
                 },
                 &|id| rows.iter().any(|i| i.id == id && !i.is_trashed()),
             )?;
@@ -1764,6 +1774,8 @@ pub(crate) struct CreateOrigin {
     /// Set when auto start asked for this create, recorded against the Session
     /// so the kind's in-flight limit counts it.
     pub(crate) auto_start: Option<crate::plugin::suggestions::AutoOrigin>,
+    /// A grouped suggestion is manual-only; a worker RPC cannot claim its link.
+    pub(crate) manual_suggestion: bool,
     /// Whether the caller may set a session's `mcp_access`; a fresh create that sets one without
     /// it is refused, after any replay of the same key has been answered.
     pub(crate) level_elevated: bool,
@@ -1792,6 +1804,7 @@ impl CreateOrigin {
             prompt_origin,
             via: crate::plugin::suggestions::StartedVia::Wizard,
             auto_start: None,
+            manual_suggestion: true,
             level_elevated: true,
             level_check: None,
             sandbox_omitted: false,
@@ -1816,6 +1829,7 @@ pub(crate) async fn create_session_with(
         prompt_origin: body_prompt_origin,
         via,
         auto_start,
+        manual_suggestion,
         level_elevated,
         level_check,
         sandbox_omitted,
@@ -2229,12 +2243,19 @@ pub(crate) async fn create_session_with(
     }
     if let Some(origin) = body.suggestion.clone() {
         let host = state.plugin_host.clone();
+        let expected_profile = body.suggestion_trigger.as_ref().and(origin.profile.clone());
         let published = tokio::task::spawn_blocking(move || {
             let Some(host) = host else {
                 return Ok(None);
             };
             let providers = crate::plugin::suggestions::providers();
             host.with_suggestions_db(|conn, profile| {
+                if expected_profile
+                    .as_deref()
+                    .is_some_and(|expected| expected != profile)
+                {
+                    return Ok(None);
+                }
                 let published =
                     crate::plugin::suggestions::is_published(conn, profile, &providers, &origin)?;
                 Ok::<_, anyhow::Error>(published.then(|| profile.to_string()))
@@ -2755,6 +2776,10 @@ pub(crate) async fn create_session_with(
         spec.session_id.as_deref().unwrap_or_default(),
         via,
         auto_start.as_ref(),
+        crate::plugin::suggestions::StartGuard {
+            trigger: body.suggestion_trigger.as_deref(),
+            manual: manual_suggestion,
+        },
     )
     .await
     {

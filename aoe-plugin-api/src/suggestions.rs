@@ -101,6 +101,17 @@ fn default_true() -> bool {
 #[serde(deny_unknown_fields)]
 pub struct SetSuggestions {
     pub items: Vec<Suggestion>,
+    /// Optional presentation groups of current member IDs; requires API 76.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<SuggestionGroup>>,
+}
+
+/// A presentation-only group. Neither order changes a member's identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuggestionGroup {
+    pub member_ids: Vec<String>,
+    pub anchor_order: Vec<String>,
 }
 
 /// Params of `suggestions.error`.

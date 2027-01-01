@@ -139,8 +139,8 @@ impl HomeView {
             self.update_selected();
             changed = true;
         }
-        for (key, answer) in polled.started {
-            self.apply_start_answer(key, answer);
+        for (target, answer) in polled.started {
+            self.apply_start_answer(target, answer);
             changed = true;
         }
         if let Some(error) = polled.error {
@@ -151,7 +151,16 @@ impl HomeView {
     }
 
     /// Shows what the daemon answered to a start, on the surface that asked.
-    fn apply_start_answer(&mut self, key: (String, String), answer: StartAnswer) {
+    fn apply_start_answer(
+        &mut self,
+        target: crate::tui::suggestions::ActionTarget,
+        answer: StartAnswer,
+    ) {
+        if target.origin != self.suggestions_feed.origin() {
+            self.flash_status("Suggestions changed while starting. Reload to see the result.");
+            return;
+        }
+        let key = target.key.clone();
         let shown = self.suggestions_pane_shown();
         let say = |this: &mut Self, message: String, error: bool| match &mut this.suggestions_view {
             Some(view) if shown && error => view.set_error(message),
@@ -198,7 +207,7 @@ impl HomeView {
                 };
                 say(self, message, false);
             }
-            StartAnswer::TrustChanged => self.suggestions_feed.restart_after_trust_change(key),
+            StartAnswer::TrustChanged => self.suggestions_feed.restart_after_trust_change(target),
             StartAnswer::NeedsTrust {
                 commands,
                 mcp_summaries,
@@ -232,11 +241,11 @@ impl HomeView {
                     .neutral()
                     .buttons("Approve and start", "Cancel"),
                 );
-                self.suggestions_feed.hold_trust(key, fingerprint);
+                self.suggestions_feed.hold_trust(target, fingerprint);
             }
             StartAnswer::NoProject => {
                 if let Some(view) = &mut self.suggestions_view {
-                    view.prepare(key, false, &mut self.suggestions_feed);
+                    view.prepare_target(target, false, &mut self.suggestions_feed);
                 }
             }
             StartAnswer::Failed(reason) => match &mut self.suggestions_view {
@@ -313,6 +322,7 @@ impl HomeView {
                 reason: start.reason,
                 source_text: start.source_text,
                 suggestion: start.suggestion,
+                suggestion_trigger: start.suggestion_trigger,
             },
         );
         Ok(dialog)

@@ -3,6 +3,7 @@ import { useReportFeatureOnce } from "../../hooks/useReportFeatureOnce";
 import { Play } from "lucide-react";
 import { dismissSuggestion, restoreSuggestion } from "../../lib/api";
 import { failureText, lockTitle, shortRef, STALE_REASON, startMenuFor } from "../../lib/suggestionPlan";
+import { memberArgs, suggestionCards, type SuggestionCard } from "../../lib/suggestionFilter";
 import { SidebarCompactContext } from "../../lib/sidebarCompact";
 import { toastBus } from "../../lib/toastBus";
 import type { SuggestionItem, SuggestionsSnapshot } from "../../lib/types";
@@ -50,7 +51,7 @@ export function SidebarSuggestions({
 
   if (!snapshot?.prefs.sidebar) return null;
   // A started suggestion is a Session already listed under its Project.
-  const active = snapshot.items.filter((item) => !item.dismissed && !item.started_session);
+  const active = suggestionCards(snapshot.items.filter((item) => !item.dismissed && !item.started_session));
   if (active.length === 0) return null;
   const unavailable = lockTitle(readOnly, offline, cityhall);
   const rowClass = `w-full text-left py-1.5 hover:bg-surface-800/40 cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
@@ -124,7 +125,7 @@ function SuggestedRows({
   compact,
   onEditPreset,
 }: {
-  items: SuggestionItem[];
+  items: SuggestionCard[];
   snapshot: SuggestionsSnapshot;
   ctrl: ReturnType<typeof useSuggestions>;
   readOnly: boolean;
@@ -140,20 +141,26 @@ function SuggestedRows({
   const dismiss = async (item: SuggestionItem) => {
     if (
       !(await ctrl.act(suggestionKey(item), () =>
-        dismissSuggestion(item.provider_id, item.id, "trigger", item.trigger),
+        dismissSuggestion(
+          item.provider_id,
+          item.id,
+          "trigger",
+          item.trigger,
+          ...(item.memberGroup ? [item.memberProfile] : []),
+        ),
       ))
     )
       return;
     toastBus.handler?.infoAction?.(
       `Dismissed \u201c${item.title}\u201d`,
       "Undo",
-      () => void ctrl.act(suggestionKey(item), () => restoreSuggestion(item.provider_id, item.id)),
+      () => void ctrl.act(suggestionKey(item), () => restoreSuggestion(...memberArgs(item))),
     );
   };
 
   return (
     <>
-      {items.map((item) => {
+      {items.map(({ anchor: item, others }) => {
         const key = suggestionKey(item);
         const descId = `sidebar-suggested-${key}-desc`;
         const failure = failures[key];
@@ -177,6 +184,8 @@ function SuggestedRows({
               </span>
             </span>
             <span id={descId} className="block truncate text-[11px] md:text-meta text-text-muted">
+              {item.memberGroup &&
+                (others.length ? others.length + 1 + " related · Manual start · " : "Manual start · ")}
               {failure
                 ? failureText(failure)
                 : item.stale

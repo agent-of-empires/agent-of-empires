@@ -1,4 +1,67 @@
-import type { SuggestionItem } from "./types";
+import type { SuggestionGroup, SuggestionItem, SuggestionsSnapshot } from "./types";
+
+/** Retain membership on captured items too (e.g. a pending hook review or Undo). */
+export function withMemberGroups(snapshot: SuggestionsSnapshot): SuggestionsSnapshot {
+  const members = new Map<string, Map<string, SuggestionGroup>>();
+  for (const provider of snapshot.providers) {
+    if (!provider.groups?.length) continue;
+    const groups = new Map<string, SuggestionGroup>();
+    for (const group of provider.groups) {
+      for (const id of group.member_ids) groups.set(id, group);
+    }
+    members.set(provider.id, groups);
+  }
+  if (!members.size) return snapshot;
+  const items = snapshot.items.map((item) => {
+    const memberGroup = members.get(item.provider_id)?.get(item.id);
+    return memberGroup ? { ...item, memberGroup, memberProfile: snapshot.profile } : item;
+  });
+  return { ...snapshot, items };
+}
+
+/** Older daemons reject extra request fields. Only grouped rows need the new one. */
+export function memberArgs(
+  item: Pick<SuggestionItem, "provider_id" | "id" | "memberGroup" | "trigger" | "memberProfile">,
+): [string, string, string?, string?] {
+  return item.memberGroup ? [item.provider_id, item.id, item.trigger, item.memberProfile] : [item.provider_id, item.id];
+}
+
+export interface SuggestionCard {
+  anchor: SuggestionItem;
+  others: SuggestionItem[];
+  key: string;
+}
+
+/** Filter first. The first visible member reserves the slot, not necessarily the anchor. */
+export function suggestionCards(items: SuggestionItem[]): SuggestionCard[] {
+  const visible = new Map<SuggestionGroup, Map<string, SuggestionItem>>();
+  for (const item of items) {
+    const group = item.memberGroup;
+    if (!group) continue;
+    const members = visible.get(group) ?? new Map<string, SuggestionItem>();
+    members.set(item.id, item);
+    visible.set(group, members);
+  }
+  const cards: SuggestionCard[] = [];
+  for (const item of items) {
+    const group = item.memberGroup;
+    if (!group) {
+      cards.push({ anchor: item, others: [], key: JSON.stringify([item.provider_id, item.id]) });
+      continue;
+    }
+    const members = visible.get(group);
+    if (!members) continue;
+    visible.delete(group);
+    const anchor = group.anchor_order.map((id) => members.get(id)).find((m) => m !== undefined) ?? item;
+    const others = group.member_ids
+      .map((id) => members.get(id))
+      .filter((m): m is SuggestionItem => !!m && m !== anchor);
+    // Expanding a card survives a rerank but not a split or a change of membership.
+    const key = JSON.stringify([item.memberProfile, item.provider_id, [...group.member_ids].sort()]);
+    cards.push({ anchor, others, key });
+  }
+  return cards;
+}
 
 /** A selected chip: every key under an org, or one exact key. */
 export type KeyChip = { org: string } | { key: string };

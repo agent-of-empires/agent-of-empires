@@ -2,6 +2,7 @@ import { useLayoutEffect, useState } from "react";
 import type { SessionResponse } from "../lib/types";
 import { useReportFeatureOnce } from "../hooks/useReportFeatureOnce";
 import { liveSession } from "../lib/suggestionPlan";
+import { suggestionCards } from "../lib/suggestionFilter";
 import { isPluginProvider } from "../lib/suggestionProviders";
 import { SuggestionsAgentGuide } from "./SuggestionsAgentGuide";
 import { StartedPromptNote } from "./PromptBlockedNote";
@@ -98,7 +99,7 @@ export function DashboardSuggestions({
   }
   if (!listed || !(qualifies || shown)) return null;
 
-  const active = snapshot.items.filter((item) => !item.dismissed);
+  const active = suggestionCards(snapshot.items.filter((item) => !item.dismissed));
   const rows = active.slice(0, wide ? 3 : 2);
   // A provider that is off is never asked, so it stays "pending" forever.
   const on = snapshot.providers.filter((p) => p.enabled);
@@ -135,7 +136,7 @@ export function DashboardSuggestions({
         </a>
       </div>
       <ul className="rounded-lg border border-surface-700/40 bg-surface-900">
-        {rows.map((item) => (
+        {rows.map(({ anchor: item, others }) => (
           <SuggestionRow
             key={suggestionKey(item)}
             title={item.title}
@@ -149,11 +150,18 @@ export function DashboardSuggestions({
             stale={item.stale}
             failure={failures[suggestionKey(item)]}
             note={
-              <StartedPromptNote
-                session={liveSession(item.started_session, sessions)}
-                onTryAgain={() => ctrl.retryBlocked(item)}
-                disabled={readOnly || offline}
-              />
+              <>
+                {item.memberGroup && (
+                  <button type="button" onClick={onViewAll} className={BUTTON_INLINE}>
+                    {others.length ? "View " + (others.length + 1) + " related" : "View suggestions"} · Manual start
+                  </button>
+                )}
+                <StartedPromptNote
+                  session={liveSession(item.started_session, sessions)}
+                  onTryAgain={() => ctrl.retryBlocked(item)}
+                  disabled={readOnly || offline}
+                />
+              </>
             }
             actions={
               <SuggestionItemActions

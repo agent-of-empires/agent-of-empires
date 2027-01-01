@@ -26,13 +26,17 @@ Suggestions stay off until you set them up. A **New: suggested sessions** tip sh
 
 The homepage shows up to 3 suggestions (2 on a narrow screen) under "Suggested sessions", with **View all (N)** linking to `/suggestions`. The section stays hidden until a first suggestion exists, unless a provider reports an error or suggestions setup just finished. Once shown, it stays while the dashboard is open. Turn the section off in Settings › Suggestions.
 
-The full view lists every suggestion, one line per row, grouped by repo:
+A provider can group related suggestions into one card. Choose **N related** in the full view to see the other members. Search and filters run first: the highest-ranked match sets the card's position and the provider chooses the lead from the matches. A member from another repo keeps its full source reference. The homepage and sidebar preview only the lead.
+
+Each member has its own draft. Start, dismiss or restore the row you mean; an action never operates on the whole card. **Select all shown** excludes folded rows. Grouped members require a manual start, even with auto start enabled for their kind. A rank change alone preserves dismissals and Session links. A changed draft, including a switch from a combined draft to an individual one, can bring back a suggestion dismissed until its trigger changes.
+
+The full view groups cards by the lead's repo:
 
 - Two header rows: the title with a status line (the count and each provider's "Updated 2 min ago", "Waiting for first results", "Nothing new", "Refreshing…" or "Couldn't refresh: <error>"), **Refresh** and the gear for Settings › Suggestions; then **Search**, **All repos ▾** and **All kinds ▾**. Items from a failing provider stay listed from the last fetch.
 - **Search** matches the title, source reference, reason and repo, ignoring case. **All repos ▾** lists the repos with counts. Keys of the form `org/repo` are grouped: the org row selects everything under that org, a repo row only that repository. **All kinds ▾** narrows to kinds such as Review requests. Selected rows combine, and **Clear filters** resets them.
 - Source chips (**All**, one per source) appear only with two or more sources, and **Dismissed** once something is dismissed.
 - Each repo group has a header with the count that collapses its rows. Rows show `#123` rather than `owner/repo#123`, then the reason once, such as "Review requested", then "by <author>" when the plugin reports one. A repo with no linked Project says so in its header.
-- On a phone each row takes two lines, and **Start**, **▾** and ✕ keep a 44px tap area. **▾** opens as a bottom sheet.
+- On a phone the title and reason take two lines, and **Start**, **▾** and ✕ keep a 44px tap area. **▾** opens as a bottom sheet.
 
 ### Starting one
 
@@ -133,6 +137,7 @@ Strict mode moves the letters by Home's rule: a bare letter takes Shift, and a S
 | Key | Strict mode | Action |
 |---|---|---|
 | `j` / `k` | `j` / `k` | Select |
+| Tab, → / ← | Tab, → / ← | Toggle, expand or collapse related suggestions. Start or dismiss the selected member only |
 | Enter | Enter | Start with the preset. On a started item it opens the session |
 | `e` | `E` | Start with changes: opens the New session dialog prefilled from the kind's preset and the final prompt |
 | `N` | `Ctrl+N` | Another session for the item that does not take its link, so a started item can have more than one |

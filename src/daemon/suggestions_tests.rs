@@ -59,7 +59,7 @@ async fn item_changes_name_the_profile_they_were_chosen_under() {
         .await
         .unwrap();
     client
-        .prepare_suggestion(Some("work"), "gh", "1")
+        .prepare_suggestion(Some("work"), "gh", "1", Some("occurrence"))
         .await
         .unwrap();
     server.abort();
@@ -70,6 +70,7 @@ async fn item_changes_name_the_profile_they_were_chosen_under() {
     for body in &bodies {
         assert_eq!(body["expected_profile"], "work");
     }
+    assert_eq!(bodies[4]["trigger"], "occurrence");
     assert_eq!(bodies[1]["scope"], "trigger", "{bodies:?}");
     assert_eq!(
         bodies[1]["trigger"], "occurrence",
@@ -152,7 +153,7 @@ async fn a_prepare_refusal_keeps_the_daemons_explanation_or_its_typed_code() {
     ] {
         let (client, server) = serve(app).await;
         let error = client
-            .prepare_suggestion(None, "gh", "1")
+            .prepare_suggestion(None, "gh", "1", None)
             .await
             .unwrap_err();
         server.abort();

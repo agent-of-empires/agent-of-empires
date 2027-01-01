@@ -187,9 +187,7 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
         }))
         .into_response();
     };
-    let profile = host.suggestions_profile();
     let refreshing = host.refreshing_suggestions();
-    let reported_profile = profile.clone();
     let live_ids: std::collections::HashSet<String> = {
         let instances = state.instances.read().await;
         instances
@@ -200,22 +198,24 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
     };
     let result = tokio::task::spawn_blocking(move || {
         let providers = suggestions::providers();
-        // Disk reads stay off the store lock.
-        let registered = crate::session::projects::load_merged(&profile)?;
-        let (mut snapshot, mappings, links, presets) =
+        let (profile, mut snapshot, mappings, links, presets) =
             host.with_suggestions_db(|conn, profile| {
                 let mut snapshot = suggestions::snapshot(conn, profile, &providers)?;
                 suggestions::attach_auto(conn, profile, &mut snapshot)?;
                 Ok::<_, anyhow::Error>((
+                    profile.to_string(),
                     snapshot,
                     suggestions::load_mappings(conn, profile)?,
                     suggestions::links(conn, profile, &|id| live_ids.contains(id))?,
                     suggestions::presets(conn, profile)?,
                 ))
             })?;
-        // Canonicalizing paths hits the filesystem: keep it off the store lock.
+        // Use the profile of the rows just read, not a separately sampled
+        // profile that might have switched. Disk reads stay off the store lock.
+        let registered = crate::session::projects::load_merged(&profile)?;
         suggestions::attach_projects(&mappings, &mut snapshot, &registered);
         suggestions::attach_presets(&profile, &presets, &registered, &mut snapshot);
+        snapshot["profile"] = json!(profile);
         Ok::<_, anyhow::Error>((snapshot, links))
     })
     .await;
@@ -233,7 +233,6 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
             };
             suggestions::attach_started(&mut snapshot, &started);
             suggestions::attach_refreshing(&mut snapshot, &refreshing);
-            snapshot["profile"] = json!(reported_profile);
             snapshot["setup_offered"] = json!(crate::plugin::featured::FeaturedIndex::load()
                 .is_ok_and(|index| index.offers_suggestions()));
             Json(snapshot).into_response()
@@ -340,8 +339,18 @@ async fn set_dismissed(
     let Some(provider) = find_provider(&item.provider_id) else {
         return unknown_provider();
     };
+    let expected_profile = item
+        .expected_profile
+        .clone()
+        .or_else(|| item.trigger.as_ref().map(|_| host.suggestions_profile()));
     let result = tokio::task::spawn_blocking(move || {
         host.with_suggestions_db(|conn, profile| {
+            if expected_profile
+                .as_deref()
+                .is_some_and(|expected| expected != profile)
+            {
+                return Ok(false);
+            }
             suggestions::set_dismissed(
                 conn,
                 profile,
@@ -684,8 +693,13 @@ fn prefill_for(
     provider: &Provider,
     id: &str,
     expected_occurrence: Option<(&str, &str)>,
+    guard: suggestions::StartGuard<'_>,
+    expected_profile: Option<&str>,
 ) -> anyhow::Result<Option<Result<serde_json::Value, PrepareRefusal>>> {
     let (profile, found, preset) = host.with_suggestions_db(|conn, profile| {
+        if expected_profile.is_some_and(|expected| expected != profile) {
+            return Ok((profile.to_string(), None, None));
+        }
         if let Some((criterion, trigger)) = expected_occurrence {
             let live = suggestions::live_occurrence(conn, profile, provider, id)?;
             if !live.as_ref().is_some_and(|(live_criterion, live_trigger)| {
@@ -695,6 +709,16 @@ fn prefill_for(
             }
         }
         let found = suggestions::find_item_with_mapping(conn, profile, provider, id)?;
+        if let Some((item, _)) = &found {
+            if guard
+                .trigger
+                .is_some_and(|trigger| trigger != suggestions::trigger_hash(item))
+                || ((!guard.manual || guard.trigger.is_none())
+                    && suggestions::is_grouped(conn, profile, &provider.id, id)?)
+            {
+                return Ok((profile.to_string(), None, None));
+            }
+        }
         let preset = match &found {
             Some((found, _)) => suggestions::preset(conn, profile, &provider.id, &found.criterion)?,
             None => None,
@@ -734,6 +758,8 @@ pub struct StartBody {
     expected_profile: Option<String>,
     provider_id: String,
     id: String,
+    #[serde(default)]
+    trigger: Option<String>,
     /// Link the item's repo to this Project first, then start.
     #[serde(default)]
     project: Option<StartProject>,
@@ -765,23 +791,40 @@ fn link_project(
     provider: &Provider,
     id: &str,
     path: &str,
-) -> anyhow::Result<Result<(), String>> {
-    let registered = crate::session::projects::load_merged(&host.suggestions_profile())?;
+    guard: suggestions::StartGuard<'_>,
+    expected_profile: Option<&str>,
+) -> anyhow::Result<Option<Result<(), String>>> {
+    let served = host.suggestions_profile();
+    let registered = crate::session::projects::load_merged(expected_profile.unwrap_or(&served))?;
     host.with_suggestions_db(|conn, profile| {
+        if expected_profile.is_some_and(|expected| expected != profile) {
+            return Ok(None);
+        }
         let Some((item, existing)) =
             suggestions::find_item_with_mapping(conn, profile, provider, id)?
         else {
-            return Ok(Err("That suggestion is no longer published".to_string()));
+            return Ok(None);
         };
+        if item.stale
+            || guard
+                .trigger
+                .is_some_and(|expected| expected != suggestions::trigger_hash(&item))
+            || ((!guard.manual || guard.trigger.is_none())
+                && suggestions::is_grouped(conn, profile, &provider.id, id)?)
+        {
+            return Ok(None);
+        }
         let Some(key) = item.mapping_key else {
-            return Ok(Err("This suggestion names no repo to link".to_string()));
+            return Ok(Some(Err(
+                "This suggestion names no repo to link".to_string()
+            )));
         };
         // The chosen Project moves to the front; the others stay, minus any
         // that are no longer registered, up to MAX_MAPPING_PROJECTS.
         let mut projects =
             match suggestions::normalize_mapping(&key, &[path.to_string()], &registered) {
                 Ok(projects) => projects,
-                Err(message) => return Ok(Err(message)),
+                Err(message) => return Ok(Some(Err(message))),
             };
         for extra in existing.unwrap_or_default() {
             if let Ok(kept) = suggestions::normalize_mapping(&key, &[extra], &registered) {
@@ -793,7 +836,7 @@ fn link_project(
             }
         }
         suggestions::put_mapping(conn, profile, &provider.id, &key, &projects)?;
-        Ok(Ok(()))
+        Ok(Some(Ok(())))
     })
 }
 
@@ -945,6 +988,8 @@ pub struct StartBatchBody {
 pub struct StartBatchItem {
     provider_id: String,
     id: String,
+    #[serde(default)]
+    trigger: Option<String>,
 }
 
 type ProjectLocks =
@@ -1039,42 +1084,57 @@ pub async fn start_suggestions(
             format!("items must hold 1 to {MAX_START_BATCH} suggestions"),
         );
     }
+    let expected_profile = body.expected_profile.or_else(|| {
+        body.items
+            .iter()
+            .any(|item| item.trigger.is_some())
+            .then(|| host.suggestions_profile())
+    });
     let batch = BatchStart {
         requested: std::time::Instant::now(),
         locks: Default::default(),
     };
-    let results = start_in_order(body.items, |StartBatchItem { provider_id, id }| {
-        let (state, batch) = (state.clone(), batch.clone());
-        async move {
-            let response = start_suggestion_with(
-                &state,
-                Ok(Json(StartBody {
-                    expected_profile: None,
-                    provider_id: provider_id.clone(),
-                    id: id.clone(),
-                    project: None,
-                    approve_hooks: false,
-                    review_fingerprint: None,
-                })),
-                None,
-                Some(batch),
-                None,
-            )
-            .await;
-            let (status, answer) = response_json(response).await.unwrap_or_else(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "error": "response_read_failed" }),
+    let results = start_in_order(
+        body.items,
+        |StartBatchItem {
+             provider_id,
+             id,
+             trigger,
+         }| {
+            let (state, batch) = (state.clone(), batch.clone());
+            let expected_profile = expected_profile.clone();
+            async move {
+                let response = start_suggestion_with(
+                    &state,
+                    Ok(Json(StartBody {
+                        expected_profile,
+                        provider_id: provider_id.clone(),
+                        id: id.clone(),
+                        trigger,
+                        project: None,
+                        approve_hooks: false,
+                        review_fingerprint: None,
+                    })),
+                    None,
+                    Some(batch),
+                    None,
                 )
-            });
-            json!({
-                "provider_id": provider_id,
-                "id": id,
-                "status": status.as_u16(),
-                "body": answer,
-            })
-        }
-    })
+                .await;
+                let (status, answer) = response_json(response).await.unwrap_or_else(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": "response_read_failed" }),
+                    )
+                });
+                json!({
+                    "provider_id": provider_id,
+                    "id": id,
+                    "status": status.as_u16(),
+                    "body": answer,
+                })
+            }
+        },
+    )
     .await;
     Json(json!({ "results": results })).into_response()
 }
@@ -1117,11 +1177,14 @@ pub(super) async fn start_suggestion_with(
     let StartBody {
         provider_id,
         id,
+        trigger,
         project,
         approve_hooks,
         review_fingerprint,
-        expected_profile: _,
+        expected_profile,
     } = body;
+    let expected_profile =
+        expected_profile.or_else(|| trigger.as_ref().map(|_| host.suggestions_profile()));
 
     // The sweep selected one occurrence; refuse when the published item has
     // been replaced since then, so its identity is carried into the create.
@@ -1132,22 +1195,50 @@ pub(super) async fn start_suggestion_with(
             .map(|expected| (origin.criterion.clone(), expected.to_string()))
     });
 
+    let manual = worker.is_none() && auto.is_none();
     let prefill = {
+        let trigger = trigger.clone();
+        let expected_profile = expected_profile.clone();
         let (host, id) = (host.clone(), id.clone());
         tokio::task::spawn_blocking(move || {
             if let Some(project) = project {
-                if let Err(message) = link_project(&host, &provider, &id, &project.path)? {
-                    return Ok(Err(api_error(
-                        StatusCode::BAD_REQUEST,
-                        "validation_failed",
-                        message,
-                    )));
+                match link_project(
+                    &host,
+                    &provider,
+                    &id,
+                    &project.path,
+                    suggestions::StartGuard {
+                        trigger: trigger.as_deref(),
+                        manual,
+                    },
+                    expected_profile.as_deref(),
+                )? {
+                    None => return Ok(Err(stale_item())),
+                    Some(Err(message)) => {
+                        return Ok(Err(api_error(
+                            StatusCode::BAD_REQUEST,
+                            "validation_failed",
+                            message,
+                        )))
+                    }
+                    Some(Ok(())) => {}
                 }
             }
             let expected_occurrence = expected_occurrence
                 .as_ref()
                 .map(|(criterion, trigger)| (criterion.as_str(), trigger.as_str()));
-            prefill_for(&host, &provider, &id, expected_occurrence).map(Ok)
+            prefill_for(
+                &host,
+                &provider,
+                &id,
+                expected_occurrence,
+                suggestions::StartGuard {
+                    trigger: trigger.as_deref(),
+                    manual,
+                },
+                expected_profile.as_deref(),
+            )
+            .map(Ok)
         })
         .await
     };
@@ -1292,10 +1383,16 @@ pub(super) async fn start_suggestion_with(
         prompt,
         (trust_hooks, trust_review),
     );
-    let create = match create {
+    let mut create = match create {
         Ok(create) => create,
         Err(error) => return internal(error),
     };
+    if trigger.is_some() {
+        if let Some(origin) = create.suggestion.as_mut() {
+            origin.profile = expected_profile;
+        }
+    }
+    create.suggestion_trigger = trigger;
     let reference = uuid::Uuid::new_v4().to_string();
     let _project_dir = match &batch {
         Some(batch) if !create.worktree_enabled => {
@@ -1314,6 +1411,7 @@ pub(super) async fn start_suggestion_with(
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: crate::plugin::suggestions::StartedVia::Start(sent),
             auto_start: auto,
+            manual_suggestion: manual,
             level_elevated: true,
             level_check: None,
             sandbox_omitted: false,
@@ -1347,8 +1445,24 @@ pub async fn prepare_suggestion(
     let Some(provider) = find_provider(&item.provider_id) else {
         return unknown_provider();
     };
-    let result =
-        tokio::task::spawn_blocking(move || prefill_for(&host, &provider, &item.id, None)).await;
+    let expected_profile = item
+        .expected_profile
+        .clone()
+        .or_else(|| item.trigger.as_ref().map(|_| host.suggestions_profile()));
+    let result = tokio::task::spawn_blocking(move || {
+        prefill_for(
+            &host,
+            &provider,
+            &item.id,
+            None,
+            suggestions::StartGuard {
+                trigger: item.trigger.as_deref(),
+                manual: true,
+            },
+            expected_profile.as_deref(),
+        )
+    })
+    .await;
     match result {
         Ok(Ok(Some(Ok(prefill)))) => Json(prefill).into_response(),
         Ok(Ok(Some(Err(refusal)))) => refusal_response(refusal),

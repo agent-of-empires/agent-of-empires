@@ -591,7 +591,8 @@ export interface CreateSessionRequest {
   /** Untrusted source text; the server composes it into the prompt. Omitted when empty. */
   issue_text?: string;
   /** Links the new Session to the suggestion it starts from; omitted by "Start another". */
-  suggestion?: { provider_id: string; id: string };
+  suggestion?: { provider_id: string; id: string; profile?: string };
+  suggestion_trigger?: string;
   profile?: string;
   view?: "structured" | "terminal";
   agent_model?: string;
@@ -835,7 +836,14 @@ export interface SuggestionSetupCheck {
   fix: string;
 }
 
+export interface SuggestionGroup {
+  member_ids: string[];
+  anchor_order: string[];
+}
+
 export interface SuggestionProvider {
+  /** Snapshot-local, provider-scoped references. No action targets a group. */
+  groups?: SuggestionGroup[];
   id: string;
   name: string;
   status: "pending" | "ok" | "error";
@@ -895,6 +903,9 @@ export interface SuggestionProject {
 
 /** `preview`, `reason` and `author` are provider text and untrusted; only `draft` seeds a prompt. */
 export interface SuggestionItem {
+  /** Client-only membership resolved from the same snapshot as this occurrence. */
+  memberGroup?: SuggestionGroup;
+  memberProfile?: string;
   id: string;
   provider_id: string;
   title: string;
@@ -932,6 +943,7 @@ export interface SuggestionItem {
 }
 
 export interface SuggestionsSnapshot {
+  profile?: string;
   providers: SuggestionProvider[];
   items: SuggestionItem[];
   prefs: SuggestionPrefs;

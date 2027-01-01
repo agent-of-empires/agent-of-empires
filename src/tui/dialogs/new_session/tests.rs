@@ -74,6 +74,7 @@ fn github_origin() -> super::PromptOrigin {
         reason: "review requested from you".to_string(),
         source_text: Some("PR body: please review the \u{1b}[1mRFC\u{1b}[0m".to_string()),
         suggestion: None,
+        suggestion_trigger: None,
     }
 }
 
@@ -1568,6 +1569,33 @@ fn workspace_toggle_follows_config_and_is_forced_by_extra_repos() {
     dialog.title = Input::new("t".to_string());
     let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
     assert!(!data.workspace);
+}
+
+#[test]
+fn a_linked_suggestion_submission_keeps_its_serving_profile_and_trigger() {
+    for linked in [true, false] {
+        let mut dialog = single_tool_dialog();
+        let mut origin = github_origin();
+        origin.suggestion = linked.then(|| crate::session::SuggestionOrigin {
+            provider_id: "github".into(),
+            id: "4562".into(),
+            profile: Some("work".into()),
+            source_url: None,
+        });
+        origin.suggestion_trigger = Some("occurrence".into());
+        dialog.set_suggestion("Review PR 4562".into(), origin);
+        let data = submitted(dialog.handle_key(key(KeyCode::Enter)));
+        assert_eq!(
+            data.suggestion
+                .as_ref()
+                .and_then(|origin| origin.profile.as_deref()),
+            linked.then_some("work")
+        );
+        assert_eq!(
+            data.suggestion_trigger.as_deref(),
+            linked.then_some("occurrence")
+        );
+    }
 }
 
 #[test]

@@ -17,6 +17,7 @@ import {
 } from "../lib/api";
 import { useServerDown } from "../lib/connectionState";
 import { onSuggestionsChanged } from "../lib/suggestionEvents";
+import { memberArgs, withMemberGroups } from "../lib/suggestionFilter";
 import { reportError, toastBus } from "../lib/toastBus";
 import { STALE_NOTICE, toWizardPrefill } from "../lib/suggestionPrefill";
 import type { SuggestionItem, SuggestionsSnapshot } from "../lib/types";
@@ -43,7 +44,9 @@ const REFRESH_POLL_MS = 2000;
 // ponytail: no push channel for suggestions, so an idle view polls; replace with a Daemon event if one lands.
 const IDLE_POLL_MS = 60_000;
 const UNDO_MS = 10_000;
-export const suggestionKey = (item: SuggestionItem) => `${item.provider_id}:${item.id}`;
+// Do not retarget an open menu, a pending hook review, or a late result to a replacement draft.
+export const suggestionKey = (item: SuggestionItem) =>
+  JSON.stringify([item.memberProfile, item.provider_id, item.id, item.memberGroup ? item.trigger : null]);
 
 /**
  * Snapshot plus the mutations both suggestion views share. Every mutation reloads the snapshot.
@@ -78,7 +81,7 @@ export function useSuggestions(
 
   const apply = useCallback((data: SuggestionsSnapshot | null, seq: number) => {
     if (!mounted.current || seq !== loadSeq.current) return;
-    if (data) setSnapshot(data);
+    if (data) setSnapshot(withMemberGroups(data));
     failed.current = !data;
     setLoadFailed(!data);
     setLoading(false);
@@ -147,7 +150,11 @@ export function useSuggestions(
     const key = suggestionKey(item);
     setStarting((s) => (s.includes(key) ? s : [...s, key]));
     setNotice(null);
-    const result = await startSuggestion(item.provider_id, item.id, options);
+    const result = await startSuggestion(
+      item.provider_id,
+      item.id,
+      item.memberGroup ? { ...options, trigger: item.trigger, expected_profile: item.memberProfile } : options,
+    );
     return settle(item, result, options, batch);
   };
 
@@ -260,9 +267,14 @@ export function useSuggestions(
     setStarting((s) => [...s, ...keys.filter((k) => !s.includes(k))]);
     setNotice(null);
     const results: StartResult[] = [];
+    const profile = items.find((item) => item.memberGroup)?.memberProfile;
     for (let i = 0; i < items.length; i += START_BATCH_MAX) {
-      const chunk = items.slice(i, i + START_BATCH_MAX).map(({ provider_id, id }) => ({ provider_id, id }));
-      results.push(...(await startSuggestions(chunk)));
+      const chunk = items
+        .slice(i, i + START_BATCH_MAX)
+        .map(({ provider_id, id, memberGroup, trigger }) =>
+          memberGroup ? { provider_id, id, trigger } : { provider_id, id },
+        );
+      results.push(...(await (profile ? startSuggestions(chunk, profile) : startSuggestions(chunk))));
     }
     const tally = { started: 0, review: 0, attention: 0 };
     for (const [i, item] of items.entries()) {
@@ -304,7 +316,7 @@ export function useSuggestions(
     const key = suggestionKey(item);
     setBusy(key);
     setNotice(null);
-    const result = await prepareSuggestion(item.provider_id, item.id);
+    const result = await prepareSuggestion(...memberArgs(item));
     if (!mounted.current) return;
     if (result.ok) {
       const failure = failures[key];
@@ -312,7 +324,7 @@ export function useSuggestions(
       const provider = snapshot?.providers.find((p) => p.id === item.provider_id);
       const label = provider?.name ?? item.provider_id;
       const kindLabel = provider?.sources.find((src) => src.criterion === item.criterion)?.label;
-      const link = another ? undefined : { provider_id: item.provider_id, id: item.id };
+      const link = another ? undefined : { provider_id: item.provider_id, id: item.id, profile: item.memberProfile };
       setBusy(null);
       onPrepare(
         toWizardPrefill(
@@ -327,6 +339,7 @@ export function useSuggestions(
           },
           { providerId: item.provider_id, criterion: item.criterion },
           link,
+          link && item.memberGroup ? item.trigger : undefined,
         ),
       );
       return;
@@ -372,8 +385,14 @@ export function useDismissUndo(act: (key: string, run: () => Promise<SuggestionR
   const dismiss = async (item: SuggestionItem, dismissed: boolean, scope: "item" | "trigger" = "trigger") => {
     const ok = await act(suggestionKey(item), () =>
       dismissed
-        ? dismissSuggestion(item.provider_id, item.id, scope, item.trigger)
-        : restoreSuggestion(item.provider_id, item.id),
+        ? dismissSuggestion(
+            item.provider_id,
+            item.id,
+            scope,
+            scope === "trigger" || item.memberGroup ? item.trigger : undefined,
+            ...(item.memberGroup ? [item.memberProfile] : []),
+          )
+        : restoreSuggestion(...memberArgs(item)),
     );
     if (!ok) return;
     clearTimeout(timer.current);

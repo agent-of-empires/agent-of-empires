@@ -24,7 +24,7 @@ pub use manifest::{
 };
 pub use suggestions::{
     CheckStatus, SetChecks, SetSuggestions, SetupCheck, Suggestion, SuggestionDraft, SuggestionFix,
-    SuggestionSource, SuggestionsError, SuggestionsSpec,
+    SuggestionGroup, SuggestionSource, SuggestionsError, SuggestionsSpec,
 };
 
 pub use mcp::{

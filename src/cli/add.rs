@@ -556,6 +556,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         command_override: args.cmd_override.unwrap_or_default(),
         custom_instruction: None,
         suggestion: None,
+        suggestion_trigger: None,
         profile: Some(profile.clone()),
         // Omitted unless a flag asks for a view, so the Daemon opens the Agent's
         // configured default view. A terminal fork keeps its required terminal view.

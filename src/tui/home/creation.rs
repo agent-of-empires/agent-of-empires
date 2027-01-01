@@ -758,6 +758,7 @@ pub(super) fn wizard_create_body(
         initial_prompt: data.initial_prompt.clone(),
         issue_text: data.issue_text.clone(),
         suggestion: data.suggestion.clone(),
+        suggestion_trigger: data.suggestion_trigger.clone(),
         profile: Some(data.profile.clone()),
         // The dialog resolved this against the selected Agent's default view, so it is
         // the view the user saw in the toggle.

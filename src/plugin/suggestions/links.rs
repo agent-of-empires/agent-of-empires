@@ -100,6 +100,12 @@ pub struct Start<'a> {
     pub auto_start: Option<&'a AutoOrigin>,
 }
 
+/// The displayed occurrence, and whether a human-facing surface requested it.
+pub struct StartGuard<'a> {
+    pub trigger: Option<&'a str>,
+    pub manual: bool,
+}
+
 /// Claims the primary link of an item for `start`'s Session. A link is taken
 /// over when its Session is not `is_live` (trashed or gone; asked inside the
 /// claim, so the answer is not older than the row) and its claim is no longer in
@@ -110,6 +116,31 @@ pub fn claim_link(
     provider_id: &str,
     item_id: &str,
     start: Start<'_>,
+    is_live: &dyn Fn(&str) -> bool,
+) -> rusqlite::Result<Claim> {
+    claim_link_with_trigger(
+        conn,
+        profile,
+        provider_id,
+        item_id,
+        start,
+        StartGuard {
+            trigger: None,
+            manual: true,
+        },
+        is_live,
+    )
+}
+
+/// A grouped item can only be started manually with the occurrence the client saw.
+/// Flat clients retain the legacy behavior when they omit the trigger.
+pub fn claim_link_with_trigger(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+    start: Start<'_>,
+    guard: StartGuard<'_>,
     is_live: &dyn Fn(&str) -> bool,
 ) -> rusqlite::Result<Claim> {
     let Start {
@@ -128,6 +159,12 @@ pub fn claim_link(
     let Some((criterion, trigger)) = live else {
         return Ok(Claim::Stale);
     };
+    let grouped = is_grouped(&tx, profile, provider_id, item_id)?;
+    if guard.trigger.is_some_and(|expected| expected != trigger)
+        || grouped && (auto_start.is_some() || !guard.manual || guard.trigger.is_none())
+    {
+        return Ok(Claim::Stale);
+    }
     if let Some(origin) = auto_start {
         if let Some(expected) = origin.occurrence.as_deref() {
             if (criterion.as_str(), trigger.as_str()) != (origin.criterion.as_str(), expected) {

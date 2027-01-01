@@ -8,11 +8,13 @@ export function toWizardPrefill(
   source: NonNullable<WizardPrefill["source"]>,
   kind?: { providerId: string; criterion: string },
   suggestion?: WizardPrefill["suggestion"],
+  suggestionTrigger?: string,
 ): WizardPrefill {
   return {
     source,
     template: kind,
     suggestion,
+    suggestionTrigger,
     title: p.title || undefined,
     path: p.project?.path,
     // No resolved project: open the picker, so the prompt never lands in the last-used repo.

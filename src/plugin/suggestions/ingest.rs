@@ -49,6 +49,12 @@ fn set_at(
         DispatchError::invalid_params(format!("invalid suggestions.set params: {e}"))
     })?;
     let total = request.items.len();
+    let groups = request.groups.unwrap_or_default();
+    if params.get("groups").is_some() && api_version < GROUPS_API_VERSION {
+        return Err(DispatchError::invalid_params(
+            "groups requires api_version >= 76",
+        ));
+    }
     // `unchecked_`: the connection is only reachable as `&Connection` behind the host mutex.
     // Immediate takes the write lock before the reconciliation reads.
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
@@ -56,6 +62,7 @@ fn set_at(
     let overrides = overrides(&tx, profile, provider_id).map_err(db_error)?;
     let mut validated =
         validate_items(spec, api_version, request.items).map_err(DispatchError::invalid_params)?;
+    validate_groups(&tx, profile, provider_id, &validated, &groups)?;
     let renames = item_renames(&validated);
     let published_hashes: HashMap<String, String> = validated
         .iter()
@@ -121,6 +128,7 @@ fn set_at(
         )
         .map_err(db_error)?;
     }
+    replace_groups(&tx, profile, provider_id, &kept, &groups).map_err(db_error)?;
     prune_trigger_dismissals(&tx, profile, provider_id, &kept).map_err(db_error)?;
     record_status(&tx, profile, provider_id, None).map_err(db_error)?;
     tx.commit().map_err(db_error)?;

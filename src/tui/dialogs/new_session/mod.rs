@@ -127,6 +127,7 @@ pub struct PromptOrigin {
     pub source_text: Option<String>,
     /// Links the created Session to the suggestion; `None` for "Start another".
     pub suggestion: Option<crate::session::SuggestionOrigin>,
+    pub suggestion_trigger: Option<String>,
 }
 
 #[derive(Clone)]
@@ -170,6 +171,7 @@ pub struct NewSessionData {
     /// The prompt origin's source text, set only when the user ticked "Issue text".
     pub issue_text: Option<String>,
     pub suggestion: Option<crate::session::SuggestionOrigin>,
+    pub suggestion_trigger: Option<String>,
 }
 
 /// The one conversion from wizard output to builder input, so a new field
@@ -3151,6 +3153,10 @@ impl NewSessionDialog {
                 .prompt_origin
                 .as_ref()
                 .and_then(|origin| origin.suggestion.clone()),
+            suggestion_trigger: self.prompt_origin.as_ref().and_then(|origin| {
+                origin.suggestion.as_ref()?;
+                origin.suggestion_trigger.clone()
+            }),
         })
     }
 

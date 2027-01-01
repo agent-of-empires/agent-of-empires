@@ -340,6 +340,8 @@ pub struct CreateSessionBody {
     /// Suggestion this session starts from; omitted by "Start another".
     #[serde(default)]
     pub suggestion: Option<SuggestionOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion_trigger: Option<String>,
     pub profile: Option<String>,
     /// An explicit view requires an ACP-capable agent. Omitted asks the Daemon for the
     /// Agent's configured default view, which is terminal when that Agent cannot run
