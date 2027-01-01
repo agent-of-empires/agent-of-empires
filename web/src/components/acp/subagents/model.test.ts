@@ -126,14 +126,11 @@ describe("fromInline resumed background child", () => {
     expect(record.earlierReport).toBe("first report");
   });
 
-  it("keeps the first report of a child that ran once, or carries no run count", () => {
-    const once = roster({ state: "idle", stop_reason: "end_turn", runs: 1 });
-    for (const idle of [once, roster({ state: "idle", stop_reason: "end_turn" })]) {
-      const record = fromInline(launch, first, [], idle);
-      expect(record.report).toBe("first report");
-      expect(record.earlierReport).toBeUndefined();
-      expect(record.endedAt).toBe(first.at);
-    }
+  it.each([undefined, 1, 2])("uses run count %s for an unmarked legacy result without child calls", (runs) => {
+    const record = fromInline(launch, first, [], roster({ state: "idle", stop_reason: "end_turn", runs }));
+    expect(record.report).toBe(runs === 2 ? "" : "first report");
+    expect(record.earlierReport).toBe(runs === 2 ? "first report" : undefined);
+    expect(record.endedAt).toBe(runs === 2 ? undefined : first.at);
   });
 
   it("fails an idle resumed child from its roster error, not the first result", () => {

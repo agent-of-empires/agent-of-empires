@@ -158,10 +158,11 @@ function backgroundTool(t: BackgroundAgentTool, i: number, ended: boolean): Acti
 /** The later of two ISO times, ignoring a missing one. */
 const latest = (a?: string, b?: string) => (a && b ? (a > b ? a : b) : (a ?? b));
 
-/** A matching report can arrive before idle. Without a marker, active results are
- *  earlier output; idle legacy rows fall back to the run count or later tools. */
+/** A cleared roster ID invalidates a marked report. Only unmarked legacy rows use heuristics. */
 function resultSuperseded(result: ActivityRow, children: ToolCardProps[], roster: RosterEntry): boolean {
-  if (roster.report_id != null) return result.subagentReportId !== roster.report_id;
+  if (roster.report_id != null || result.subagentReportId != null) {
+    return result.subagentReportId !== roster.report_id;
+  }
   if (roster.state === "running" || roster.state === "requires_action") return true;
   if (roster.state !== "idle") return false;
   const end = result.at ? Date.parse(result.at) : NaN;

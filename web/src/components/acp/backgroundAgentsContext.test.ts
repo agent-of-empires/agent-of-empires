@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { transcriptRowToActivity, type ActivityRow, type SubagentRecord } from "../../lib/acpTypes";
+import { reduceFrames, transcriptRowToActivity, type ActivityRow, type SubagentRecord } from "../../lib/acpTypes";
 import { paneAgents } from "./backgroundAgentsContext";
 
 const startedAt = "2026-01-01T00:00:00Z";
@@ -65,6 +65,31 @@ describe("paneAgents resumed background reports", () => {
     expect(agent!.endedAt).toBeNull();
     expect(agent!.record!.earlierReport).toBe("first report");
   });
+
+  it.each([undefined, null])(
+    "keeps a marked report historical after a silent resume clears its ID to %s",
+    (cleared) => {
+      const settledAt = "2026-01-01T00:05:00Z";
+      const history = [
+        { subagent: roster({ runs: 1 }), at: finishedAt },
+        { subagent: roster({ state: "unknown", stop_reason: null, runs: 1 }), at: "2026-01-01T00:04:10Z" },
+        {
+          subagent: roster({ state: "running", stop_reason: null, runs: 1, report_id: cleared }),
+          at: "2026-01-01T00:04:20Z",
+        },
+        { subagent: roster({ runs: 1, report_id: cleared }), at: settledAt },
+      ];
+      const { subagents } = reduceFrames(
+        history.map((SubagentUpdated, i) => ({ session_id: "root", seq: i + 1, event: { SubagentUpdated } })),
+      );
+      const [live] = paneAgents([], subagents, [launch, current]);
+      const [cold] = paneAgents([], [roster({ runs: 1, report_id: cleared })], [launch, current]);
+      expect(live).toMatchObject({ status: "completed", result: null, endedAt: settledAt });
+      expect(cold).toMatchObject({ status: "completed", result: null, endedAt: null });
+      expect(live?.record?.earlierReport).toBe(current.text);
+      expect(cold?.record?.earlierReport).toBe(current.text);
+    },
+  );
 
   it("shows the current resumed error rather than older roster error text", () => {
     const failed: ActivityRow = { ...current, kind: "tool_error", text: "current failure" };
