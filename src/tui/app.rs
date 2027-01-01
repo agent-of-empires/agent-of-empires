@@ -4523,7 +4523,8 @@ mod tests {
             posts.lock().unwrap().as_slice(),
             &[serde_json::json!({
                 "conversation": "fresh",
-                "expected": { "context": "starts_fresh", "reason": "conversation_not_bound" }
+                "expected": { "context": "starts_fresh", "reason": "conversation_not_bound" },
+                "preserve_native_history": false
             })]
         );
 
@@ -5362,7 +5363,7 @@ mod tests {
         let mut terminal = Terminal::with_options(backend, options).unwrap();
 
         app.home.selected_session = Some(id.clone());
-        let _ = app.draw(&mut terminal);
+        app.draw(&mut terminal).unwrap();
 
         // Simulate the sidebar double-click action through execute_and_redraw:
         // OpenStructuredView → drain_pending_view_actions → draw. In production this
@@ -5442,7 +5443,8 @@ mod tests {
             posts.lock().unwrap().as_slice(),
             &[serde_json::json!({
                 "conversation": "fresh",
-                "expected": { "context": "starts_fresh", "reason": "conversation_not_bound" }
+                "expected": { "context": "starts_fresh", "reason": "conversation_not_bound" },
+                "preserve_native_history": false
             })]
         );
         server.abort();
