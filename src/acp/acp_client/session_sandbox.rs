@@ -59,6 +59,10 @@ impl SessionSandbox {
         ))
     }
 
+    pub fn has_saved(&self, _agent_key: &str, _conversation_id: &str) -> bool {
+        false
+    }
+
     /// Re-resolved on every `terminal/create` so rotated host values reach the
     /// agent's shell commands without a container recreate. A missing
     /// `source_profile` (legacy `WorkerRecord`) warns rather than failing, which
@@ -356,6 +360,43 @@ mod tests {
         let mut config = env_test_spawn_config(cwd.to_path_buf());
         config.sandbox_info = Some(info.clone());
         config
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn only_a_non_empty_transcript_of_this_conversation_counts_as_saved() {
+        use crate::session::capture::store;
+        use crate::session::test_support::{
+            isolate_app_dir, local_exec_container_runtime, EnvGuard,
+        };
+        let _app = isolate_app_dir();
+        let tmp = tempfile::tempdir().unwrap();
+        let (_runtime, _, failing) = local_exec_container_runtime(tmp.path());
+        let config_dir = tmp.path().join("claude config");
+        let _env = EnvGuard::set(&[("CLAUDE_CONFIG_DIR", &config_dir)]);
+        let info = sandbox("aoe-sandbox-saved01", Some("/workspace/proj"));
+        let (resources, _map) =
+            SessionSandbox::from_info(&info, tmp.path(), tmp.path(), None).unwrap();
+        let layout = store::transcript_layout("claude").unwrap();
+        for (case, written, exec_fails, saved) in [
+            ("missing", None, false, false),
+            ("empty", Some(("sid", "")), false, false),
+            ("another conversation", Some(("other", "{}")), false, false),
+            ("saved", Some(("sid", "{}")), false, true),
+            ("exec fails", Some(("sid", "{}")), true, false),
+        ] {
+            _ = std::fs::remove_dir_all(&config_dir);
+            if let Some((id, contents)) = written {
+                let path = store::transcript_path(layout, &config_dir, "/any/project", id);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, contents).unwrap();
+            }
+            if exec_fails {
+                std::fs::write(&failing, "").unwrap();
+            }
+            assert_eq!(resources.has_saved("claude", "sid"), saved, "{case}");
+        }
     }
 
     /// #2414: the create-time pin must beat a live recompute, which collapses

@@ -334,6 +334,21 @@ pub fn meeting_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     )
 }
 
+/// A runtime whose `exec` runs the command on this machine, then adds a line to the first path.
+/// While the second path exists, the command still runs and the exec fails.
+#[cfg(unix)]
+pub fn local_exec_container_runtime(root: &Path) -> (EnvGuard, PathBuf, PathBuf) {
+    let (done, failing) = (root.join("execs"), root.join("exec-fails"));
+    let (runtime, _) = fake_container_runtime(
+        root,
+        &format!(
+            "case \"$1\" in --version|info) exit 0;; context) echo '{{\"Name\":\"default\",\"Endpoints\":{{\"docker\":{{\"Host\":\"unix:///var/run/docker.sock\"}}}}}}'; exit 0;; exec) shift 2; \"$@\"; status=$?; echo >> '{}'; [ -e '{}' ] && exit 125; exit $status;; esac\n",
+            done.display(), failing.display()
+        ),
+    );
+    (runtime, done, failing)
+}
+
 /// The calls matching `verb` (a shell pattern over the arguments) are logged and then run
 /// for a minute.
 #[cfg(unix)]

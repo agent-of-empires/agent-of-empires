@@ -396,6 +396,11 @@ impl SessionResources {
     }
 }
 
+/// The next runner launch records no store and reattaches into this sandbox.
+#[cfg(any(test, debug_assertions))]
+pub static TEST_LAUNCH_SANDBOX: std::sync::Mutex<Option<(SessionSandbox, SandboxPathMap)>> =
+    std::sync::Mutex::new(None);
+
 #[cfg(any(test, debug_assertions))]
 pub static OWNED_REGISTRATION_GATE: std::sync::Mutex<
     Option<(
@@ -1309,6 +1314,10 @@ impl AcpClient {
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
             #[cfg(any(test, debug_assertions))]
+            let test_sandbox = TEST_LAUNCH_SANDBOX.lock().unwrap().take();
+            #[cfg(any(test, debug_assertions))]
+            let native_store = native_store.filter(|_| test_sandbox.is_none());
+            #[cfg(any(test, debug_assertions))]
             let gate = { OWNED_REGISTRATION_GATE.lock().unwrap().take() };
             #[cfg(any(test, debug_assertions))]
             if let Some((entered, release)) = gate {
@@ -1329,6 +1338,11 @@ impl AcpClient {
                 degraded: config.degraded.is_some(),
                 adapter_compat: launch.adapter_compat.clone(),
                 state: launch.state.clone(),
+            };
+            #[cfg(any(test, debug_assertions))]
+            let reattach = ReattachSpec {
+                sandbox: test_sandbox.or(reattach.sandbox),
+                ..reattach
             };
             let mut pending = PendingRunnerConnection::new(
                 socket_path,
@@ -1667,6 +1681,10 @@ impl AcpClient {
         self.pending_responders
             .try_lock()
             .map_or(true, |pending| !pending.is_empty())
+    }
+
+    pub fn sandbox_saved(&self, _activity_seq: u64) -> bool {
+        false
     }
 
     pub(crate) fn has_native_save_evidence(&self) -> bool {

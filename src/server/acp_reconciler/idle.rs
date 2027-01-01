@@ -546,6 +546,108 @@ mod tests {
         .await;
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandboxed_worker_stops_once_its_container_shows_the_conversation_saved() {
+        use crate::acp::acp_client::{SessionSandbox, TEST_LAUNCH_SANDBOX};
+        use crate::acp::supervisor::{Observed, SupervisorError};
+        use crate::process::worker_registry;
+        use crate::server::managed::with_managed;
+        use crate::session::capture::store;
+        use crate::session::test_support::local_exec_container_runtime;
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                let root = scope.tempdir();
+                let (_runtime, execs, _) = local_exec_container_runtime(root.path());
+                let info = serde_json::from_value(serde_json::json!({"enabled": true,
+                    "image": "alpine", "container_name": "aoe-sandbox-idle",
+                    "container_workdir": "/workspace/p"}))
+                .unwrap();
+                let sandbox =
+                    SessionSandbox::from_info(&info, root.path(), root.path(), None).unwrap();
+                for (label, saved) in [("sandbox-saved", true), ("sandbox-unsaved", false)] {
+                    *TEST_LAUNCH_SANDBOX.lock().unwrap() = Some(sandbox.clone());
+                    let (mut live, prompt) = start_managed_idle_turn(scope, label, true).await;
+                    finish_managed_idle_turn(&mut live, &prompt).await;
+                    let (id, lease) = (live.id().to_owned(), live.client.lease.clone());
+                    let running = || live.state.acp_supervisor.running_lease(&id);
+                    if saved {
+                        let transcript = store::transcript_path(
+                            store::transcript_layout("claude").unwrap(),
+                            std::env::var("CLAUDE_CONFIG_DIR").unwrap().as_ref(),
+                            "/workspace/p",
+                            &live.sid,
+                        );
+                        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+                        std::fs::write(transcript, b"{}").unwrap();
+                    }
+                    _ = std::fs::remove_file(&execs);
+                    reap_idle_workers(&live.state).await;
+                    assert_eq!(running(), Some(lease.clone()), "the first pass only checks");
+                    if !saved {
+                        wait_until("the container was asked", || execs.exists()).await;
+                        reap_idle_workers(&live.state).await;
+                        assert_eq!(running(), Some(lease), "nothing shows it was saved");
+                        continue;
+                    }
+                    wait_for_sandbox_save(&live).await;
+
+                    assert_mcp_retirement(&live, false).await;
+                    let mut record = worker_registry::load(&id).unwrap().unwrap();
+                    record.build_version.push_str("-stale");
+                    worker_registry::save(&record).unwrap();
+                    let supervisor = &live.state.acp_supervisor;
+                    let observed = Observed {
+                        lease: &lease,
+                        admissions: lease.admissions(),
+                        latest_seq: supervisor.settled_seq(&id),
+                    };
+                    let update = supervisor
+                        .shutdown_stale_build(&id, observed, lease.spawned_runner().unwrap())
+                        .await;
+                    assert!(
+                        matches!(update, Err(SupervisorError::Superseded(_))),
+                        "{update:?}"
+                    );
+
+                    let prompt = live.start_prompt("newer activity").await;
+                    finish_managed_idle_turn(&mut live, &prompt).await;
+                    let running = || live.state.acp_supervisor.running_lease(&id);
+                    reap_idle_workers(&live.state).await;
+                    assert_eq!(running(), Some(lease), "the answer predates the last turn");
+                    wait_for_sandbox_save(&live).await;
+                    reap_idle_workers(&live.state).await;
+                    assert_eq!(running(), None);
+                }
+            })
+        })
+        .await;
+    }
+
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "timed out waiting until {what}");
+    }
+
+    async fn wait_for_sandbox_save(live: &crate::server::test_support::ManagedControlSession) {
+        let (_, seq) = live
+            .state
+            .acp_supervisor
+            .idle_observation(live.id())
+            .unwrap();
+        wait_until("the idle pass confirmed the saved conversation", || {
+            live.client.sandbox_saved(seq)
+        })
+        .await;
+    }
+
     async fn assert_mcp_retirement(
         live: &crate::server::test_support::ManagedControlSession,
         saved: bool,
