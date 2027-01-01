@@ -550,6 +550,7 @@ pub(super) struct NativeExecution {
     pub(super) binding: ExecutionBinding,
     pub(super) routing: Vec<(String, Option<String>)>,
     pub(super) case_insensitive_routing: &'static [&'static str],
+    pub(super) omp: Option<crate::session::capture::OmpResolvedContext>,
     pub(super) inputs: NativeLaunchInputs,
     pub(super) program: PathBuf,
     pub(super) capture: Option<CaptureContext>,
@@ -2380,6 +2381,7 @@ impl Instance {
             .session_support
             .and_then(|support| support.capture)
             .map(|capture| capture.backend);
+        let omp_backend = capture_backend == Some(crate::agents::SessionCaptureBackend::Omp);
         let sidecar_backend =
             capture_backend == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar);
         // The per-agent namespace dispatch below has no entry for a plugin-provided
@@ -2387,7 +2389,7 @@ impl Instance {
         // database and configuration routing.
         let storeless_sidecar =
             sidecar_backend && agent.native_store.is_none() && agent.name != "opencode";
-        let roots = if storeless_sidecar {
+        let mut roots = if omp_backend || storeless_sidecar {
             Vec::new()
         } else if let Some(store) = agent.native_store {
             let recorded_execution = (inputs.container.is_none())
@@ -2681,35 +2683,7 @@ impl Instance {
                 configuration.push(root);
                 vec![store]
             }
-            "omp" => {
-                // OMP store routing moved to the plugin, but existing bindings
-                // recorded before that move still hold a valid store route.
-                // Use the target binding's recorded store so existing conversations
-                // can still resume; the bundled fallback otherwise launches without
-                // claiming a managed conversation.
-                let binding = target.and_then(|(_, binding, _)| binding);
-                if let Some(binding) = binding {
-                    if binding.is_known() {
-                        if let Some(execution) = binding.execution.as_ref() {
-                            if !execution.stores.is_empty() {
-                                // Use the first recorded store path so the
-                                // conversation can resume with its original store.
-                                vec![
-                                    inputs.canonical_path(&absolute(execution.stores[0].clone()))?
-                                ]
-                            } else {
-                                Vec::new()
-                            }
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                }
-            }
+            "omp" => Vec::new(),
             "kimi" | "copilot" => {
                 let (key, suffix) = if agent.name == "kimi" { ("KIMI_SHARE_DIR", ".kimi") } else { ("COPILOT_HOME", ".copilot") };
                 let root = absolute(declared.clone().or_else(|| value(key).filter(|value| !value.is_empty()).map(PathBuf::from)).unwrap_or_else(|| home.join(suffix)));
@@ -2742,23 +2716,134 @@ impl Instance {
             _ => bail!("the effective {} conversation namespace is not attested; managed resume and fork are refused", agent.name),
         }
         };
-        for (key, path) in [
-            ("HOME", home),
-            ("XDG_CONFIG_HOME", config_home),
-            ("XDG_DATA_HOME", data_home),
-        ] {
-            routing.push((
-                key.into(),
-                Some(
-                    absolute(path)
-                        .into_os_string()
-                        .into_string()
-                        .map_err(|_| anyhow::anyhow!("native routing path is not UTF-8"))?,
-                ),
-            ));
+        if !omp_backend {
+            for (key, path) in [
+                ("HOME", home),
+                ("XDG_CONFIG_HOME", config_home),
+                ("XDG_DATA_HOME", data_home),
+            ] {
+                routing.push((
+                    key.into(),
+                    Some(
+                        absolute(path)
+                            .into_os_string()
+                            .into_string()
+                            .map_err(|_| anyhow::anyhow!("native routing path is not UTF-8"))?,
+                    ),
+                ));
+            }
+            routing.push(("XDG_STATE_HOME".into(), value("XDG_STATE_HOME")));
         }
-        routing.push(("XDG_STATE_HOME".into(), value("XDG_STATE_HOME")));
         let path = value("PATH");
+        let omp = if omp_backend {
+            let args = if self.command.is_empty() {
+                crate::session::config::quote_model_value_in_args(&self.extra_args)
+            } else {
+                self.selected_agent_args()
+            };
+            let options = super::OmpCliCaptureOptions::parse(
+                &args,
+                &self.startup_turns().unwrap_or_default(),
+            )?;
+            if let Some(declared) = &declared {
+                let directory = inputs.canonical_path(declared)?;
+                inputs.environment.insert(
+                    "PI_CODING_AGENT_DIR".into(),
+                    directory
+                        .to_str()
+                        .context("declared OMP directory is not UTF-8")?
+                        .into(),
+                );
+            }
+            let environment = std::mem::take(&mut inputs.environment);
+            let cwd = inputs.cwd.to_str().context("native cwd is not UTF-8")?;
+            let mut context = if let Some(container) = &inputs.container {
+                crate::session::capture::resolve_omp_store_layout_in_container_with_environment(
+                    &container.runtime,
+                    &container.id,
+                    cwd,
+                    environment,
+                    &options,
+                )?
+            } else {
+                crate::session::capture::resolve_omp_store_layout_with_environment(
+                    environment,
+                    cwd,
+                    &options,
+                )?
+            };
+            if let Some(declared) = &declared {
+                anyhow::ensure!(
+                    inputs.canonical_path(&context.agent_dir)?
+                        == inputs.canonical_path(declared)?,
+                    "OMP profile or dotenv overrides the declared wrapper namespace"
+                );
+            }
+            context.layout.sessions = inputs.canonical_path(&context.layout.sessions)?;
+            if let Some((sid, binding, _)) = target {
+                let binding = binding
+                    .context("OMP resume requires a bound transcript")
+                    .context(ManagedResumeCause::OmpTranscriptBindingRequired)?;
+                let file = binding
+                    .transcript_path
+                    .as_ref()
+                    .context(
+                        "OMP resume requires its exact transcript; rebind using --store with that file",
+                    )
+                    .context(ManagedResumeCause::OmpTranscriptBindingRequired)?;
+                anyhow::ensure!(
+                    binding
+                        .execution
+                        .as_ref()
+                        .is_some_and(|source| source.filesystem == "host"),
+                    "OMP transcript filesystem is unsupported"
+                );
+                let native = inputs.native_transcript_path(file, &context.layout.sessions)?;
+                let parent = native.parent().context("OMP transcript has no parent")?;
+                anyhow::ensure!(
+                    native.starts_with(&context.layout.sessions)
+                        && (context.layout.kind == crate::session::capture::OmpStoreKind::Managed
+                            || parent == context.layout.sessions),
+                    "OMP transcript is outside the configured namespace"
+                );
+                let (header_sid, header_cwd) =
+                    crate::session::capture::extract_pi_header_fields(file)
+                        .context("OMP transcript has no readable session header")?;
+                anyhow::ensure!(
+                    header_sid.as_deref() == Some(sid),
+                    "OMP transcript names a different conversation"
+                );
+                let header_cwd = header_cwd.context("OMP transcript has no working directory")?;
+                anyhow::ensure!(
+                    inputs.canonical_path(std::path::Path::new(&header_cwd))?
+                        == inputs.canonical_path(&context.cwd)?,
+                    "OMP transcript restores a different working directory"
+                );
+                context.layout.sessions = parent.to_path_buf();
+                context.layout.kind = crate::session::capture::OmpStoreKind::Custom;
+            }
+            if context.layout.kind == crate::session::capture::OmpStoreKind::Custom {
+                namespace_arguments.extend([
+                    "--session-dir".into(),
+                    context
+                        .layout
+                        .sessions
+                        .to_str()
+                        .context("OMP session directory is not UTF-8")?
+                        .into(),
+                ]);
+            }
+            namespace_arguments.extend([
+                "--profile".into(),
+                context.profile.as_deref().unwrap_or("default").into(),
+            ]);
+            roots = vec![context.layout.sessions.clone()];
+            configuration.push(context.agent_dir.clone());
+            routing = context.launcher_routing.clone();
+            Some(context)
+        } else {
+            None
+        };
         routing.push(("PATH".into(), path));
         routing.push((
             crate::hooks::SESSION_SOURCE_ENV.into(),
@@ -2786,7 +2871,9 @@ impl Instance {
                     .map(|path| inputs.physical_location(&path))
             })
             .collect::<Result<Vec<_>>>()?;
-        let cwd = if let Some(plan) = &prime {
+        let cwd = if let Some(context) = &omp {
+            inputs.canonical_path(&context.cwd)?
+        } else if let Some(plan) = &prime {
             inputs.canonical_path(std::path::Path::new(&plan.container_cwd))?
         } else {
             inputs.cwd.clone()
@@ -2884,6 +2971,20 @@ impl Instance {
             },
             routing,
             case_insensitive_routing,
+            omp: omp.filter(|_| {
+                direct_capture
+                    && agent
+                        .session_support
+                        .and_then(|support| support.capture)
+                        .is_some_and(|capture| {
+                            let context = if self.is_sandboxed() {
+                                capture.sandbox
+                            } else {
+                                capture.host
+                            };
+                            context == crate::agents::SessionCaptureContext::PaneScoped
+                        })
+            }),
             inputs,
             program,
             capture,
@@ -4202,6 +4303,7 @@ mod tests {
             },
             routing: Vec::new(),
             case_insensitive_routing: &[],
+            omp: None,
             inputs,
             program: PathBuf::from("opencode"),
             capture: None,
@@ -4540,6 +4642,7 @@ preassign = true
             },
             routing: Vec::new(),
             case_insensitive_routing: &[],
+            omp: None,
             inputs: NativeLaunchInputs {
                 launch_id: "launch".into(),
                 environment: Default::default(),
@@ -4868,6 +4971,120 @@ sandbox = "pane_scoped"
             .asserted_resume_binding("2f6a1f9c-0d7a-4d0e-9b58-2c4b3f1e5a11", None)
             .expect("a declared sidecar binds an id without a store");
         assert_eq!(bound.session_id, "2f6a1f9c-0d7a-4d0e-9b58-2c4b3f1e5a11");
+    }
+
+    /// A launch the bundled fallback recorded keeps its store and configuration
+    /// when an extension-sidecar declaration appears later. A takeover must not
+    /// reinterpret the earlier launch, or an explicit use or fork fails the
+    /// binding check and a default restart loses the recorded store.
+    #[test]
+    #[serial_test::serial]
+    fn an_omp_takeover_keeps_the_route_of_a_retained_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut instance = Instance::new("omp-takeover", project.to_str().unwrap());
+        instance.tool = "omp".into();
+        instance.command = "omp".into();
+
+        // The pre-takeover launch, resolved while the bundled fallback lists OMP.
+        let recorded = instance
+            .resolve_native_execution(None)
+            .expect("the bundled fallback resolves")
+            .binding;
+        assert!(
+            !recorded.stores.is_empty(),
+            "the bundled route records a store"
+        );
+        let sid = "33333333-4444-4555-8666-777777777777";
+        let transcript = recorded.stores[0].join(format!("2026-08-05T00-00-00-000Z_{sid}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": sid,
+                    "cwd": project.to_str().unwrap(),
+                })
+            ),
+        )
+        .unwrap();
+
+        install_declared_sidecar_plugin("aoe.sidecar", "omp", "--continue");
+        assert!(crate::agents::get_agent("omp").is_none());
+
+        instance.agent_session_id = Some(sid.into());
+        instance.agent_session_binding = Some(ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(recorded.clone()),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: Some(transcript),
+        });
+
+        // A default restart keeps the recorded store and still validates.
+        let resumed = instance
+            .resolve_native_execution(instance.conversation_target())
+            .expect("a retained binding resolves through its own route");
+        assert_eq!(resumed.binding.stores, recorded.stores);
+        assert_eq!(resumed.target_session_id.as_deref(), Some(sid));
+        instance
+            .validate_conversation_target(&resumed.binding, Some(sid))
+            .expect("the retained binding still names this launch");
+
+        // So does an explicit fork, which stays pinned to the parent's store.
+        instance.resume_intent = ResumeIntent::Fork { from: sid.into() };
+        instance.resume_binding = instance.agent_session_binding.clone();
+        let fork = instance
+            .resolve_native_execution(instance.conversation_target())
+            .expect("a fork of a retained binding resolves");
+        assert_eq!(fork.binding.stores, recorded.stores);
+        let parent_store = recorded.stores[0].to_str().unwrap();
+        assert!(
+            fork.namespace_arguments
+                .windows(2)
+                .any(|pair| pair[0] == "--session-dir" && pair[1] == parent_store),
+            "the fork stays pinned to the parent's store: {:?}",
+            fork.namespace_arguments
+        );
+        instance
+            .validate_conversation_target(&fork.binding, Some(sid))
+            .expect("the fork validates against the parent binding");
+
+        // A launch on the retained built-in route records no owner; a fresh one records it.
+        instance.resume_intent = ResumeIntent::Default;
+        let retained = instance
+            .prepare_launch_command(instance.conversation_state())
+            .expect("the retained binding launches");
+        assert_eq!(retained.launch_declaration, None);
+        let mut fresh = Instance::new("omp-fresh", project.to_str().unwrap());
+        fresh.tool = "omp".into();
+        fresh.command = "omp".into();
+        let fresh = fresh
+            .prepare_launch_command(fresh.conversation_state())
+            .expect("a fresh launch prepares");
+        assert_eq!(
+            fresh.launch_declaration,
+            Some(crate::session::LaunchDeclaration {
+                plugin: "aoe.sidecar".into(),
+                command: "omp".into()
+            })
+        );
     }
 
     /// A blank stored command launches the command of the declaration it records as owner.

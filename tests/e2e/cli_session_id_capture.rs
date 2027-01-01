@@ -339,7 +339,7 @@ fn omp_reconstruction_rejects_cross_project_and_unqualified_legacy_publications(
 
 #[test]
 #[parallel]
-fn declared_omp_wrapper_does_not_route_store_or_capture_automatically() {
+fn declared_omp_wrapper_can_resume_without_gaining_automatic_capture() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("omp_wrapper_capture_boundary");
     let project = h.project_path();
@@ -394,7 +394,7 @@ fn declared_omp_wrapper_does_not_route_store_or_capture_automatically() {
     let transcript = store.join(format!(
         "sessions/home-project/2026-08-05T00-00-00-000Z_{OMP_SID_FIRST}.jsonl"
     ));
-    let pin = h.run_cli(&[
+    h.run_cli_ok(&[
         "session",
         "set-session-id",
         parent,
@@ -402,10 +402,6 @@ fn declared_omp_wrapper_does_not_route_store_or_capture_automatically() {
         "--store",
         transcript.to_str().unwrap(),
     ]);
-    assert!(
-        !pin.status.success(),
-        "core must not resolve an OMP store route for a declared wrapper"
-    );
     let rows: Value =
         serde_json::from_str(&fs::read_to_string(h.sessions_path()).unwrap()).unwrap();
     let row = rows
@@ -414,20 +410,25 @@ fn declared_omp_wrapper_does_not_route_store_or_capture_automatically() {
         .iter()
         .find(|row| row["title"] == parent)
         .unwrap();
-    assert_eq!(row["agent_session_id"], Value::Null);
-    assert!(row["resume_binding"].is_null());
+    assert_eq!(
+        row["resume_binding"]["execution"]["cwd"].as_str(),
+        effective.to_str()
+    );
     h.run_cli_ok(&["session", "restart", parent]);
     wait_for_path(&control.join("ready-second"));
     let argv = fs::read_to_string(recorded).unwrap();
     let argv = argv.lines().collect::<Vec<_>>();
     assert!(
-        !argv
-            .windows(2)
+        argv.windows(2)
             .any(|pair| pair == ["--resume", OMP_SID_FIRST]),
         "{argv:?}"
     );
     assert!(
-        !argv.windows(2).any(|pair| pair[0] == "--session-dir"),
+        argv.windows(2).any(|pair| pair
+            == [
+                "--session-dir",
+                transcript.parent().unwrap().to_str().unwrap()
+            ]),
         "{argv:?}"
     );
 }

@@ -68,7 +68,6 @@ static OMP: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .expect("bundled OMP fallback must declare a command");
     definition.display_name = "Oh My Pi";
     definition.pane_detection = crate::agents::PaneDetection::HookOnly;
-    definition.argv_grammar = Some(SessionCaptureBackend::Omp);
     definition
 });
 

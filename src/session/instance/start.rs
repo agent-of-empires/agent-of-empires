@@ -858,12 +858,48 @@ impl Instance {
                     "could not clear the previous process's status");
             }
 
-            let omp_capture_metadata: Option<OmpCaptureMetadata> = None;
+            let mut omp_capture_metadata = if let Some(plan) = prepared.omp_capture_plan.take() {
+                let launched_at_ms = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .context("system clock predates UNIX_EPOCH during OMP launch")
+                    .and_then(|elapsed| {
+                        u64::try_from(elapsed.as_millis())
+                            .context("OMP launch timestamp does not fit in u64")
+                    })?;
+                Some(OmpCaptureMetadata {
+                    layout: plan.layout,
+                    launched_at_ms,
+                    launch_id: plan.launch_id,
+                    launch_marker: plan.launch_marker,
+                    routing_fingerprint: plan.routing_fingerprint,
+                    container_runtime: plan.container_runtime,
+                })
+            } else {
+                None
+            };
             let omp_generation_published = self.publish_omp_launch_generation_with_store(
                 storage,
                 omp_capture_metadata.as_ref(),
                 prepared.expected_prior_omp_generation.as_deref(),
             )?;
+            if let Some(metadata) = omp_capture_metadata.as_ref() {
+                // The launch preamble (`wrap_omp_launch`) rewrites OMP's breadcrumb and writes the
+                // capture marker only if the store's terminal-sessions directory already exists.
+                if !self.is_sandboxed() {
+                    if let Err(error) = std::fs::create_dir_all(&metadata.layout.terminal_sessions)
+                    {
+                        tracing::warn!(
+                            target: "session.store",
+                            instance = %self.id,
+                            "OMP capture may no-op: could not ensure terminal-sessions dir: {error}"
+                        );
+                    }
+                }
+                prepared.launch_env.pane.push(tmux::PaneEnvMutation::set(
+                    crate::tmux::env::AOE_OMP_LAUNCH_ID_KEY.to_string(),
+                    metadata.launch_id.clone(),
+                ));
+            }
             if let (Some((reason, _)), Some(command)) = (
                 prepared.sandbox_context_reset.as_ref(),
                 prepared.command.as_mut(),
@@ -1002,6 +1038,18 @@ impl Instance {
             // The pane runs the command from here on, so its startup prompt may be read before
             // any later step of this launch can still fail.
             self.launch_created_pane = true;
+            if let Some(metadata) = omp_capture_metadata.as_ref() {
+                let pane_generation = crate::tmux::env::get_env(
+                    session.name(),
+                    crate::tmux::env::AOE_OMP_LAUNCH_ID_KEY,
+                );
+                if !omp_generation_published
+                    || pane_generation.as_deref() != Some(metadata.launch_id.as_str())
+                {
+                    omp_capture_metadata = None;
+                }
+            }
+
             if handoff_key.is_none() {
                 self.apply_prepared_launch_state(&mut prepared, omp_capture_metadata.as_ref());
             }
@@ -1592,6 +1640,7 @@ mod tests {
             binding,
             routing: Vec::new(),
             case_insensitive_routing: &[],
+            omp: None,
             inputs: super::super::execution::NativeLaunchInputs {
                 launch_id: launch_id.into(),
                 environment: Default::default(),
@@ -1639,6 +1688,7 @@ mod tests {
             let mut prepared = PreparedLaunch {
                 command: None,
                 is_existing: false,
+                omp_capture_plan: None,
                 fork_mints_child: false,
                 fork_child_capturable: false,
                 launch_env: Default::default(),
@@ -1693,6 +1743,7 @@ mod tests {
         let mut prepared = PreparedLaunch {
             command: None,
             is_existing: false,
+            omp_capture_plan: None,
             fork_mints_child: false,
             fork_child_capturable: false,
             launch_env: Default::default(),

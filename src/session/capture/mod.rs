@@ -36,7 +36,7 @@ pub(crate) use codex::{
     codex_poll_fn_sandboxed_store, codex_rollout_records_container_cwd, codex_rollout_records_cwd,
     CodexRolloutScanLimit,
 };
-pub(crate) use container_env::read_container_environment;
+pub(crate) use container_env::{container_exec_command, read_container_environment};
 pub(crate) use gemini::{
     gemini_poll_fn_sandboxed_store, parse_gemini_session_json, project_hash,
     GEMINI_SCAN_MAX_CANDIDATES, GEMINI_SESSION_MAX_BYTES,
@@ -53,10 +53,12 @@ pub(crate) use prime::{
     root_session_header, validate_root_transcript as validate_prime_root_transcript,
     PrimeRootPublication, PRIME_AGENT_HEADER_SCAN_BYTES, PRIME_AGENT_MAX_SESSION_FILES,
 };
-pub(crate) use startup_turns::inspect_shell_syntax;
 pub use startup_turns::{
     delivered_startup_turns, launched_startup_turns, replaces_startup_turn, strip_startup_messages,
     strip_startup_prompt, LaunchedTurns, PreviousLaunch, StartupTurnOptions,
+};
+pub(crate) use startup_turns::{
+    expansion_cannot_produce_flag, flag_takes_value, inspect_shell_syntax,
 };
 
 pub(crate) fn canonicalize_allowing_missing_leaf(path: &Path) -> Option<PathBuf> {
