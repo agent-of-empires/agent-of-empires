@@ -6539,6 +6539,9 @@ mod tests {
         use tower::ServiceExt;
         let current = RUNTIME_PROTOCOL_VERSION;
         let cases = [
+            // Keep the stale Dashboard version fixed so this fails without the bump.
+            ("since=0&handoffs=1&protocol=11", false),
+            (&format!("since=0&handoffs=1&protocol={current}"), true),
             ("since=0&frames=0", false),
             (&format!("since=0&protocol={}", current - 1), false),
             (&format!("since=0&protocol={}", current + 1), false),
