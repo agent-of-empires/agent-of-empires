@@ -62,7 +62,8 @@ export async function restartAgentWorker(id: string): Promise<{ ok: boolean; mes
     const body = await res.text().catch(() => "");
     const { message } = failureDetail(body);
     if (res.status === 409 && message.startsWith("restart_in_progress")) return { ok: true };
-    return { ok: false, message: message === body ? recoveryFailure(body) : message };
+    const isReason = message !== body || (res.status === 409 && body !== "" && !/^[a-z]+(_[a-z]+)+(:|$)/.test(body));
+    return { ok: false, message: isReason ? message : recoveryFailure(body) };
   } catch {
     return { ok: false, message: unconfirmedRestart };
   }

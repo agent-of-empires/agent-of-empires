@@ -77,7 +77,11 @@ describe("useRestartSession", () => {
       "The previous agent has not finished stopping. Try again shortly.",
     ],
     ["structured", "restart_in_progress: internal details", null],
-    ["structured", "We could not confirm which conversation to open.", "We could not confirm which conversation to open."],
+    [
+      "structured",
+      "We could not confirm which conversation to open.",
+      "We could not confirm which conversation to open.",
+    ],
     ["structured", "purge_unknown: internal details", noRawCode],
     ["terminal", json("lifecycle_busy", "The session is starting."), "The session is starting."],
     ["terminal", json("restart_failed"), noRawCode],
