@@ -74,9 +74,9 @@ where
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// Re-executes one test so changing libgit2's process-wide search paths cannot race other tests.
-/// Returns false after the parent has verified the child's result. In the child, call
-/// `isolate_git_in_test_child` before doing fixture or product Git work.
+/// Re-executes one test with private teardown paths so changing libgit2's process-wide search
+/// paths cannot race other tests. Returns false after the parent verifies the child's result.
+/// In the child, call `isolate_git_in_test_child` before doing fixture or product Git work.
 pub fn in_git_test_child(module: &str, test: &str) -> bool {
     const CHILD: &str = "AOE_ISOLATED_GIT_TEST_CHILD";
     let module = module.split_once("::").unwrap().1;
@@ -84,10 +84,19 @@ pub fn in_git_test_child(module: &str, test: &str) -> bool {
     if std::env::var_os(CHILD).as_deref() == Some(OsStr::new(&name)) {
         return true;
     }
+    // Set these before startup so the child cannot cache the inherited tmux socket.
+    let runtime = tempfile::tempdir_in("/tmp").expect("create isolated Git test runtime directory");
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", &name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, &name);
+        .env(CHILD, &name)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .env(
+            crate::tmux::TMUX_SOCKET_ENV,
+            runtime.path().join("tmux.sock"),
+        )
+        .env("AOE_HOOK_BASE", runtime.path().join("hooks"));
     let output = crate::process::run_with_timeout_process_group(
         &mut command,
         std::time::Duration::from_secs(30),
