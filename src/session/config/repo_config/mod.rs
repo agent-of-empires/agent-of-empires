@@ -95,6 +95,14 @@ pub fn load_repo_config(project_path: &Path) -> Result<Option<RepoConfig>> {
     load_repo_config_via(project_path, &super::read_file)
 }
 
+/// The project config file a load failed on; its cause is below it in the chain.
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to {action} {}", .path.display())]
+pub struct RepoConfigUnusable {
+    action: &'static str,
+    pub path: PathBuf,
+}
+
 fn load_repo_config_via(project_path: &Path, read: super::ReadFile) -> Result<Option<RepoConfig>> {
     // An empty path would resolve relative to the launch directory.
     if project_path.as_os_str().is_empty() {
@@ -127,16 +135,19 @@ fn load_repo_config_via(project_path: &Path, read: super::ReadFile) -> Result<Op
         );
     }
 
+    let unusable = |action| RepoConfigUnusable {
+        action,
+        path: config_path.clone(),
+    };
     let content = file
         .content
         .map_err(|(kind, _)| anyhow::Error::from(std::io::Error::from(kind)))
         .and_then(|bytes| Ok(String::from_utf8(bytes.to_vec())?))
-        .with_context(|| format!("Failed to read {}", config_path.display()))?;
+        .with_context(|| unusable("read"))?;
     if content.trim().is_empty() {
         return Ok(None);
     }
-    let config: RepoConfig = toml::from_str(&content)
-        .with_context(|| format!("Failed to parse {}", config_path.display()))?;
+    let config: RepoConfig = toml::from_str(&content).with_context(|| unusable("parse"))?;
 
     // Paths only: a dropped command may carry secrets or escape sequences.
     let rejected = sanitize_repo_overrides(&config.overrides).1;

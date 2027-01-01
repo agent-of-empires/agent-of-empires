@@ -145,13 +145,38 @@ pub async fn acp_enable(
     if let Some(resp) = cityhall_block(&state) {
         return resp;
     }
+    enable_structured_view(state, id, false).await
+}
+
+/// Run the `before_start` hook the switch to `switched` waits for, then the switch again. The
+/// caller holds no lock.
+async fn enable_after_hook(state: Arc<AppState>, mut switched: Instance) -> Response {
+    let id = switched.id.clone();
+    let hook_state = state.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let store = crate::server::session_store::NativeSessionStore::open(
+            hook_state,
+            &switched.source_profile,
+            Some(switched.id.clone()),
+        )?;
+        switched.resolve_due_before_start(&store, &mut Instance::mint_before_start_env)
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
+    match resolved {
+        Ok(()) => Box::pin(enable_structured_view(state, id, true)).await,
+        Err(error) => launch_error_response("before_start hook", &error),
+    }
+}
+
+async fn enable_structured_view(state: Arc<AppState>, id: String, hook_resolved: bool) -> Response {
     if !instance_exists(&state, &id).await {
         return session_not_found();
     }
     let namespace = state.profile_namespace.clone().read_owned().await;
     // Serializes the transition with disable and with the deferred spawn.
     let inst_lock = state.instance_lock(&id).await;
-    let _transition_guard = inst_lock.lock().await;
+    let transition_guard = inst_lock.lock().await;
     let Some(mut instance) = find_instance(&state, &id).await else {
         return session_not_found();
     };
@@ -207,6 +232,25 @@ pub async fn acp_enable(
     }
 
     let agent_name = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
+    let mut switched = instance.clone();
+    switched.runtime = View::Structured;
+    let admitted = refuse_unlaunchable(
+        &state,
+        None,
+        switched.clone(),
+        None,
+        "The view was not switched, and nothing changed.",
+        "switch the view again",
+    );
+    match admitted.await {
+        Ok((_, true)) if !hook_resolved => {
+            // The hook may call `aoe` on this session.
+            drop((transition_guard, namespace));
+            return enable_after_hook(state.clone(), switched).await;
+        }
+        Ok(_) => {}
+        Err(refused) => return refused,
+    }
     let (import_terminal, reservation) = match commit_structured_view(
         &state,
         &mut instance,
@@ -603,9 +647,9 @@ async fn deferred_enable_request(
             }
             tracing::warn!(target: "acp.switch", session = %session_id, "sandbox admission failed: {error:#}");
             return Some(Err(EnableFailure::Other {
-                message: format!(
-                    "container start failed: {}",
-                    crate::server::acp_sandbox::launch_error_text(&error)
+                message: crate::server::acp_sandbox::launch_failure_text(
+                    "container start failed",
+                    &error,
                 ),
                 cause: StartupCause::of_launch_error(&error),
             }));
@@ -934,7 +978,10 @@ fn sandbox_preflight_refusal(error: &anyhow::Error) -> Response {
         crate::daemon::ApiErrorCode::TerminalSwitchRefused(
             TerminalSwitchReason::SandboxStartFailed,
         ),
-        format!("The sandbox container did not start: {error:#}"),
+        match error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
+            Some(refused) => refused.explain("The view was not switched.", "switch the view again"),
+            None => format!("The sandbox container did not start: {error:#}"),
+        },
     )
 }
 

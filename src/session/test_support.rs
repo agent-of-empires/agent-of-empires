@@ -276,7 +276,28 @@ pub fn existing_container_runtime(
     fake_container_runtime(
         root,
         &format!(
-            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect -f {{{{.State.Running}}}} '*) echo {running}; exit 0;; 'container inspect -f '*) echo '{agent_tool}'; exit 0;; 'container inspect '*) exit 0;; esac\n"
+            "case \"$*\" in --version|info|'system status'|'image inspect '*) exit 0;; 'container inspect -f {{{{.State.Running}}}} '*) echo {running}; exit 0;; 'container inspect -f '*) echo '{agent_tool}'; exit 0;; 'container inspect '*) exit 0;; esac\n"
+        ),
+    )
+}
+
+/// As [`existing_container_runtime`] with a stopped container, except its removal is logged and
+/// succeeds, after which no container exists while the calls log keeps that line. While a
+/// `runtime-down` file exists in `root`, its daemon is down.
+#[cfg(unix)]
+pub fn removable_container_runtime(root: &Path, agent_tool: &str) -> (EnvGuard, PathBuf) {
+    let calls = root.join("runtime-calls");
+    fake_container_runtime(
+        root,
+        &format!(
+            "if [ -e '{down}' ]; then echo 'Cannot connect to the Docker daemon' >&2; exit 1; fi\n\
+             case \"$*\" in --version|info|'system status'|'image inspect '*) exit 0;; 'rm '*) printf '%s\\n' \"$*\" >> '{calls}'; exit 0;; esac\n\
+             if [ \"$1 $2\" = 'container inspect' ]; then\n\
+             if grep -q '^rm ' '{calls}' 2>/dev/null; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
+             case \"$*\" in *State.Running*) echo false;; *sandbox-store-generation*) echo 2;; *agent-tool*) echo '{agent_tool}';; *' -f '*) ;; *) echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]';; esac\n\
+             exit 0\nfi\n",
+            calls = calls.display(),
+            down = root.join("runtime-down").display()
         ),
     )
 }
@@ -492,7 +513,15 @@ fn restore_or_remove(key: &str, prev: Option<OsString>) {
 /// Unsets every variable that gives a Claude launch an auth route other than the shared
 /// login, so a test of the login gate does not depend on the developer's shell.
 pub fn unset_claude_auth_routes() -> EnvGuard {
-    EnvGuard::unset(crate::session::sandbox_login::claude::OTHER_AUTH_ROUTES)
+    let routes: Vec<&'static str> =
+        crate::session::sandbox_login::credential::bundled_credential("claude")
+            .map_or(&[][..], |credential| {
+                &credential.declaration().other_auth_env[..]
+            })
+            .iter()
+            .map(String::as_str)
+            .collect();
+    EnvGuard::unset(&routes)
 }
 
 /// Variables that move an agent's config dir away from HOME. The guards that isolate HOME unset them, or a
@@ -1056,6 +1085,61 @@ pub(crate) fn assert_matches_snapshot(path: &Path, actual: &serde_json::Value) {
                 .map(|value| serde_json::to_string_pretty(&value).unwrap())
                 .unwrap_or_else(|| "<missing or unparsable>".into()),
         );
+    }
+}
+
+/// A store that runs `hook` before (`false`) and after (`true`) its sandbox store move.
+#[cfg(test)]
+pub(crate) struct MoveHookStore {
+    pub(crate) storage: crate::session::Storage,
+    pub(crate) hook: Box<dyn Fn(bool) + Send + Sync>,
+}
+
+#[cfg(test)]
+impl crate::session::SessionStore for MoveHookStore {
+    fn storage(&self) -> &crate::session::Storage {
+        &self.storage
+    }
+    fn load(&self) -> anyhow::Result<Vec<crate::session::Instance>> {
+        self.storage.load()
+    }
+    fn try_load(&self) -> anyhow::Result<Option<Vec<crate::session::Instance>>> {
+        self.storage.try_load()
+    }
+    fn check_available(&self) -> anyhow::Result<()> {
+        self.storage.check_available()
+    }
+    fn configuration(&self, profile: Option<&str>) -> anyhow::Result<crate::session::Config> {
+        self.storage.configuration(profile)
+    }
+    fn commit(&self, mutation: &mut crate::session::SessionMutation<'_>) -> anyhow::Result<()> {
+        self.storage.commit(mutation)
+    }
+    fn managed_capture_store_is_exclusive(
+        &self,
+        current: &crate::session::Instance,
+        backend: crate::agents::SessionCaptureBackend,
+        store: &Path,
+    ) -> anyhow::Result<bool> {
+        self.storage
+            .managed_capture_store_is_exclusive(current, backend, store)
+    }
+    fn commit_sandbox_checkpoint(
+        &self,
+        checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<'_>,
+    ) -> anyhow::Result<()> {
+        self.storage.commit_sandbox_checkpoint(checkpoint)
+    }
+    fn migrate_sandbox_store(
+        &self,
+        id: &str,
+        runtime: &crate::containers::ContainerRuntime,
+        planned: Option<&crate::session::config::container_config::LaunchDeclaration>,
+    ) -> anyhow::Result<()> {
+        (self.hook)(false);
+        self.storage.migrate_sandbox_store(id, runtime, planned)?;
+        (self.hook)(true);
+        Ok(())
     }
 }
 

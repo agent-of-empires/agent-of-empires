@@ -248,8 +248,9 @@ impl Instance {
         // Hooks may invoke aoe; retain the token, not the flocks, across them.
         drop(lifecycle_lock);
         drop(title_lock);
-        let hook_result =
-            self.run_agent_launch_hooks(skip_on_launch, storage, None, Some(generation));
+        let hook_result = self.ensure_launch_resolves(storage, false).and_then(|()| {
+            self.run_agent_launch_hooks(skip_on_launch, storage, None, Some(generation))
+        });
         let (_title_lock, _lifecycle_lock) =
             self.reacquire_launch_locks_after_hooks(storage, generation, hook_result)?;
         let current = crate::tmux::unique_agent_session_presence(&self.id).and_then(|presence| {
@@ -266,29 +267,11 @@ impl Instance {
         if let Some((key, _, _)) = handoff {
             self.validate_terminal_handoff_target(storage, key)?;
         }
-        self.reconcile_sidecar_into_disk_in(storage)?;
-        let expected = self.conversation_state();
-        if let Err(error) = self.capture_then_apply_resume_policy(storage, policy) {
-            self.adopt_conversation_state(expected);
-            self.fail_reserved_launch(storage, generation, &error, None, None);
-            return Err(error);
-        }
-        self.apply_fresh_launch_intent();
-        if let Err(error) = self.preflight_resume_launch() {
-            self.adopt_conversation_state(expected);
-            self.fail_reserved_launch(storage, generation, &error, None, None);
-            return Err(error);
-        }
-
-        let mut prepared =
-            match self.prepare_launch_command_in(CaptureStorage::Scoped(storage), expected) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    self.fail_reserved_launch(storage, generation, &error, None, None);
-                    return Err(error);
-                }
-            };
+        let (plan, mut prepared) =
+            self.preflight_and_prepare_start_in(storage, generation, policy)?;
         let mut failed_birth: Option<(resume::LaunchProbe, Option<ConversationState>)> = None;
+        let pin = crate::plugin::pin_registry(plan.registry.clone());
+        let outer = self.launch_plan.replace(plan);
         let result: Result<LaunchSidOutcome> = (|| {
             if corpse_pane {
                 let publication = self.prime_root_publication(true);
@@ -316,6 +299,8 @@ impl Instance {
             }
             Ok(outcome)
         })();
+        self.launch_plan = outer;
+        drop(pin);
         if let Err(error) = result {
             if error.is::<LaunchIndeterminateCause>() {
                 let released = storage.update(|rows, _| {
@@ -353,6 +338,46 @@ impl Instance {
             return Err(error);
         }
         result
+    }
+
+    /// Takes this launch's plan and runs preflight and preparation under it, so
+    /// both read the executable and resume arguments the come-up resolved.
+    fn preflight_and_prepare_start_in(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        generation: u64,
+        policy: ResumeAttemptPolicy,
+    ) -> Result<(super::LaunchPlan, PreparedLaunch)> {
+        let plan = match self.take_launch_plan() {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.fail_reserved_launch(storage, generation, &error, None, None);
+                return Err(error);
+            }
+        };
+        let prepared = self.with_launch_plan(plan.clone(), |this| {
+            this.reconcile_sidecar_into_disk_in(storage)?;
+            let expected = this.conversation_state();
+            if let Err(error) = this.capture_then_apply_resume_policy(storage, policy) {
+                this.adopt_conversation_state(expected);
+                this.fail_reserved_launch(storage, generation, &error, None, None);
+                return Err(error);
+            }
+            this.apply_fresh_launch_intent();
+            if let Err(error) = this.preflight_resume_launch() {
+                this.adopt_conversation_state(expected);
+                this.fail_reserved_launch(storage, generation, &error, None, None);
+                return Err(error);
+            }
+            match this.prepare_launch_command_in(CaptureStorage::Scoped(storage), expected) {
+                Ok(prepared) => Ok(prepared),
+                Err(error) => {
+                    this.fail_reserved_launch(storage, generation, &error, None, None);
+                    Err(error)
+                }
+            }
+        })?;
+        Ok((plan, prepared))
     }
 
     pub fn start_terminal_handoff_in(
@@ -781,6 +806,18 @@ impl Instance {
     }
 
     pub(super) fn spawn_prepared_launch(
+        &mut self,
+        size: Option<(u16, u16)>,
+        storage: &dyn crate::session::SessionStore,
+        prepared: PreparedLaunch,
+    ) -> std::result::Result<(LaunchSidOutcome, resume::LaunchProbe), Box<resume::LaunchFailure>>
+    {
+        self.with_launch_plan(prepared.plan.clone(), |this| {
+            this.spawn_planned_launch(size, storage, prepared)
+        })
+    }
+
+    fn spawn_planned_launch(
         &mut self,
         size: Option<(u16, u16)>,
         storage: &dyn crate::session::SessionStore,
@@ -1702,6 +1739,7 @@ mod tests {
                 sandbox_launch: launched.clone(),
                 launch_declaration: None,
                 require_conversation_publication: false,
+                plan: super::super::LaunchPlan::for_instance(&inst).unwrap(),
             };
             inst.apply_prepared_launch_state(&mut prepared, None);
             assert_eq!(inst.sandbox_launch, want, "{launched:?}");
@@ -1757,6 +1795,7 @@ mod tests {
             sandbox_launch: None,
             launch_declaration: None,
             require_conversation_publication: false,
+            plan: super::super::LaunchPlan::for_instance(&inst).unwrap(),
         };
         inst.apply_prepared_launch_state(&mut prepared, None);
         let minted = inst.minted_launch.unwrap();
@@ -4523,6 +4562,46 @@ else:
         );
     }
 
+    /// Without its project config a launch cannot tell which command the tool runs.
+    #[test]
+    #[serial_test::serial]
+    fn a_host_start_refuses_a_tool_its_broken_project_config_decides() {
+        use crate::session::test_support::{install_agent_plugin, isolate_app_dir_at};
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let manifest = "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"1.0.0\"\n\
+             api_version = 75\ncapabilities = [\"session.integration\"]\n\
+             [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
+             provider_versions = [\">=0.1.0\"]\n[agent_integrations.launch]\n";
+        // A plugin's tool stores no command; a custom agent stores its own.
+        for (tool, command) in [("helper", ""), ("my-agent", "sleep 60")] {
+            let temp = tempfile::tempdir().unwrap();
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let _app = isolate_app_dir_at(temp.path());
+            install_agent_plugin("acme.helper", manifest);
+            let project = temp.path().join("project");
+            std::fs::create_dir_all(project.join(".agent-of-empires")).unwrap();
+            std::fs::write(project.join(".agent-of-empires/config.toml"), "[session").unwrap();
+            let mut row = Instance::new("broken", project.to_str().unwrap());
+            row.tool = tool.into();
+            row.command = command.into();
+            assert_eq!(row.may_be_declared(), command.is_empty());
+            let profile = row.effective_profile();
+            crate::session::instance::test_helpers::seed_disk_for_sidecar_test(&profile, &row);
+            let pane = row.tmux_session().unwrap();
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
+
+            let started = row.start();
+
+            crate::tmux::refresh_session_cache();
+            assert!(!pane.exists(), "{tool} started: {started:?}");
+            let error = format!("{:#}", started.unwrap_err());
+            assert!(error.contains("Failed to parse"), "{tool}: {error}");
+        }
+    }
+
     fn instance_with_id(id: &str) -> Instance {
         let mut inst = Instance::new("tampered-id-test", "/tmp");
         inst.id = id.to_string();
@@ -4547,5 +4626,129 @@ else:
                 "no tmux session must exist after refusal for id={poisoned:?}"
             );
         }
+    }
+
+    /// A start's preflight reads the executable its come-up planned, so a manifest
+    /// update in between cannot refuse the stored conversation.
+    #[test]
+    #[serial_test::serial]
+    fn a_start_preflights_the_executable_it_planned_with() {
+        use crate::session::test_support::{
+            install_agent_plugin, install_login_shell_path_command, isolate_app_dir_at,
+            isolate_home,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = isolate_app_dir_at(temp.path());
+        let _home = isolate_home(temp.path());
+        let _bin = install_login_shell_path_command(temp.path(), "claude-x", "#!/bin/sh\n");
+        let manifest = "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 75\ncapabilities = [\"session.integration\"]\n\
+             [[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-x\"\n\
+             provider_versions = [\">=0.1.0\"]\n[agent_integrations.launch]\n";
+        install_agent_plugin("aoe.claude", manifest);
+        let mut row = Instance::new("planned", temp.path().to_str().unwrap());
+        row.tool = "claude".into();
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let execution = row.resolve_launch_execution().unwrap().unwrap();
+        row.set_agent_conversation(
+            Some(sid.into()),
+            Some(ConversationBinding {
+                session_id: sid.into(),
+                execution: Some(execution.binding),
+                provenance: ConversationProvenance::Observed,
+                transcript_path: None,
+            }),
+            None,
+        );
+        let storage = crate::session::Storage::new_unwatched(&row.effective_profile()).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        row.planned_launch = Some(super::super::LaunchPlan::for_instance(&row).unwrap());
+        // The update's default no longer invokes the agent directly.
+        install_agent_plugin(
+            "aoe.claude",
+            &manifest.replace("claude-x", "claude-y | cat"),
+        );
+        let (_, prepared) = row
+            .preflight_and_prepare_start_in(&storage, 0, ResumeAttemptPolicy::ExplicitTerminalStart)
+            .unwrap();
+        let command = prepared.command.unwrap();
+        assert!(
+            command.contains("claude-x") && !command.contains("claude-y"),
+            "{command}"
+        );
+    }
+
+    #[test]
+    fn a_profile_override_naming_the_takeover_keeps_its_wrapper_identity() {
+        use crate::session::test_support::{
+            install_agent_plugin, install_login_shell_path_command, isolate_app_dir_at,
+            isolate_home,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = isolate_app_dir_at(temp.path());
+        let _home = isolate_home(temp.path());
+        let _bin = install_login_shell_path_command(temp.path(), "claude-x", "#!/bin/sh\n");
+        install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 75\ncapabilities = [\"session.integration\"]\n\
+             [[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-x\"\n\
+             provider_versions = [\">=0.1.0\"]\n[agent_integrations.launch]\n",
+        );
+        crate::session::config::update_config(|config| {
+            let overrides = &mut config.session.agent_command_override;
+            overrides.insert("claude".into(), "claude-x".into());
+        })
+        .unwrap();
+        let mut row = Instance::new("override", temp.path().to_str().unwrap());
+        row.tool = "claude".into();
+        row.command = "claude-x".into();
+        let plan = super::super::LaunchPlan::for_instance(&row).unwrap();
+        row.with_launch_plan(plan, |row| {
+            // The override keeps precedence over the declaration's mounts.
+            assert!(row.declared_agent().is_none());
+            assert_eq!(row.execution_agent().unwrap().name, "claude");
+            assert!(row.resolve_launch_execution().unwrap().is_some());
+        });
+    }
+
+    #[test]
+    fn a_planned_launch_resolves_its_agent_from_the_planned_registry() {
+        use crate::session::test_support::{install_agent_plugin, isolate_app_dir_at};
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = isolate_app_dir_at(temp.path());
+        let manifest = "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 75\ncapabilities = [\"session.integration\"]\n\
+             [[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude-x\"\n\
+             provider_versions = [\">=0.1.0\"]\n[agent_integrations.launch]\n";
+        install_agent_plugin("aoe.claude", manifest);
+        let mut config = crate::session::config::SessionConfig::default();
+        // Without the planned declaration, the mount would fall back to this alias.
+        config
+            .agent_detect_as
+            .insert("claude".into(), "codex".into());
+        let mut row = Instance::new("pinned", temp.path().to_str().unwrap());
+        row.tool = "claude".into();
+        row.command = "claude-x".into();
+        let plan = super::super::LaunchPlan::for_instance(&row).unwrap();
+        install_agent_plugin("aoe.claude", &manifest.replace("claude-x", "claude-y"));
+        let resolve = || {
+            crate::session::config::container_config::resolve_active_agent(
+                "claude",
+                Some("claude-x"),
+                &config,
+            )
+            .map(|agent| agent.name)
+        };
+        assert_eq!(row.with_launch_plan(plan, |_| resolve()), Some("claude"));
+        assert_eq!(resolve(), Some("codex"));
     }
 }

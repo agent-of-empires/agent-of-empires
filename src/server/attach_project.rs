@@ -128,6 +128,14 @@ pub(crate) async fn attach_project(
             } else {
                 None
             };
+            let running = || was_running || instance.tmux_session().is_ok_and(|s| s.exists());
+            if restarts && running() {
+                // The conversion replaces the container. A hook runs for the moved project,
+                // so what waits for one is left to the restart.
+                let mut moved = instance.clone();
+                moved.moves_to = Some(plan.settings_checkout(&instance).to_path_buf());
+                moved.preflight_relaunch(storage, true)?;
+            }
             Ok((instance, plan, restarts, original_identity))
         })
         .await
@@ -596,6 +604,110 @@ mod tests {
         assert!(state.acp_supervisor.is_running(&row.id).await);
         let stored = crate::session::Storage::open_unwatched("default").unwrap();
         assert!(stored.load().unwrap()[0].workspace_info.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_attachment_whose_restart_the_settings_refuse_keeps_the_worker() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let mut row = crate::session::Instance::new("Refused", main.path().to_str().unwrap());
+        row.runtime = crate::session::View::Structured;
+        row.sandbox_store_generation = 2;
+        let prior = &mut row.prior_tool_session_ids;
+        prior.insert("antigravity".into(), Default::default());
+        row.sandbox_info = serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "ubuntu:latest", "container_name": "refused",
+        }))
+        .unwrap();
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = support::build_test_app_state(vec![row.clone()]);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        state.acp_supervisor.test_insert_worker(&row.id).await;
+        let shared = home.path().join("shared").display().to_string();
+        crate::session::update_config(|config| {
+            for tool in ["claude", "antigravity"] {
+                let dirs = &mut config.session.agent_config_dir;
+                dirs.insert(tool.to_string(), shared.clone());
+            }
+        })
+        .unwrap();
+
+        let result =
+            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        let Err(AttachError::Rejected(error)) = result else {
+            panic!("attachment was not refused: {result:?}");
+        };
+        assert!(
+            error.is::<crate::session::LaunchSettingsRefused>(),
+            "{error:#}"
+        );
+        assert!(state.acp_supervisor.is_running(&row.id).await);
+        let stored = crate::session::Storage::open_unwatched("default").unwrap();
+        assert!(stored.load().unwrap()[0].workspace_info.is_none());
+    }
+
+    /// A login only the hook brings is left to the restart, which runs it for the moved project.
+    /// A workspace is not refused for a settings file in its own directory, which no launch reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_attachment_is_not_refused_a_login_the_moved_project_has() -> anyhow::Result<()> {
+        use crate::session::test_support;
+        for hooked in [true, false] {
+            let home = test_support::isolate_app_dir();
+            let _auth = test_support::unset_claude_auth_routes();
+            let (_runtime, _) = test_support::removable_container_runtime(home.path(), "claude");
+            let (main, _) = crate::git::test_support::init_repo();
+            let (added, _) = crate::git::test_support::init_repo();
+            let mut row = crate::session::Instance::new("Login", main.path().to_str().unwrap());
+            test_support::sandbox_needing_login(home.path(), &mut row);
+            row.runtime = crate::session::View::Structured;
+            row.acp_session_id = Some("retained-native-conversation".into());
+            let runs = home.path().join("runs");
+            let _key =
+                (!hooked).then(|| test_support::EnvGuard::set(&[("ANTHROPIC_API_KEY", "sk-host")]));
+            let workspace = tempfile::tempdir()?;
+            if !hooked {
+                let settings = |dir: &Path, text: &str| {
+                    let dir = dir.join(".agent-of-empires");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("config.toml"), text).unwrap();
+                };
+                settings(main.path(), "[sandbox]\nmount_ssh = false\n");
+                settings(workspace.path(), "[sandbox\n");
+                let first = workspace.path().join("first");
+                crate::git::GitWorktree::new(main.path().into())?
+                    .create_worktree("feature", &first, true, None)?;
+                row.project_path = workspace.path().to_str().unwrap().into();
+                let repos = [("first", main.path())];
+                let info = crate::acp::mcp_rewrite::test_support::workspace_info;
+                row.workspace_info = Some(info(workspace.path(), &repos));
+            }
+            crate::session::update_config(|config| {
+                let path = runs.display();
+                let hook =
+                    format!("echo $AOE_PROJECT_PATH >> '{path}'; echo ANTHROPIC_API_KEY=key");
+                config.host_hooks.before_start = hooked.then_some(hook).into_iter().collect();
+            })?;
+            // The launcher below starts no container, which would prepare the store.
+            test_support::admit_sandbox_store(&row);
+            support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            let launcher = support::succeeding_launcher();
+            let state = support::build_test_app_state_with_launcher(vec![row.clone()], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            state.acp_supervisor.test_insert_worker(&row.id).await;
+
+            let refuse = ExistingBranch::Refuse;
+            let result = attach_project(&state, &row.id, added.path(), refuse, false).await;
+            let restarted = matches!(result, Ok((_, WorkerOutcome::Restarted)));
+            assert!(restarted, "hooked={hooked}: {result:?}");
+            let runs = std::fs::read_to_string(&runs).unwrap_or_default();
+            let left = main.path().display().to_string();
+            assert!(!runs.lines().any(|path| path == left), "{runs}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

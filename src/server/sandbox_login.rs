@@ -764,7 +764,7 @@ mod tests {
             let fake = Arc::clone(&starter);
             Box::pin(async move {
                 LoginHelper::start_with(
-                    &crate::session::sandbox_login::claude::LOGIN,
+                    crate::session::sandbox_login::claude::fixtures::login(),
                     fake.argv(true),
                     fake.shared.clone(),
                     // The removal outlasts the cancel's wait.
@@ -824,7 +824,7 @@ mod tests {
             let fake = Arc::clone(&starter);
             Box::pin(async move {
                 LoginHelper::start_with(
-                    &crate::session::sandbox_login::claude::LOGIN,
+                    crate::session::sandbox_login::claude::fixtures::login(),
                     fake.argv(true),
                     fake.shared.clone(),
                     Some(vec!["false".into()]),
@@ -864,7 +864,7 @@ mod tests {
             let registered_tx = registered_tx.clone();
             Box::pin(async move {
                 LoginHelper::start_with_admission(
-                    &crate::session::sandbox_login::claude::LOGIN,
+                    crate::session::sandbox_login::claude::fixtures::login(),
                     // Runs, but never shows a sign-in URL.
                     vec!["sleep".into(), "3600".into()],
                     fake.shared.clone(),
@@ -914,7 +914,7 @@ mod tests {
             let registered_tx = registered_tx.clone();
             Box::pin(async move {
                 LoginHelper::start_with_admission(
-                    &crate::session::sandbox_login::claude::LOGIN,
+                    crate::session::sandbox_login::claude::fixtures::login(),
                     vec!["sleep".into(), "3600".into()],
                     fake.shared.clone(),
                     Some(vec!["true".into()]),

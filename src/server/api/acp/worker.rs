@@ -732,7 +732,19 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         None
     };
 
-    // Agent validation and recovery attestation may have waited while policy changed.
+    // Before the stop request, which already cancels a launch in flight.
+    let admitted = refuse_unlaunchable(
+        &state,
+        Some(&preflight_instance),
+        preflight_instance.clone(),
+        None,
+        "The session was not restarted, and nothing changed.",
+        "restart the session",
+    );
+    if let Err(refused) = admitted.await {
+        return refused;
+    }
+    // Validation, attestation and a hook may have waited while policy changed.
     if let Some(refused) = crate::server::api::refuse_host_launch(preflight_instance.is_sandboxed())
     {
         return refused;
@@ -1007,6 +1019,10 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
         Err((error, exclusion)) => {
+            let error = crate::session::LaunchSettingsRefused::of_restart(
+                error,
+                crate::session::RefusedLaunch::NotRestarted,
+            );
             admission.release_unissued_selection(producer).await;
             drop(reservation);
             match prepared {
@@ -2367,21 +2383,20 @@ async fn switch_acp_agent_inner(
         Ok(agent) => agent,
         Err(resp) => return resp,
     };
-    let (native, exclusion) = match launch_store_for(&state, &instance, exclusion).await {
-        Ok(store) => store,
-        Err(response) => return response,
-    };
-    let exclusion = match crate::server::acp_sandbox::admit_sandbox_launch(
-        native.clone(),
-        instance.clone(),
-        exclusion,
-        Some(target.clone()),
-        Vec::new(),
-    )
-    .await
-    {
-        Ok(exclusion) => exclusion,
-        Err(e) => return launch_error_response("sandbox login admission", &e),
+    let mut switched = instance.clone();
+    switched.agent_name = Some(target.clone());
+    // Decided on the allowlist of `target`, the agent the launch below runs.
+    let admitted = refuse_unlaunchable(
+        &state,
+        Some(&instance),
+        switched,
+        Some(exclusion),
+        "The agent was not switched, and nothing changed.",
+        "switch the agent again",
+    );
+    let exclusion = match admitted.await {
+        Ok((exclusion, _)) => exclusion.expect("the exclusion comes back"),
+        Err(refused) => return refused,
     };
     let (instance, resume_reservation) =
         match crate::server::api::sessions::resume_structured_stop_deferred(
@@ -2487,10 +2502,13 @@ async fn switch_acp_agent_inner(
             return supervisor_error_response("agent switch admission failed", &error);
         }
     };
+    // The new backend carries no conversation into its container.
+    let mut launching = instance.clone();
+    launching.launches_fresh = true;
     let (sandbox_info, exclusion) =
         match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
             native.clone(),
-            instance.clone(),
+            launching,
             exclusion,
             Some(target.clone()),
             Vec::new(),
@@ -2500,7 +2518,11 @@ async fn switch_acp_agent_inner(
             Ok(info) => info,
             Err(error) => {
                 admission.release_unissued_selection(producer).await;
-                return launch_error_response("sandbox container ensure", &error);
+                return stopped_launch_error_response(
+                    &error,
+                    "The agent was not switched, and the session was stopped.",
+                    "switch the agent again",
+                );
             }
         };
     if let Some(response) = refuse_if_stored_row_shelved(&state, &instance).await {
@@ -2634,6 +2656,25 @@ async fn persist_provider_switch(
     .await?
 }
 
+/// The submission guard keeps new prompts out but does not wait for the
+/// running one, and the switch's shutdown aborts it.
+async fn refuse_provider_switch_mid_turn(state: &AppState, id: &str) -> Option<Response> {
+    let control = match state.session_service.fold_control_state(id).await {
+        Ok(control) => control,
+        Err(_) => return Some(super::prompt::control_state_unavailable()),
+    };
+    (control.turn_active
+        || control.native_autonomous_active
+        || control.has_active_background_agent())
+    .then(|| {
+        super::super::api_error(
+            StatusCode::CONFLICT,
+            "turn_active",
+            "the session is mid-turn; switch providers once it finishes",
+        )
+    })
+}
+
 /// Re-route a structured session to another LLM provider, keeping the
 /// transcript: the worker stops between turns and the respawn resumes the
 /// stored ACP session.
@@ -2751,21 +2792,26 @@ async fn switch_acp_provider_inner(
     if let Err(error) = instance.require_resolved_acp_selection() {
         return supervisor_error_response("provider switch refused", &error.into());
     }
-    // The submission guard keeps new prompts out but does not wait for the
-    // running one, and the shutdown below aborts it.
-    let control = match state.session_service.fold_control_state(&id).await {
-        Ok(control) => control,
-        Err(_) => return super::prompt::control_state_unavailable(),
+    if let Some(refused) = refuse_provider_switch_mid_turn(&state, &id).await {
+        return refused;
+    }
+    let mut switched = instance.clone();
+    switched.agent_provider = Some(provider.clone());
+    let admitted = refuse_unlaunchable(
+        &state,
+        Some(&instance),
+        switched,
+        Some(exclusion),
+        "The provider was not switched, and nothing changed.",
+        "switch the provider again",
+    );
+    let exclusion = match admitted.await {
+        Ok((exclusion, _)) => exclusion.expect("the exclusion comes back"),
+        Err(refused) => return refused,
     };
-    if control.turn_active
-        || control.native_autonomous_active
-        || control.has_active_background_agent()
-    {
-        return super::super::api_error(
-            StatusCode::CONFLICT,
-            "turn_active",
-            "the session is mid-turn; switch providers once it finishes",
-        );
+    // Again: the locks were released if a hook ran.
+    if let Some(refused) = refuse_provider_switch_mid_turn(&state, &id).await {
+        return refused;
     }
     let (instance, resume_reservation) =
         match crate::server::api::sessions::resume_structured_stop_deferred(&state, instance, None)
@@ -2904,8 +2950,13 @@ async fn switch_acp_provider_inner(
     let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
         Err((error, _exclusion)) => {
+            // The release restores the previous provider.
             admission.release_unissued_selection(producer).await;
-            return launch_error_response("sandbox container ensure", &error);
+            return stopped_launch_error_response(
+                &error,
+                "The provider was not switched, and the session was stopped.",
+                "switch the provider again",
+            );
         }
     };
     if let Some(resp) = refuse_if_stored_row_shelved(&state, &updated).await {
@@ -6431,5 +6482,273 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    /// A launch the settings rule out is refused while the agent still runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refused_relaunch_says_what_became_of_the_agent() -> anyhow::Result<()> {
+        let home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|app| app.has_acknowledged_agent_hooks = true)?;
+        let project = home.path().join("project");
+        std::fs::create_dir(&project)?;
+        let shared = home.path().join("shared").display().to_string();
+        let down = home.path().join("runtime-down");
+        // What rules the launch out: an invalid HOME on reuse, a shared folder, a login
+        // only the hook could replace, a daemon that is down, or a volume over the project.
+        for (action, cause) in [
+            ("restart", "home"),
+            ("restart", "folder"),
+            ("agent", "folder"),
+            ("provider", "folder"),
+            ("view", "folder"),
+            ("restart", "login"),
+            ("agent", "login"),
+            ("provider", "login"),
+            ("view", "login"),
+            ("restart", "runtime"),
+            ("view", "runtime"),
+            ("provider", "mount"),
+        ] {
+            let outcome = match action {
+                "restart" => "The session was not restarted, and nothing changed.",
+                "view" => "The view was not switched, and nothing changed.",
+                "agent" => "The agent was not switched, and nothing changed.",
+                _ => "The provider was not switched, and nothing changed.",
+            };
+            let login = cause == "login";
+            let case = format!("{action} {cause}");
+            let (_runtime, calls) = if cause == "home" {
+                crate::session::test_support::existing_container_runtime(
+                    home.path(),
+                    "claude",
+                    true,
+                )
+            } else {
+                crate::session::test_support::removable_container_runtime(home.path(), "claude")
+            };
+            _ = std::fs::remove_file(&down);
+            if cause == "runtime" {
+                std::fs::write(&down, "")?;
+            }
+            std::fs::write(&calls, "")?;
+            let mut row = crate::session::Instance::new("refused", project.to_str().unwrap());
+            row.tool = "claude".into();
+            row.agent_name = Some(if action == "agent" { "codex" } else { "claude" }.into());
+            row.sandbox_store_generation = 2;
+            row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+                "enabled": true, "image": "ubuntu:latest", "container_name": "refused",
+            }))?);
+            if action != "view" {
+                row.runtime = crate::session::View::Structured;
+                row.acp_session_id = Some("retained-native-conversation".into());
+            }
+            crate::session::config::update_config(|config| {
+                config.host_hooks.before_start = login
+                    .then(|| "echo FOO=bar".to_owned())
+                    .into_iter()
+                    .collect();
+                config.sandbox.extra_volumes = (cause == "mount")
+                    .then(|| "/nonexistent/elsewhere:/workspace/project".to_owned())
+                    .into_iter()
+                    .collect();
+                config.sandbox.environment = if cause == "home" {
+                    vec![
+                        "HOME=/not-the-sandbox-home".into(),
+                        "ANTHROPIC_API_KEY=synthetic".into(),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                config.session.agent_config_dir.clear();
+                let tools = ["claude", "antigravity"];
+                for tool in tools.iter().filter(|_| cause == "folder") {
+                    let dirs = &mut config.session.agent_config_dir;
+                    dirs.insert(tool.to_string(), shared.clone());
+                }
+            })?;
+            if cause == "folder" {
+                let prior = &mut row.prior_tool_session_ids;
+                prior.insert("antigravity".into(), Default::default());
+            }
+            if login {
+                crate::session::test_support::admit_sandbox_store(&row);
+                let store = home.path().join(".claude/sandbox-v2").join(&row.id);
+                std::fs::write(store.join(".credentials.json"), "x".repeat((1 << 20) + 1))?;
+            }
+            let state = seeded_state(row.clone()).await;
+            state
+                .acp_supervisor
+                .test_insert_worker_cmd_recording(&row.id)
+                .await;
+            let (app, id) = (State(state.clone()), Path(row.id.clone()));
+            let response = match action {
+                "restart" => {
+                    restart_acp_inner(state.clone(), row.id.clone(), serde_json::from_str("{}")?)
+                        .await
+                }
+                "agent" => {
+                    let body = serde_json::from_value(serde_json::json!({"target": "claude"}))?;
+                    switch_acp_agent(app, id, Ok(Json(body)))
+                        .await
+                        .into_response()
+                }
+                "provider" => {
+                    let body = serde_json::from_value(serde_json::json!({"provider": "api"}))?;
+                    switch_acp_provider(app, id, Ok(Json(body)))
+                        .await
+                        .into_response()
+                }
+                _ => acp_enable(app, id).await.into_response(),
+            };
+
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+            let body: serde_json::Value = serde_json::from_slice(&body)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&body).into());
+            let expected = (StatusCode::CONFLICT, "launch_settings_refused");
+            assert_eq!(
+                (status, body["error"].as_str().unwrap_or("")),
+                expected,
+                "{case}: {body}"
+            );
+            let message = body["message"].as_str().unwrap();
+            assert!(message.starts_with(outcome), "{case}: {message}");
+            let named = match cause {
+                "runtime" => " is not running. Start it, then ",
+                "mount" => "Correct `extra_volumes`, then ",
+                _ => "",
+            };
+            assert!(message.contains(named), "{case}: {message}");
+            assert!(state.acp_supervisor.is_running(&row.id).await, "{case}");
+            if cause == "home" {
+                let calls = std::fs::read_to_string(&calls)?;
+                assert!(
+                    calls
+                        .lines()
+                        .all(|call| call.starts_with("container inspect ")),
+                    "{calls}"
+                );
+                assert!(!home.path().join(".claude/sandbox-v2").exists());
+            }
+            let stored = crate::server::test_support::load_instances_from_disk_for_test("default");
+            // Neither a launch reservation nor a conversation attempt is left behind.
+            assert_eq!(
+                stored[0].lifecycle_generation, row.lifecycle_generation,
+                "{case}"
+            );
+            assert_eq!(stored[0].acp_establishment, row.acp_establishment, "{case}");
+            assert_eq!(stored[0].agent_provider, None, "{case}");
+            assert_eq!(stored[0].agent_name, row.agent_name, "{case}");
+            assert_eq!(stored[0].runtime, row.runtime, "{case}");
+        }
+        Ok(())
+    }
+
+    /// A login only the `before_start` hook brings is no reason to refuse a relaunch before the
+    /// hook ran, here for a container still built for the provider of a failed switch.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_relaunch_whose_login_its_hook_brings_is_not_refused() -> anyhow::Result<()> {
+        use crate::session::test_support;
+        let home = test_support::isolate_app_dir();
+        crate::session::config::update_app_state(|app| app.has_acknowledged_agent_hooks = true)?;
+        let _auth = test_support::unset_claude_auth_routes();
+        let (_runtime, calls) = test_support::removable_container_runtime(home.path(), "claude");
+        let project = home.path().join("project");
+        std::fs::create_dir(&project)?;
+        for action in [
+            "restart",
+            "agent",
+            "view",
+            "held view",
+            "provider",
+            "restart, hook fails",
+            "agent, hook fails",
+            "provider, hook fails",
+        ] {
+            std::fs::write(&calls, "")?;
+            let mut row = crate::session::Instance::new("hook-login", project.to_str().unwrap());
+            test_support::sandbox_needing_login(home.path(), &mut row);
+            row.sandbox_info.as_mut().unwrap().provider = Some("bedrock".into());
+            let switches_agent = action.starts_with("agent");
+            row.agent_name = Some(if switches_agent { "codex" } else { "claude" }.into());
+            if !action.ends_with("view") {
+                row.runtime = crate::session::View::Structured;
+                row.acp_session_id = Some("retained-native-conversation".into());
+            }
+            let fails = action.ends_with("hook fails");
+            let runs = home.path().join(format!("{action}-runs"));
+            let hook = format!(
+                "echo run >> '{}'; {}",
+                runs.display(),
+                if fails {
+                    "exit 1"
+                } else {
+                    "echo ANTHROPIC_API_KEY=key"
+                },
+            );
+            // Without a hook the switched session waits for the login.
+            let hooks = (action != "held view").then_some(hook);
+            crate::session::config::update_config(|c| {
+                c.host_hooks.before_start = hooks.into_iter().collect();
+            })?;
+            let state = seeded_state(row.clone()).await;
+            let workers = &state.acp_supervisor;
+            if !action.ends_with("view") {
+                workers.test_insert_worker_cmd_recording(&row.id).await;
+            }
+            let (app, id) = (State(state.clone()), Path(row.id.clone()));
+            let response = match action {
+                "restart" | "restart, hook fails" => {
+                    let body = serde_json::from_str("{}")?;
+                    restart_acp_inner(state.clone(), row.id.clone(), body).await
+                }
+                "agent" | "agent, hook fails" => {
+                    let body = serde_json::from_value(serde_json::json!({"target": "claude"}))?;
+                    let response = switch_acp_agent(app, id, Ok(Json(body))).await;
+                    response.into_response()
+                }
+                "provider" | "provider, hook fails" => {
+                    let body = serde_json::from_value(serde_json::json!({"provider": "api"}))?;
+                    let response = switch_acp_provider(app, id, Ok(Json(body))).await;
+                    response.into_response()
+                }
+                _ => acp_enable(app, id).await.into_response(),
+            };
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+            let body = String::from_utf8_lossy(&body);
+            let stored = crate::server::test_support::load_instances_from_disk_for_test("default");
+            if fails {
+                // The hook runs before anything is retired or reserved.
+                assert!(!status.is_success(), "{action}: {body}");
+                assert!(body.contains("before_start"), "{action}: {body}");
+                assert!(workers.is_running(&row.id).await, "{action}: {body}");
+                assert_eq!(stored[0].lifecycle_generation, row.lifecycle_generation);
+                assert_eq!(stored[0].acp_establishment, row.acp_establishment);
+                assert_eq!(stored[0].agent_name, row.agent_name);
+                assert_eq!(stored[0].agent_provider, row.agent_provider);
+                assert_eq!(std::fs::read_to_string(&runs)?, "run\n", "{action}");
+                continue;
+            }
+            assert_ne!(status, StatusCode::CONFLICT, "{action}: {body}");
+            if action.ends_with("view") {
+                assert_eq!(status, StatusCode::OK, "{action}: {body}");
+                // The launch that follows takes the result.
+                let ran = std::fs::read_to_string(&runs).unwrap_or_default();
+                assert_eq!(ran, if action == "view" { "run\n" } else { "" });
+                continue;
+            }
+            // The fake runtime fails the create, after the stop.
+            assert!(!workers.is_running(&row.id).await, "{action}: {body}");
+            // The failed launch gives its selection back.
+            assert_eq!(stored[0].agent_name, row.agent_name, "{action}: {body}");
+            assert_eq!(stored[0].agent_provider, row.agent_provider, "{action}");
+            assert_eq!(std::fs::read_to_string(&runs)?, "run\n", "{action}");
+        }
+        Ok(())
     }
 }

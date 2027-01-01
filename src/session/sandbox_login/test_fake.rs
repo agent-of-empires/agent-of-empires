@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use super::claude::LOGIN;
+use super::claude::fixtures::login;
 use super::helper::{HelperTimeouts, LoginError, LoginHelper};
 
 // Measured shape (Task 0), `state`/`code_challenge` replaced by SAMPLE values.
@@ -25,6 +25,8 @@ if ! IFS= read -r code; then
   [ -n "$HANG_ON_EOF" ] && exec sleep 3600
   exit 3
 fi
+# `invalid*`: the client refuses a malformed code and keeps running. `*`: the server
+# refuses a well-formed one and the client exits.
 case "$code" in
   good-code#good-state)
     printf '{"claudeAiOauth":{"accessToken":"fake-access","refreshToken":"fake-refresh","expiresAt":%s}}' "$(( $(date +%s) * 1000 + 3600000 ))" > "$CRED"
@@ -101,7 +103,7 @@ impl Fake {
         timeouts: HelperTimeouts,
     ) -> Result<Arc<LoginHelper>, LoginError> {
         bounded(LoginHelper::start_with(
-            &LOGIN,
+            login(),
             self.argv(hang_on_eof),
             self.shared.clone(),
             self.cleanup(),

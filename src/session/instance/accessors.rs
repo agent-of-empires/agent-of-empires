@@ -177,7 +177,12 @@ impl Instance {
             pending_host_env: Vec::new(),
             launch_admission: None,
             before_start_minted_for_launch: false,
+            moves_to: None,
+            replace_sandbox_container: false,
+            planned_launch: None,
+            launch_plan: None,
             terminal_destination_preflight: false,
+            launches_fresh: false,
             capture_started_at: None,
             unproven_native_birth_generation: None,
             native_birth_checkpoint: None,
@@ -303,8 +308,12 @@ impl Instance {
     pub fn reply_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         self.declared_agent().or_else(|| {
             let native = self.directly_launched_native_agent()?;
-            let config = self.declaration_config()?;
-            self.claiming_declaration(&config.session)
+            let registry = crate::plugin::registry();
+            if !self.may_be_declared_in(&registry) {
+                return None;
+            }
+            let config = self.declaration_config().ok()?;
+            Self::claiming_declaration(&self.tool, &registry, &config.session)
                 .filter(|agent| agent.contribution().command.as_deref() == Some(native.binary))
         })
     }
@@ -322,7 +331,7 @@ impl Instance {
 
     /// A plugin claims this tool, but the config saying who answers it cannot be read.
     pub fn reply_config_unreadable(&self) -> bool {
-        self.may_be_declared() && self.declaration_config().is_none()
+        self.may_be_declared() && self.declaration_config().is_err()
     }
 
     fn directly_launched_native_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
@@ -376,7 +385,7 @@ impl Instance {
             } else {
                 std::borrow::Cow::Borrowed(self.command.as_str())
             };
-            Self::execution_agent_for(&self.tool, &command, config)
+            self.execution_agent_in(&command, config)
                 .map_or_else(|_| self.tool.clone(), |agent| agent.name.to_string())
         };
         crate::agents::acp_transcript_cli_resumable(registry, &identity, acp_agent)
@@ -444,20 +453,46 @@ impl Instance {
     }
 
     fn tool_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
-        let config = self.declaration_config()?;
-        self.tool_declaration_in(&config.session)
+        self.tool_declaration_from(&crate::plugin::registry())
+            .ok()
+            .flatten()
     }
 
-    /// The config a declaration lookup reads; `None` when no plugin declares this tool.
-    fn declaration_config(&self) -> Option<crate::session::config::Config> {
-        if !self.may_be_declared() {
-            return None;
+    /// [`Self::declared_agent`] read from `registry`, failing when the config that
+    /// decides it cannot be resolved.
+    pub(crate) fn declared_agent_from(
+        &self,
+        registry: &std::sync::Arc<crate::plugin::PluginRegistry>,
+    ) -> Result<Option<crate::plugin::agent_integration::DeclaredAgent>> {
+        Ok(self
+            .tool_declaration_from(registry)?
+            .filter(|agent| self.matches_declared_command(agent)))
+    }
+
+    fn tool_declaration_from(
+        &self,
+        registry: &std::sync::Arc<crate::plugin::PluginRegistry>,
+    ) -> Result<Option<crate::plugin::agent_integration::DeclaredAgent>> {
+        if let Some(plan) = &self.launch_plan {
+            return Ok(plan.declaration.agent().cloned());
         }
+        if !self.may_be_declared_in(registry) {
+            return Ok(None);
+        }
+        let config = self.declaration_config()?;
+        Ok(Self::unoverridden_declaration(
+            &self.tool,
+            registry,
+            &config.session,
+        ))
+    }
+
+    /// The config a declaration lookup reads.
+    fn declaration_config(&self) -> Result<crate::session::config::Config> {
         crate::session::config::repo_config::resolve_config_with_repo(
             &self.effective_profile(),
-            Path::new(&self.project_path),
+            self.repo_config_path(),
         )
-        .ok()
     }
 
     /// The in-agent command that reopens prior conversation `sid`, resolved through the
@@ -508,27 +543,42 @@ impl Instance {
         &self,
         config: &crate::session::config::SessionConfig,
     ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
-        if !self.may_be_declared() {
+        if let Some(plan) = &self.launch_plan {
+            return plan.declaration.agent().cloned();
+        }
+        let registry = crate::plugin::registry();
+        if !self.may_be_declared_in(&registry) {
             return None;
         }
+        Self::unoverridden_declaration(&self.tool, &registry, config)
+    }
+
+    /// The tool's own declaration unless a profile command override replaces
+    /// it, as the launch's mounts and command see it.
+    fn unoverridden_declaration(
+        tool: &str,
+        registry: &std::sync::Arc<crate::plugin::PluginRegistry>,
+        config: &crate::session::config::SessionConfig,
+    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         if config
             .agent_command_override
-            .get(&self.tool)
+            .get(tool)
             .is_some_and(|command| !command.trim().is_empty())
         {
             return None;
         }
-        self.claiming_declaration(config)
+        Self::claiming_declaration(tool, registry, config)
     }
 
-    /// The registry's claim on this tool, whether or not an override hides it.
+    /// The registry's claim on `tool`, whether or not an override hides it.
     fn claiming_declaration(
-        &self,
+        tool: &str,
+        registry: &std::sync::Arc<crate::plugin::PluginRegistry>,
         config: &crate::session::config::SessionConfig,
     ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         crate::plugin::agent_integration::declared_agent(
-            crate::plugin::registry(),
-            &self.tool,
+            registry.clone(),
+            tool,
             config
                 .custom_agents
                 .iter()
@@ -586,11 +636,12 @@ impl Instance {
 
     /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.
     pub(crate) fn may_be_declared(&self) -> bool {
+        self.may_be_declared_in(&crate::plugin::registry())
+    }
+
+    fn may_be_declared_in(&self, registry: &crate::plugin::PluginRegistry) -> bool {
         crate::agents::get_agent(&self.tool).is_none()
-            && crate::plugin::agent_integration::registry_declares(
-                &crate::plugin::registry(),
-                &self.tool,
-            )
+            && crate::plugin::agent_integration::registry_declares(registry, &self.tool)
     }
 
     /// The pause to leave between typing into this session's pane and Enter.

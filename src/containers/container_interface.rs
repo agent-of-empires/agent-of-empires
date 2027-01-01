@@ -205,6 +205,9 @@ pub struct ContainerConfig {
     pub identity_publisher_installed: bool,
     /// Labelled at create so a container built before a file was shared can be told apart.
     pub shared_credential_mounts: Vec<String>,
+    /// Agent credential destinations with no selected file mount. Only used
+    /// to inspect existing containers; not emitted at create time.
+    pub(crate) unmounted_credential_targets: Vec<String>,
     /// Labelled at create so a container reused after a tool swap can be told apart.
     pub agent_tool: String,
     /// Labelled at create so the container carries the root it was built against
@@ -257,6 +260,28 @@ impl ContainerConfig {
 
     pub(crate) fn shared_credential_label(&self) -> String {
         self.shared_credential_mounts.join(",")
+    }
+
+    /// Whether `attached`, a container's binds, serve every shared credential
+    /// destination from this config's source. A runtime can report a path
+    /// through another alias, so the same file also matches.
+    pub(crate) fn shared_credential_sources_attached(&self, attached: &[VolumeMount]) -> bool {
+        self.shared_credential_mounts.iter().all(|target| {
+            let wanted = self
+                .volumes
+                .iter()
+                .find(|mount| &mount.container_path == target);
+            let actual = attached
+                .iter()
+                .find(|mount| &mount.container_path == target);
+            let (Some(wanted), Some(actual)) = (wanted, actual) else {
+                return false;
+            };
+            crate::session::config::container_config::same_credential_source(
+                std::path::Path::new(&actual.host_path),
+                std::path::Path::new(&wanted.host_path),
+            )
+        })
     }
 
     pub(crate) fn host_path_for_container_path(

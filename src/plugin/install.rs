@@ -1534,8 +1534,14 @@ fn disclosure_integrations(
             if let Some(command) = &out.command {
                 out.command = Some(super::agent_integration::display_command(command));
             }
+            out.sandbox_mounts =
+                super::agent_integration::consented_sandbox_mounts(plugin_id, integration);
             if !super::agent_integration::applies_sandbox_mounts(plugin_id, integration) {
-                out.sandbox_mounts.clear();
+                out.credential = None;
+            }
+            for mount in &mut out.sandbox_mounts {
+                mount.rewrite_home_paths =
+                    super::agent_integration::effective_rewrite_home_paths(&out.tool, mount);
             }
             if let Some(acp) = &mut out.acp {
                 if acp.env == AcpEnv::default()
@@ -5321,7 +5327,7 @@ mod tests {
     }
 
     #[test]
-    fn disclosure_keeps_only_the_sandbox_mounts_a_launch_applies() {
+    fn disclosure_lists_the_sandbox_mounts_a_launch_applies() {
         use aoe_plugin_api::agent_integration::{AgentLaunchDeclaration, AgentSandboxMount};
         let mount = AgentSandboxMount {
             host_dir: ".claude".into(),
@@ -5335,6 +5341,7 @@ mod tests {
             follow_imports_in: vec![],
             retains_native_resume: false,
             home_seed_files: vec![],
+            rewrite_home_paths: None,
         };
         let launch = AgentIntegrationContribution {
             tool: "claude".into(),
@@ -5350,6 +5357,14 @@ mod tests {
         };
         assert_eq!(mounts("aoe.claude", &launch), 1);
         assert_eq!(mounts("acme.claude", &launch), 0);
+        // Rows a launch ignores disclose the fallback rows it applies instead.
+        let mut ignored = launch.clone();
+        ignored.sandbox_mounts[0].host_dir = ".elsewhere".into();
+        let disclosed = disclosure_integrations("aoe.claude", std::slice::from_ref(&ignored));
+        assert_eq!(disclosed[0].sandbox_mounts[0].host_dir, ".claude");
+        let disclosed = disclosure_integrations("aoe.claude", std::slice::from_ref(&launch));
+        let files = &disclosed[0].sandbox_mounts[0].rewrite_home_paths;
+        assert!(files.as_ref().is_some_and(|r| !r.files.is_empty()));
     }
 
     fn acp_integration() -> AgentIntegrationContribution {

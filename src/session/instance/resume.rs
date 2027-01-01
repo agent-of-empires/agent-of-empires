@@ -270,8 +270,8 @@ impl Instance {
         )
     }
 
-    /// Restart, first removing the sandbox container when `discard_sandbox_container`
-    /// is set so the launch recreates it with the current tool's mounts (#3959),
+    /// Restart, replacing the sandbox container when `discard_sandbox_container`
+    /// is set, once its replacement can be created with the current tool's mounts (#3959),
     /// and carrying the conversation into the incoming account's config root
     /// when the swap changed only the account (#4030).
     /// Removal happens only once this restart owns the Launch reservation.
@@ -569,14 +569,6 @@ impl Instance {
             return Ok(StartOutcome::Fresh);
         }
         storage.check_available()?;
-        if options.restart && self.is_sandboxed() {
-            // A `before_start` hook the sandbox login admission needs runs here, before the
-            // title lock and lifecycle flock are taken (hooks may call `aoe` on this session)
-            // and before anything is stopped or discarded: the checks below then decide on
-            // its real environment, and a hook failure is its own error with nothing touched.
-            self.resolve_before_start_for_restart(storage, true)?;
-        }
-
         let title_lock = crate::session::storage::acquire_session_title_lock(&self.id)
             .context("failed to acquire instance start title lock")?;
         let lifecycle_lock = storage
@@ -597,7 +589,6 @@ impl Instance {
                 };
             }
         };
-        let mut promoted_restart = false;
         if !options.restart {
             use crate::tmux::utils::PaneProbe;
             match revival.as_ref().map(|target| target.state) {
@@ -619,7 +610,6 @@ impl Instance {
                 }
                 Some(PaneProbe::Dead) => {
                     options.restart = true;
-                    promoted_restart = true;
                 }
                 Some(PaneProbe::Missing) | None => {}
             }
@@ -638,22 +628,24 @@ impl Instance {
             LifecycleOperation::Launch,
             Some(Status::Starting),
         )?;
-        let (title_lock, lifecycle_lock) = if promoted_restart && self.is_sandboxed() {
-            // Refresh admission without replacing the captured physical restart target.
-            drop(lifecycle_lock);
-            drop(title_lock);
-            let preparation = self.resolve_before_start_for_restart(storage, false);
-            self.reacquire_launch_locks_after_hooks(storage, generation, preparation)?
-        } else {
-            (title_lock, lifecycle_lock)
-        };
+        let mut locks = (title_lock, lifecycle_lock);
         if options.restart && self.is_sandboxed() {
-            // Strict admission runs after hook preparation, before poller or container teardown.
-            if let Err(error) = self.ensure_sandbox_launchable_strict(storage) {
+            // Before poller or container teardown.
+            let discard = options.discard_sandbox_container;
+            let mut admitted = self.preflight_relaunch(storage, discard);
+            if matches!(admitted, Ok(true)) {
+                // The hook may call `aoe` on this session: keep the reservation, not the flocks.
+                drop(locks);
+                let hook = self.resolve_due_before_start(storage, &mut Self::mint_before_start_env);
+                locks = self.reacquire_launch_locks_after_hooks(storage, generation, hook)?;
+                admitted = self.preflight_relaunch(storage, discard);
+            }
+            if let Err(error) = admitted {
                 self.fail_reserved_launch(storage, generation, &error, None, None);
                 return Err(error);
             }
         }
+        let (title_lock, lifecycle_lock) = locks;
         self.resume_reserved_launch(
             storage,
             size,
@@ -836,6 +828,8 @@ impl Instance {
         }
     }
 
+    /// Have this restart's come-up replace the container: it goes only once nothing but
+    /// its replacement's create is left to refuse.
     pub fn discard_reserved_restart_container(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -846,10 +840,11 @@ impl Instance {
         } else {
             Ok(())
         };
-        if let Err(error) = planned.and_then(|()| self.discard_stale_sandbox_container()) {
+        if let Err(error) = planned {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
+        self.replace_sandbox_container = self.is_sandboxed();
         Ok(())
     }
 
@@ -866,6 +861,10 @@ impl Instance {
             title_lock,
             lifecycle_lock,
         } = reservation;
+        if let Err(error) = self.ensure_launch_resolves(storage, discard_sandbox_container) {
+            self.fail_reserved_launch(storage, generation, &error, None, None);
+            return Err(error);
+        }
         if restart {
             if let Err(error) = self.capture_before_restart_in(storage) {
                 self.fail_reserved_launch(storage, generation, &error, None, None);
@@ -874,7 +873,7 @@ impl Instance {
         }
 
         let retired = if discard_sandbox_container && self.is_sandboxed() && !self.is_structured() {
-            let result = self.retire_and_discard_terminal_sandbox(revival.as_ref());
+            let result = self.retire_terminal_sandbox(revival.as_ref());
             match result {
                 Ok(publication) => Some(publication),
                 Err(error) => {
@@ -1173,7 +1172,18 @@ impl Instance {
         } = options;
         // Capture may refresh memory, but publication must compare against durable prior state.
         let prior = self.conversation_state();
+        let plan = match self.take_launch_plan() {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.fail_reserved_launch(storage, generation, &error, None, None);
+                return Err(error);
+            }
+        };
+        let pin = crate::plugin::pin_registry(plan.registry.clone());
+        let outer = self.launch_plan.replace(plan);
         if let Err(error) = self.capture_then_apply_resume_policy(storage, resume_policy) {
+            self.launch_plan = outer;
+            drop(pin);
             if restart && retired.is_none() && revival.is_some() {
                 self.restore_capture_after_refused_revival(storage, generation, prior);
             } else {
@@ -1203,6 +1213,8 @@ impl Instance {
             self.preflight_resume_launch()
         };
         if let Err(error) = preflight {
+            self.launch_plan = outer;
+            drop(pin);
             if preflight_owned_fresh && retired.is_none() {
                 self.restore_capture_after_refused_revival(storage, generation, prior);
             } else {
@@ -1221,17 +1233,22 @@ impl Instance {
                 container_id: sandbox.container_id.clone(),
                 workdir: sandbox.container_workdir.clone(),
             });
-        let spawned = self
-            .stop_carry_and_prepare_in(
-                storage,
-                restart,
-                conversation_carry,
-                prior,
-                revival.as_ref(),
-                retired,
-            )
-            .map_err(|error| Box::new(LaunchFailure { error, born: None }))
-            .and_then(|prepared| self.spawn_prepared_launch(size, storage, prepared));
+        let spawned = (|| {
+            let mut prepared = self
+                .stop_carry_and_prepare_in(
+                    storage,
+                    restart,
+                    conversation_carry,
+                    prior,
+                    revival.as_ref(),
+                    retired,
+                )
+                .map_err(|error| Box::new(LaunchFailure { error, born: None }))?;
+            prepared.require_conversation_publication |= abandoned.is_some();
+            self.spawn_prepared_launch(size, storage, prepared)
+        })();
+        self.launch_plan = outer;
+        drop(pin);
         let (launch_outcome, probe) = match spawned {
             Ok(spawned) => spawned,
             Err(failure) => {
@@ -1438,39 +1455,14 @@ impl Instance {
         self.maybe_start_poller_since_in(CaptureStorage::Scoped(storage))
     }
 
-    fn retire_and_discard_terminal_sandbox(
-        &self,
+    fn retire_terminal_sandbox(
+        &mut self,
         revival: Option<&RevivalTarget>,
     ) -> Result<Option<PrimeRootPublication>> {
         let publication = self.prime_root_publication(true);
         self.kill_for_revival_locked(revival)?;
-        self.discard_stale_sandbox_container()?;
+        self.replace_sandbox_container = self.is_sandboxed();
         Ok(publication)
-    }
-
-    /// A failure fails the restart: relaunching into the old container would run the new tool
-    /// against the previous tool's config store.
-    fn discard_stale_sandbox_container(&self) -> Result<()> {
-        if !self.is_sandboxed() {
-            return Ok(());
-        }
-        let container = DockerContainer::from_session_id(&self.id);
-        match container.discard() {
-            crate::containers::Teardown::Removed => {
-                tracing::info!(
-                    target: "containers.runtime",
-                    session = %self.id,
-                    "removed sandbox container; it will be recreated on start"
-                );
-                Ok(())
-            }
-            crate::containers::Teardown::AlreadyGone => Ok(()),
-            crate::containers::Teardown::Failed(e) => anyhow::bail!(
-                "failed to remove sandbox container {}; remove it before restarting, or the \
-                 restart reuses it: {e}",
-                container.name
-            ),
-        }
     }
 
     /// Refuse a new launch before reserving it or altering the outgoing runtime.
@@ -2122,6 +2114,179 @@ command = "prime-agent"
             assert_eq!(only_pane_id(&name), pane);
             assert_eq!(pane_field(&pane, "#{pane_pid}"), pid);
             assert_eq!(pane_field(&pane, "#{pane_dead}"), "0");
+        }
+    }
+
+    /// What a launch's settings refuse, they refuse while the running agent and its
+    /// container are still there.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn a_launch_its_settings_refuse_stops_nothing() {
+        use crate::tmux::test_helpers::{only_pane_id, pane_field, TmuxTestSession};
+        crate::tmux::test_helpers::require_tmux!();
+        // (case, tool, command, sandboxed, what refuses)
+        for (case, tool, command, sandboxed, refusal) in [
+            ("restart", "my-agent", "sleep 60", false, "Failed to parse"),
+            (
+                "workspace",
+                "my-agent",
+                "sleep 60",
+                false,
+                "Failed to parse",
+            ),
+            ("start", "my-agent", "sleep 60", true, "Failed to parse"),
+            ("discard", "my-agent", "sleep 60", true, "Failed to parse"),
+            ("discard root", "claude", "", true, "Antigravity CLI"),
+            ("discard login", "claude", "", true, "byte cap"),
+            ("discard hook login", "claude", "", true, "byte cap"),
+            (
+                "discard admission",
+                "claude",
+                "",
+                true,
+                "recovery namespace",
+            ),
+            ("discard move", "claude", "", true, "stays pending"),
+            // The hook brings another login, so this one gets past the check.
+            ("discard hook route", "claude", "", true, ""),
+        ] {
+            let root = tempdir().unwrap();
+            let path = |name: &str| root.path().join(name);
+            let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+            let _env = isolate_resume_environment(root.path());
+            // Built for another tool, so a launch replaces it.
+            let (_runtime, calls) = crate::session::test_support::existing_container_runtime(
+                root.path(),
+                "codex",
+                false,
+            );
+            // No test reads the Keychain.
+            std::fs::copy(path("runtime-bin/docker"), path("runtime-bin/security")).unwrap();
+            std::fs::create_dir_all(path("project/.agent-of-empires")).unwrap();
+            let project = path("project").to_str().unwrap().to_owned();
+            let mut inst = Instance::new("refused", &project);
+            inst.tool = tool.into();
+            inst.command = command.into();
+            inst.sandbox_store_generation =
+                crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+            inst.sandbox_info = sandboxed
+                .then(|| crate::session::instance::test_helpers::test_sandbox("refused", None));
+            if case == "discard root" {
+                let prior = &mut inst.prior_tool_session_ids;
+                prior.insert("antigravity".into(), Default::default());
+            }
+            if case == "workspace" {
+                std::fs::create_dir(path("workspace")).unwrap();
+                inst.project_path = path("workspace").to_str().unwrap().into();
+                inst.workspace_info = Some(crate::session::WorkspaceInfo {
+                    branch: "main".into(),
+                    workspace_dir: inst.project_path.clone(),
+                    repos: vec![crate::session::WorkspaceRepo {
+                        name: "project".into(),
+                        source_path: project.clone(),
+                        branch: "main".into(),
+                        worktree_path: project.clone(),
+                        main_repo_path: project.clone(),
+                        managed_by_aoe: false,
+                        branch_preexisting: false,
+                        base_branch: None,
+                        base_branch_override: None,
+                        diff_base_generation: 0,
+                    }],
+                    created_at: crate::time::Timestamp::now(),
+                    cleanup_on_delete: false,
+                });
+            }
+            crate::session::instance::test_helpers::seed_disk_for_sidecar_test(
+                &inst.effective_profile(),
+                &inst,
+            );
+            let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+            let _pane = TmuxTestSession::from_name(&name);
+            let running = (case != "start").then(|| {
+                let started = crate::tmux::tmux_command()
+                    .args(["new-session", "-d", "-s", &name, "exec sleep 60"])
+                    .output()
+                    .unwrap();
+                assert!(started.status.success(), "{case}");
+                let pane = only_pane_id(&name);
+                let pid = pane_field(&pane, "#{pane_pid}");
+                (pane, pid)
+            });
+            match case {
+                "discard root" => {
+                    crate::session::config::update_config(|config| {
+                        for tool in ["claude", "antigravity"] {
+                            let shared = path("shared").to_str().unwrap().to_owned();
+                            config.session.agent_config_dir.insert(tool.into(), shared);
+                        }
+                    })
+                    .unwrap();
+                }
+                "discard admission" | "discard move" => {
+                    if case == "discard move" {
+                        let store = path(".claude/sandbox-v2").join(&inst.id);
+                        std::fs::create_dir_all(store).unwrap();
+                    }
+                    let app = crate::session::get_app_dir().unwrap();
+                    crate::session::config::update_config(|config| {
+                        config.sandbox.extra_volumes = vec![format!("{}:/app", app.display())];
+                    })
+                    .unwrap();
+                }
+                "discard login" | "discard hook login" | "discard hook route" => {
+                    let env = match case {
+                        "discard hook route" => "ANTHROPIC_API_KEY=key",
+                        _ => "FOO=bar",
+                    };
+                    let hook = format!("echo run >> '{}'; echo {env}", path("runs").display());
+                    crate::session::config::update_config(|config| {
+                        config.host_hooks.before_start =
+                            case.contains("hook").then_some(hook).into_iter().collect();
+                    })
+                    .unwrap();
+                    crate::session::test_support::admit_sandbox_store(&inst);
+                    let store = path(".claude/sandbox-v2").join(&inst.id);
+                    let login = "x".repeat((1 << 20) + 1);
+                    std::fs::write(store.join(".credentials.json"), login).unwrap();
+                }
+                _ => std::fs::write(path("project/.agent-of-empires/config.toml"), "[session")
+                    .unwrap(),
+            }
+
+            let launched = if running.is_some() {
+                let discard = case.starts_with("discard");
+                inst.restart_discarding_sandbox_container(None, true, discard, None)
+                    .map(|_| ())
+            } else {
+                inst.start_with_size_opts(None, true).map(|_| ())
+            };
+
+            if case.contains("hook") {
+                let runs = std::fs::read_to_string(path("runs")).unwrap();
+                assert_eq!(runs, "run\n", "{case}: the hook runs once");
+            }
+            let error = launched.map_or_else(|error| format!("{error:#}"), |()| String::new());
+            if refusal.is_empty() {
+                assert!(!error.contains("byte cap"), "{case}: {error}");
+                let calls = std::fs::read_to_string(calls).unwrap();
+                assert!(
+                    calls.lines().any(|call| call.starts_with("rm ")),
+                    "{case}: {error}"
+                );
+                continue;
+            }
+            assert!(error.contains(refusal), "{case}: {error}");
+            if let Some((pane, pid)) = running {
+                assert_eq!(pane_field(&pane, "#{pane_pid}"), pid, "{case}: {error}");
+                assert_eq!(pane_field(&pane, "#{pane_dead}"), "0", "{case}");
+            }
+            let calls = std::fs::read_to_string(calls).unwrap_or_default();
+            assert!(
+                !calls.lines().any(|call| call.starts_with("rm ")),
+                "{case}: {calls}"
+            );
         }
     }
 
@@ -3597,14 +3762,14 @@ command = "prime-agent"
                 !auth,
                 "{error:#}"
             );
-            assert_eq!(
-                !std::fs::read_to_string(&calls)
-                    .unwrap_or_default()
-                    .is_empty(),
-                auth,
-                "only the hook with an auth route may reach the runtime"
-            );
+            let calls = std::fs::read_to_string(&calls).unwrap_or_default();
             if !auth {
+                assert!(
+                    calls
+                        .lines()
+                        .all(|call| call.starts_with("container inspect -f {{.State.Running}} ")),
+                    "runtime mutated before login: {calls}"
+                );
                 let retained = instance.capture_revival_target().unwrap().unwrap();
                 assert_eq!(retained.pane, original.pane);
                 assert_eq!(retained.state, crate::tmux::utils::PaneProbe::Dead);
@@ -3870,7 +4035,7 @@ command = "prime-agent"
         let (_pane, observation) = observed_dead_resume_fixture(&instance);
         let target = instance.capture_revival_target().unwrap().unwrap();
         let (peer, pid, birth) = add_live_probe_peer(&observation.identity.pane_id);
-        let result = instance.retire_and_discard_terminal_sandbox(Some(&target));
+        let result = instance.retire_terminal_sandbox(Some(&target));
         assert!(matches!(result, Err(error) if error.is::<LaunchIndeterminateCause>()));
         assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
         assert_eq!(
@@ -3881,6 +4046,7 @@ command = "prime-agent"
             .unwrap_or_default()
             .lines()
             .any(|line| line.starts_with("rm ")));
+        assert!(!instance.replace_sandbox_container);
     }
 
     #[test]

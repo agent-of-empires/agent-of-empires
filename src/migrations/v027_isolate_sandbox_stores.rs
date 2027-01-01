@@ -286,9 +286,28 @@ struct Registry {
 struct MigrationScope<'a> {
     only: Option<&'a str>,
     store: Option<&'a dyn crate::session::SessionStore>,
+    /// The row a relaunch will save for its session, for a pass that changes nothing.
+    launched: Option<&'a crate::session::Instance>,
 }
 
 impl MigrationScope<'_> {
+    fn plan_launched_row(self, app_dir: &Path, registries: &mut [Registry]) -> Result<()> {
+        let Some(launched) = self.launched else {
+            return Ok(());
+        };
+        let profile = launched.effective_profile();
+        for registry in registries {
+            let saves = profile_for_registry(app_dir, &registry.path) == profile;
+            if let Some(rows) = registry.value.as_array_mut() {
+                rows.retain(|row| row.get("id").and_then(Value::as_str) != Some(&launched.id));
+                if saves {
+                    rows.push(serde_json::to_value(launched)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sandbox_registry_guard(self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
         self.store.and_then(|store| store.sandbox_registry_guard())
     }
@@ -527,12 +546,13 @@ pub fn run() -> Result<()> {
         &app_dir,
         &home,
         &running,
-        &|id| reap_migrated_container(id, &runtime),
+        &|id| super::v033_isolate_sandbox_content::reap_unlaunched_container(id, &runtime),
         defer_requested(),
         true,
         MigrationScope {
             only: None,
             store: None,
+            launched: None,
         },
     )
 }
@@ -565,6 +585,7 @@ pub(crate) fn reconcile_pending(explicit_migrate: bool) -> Result<()> {
             MigrationScope {
                 only: None,
                 store: None,
+                launched: None,
             },
             &probes.running,
             &probes.reap,
@@ -575,9 +596,10 @@ pub(crate) fn reconcile_pending(explicit_migrate: bool) -> Result<()> {
         MigrationScope {
             only: None,
             store: None,
+            launched: None,
         },
         &running,
-        &|id| reap_migrated_container(id, &runtime),
+        &|id| super::v033_isolate_sandbox_content::reap_unlaunched_container(id, &runtime),
     )
 }
 
@@ -596,10 +618,57 @@ pub(crate) fn migrate_instance(
         MigrationScope {
             only: Some(id),
             store: Some(store),
+            launched: None,
         },
         &batched_running_probe(runtime, false),
-        &|id| reap_migrated_container(id, runtime),
+        &|member| {
+            if member == id {
+                // Its launch has checked what it would refuse.
+                return reap_migrated_container(member, runtime);
+            }
+            super::v033_isolate_sandbox_content::reap_unlaunched_container(member, runtime)
+        },
     )
+}
+
+/// Why the live cohort of `id` would defer [`migrate_instance`] once `id`'s own
+/// container is stopped. `launched` is the row its launch will save, when it is not stored
+/// yet. Changes nothing.
+pub(crate) fn launch_deferral(
+    id: &str,
+    store: &dyn crate::session::SessionStore,
+    runtime: &crate::containers::ContainerRuntime,
+    launched: Option<&crate::session::Instance>,
+) -> Result<Option<String>> {
+    // Such a launch may not run this pass, which can fail on another session's store.
+    if launched.is_some_and(|row| {
+        row.sandbox_store_generation
+            >= crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION
+    }) {
+        return Ok(None);
+    }
+    let app_dir = crate::session::get_app_dir()?;
+    if !transition_may_be_pending(&app_dir, false)? {
+        return Ok(None);
+    }
+    let running = batched_running_probe(runtime, false);
+    let outcome = run_pass(
+        &app_dir,
+        &dirs::home_dir().context("home directory unavailable for sandbox migration")?,
+        &|member| Ok(member != id && running(member)?),
+        None,
+        defer_requested(),
+        false,
+        MigrationScope {
+            only: Some(id),
+            store: Some(store),
+            launched,
+        },
+    )?;
+    Ok(match outcome {
+        PassOutcome::Deferred(message) => Some(message),
+        PassOutcome::Done | PassOutcome::WaitFor(_) => None,
+    })
 }
 
 /// `migrate_instance` with the container probes injected, so a test can
@@ -616,6 +685,7 @@ pub fn migrate_instance_with(
         MigrationScope {
             only: Some(id),
             store,
+            launched: None,
         },
         is_running,
         reap,
@@ -797,12 +867,12 @@ fn run_in(
             app_dir,
             home,
             is_running,
-            reap,
+            Some(reap),
             defer_stores,
             announce,
             scope,
         )? {
-            PassOutcome::Done => return Ok(()),
+            PassOutcome::Done | PassOutcome::Deferred(_) => return Ok(()),
             PassOutcome::WaitFor(root) => {
                 progress::step(format!(
                     "waiting for another process to finish moving {}",
@@ -826,10 +896,42 @@ const SCOPED_RETRIES: usize = 3;
 
 /// A pass that finished, or one that found the named root mid-transition in
 /// another process and, being scoped to a row under it, must wait for that
-/// process before looking again.
+/// process before looking again. Only a pass without a reaper reports `Deferred`.
 enum PassOutcome {
     Done,
     WaitFor(PathBuf),
+    Deferred(String),
+}
+
+/// Why `cohort` cannot move while one of its members is live.
+fn live_cohort(
+    cohort: &[Target],
+    is_running: &RunningProbe<'_>,
+    defer_stores: bool,
+) -> Result<Option<String>> {
+    let ids: BTreeSet<&str> = cohort.iter().map(|target| target.id.as_str()).collect();
+    let mut live_ids: Vec<&str> = Vec::new();
+    for id in ids {
+        if defer_stores || is_running(id)? {
+            live_ids.push(id);
+        }
+    }
+    Ok((!live_ids.is_empty()).then(|| {
+        format!(
+            "session(s) {} running or unverified; stop their containers to isolate its agent store",
+            live_ids.join(", ")
+        )
+    }))
+}
+
+/// Whether the store of no session at `source` is not one to move.
+fn orphan_stays(
+    source: &Path,
+    id: &std::ffi::OsStr,
+    is_running: &RunningProbe<'_>,
+) -> Result<bool> {
+    let metadata = fs::symlink_metadata(source)?;
+    Ok(!metadata.is_dir() || is_running(&id.to_string_lossy())?)
 }
 
 /// The lock a pass holds on one legacy root while it copies and publishes the
@@ -890,11 +992,12 @@ fn copy_gate(root: &Path) {
 /// One pass over the registries: plan under the transition and registry
 /// locks, copy under the cohort locks alone, then reacquire the former,
 /// revalidate the plan against the registries as they are now, and publish.
+/// Without `reap`, only report what defers the scoped row.
 fn run_pass(
     app_dir: &Path,
     home: &Path,
     is_running: &RunningProbe<'_>,
-    reap: &ReapProbe<'_>,
+    reap: Option<&ReapProbe<'_>>,
     defer_stores: bool,
     announce: bool,
     scope: MigrationScope<'_>,
@@ -914,6 +1017,7 @@ fn run_pass(
     let mut registry_dirs = registry_dirs_of(&planned_paths);
     let mut registry_locks = Some(lock_registry_dirs(&registry_dirs)?);
     let mut registries = load_registry_paths(app_dir, planned_paths)?;
+    scope.plan_launched_row(app_dir, &mut registries)?;
     let journal = app_dir.join(JOURNAL);
     match fs::read(&journal) {
         Ok(bytes) => {
@@ -1136,6 +1240,15 @@ fn run_pass(
             }
         }
     }
+    if reap.is_none() {
+        for cohort in cohorts.values() {
+            if cohort.iter().any(|target| only == Some(target.id.as_str())) {
+                if let Some(message) = live_cohort(cohort, is_running, defer_stores)? {
+                    return Ok(PassOutcome::Deferred(message));
+                }
+            }
+        }
+    }
     // The rows this pass will actually publish. Derived from the targets, so a
     // row cannot be marked ready without a target that says it may move.
     let movable_rows: BTreeSet<(usize, usize)> = cohorts
@@ -1175,7 +1288,7 @@ fn run_pass(
     {
         return Ok(PassOutcome::Done);
     }
-    if needs_registry_write {
+    if needs_registry_write && reap.is_some() {
         scope.publish(LockedSandboxCheckpoint {
             app_dir,
             registries: &registries,
@@ -1186,7 +1299,7 @@ fn run_pass(
             locks: registry_locks.as_ref().context("missing registry locks")?,
         })?;
     }
-    if !known_sources.is_empty() {
+    if !known_sources.is_empty() && reap.is_some() {
         let paths: Vec<String> = known_sources
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
@@ -1281,6 +1394,28 @@ fn run_pass(
         }
     }
 
+    let Some(reap) = reap else {
+        let own = cohorts.values().flatten();
+        for root in own
+            .filter(|target| only == Some(target.id.as_str()))
+            .map(|target| &target.cleanup_root)
+        {
+            let mut stays = orphan_blocked_roots.contains(root);
+            for (_, _, orphans) in orphan_plan.iter().filter(|(planned, ..)| planned == root) {
+                for orphan in orphans {
+                    stays |= orphan_stays(&root.join(orphan), orphan, is_running)?;
+                }
+            }
+            if stays {
+                return Ok(PassOutcome::Deferred(format!(
+                    "{} holds a live or ambiguous store of no session; stop its container or move it away",
+                    root.display()
+                )));
+            }
+        }
+        return Ok(PassOutcome::Done);
+    };
+
     // The copies below run without the transition and registry locks, so each
     // root's own lock serialises it. Tried, not waited for (see
     // `cohort_lock_name`): a busy root is another process's transition, which
@@ -1328,12 +1463,7 @@ fn run_pass(
         for orphan in orphans {
             let id = orphan.to_string_lossy();
             let source = root.join(orphan);
-            let metadata = fs::symlink_metadata(&source)?;
-            if defer_stores
-                || metadata.file_type().is_symlink()
-                || !metadata.is_dir()
-                || is_running(&id)?
-            {
+            if defer_stores || orphan_stays(&source, orphan, is_running)? {
                 tracing::warn!(
                     "v027 preserving ambiguous or live orphan store: {}",
                     source.display()
@@ -1382,10 +1512,11 @@ fn run_pass(
         .count();
     let mut copied_targets = 0usize;
     let mut announced = false;
+    // Rows whose next launch would refuse the login the move carries.
+    let mut refused = BTreeSet::new();
     // Cohorts this pass copied, to be asked about once more before publishing.
     let mut copied_cohorts: Vec<&PathBuf> = Vec::new();
     for (shared, cohort) in &cohorts {
-        let ids: BTreeSet<&str> = cohort.iter().map(|target| target.id.as_str()).collect();
         let busy = cohort
             .iter()
             .any(|target| busy_roots.contains(&target.cleanup_root));
@@ -1400,17 +1531,7 @@ fn run_pass(
             pending.push(shared.to_string_lossy().into_owned());
             continue;
         }
-        let mut live_ids: Vec<&str> = Vec::new();
-        for id in &ids {
-            if defer_stores || is_running(id)? {
-                live_ids.push(id);
-            }
-        }
-        if !live_ids.is_empty() {
-            let message = format!(
-                "session(s) {} running or unverified; stop their containers to isolate its agent store",
-                live_ids.join(", ")
-            );
+        if let Some(message) = live_cohort(cohort, is_running, defer_stores)? {
             for target in cohort {
                 ready_rows.remove(&(target.registry, target.row));
                 blocked_roots.insert(target.cleanup_root.clone());
@@ -1426,6 +1547,17 @@ fn run_pass(
                 // Held members are asked about by the fold above but publish
                 // nothing. Their root is protected by `all_ready`, which
                 // requires every member to be `Move` and ready.
+                continue;
+            }
+            // Before any of its stores is replaced; a launch has checked its own.
+            if only != Some(target.id.as_str()) && !refused.contains(&target.id) {
+                if let Some(why) = super::v033_isolate_sandbox_content::move_refusal(&target.id) {
+                    progress::sandbox_deferred(&target.id, why);
+                    refused.insert(target.id.clone());
+                }
+            }
+            if refused.contains(&target.id) {
+                ready_rows.remove(&(target.registry, target.row));
                 continue;
             }
             let ordinal = copied_targets + 1;
@@ -1592,9 +1724,20 @@ fn run_pass(
             ready_ids.len()
         ));
     }
-    for (id, keys) in &ready_ids {
+    // The scoped row last, so no peer's failure costs a launch its container.
+    let (own, peers): (Vec<_>, Vec<_>) = ready_ids
+        .iter()
+        .partition(|(id, _)| only == Some(id.as_str()));
+    for (id, keys) in peers.into_iter().chain(own) {
         scope.check_available()?;
-        if !reap(id)? {
+        let reaped = reap(id).or_else(|error| {
+            let why = error.downcast::<super::v033_isolate_sandbox_content::LaunchRefused>()?;
+            // Said here, as a launch moving other sessions' stores prints no summary.
+            progress::sandbox_deferred(id, why);
+            refused.insert(id.clone());
+            anyhow::Ok(false)
+        })?;
+        if !reaped {
             deferred_rows.extend(keys.iter().copied());
         }
     }
@@ -1660,6 +1803,7 @@ fn run_pass(
                             || !row_is_parked(&fresh[registry].value[row])
                     },
                 )
+                && !refused.contains(&target.id)
                 && reported.insert(target.id.as_str())
             {
                 progress::sandbox_deferred(
@@ -1920,6 +2064,49 @@ fn transition_paths(row: &Value) -> Result<Option<Vec<(PathBuf, PathBuf)>>> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Some(paths))
+}
+
+/// The directory whose `file` a pending move of `id`'s store under `host` leaves
+/// in its private store: the source `stored` planned, or the one a pass would plan.
+pub(crate) fn moving_file_dir(
+    stored: &[crate::session::SandboxStoreTransitionPath],
+    tool: &str,
+    host: &Path,
+    id: &str,
+    file: &str,
+) -> PathBuf {
+    use crate::session::config::container_config::{SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR};
+    let destination = host.join(SANDBOX_PRIVATE_SUBDIR).join(id);
+    let shared = host.join(SANDBOX_SUBDIR);
+    let source = stored
+        .iter()
+        .find(|plan| same_authorized_path(&plan.destination, &destination))
+        .map(|plan| plan.source.clone())
+        .unwrap_or_else(|| match tool {
+            "codex" => shared.join(id),
+            _ => shared,
+        });
+    // `publish_store` keeps the destination only when there is no source.
+    if !source.is_dir() {
+        return destination;
+    }
+    // It lays the newer root files of the shared store over a private source.
+    let overlay = source
+        .parent()
+        .filter(|_| source.file_name().is_some_and(|name| name == id))
+        .filter(|shared| {
+            let newer = |stat: &nix::libc::stat| {
+                let copied = source.join(file);
+                let escapes = fs::read_link(&copied)
+                    .is_ok_and(|link| !relative_symlink_stays_in_root(Path::new(""), &link));
+                escapes || source_stat_is_newer(stat, &copied).unwrap_or(true)
+            };
+            nix::sys::stat::lstat(&shared.join(file)).is_ok_and(|stat| {
+                stat.st_mode & nix::libc::S_IFMT == nix::libc::S_IFREG && newer(&stat)
+            })
+        })
+        .map(Path::to_path_buf);
+    overlay.unwrap_or(source)
 }
 
 fn same_authorized_path(stored: &Path, fresh: &Path) -> bool {
@@ -2754,6 +2941,7 @@ mod tests {
             MigrationScope {
                 only: None,
                 store: None,
+                launched: None,
             },
         )
     }
@@ -2774,6 +2962,7 @@ mod tests {
             MigrationScope {
                 only: Some(only),
                 store: None,
+                launched: None,
             },
         )
     }
@@ -2948,7 +3137,11 @@ mod tests {
             for (explicit_migrate, only) in [(true, None), (false, Some("aaaaaaaaaaaaaaaa"))] {
                 let error = reconcile_scoped(
                     explicit_migrate,
-                    MigrationScope { only, store: None },
+                    MigrationScope {
+                        only,
+                        store: None,
+                        launched: None,
+                    },
                     &|_| panic!("incomplete inventory must not probe containers"),
                     &|_| panic!("incomplete inventory must not reap containers"),
                 )
@@ -3152,6 +3345,7 @@ mod tests {
             MigrationScope {
                 only: None,
                 store: None,
+                launched: None,
             },
         )
         .unwrap();
@@ -3176,6 +3370,7 @@ mod tests {
             MigrationScope {
                 only: None,
                 store: None,
+                launched: None,
             },
         )
         .unwrap();
@@ -3305,6 +3500,7 @@ mod tests {
                 MigrationScope {
                     only: None,
                     store: None,
+                    launched: None,
                 },
             )
             .unwrap();
@@ -3921,6 +4117,7 @@ gemini = "{}"
         let scope = MigrationScope {
             only: Some(selected_id),
             store: Some(&selected),
+            launched: None,
         };
         super::run_in(
             &app,
@@ -4730,6 +4927,7 @@ gemini = "{}"
                 MigrationScope {
                     only: None,
                     store: None,
+                    launched: None,
                 },
             )
         });
@@ -5023,7 +5221,11 @@ gemini = "{}"
                         &|_| Ok(true),
                         false,
                         true,
-                        MigrationScope { only, store: None },
+                        MigrationScope {
+                            only,
+                            store: None,
+                            launched: None,
+                        },
                     )
                 })
             };

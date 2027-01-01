@@ -426,7 +426,7 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::sandbox_login::claude::LOGIN;
+    use crate::session::sandbox_login::claude::fixtures::login;
     use crate::session::sandbox_login::helper::HelperTimeouts;
     use crate::session::sandbox_login::test_fake::{Fake, MEASURED_URL};
 
@@ -443,7 +443,7 @@ mod tests {
         let shared = fake.shared.clone();
         let cleanup = fake.cleanup();
         SandboxLoginPoller::spawn_with(async move {
-            LoginHelper::start_with(&LOGIN, argv, shared, cleanup, timeouts).await
+            LoginHelper::start_with(login(), argv, shared, cleanup, timeouts).await
         })
     }
 
@@ -469,7 +469,7 @@ mod tests {
     #[test]
     fn sandbox_login_poller_reports_a_rejected_code_as_an_ended_login() {
         for (typed, want) in [
-            ("invalid-code", "Invalid code"),
+            ("invalid-code", "was not accepted"),
             ("wrong-code", "Login failed"),
         ] {
             let fake = Fake::new();
@@ -501,7 +501,7 @@ mod tests {
             released
                 .await
                 .expect("release the helper start after cancellation");
-            LoginHelper::start_with(&LOGIN, argv, shared, cleanup, HelperTimeouts::default()).await
+            LoginHelper::start_with(login(), argv, shared, cleanup, HelperTimeouts::default()).await
         });
         poller.request_cancel();
         release.send(()).unwrap();
@@ -523,7 +523,7 @@ mod tests {
         let (shared, cleanup) = (fake.shared.clone(), fake.cleanup());
         let poller = SandboxLoginPoller::spawn_registered(move |starting| async move {
             LoginHelper::start_with_admission(
-                &LOGIN,
+                login(),
                 // Runs, but never shows a sign-in URL.
                 vec!["sleep".into(), "3600".into()],
                 shared,
@@ -575,7 +575,7 @@ mod tests {
                 .await
                 .expect("release helper admission after cancellation");
             LoginHelper::start_with_admission(
-                &LOGIN,
+                login(),
                 vec!["sleep".into(), "3600".into()],
                 shared,
                 cleanup,

@@ -524,6 +524,26 @@ impl ContainerRuntime {
 
     /// Read actual runtime configuration, not desired create arguments.
     pub(crate) fn inspect_container(&self, name_or_id: &str) -> Result<Option<InspectedContainer>> {
+        let mut inspected = self.inspect_container_mounts(name_or_id)?;
+        if matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
+            Self::resolve_docker_volume_mounts(&mut inspected, |name| {
+                let mut command = self.base.command();
+                command.args(["volume", "inspect", name]);
+                let output = self.base.probe_output(&mut command)?;
+                if !output.status.success() {
+                    return Err(DockerError::InspectFailed(
+                        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                    ));
+                }
+                serde_json::from_slice(&output.stdout)
+                    .map_err(|error| DockerError::InspectFailed(error.to_string()))
+            })?;
+        }
+        Ok(Some(inspected))
+    }
+
+    /// Read mount destinations before resolving Docker/Podman volume drivers.
+    fn inspect_container_mounts(&self, name_or_id: &str) -> Result<InspectedContainer> {
         let mut command = self.base.command();
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
@@ -541,25 +561,10 @@ impl ContainerRuntime {
         }
         let value: Value = serde_json::from_slice(&output.stdout)
             .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
-        let mut inspected = match self.kind {
-            RuntimeKind::Docker | RuntimeKind::Podman => Self::parse_inspected_container(&value)?,
-            RuntimeKind::AppleContainer => Self::parse_apple_inspected_container(&value)?,
-        };
-        if matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
-            Self::resolve_docker_volume_mounts(&mut inspected, |name| {
-                let mut command = self.base.command();
-                command.args(["volume", "inspect", name]);
-                let output = self.base.probe_output(&mut command)?;
-                if !output.status.success() {
-                    return Err(DockerError::InspectFailed(
-                        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-                    ));
-                }
-                serde_json::from_slice(&output.stdout)
-                    .map_err(|error| DockerError::InspectFailed(error.to_string()))
-            })?;
+        match self.kind {
+            RuntimeKind::Docker | RuntimeKind::Podman => Self::parse_inspected_container(&value),
+            RuntimeKind::AppleContainer => Self::parse_apple_inspected_container(&value),
         }
-        Ok(Some(inspected))
     }
 
     fn parse_inspected_container(value: &Value) -> Result<InspectedContainer> {
@@ -850,15 +855,52 @@ impl ContainerRuntime {
         name: &str,
         config: &ContainerConfig,
     ) -> Result<Option<bool>> {
+        use super::container_interface::SHARED_CREDENTIAL_MOUNTS_LABEL;
+        use std::path::Path;
+
         if config.shared_credential_mounts.is_empty() {
-            return Ok(Some(true));
+            let labels_supported = self.base.supports_labels;
+            // A present label, even an empty one, does not match an empty plan.
+            if labels_supported
+                && self
+                    .inspect_container_label_presence(name, SHARED_CREDENTIAL_MOUNTS_LABEL)?
+                    .is_some()
+            {
+                return Ok(Some(false));
+            }
+            if config.unmounted_credential_targets.is_empty() {
+                return Ok(labels_supported.then_some(true));
+            }
+            // Older builders could attach an explicit mount without labeling it.
+            // Check the exact file destination, not the enclosing agent store.
+            let inspected = self.inspect_container_mounts(name)?;
+            let mut attached = inspected
+                .bind_mounts
+                .iter()
+                .map(|mount| Path::new(&mount.container_path))
+                .chain(
+                    inspected
+                        .opaque_mounts
+                        .iter()
+                        .map(|mount| mount.container_path.as_path()),
+                );
+            return Ok(Some(!attached.any(|path| {
+                config
+                    .unmounted_credential_targets
+                    .iter()
+                    .any(|target| path == Path::new(target))
+            })));
         }
         let expected = config.shared_credential_label();
-        self.label_matches(
-            name,
-            crate::containers::container_interface::SHARED_CREDENTIAL_MOUNTS_LABEL,
-            |value| value == Some(expected.as_str()),
-        )
+        if self.label_matches(name, SHARED_CREDENTIAL_MOUNTS_LABEL, |value| {
+            value == Some(expected.as_str())
+        })? == Some(false)
+        {
+            return Ok(Some(false));
+        }
+        Ok(self
+            .inspect_container(name)?
+            .map(|inspected| config.shared_credential_sources_attached(&inspected.bind_mounts)))
     }
 
     pub fn carries_shared_credential_label(&self, name: &str) -> Result<Option<bool>> {

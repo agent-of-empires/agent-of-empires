@@ -3074,6 +3074,96 @@ impl super::SleepInhibit for CaffeinateInhibitor {
     }
 }
 
+/// Why `security find-generic-password` found no credential.
+#[derive(Debug, PartialEq, Eq)]
+enum KeychainMiss {
+    /// 36, errSecInteractionNotAllowed: the keychain is locked or its ACL denies the read.
+    Denied,
+    /// 44, errSecItemNotFound.
+    NotFound,
+    Failed,
+}
+
+fn keychain_miss(code: i32) -> KeychainMiss {
+    match code {
+        36 => KeychainMiss::Denied,
+        44 => KeychainMiss::NotFound,
+        _ => KeychainMiss::Failed,
+    }
+}
+
+/// Read a credential from the macOS Keychain, `None` when there is no usable
+/// entry or it exceeds `max` bytes.
+pub(super) fn read_keychain_credential(service: &str, max: u64) -> anyhow::Result<Option<String>> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let user = std::env::var("USER").unwrap_or_default();
+    let mut child = Command::new("security")
+        .args(["find-generic-password", "-a"])
+        .arg(&user)
+        .args(["-w", "-s", service])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = Vec::new();
+    let pipe = child.stdout.take().context("security has no stdout")?;
+    let read = pipe.take(max + 1).read_to_end(&mut stdout);
+    let oversized = stdout.len() as u64 > max;
+    if oversized || read.is_err() {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output()?;
+    read?;
+    if oversized {
+        tracing::warn!(target: "session.profile", service = %service,
+            max = max, "Keychain entry is larger than the cap");
+        return Ok(None);
+    }
+
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let miss = keychain_miss(code);
+        if miss == KeychainMiss::Denied {
+            tracing::warn!(target: "session.profile",
+                "Keychain access denied for service '{}' (exit code 36). \
+                 The keychain may be locked. Run 'security unlock-keychain' and restart. \
+                 Stderr: {}",
+                service,
+                stderr.trim()
+            );
+        } else if miss == KeychainMiss::NotFound {
+            tracing::debug!(target: "session.profile",
+                "No keychain entry found for service '{}' (account '{}')",
+                service,
+                user
+            );
+        } else {
+            tracing::warn!(target: "session.profile",
+                "Failed to extract keychain credential for service '{}' \
+                 (account '{}', exit code {}): {}",
+                service,
+                user,
+                code,
+                stderr.trim()
+            );
+        }
+        return Ok(None);
+    }
+
+    let content = String::from_utf8_lossy(&stdout);
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        tracing::warn!(target: "session.profile",
+            "Keychain entry for service '{}' exists but has empty content",
+            service
+        );
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3570,5 +3660,12 @@ mod tests {
             original.1.take();
             assert!(!original.0.take().unwrap().reap().unwrap().success());
         }
+    }
+
+    #[test]
+    fn keychain_exit_codes_36_and_44_are_a_denied_and_a_missing_entry() {
+        assert_eq!(keychain_miss(36), KeychainMiss::Denied);
+        assert_eq!(keychain_miss(44), KeychainMiss::NotFound);
+        assert_eq!(keychain_miss(1), KeychainMiss::Failed);
     }
 }

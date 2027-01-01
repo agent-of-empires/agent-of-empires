@@ -120,8 +120,8 @@ pub use instance::{
 };
 pub use instance::{
     duplicate_session_error, is_duplicate_session, persist_session_guarded,
-    persist_session_with_storage, HostHookApprovalRequired, PaneNotRunning, PassiveStatusPatch,
-    ResumeIntent, SidWrite, ToolLaunchUnavailable,
+    persist_session_with_storage, HostHookApprovalRequired, LaunchSettingsRefused, PaneNotRunning,
+    PassiveStatusPatch, RefusedLaunch, ResumeIntent, SidWrite, ToolLaunchUnavailable,
 };
 pub use instance::{
     forget_before_start_resolution, BeforeStartHook, BeforeStartHookError, Releasing,
@@ -141,7 +141,7 @@ pub use instance::{
     ErrorBlockingScope, ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, ErrorOrigin,
     OperationErrorEvidence, RuntimeEvidence,
 };
-pub use instance::{Held, SandboxPin, Unserved};
+pub use instance::{Held, SandboxPin, SandboxStoreTransitionPath, Unserved};
 pub use instance::{ModeEvidence, CAPTURE_FAILED_RULE, PANE_UNREADABLE_RULE};
 pub use instance::{NativeInputError, NativeInputFence};
 pub use instance::{
@@ -230,11 +230,11 @@ pub use storage::{
     acquire_migration_lifecycle_lock, acquire_open_storage_flock, acquire_recovery_identity_lock,
     acquire_recovery_storage_flock, acquire_session_title_lock, acquire_storage_flock,
     acquire_storage_shared_flock, atomic_write, backup_before_migration, read_file_no_follow,
-    read_file_no_follow_bytes, remove_file_no_follow_if, replace_file_no_follow,
-    resolve_symlink_chain, try_acquire_storage_flock, CaptureStorage, GroupMovePlan, LaunchConfig,
-    LifecycleRelease, LockedDataFile, NativeStoreUnavailable, ProfileMoveRejected,
-    RefusedLaunchRelease, SessionCommitApplied, SessionMutation, SessionStore, StorageFlock,
-    StorageTransition, MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
+    read_file_no_follow_bytes, read_file_no_follow_capped, remove_file_no_follow_if,
+    replace_file_no_follow, resolve_symlink_chain, try_acquire_storage_flock, CaptureStorage,
+    GroupMovePlan, LaunchConfig, LifecycleRelease, LockedDataFile, NativeStoreUnavailable,
+    ProfileMoveRejected, RefusedLaunchRelease, SessionCommitApplied, SessionMutation, SessionStore,
+    StorageFlock, StorageTransition, MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
 };
 pub use storage::{
     load_recent_projects, load_workspace_ordering, recent_project_entry_for, record_recent_project,
