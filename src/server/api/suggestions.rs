@@ -59,7 +59,10 @@ fn wrong_profile(
     host: &crate::plugin::host::PluginHost,
     expected: Option<&str>,
 ) -> Option<axum::response::Response> {
-    let served = host.suggestions_profile();
+    wrong_profile_for(&host.suggestions_profile(), expected)
+}
+
+fn wrong_profile_for(served: &str, expected: Option<&str>) -> Option<axum::response::Response> {
     expected.filter(|expected| *expected != served).map(|_| {
         super::api_error_with_code_header(
             crate::daemon::ApiErrorCode::ProfileMismatch,
@@ -650,28 +653,36 @@ pub async fn patch_suggestion_prefs(
     let Some(host) = state.plugin_host.clone() else {
         return unavailable();
     };
-    if let Some(refused) = wrong_profile(&host, patch.expected_profile.as_deref()) {
-        return refused;
-    }
     let result = tokio::task::spawn_blocking({
         let host = host.clone();
         move || {
             let known: Vec<String> = suggestions::providers().into_iter().map(|p| p.id).collect();
             host.with_suggestions_db(|conn, profile| {
-                suggestions::apply_prefs(conn, profile, &known, &patch)
+                if let Some(refused) = wrong_profile_for(profile, patch.expected_profile.as_deref())
+                {
+                    return Err(refused);
+                }
+                match suggestions::apply_prefs(conn, profile, &known, &patch) {
+                    Ok(Ok(refresh_changed)) => Ok(refresh_changed),
+                    Ok(Err(message)) => Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "validation_failed",
+                        message,
+                    )),
+                    Err(error) => Err(internal(error)),
+                }
             })
         }
     })
     .await;
     match result {
-        Ok(Ok(Ok(refresh_changed))) => {
+        Ok(Ok(refresh_changed)) => {
             if refresh_changed {
                 host.refresh_suggestions(None).await;
             }
             Json(json!({ "ok": true })).into_response()
         }
-        Ok(Ok(Err(message))) => api_error(StatusCode::BAD_REQUEST, "validation_failed", message),
-        Ok(Err(error)) => internal(error),
+        Ok(Err(refused)) => refused,
         Err(error) => internal(error),
     }
 }

@@ -12,6 +12,7 @@ use ratatui::{
 use serde_json::{json, Value};
 
 use crate::daemon::suggestions::{Provider, Snapshot};
+use crate::daemon::{ApiErrorCode, DaemonClientError};
 use crate::plugin::suggestions::{AGENT_PROVIDER_ID, REFRESH_MINUTES as INTERVALS};
 use crate::tui::components::text::{rendered_width, wrapped_line_count_with};
 use crate::tui::styles::Theme;
@@ -19,6 +20,7 @@ use crate::tui::suggestions::{ago_label, plain_line};
 use crate::tui::worker::Worker;
 
 const RELOAD_EVERY: Duration = Duration::from_secs(2);
+const UNCONFIRMED_CHANGE: &str = "Could not confirm the change was saved. Press r to check.";
 /// Where the kind checkboxes start, after their `Show:` label.
 const KIND_INDENT: u16 = 10;
 
@@ -36,12 +38,17 @@ struct Request {
     change: Option<Change>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WriteOutcome {
+    NotSaved,
+    Saved,
+    Uncertain,
+}
+
 struct Response {
     profile: String,
-    saved: bool,
-    /// None when the mutation failed before a read could be attempted.
+    outcome: WriteOutcome,
     result: Option<Result<Snapshot, String>>,
-    /// The mutation outcome, independent of any subsequent read error.
     notice: Option<String>,
 }
 
@@ -54,7 +61,7 @@ impl Response {
         };
         Self {
             profile: request.profile.clone(),
-            saved: false,
+            outcome: WriteOutcome::NotSaved,
             result,
             notice,
         }
@@ -65,16 +72,29 @@ fn kind_key(provider: &str, criterion: &str) -> String {
     json!(["kind", provider, criterion]).to_string()
 }
 
-/// Assemble the worker outcome without losing a mutation result to a later read failure.
+fn refusal_message(code: Option<ApiErrorCode>) -> &'static str {
+    match code {
+        Some(ApiErrorCode::ProfileMismatch) => {
+            "The Daemon now serves another Profile. Nothing was saved."
+        }
+        Some(ApiErrorCode::ReadOnly) => "The Daemon is read-only. Nothing was changed.",
+        Some(ApiErrorCode::CityhallMode) => {
+            "CityHall does not allow this change. Nothing was changed."
+        }
+        _ => "The Daemon refused this request. Press r to reload before trying again.",
+    }
+}
+
+/// Keep the mutation outcome even when the readback fails.
 async fn execute_at(
     request: &Request,
     daemon: &str,
-    mutation: impl Future<Output = Result<bool, String>>,
+    mutation: impl Future<Output = Result<bool, DaemonClientError>>,
     read: impl Future<Output = Result<Snapshot, String>>,
 ) -> Response {
     let mut response = Response {
         profile: request.profile.clone(),
-        saved: false,
+        outcome: WriteOutcome::NotSaved,
         result: None,
         notice: None,
     };
@@ -85,18 +105,35 @@ async fn execute_at(
                 "The Daemon changed. Nothing was saved. Press r to reload.".into(),
             );
         }
-        response.saved = match mutation.await {
-            Ok(applied) => applied,
-            Err(error) => return Response::failed(request, error),
-        };
-        response.notice = Some(match change {
-            Change::Fix(_) if !response.saved => {
+        let notice = match mutation.await {
+            Ok(false) => {
                 "The fix did not start because the plugin was not running. Check it under Plugins."
-                    .into()
             }
-            Change::Fix(_) => "The plugin was notified to run the fix.".into(),
-            _ => "The change was saved.".into(),
-        });
+            Ok(true) => {
+                response.outcome = WriteOutcome::Saved;
+                match change {
+                    Change::Fix(_) => "The plugin was notified to run the fix.",
+                    _ => "The change was saved.",
+                }
+            }
+            Err(error) => {
+                tracing::warn!(target: "tui.settings", error = %error, "suggestion settings write failed");
+                // A timeout or unusable reply does not prove that the write was refused.
+                match error {
+                    DaemonClientError::Status { status, code, .. }
+                        if status.is_client_error()
+                            && status != reqwest::StatusCode::REQUEST_TIMEOUT =>
+                    {
+                        return Response::failed(request, refusal_message(code).into());
+                    }
+                    _ => {
+                        response.outcome = WriteOutcome::Uncertain;
+                        UNCONFIRMED_CHANGE
+                    }
+                }
+            }
+        };
+        response.notice = Some(notice.into());
     }
     response.result = Some(read.await.and_then(|mut snapshot| {
         if snapshot
@@ -146,28 +183,9 @@ impl Item {
 }
 
 #[cfg(not(test))]
-fn failed(error: crate::daemon::DaemonClientError, writing: bool) -> String {
-    use crate::daemon::{ApiErrorCode, DaemonClientError};
-    tracing::warn!(target: "tui.settings", error = %error, "suggestion settings request failed");
-    match error {
-        DaemonClientError::Status {
-            code: Some(ApiErrorCode::ProfileMismatch),
-            ..
-        } => "The Daemon now serves another Profile. Nothing was saved.".into(),
-        DaemonClientError::Status {
-            code: Some(ApiErrorCode::ReadOnly),
-            ..
-        } => "The Daemon is read-only. Nothing was changed.".into(),
-        DaemonClientError::Status {
-            code: Some(ApiErrorCode::CityhallMode),
-            ..
-        } => "CityHall does not allow this change. Nothing was changed.".into(),
-        DaemonClientError::Status { .. } => {
-            "The Daemon refused this request. Press r to reload before trying again.".into()
-        }
-        _ if writing => "Could not confirm the change was saved. Press r to check.".into(),
-        _ => "Could not load suggestion settings. Press r to try again.".into(),
-    }
+fn read_failed(error: DaemonClientError) -> String {
+    tracing::warn!(target: "tui.settings", error = %error, "suggestion settings read failed");
+    "Could not load suggestion settings. Press r to try again.".into()
 }
 
 #[cfg(not(test))]
@@ -201,14 +219,8 @@ async fn execute(request: &Request) -> Response {
                 }
                 None => Ok(false),
             }
-            .map_err(|error| failed(error, true))
         },
-        async {
-            client
-                .suggestions()
-                .await
-                .map_err(|error| failed(error, false))
-        },
+        async { client.suggestions().await.map_err(read_failed) },
     )
     .await
 }
@@ -222,7 +234,13 @@ fn worker() -> Worker<Request, Response> {
         "aoe-suggestion-settings",
         move |request: Request| match &runtime {
             Ok(runtime) => runtime.block_on(execute(&request)),
-            Err(error) => Response::failed(&request, error.to_string()),
+            Err(error) => {
+                tracing::warn!(target: "tui.settings", %error, "could not start suggestion settings");
+                Response::failed(
+                    &request,
+                    "Could not start suggestion settings. Reopen Settings.".into(),
+                )
+            }
         },
     )
 }
@@ -250,7 +268,7 @@ pub(super) struct SuggestionsSettings {
     success: Option<(String, Instant)>,
     /// Why the last change was not sent.
     refusal: Option<String>,
-    /// A saved change not read back yet, so no shown value is safe to flip.
+    /// A saved or unconfirmed write has not been read back yet.
     stale: bool,
     selected: Item,
     kind: Option<String>,
@@ -315,11 +333,13 @@ impl SuggestionsSettings {
         match self.worker.try_recv() {
             Ok(response) => {
                 changed = true;
-                self.mutated |= response.saved;
+                let saved = response.outcome == WriteOutcome::Saved;
+                self.mutated |= saved;
                 if response.profile == self.profile {
+                    self.stale |= response.outcome != WriteOutcome::NotSaved;
                     if self.writing {
                         self.refusal = None;
-                        if response.saved {
+                        if saved {
                             self.success = response
                                 .notice
                                 .map(|text| (text, Instant::now() + super::SUCCESS_MESSAGE_TTL));
@@ -330,17 +350,17 @@ impl SuggestionsSettings {
                     match response.result {
                         Some(Ok(snapshot)) => {
                             self.data = Some(snapshot);
-                            self.stale = false;
+                            if self.stale {
+                                self.stale = false;
+                                self.refusal = None;
+                            }
                             self.error = None;
                             if !self.items().contains(&self.selected) {
                                 self.selected = Item::Homepage;
                             }
                             self.normalize_kind();
                         }
-                        Some(Err(error)) => {
-                            self.stale |= response.saved;
-                            self.error = Some(error);
-                        }
+                        Some(Err(error)) => self.error = Some(error),
                         None => {}
                     }
                 }
@@ -349,12 +369,15 @@ impl SuggestionsSettings {
                 self.writing = false;
             }
             Err(TryRecvError::Disconnected) if self.busy => {
-                let error = Some("Suggestion settings stopped. Reopen Settings.".into());
-                if self.write_pending() {
-                    self.queued = None;
-                    self.notice = error;
+                let stopped = "Suggestion settings stopped. Reopen Settings.";
+                if self.writing {
+                    self.stale = true;
+                    self.notice = Some(UNCONFIRMED_CHANGE.into());
+                    self.worker = worker();
+                } else if self.queued.take().is_some() {
+                    self.notice = Some(stopped.into());
                 } else {
-                    self.error = error;
+                    self.error = Some(stopped.into());
                 }
                 self.refusal = None;
                 self.last_completed = Instant::now();
@@ -782,7 +805,7 @@ impl SuggestionsSettings {
         if self.writing {
             return "Saving… wait before changing another setting · ↑/↓ move";
         }
-        if self.data.is_none() {
+        if self.stale || self.data.is_none() {
             return "r reload · Esc back";
         }
         match &self.selected {
@@ -1079,15 +1102,19 @@ mod tests {
         }
     }
 
+    fn read_response(pane: &SuggestionsSettings, result: Result<Snapshot, String>) -> Response {
+        Response {
+            profile: pane.profile.clone(),
+            outcome: WriteOutcome::NotSaved,
+            result: Some(result),
+            notice: None,
+        }
+    }
+
     fn ready_snapshot(pane: &mut SuggestionsSettings, snapshot: Snapshot) {
         pane.worker = Worker::seeded_for_test(
             "updated-suggestion-settings",
-            Response {
-                profile: pane.profile.clone(),
-                saved: false,
-                result: Some(Ok(snapshot)),
-                notice: None,
-            },
+            read_response(pane, Ok(snapshot)),
         );
         pane.busy = true;
     }
@@ -1191,14 +1218,7 @@ mod tests {
                 pane.reload();
             }
             let snapshot = pane.data.take().unwrap();
-            release
-                .send(Response {
-                    profile: pane.profile.clone(),
-                    saved: false,
-                    result: Some(Ok(snapshot)),
-                    notice: None,
-                })
-                .unwrap();
+            release.send(read_response(&pane, Ok(snapshot))).unwrap();
             complete(&mut pane);
             assert_eq!(pane.busy, explicit_reload);
             if explicit_reload {
@@ -1208,12 +1228,7 @@ mod tests {
                     .1
                     .is_none());
                 release
-                    .send(Response {
-                        profile: pane.profile.clone(),
-                        saved: false,
-                        result: Some(Err("Refused".into())),
-                        notice: None,
-                    })
+                    .send(read_response(&pane, Err("Refused".into())))
                     .unwrap();
                 complete(&mut pane);
             }
@@ -1227,7 +1242,7 @@ mod tests {
             release
                 .send(Response {
                     profile: pane.profile.clone(),
-                    saved: false,
+                    outcome: WriteOutcome::NotSaved,
                     result: None,
                     notice: Some("Refused".into()),
                 })
@@ -1261,14 +1276,7 @@ mod tests {
             pane.move_row(false);
             let mut snapshot = pane.data.clone().unwrap();
             snapshot.daemon = Some(daemon.into());
-            release
-                .send(Response {
-                    profile: pane.profile.clone(),
-                    saved: false,
-                    result: Some(Ok(snapshot)),
-                    notice: None,
-                })
-                .unwrap();
+            release.send(read_response(&pane, Ok(snapshot))).unwrap();
             complete(&mut pane);
             assert_eq!(pane.selected, Item::Sidebar);
             if daemon == "http://first" {
@@ -1303,7 +1311,11 @@ mod tests {
             release
                 .send(Response {
                     profile: pane.profile.clone(),
-                    saved: notice.is_none(),
+                    outcome: if notice.is_none() {
+                        WriteOutcome::Saved
+                    } else {
+                        WriteOutcome::NotSaved
+                    },
                     result: Some(Ok(snapshot)),
                     notice: notice.map(str::to_owned),
                 })
@@ -1343,7 +1355,7 @@ mod tests {
         release
             .send(Response {
                 profile: pane.profile.clone(),
-                saved: true,
+                outcome: WriteOutcome::Saved,
                 result: Some(Ok(snapshot)),
                 notice: None,
             })
@@ -1357,7 +1369,7 @@ mod tests {
         release
             .send(Response {
                 profile: pane.profile.clone(),
-                saved: true,
+                outcome: WriteOutcome::Saved,
                 result: Some(Ok(snapshot)),
                 notice: None,
             })
@@ -1456,7 +1468,7 @@ mod tests {
         release
             .send(Response {
                 profile,
-                saved: false,
+                outcome: WriteOutcome::NotSaved,
                 result: None,
                 notice: Some("Refused".into()),
             })
@@ -1482,7 +1494,7 @@ mod tests {
         release
             .send(Response {
                 profile: view.profile.clone(),
-                saved: false,
+                outcome: WriteOutcome::NotSaved,
                 result: None,
                 notice: Some("Refused".into()),
             })
@@ -1508,9 +1520,18 @@ mod tests {
             .collect()
     }
 
+    fn status_error(status: reqwest::StatusCode, code: Option<ApiErrorCode>) -> DaemonClientError {
+        DaemonClientError::Status {
+            status,
+            code,
+            body: String::new(),
+            truncated: false,
+        }
+    }
+
     fn outcome(
         pane: &SuggestionsSettings,
-        applied: Result<bool, String>,
+        applied: Result<bool, DaemonClientError>,
         read: Result<Snapshot, String>,
     ) -> Response {
         let request = Request {
@@ -1531,16 +1552,16 @@ mod tests {
 
     #[test]
     fn mutation_outcomes_survive_failed_and_successful_automatic_reads() {
-        for applied in [Ok(false), Err("The Daemon refused the fix.".into())] {
+        for applied in [
+            Ok(false),
+            Err(status_error(reqwest::StatusCode::BAD_REQUEST, None)),
+        ] {
             let (mut pane, _) = pane();
-            let response = outcome(
-                &pane,
-                applied.clone(),
-                Err("Could not reload settings.".into()),
-            );
+            let fix_not_started = applied.is_ok();
+            let response = outcome(&pane, applied, Err("Could not reload settings.".into()));
             let notice = response.notice.clone().unwrap();
-            assert!(!response.saved);
-            assert_eq!(response.result.is_some(), applied.is_ok());
+            assert_eq!(response.outcome, WriteOutcome::NotSaved);
+            assert_eq!(response.result.is_some(), fix_not_started);
             let (requests, release) = gate(&mut pane);
             pane.change(Change::Fix("github".into()));
             sent(&requests);
@@ -1548,7 +1569,7 @@ mod tests {
             complete(&mut pane);
             assert!(!pane.take_mutated());
             assert_eq!(pane.notice.as_deref(), Some(notice.as_str()));
-            if applied.is_ok() {
+            if fix_not_started {
                 assert!(notice.contains("fix did not start"));
                 assert_eq!(pane.error.as_deref(), Some("Could not reload settings."));
                 let frame = rendered(&mut pane, 80, 14);
@@ -1565,12 +1586,7 @@ mod tests {
                 .1
                 .is_none());
             release
-                .send(Response {
-                    profile: pane.profile.clone(),
-                    saved: false,
-                    result: Some(Err("Automatic read failed.".into())),
-                    notice: None,
-                })
+                .send(read_response(&pane, Err("Automatic read failed.".into())))
                 .unwrap();
             complete(&mut pane);
             assert_eq!(pane.notice.as_deref(), Some(notice.as_str()));
@@ -1584,21 +1600,14 @@ mod tests {
                     .unwrap()
                     .1
                     .is_none());
-                release
-                    .send(Response {
-                        profile: pane.profile.clone(),
-                        saved: false,
-                        result: Some(Ok(snapshot)),
-                        notice: None,
-                    })
-                    .unwrap();
+                release.send(read_response(&pane, Ok(snapshot))).unwrap();
                 complete(&mut pane);
                 assert_eq!(pane.notice.as_deref(), Some(notice.as_str()));
                 assert!(pane.error.is_none());
-                assert!(rendered(&mut pane, 80, 14).contains(if applied.is_ok() {
+                assert!(rendered(&mut pane, 80, 14).contains(if fix_not_started {
                     "fix did not start"
                 } else {
-                    "The Daemon refused the fix."
+                    "The Daemon refused this request."
                 }));
             }
             pane.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
@@ -1615,7 +1624,7 @@ mod tests {
         pane.profile = view.profile.clone();
         let response = outcome(
             &pane,
-            Err("The Daemon refused the fix.".into()),
+            Err(status_error(reqwest::StatusCode::BAD_REQUEST, None)),
             Err("No read after a refused fix".into()),
         );
         let (requests, release) = gate(&mut pane);
@@ -1643,12 +1652,7 @@ mod tests {
             .1
             .is_none());
         release
-            .send(Response {
-                profile: view.profile.clone(),
-                saved: false,
-                result: Some(Ok(snapshot)),
-                notice: None,
-            })
+            .send(read_response(&view.suggestions, Ok(snapshot)))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while view.suggestions.busy {
@@ -1660,7 +1664,9 @@ mod tests {
             .categories
             .iter()
             .any(|row| row.as_tab() == Some(SettingsCategory::SUGGESTIONS)));
-        assert!(rendered(&mut view.suggestions, 80, 14).contains("The Daemon refused the fix."));
+        assert!(
+            rendered(&mut view.suggestions, 80, 14).contains("The Daemon refused this request.")
+        );
         view.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert!(matches!(sent(&requests), Change::Prefs(_)));
         view.tick_status();
@@ -1669,7 +1675,10 @@ mod tests {
         release
             .send(outcome(
                 &view.suggestions,
-                Err("The retry was refused.".into()),
+                Err(status_error(
+                    reqwest::StatusCode::FORBIDDEN,
+                    Some(ApiErrorCode::ReadOnly),
+                )),
                 Err("No read after refusal".into()),
             ))
             .unwrap();
@@ -1679,7 +1688,7 @@ mod tests {
             view.tick_status();
             std::thread::yield_now();
         }
-        assert!(rendered(&mut view.suggestions, 80, 14).contains("The retry was refused."));
+        assert!(rendered(&mut view.suggestions, 80, 14).contains("The Daemon is read-only."));
         view.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
         view.tick_status();
         assert!(!view
@@ -1692,7 +1701,7 @@ mod tests {
     fn a_notified_fix_keeps_its_known_outcome_when_reload_fails() {
         let (mut pane, _) = pane();
         let response = outcome(&pane, Ok(true), Err("Could not reload settings.".into()));
-        assert!(response.saved);
+        assert_eq!(response.outcome, WriteOutcome::Saved);
         let (requests, release) = gate(&mut pane);
         pane.change(Change::Fix("github".into()));
         sent(&requests);
@@ -1758,16 +1767,104 @@ mod tests {
         let (_, change) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(change.is_none());
         release
-            .send(Response {
-                profile: pane.profile.clone(),
-                saved: false,
-                result: Some(Ok(pane.data.clone().unwrap())),
-                notice: None,
-            })
+            .send(read_response(&pane, Ok(pane.data.clone().unwrap())))
             .unwrap();
         complete(&mut pane);
         pane.activate(true);
         assert!(matches!(sent(&requests), Change::Prefs(_)));
+    }
+
+    #[test]
+    fn an_unconfirmed_write_blocks_changes_until_a_readback_succeeds() {
+        for failure in [
+            DaemonClientError::Transport,
+            DaemonClientError::Decode(serde_json::from_str::<Value>("").unwrap_err()),
+            status_error(reqwest::StatusCode::REQUEST_TIMEOUT, None),
+            status_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, None),
+        ] {
+            let (mut pane, _) = pane();
+            let (requests, release) = gate(&mut pane);
+            pane.change(Change::Fix("github".into()));
+            assert_eq!(sent(&requests), Change::Fix("github".into()));
+            release
+                .send(outcome(&pane, Err(failure), Err("Readback failed".into())))
+                .unwrap();
+            complete(&mut pane);
+            assert!(!pane.take_mutated());
+            assert_eq!(pane.notice.as_deref(), Some(UNCONFIRMED_CHANGE));
+            assert_eq!(pane.error.as_deref(), Some("Readback failed"));
+            pane.activate(true);
+            assert!(!pane.write_pending());
+
+            pane.reload();
+            pane.tick();
+            assert!(requests
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .1
+                .is_none());
+            pane.activate(true);
+            assert!(!pane.write_pending());
+            let mut snapshot = pane.data.clone().unwrap();
+            snapshot.prefs.homepage = false;
+            release.send(read_response(&pane, Ok(snapshot))).unwrap();
+            complete(&mut pane);
+            assert!(pane.refusal.is_none());
+            pane.activate(true);
+            assert!(matches!(sent(&requests), Change::Prefs(body) if body["homepage"] == true));
+        }
+    }
+
+    #[test]
+    fn a_definitive_refusal_allows_another_change_without_readback() {
+        let (mut pane, _) = pane();
+        let (requests, release) = gate(&mut pane);
+        pane.change(Change::Fix("github".into()));
+        assert_eq!(sent(&requests), Change::Fix("github".into()));
+        release
+            .send(outcome(
+                &pane,
+                Err(status_error(
+                    reqwest::StatusCode::FORBIDDEN,
+                    Some(ApiErrorCode::ReadOnly),
+                )),
+                Err("Readback failed".into()),
+            ))
+            .unwrap();
+        complete(&mut pane);
+        assert_eq!(
+            pane.notice.as_deref(),
+            Some("The Daemon is read-only. Nothing was changed.")
+        );
+        assert!(pane.error.is_none());
+        pane.activate(true);
+        assert!(matches!(sent(&requests), Change::Prefs(_)));
+    }
+
+    #[test]
+    fn a_worker_disconnected_during_a_write_does_not_replay_it() {
+        let (mut pane, _) = pane();
+        let (sent_tx, requests) = channel();
+        pane.worker = Worker::spawn(
+            "disconnected-suggestion-settings",
+            move |request: Request| {
+                sent_tx.send((request.daemon, request.change)).unwrap();
+                panic!("lost the worker after receiving the write");
+            },
+        );
+        pane.activate(true);
+        assert!(matches!(sent(&requests), Change::Prefs(_)));
+        complete(&mut pane);
+        assert_eq!(pane.notice.as_deref(), Some(UNCONFIRMED_CHANGE));
+        assert!(!pane.take_mutated());
+        pane.activate(true);
+        assert!(!pane.write_pending());
+        pane.reload();
+        pane.tick();
+        complete(&mut pane);
+        assert_eq!(pane.error.as_deref(), Some("No Daemon in unit tests"));
+        pane.activate(true);
+        assert!(!pane.write_pending());
     }
 
     #[test]
@@ -1846,12 +1943,7 @@ mod tests {
                     .1
                     .is_none());
                 release
-                    .send(Response {
-                        profile: profile.clone(),
-                        saved: false,
-                        result: Some(Ok(snapshot)),
-                        notice: None,
-                    })
+                    .send(read_response(&view.suggestions, Ok(snapshot)))
                     .unwrap();
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while view.suggestions.busy {

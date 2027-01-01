@@ -38,6 +38,15 @@ fn fixture_with_flags(
     cityhall: bool,
     read_only: bool,
 ) -> Fixture {
+    fixture_with_profile(prior, cityhall, read_only, "default")
+}
+
+fn fixture_with_profile(
+    prior: Vec<crate::session::Instance>,
+    cityhall: bool,
+    read_only: bool,
+    host_profile: &str,
+) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let env = crate::session::test_support::EnvGuard::set(&[
         ("XDG_CONFIG_HOME", temp.path().to_path_buf()),
@@ -58,7 +67,7 @@ fn fixture_with_flags(
 
     let host = PluginHost::new(
         &temp.path().join("host"),
-        "default",
+        host_profile,
         None,
         Arc::new(crate::server::runtime::RuntimeWork::default()),
     )
@@ -485,6 +494,97 @@ async fn a_suggestion_request_for_another_profile_is_refused_untouched() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[test]
+#[serial_test::serial]
+fn prefs_patch_checks_the_profile_used_by_the_write() {
+    use crate::daemon::{ApiErrorCode, ERROR_CODE_HEADER};
+    use axum::{extract::State, response::IntoResponse, Json};
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let f = fixture_with_profile(Vec::new(), false, false, "");
+            let set_profile = |profile: &str| {
+                crate::session::update_config(|config| config.default_profile = profile.into())
+                    .unwrap();
+            };
+            let snapshot = || async {
+                let (status, _, body) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["profile"], "other");
+                body
+            };
+            set_profile("other");
+            let before = snapshot().await;
+            let mut order = before["prefs"]["provider_order"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let mut patch = json!({
+                "expected_profile": "default",
+                "homepage": false,
+                "sidebar": true,
+                "refresh_minutes": 30,
+                "show_source_ref": false,
+                "provider_move": { "id": order[0], "neighbor": order[1], "after": true },
+                "provider_enabled": { (PROVIDER): true },
+            });
+
+            // Hold the only blocking thread until the handler has queued the write.
+            set_profile("default");
+            assert_eq!(f.host.suggestions_profile(), "default");
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+            });
+            ready.await.unwrap();
+            let mut stale = Box::pin(super::suggestions::patch_suggestion_prefs(
+                State(f.state.clone()),
+                Ok(Json(serde_json::from_value(patch.clone()).unwrap())),
+            ));
+            assert!(futures_util::poll!(stale.as_mut()).is_pending());
+            set_profile("other");
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+
+            let refused = stale.await.into_response();
+            let code = ApiErrorCode::ProfileMismatch;
+            assert_eq!(refused.status(), StatusCode::CONFLICT);
+            assert_eq!(refused.headers()[ERROR_CODE_HEADER], code.as_str());
+            let (_, body) = super::suggestions::response_json(refused).await.unwrap();
+            assert_eq!(body["error"], code.as_str());
+            let after = snapshot().await;
+            assert_eq!(after["prefs"], before["prefs"]);
+            assert_eq!(after["providers"], before["providers"]);
+
+            patch["expected_profile"] = json!("other");
+            let (status, _, body) = f.call(Method::PATCH, "/api/suggestions/prefs", patch).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["ok"], true);
+            let after = snapshot().await;
+            order.swap(0, 1);
+            assert_eq!(
+                after["prefs"],
+                json!({
+                    "homepage": false, "sidebar": true, "refresh_minutes": 30,
+                    "show_source_ref": false, "provider_order": order,
+                })
+            );
+            let provider = after["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|provider| provider["id"] == PROVIDER)
+                .unwrap();
+            assert_eq!(provider["enabled"], true);
+        });
 }
 
 #[tokio::test]
