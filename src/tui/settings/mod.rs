@@ -1204,9 +1204,15 @@ impl SettingsView {
             self.suggestions_waiting = false;
             self.error_message = None;
         }
-        let visibility_changed = suggestions_visible
-            != (self.scope == SettingsScope::Profile && self.suggestions.available());
+        let show_suggestions = self.scope == SettingsScope::Profile && self.suggestions.available();
+        let visibility_changed = suggestions_visible != show_suggestions;
         if visibility_changed {
+            if !show_suggestions {
+                if let Some((message, expires_at)) = self.suggestions.take_success() {
+                    self.success_message = Some(message);
+                    self.success_message_expires_at = Some(expires_at);
+                }
+            }
             let category = self.current_category();
             self.rebuild_categories_for_scope();
             // Rebuilding resets the field list under an open editor.

@@ -417,6 +417,10 @@ impl SuggestionsSettings {
         std::mem::take(&mut self.mutated)
     }
 
+    pub(super) fn take_success(&mut self) -> Option<(String, Instant)> {
+        self.success.take()
+    }
+
     /// A change remains pending until its outcome has been handled by the pane.
     pub(super) fn write_pending(&self) -> bool {
         self.writing || self.queued.is_some()
@@ -1895,6 +1899,59 @@ mod tests {
             .any(|row| row.as_tab() == Some(SettingsCategory::SUGGESTIONS)));
         assert_eq!(view.current_category(), category);
         assert_eq!(view.fields_scroll_offset, 3);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn save_confirmation_outlives_the_removed_suggestions_page() {
+        use crate::tui::settings::{test_util, SettingsCategory, SettingsScope};
+        let (_temp, _guard, mut view) = test_util::fresh_view();
+        let (mut pane, _) = pane();
+        pane.profile = view.profile.clone();
+        let (requests, release) = gate(&mut pane);
+        view.suggestions = pane;
+        view.scope = SettingsScope::Profile;
+        view.rebuild_categories_for_scope();
+        view.select_category(SettingsCategory::SUGGESTIONS);
+        view.suggestions.activate(true);
+        assert!(matches!(sent(&requests), Change::Prefs(_)));
+        let mut snapshot = view.suggestions.data.clone().unwrap();
+        snapshot.providers.clear();
+        let message = "The change was saved.";
+        release
+            .send(Response {
+                profile: view.profile.clone(),
+                outcome: WriteOutcome::Saved,
+                result: Some(Ok(snapshot)),
+                notice: Some(message.into()),
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while view.suggestions.write_pending() {
+            assert!(Instant::now() < deadline, "write did not return");
+            view.tick_status();
+            std::thread::yield_now();
+        }
+        assert!(!view
+            .categories
+            .iter()
+            .any(|row| row.as_tab() == Some(SettingsCategory::SUGGESTIONS)));
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| view.render(frame, frame.area(), &Theme::default()))
+            .unwrap();
+        let footer: String = terminal.backend().buffer().content[37 * 120..]
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            footer.contains(message),
+            "save confirmation missing from Settings footer"
+        );
+        assert!(view.success_message_expires_at.is_some());
+        view.success_message_expires_at = Some(Instant::now());
+        assert!(view.tick_status());
+        assert!(view.success_message.is_none());
     }
 
     #[test]
