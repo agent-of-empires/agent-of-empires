@@ -103,7 +103,8 @@ async fn serve_once(wire_response: Vec<u8>) -> (String, tokio::task::JoinHandle<
                 break;
             }
         }
-        let _ = stream.write_all(&wire_response).await;
+        // The size-limit test may close the socket before the full response is sent.
+        _ = stream.write_all(&wire_response).await;
 
         let request = String::from_utf8(request).unwrap();
         let mut lines = request.split("\r\n");
@@ -337,7 +338,7 @@ async fn daemon_client_http_contract() {
         } if body.is_empty()
     ));
     stalled_body.abort();
-    let _ = stalled_body.await;
+    _ = stalled_body.await;
 
     let diagnostic = "plain unauthenticated diagnostic";
     let (origin, request) = serve_once(response("400 Bad Request", &[], diagnostic)).await;

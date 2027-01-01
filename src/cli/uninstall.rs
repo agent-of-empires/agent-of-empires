@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Args;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Args)]
@@ -222,9 +222,24 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
                 if fs::remove_file(&item.path).is_ok() {
                     println!("✓ Binary removed: {}", item.path.display());
                 } else {
-                    let _ = Command::new("sudo")
-                        .args(["rm", "-f", &item.path.to_string_lossy()])
+                    let removal = Command::new("sudo")
+                        .args(["rm", "-f"])
+                        .arg(&item.path)
                         .status();
+                    let error = match removal {
+                        Ok(status) if status.success() => {
+                            println!("✓ Binary removed: {}", item.path.display());
+                            continue;
+                        }
+                        Ok(status) => format!("sudo rm exited with {status}"),
+                        Err(error) => format!("Could not run sudo: {error}"),
+                    };
+                    failures.push(format!(
+                        "The executable at `{}` could not be removed. Remove it manually \
+                         from that location using an administrator account.\n\
+                         Removal details: {error}",
+                        item.path.display()
+                    ));
                 }
             }
             "data" if !args.keep_data => {
@@ -236,24 +251,12 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
             "tmux" if !args.keep_tmux_config => {
                 println!("Removing tmux configuration...");
                 if let Ok(content) = fs::read_to_string(&item.path) {
-                    let backup_path = format!("{}.bak.aoe-uninstall", item.path.display());
-                    let _ = fs::write(&backup_path, &content);
-
-                    let start_marker = "# agent-of-empires configuration";
-                    let end_marker = "# End agent-of-empires configuration";
-
-                    if let (Some(start), Some(end)) =
-                        (content.find(start_marker), content.find(end_marker))
-                    {
-                        let end = end + end_marker.len();
-                        let mut new_content = format!("{}{}", &content[..start], &content[end..]);
-                        while new_content.contains("\n\n\n") {
-                            new_content = new_content.replace("\n\n\n", "\n\n");
+                    match remove_tmux_config_block(&item.path, &content) {
+                        Ok(Some(backup_path)) => {
+                            println!("✓ tmux configuration removed (backup: {backup_path})");
                         }
-                        new_content = new_content.trim_end().to_string() + "\n";
-                        if fs::write(&item.path, new_content).is_ok() {
-                            println!("✓ tmux configuration removed (backup: {})", backup_path);
-                        }
+                        Ok(None) => {}
+                        Err(error) => failures.push(format!("{error:#}")),
                     }
                 }
             }
@@ -291,4 +294,87 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
     println!("Feedback: https://github.com/agent-of-empires/agent-of-empires/issues");
 
     Ok(())
+}
+
+fn remove_tmux_config_block(path: &Path, content: &str) -> Result<Option<String>> {
+    let start_marker = "# agent-of-empires configuration";
+    let end_marker = "# End agent-of-empires configuration";
+    let (Some(start), Some(end)) = (content.find(start_marker), content.find(end_marker)) else {
+        return Ok(None);
+    };
+
+    let backup_path = format!("{}.bak.aoe-uninstall", path.display());
+    if let Err(error) = fs::write(&backup_path, content) {
+        anyhow::bail!(
+            "The tmux configuration was left unchanged. To finish manually, copy `~/.tmux.conf` \
+             to a writable backup location, then remove the Agent of Empires configuration block.\n\
+             Backup details: {backup_path}: {error}"
+        );
+    }
+
+    let mut new_content = format!(
+        "{}{}",
+        &content[..start],
+        &content[end + end_marker.len()..]
+    );
+    while new_content.contains("\n\n\n") {
+        new_content = new_content.replace("\n\n\n", "\n\n");
+    }
+    new_content.truncate(new_content.trim_end().len());
+    new_content.push('\n');
+    if let Err(error) = fs::write(path, new_content) {
+        anyhow::bail!(
+            "The tmux configuration could not be updated. The original is saved at `{backup_path}`. \
+             To finish manually, make a copy of that backup, remove the Agent of Empires \
+             configuration block from the copy, and use it to replace `~/.tmux.conf`.\n\
+             Rewrite details: {}: {error}",
+            path.display()
+        );
+    }
+    Ok(Some(backup_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_keeps_tmux_config_when_backup_cannot_be_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".tmux.conf");
+        let original = "set -g mouse on\n# agent-of-empires configuration\n\
+                        set -g status off\n# End agent-of-empires configuration\n";
+        fs::write(&path, original).unwrap();
+        fs::create_dir(tmp.path().join(".tmux.conf.bak.aoe-uninstall")).unwrap();
+
+        let error = remove_tmux_config_block(&path, original).unwrap_err();
+
+        let message = error.to_string();
+        let (guidance, detail) = message.split_once("\nBackup details: ").unwrap();
+        assert!(guidance.contains("left unchanged"));
+        assert!(guidance.contains("writable backup location"));
+        assert!(guidance.contains("remove the Agent of Empires configuration block"));
+        assert!(detail.contains(".tmux.conf.bak.aoe-uninstall"));
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn uninstall_keeps_backup_when_tmux_config_cannot_be_rewritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".tmux.conf");
+        let backup = tmp.path().join(".tmux.conf.bak.aoe-uninstall");
+        let original = "# agent-of-empires configuration\nset -g mouse on\n\
+                        # End agent-of-empires configuration\n";
+        // A directory forces the rewrite to fail even when the test runs as root.
+        fs::create_dir(&path).unwrap();
+
+        let error = remove_tmux_config_block(&path, original).unwrap_err();
+
+        let message = error.to_string();
+        let (guidance, detail) = message.split_once("\nRewrite details: ").unwrap();
+        assert!(guidance.contains(&backup.display().to_string()));
+        assert!(guidance.contains("use it to replace `~/.tmux.conf`"));
+        assert!(detail.contains(&path.display().to_string()));
+        assert_eq!(fs::read(backup).unwrap(), original.as_bytes());
+    }
 }

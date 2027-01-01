@@ -2652,7 +2652,7 @@ async fn serve_cli_daemon_configured(read_profiles: bool, callback: bool) -> std
     }
     let app = build_router_for_test(state);
     tokio::spawn(async move {
-        let _ = axum::serve(
+        _ = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
@@ -4205,8 +4205,8 @@ impl ScriptedMcp {
                             "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{payload}",
                             payload.len()
                         );
-                        let _ = stream.write_all(response.as_bytes()).await;
-                        let _ = stream.shutdown().await;
+                        _ = stream.write_all(response.as_bytes()).await;
+                        _ = stream.shutdown().await;
                     });
                 }
             })

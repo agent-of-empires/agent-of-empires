@@ -90,6 +90,7 @@ test("an auth_required turn_error shows the sign-in steps the plugin declares", 
     seedFn: seedDeclaredAgent,
   });
   await openStructuredView(page, serve, sessionId, "do the task");
+  await expect(page.getByTestId("session-recovery")).toBeVisible({ timeout: 15_000 });
   const banner = page.getByTestId("startup-error-banner");
   await expect(banner).toContainText("isn't signed in", { timeout: 15_000 });
   await expect(banner).toContainText("zeta-runner login");

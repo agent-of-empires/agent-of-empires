@@ -2466,9 +2466,10 @@ impl SuggestionsFeed {
     ) -> Self {
         let worker = Worker::spawn("test-suggestions-feed", move |req| {
             let parse = || serde_json::from_value(snapshot.clone()).map_err(text);
+            // The test may stop recording while the worker still has requests to answer.
             match req {
                 Req::Load => {
-                    let _ = sink.send("load".into());
+                    _ = sink.send("load".into());
                     Res::Snapshot(parse())
                 }
                 Req::Dismiss {
@@ -2488,13 +2489,13 @@ impl SuggestionsFeed {
                     } else {
                         format!("dismiss {provider_id}/{id} {dismissed}{shown}")
                     };
-                    let _ = sink.send(message);
+                    _ = sink.send(message);
                     Res::Snapshot(parse())
                 }
                 Req::Prepare {
                     provider_id, id, ..
                 } => {
-                    let _ = sink.send(format!("prepare {provider_id}/{id}"));
+                    _ = sink.send(format!("prepare {provider_id}/{id}"));
                     Res::Prepared(Ok(Prepared {
                         title: "Prepared title".into(),
                         initial_prompt: "Prepared prompt".into(),
@@ -2519,12 +2520,12 @@ impl SuggestionsFeed {
                     ..
                 } => {
                     let approved = review_fingerprint.map_or(String::new(), |f| format!(" {f}"));
-                    let _ = sink.send(format!("start {provider_id}/{id}{approved}"));
+                    _ = sink.send(format!("start {provider_id}/{id}{approved}"));
                     Res::Started(Ok(started.clone()))
                 }
                 Req::StartBatch { items, .. } => {
                     let keys: Vec<String> = items.iter().map(|(p, i)| format!("{p}/{i}")).collect();
-                    let _ = sink.send(format!("start-batch {}", keys.join(" ")));
+                    _ = sink.send(format!("start-batch {}", keys.join(" ")));
                     Res::StartedBatch(Ok(items
                         .into_iter()
                         .map(|k| (k, started.clone()))
@@ -2532,11 +2533,11 @@ impl SuggestionsFeed {
                 }
                 Req::Refresh { .. } => Res::Refreshed(Ok(())),
                 Req::PreTrust { .. } => {
-                    let _ = sink.send("pre-trust".into());
+                    _ = sink.send("pre-trust".into());
                     Res::PreTrusted(Ok(()))
                 }
                 Req::ShowOnHome { shown, .. } => {
-                    let _ = sink.send(format!("show on home {shown}"));
+                    _ = sink.send(format!("show on home {shown}"));
                     Res::Snapshot(parse())
                 }
                 Req::AutoStart {
@@ -2545,7 +2546,7 @@ impl SuggestionsFeed {
                     enabled,
                     ..
                 } => {
-                    let _ = sink.send(format!("auto-start {provider_id}/{criterion} {enabled}"));
+                    _ = sink.send(format!("auto-start {provider_id}/{criterion} {enabled}"));
                     Res::Snapshot(parse())
                 }
             }
@@ -3590,7 +3591,7 @@ mod tests {
         for a_fails in [false, true] {
             let (gate_tx, gate) = std::sync::mpsc::channel::<()>();
             let worker = Worker::spawn("t", move |req| {
-                let _ = gate.recv();
+                gate.recv().expect("test releases each prepare answer");
                 match req {
                     Req::Prepare { id, .. } if id == "a" && a_fails => {
                         Res::Prepared(Err("a failed".into()))
@@ -3936,7 +3937,8 @@ mod tests {
         let (sink, seen) = std::sync::mpsc::channel();
         let worker = Worker::spawn("t", move |req| match req {
             Req::Load => {
-                let _ = sink.send("load".to_string());
+                sink.send("load".to_string())
+                    .expect("test observes the reload");
                 Res::Snapshot(Ok(Snapshot {
                     daemon: Some("http://b".into()),
                     pre_trust: None,
@@ -3948,7 +3950,8 @@ mod tests {
                 }))
             }
             _ => {
-                let _ = sink.send("mutation".to_string());
+                sink.send("mutation".to_string())
+                    .expect("test observes an unexpected mutation");
                 Res::Refreshed(Ok(()))
             }
         });

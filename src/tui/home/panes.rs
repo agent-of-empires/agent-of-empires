@@ -446,7 +446,7 @@ impl HomeView {
                                 )
                                 .into())
                             };
-                            let _ = tx.send(result);
+                            _ = tx.send(result);
                         });
                         if let Err(error) = spawn {
                             return self.refuse_native_attachment(

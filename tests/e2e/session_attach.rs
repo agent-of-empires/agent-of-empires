@@ -595,7 +595,7 @@ struct ReleaseOnDrop(PathBuf);
 
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
-        let _ = fs::write(&self.0, "release");
+        _ = fs::write(&self.0, "release");
     }
 }
 

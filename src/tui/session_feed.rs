@@ -660,9 +660,12 @@ impl DeferredNativePreparation {
     }
 
     fn reject(self, message: &str) {
-        let _ = self.terminal.result.send(Err(message.into()));
+        _ = self.terminal.result.send(Err(message.into()));
     }
 }
+
+pub(crate) type MutationConfirmation =
+    tokio::sync::oneshot::Receiver<Result<RuntimeCursor, CommandFailure>>;
 
 struct PendingCommand {
     operation: &'static str,
@@ -675,7 +678,7 @@ struct PendingCommand {
     is_engagement: bool,
     changes_nothing: bool,
     deferred_native: Option<Box<DeferredNativePreparation>>,
-    diff_save: Option<tokio::sync::oneshot::Sender<Result<RuntimeCursor, CommandFailure>>>,
+    mutation_receipt: Option<tokio::sync::oneshot::Sender<Result<RuntimeCursor, CommandFailure>>>,
 }
 
 impl PendingCommand {
@@ -711,9 +714,8 @@ impl PendingCommand {
 
     fn fail(&mut self, id: &str, failure: CommandFailure, errors: &mut Vec<SessionCommandError>) {
         let unknown = matches!(&failure, CommandFailure::Unknown(_));
-        let diff_failure = self.diff_save.take();
-        if let Some(result) = diff_failure {
-            let _ = result.send(Err(failure.clone()));
+        if let Some(result) = self.mutation_receipt.take() {
+            _ = result.send(Err(failure.clone()));
         }
         let reason = match &failure {
             CommandFailure::RejectedWithReason(message) => Some(message.clone()),
@@ -724,7 +726,7 @@ impl PendingCommand {
             deferred.reject(&message);
         }
         if let Some(terminal) = self.terminal.take() {
-            let _ = terminal.result.send(Err(message.clone()));
+            _ = terminal.result.send(Err(message.clone()));
             if !unknown {
                 return;
             }
@@ -781,7 +783,8 @@ pub(crate) enum MutationBlock {
 }
 
 fn set_grant(grant: &AtomicU64, allowed: bool) {
-    let _ = grant.try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+    // A skipped update means the grant already has the requested state.
+    _ = grant.try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
         ((value & 1 == 1) != allowed).then(|| value + 1)
     });
 }
@@ -903,7 +906,7 @@ async fn run_command_writer(
                     .await
                     .map(|receipt| CommandReply::Created(Box::new(receipt)))
                     .map_err(CommandFailure::creation);
-                let _ = result.send(outcome);
+                _ = result.send(outcome);
             });
             #[cfg(test)]
             if let Some(count) = &creation_count {
@@ -1165,7 +1168,7 @@ async fn run_queued_command(
             error => Err(CommandFailure::submitted(error)),
         })
     };
-    let _ = request.result.send(result);
+    _ = request.result.send(result);
 }
 
 #[derive(Clone)]
@@ -1815,24 +1818,28 @@ impl SessionFeed {
         &mut self,
         id: String,
         base_branch: Option<String>,
-    ) -> anyhow::Result<tokio::sync::oneshot::Receiver<Result<RuntimeCursor, CommandFailure>>> {
-        self.enqueue(
-            id.clone(),
-            SessionRequest::Mutation(SessionMutation::DiffBase(
-                crate::daemon::UpdateDiffBaseBody {
-                    base_branch,
-                    repo: None,
-                    expected_generation: None,
-                },
-            )),
-            None,
-            None,
-        )?;
+    ) -> anyhow::Result<MutationConfirmation> {
+        self.submit_mutation_with_receipt(
+            id,
+            SessionMutation::DiffBase(crate::daemon::UpdateDiffBaseBody {
+                base_branch,
+                repo: None,
+                expected_generation: None,
+            }),
+        )
+    }
+
+    pub(crate) fn submit_mutation_with_receipt(
+        &mut self,
+        id: String,
+        mutation: SessionMutation,
+    ) -> anyhow::Result<MutationConfirmation> {
+        self.enqueue(id.clone(), SessionRequest::Mutation(mutation), None, None)?;
         let (result, receiver) = tokio::sync::oneshot::channel();
         self.pending
             .get_mut(&id)
-            .expect("admitted diff command")
-            .diff_save = Some(result);
+            .expect("admitted mutation")
+            .mutation_receipt = Some(result);
         Ok(receiver)
     }
 
@@ -2314,7 +2321,7 @@ impl SessionFeed {
                     if let Err(error) = &found {
                         tracing::debug!(target: "tui.plugin_ui", plugin = %page.plugin_id, page = %page.id, %error, "plugin search failed");
                     }
-                    let _ = sender.send((index, found.ok()));
+                    _ = sender.send((index, found.ok()));
                 },
             ));
         }
@@ -2382,7 +2389,7 @@ impl SessionFeed {
                         link_refused,
                     })
                     .map_err(|error| error.to_string());
-                let _ = ready.send(opened);
+                _ = ready.send(opened);
             },
         ));
         Ok(NativePreparation { lease, result })
@@ -2497,14 +2504,18 @@ impl SessionFeed {
                 is_engagement,
                 changes_nothing,
                 deferred_native: None,
-                diff_save: None,
+                mutation_receipt: None,
             },
         );
         Ok(())
     }
 
     pub(crate) fn current_snapshot_applied(&self) -> bool {
-        self.mutations_available()
+        self.mutations_available() && self.current_observation_applied()
+    }
+
+    pub(crate) fn current_observation_applied(&self) -> bool {
+        self.receiver.has_changed().is_ok()
             && matches!((self.applied.as_ref(), self.receiver.borrow().as_ref()),
                 (Some(applied), Some(SessionFeedResult::Snapshot(latest)))
                     if applied.cursor == latest.cursor)
@@ -2610,9 +2621,12 @@ impl SessionFeed {
                     && cursor.revision <= snapshot.cursor.revision
                 {
                     if matches!(reply, CommandReply::CommittedFailure { .. }) {
-                        let Some(CommandReply::CommittedFailure { failure, .. }) = pending.reply.take() else {
+                        let Some(CommandReply::CommittedFailure { cursor, failure }) = pending.reply.take() else {
                             unreachable!();
                         };
+                        if let Some(result) = pending.mutation_receipt.take() {
+                            _ = result.send(Ok(cursor));
+                        }
                         if pending.in_doubt(&failure) {
                             unknown_ids.push(id.clone());
                         }
@@ -2627,7 +2641,7 @@ impl SessionFeed {
                     }
                     if let Some(terminal) = pending.terminal.take() {
                         if terminal.cancelled.load(Ordering::SeqCst) {
-                            let _ = terminal.result.send(Err("Native continuation cancelled".into()));
+                            _ = terminal.result.send(Err("Native continuation cancelled".into()));
                             deferred.extend(pending.deferred_native.take().map(|child| (id.clone(), child)));
                             return false;
                         }
@@ -2699,7 +2713,7 @@ impl SessionFeed {
                                 }
                             });
                         if !target_matches {
-                            let _ = terminal.send(Err(
+                            _ = terminal.send(Err(
                                 "Prepared target no longer matches the applied snapshot".into(),
                             ));
                         } else {
@@ -2725,12 +2739,12 @@ impl SessionFeed {
                                     link_refused: false,
                                 })
                             });
-                            let _ = terminal.send(ready.map_err(str::to_owned));
+                            _ = terminal.send(ready.map_err(str::to_owned));
                         }
                     }
                     if let Some(reply) = pending.reply.take() {
-                        if let Some(result) = pending.diff_save.take() {
-                            let _ = result.send(Ok(reply.cursor().clone()));
+                        if let Some(result) = pending.mutation_receipt.take() {
+                            _ = result.send(Ok(reply.cursor().clone()));
                         }
                         let outcome = match reply {
                             CommandReply::Trash(receipt) => Some(SessionCommandOutcome::Trashed(receipt)),
@@ -2771,7 +2785,7 @@ impl SessionFeed {
             } = *child;
             // A refused enqueue drops its readiness sender; the existing native
             // continuation reports that closure rather than treating it as success.
-            let _ = self.enqueue(id, request, Some(native), Some(terminal));
+            _ = self.enqueue(id, request, Some(native), Some(terminal));
         }
         drop(latest);
         self.pump_batch();
@@ -2940,12 +2954,13 @@ impl SessionFeed {
                         request: SessionRequest::CancelCreation,
                     } => {
                         seen.push(format!("cancel:{}", id));
-                        let _ = command
+                        assert!(command
                             .result
                             .send(Ok(CommandReply::Mutation(RuntimeCursor {
                                 epoch: "test".into(),
                                 revision: 1,
-                            })));
+                            })))
+                            .is_ok());
                     }
                     _ => {}
                 }
@@ -3477,7 +3492,9 @@ mod tests {
             drop(feed.commands.take());
             writer.await.unwrap();
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "fixture server failed: {error}");
+            }
         }
     }
 
@@ -3653,7 +3670,9 @@ mod tests {
                 "the request is never replayed"
             );
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "fixture server failed: {error}");
+            }
         }
     }
 
@@ -4180,7 +4199,7 @@ mod tests {
                         let release = release.clone();
                         async move {
                             if let Some(tx) = entered.lock().unwrap().take() {
-                                let _ = tx.send(());
+                                tx.send(()).expect("test waits for the create request");
                             }
                             release.notified().await;
                             (
@@ -4199,7 +4218,7 @@ mod tests {
                         let cancelled = cancelled.clone();
                         async move {
                             if let Some(tx) = cancelled.lock().unwrap().take() {
-                                let _ = tx.send(());
+                                tx.send(()).expect("test waits for the cancel request");
                             }
                             (
                                 [
@@ -4302,7 +4321,9 @@ mod tests {
                     let release = release_attach.clone();
                     let entered = entered.lock().unwrap().take().unwrap();
                     async move {
-                        let _ = entered.send(());
+                        entered
+                            .send(())
+                            .expect("test waits for the attachment request");
                         release.notified().await;
                         axum::http::StatusCode::BAD_REQUEST
                     }
@@ -4562,7 +4583,9 @@ mod tests {
             drop(commands);
             writer.await.unwrap();
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "fixture server failed: {error}");
+            }
         }
     }
 

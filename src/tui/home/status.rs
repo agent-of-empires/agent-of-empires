@@ -538,6 +538,24 @@ impl HomeView {
         had_errors | (!self.defer_runtime_dialogs && self.promote_runtime_command_dialogs())
     }
 
+    /// The selected row whose composer still owns pending input: either its
+    /// requested mount has not landed or Fresh is holding its replay.
+    /// App's input routing and runtime-dialog promotion use the same lookup.
+    pub(in crate::tui) fn pending_structured_input_owner(&self) -> Option<&str> {
+        let mount = self.structured_mount_activate.as_deref();
+        let fresh = self
+            .structured_paste_drain
+            .as_deref()
+            .filter(|owner| self.fresh_restart_in_flight.contains_key(*owner));
+        if mount.is_none() && fresh.is_none() {
+            return None;
+        }
+        let selected = self.selected_structured_session()?;
+        mount
+            .filter(|owner| *owner == selected.as_str())
+            .or_else(|| fresh.filter(|owner| *owner == selected.as_str()))
+    }
+
     /// App settles native send preparations after applying the feed. A runtime
     /// modal must not supersede that continuation, or cover a Structured view
     /// that owns (or is about to own) the keyboard after a mount lands.
@@ -554,10 +572,7 @@ impl HomeView {
                 )
             })
             || self.pending_plugin_page.is_some()
-            || self
-                .structured_mount_activate
-                .as_deref()
-                .is_some_and(|owner| self.selected_structured_session().as_deref() == Some(owner))
+            || self.pending_structured_input_owner().is_some()
             || self
                 .structured_preview
                 .as_ref()
@@ -1807,7 +1822,8 @@ impl HomeView {
                         }
                         ReorderOutcome::AtEdge => {}
                         ReorderOutcome::Stale => {
-                            let _ = self.refresh_after_stale_move();
+                            // Refresh is local and reports the stale move itself.
+                            _ = self.refresh_after_stale_move();
                         }
                     },
                     NamespaceOutcome::ArchivedUnused(outcome) => self.unused_archived(outcome),

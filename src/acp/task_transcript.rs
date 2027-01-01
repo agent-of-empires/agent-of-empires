@@ -445,7 +445,7 @@ impl TaskTailer {
         };
         if !selected {
             if let (Some(tx), Some(event)) = (self.event_tx.upgrade(), start_event) {
-                let _ = tx
+                _ = tx
                     .with_metadata(crate::acp::event_sender::EventMetadata::history())
                     .send(event)
                     .await;
@@ -495,7 +495,7 @@ impl TaskTailer {
             Ok(Some(owner)) => owner,
             _ => {
                 if let (Some(tx), Some(event)) = (self.event_tx.upgrade(), start_event) {
-                    let _ = tx
+                    _ = tx
                         .with_metadata(crate::acp::event_sender::EventMetadata::history())
                         .send(event)
                         .await;
@@ -563,7 +563,9 @@ impl TaskTailer {
             };
             ended.cancel();
             if let Some(journal) = journal {
-                let _ = journal.await;
+                if let Err(error) = journal.await {
+                    tracing::warn!(target: "acp.protocol", %error, "workflow journal task failed before task completion");
+                }
             }
             let _publication = self.active.publication.lock().await;
             let Some(tx) = self.event_tx.upgrade() else {
@@ -637,7 +639,7 @@ pub(crate) async fn spawn_task_tailer(
         }),
         _ => None,
     };
-    let _ = TaskTailer {
+    _ = TaskTailer {
         claude_home,
         watch: shared_watch(),
         task_id: launch.task_id,
