@@ -981,8 +981,9 @@ impl McpServer {
     /// Why `send` refuses a terminal session's pane, read once, without waiting: its status rules
     /// detect a dialog or question waiting on a person, its screen matches a blocked marker its
     /// plugin integration declares, or its input box holds a person's draft.
-    /// A check that fails to run counts as waiting, as does, for an agent with a status manifest,
-    /// a pane that can't be captured. `send` is explicit, so an agent without one
+    /// A failed check or an unreadable pane with status rules but no input-line rule counts
+    /// as waiting. A failed input capture with an input-line rule reports `input_line_unreadable`.
+    /// An agent without a status manifest
     /// (`NoPromptRule`) is not refused. A session with no pane to check is refused as not
     /// running, so `send` never types into a pane that appeared after the check. Otherwise
     /// answers the pane it checked, for the send.
