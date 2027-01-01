@@ -2494,7 +2494,7 @@ mod tests {
         struct Cleanup(String);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = DOCKER.remove(&self.0, true);
+                _ = DOCKER.remove(&self.0, true);
             }
         }
         let _cleanup = Cleanup(name.clone());

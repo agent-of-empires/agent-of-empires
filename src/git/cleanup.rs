@@ -757,7 +757,7 @@ mod tests {
             ("running", "echo true", 0, "cleaned"),
             ("exec error", "echo true", 1, "blocked"),
         ] {
-            let _ = std::fs::remove_file(&calls);
+            _ = std::fs::remove_file(&calls);
             write_script(&dir.path().join("docker"), &format!(
                 "printf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\ninspect|container) {inspect};;\nexec) exit {exec};;\n*) exit 1;;\nesac", calls.display()
             ));

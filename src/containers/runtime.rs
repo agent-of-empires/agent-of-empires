@@ -1226,7 +1226,7 @@ mod tests {
         let (done, finished) = std::sync::mpsc::sync_channel(1);
         let waiting = std::thread::spawn(move || {
             let result = waiter.wait(&tokio_util::sync::CancellationToken::new());
-            let _ = done.send(());
+            done.send(()).expect("report pull completion");
             result
         });
         // Leave the inspector blocked well past its one remaining second, then allow it to

@@ -746,7 +746,7 @@ mod tests {
         struct RestoreSearch(std::path::PathBuf);
         impl Drop for RestoreSearch {
             fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+                _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
             }
         }
         let _restore = RestoreSearch(locked.clone());

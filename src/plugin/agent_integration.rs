@@ -5125,8 +5125,7 @@ oneshot_flag = "-p"
         }
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
-                let _ =
-                    std::fs::set_permissions(self.path, std::fs::Permissions::from_mode(self.mode));
+                _ = std::fs::set_permissions(self.path, std::fs::Permissions::from_mode(self.mode));
             }
         }
         let config = crate::session::config::config_path().unwrap();
@@ -5502,7 +5501,7 @@ api_version = 36
         struct KillSession(crate::tmux::Session);
         impl Drop for KillSession {
             fn drop(&mut self) {
-                let _ = self.0.kill();
+                _ = self.0.kill();
             }
         }
         let _kill = KillSession(crate::tmux::Session::from_name(tmux.name()));

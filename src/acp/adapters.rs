@@ -703,6 +703,13 @@ struct VersionBuild<'a> {
 
 pub(crate) const GRANT_LOCK: &str = ".plugin-grant.lock";
 
+fn remove_install_dir(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Held across a grant write that can still roll back, and across an adapter's approval
 /// recheck and publish. Taken after `.install.lock`, never before it.
 pub(crate) fn lock_grant(app_dir: &Path) -> anyhow::Result<StorageFlock> {
@@ -771,7 +778,7 @@ fn build_version(
     // Build in a sibling temp dir, then publish by rename so readers never
     // see a half-built node_modules.
     let tmp = parent.join(format!(".tmp.{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    remove_install_dir(&tmp)?;
     std::fs::create_dir_all(&tmp)?;
     for (path, contents) in &build.files {
         let target = tmp.join(path);
@@ -812,15 +819,15 @@ fn build_version(
     .map_err(AdapterError::from)
     .and_then(std::convert::identity)
     .inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&tmp);
+        _ = std::fs::remove_dir_all(&tmp);
     })?;
     if !status.success() {
-        let _ = std::fs::remove_dir_all(&tmp);
+        _ = std::fs::remove_dir_all(&tmp);
         return Err(AdapterError::NpmFailed(status.to_string()));
     }
     // A grant lock from `verify` is held until the version is published and the old ones pruned.
     let _grant = verify(&tmp).inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&tmp);
+        _ = std::fs::remove_dir_all(&tmp);
     })?;
 
     // Published with its lease, so cleanup never finds a live version without one.
@@ -830,10 +837,11 @@ fn build_version(
     std::fs::write(tmp.join(DIGEST_FILE), format!("{}\n", build.digest))?;
 
     // Anything here failed the digest check, so it is an incomplete install.
-    let _ = std::fs::remove_dir_all(&final_dir);
-    std::fs::rename(&tmp, &final_dir).inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&tmp);
-    })?;
+    remove_install_dir(&final_dir)
+        .and_then(|()| std::fs::rename(&tmp, &final_dir))
+        .inspect_err(|_| {
+            _ = std::fs::remove_dir_all(&tmp);
+        })?;
     info!(target: "acp.adapters", adapter = binary, "installed");
     remove_unused_versions(parent, &final_dir);
     Ok(true)
@@ -1163,9 +1171,9 @@ fn remove_plugin_adapters_inner(app_dir: &Path, plugin_id: &str, wait: bool) {
                 }
             }
         }
-        let _ = std::fs::remove_dir(&agent_dir);
+        _ = std::fs::remove_dir(&agent_dir);
     }
-    let _ = std::fs::remove_dir(&root);
+    _ = std::fs::remove_dir(&root);
 }
 
 /// Remove the unleased versions in `parent`, and `parent` when none is left, while holding
@@ -1180,7 +1188,7 @@ fn clean_locked_binary_dir(parent: &Path, lock: &std::fs::File) -> bool {
     let empty = std::fs::read_dir(parent)
         .is_ok_and(|rest| rest.flatten().all(|e| e.file_name() == ".install.lock"));
     if empty {
-        let _ = std::fs::remove_dir_all(parent);
+        _ = std::fs::remove_dir_all(parent);
     }
     true
 }
