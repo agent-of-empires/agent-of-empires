@@ -6312,7 +6312,20 @@ fn pane_accepts_automatic_input(
     tmux: &crate::tmux::Session,
     pane: &str,
 ) -> anyhow::Result<bool> {
-    let capture = tmux.try_capture_pane_in(pane, 0)?;
+    let capture = tmux.try_capture_pane_in(pane, 0);
+    #[cfg(test)]
+    let capture = if crate::tmux::test_helpers::screen_capture_fails(pane) {
+        Err(anyhow::anyhow!("final pane capture failed in test"))
+    } else {
+        capture
+    };
+    let capture = capture.map_err(|error| {
+        if instance.has_input_line_rule() {
+            anyhow::Error::from(TerminalPromptBlocker::InputLineUnreadable)
+        } else {
+            error
+        }
+    })?;
     #[cfg(test)]
     crate::tmux::test_helpers::after_screen_captured(pane);
     let screen = crate::tmux::utils::strip_ansi(&capture);
@@ -10091,6 +10104,66 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
         let screen = crate::tmux::utils::strip_ansi(&pane_text(&pane));
         assert!(screen.contains("❯ half typed"), "{screen}");
         assert!(!screen.contains("initial-turn"), "{screen}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn an_initial_prompt_with_an_unreadable_final_capture_names_its_code() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-final-read", "term-final-read", "initial-turn");
+        inst.tool = "claude".into();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &inst.source_profile,
+            vec![inst.clone()],
+        );
+        let pane = start_terminal_pane(&inst, INPUT_BOX_SCRIPT, false);
+        wait_for_pane(&pane, |screen| screen.contains("for shortcuts"));
+        let pane_id = crate::tmux::test_helpers::only_pane_id(pane.name());
+        let tmux = crate::tmux::Session::from_name(pane.name());
+        assert_eq!(
+            inst.input_line_of(&tmux.try_capture_pane_in(&pane_id, 0).unwrap()),
+            crate::tmux::InputLine::Empty
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+        let service = state.session_service.clone();
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        // Only the final capture fails: the wait has already read a real empty box.
+        let target = pane_id.clone();
+        crate::tmux::test_helpers::on_input_captured(&pane_id, move || {
+            crate::tmux::test_helpers::fail_screen_captures(&target, 1);
+        });
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-final-read",
+                std::time::Duration::from_secs(3),
+            )
+            .await;
+        let turn = pending_turn(&service, "sess-final-read").await.unwrap();
+        assert_eq!(turn.error_code.as_deref(), Some("input_line_unreadable"));
+        assert_eq!(turn.text, "initial-turn");
+        let stored = crate::session::Storage::new_unwatched(&inst.source_profile)
+            .unwrap()
+            .load_instances_complete()
+            .unwrap();
+        let stored_turn = stored[0].pending_initial_turn.as_ref().unwrap();
+        assert_eq!(
+            stored_turn.error_code.as_deref(),
+            Some("input_line_unreadable")
+        );
+        assert!(!pane_text(&pane).contains("initial-turn"));
+
+        let mut no_rule = inst.clone();
+        no_rule.tool = "no-input-line-rule".into();
+        assert!(!no_rule.has_input_line_rule());
+        crate::tmux::test_helpers::fail_screen_captures(&pane_id, 1);
+        let error = pane_accepts_automatic_input(&no_rule, &tmux, &pane_id).unwrap_err();
+        assert!(error.downcast_ref::<TerminalPromptBlocker>().is_none());
+        assert!(!pane_text(&pane).contains("initial-turn"));
     }
 
     /// Capture and send address the pane that was checked. When it is gone, a

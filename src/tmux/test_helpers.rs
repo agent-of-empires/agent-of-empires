@@ -510,7 +510,7 @@ pub fn fail_screen_captures(pane: &str, count: usize) {
 }
 
 /// Whether this readiness capture of `pane` is one [`fail_screen_captures`] asked to fail.
-pub(crate) fn screen_capture_fails(pane: &str) -> bool {
+pub fn screen_capture_fails(pane: &str) -> bool {
     let mut failing = FAILED_SCREEN_CAPTURES.lock().unwrap();
     let Some(entry) = failing.iter_mut().find(|(p, n)| p == pane && *n > 0) else {
         return false;
