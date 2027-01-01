@@ -597,6 +597,11 @@ pub struct AgentDef<'a> {
     /// any one suffices. Empty means readiness cannot be told from a dialog.
     pub ready_markers: &'a [&'a str],
     pub install_hint: &'a str,
+    /// Declared sign-in command, kept separate from the launch executable.
+    pub sign_in_command: Option<&'a str>,
+    /// Declared Agent-owned authentication state probes.
+    pub credential_files: &'a [&'a str],
+    pub keychain_service: Option<&'a str>,
     pub permission_response: Option<PermissionResponse<'a>>,
     pub lifecycle: AgentLifecycle,
 }
@@ -802,6 +807,9 @@ pub(crate) const fn agent(
         send_keys_enter_delay_ms: 0,
         ready_markers: &[],
         install_hint,
+        sign_in_command: None,
+        credential_files: &[],
+        keychain_service: None,
         permission_response: None,
         lifecycle: AgentLifecycle::Active,
     }
@@ -889,6 +897,8 @@ static AGENTS: &[AgentDef<'static>] = &[
         }),
         display_name: "Codex",
         resume_command: Some("/resume {id}"),
+        sign_in_command: Some("codex login"),
+        credential_files: &[".codex/auth.json"],
         ..agent("codex", "codex", "npm install -g @openai/codex")
     },
     AgentDef {
@@ -913,6 +923,8 @@ static AGENTS: &[AgentDef<'static>] = &[
             replacement: Some("antigravity"),
         },
         display_name: "Gemini CLI",
+        sign_in_command: Some("gemini"),
+        credential_files: &[".gemini/oauth_creds.json"],
         ..agent("gemini", "gemini", "npm install -g @google/gemini-cli")
     },
     AgentDef {
@@ -995,6 +1007,8 @@ static AGENTS: &[AgentDef<'static>] = &[
             ..ManagedArgv::EMPTY
         }),
         display_name: "Pi",
+        sign_in_command: Some("pi"),
+        credential_files: &[".pi/agent/auth.json"],
         ..agent(
             "pi",
             "pi",

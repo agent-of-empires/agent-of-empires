@@ -48,6 +48,9 @@ final class OnboardingTests: XCTestCase {
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
             fileExists: { files.contains($0) },
+            fileContents: { path in
+                files.contains(path) ? Data("{\"token\":\"x\"}".utf8) : nil
+            },
             keychainHas: { keychain.contains($0) },
             declaredAgents: declaredAgents ?? agents
         )
@@ -64,6 +67,10 @@ final class OnboardingTests: XCTestCase {
         XCTAssertEqual(
             TailscaleStatusParser.parse(#"{"BackendState":"NeedsLogin"}"#),
             .needsLogin
+        )
+        XCTAssertEqual(
+            TailscaleStatusParser.parse(#"{"BackendState":"NeedsMachineAuth"}"#),
+            .needsMachineAuth
         )
         XCTAssertEqual(TailscaleStatusParser.parse("not json"), .unknown)
     }
@@ -150,6 +157,9 @@ final class OnboardingTests: XCTestCase {
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
             fileExists: { [aoe, claude, credentials].contains($0) },
+            fileContents: { path in
+                path == credentials ? Data("{\"token\":\"x\"}".utf8) : nil
+            },
             keychainHas: { _ in false }
         )
         XCTAssertEqual(probe.inspect().agent.status, .ready)
@@ -180,7 +190,7 @@ final class OnboardingTests: XCTestCase {
             CommandResult(stdout: #"{"BackendState":"NeedsLogin"}"#, stderr: "", exitCode: 0)
         }
         let appLogin = makeProbe(files: [cli, app], runner: loginRunner).inspect().tailscale
-        XCTAssertEqual(appLogin.action, .openApplication("Tailscale"))
+        XCTAssertEqual(appLogin.action, .openApplication("/Applications/Tailscale.app"))
 
         let cliLogin = makeProbe(files: [cli], runner: loginRunner).inspect().tailscale
         XCTAssertEqual(

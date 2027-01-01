@@ -32,14 +32,21 @@ public enum Tailscale {
     /// Whether the Tailscale app bundle is installed. The app bundle's
     /// `Tailscale` helper is not named `tailscale`, so it cannot serve the
     /// child's `--tailnet` lookup.
-    public static func appInstalled(
+    public static func appPath(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:)
-    ) -> Bool {
+    ) -> URL? {
         let candidates = [
             "/Applications/Tailscale.app",
             homeDirectory.appendingPathComponent("Applications/Tailscale.app").path,
         ]
-        return candidates.contains(where: fileExists)
+        return candidates.first(where: fileExists).map(URL.init(fileURLWithPath:))
+    }
+
+    public static func appInstalled(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:)
+    ) -> Bool {
+        appPath(homeDirectory: homeDirectory, fileExists: fileExists) != nil
     }
 }

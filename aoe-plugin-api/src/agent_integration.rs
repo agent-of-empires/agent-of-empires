@@ -429,7 +429,7 @@ impl AgentStartupBannerDeclaration {
 }
 
 /// How a user signs an agent in.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSignInDeclaration {
     /// Run in a terminal where the agent runs, such as `claude auth login`.
@@ -440,6 +440,23 @@ pub struct AgentSignInDeclaration {
     /// callback on localhost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_command: Option<String>,
+    /// How to check whether the agent is signed in. Clients report unknown when this
+    /// is absent or the check cannot be performed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_state: Option<AgentAuthStateDeclaration>,
+}
+
+/// Agent-owned authentication state checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentAuthStateDeclaration {
+    /// Paths under the home directory whose JSON object holds credentials when
+    /// the agent is signed in. An empty object is signed out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_files: Vec<String>,
+    /// Keychain generic password service name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_service: Option<String>,
 }
 
 /// A hint for a startup error.

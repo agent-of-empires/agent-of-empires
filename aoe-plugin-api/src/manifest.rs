@@ -1649,6 +1649,27 @@ fn validate_agent_help(
                  variable name of at most {AGENT_PROFILE_STRING_MAX} bytes"
             ),
         );
+        if let Some(auth_state) = &sign_in.auth_state {
+            check(
+                auth_state.credential_files.len() <= 16
+                    && auth_state.credential_files.iter().all(|file| {
+                        text_ok(file, AGENT_PROFILE_STRING_MAX) && !file.starts_with('/')
+                    }),
+                format!(
+                    "agent_integrations[{i}].profile.sign_in.auth_state.credential_files must be \
+                     at most 16 relative home paths of at most {AGENT_PROFILE_STRING_MAX} printable bytes"
+                ),
+            );
+            if let Some(service) = &auth_state.keychain_service {
+                check(
+                    text_ok(service, AGENT_PROFILE_STRING_MAX),
+                    format!(
+                        "agent_integrations[{i}].profile.sign_in.auth_state.keychain_service must \
+                         be 1..={AGENT_PROFILE_STRING_MAX} printable bytes"
+                    ),
+                );
+            }
+        }
     }
     let hints = &profile.startup_error_hints;
     check(

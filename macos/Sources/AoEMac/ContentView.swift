@@ -64,7 +64,9 @@ struct ContentView: View {
 
     private func onboardingRow(_ item: OnboardingItem) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: item.status == .ready ? "checkmark.circle.fill" : "circle")
+            Image(systemName: item.status == .ready
+                ? "checkmark.circle.fill"
+                : (item.status == .unknown ? "questionmark.circle" : "circle"))
                 .foregroundStyle(item.status == .ready ? Color.green : Color.secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)

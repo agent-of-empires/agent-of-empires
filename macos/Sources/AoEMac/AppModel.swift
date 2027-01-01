@@ -23,6 +23,7 @@ final class AppModel: ObservableObject {
     private var didAutoStart = false
     private var refreshing = false
     private var onboardingRefreshing = false
+    private var onboardingNeedsRefresh = false
 
     init(
         controller: DaemonController? = nil,
@@ -88,24 +89,14 @@ final class AppModel: ObservableObject {
     func refresh() {
         guard let controller, !busy, !refreshing else { return }
         refreshing = true
-        Task.detached(priority: .utility) { [weak self] in
-            let result: Result<(DaemonStatus, String?), Error>
-            do {
-                result = .success((try controller.status(), try? controller.version()))
-            } catch {
-                result = .failure(error)
-            }
-            await MainActor.run {
-                guard let self else { return }
-                self.refreshing = false
-                switch result {
-                case .success(let (status, version)):
-                    self.status = status
-                    self.version = version
-                    self.probeError = nil
-                case .failure(let error):
-                    self.status = .unknown
-                    self.probeError = error.localizedDescription
+        Task { @MainActor [weak self] in
+            let result: Result<(DaemonStatus, String?), Error> = await Task.detached(
+                priority: .utility
+            ) {
+                do {
+                    return .success((try controller.status(), try? controller.version()))
+                } catch {
+                    return .failure(error)
                 }
             }.value
             guard let self else { return }
@@ -113,11 +104,13 @@ final class AppModel: ObservableObject {
             switch result {
             case .success(let (status, version)):
                 self.status = status
-                self.version = version
+                if let version { self.version = version }
+                self.probeError = nil
             case .failure(let error):
-                self.status = .stopped
-                self.message = error.localizedDescription
+                self.status = .unknown
+                self.probeError = error.localizedDescription
             }
+            self.refreshOnboarding()
         }
     }
 
@@ -189,50 +182,24 @@ final class AppModel: ObservableObject {
     }
 
     func refreshOnboarding() {
-        guard !onboardingRefreshing else { return }
+        if onboardingRefreshing {
+            onboardingNeedsRefresh = true
+            return
+        }
         onboardingRefreshing = true
         let probe = self.probe
+        let daemonStatus = self.status
         Task { @MainActor [weak self] in
-            let daemonRunning: Bool
-            if let controller = self?.controller {
-                daemonRunning = (try? controller.status())?.running ?? false
-            } else {
-                daemonRunning = false
-            }
             let probeState = await Task.detached(priority: .utility) {
-                probe.inspect()
+                probe.inspect(daemonStatus: daemonStatus)
             }.value
             guard let self else { return }
-            // Readiness should only be reported after the Daemon can use the
-            // dependency (tmux, Agent CLI, Tailscale). If the Daemon is not
-            // running, no item can be considered ready.
-            let adjustedState: OnboardingState
-            if daemonRunning {
-                adjustedState = probeState
-            } else {
-                adjustedState = OnboardingState(
-                    tmux: OnboardingItem(
-                        id: "tmux",
-                        title: "tmux",
-                        detail: "Daemon not running; tmux status pending.",
-                        status: .needsSetup
-                    ),
-                    agent: OnboardingItem(
-                        id: "agent",
-                        title: "Agent CLI",
-                        detail: "Daemon not running; Agent status pending.",
-                        status: .needsSetup
-                    ),
-                    tailscale: OnboardingItem(
-                        id: "tailscale",
-                        title: "Tailscale",
-                        detail: "Daemon not running; Tailscale status pending.",
-                        status: .needsSetup
-                    )
-                )
-            }
-            self.onboarding = adjustedState
+            self.onboarding = probeState
             self.onboardingRefreshing = false
+            if self.onboardingNeedsRefresh {
+                self.onboardingNeedsRefresh = false
+                self.refreshOnboarding()
+            }
         }
     }
 
@@ -244,15 +211,17 @@ final class AppModel: ObservableObject {
             if let url = URL(string: string) {
                 NSWorkspace.shared.open(url)
             }
-        case .openApplication(let name):
-            let url = URL(fileURLWithPath: "/Applications/\(name).app")
+        case .openApplication(let path):
+            let url = URL(fileURLWithPath: path)
             if FileManager.default.fileExists(atPath: url.path) {
                 NSWorkspace.shared.open(url)
             } else {
-                message = "Could not find \(name) in Applications."
+                message = "Could not find \(url.lastPathComponent). Open it yourself, then check again."
             }
         case .openAgentSignIn(_, let command):
             TerminalLauncher.run(command: command)
+        case .retry:
+            refreshOnboarding()
         }
     }
 

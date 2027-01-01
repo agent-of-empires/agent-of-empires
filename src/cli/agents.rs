@@ -46,72 +46,40 @@ struct AgentJson {
     id: String,
     display_name: String,
     command: String,
+    executable: String,
     install_hint: String,
     sign_in_command: String,
+    sign_in_argv: Vec<String>,
     credential_paths: Vec<String>,
     keychain_service: Option<String>,
 }
 
-fn credential_recipe(id: &str, command: &str) -> (Vec<String>, Option<String>, String) {
-    match id {
-        "claude" => (
-            vec![".claude/.credentials.json".to_string()],
-            Some("Claude Code-credentials".to_string()),
-            "claude".to_string(),
-        ),
-        "codex" => (
-            vec![".codex/auth.json".to_string()],
-            None,
-            "codex login".to_string(),
-        ),
-        "opencode" => (
-            vec![
-                ".local/share/opencode/auth.json".to_string(),
-                ".config/opencode/auth.json".to_string(),
-            ],
-            None,
-            "opencode auth login".to_string(),
-        ),
-        "omp" => (
-            vec![
-                ".omp/agent/auth.json".to_string(),
-                ".omp/auth.json".to_string(),
-                ".config/omp/auth.json".to_string(),
-            ],
-            None,
-            "omp".to_string(),
-        ),
-        "pi" => (
-            vec![
-                ".pi/agent/auth.json".to_string(),
-                ".pi/auth.json".to_string(),
-            ],
-            None,
-            "pi".to_string(),
-        ),
-        "gemini" => (
-            vec![".gemini/oauth_creds.json".to_string()],
-            None,
-            "gemini".to_string(),
-        ),
-        _ => (Vec::new(), None, command.to_string()),
-    }
+fn argv(command: &str) -> Vec<String> {
+    shell_words::split(command)
+        .ok()
+        .filter(|words| !words.is_empty())
+        .unwrap_or_else(|| vec![command.to_string()])
 }
 
 fn agents_json() -> Vec<AgentJson> {
     let config = crate::session::Config::load_or_warn();
     let mut agents = Vec::new();
     for agent in crate::agents::listed_agents() {
-        let (credential_paths, keychain_service, sign_in_command) =
-            credential_recipe(agent.name, agent.binary);
+        let sign_in = agent.sign_in_command.unwrap_or(agent.binary);
         agents.push(AgentJson {
             id: agent.name.to_string(),
             display_name: agent.display_name.to_string(),
             command: agent.binary.to_string(),
+            executable: agent.binary.to_string(),
             install_hint: agent.install_hint.to_string(),
-            sign_in_command,
-            credential_paths,
-            keychain_service,
+            sign_in_command: sign_in.to_string(),
+            sign_in_argv: argv(sign_in),
+            credential_paths: agent
+                .credential_files
+                .iter()
+                .map(|path| (*path).to_string())
+                .collect(),
+            keychain_service: agent.keychain_service.map(str::to_string),
         });
     }
     let registry = crate::plugin::registry();
@@ -132,16 +100,34 @@ fn agents_json() -> Vec<AgentJson> {
             .map(|(name, _)| name.clone())
             .unwrap_or_else(|| agent.display_name.to_string());
         let install_hint = label.map(|(_, hint)| hint).unwrap_or_default();
-        let (credential_paths, keychain_service, sign_in_command) =
-            credential_recipe(agent.tool, agent.command);
+        let sign_in = agent
+            .sign_in
+            .map(|sign_in| sign_in.command.as_str())
+            .unwrap_or(agent.command);
+        let executable = crate::plugin::agent_integration::command_executable(agent.command)
+            .unwrap_or_else(|| {
+                agent
+                    .command
+                    .split([' ', '\t'])
+                    .last()
+                    .unwrap_or(agent.command)
+                    .to_string()
+            });
+        let auth_state = agent
+            .sign_in
+            .and_then(|sign_in| sign_in.auth_state.as_ref());
         agents.push(AgentJson {
             id: agent.tool.to_string(),
             display_name,
             command: agent.command.to_string(),
+            executable,
             install_hint,
-            sign_in_command,
-            credential_paths,
-            keychain_service,
+            sign_in_command: sign_in.to_string(),
+            sign_in_argv: argv(sign_in),
+            credential_paths: auth_state
+                .map(|state| state.credential_files.clone())
+                .unwrap_or_default(),
+            keychain_service: auth_state.and_then(|state| state.keychain_service.clone()),
         });
     }
     agents
@@ -312,24 +298,26 @@ fn detect(args: &DetectArgs) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::credential_recipe;
+    use super::agents_json;
 
     #[test]
-    fn omp_and_pi_use_their_agent_config_stores() {
-        let (omp_paths, _, omp_sign_in) = credential_recipe("omp", "omp");
-        assert!(omp_paths.iter().any(|path| path == ".omp/agent/auth.json"));
-        assert_eq!(omp_sign_in, "omp");
+    fn sign_in_metadata_comes_from_agent_declarations() {
+        let agents = agents_json();
+        let opencode = agents
+            .iter()
+            .find(|agent| agent.id == "opencode")
+            .expect("opencode is listed");
+        assert_eq!(opencode.sign_in_argv, vec!["opencode", "auth", "login"]);
+        assert!(opencode
+            .credential_paths
+            .iter()
+            .any(|path| path == ".local/share/opencode/auth.json"));
 
-        let (pi_paths, _, pi_sign_in) = credential_recipe("pi", "pi");
-        assert!(pi_paths.iter().any(|path| path == ".pi/agent/auth.json"));
-        assert_eq!(pi_sign_in, "pi");
-    }
-
-    #[test]
-    fn unknown_agents_fall_back_to_their_command() {
-        let (paths, keychain, sign_in) = credential_recipe("custom", "custom-cli");
-        assert!(paths.is_empty());
-        assert!(keychain.is_none());
-        assert_eq!(sign_in, "custom-cli");
+        let omp = agents
+            .iter()
+            .find(|agent| agent.id == "omp")
+            .expect("omp is listed");
+        assert_eq!(omp.sign_in_argv, vec!["omp"]);
+        assert!(omp.credential_paths.is_empty());
     }
 }
