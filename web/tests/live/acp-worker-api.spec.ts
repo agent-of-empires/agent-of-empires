@@ -48,6 +48,7 @@ test("DELETE /acp refuses terminal view and durably stops a structured worker", 
   const { serve, sessionId } = await startAcpSession(spawnServe, {
     title: "acp-shutdown",
     tool: "claude",
+    managedClaude: true,
     seedFn: ({ env }) => {
       env.AOE_LOG_LEVEL = "debug";
     },

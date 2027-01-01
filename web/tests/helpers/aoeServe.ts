@@ -19,7 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { expect } from "@playwright/test";
 import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
@@ -54,6 +54,8 @@ export interface SpawnOptions {
   tokenGraceSecs?: number;
   /** Install `fakeAcpAgent.mjs` as every agent shim instead of an idle stub. */
   acp?: boolean;
+  /** Use the installed Claude adapter route for tests that require native-store evidence. */
+  managedClaude?: true;
   /** FAKE_ACP_SCRIPT path, or a script object written into the isolated HOME. */
   fakeAcpScript?: string | object;
   /** Extra env exported in the fake-ACP shim; a function receives the isolated HOME. */
@@ -518,6 +520,23 @@ function writeFakeAcpShim(
   }
 }
 
+/** Mirror the bundled Claude install layout without downloading an adapter. */
+function installFakeManagedClaudeAdapter(appDir: string): void {
+  const lock = readFileSync(resolve(__dirname, "../../../acp-worker/adapters/claude-agent-acp/package-lock.json"));
+  const digest = createHash("sha256").update(lock).update("omit=optional\0").digest("hex");
+  const versionDir = join(appDir, "acp-worker", "adapter-versions", "claude-agent-acp", digest.slice(0, 16));
+  const binDir = join(versionDir, "node_modules", ".bin");
+  mkdirSync(binDir, { recursive: true });
+  // Refuse to start unless AoE resolves the fake CLI itself.
+  writeFileSync(
+    join(binDir, "claude-agent-acp"),
+    '#!/bin/bash\n: "${CLAUDE_CODE_EXECUTABLE:?missing managed Claude CLI}"\nexec "$CLAUDE_CODE_EXECUTABLE" "$@"\n',
+    { mode: 0o755 },
+  );
+  writeFileSync(join(versionDir, ".aoe-lock-digest"), `${digest}\n`);
+  writeFileSync(join(versionDir, ".aoe-lease"), "");
+}
+
 export async function loginWithPassphrase(
   baseUrl: string,
   passphrase: string,
@@ -584,6 +603,7 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
   } else {
     writeFakeAgentShims(shimBin);
   }
+  if (opts.managedClaude) installFakeManagedClaudeAdapter(appDir);
 
   // Panes run the agent from a login shell, and Debian's /etc/profile resets PATH. Agents without native
   // routing (fake-agent, codex) would then lose shimBin, so restore it from the HOME profiles.
@@ -598,8 +618,8 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
     // read their config and data from. See `isolatedEnv.ts`.
     ...isolateEnv(process.env, { home, xdgConfig: xdg, xdgData, tmp, tmuxTmp }),
     PATH: `${shimBin}:${process.env.PATH ?? ""}`,
-    // aoe runs its pinned adapters only from its own install or this prebuilt dir.
-    AOE_ACP_ADAPTERS_DIR: shimBin,
+    // The managed fixture must derive its CLI instead of inheriting an operator override.
+    ...(opts.managedClaude ? { CLAUDE_CODE_EXECUTABLE: undefined } : { AOE_ACP_ADAPTERS_DIR: shimBin }),
     // Debug-only: a contended runner under coverage can take over 10s to bind its socket.
     AOE_ACP_RUNNER_SOCKET_TIMEOUT_MS: "60000",
     // Teardown revokes the registry lease and waits for this runner-owned watchdog.
