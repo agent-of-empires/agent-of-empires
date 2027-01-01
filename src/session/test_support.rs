@@ -725,6 +725,9 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
     let parsed = aoe_plugin_api::PluginManifest::from_toml_str(manifest).ok();
+    let env_policy = parsed.as_ref().and_then(|parsed| {
+        crate::plugin::agent_integration::inherited_env_policy(id, &parsed.agent_integrations)
+    });
     let takeover_policy = parsed
         .as_ref()
         .and_then(crate::plugin::agent_integration::fixture_takeover_policy);
@@ -749,7 +752,7 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
                 grant: Some(crate::session::CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities,
-                    env_policy: None,
+                    env_policy,
                     run_files,
                     takeover_policy,
                     adapter_digests: Default::default(),
@@ -761,6 +764,34 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
     })
     .unwrap();
     crate::plugin::reload_registry();
+}
+
+/// Installs an approved plugin providing `tool` as an ACP agent behind its own proxy, with no
+/// env table, under the same isolation as [`install_agent_plugin`].
+pub fn install_acp_agent_plugin(id: &str, tool: &str) {
+    let dir = crate::plugin::plugins_dir().unwrap().join(id);
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::write(dir.join("bin/proxy"), "").unwrap();
+    let manifest = format!(
+        r#"
+id = "{id}"
+name = "ACP test"
+version = "1.0.0"
+api_version = 37
+capabilities = ["acp.agent.provide"]
+[[agent_integrations]]
+tool = "{tool}"
+[agent_integrations.acp]
+id = "{tool}"
+display_name = "ACP test"
+failure_policy = "refuse"
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 2
+primitive_schema_version = 3
+"#
+    );
+    install_agent_plugin(id, &manifest);
 }
 
 /// Installs agents whose names and commands overlap: held `zzgrok-cli` runs `zzgrok`, held

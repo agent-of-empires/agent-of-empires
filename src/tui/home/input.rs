@@ -4159,6 +4159,15 @@ impl HomeView {
                     inst.agent_name.as_deref(),
                 )
                 .is_none())
+                && crate::session::fork::structured_fork_source_refusal(
+                    &crate::acp::AgentRegistry::with_defaults(),
+                    &inst.source_profile,
+                    inst.repo_config_path(),
+                    &inst.tool,
+                    inst.agent_name.as_deref(),
+                    inst.is_sandboxed(),
+                )
+                .is_none()
         } else {
             crate::session::fork::terminal_session_can_fork(inst)
         }
@@ -4359,6 +4368,16 @@ impl HomeView {
                 &tool,
                 parent.agent_name.as_deref(),
             );
+        let own_command_hint = (parent_is_structured && !parent_can_fork_structured)
+            .then(|| {
+                crate::session::fork::own_command_fork_hint(
+                    &parent.source_profile,
+                    parent.repo_config_path(),
+                    &tool,
+                    parent.agent_name.as_deref(),
+                )
+            })
+            .flatten();
         let parent_acp_session_id = parent.acp_session_id.clone();
         let parent_profile = parent.effective_profile();
         let parent_sandboxed = parent.is_sandboxed();
@@ -4375,6 +4394,18 @@ impl HomeView {
                 )
             })
             .flatten();
+        let source_refusal = parent_is_structured
+            .then(|| {
+                crate::session::fork::structured_fork_source_refusal(
+                    &crate::acp::AgentRegistry::with_defaults(),
+                    &parent.source_profile,
+                    parent.repo_config_path(),
+                    &tool,
+                    parent.agent_name.as_deref(),
+                    parent_sandboxed,
+                )
+            })
+            .flatten();
 
         let seed = if parent_is_structured {
             // A structured parent forks via the ACP `session/fork` handshake rather than
@@ -4385,16 +4416,15 @@ impl HomeView {
             // `session/fork` would be refused and silently downgrade to `session/new`,
             // handing back an empty session the user thinks is a fork.
             if !parent_can_fork_structured {
-                self.info_dialog = Some(InfoDialog::new(
-                        "Fork not supported",
-                        &format!(
-                            "The '{}' agent cannot fork a structured view session. Fork is available for agents that support the ACP fork capability, such as Claude.",
-                            tool
-                        ),
-                    ));
+                let message = own_command_hint.unwrap_or_else(|| {
+                    format!(
+                        "The '{tool}' agent cannot fork a structured view session. Fork is available for agents that support the ACP fork capability, such as Claude."
+                    )
+                });
+                self.info_dialog = Some(InfoDialog::new("Fork not supported", &message));
                 return;
             }
-            if let Some(reason) = sandbox_refusal {
+            if let Some(reason) = sandbox_refusal.or(source_refusal) {
                 self.info_dialog = Some(InfoDialog::new("Fork not supported", reason));
                 return;
             }

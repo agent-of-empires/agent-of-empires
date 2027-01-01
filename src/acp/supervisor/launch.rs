@@ -1831,11 +1831,13 @@ impl<S: BroadcastSink> Supervisor<S> {
                 if let (Some((source_store, child)), Some(parent)) =
                     (context.fork_copy, context.fork_from.clone())
                 {
+                    let session = resolved_cfg.session;
                     tokio::task::spawn_blocking(move || {
                         crate::session::conversation_carry::copy_fork_conversation(
                             &source_store,
                             &child,
                             &parent,
+                            &session,
                         )
                     })
                     .await
@@ -3070,7 +3072,8 @@ async fn launch_definition(
         .map(|row| Box::new(row.clone()));
     let definition = LaunchDefinition {
         spec,
-        proxy: proxy.or(registry_proxy),
+        // A takeover's own proxy wins: the request's may name the fallback it replaced.
+        proxy: registry_proxy.or(proxy),
         command_override: command_override.cloned().filter(|_| spec_from_registry),
         resolved,
         wrapper_substitution,

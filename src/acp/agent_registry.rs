@@ -118,7 +118,7 @@ impl AgentRegistry {
         Some(crate::acp::resolved_agent::builtin_env(&agent.spec))
     }
 
-    fn builtin() -> Self {
+    pub(crate) fn builtin() -> Self {
         // (name, command, args, description)
         let defaults: Vec<(&str, &str, &[&str], &str)> = vec![
             (
@@ -557,6 +557,10 @@ impl AgentRegistry {
 
 /// The built-in base `tool` inherits via `agent_detect_as`, when that base has an ACP adapter.
 pub fn inherited_acp_base(tool: &str, agent_detect_as: &HashMap<String, String>) -> Option<String> {
+    // Building the registry resolves every plugin proxy, and the session list calls this per row.
+    if !agent_detect_as.contains_key(tool) {
+        return None;
+    }
     AgentRegistry::with_defaults().inherited_base(tool, agent_detect_as)
 }
 

@@ -456,7 +456,7 @@ pub fn validate_declared(
         return Ok(());
     };
     let raw = info.version.trim();
-    let Ok(parsed) = semver::Version::parse(raw) else {
+    let Ok(parsed) = parse_adapter_version(raw) else {
         return Err(unparseable(info.name.clone(), raw.to_string(), min));
     };
     if parsed.cmp_precedence(min).is_lt() {
@@ -491,7 +491,7 @@ pub fn supports_steering_declared(compat: &DeclaredCompat, init: &InitializeResp
     };
     init.agent_info
         .as_ref()
-        .and_then(|info| semver::Version::parse(info.version.trim()).ok())
+        .and_then(|info| parse_adapter_version(&info.version).ok())
         .is_some_and(|version| version.cmp_precedence(floor).is_ge())
 }
 
@@ -572,8 +572,13 @@ mod tests {
     fn declared_compat_gates_a_plugin_adapter_instead_of_the_command_policy() {
         let compat = declared(Some("acme-adapter"), Some("2.0.0"), None);
         // (reported name and version, expected error kind or None for accepted)
-        let cases: [(Option<(&str, &str)>, Option<&str>); 7] = [
+        let cases: [(Option<(&str, &str)>, Option<&str>); 9] = [
             (Some(("acme-adapter", "2.0.0")), None),
+            (Some(("acme-adapter", "v2.0.0")), None),
+            (
+                Some(("acme-adapter", "v1.9.9")),
+                Some("incompatible_agent_version"),
+            ),
             (Some(("acme-adapter", "3.1.0")), None),
             (
                 Some(("acme-adapter", "1.9.9")),
@@ -604,6 +609,8 @@ mod tests {
                 .unwrap(),
         );
         assert!(supports_steering_declared(&with_build, &advertised));
+        let prefixed = init(Some(("acme-adapter", "v2.1.0"))).meta(advertised.meta.clone());
+        assert!(supports_steering_declared(&with_build, &prefixed));
         // Without a declared floor, an empty version passes; a missing identity does not.
         let unfloored = declared(Some("acme-adapter"), None, None);
         assert!(validate_declared(&unfloored, &init(Some(("acme-adapter", "")))).is_ok());

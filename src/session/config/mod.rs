@@ -2606,7 +2606,7 @@ impl SessionConfig {
             }
             if crate::agents::get_agent(name).is_some() {
                 tracing::warn!(target: "session.store",
-                    "agent_acp_cmd: '{}' shadows a built-in agent; built-in agents already have an acp adapter and the entry will be ignored",
+                    "agent_acp_cmd: '{}' shadows a built-in agent; built-in agents already have an acp adapter and the entry will be ignored unless a plugin takes the agent over",
                     name
                 );
                 continue;
