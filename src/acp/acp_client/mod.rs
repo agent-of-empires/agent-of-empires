@@ -1863,52 +1863,53 @@ impl AcpClient {
 
     /// Only the latest ordered head on this disconnected client is known here.
     /// A native result already observed by the SDK must win over the fallback.
-    pub(super) fn claim_lost_adopted_force(&self, force: &LostAdoptedForce) -> bool {
-        let Some((state, completion)) = self
-            .reattach
-            .as_ref()
-            .zip(self.control_completion.as_ref())
-            .map(|(spec, completion)| (&spec.state, completion))
-        else {
-            return false;
-        };
-        let completion = completion.lock().unwrap();
+    pub(super) fn settle_lost_adopted_force(
+        &self,
+        force: &LostAdoptedForce,
+        persist: impl FnOnce() -> bool,
+        retire: impl FnOnce(),
+    ) -> Option<bool> {
+        let state = &self.reattach.as_ref()?.state;
+        let completion = self.control_completion.as_ref()?.lock().unwrap();
         if !matches!(&*completion, control::PromptCompletion::Adopted(Some(head)) if head == &force.head)
         {
-            return false;
+            return None;
         }
-        let claimed = state.terminal_claim.claim_and_publish(
+        state.terminal_claim.claim_after_persisting(
             force.epoch,
             || {
-                !self.connection_state.is_stopping()
-                    && state.turns.current() == Some(force.turn)
-                    && state
-                        .cancel_deadline
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|grace| {
-                            grace.force_stopped
-                                && grace.turn == force.epoch
-                                && grace.force_head.as_ref() == Some(&force.head)
-                                && grace.scope.as_ref().is_some_and(|scope| {
-                                    scope.scope == force.scope.scope
-                                        && scope
-                                            .receipt
-                                            .as_ref()
-                                            .zip(force.scope.receipt.as_ref())
-                                            .is_some_and(|(current, captured)| {
-                                                Arc::ptr_eq(current, captured)
-                                            })
-                                })
-                        })
+                if self.connection_state.is_stopping() || state.turns.current() != Some(force.turn)
+                {
+                    return None;
+                }
+                let authority = state.cancel_deadline.lock().unwrap();
+                authority
+                    .as_ref()
+                    .is_some_and(|grace| {
+                        grace.force_stopped
+                            && grace.turn == force.epoch
+                            && grace.force_head.as_ref() == Some(&force.head)
+                            && grace.scope.as_ref().is_some_and(|scope| {
+                                scope.scope == force.scope.scope
+                                    && scope
+                                        .receipt
+                                        .as_ref()
+                                        .zip(force.scope.receipt.as_ref())
+                                        .is_some_and(|(current, captured)| {
+                                            Arc::ptr_eq(current, captured)
+                                        })
+                            })
+                    })
+                    .then_some(authority)
             },
-            || *state.cancel_deadline.lock().unwrap() = None,
-        );
-        if claimed {
-            state.turns.end(Some(force.turn));
-        }
-        claimed
+            persist,
+            |mut authority| {
+                *authority = None;
+                drop(authority);
+                state.turns.end(Some(force.turn));
+                retire();
+            },
+        )
     }
 
     /// Dial the same runner again after [`Self::control_loss`]. Ready before

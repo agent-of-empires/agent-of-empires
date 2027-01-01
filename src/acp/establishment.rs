@@ -1513,15 +1513,21 @@ impl NativeRequestContext {
         &self,
         nonblocking: bool,
     ) -> anyhow::Result<StopTerminalGuard<'_>> {
-        self.stop_terminal_guard_with(nonblocking, || true)
+        let guard = self.submitted_stop_guard(nonblocking)?;
+        anyhow::ensure!(
+            self.stop_terminal
+                .as_ref()
+                .is_some_and(|stop| { stop.claim.claimed_turn() == Some(stop.epoch) }),
+            EstablishmentRefusal::Superseded
+        );
+        Ok(guard)
     }
 
-    /// Let the disconnected owner claim the original terminal only after
-    /// acquiring the same exclusions used by an SDK-published Stop.
-    pub(super) fn stop_terminal_guard_with(
+    /// Exclude Native selection and registry changes for an exact submitted
+    /// Stop, including while a disconnected turn still has an unclaimed terminal.
+    pub(super) fn submitted_stop_guard(
         &self,
         nonblocking: bool,
-        claim: impl FnOnce() -> bool,
     ) -> anyhow::Result<StopTerminalGuard<'_>> {
         let terminal = self
             .stop_terminal
@@ -1539,10 +1545,6 @@ impl NativeRequestContext {
             permission
                 .session
                 .lock_effect_guard(receipt, nonblocking, true)?;
-        anyhow::ensure!(
-            claim() && terminal.claim.claimed_turn() == Some(terminal.epoch),
-            EstablishmentRefusal::Superseded
-        );
         Ok(StopTerminalGuard {
             _effect: effect,
             origin: super::state::NativeEventOrigin {

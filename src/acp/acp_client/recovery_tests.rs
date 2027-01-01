@@ -1301,8 +1301,150 @@ async fn active_turn_can_be_cancelled_and_force_stopped_after_tool_pane_generati
 #[serial_test::serial]
 async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
     use crate::acp::acp_client::commands::{ClientCmd, ForceStopOutcome};
-    use crate::acp::acp_client::{AcpError, CancelOutcome};
-    use crate::acp::state::TurnIdentity;
+    use crate::acp::acp_client::{AcpError, CancelOutcome, SdkTestGate};
+    use crate::acp::dispatch::PromptDispatch;
+    use crate::acp::event_store::EventStore;
+    use crate::acp::protocol::AcpBroadcastFrame;
+    use crate::acp::runner_lifecycle::{Lease, ProcessControl, SystemProcessControl};
+    use crate::acp::state::{
+        AcpConnectionCause, AcpConnectionPhase, AcpConnectionSource, TurnIdentity,
+    };
+    use crate::acp::supervisor::drain::{
+        RECOVERED_CONTROL_LOSS_APPEND_FAILED, RECOVERED_FORCE_APPEND_FAILED,
+    };
+    use crate::process::worker_registry::ScopeOwnership;
+    use crate::server::session_service::SessionCaller;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy)]
+    enum RejectedAppend {
+        Force,
+        ControlLoss,
+    }
+
+    impl RejectedAppend {
+        fn observer(self) -> &'static Mutex<Option<(Lease, SdkTestGate)>> {
+            match self {
+                Self::Force => &RECOVERED_FORCE_APPEND_FAILED,
+                Self::ControlLoss => &RECOVERED_CONTROL_LOSS_APPEND_FAILED,
+            }
+        }
+    }
+
+    struct AppendFault {
+        lease: Lease,
+        store: Arc<EventStore>,
+        rejected: RejectedAppend,
+    }
+
+    impl Drop for AppendFault {
+        fn drop(&mut self) {
+            let mut observer = self.rejected.observer().lock().unwrap();
+            if observer
+                .as_ref()
+                .is_some_and(|(lease, _)| lease == &self.lease)
+            {
+                let _ = observer.take();
+            }
+            drop(observer);
+            let _ = self
+                .store
+                .test_conn()
+                .execute_batch("DROP TRIGGER IF EXISTS reject_recovered_append");
+        }
+    }
+
+    struct WatchedTerm {
+        owner: RunnerIdentity,
+        session_id: String,
+        prefix: u64,
+        store: Arc<EventStore>,
+        observed: oneshot::Sender<anyhow::Result<Option<StoredEvent>>>,
+    }
+
+    #[derive(Default)]
+    struct RecordingProcessControl {
+        system: SystemProcessControl,
+        first_term: Mutex<Option<WatchedTerm>>,
+    }
+
+    impl ProcessControl for RecordingProcessControl {
+        fn is_alive(&self, identity: RunnerIdentity) -> bool {
+            self.system.is_alive(identity)
+        }
+
+        fn capture_stop(&self, identity: RunnerIdentity) {
+            self.system.capture_stop(identity);
+        }
+
+        fn terminate_group(&self, identity: RunnerIdentity) -> bool {
+            let watched = {
+                let mut first = self.first_term.lock().unwrap();
+                if first.as_ref().is_some_and(|watch| watch.owner == identity) {
+                    first.take()
+                } else {
+                    None
+                }
+            };
+            // Read SQLite at the first TERM for the exact birth-attested owner,
+            // not after its exit (a premature signal could leave it live).
+            let observation = watched.map(|watch| {
+                let terminal = watch
+                    .store
+                    .replay_from(&watch.session_id, watch.prefix)
+                    .map(|events| {
+                        events
+                            .into_iter()
+                            .find(|row| matches!(row.event.as_ref(), Event::Stopped { .. }))
+                    });
+                (watch.observed, terminal)
+            });
+            let signalled = self.system.terminate_group(identity);
+            if let Some((observed, terminal)) = observation {
+                let _ = observed.send(terminal);
+            }
+            signalled
+        }
+
+        fn kill_group(&self, identity: RunnerIdentity) {
+            self.system.kill_group(identity);
+        }
+
+        fn forget(&self, identity: RunnerIdentity) {
+            self.system.forget(identity);
+        }
+
+        fn release_scope(&self, id: &str, scopes: &[ScopeOwnership]) -> bool {
+            self.system.release_scope(id, scopes)
+        }
+
+        fn scopes_stopped(&self, id: &str, scopes: &[ScopeOwnership]) -> bool {
+            self.system.scopes_stopped(id, scopes)
+        }
+    }
+
+    async fn observe_failed_force_append(
+        entered: oneshot::Receiver<()>,
+        frames: &mut tokio::sync::broadcast::Receiver<AcpBroadcastFrame>,
+        id: &str,
+    ) {
+        bounded(async {
+            tokio::select! {
+                reached = entered => reached.unwrap(),
+                frame = async {
+                    loop {
+                        let frame = frames.recv().await.unwrap();
+                        if frame.session_id == id && (matches!(frame.event.as_ref(), Event::Stopped { .. })
+                            || matches!(frame.event.as_ref(), Event::SessionNotice { key: Some(key), .. }
+                                if key.starts_with("event-store-")))
+                        {
+                            break frame;
+                        }
+                    }
+                } => panic!("failed Force append published a terminal or substitute: {:?}", frame.event),
+            }
+        }).await;
+    }
 
     async fn force_selection(
         client: &Arc<AcpClient>,
@@ -1323,7 +1465,18 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
     enum Reconnect {
         Succeeds,
         BudgetRefused,
+        BudgetRefusedWithLossAppendFault,
         Exhausted,
+    }
+
+    impl Reconnect {
+        fn rejected_append(self) -> Option<RejectedAppend> {
+            match self {
+                Self::BudgetRefused => Some(RejectedAppend::Force),
+                Self::BudgetRefusedWithLossAppendFault => Some(RejectedAppend::ControlLoss),
+                Self::Succeeds | Self::Exhausted => None,
+            }
+        }
     }
 
     // None for stop_first lets the native response win before Force executes.
@@ -1333,6 +1486,11 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
         (Some(false), true, None),
         (Some(false), false, Some(Reconnect::Succeeds)),
         (Some(false), false, Some(Reconnect::BudgetRefused)),
+        (
+            Some(false),
+            false,
+            Some(Reconnect::BudgetRefusedWithLossAppendFault),
+        ),
         (Some(false), false, Some(Reconnect::Exhausted)),
         (None, false, None),
     ] {
@@ -1341,8 +1499,26 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
                 let mut runner = Runner::new(scope).await;
                 let original = runner.start("pending native prompt ignores Cancel").await;
                 let predecessor = scope.capture_crash_predecessor(&runner.client);
+                let rejected = reconnect.and_then(Reconnect::rejected_append);
+                let process = rejected.map(|_| {
+                    let recorder = Arc::new(RecordingProcessControl::default());
+                    scope.set_adopted_process_control(recorder.clone());
+                    recorder
+                });
                 runner = runner.adopt(scope, &original).await;
                 let actual = runner.actual();
+                let owner = actual.connected_runner().unwrap(); // Attested by Runner::adopt.
+                let first_term = process.as_ref().map(|process| {
+                    let (observed, received) = oneshot::channel();
+                    *process.first_term.lock().unwrap() = Some(WatchedTerm {
+                        owner,
+                        session_id: runner.client.id.clone(),
+                        prefix: original.prefix,
+                        store: Arc::clone(&runner.store),
+                        observed,
+                    });
+                    received
+                });
                 let turn = actual.turns().current().unwrap();
                 let start = runner.events.len();
 
@@ -1405,7 +1581,7 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
                     (release, entered)
                 });
                 let mut dials = if let Some(reconnect) = reconnect {
-                    if reconnect == Reconnect::BudgetRefused {
+                    if rejected.is_some() {
                         scope.state.acp_supervisor.test_fill_restart_budget(&runner.client.lease).await;
                     }
                     let dial_path = (reconnect == Reconnect::Exhausted).then(|| {
@@ -1457,7 +1633,10 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
                     assert!(closed["closed_attachment"].as_u64().is_some());
                     let unavailable = bounded(connection.wait_unavailable()).await;
                     let loss = actual.control_loss().expect("actual Control EOF recorded");
-                    assert_eq!(unavailable.source, crate::acp::state::AcpConnectionSource::Control);
+                    assert_eq!(unavailable.source, AcpConnectionSource::Control);
+                    assert_eq!(unavailable.cause, AcpConnectionCause::IncomingEnded);
+                    assert_eq!(unavailable.phase, AcpConnectionPhase::Established);
+                    assert_eq!(loss.io_error, None);
                     assert!(loss.turn_in_flight);
                     assert!(!state.terminal_claim.claimed());
                     assert_eq!(actual.turns().current(), Some(turn));
@@ -1505,7 +1684,115 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
                     bounded(actual.test_command_sender().send(ClientCmd::FlushForTest(done)))
                         .await.unwrap();
                 }
+                let fault = rejected.map(|rejected| {
+                    let fault = AppendFault {
+                        lease: runner.client.lease.clone(),
+                        store: Arc::clone(&runner.store),
+                        rejected,
+                    };
+                    // Trigger on the isolated ordered writer's own SQLite connection.
+                    // In the new case the terminal is writable throughout; only the
+                    // preceding observation from this exact Control channel is refused.
+                    let predicate = match rejected {
+                        RejectedAppend::Force => "NEW.discriminant = 'Stopped'",
+                        RejectedAppend::ControlLoss => "NEW.discriminant = 'AcpConnectionUnavailable'
+                            AND json_extract(NEW.event_json, '$.AcpConnectionUnavailable.source') = 'control'",
+                    };
+                    let session = id.replace('\'', "''");
+                    fault.store.test_conn().execute_batch(&format!(
+                        "CREATE TEMP TRIGGER reject_recovered_append BEFORE INSERT ON acp_events
+                         WHEN NEW.session_id = '{session}' AND ({predicate})
+                         BEGIN SELECT RAISE(ABORT, 'transient recovered append fault'); END;"
+                    )).unwrap();
+                    let (gate, release, entered) = scope.gate();
+                    *rejected.observer().lock().unwrap() = Some((fault.lease.clone(), gate));
+                    (fault, release, entered, runner.client.subscribe_publications())
+                });
+                // The paused drain has not consumed EOF. Record N before the
+                // failed Control insert can allocate or expose anything.
+                let mut failed_frontier = None;
+                if matches!(rejected, Some(RejectedAppend::ControlLoss)) {
+                    let frontier = runner.store.highest_seq(&id).unwrap();
+                    assert_eq!(scope.state.acp_supervisor.settled_seq(&id), Some(frontier));
+                    failed_frontier = Some(frontier);
+                }
                 drop(drain);
+                if let Some((fault, mut release, mut entered, mut observed)) = fault {
+                    let loss_fault = matches!(fault.rejected, RejectedAppend::ControlLoss);
+                    let attempts = if loss_fault { 1 } else { 2 };
+                    for attempt in 0..attempts {
+                        if loss_fault {
+                            bounded(entered).await.expect("actual Control-loss insert failed");
+                        } else {
+                            observe_failed_force_append(entered, &mut observed, &id).await;
+                        }
+                        let frontier = runner.store.highest_seq(&id).unwrap();
+                        assert_eq!(*failed_frontier.get_or_insert(frontier), frontier, "rejected append must not advance the durable frontier");
+                        assert_eq!(scope.state.acp_supervisor.settled_seq(&id), Some(frontier), "rejected append must not spend a position");
+                        let persisted = runner.store.replay_from(&id, original.prefix).unwrap();
+                        assert!(persisted.iter().all(|stored| !matches!(stored.event.as_ref(), Event::Stopped { .. })));
+                        assert!(!state.terminal_claim.claimed());
+                        assert_eq!(actual.turns().current(), Some(turn));
+                        let grace = state.cancel_deadline.lock().unwrap().clone()
+                            .expect("a failed append must retain accepted Force");
+                        assert_eq!(grace.scope.as_ref().unwrap().correlation(), forced.correlation());
+                        assert!(process.as_ref().unwrap().first_term.lock().unwrap().is_some(), "TERM reached the original owner before durable Force");
+                        assert!(replacement_peer.requests().is_empty());
+                        if loss_fault {
+                            let eof = actual.connection_unavailable().expect("installed client's sticky Control EOF");
+                            assert_eq!(eof.source, AcpConnectionSource::Control);
+                            assert_eq!(eof.cause, AcpConnectionCause::IncomingEnded);
+                            assert_eq!(eof.phase, AcpConnectionPhase::Established);
+                            assert!(persisted.iter().all(|stored| !matches!(stored.event.as_ref(),
+                                Event::AcpConnectionUnavailable { source: AcpConnectionSource::Control, .. })));
+                            assert_eq!(scope.state.acp_supervisor.running_lease(&id), Some(runner.client.lease.clone()));
+                            assert_eq!(runner.assert_owner().await, owner);
+
+                            // Queue projection and API dispatch read the real
+                            // durable fold plus the installed client's live EOF.
+                            let service = &scope.state.session_service;
+                            let snapshot = bounded(service.fold_queue_control_state(&id, Instant::now() + BOUND))
+                                .await.unwrap().expect("queue control observation settles");
+                            assert_eq!(snapshot.last_seq, frontier);
+                            assert_eq!(snapshot.connection_unavailable, Some(eof));
+                            assert!(!snapshot.accepts_queue_drain());
+                            let _submission = bounded(service.admit_prompt_submission(&SessionCaller::User, &id)).await.unwrap();
+                            assert_eq!(bounded(service.prompt_dispatch_under_submission(&id, "must not reach Native", false, false)).await.unwrap(),
+                                PromptDispatch::Unavailable { unavailability: eof });
+                            assert!(matches!(bounded(actual.send_prompt("must not reach Native", &[])).await,
+                                Err(AcpError::ConnectionUnavailable(observed)) if observed == eof));
+                            assert_eq!(runner.native.requests(), ["initialize", "session/new", "session/prompt", "session/cancel"]);
+                        }
+                        loop {
+                            match observed.try_recv() {
+                                Ok(frame) if frame.session_id == id => {
+                                    assert!(frame.seq <= frontier, "failed append exposed seq {}", frame.seq);
+                                    assert!(!matches!(frame.event.as_ref(), Event::SessionNotice { key: Some(key), .. }
+                                        if key.starts_with("event-store-")), "failed append published a substitute: {:?}", frame.event);
+                                    assert!(!matches!(frame.event.as_ref(), Event::Stopped { .. }));
+                                    if loss_fault {
+                                        assert!(!matches!(frame.event.as_ref(), Event::AcpConnectionUnavailable { source: AcpConnectionSource::Control, .. }));
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                                Err(error) => panic!("lost failed-append publication witness: {error}"),
+                            }
+                        }
+                        if attempt + 1 < attempts {
+                            // Arm the second witness before letting the drain retry.
+                            let (gate, next_release, next_entered) = scope.gate();
+                            *fault.rejected.observer().lock().unwrap() = Some((fault.lease.clone(), gate));
+                            assert!(release.release());
+                            release = next_release;
+                            entered = next_entered;
+                        } else {
+                            drop(fault);
+                            assert!(release.release());
+                            break;
+                        }
+                    }
+                }
                 runner.stopped_since(start, "user_forced").await;
 
                 let persisted = runner.store.replay_from(&id, original.prefix).unwrap();
@@ -1513,7 +1800,19 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
                     .filter(|stored| matches!(stored.event.as_ref(), Event::Stopped { .. }))
                     .collect();
                 assert_eq!(terminals.len(), 1);
+                if let Some(frontier) = failed_frontier {
+                    assert_eq!(terminals[0].seq, frontier + 1, "the first successful append must close the original sequence");
+                }
                 let stop = &terminals[0].metadata;
+                if let Some(first_term) = first_term {
+                    let at_term = bounded(first_term).await.unwrap().unwrap()
+                        .expect("original owner received TERM before a terminal was durably readable");
+                    assert_eq!(at_term.seq, terminals[0].seq);
+                    assert!(matches!(at_term.event.as_ref(), Event::Stopped { reason, .. } if reason == "user_forced"));
+                    assert_eq!(at_term.metadata.native_origin, Some(original.origin));
+                    assert_eq!(at_term.metadata.stopped_prompt, original.scope.correlation());
+                    assert_eq!(at_term.metadata.prompt_observation, Some(AcpPromptObservation::Written { window_id: original.window }));
+                }
                 if let Some(dials) = &mut dials {
                     // The terminal is downstream of successful resume or the final
                     // fallback decision. Subsequent replacement is not a reattach.
@@ -1523,7 +1822,7 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
                     }
                     assert_eq!(attempts, match reconnect.unwrap() {
                         Reconnect::Succeeds => 1,
-                        Reconnect::BudgetRefused => 0,
+                        Reconnect::BudgetRefused | Reconnect::BudgetRefusedWithLossAppendFault => 0,
                         Reconnect::Exhausted => 3,
                     }, "{reconnect:?}");
                 }
@@ -1544,7 +1843,7 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
                 assert!(!folded.turn_active);
                 assert!(!folded.cancelling);
 
-                if reconnect == Some(Reconnect::BudgetRefused) {
+                if rejected.is_some() {
                     use crate::acp::supervisor::test_support::{runner_record, wait_original_reaped};
 
                     runner.event_since(start, |event| matches!(event,
@@ -1567,11 +1866,15 @@ async fn adopted_force_stop_replaces_only_the_still_pending_native_turn() {
                     }).await;
                     assert!(scope.state.acp_supervisor.running_lease(&id).is_none());
                     assert_eq!(runner.native.requests(), ["initialize", "session/new", "session/prompt", "session/cancel"]);
-                    assert!(replacement_peer.requests().is_empty(), "budget refusal must not dispatch Load");
+                    assert!(replacement_peer.requests().is_empty(), "budget refusal must not dispatch Load or replay input");
                     let persisted = runner.store.replay_from(&id, original.prefix).unwrap();
                     assert_eq!(persisted.iter().filter(|stored|
                         matches!(stored.event.as_ref(), Event::Stopped { .. })
                     ).count(), 1);
+                    if matches!(rejected, Some(RejectedAppend::ControlLoss)) {
+                        assert!(persisted.iter().all(|stored| !matches!(stored.event.as_ref(),
+                            Event::AcpConnectionUnavailable { source: AcpConnectionSource::Control, .. })));
+                    }
                     return;
                 }
 

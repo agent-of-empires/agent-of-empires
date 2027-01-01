@@ -2018,6 +2018,27 @@ mod capture {
             self.capture_completed();
             stored
         }
+        fn append_contiguous_from_worker(
+            &self,
+            session_id: &str,
+            seq: u64,
+            data: &crate::acp::event_sender::AcpEventData,
+        ) -> anyhow::Result<Option<crate::time::Timestamp>> {
+            self.durable
+                .append_contiguous_from_worker(session_id, seq, data)
+        }
+        fn broadcast_contiguous_from_worker(
+            &self,
+            session_id: &str,
+            seq: u64,
+            data: &crate::acp::event_sender::AcpEventData,
+            generation: u64,
+            at: crate::time::Timestamp,
+        ) {
+            self.durable
+                .broadcast_contiguous_from_worker(session_id, seq, data, generation, at);
+            self.capture_completed();
+        }
         fn establishment_store(&self) -> Option<Arc<EventStore>> {
             self.durable.establishment_store()
         }

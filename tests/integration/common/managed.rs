@@ -744,6 +744,7 @@ pub struct ManagedScope {
     retirements: Vec<Arc<ManagedRetirement>>,
     inputs: Arc<InputBindings>,
     launcher_override: Arc<Mutex<Option<Launcher>>>,
+    adopted_process_control: Option<Arc<dyn crate::acp::runner_lifecycle::ProcessControl>>,
     leases: Arc<Mutex<Vec<Lease>>>,
     native_launches: Arc<Mutex<Vec<NativeLaunch>>>,
     options: Arc<Mutex<Option<SdkTestOptions>>>,
@@ -951,6 +952,7 @@ async fn with_managed_configured<F>(
         state,
         inputs,
         launcher_override,
+        adopted_process_control: None,
         leases,
         native_launches,
         options,
@@ -1007,6 +1009,13 @@ async fn with_managed_configured<F>(
 }
 
 impl ManagedScope {
+    pub(crate) fn set_adopted_process_control(
+        &mut self,
+        control: Arc<dyn crate::acp::runner_lifecycle::ProcessControl>,
+    ) {
+        self.adopted_process_control = Some(control);
+    }
+
     /// Observe the immutable proof already owned by this original launcher.
     /// Does not arm or replace inspect_next_runner, so existing callers keep their probes.
     pub(crate) fn original_native_proof(&self, lease: &Lease) -> NativeSpawnProof {
@@ -1790,6 +1799,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             .load_instances_complete()
             .unwrap();
         let launcher = original.supervisor.launcher.clone();
+        let process_control = self.adopted_process_control.take();
         let state = crate::server::test_support::build_test_app_state_with_event_capacity(
             prior,
             Vec::new(),
@@ -1798,7 +1808,12 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             (Some(self.state.acp_event_store.clone()), 8192),
             |_| {},
             |supervisor| {
-                Supervisor::with_capacity(supervisor.sink.clone(), 2).with_launcher(launcher)
+                let mut supervisor =
+                    Supervisor::with_capacity(supervisor.sink.clone(), 2).with_launcher(launcher);
+                if let Some(control) = process_control {
+                    supervisor.process_control = control;
+                }
+                supervisor
             },
         );
         self.states.push(state.clone());
