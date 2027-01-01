@@ -467,12 +467,21 @@ export function Composer(props: Props) {
       if (composerFieldRef.current === field) composerFieldRef.current = null;
     };
   }, [composerFieldRef, client, loadEdit, recallRef]);
-  usePrimerPrefill(props.primerPrefill, loadEdit);
   const readDraftText = useCallback(
     () => recallRef.current?.stashedDraft ?? draftTextRef.current,
     [draftTextRef, recallRef],
   );
   useDraftPersistence(sessionId, client, composerText, readDraftText, taRef, cancelPendingSend, dictated);
+  // A handoff recap ends where the user's next request goes, so the draft follows it.
+  // A remounted composer replays the primer, so once is enough.
+  const prefillRecap = useCallback(
+    (recap: string) => {
+      const current = draftTextRef.current;
+      if (!current.includes(recap)) loadEdit([recap, current].filter(Boolean).join("\n\n"));
+    },
+    [draftTextRef, loadEdit],
+  );
+  usePrimerPrefill(props.primerPrefill, prefillRecap);
   const consumePrefill = useEffectEvent(() => {
     // Neither a recalled queued edit nor an unfinished recording is the Session draft.
     if (recallRef.current || dictation.running()) return;

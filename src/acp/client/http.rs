@@ -120,11 +120,26 @@ pub struct LogFilterReply {
 
 /// Acp daemon HTTP client. Cheap to clone; the underlying
 /// `reqwest::Client` is reference-counted.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpClient {
     http: reqwest::Client,
+    sessions_url: std::sync::Arc<reqwest::Url>,
     endpoint: DaemonEndpoint,
     passphrase_session: PassphraseSessionCache,
+    #[cfg(test)]
+    headers_observed: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+}
+
+impl std::fmt::Debug for HttpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The cached routing URL follows the endpoint's credential-aware
+        // redaction policy instead of exposing a second copy in Debug.
+        f.debug_struct("HttpClient")
+            .field("http", &self.http)
+            .field("endpoint", &self.endpoint)
+            .field("passphrase_session", &self.passphrase_session)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -295,6 +310,10 @@ impl From<reqwest::Error> for HttpError {
     }
 }
 
+pub(super) fn api_join_prefix(base_url: &str) -> &str {
+    base_url.strip_suffix('/').unwrap_or(base_url)
+}
+
 impl HttpClient {
     pub fn new(endpoint: DaemonEndpoint) -> Result<Self, HttpError> {
         let url = crate::daemon::sessions_url(&endpoint.base_url)?;
@@ -303,9 +322,18 @@ impl HttpClient {
         let http = crate::daemon::native_http_client(&url, token.is_some())?;
         Ok(Self {
             http,
+            sessions_url: std::sync::Arc::new(url),
             endpoint,
             passphrase_session: PassphraseSessionCache::default(),
+            #[cfg(test)]
+            headers_observed: None,
         })
+    }
+
+    // Only direct URL joins remove the separator they supply themselves.
+    // Delegated clients and authentication retain the configured endpoint.
+    fn request_prefix(&self) -> &str {
+        api_join_prefix(&self.endpoint.base_url)
     }
 
     /// `GET /api/sessions/{id}/acp/replay?since=N`. Unbounded fetch
@@ -317,7 +345,7 @@ impl HttpClient {
     pub async fn replay(&self, session_id: &str, since: u64) -> Result<ReplayResponse, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/replay?since={}",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?,
             since
         );
@@ -335,7 +363,7 @@ impl HttpClient {
     ) -> Result<ReplayResponse, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/replay?since={}&limit={}&handoffs=1",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?,
             since,
             limit
@@ -354,7 +382,7 @@ impl HttpClient {
     ) -> Result<ReplayResponse, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/replay?since={since}&limit={limit}&view=retained&handoffs=1",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?,
         );
         let mut request = self.http.get(&url);
@@ -468,7 +496,7 @@ impl HttpClient {
     ) -> Result<ReplayResponse, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/replay?before={}&limit={}&view=rows",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?,
             before,
             limit
@@ -556,7 +584,7 @@ impl HttpClient {
     pub async fn files(&self, session_id: &str) -> Result<FilesResponse, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/files",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?
         );
         let res = self.execute(self.http.get(&url)).await?;
@@ -577,7 +605,7 @@ impl HttpClient {
     ) -> Result<PromptDispatchWire, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/prompt",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?
         );
         let body = PromptRequest {
@@ -605,7 +633,7 @@ impl HttpClient {
     ) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/send",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?
         );
         let body = serde_json::json!({ "message": message, "revive": !no_revive });
@@ -622,7 +650,7 @@ impl HttpClient {
     /// Global, not session-scoped, so a miss must not be classified as a
     /// session-not-found.
     pub async fn plugin_ui_state(&self) -> Result<UiSnapshot, HttpError> {
-        let url = format!("{}/api/plugins/ui-state", self.endpoint.base_url);
+        let url = format!("{}/api/plugins/ui-state", self.request_prefix());
         let res = self.execute(self.http.get(&url)).await?;
         let res = check_global_status(res)?;
         Ok(crate::daemon::decode_json::<UiSnapshot>(res).await?)
@@ -631,7 +659,7 @@ impl HttpClient {
     /// The home terminal's row. `None` when the Daemon refuses one (read-only, CityHall) or
     /// predates it.
     pub async fn home_terminal_page(&self) -> Result<Option<TerminalPage>, HttpError> {
-        let url = format!("{}/api/home-terminal", self.endpoint.base_url);
+        let url = format!("{}/api/home-terminal", self.request_prefix());
         let request = self.http.get(&url).timeout(HOME_TERMINAL_TIMEOUT);
         let res = self.execute(request).await?;
         if matches!(res.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
@@ -658,7 +686,7 @@ impl HttpClient {
         fresh: bool,
         image: &str,
     ) -> Result<SandboxImageStatus, HttpError> {
-        let url = format!("{}/api/sandbox/image-status", self.endpoint.base_url);
+        let url = format!("{}/api/sandbox/image-status", self.request_prefix());
         let mut request = self.http.get(&url).query(&[("fresh", fresh)]);
         if !image.is_empty() {
             request = request.query(&[("image", image)]);
@@ -689,7 +717,7 @@ impl HttpClient {
     /// `POST /api/sandbox/image-dismiss`: the Daemon keeps the dismissal, and its image status
     /// then reports the update as dismissed.
     pub async fn sandbox_image_dismiss(&self, digest: &str) -> Result<(), HttpError> {
-        let url = format!("{}/api/sandbox/image-dismiss", self.endpoint.base_url);
+        let url = format!("{}/api/sandbox/image-dismiss", self.request_prefix());
         let request = self
             .http
             .post(&url)
@@ -704,7 +732,7 @@ impl HttpClient {
         image: &str,
         flight: Option<u64>,
     ) -> Result<SandboxPullReply, HttpError> {
-        let url = format!("{}{path}", self.endpoint.base_url);
+        let url = format!("{}{path}", self.request_prefix());
         let mut request = self.http.post(&url);
         let mut body = serde_json::Map::new();
         if !image.is_empty() {
@@ -727,7 +755,7 @@ impl HttpClient {
     /// a remote daemon can drive plugins installed only there. Global, like
     /// `plugin_ui_state`.
     pub async fn plugin_commands(&self) -> Result<Vec<PluginCommandView>, HttpError> {
-        let url = format!("{}/api/plugins/commands", self.endpoint.base_url);
+        let url = format!("{}/api/plugins/commands", self.request_prefix());
         let res = self.execute(self.http.get(&url)).await?;
         let res = check_global_status(res)?;
         Ok(crate::daemon::decode_json::<PluginCommandsEnvelope>(res)
@@ -747,7 +775,7 @@ impl HttpClient {
     ) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/plugins/commands/{}/invoke",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(fqid)?
         );
         let body = serde_json::json!({ "session_id": session_id });
@@ -789,7 +817,7 @@ impl HttpClient {
         let transport =
             std::time::Duration::from_millis(aoe_plugin_api::PROVIDER_CALL_MAX_TIMEOUT_MS)
                 + std::time::Duration::from_secs(10);
-        let url = format!("{}{path}", self.endpoint.base_url);
+        let url = format!("{}{path}", self.request_prefix());
         let res = self
             .execute(self.http.post(&url).json(params).timeout(transport))
             .await?;
@@ -809,7 +837,7 @@ impl HttpClient {
                 (error, _) => error,
             });
         }
-        let text = res.text().await?;
+        let text = response_text(res).await?;
         serde_json::from_str(&text).map_err(|_| HttpError::Transport)
     }
 
@@ -818,7 +846,8 @@ impl HttpClient {
     pub async fn restart_plugin_worker(&self, plugin_id: &str) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/plugins/{}/worker/restart",
-            self.endpoint.base_url, plugin_id
+            self.request_prefix(),
+            plugin_id
         );
         let res = self.execute_elevated(|| self.http.post(&url)).await?;
         check_global_status(res)?;
@@ -828,7 +857,7 @@ impl HttpClient {
     /// `POST /api/suggestions/push`: adds or replaces one built-in agent
     /// suggestion. Returns its id.
     pub async fn push_suggestion(&self, body: &serde_json::Value) -> Result<String, HttpError> {
-        let url = format!("{}/api/suggestions/push", self.endpoint.base_url);
+        let url = format!("{}/api/suggestions/push", self.request_prefix());
         let res = self
             .execute_elevated(|| self.http.post(&url).json(body))
             .await?;
@@ -901,7 +930,7 @@ impl HttpClient {
         path: &str,
         shape: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<serde_json::Value, CodedError> {
-        let url = format!("{}{path}", self.endpoint.base_url);
+        let url = format!("{}{path}", self.request_prefix());
         let res = self
             .execute_elevated(|| shape(self.http.request(method.clone(), &url)))
             .await?;
@@ -909,12 +938,12 @@ impl HttpClient {
             let status = res.status();
             let code = crate::daemon::ApiErrorCode::from_headers(status, res.headers(), false);
             let text = match classify_code(status, code, None, false) {
-                HttpError::Server { .. } => res.text().await.unwrap_or_default(),
+                HttpError::Server { .. } => response_text(res).await.unwrap_or_default(),
                 _ => String::new(),
             };
             return Err(CodedError::Api { status, code, text });
         }
-        let text = res.text().await.map_err(HttpError::from)?;
+        let text = response_text(res).await?;
         if text.trim().is_empty() {
             return Ok(serde_json::Value::Null);
         }
@@ -952,12 +981,12 @@ impl HttpClient {
         let url = match if_turn_seq {
             Some(seq) => format!(
                 "{}/api/sessions/{}/acp/cancel/{seq}",
-                self.endpoint.base_url,
+                self.request_prefix(),
                 path_segment(session_id)?
             ),
             None => format!(
                 "{}/api/sessions/{}/acp/cancel",
-                self.endpoint.base_url,
+                self.request_prefix(),
                 path_segment(session_id)?
             ),
         };
@@ -994,7 +1023,7 @@ impl HttpClient {
     ) -> Result<Option<u32>, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/stop-worker",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?
         );
         let res = self.execute(self.http.post(url).json(&body)).await?;
@@ -1052,7 +1081,7 @@ impl HttpClient {
 
         let url = format!(
             "{}/api/sessions/{}/acp/restart",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?
         );
         let request = self
@@ -1093,7 +1122,7 @@ impl HttpClient {
     pub async fn cancel_subagent(&self, session_id: &str, child_id: &str) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/subagents/{}/cancel",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?,
             path_segment(child_id)?
         );
@@ -1114,7 +1143,7 @@ impl HttpClient {
     ) -> Result<Vec<crate::daemon::QueuedPromptView>, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/queue",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?
         );
         let res = self.execute(self.http.get(&url)).await?;
@@ -1138,7 +1167,7 @@ impl HttpClient {
     ) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/queue/{}",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?,
             path_segment(prompt_id)?
         );
@@ -1152,7 +1181,7 @@ impl HttpClient {
     pub async fn queue_clear(&self, session_id: &str, ids: &[&str]) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/queue",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?
         );
         // A legacy Daemon can only clear the whole queue via DELETE.
@@ -1172,7 +1201,7 @@ impl HttpClient {
     pub async fn set_mode(&self, session_id: &str, mode_id: &str) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/mode",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?
         );
         let body = serde_json::json!({ "mode_id": mode_id });
@@ -1190,7 +1219,7 @@ impl HttpClient {
     ) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/config-option",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?
         );
         let body = serde_json::json!({ "config_id": config_id, "value": value });
@@ -1206,7 +1235,7 @@ impl HttpClient {
     pub async fn acp_enable(&self, session_id: &str) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/enable",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?
         );
         let res = self.execute(self.http.post(&url)).await?;
@@ -1215,13 +1244,13 @@ impl HttpClient {
     }
 
     /// `POST /api/sessions/{id}/acp/disable`: switch a structured-view
-    /// session back to a tmux terminal. The daemon stops the worker and
-    /// persists `view = Terminal`; the next attach spawns the pane.
+    /// session back to a tmux terminal. Uses the shared transport's renewable
+    /// preparation wait for sandbox preflight and terminal launch.
     /// Idempotent when the session is already terminal.
     pub async fn acp_disable(&self, session_id: &str) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/disable",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?
         );
         let res = self.execute(self.http.post(&url)).await?;
@@ -1242,7 +1271,7 @@ impl HttpClient {
     ) -> Result<SwitchAgentResponse, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/switch-agent",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?
         );
         let body = SwitchAgentRequest {
@@ -1262,7 +1291,7 @@ impl HttpClient {
     ) -> Result<SwitchProviderResponse, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/switch-provider",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?,
         );
         let body = SwitchProviderRequest {
@@ -1284,7 +1313,7 @@ impl HttpClient {
     ) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/approvals/{}",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?,
             path_segment(nonce)?
         );
@@ -1308,7 +1337,7 @@ impl HttpClient {
     ) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/elicitations/{}",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(session_id)?,
             path_segment(nonce)?
         );
@@ -1522,7 +1551,7 @@ impl HttpClient {
             acp_compaction_reminder: bool,
             acp_compaction_reminder_percent: u8,
         }
-        let url = format!("{}/api/about", self.endpoint.base_url);
+        let url = format!("{}/api/about", self.request_prefix());
         let res = self.execute(self.http.get(&url)).await?;
         let res = check_status(res, "<about>")?;
         let about = crate::daemon::decode_json::<ReminderAbout>(res).await?;
@@ -1540,7 +1569,7 @@ impl HttpClient {
             #[serde(default)]
             acp_show_message_times: bool,
         }
-        let url = format!("{}/api/about", self.endpoint.base_url);
+        let url = format!("{}/api/about", self.request_prefix());
         let response = self.execute(self.http.get(&url)).await?;
         let response = check_status(response, "<about>")?;
         let about = crate::daemon::decode_json::<MessageTimesAbout>(response).await?;
@@ -1548,7 +1577,7 @@ impl HttpClient {
     }
 
     pub async fn acp_launches(&self) -> Result<crate::acp::version_probe::AcpLaunches, HttpError> {
-        let url = format!("{}/api/acp/launches", self.endpoint.base_url);
+        let url = format!("{}/api/acp/launches", self.request_prefix());
         let response = self.execute(self.http.get(&url)).await?;
         let response = check_status(response, "<acp-launches>")?;
         Ok(crate::daemon::decode_json(response).await?)
@@ -1562,7 +1591,7 @@ impl HttpClient {
             acp_notice_display: crate::session::config::NoticeDisplay,
             acp_notice_timeout_secs: u32,
         }
-        let url = format!("{}/api/about", self.endpoint.base_url);
+        let url = format!("{}/api/about", self.request_prefix());
         let response = self.execute(self.http.get(&url)).await?;
         let response = check_status(response, "<about>")?;
         let about = crate::daemon::decode_json::<NoticeAbout>(response).await?;
@@ -1576,7 +1605,7 @@ impl HttpClient {
         &self,
         body: &crate::daemon::InstallPreviewBody,
     ) -> Result<crate::plugin::install::InstallConsent, HttpError> {
-        let url = format!("{}/api/plugins/install/preview", self.endpoint.base_url);
+        let url = format!("{}/api/plugins/install/preview", self.request_prefix());
         let response = check_preview_status(
             self.execute(
                 self.http
@@ -1594,7 +1623,7 @@ impl HttpClient {
         &self,
         body: &crate::daemon::StartInstallBody,
     ) -> Result<crate::daemon::PluginJobAccepted, HttpError> {
-        let url = format!("{}/api/plugins/install", self.endpoint.base_url);
+        let url = format!("{}/api/plugins/install", self.request_prefix());
         let response = check_global_status(
             self.execute_elevated(|| self.http.post(&url).json(body))
                 .await?,
@@ -1608,7 +1637,7 @@ impl HttpClient {
     ) -> Result<crate::plugin::install::UpdatePreview, HttpError> {
         let url = format!(
             "{}/api/plugins/{}/update/preview",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(id)?,
         );
         let response = check_preview_status(
@@ -1626,7 +1655,7 @@ impl HttpClient {
     ) -> Result<crate::daemon::PluginJobAccepted, HttpError> {
         let url = format!(
             "{}/api/plugins/{}/update/apply",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(id)?,
         );
         let response = check_global_status(
@@ -1642,7 +1671,7 @@ impl HttpClient {
     ) -> Result<crate::daemon::PluginJobAccepted, HttpError> {
         let url = format!(
             "{}/api/plugins/{}/uninstall",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(id)?,
         );
         let response = check_global_status(self.execute_elevated(|| self.http.post(&url)).await?)?;
@@ -1655,7 +1684,7 @@ impl HttpClient {
     ) -> Result<crate::daemon::PluginJobResponse, HttpError> {
         let url = format!(
             "{}/api/plugins/jobs/{}",
-            self.endpoint.base_url,
+            self.request_prefix(),
             path_segment(id)?,
         );
         let response = check_global_status(self.execute(self.http.get(url)).await?)?;
@@ -1667,7 +1696,7 @@ impl HttpClient {
         &self,
         patch: Option<&serde_json::Value>,
     ) -> Result<LogFilterReply, HttpError> {
-        let url = format!("{}/api/log-level", self.endpoint.base_url);
+        let url = format!("{}/api/log-level", self.request_prefix());
         let builder = match patch {
             None => self.http.get(&url),
             Some(body) => self.http.patch(&url).json(body),
@@ -1686,7 +1715,7 @@ impl HttpClient {
     /// the token is valid, separates "host is down" (transport error)
     /// from "auth misconfigured" (401).
     pub async fn health_check(&self) -> Result<(), HttpError> {
-        let url = format!("{}/api/sessions", self.endpoint.base_url);
+        let url = format!("{}/api/sessions", self.request_prefix());
         let res = self.execute(self.http.get(&url)).await?;
         check_global_status(res).map(|_| ())
     }
@@ -1708,6 +1737,12 @@ impl HttpClient {
         let retry = request.try_clone();
         let may_retry = self.may_retry_with_login();
         let response = self.send_authenticated(request, false).await?;
+        #[cfg(test)]
+        if let Some(observer) = &self.headers_observed {
+            observer
+                .send(())
+                .expect("test response observer remains attached");
+        }
         if response.status() != StatusCode::UNAUTHORIZED || !may_retry {
             return Ok(response);
         }
@@ -1747,7 +1782,7 @@ impl HttpClient {
         if let Some(unix) = self.endpoint.unix_transport() {
             return Ok(unix.execute(request, None).await?);
         }
-        Ok(crate::daemon::transport::execute(&self.http, request).await?)
+        Ok(crate::daemon::transport::execute(&self.http, request, &self.sessions_url).await?)
     }
 
     fn credential(&self, force_session: bool) -> Credential {
@@ -1800,6 +1835,18 @@ impl HttpClient {
         }
         passphrase_session::login(&self.endpoint, &self.passphrase_session).await
     }
+}
+
+/// Preserve reqwest's text decoding and unbounded size policy while sharing the
+/// operation's original deadline, including time already spent on headers.
+async fn response_text(response: reqwest::Response) -> Result<String, HttpError> {
+    let Some(deadline) = crate::daemon::transport::text_body_deadline(&response) else {
+        return response.text().await.map_err(HttpError::from);
+    };
+    tokio::time::timeout_at(deadline, response.text())
+        .await
+        .map_err(|_| HttpError::Daemon(crate::daemon::DaemonClientError::Timeout))?
+        .map_err(HttpError::from)
 }
 
 async fn decode_replay(response: reqwest::Response) -> Result<ReplayResponse, HttpError> {
@@ -1874,7 +1921,7 @@ async fn brief_server_error(error: HttpError, res: reqwest::Response) -> HttpErr
     let HttpError::Server { status, body } = error else {
         return error;
     };
-    let text = res.text().await.unwrap_or_default();
+    let text = response_text(res).await.unwrap_or_default();
     HttpError::Server {
         status,
         body: brief_body(status, body, &text),
@@ -2049,7 +2096,7 @@ fn classify_code(
 mod tests {
     use super::*;
     use crate::daemon::Source;
-    use std::time::Duration;
+    use std::{future::Future, time::Duration};
 
     fn endpoint(base: &str, token: Option<&str>) -> DaemonEndpoint {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
@@ -2112,8 +2159,12 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = HttpClient::new(endpoint(&url, None)).unwrap();
-        let pending = tokio::spawn(async move { client.restart_acp("test").await });
-        observed.await.unwrap();
+        let mut pending = tokio::spawn(async move { client.restart_acp("test").await });
+        await_fixture_arrival(
+            async { observed.await.expect("restart request arrived") },
+            &mut pending,
+        )
+        .await;
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(60)).await;
         tokio::time::resume();
@@ -2123,6 +2174,478 @@ mod tests {
             .unwrap()
             .expect("slow restart is acknowledged");
         server.abort();
+    }
+
+    async fn await_fixture_arrival<T: std::fmt::Debug>(
+        arrival: impl Future<Output = ()>,
+        pending: &mut tokio::task::JoinHandle<T>,
+    ) {
+        tokio::select! {
+            biased;
+            () = arrival => {},
+            result = pending => panic!("client completed before the expected fixture request: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("fixture request did not arrive"),
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_switch_preparation_keeps_prefixed_routes_and_one_original_post() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+
+        for prefix in ["", "/aoe/", "/aoe//", "/proxy/api/aoe/api"] {
+            for provider in [false, true] {
+                let (arrived, observed) = tokio::sync::oneshot::channel();
+                let (release, proceed) = tokio::sync::oneshot::channel();
+                let exchange = Arc::new(Mutex::new(Some((arrived, proceed))));
+                let posts = Arc::new(AtomicUsize::new(0));
+                let (duplicate, mut duplicates) = tokio::sync::mpsc::unbounded_channel();
+                let operation = if provider {
+                    "switch-provider"
+                } else {
+                    "switch-agent"
+                };
+                let route = format!(
+                    "{}/api/sessions/test/acp/{operation}",
+                    prefix.strip_suffix('/').unwrap_or(prefix)
+                );
+                let app = Router::new().route(&route, post({
+                    let posts = posts.clone();
+                    move |headers: axum::http::HeaderMap, Json(body): Json<serde_json::Value>| {
+                        posts.fetch_add(1, Ordering::SeqCst);
+                        let exchange = exchange.lock().unwrap().take();
+                        if exchange.is_none() {
+                            duplicate.send(()).unwrap();
+                        }
+                        async move {
+                            let Some((arrived, proceed)) = exchange else {
+                                return (axum::http::StatusCode::CONFLICT, Json(serde_json::json!({})));
+                            };
+                            assert_eq!(headers["authorization"], "Bearer fixture-token");
+                            assert!(headers.contains_key(aoe_daemon_client::preparation::PREPARATION_KEY_HEADER));
+                            assert_eq!(body[if provider { "provider" } else { "target" }], if provider { "bedrock" } else { "codex" });
+                            arrived.send(()).unwrap();
+                            proceed.await.unwrap();
+                            (axum::http::StatusCode::OK, Json(if provider {
+                                serde_json::json!({"session_id":"test", "provider":"bedrock", "model_cleared":true, "status":"running"})
+                            } else {
+                                serde_json::json!({"session_id":"test", "agent":"codex", "before_seq":2, "switch_seq":3, "status":"running"})
+                            }))
+                        }
+                    }
+                }));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}{prefix}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let client = HttpClient::new(endpoint(&base, Some("fixture-token"))).unwrap();
+                let mut pending = tokio::spawn(async move {
+                    if provider {
+                        let response = client.switch_provider("test", "bedrock").await?;
+                        assert_eq!(response.provider, "bedrock");
+                        assert!(response.model_cleared);
+                    } else {
+                        let response = client.switch_agent("test", "codex", None, None).await?;
+                        assert_eq!(response.agent, "codex");
+                        assert_eq!(response.switch_seq, 3);
+                    }
+                    Ok::<_, HttpError>(())
+                });
+                await_fixture_arrival(
+                    async { observed.await.expect("switch request arrived") },
+                    &mut pending,
+                )
+                .await;
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(16)).await;
+                tokio::time::resume();
+                release.send(()).unwrap();
+                tokio::select! {
+                    biased;
+                    Some(()) = duplicates.recv() => panic!("duplicate switch POST"),
+                    result = &mut pending => result.unwrap().expect("switch preparation outlives ordinary RPC budget"),
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("released switch response did not arrive"),
+                }
+                assert!(duplicates.try_recv().is_err(), "duplicate switch POST");
+                assert_eq!(posts.load(Ordering::SeqCst), 1);
+                server.abort();
+                _ = server.await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn delegated_clients_preserve_double_slash_mount() {
+        use axum::{routing::get, Json, Router};
+
+        let _app = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
+        for single_attempt in [false, true] {
+            let (arrived, observed) = tokio::sync::oneshot::channel();
+            let arrived = std::sync::Arc::new(std::sync::Mutex::new(Some(arrived)));
+            let app = Router::new().route(
+                "/aoe//api/sessions",
+                get(move |headers: axum::http::HeaderMap| {
+                    arrived
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap()
+                        .send(headers)
+                        .unwrap();
+                    async { Json(serde_json::json!({"sessions": []})) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/aoe//", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = HttpClient::new(endpoint(&base, Some("fixture-token"))).unwrap();
+            let mut pending = tokio::spawn(async move {
+                let delegated = if single_attempt {
+                    client.single_attempt_daemon_client().await.unwrap()
+                } else {
+                    client.daemon_client().await.unwrap()
+                };
+                delegated.list_sessions(None).await
+            });
+            await_fixture_arrival(
+                async {
+                    assert_eq!(
+                        observed.await.expect("delegated request arrived")["authorization"],
+                        "Bearer fixture-token"
+                    );
+                },
+                &mut pending,
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(2), pending)
+                .await
+                .expect("delegated session response is bounded")
+                .unwrap()
+                .expect("delegated session list");
+            server.abort();
+            _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_body_consumers_keep_the_original_deadline_and_preparation_body_tail() {
+        use axum::{
+            body::{Body, Bytes},
+            routing::any,
+            Router,
+        };
+        use std::{
+            convert::Infallible,
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            },
+        };
+
+        for preparing in [false, true] {
+            for consumer in 0..3 {
+                let posts = Arc::new(AtomicUsize::new(0));
+                let path = if preparing {
+                    "/api/sessions/test/acp/switch-agent"
+                } else {
+                    "/api/fixture"
+                };
+                let app = Router::new().route(
+                    path,
+                    any({
+                        let posts = posts.clone();
+                        move |request: axum::http::Request<Body>| {
+                            posts.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                assert_eq!(
+                                    request.method(),
+                                    if preparing {
+                                        reqwest::Method::POST
+                                    } else {
+                                        reqwest::Method::GET
+                                    }
+                                );
+                                assert_eq!(
+                                    request.headers().contains_key(
+                                        aoe_daemon_client::preparation::PREPARATION_KEY_HEADER
+                                    ),
+                                    preparing
+                                );
+                                let body = Body::from_stream(futures_util::stream::pending::<
+                                    Result<Bytes, Infallible>,
+                                >());
+                                axum::http::Response::builder()
+                                    .status(502)
+                                    .body(body)
+                                    .unwrap()
+                            }
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let client = HttpClient::new(endpoint(&base, Some("fixture-token"))).unwrap();
+                let method = if preparing {
+                    reqwest::Method::POST
+                } else {
+                    reqwest::Method::GET
+                };
+                let response = client
+                    .execute(client.http.request(method, format!("{base}{path}")))
+                    .await
+                    .unwrap();
+                tokio::time::pause();
+                // The independent contract is a 15-second ordinary/body-tail
+                // budget, not whatever deadline the implementation returned.
+                tokio::time::advance(Duration::from_secs(16)).await;
+                tokio::time::timeout(Duration::from_secs(1), async move {
+                    match consumer {
+                        0 => {
+                            let error = response_text(response).await.unwrap_err();
+                            if preparing {
+                                assert!(matches!(error, HttpError::Daemon(crate::daemon::DaemonClientError::Timeout)));
+                            } else {
+                                assert!(matches!(error, HttpError::Transport));
+                            }
+                        },
+                        1 => assert!(matches!(crate::daemon::decode_json::<serde_json::Value>(response).await,
+                            Err(crate::daemon::DaemonClientError::Timeout))),
+                        2 => assert!(matches!(brief_server_error(HttpError::Server { status: StatusCode::BAD_GATEWAY, body: "fixture_code".into() }, response).await,
+                            HttpError::Server { status: StatusCode::BAD_GATEWAY, body } if body == "fixture_code")),
+                        _ => unreachable!(),
+                    }
+                }).await.expect("stalled bodies do not receive a fresh budget");
+                tokio::time::resume();
+                assert_eq!(posts.load(Ordering::SeqCst), 1);
+                server.abort();
+                _ = server.await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_body_coded_mutations_bound_success_and_error_bodies_without_retry() {
+        use axum::{
+            body::{Body, Bytes},
+            routing::post,
+            Router,
+        };
+        use std::{
+            convert::Infallible,
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            },
+        };
+
+        for preparing in [false, true] {
+            for status in [StatusCode::OK, StatusCode::BAD_GATEWAY] {
+                let posts = Arc::new(AtomicUsize::new(0));
+                let path = if preparing {
+                    "/api/sessions/test/acp/switch-agent"
+                } else {
+                    "/api/fixture"
+                };
+                let app = Router::new().route(
+                    path,
+                    post({
+                        let posts = posts.clone();
+                        move |headers: axum::http::HeaderMap| {
+                            posts.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                assert_eq!(
+                                    headers.contains_key(
+                                        aoe_daemon_client::preparation::PREPARATION_KEY_HEADER
+                                    ),
+                                    preparing
+                                );
+                                let body = Body::from_stream(futures_util::stream::pending::<
+                                    Result<Bytes, Infallible>,
+                                >());
+                                axum::http::Response::builder()
+                                    .status(status)
+                                    .body(body)
+                                    .unwrap()
+                            }
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let mut client = HttpClient::new(endpoint(&base, Some("fixture-token"))).unwrap();
+                let (observed, mut headers) = tokio::sync::mpsc::unbounded_channel();
+                client.headers_observed = Some(observed);
+                let mut pending = tokio::spawn(async move {
+                    client
+                        .mutate_coded_within(
+                            reqwest::Method::POST,
+                            path,
+                            None,
+                            Duration::from_secs(15),
+                        )
+                        .await
+                });
+                // This notification comes from the actual client after the
+                // transport has installed its response-body deadline.
+                await_fixture_arrival(
+                    async {
+                        assert_eq!(headers.recv().await, Some(()));
+                    },
+                    &mut pending,
+                )
+                .await;
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(16)).await;
+                let result = tokio::time::timeout(Duration::from_secs(1), &mut pending)
+                    .await
+                    .expect("actual coded mutation body honors the independent 15-second budget")
+                    .unwrap();
+                tokio::time::resume();
+                if status.is_success() {
+                    if preparing {
+                        assert!(matches!(
+                            result,
+                            Err(CodedError::Http(HttpError::Daemon(
+                                crate::daemon::DaemonClientError::Timeout
+                            )))
+                        ));
+                    } else {
+                        assert!(matches!(
+                            result,
+                            Err(CodedError::Http(HttpError::Transport))
+                        ));
+                    }
+                } else {
+                    assert!(
+                        matches!(result, Err(CodedError::Api { status: StatusCode::BAD_GATEWAY, code: None, text }) if text.is_empty())
+                    );
+                }
+                assert_eq!(posts.load(Ordering::SeqCst), 1);
+                server.abort();
+                _ = server.await;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_text_body_unix_keeps_transport_timeout_errors() {
+        for preparing in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("api.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                serve_stalled_replay(stream, "{").await;
+            });
+            let client = HttpClient::new(crate::daemon::local_unix_endpoint(path, None)).unwrap();
+            let route = if preparing {
+                "/api/sessions/test/acp/switch-agent"
+            } else {
+                "/api/fixture"
+            };
+            let method = if preparing {
+                reqwest::Method::POST
+            } else {
+                reqwest::Method::GET
+            };
+            let response = client
+                .execute(
+                    client
+                        .http
+                        .request(method, format!("{}{route}", client.endpoint.base_url)),
+                )
+                .await
+                .unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(16)).await;
+            let result = tokio::time::timeout(Duration::from_secs(1), response_text(response))
+                .await
+                .expect("Unix body stream enforces its existing deadline");
+            assert!(matches!(result, Err(HttpError::Transport)));
+            tokio::time::resume();
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_text_body_preserves_an_explicit_longer_ordinary_timeout() {
+        use axum::{
+            body::{Body, Bytes},
+            routing::post,
+            Router,
+        };
+        use std::{
+            convert::Infallible,
+            sync::{Arc, Mutex},
+        };
+
+        let (release, proceed) = tokio::sync::oneshot::channel();
+        let proceed = Arc::new(Mutex::new(Some(proceed)));
+        let app = Router::new().route(
+            "/api/fixture",
+            post(move || {
+                let proceed = proceed.lock().unwrap().take().expect("one POST");
+                async move {
+                    Body::from_stream(futures_util::stream::once(async move {
+                        proceed.await.unwrap();
+                        Ok::<_, Infallible>(Bytes::from_static(b"{\"completed\":true}"))
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&base, Some("fixture-token"))).unwrap();
+        let response = client
+            .execute(
+                client
+                    .http
+                    .post(format!("{base}/api/fixture"))
+                    .timeout(Duration::from_secs(60)),
+            )
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        tokio::time::resume();
+        release.send(()).unwrap();
+        assert_eq!(
+            response_text(response).await.unwrap(),
+            r#"{"completed":true}"#
+        );
+        server.abort();
+        _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn acp_text_body_keeps_reqwest_lossy_decoding_without_a_new_cap() {
+        let bytes = vec![b'a', 0xff, b'b'];
+        let response = || -> reqwest::Response {
+            axum::http::Response::builder()
+                .header("content-type", "text/plain; charset=windows-1252")
+                .body(bytes.clone())
+                .unwrap()
+                .into()
+        };
+        let expected = response().text().await.unwrap();
+        assert_eq!(response_text(response()).await.unwrap(), expected);
+        // Unlike the shared bounded JSON/text decoders, ACP's existing raw
+        // text consumers impose no 16 MiB success-body cap.
+        let bytes = vec![b'x'; 16 * 1024 * 1024 + 1];
+        let response: reqwest::Response = axum::http::Response::new(bytes).into();
+        let text = response_text(response).await.unwrap();
+        assert_eq!(text.len(), 16 * 1024 * 1024 + 1);
     }
 
     /// A named cancel goes to its own route, never the unconditional one, so a

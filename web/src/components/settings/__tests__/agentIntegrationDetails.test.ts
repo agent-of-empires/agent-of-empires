@@ -161,6 +161,19 @@ describe("agentIntegrationDetails", () => {
     ]);
   });
 
+  it("discloses the sandbox image build", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        sandbox_layers: [{ run: [["sh", "-c", "get | sh"]], env: { PATH: "/opt/bin:${PATH}" } }],
+      }),
+    ).toEqual([
+      "native replies: no",
+      'sandbox image build environment: PATH="/opt/bin:${PATH}"',
+      "sandbox image build runs: sh -c 'get | sh'",
+    ]);
+  });
+
   it("discloses declared pane rules", () => {
     expect(
       agentIntegrationDetails({

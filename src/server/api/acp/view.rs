@@ -475,6 +475,7 @@ fn spawn_enabled_worker(
     let session_id = expected.id.clone();
     let work = state.runtime.work.clone();
     work.spawn("server.acp_enable", async move {
+        let image_build = crate::session::hold_sandbox_image_build(&session_id);
         let exclusion = tokio::select! {
             biased;
             _ = reservation.cancellation().cancelled() => return,
@@ -520,7 +521,10 @@ fn spawn_enabled_worker(
                 return;
             }
         };
-        if let Err(e) = supervisor.spawn_inner(request, reservation).await {
+        if let Err(e) = supervisor
+            .spawn_inner(request, reservation.holding(image_build))
+            .await
+        {
             let message = structured_spawn_error_message(&e, &agent_name);
             tracing::warn!(target: "acp.switch", session = %session_id, "spawn after enable: {message}");
             publish_startup_error_with_cause_if_current(&state, &session_id,
@@ -1296,24 +1300,25 @@ async fn load_handoff_row(
     let load_state = state.clone();
     let load_profile = profile.to_owned();
     let load_id = id.to_owned();
-    let (native, mut row) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let mut native = NativeHandoffStore::open(load_state, &load_profile, None)?;
-        let mut row = native
-            .load()?
-            .into_iter()
-            .find(|row| row.id == load_id)
-            .ok_or(crate::session::SessionGone)?;
-        row.source_profile = load_profile;
-        if row
-            .terminal_handoff
-            .as_ref()
-            .is_some_and(|intent| intent.stage != HandoffStage::RetirementPending)
-        {
-            native.set_status_id(load_id);
-        }
-        Ok((native, row))
-    })
-    .await??;
+    let (native, mut row) =
+        crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut native = NativeHandoffStore::open(load_state, &load_profile, None)?;
+            let mut row = native
+                .load()?
+                .into_iter()
+                .find(|row| row.id == load_id)
+                .ok_or(crate::session::SessionGone)?;
+            row.source_profile = load_profile;
+            if row
+                .terminal_handoff
+                .as_ref()
+                .is_some_and(|intent| intent.stage != HandoffStage::RetirementPending)
+            {
+                native.set_status_id(load_id);
+            }
+            Ok((native, row))
+        })
+        .await??;
     if let Some(prior) = find_instance(state, id).await.filter(|prior| {
         prior.source_profile == profile && prior.lifecycle_generation <= row.lifecycle_generation
     }) {
@@ -1945,12 +1950,9 @@ pub async fn acp_disable(
         Err(response) => return response,
     };
     let work = state.runtime.work.clone();
-    match work
-        .run("server.acp_disable", async move {
-            terminal_handoff_request(state, id, request).await
-        })
-        .await
-    {
+    let handoff =
+        crate::server::preparation::scope_current(terminal_handoff_request(state, id, request));
+    match work.run("server.acp_disable", Box::pin(handoff)).await {
         Ok(response) => response,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -1966,6 +1968,7 @@ async fn terminal_handoff_request(
         expected,
         preserve_native_history,
     } = request;
+    let _image_build = crate::session::hold_sandbox_image_build(&id);
     let preserve_native_history =
         conversation == Some(TerminalConversation::Fresh) && preserve_native_history;
     if let Some(response) = read_only_block(&state) {
@@ -2139,7 +2142,7 @@ async fn terminal_handoff_request(
                     let attested = match attesting {
                         Some(mut launching) => {
                             launching.sandbox_info = info;
-                            tokio::task::spawn_blocking(move || {
+                            crate::server::preparation::spawn_blocking(move || {
                                 launching.terminal_resume_attested()
                             })
                             .await
@@ -2527,7 +2530,7 @@ fn drive_terminal_handoff(
                     let launch_state = state.clone();
                     let launch_id = id.clone();
                     let launch_driver = driver.clone();
-                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    crate::server::preparation::spawn_blocking(move || -> anyhow::Result<()> {
                         let mut held =
                             TerminalHandoff::new(native, launch_id.clone(), launch_driver);
                         // End an owed switch for a conflicting selector only when no live pane
@@ -2864,7 +2867,14 @@ fn discard_superseded_handoff_in(
             .ok_or(crate::session::SessionGone)?;
         anyhow::ensure!(
             row.lifecycle_generation == current.lifecycle_generation
-                && row.lifecycle_reservation == current.lifecycle_reservation
+                && row
+                    .lifecycle_reservation
+                    .as_ref()
+                    .map(|lease| (lease.op, lease.generation))
+                    == current
+                        .lifecycle_reservation
+                        .as_ref()
+                        .map(|lease| (lease.op, lease.generation))
                 && row.terminal_handoff.as_ref().is_some_and(|pending| {
                     pending.id == intent_id && pending.generation == intent.generation
                 }),
@@ -2993,6 +3003,7 @@ pub(crate) async fn recover_pending_terminal_handoffs(
         let log_driver = driver.clone();
         let result = work
             .run("server.terminal_handoff_recovery", async move {
+                let _image_build = crate::session::hold_sandbox_image_build(&id);
                 drive_terminal_handoff(
                     recovery_state,
                     HandoffTarget {
@@ -6156,6 +6167,31 @@ mod tests {
     #[serial_test::serial]
     async fn a_sandbox_that_cannot_start_refuses_the_switch_and_keeps_structured_view(
     ) -> anyhow::Result<()> {
+        assert_disable_sandbox_preparation(false).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disable_sandbox_preparation_advances_after_request_drop() -> anyhow::Result<()> {
+        assert_disable_sandbox_preparation(true).await
+    }
+
+    #[cfg(unix)]
+    async fn assert_disable_sandbox_preparation(detach: bool) -> anyhow::Result<()> {
+        use aoe_daemon_client::preparation::{PreparationProgress, PREPARATION_KEY_HEADER};
+        use axum::{body::Body, extract::MatchedPath, http::Request};
+        use futures_util::FutureExt as _;
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+        use tower::ServiceExt as _;
+
+        const TOKEN: &str = "disable-preparation-test";
+        const BOUND: Duration = Duration::from_secs(10);
+        const ORDINARY: Duration = Duration::from_secs(2);
+
         let home = crate::session::test_support::isolate_app_dir();
         let (_runtime, calls) =
             crate::session::test_support::failing_container_runtime(home.path());
@@ -6170,23 +6206,176 @@ mod tests {
         crate::session::test_support::write_fake_shared_credential(
             &home.path().join(".claude/sandbox-v2/.credentials.json"),
         );
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let state =
-            crate::server::test_support::build_native_test_app_state(vec![row.clone()]).await;
+        let state = crate::server::test_support::build_test_app_state_impl(
+            vec![row.clone()],
+            vec!["localhost".into(), "127.0.0.1".into()],
+            Vec::new(),
+            Some(TOKEN.into()),
+            false,
+            |state| state.auth_mode = "token",
+            |supervisor| supervisor,
+        );
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+        let posts = Arc::new(AtomicUsize::new(0));
+        let count = posts.clone();
+        let app = crate::server::test_support::build_router_for_test(state.clone()).layer(
+            axum::middleware::from_fn(
+                move |request: Request<Body>, next: axum::middleware::Next| {
+                    let posts = count.clone();
+                    async move {
+                        if request.uri().path().ends_with("/acp/disable") {
+                            assert_eq!(request.method(), axum::http::Method::POST);
+                            assert_eq!(
+                                request.extensions().get::<MatchedPath>().unwrap().as_str(),
+                                "/api/sessions/{id}/acp/disable"
+                            );
+                            posts.fetch_add(1, Ordering::SeqCst);
+                        }
+                        next.run(request).await
+                    }
+                },
+            ),
+        );
+        let operation = format!("/api/sessions/{}/acp/disable", row.id);
+        let key = uuid::Uuid::new_v4().to_string();
+        let lookup = || async {
+            let get = Request::builder()
+                .uri(format!("/api/preparations/{key}"))
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap();
+            tokio::time::timeout(BOUND, app.clone().oneshot(get))
+                .await
+                .expect("progress lookup must not wait for sandbox preparation")
+                .unwrap()
+        };
+        let progress = || async {
+            let response = lookup().await;
+            assert_eq!(response.status(), StatusCode::OK, "disable owns progress");
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            serde_json::from_slice::<PreparationProgress>(&bytes).unwrap()
+        };
 
-        let response = acp_disable(
-            State(state.clone()),
-            Path(row.id.clone()),
-            axum::body::Bytes::new(),
-        )
-        .await
-        .into_response();
-        let (status, body) = response_json(response).await?;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"], "sandbox_start_failed", "{body}");
+        let mut server = tokio::task::JoinSet::new();
+        let (gate, preparing) = crate::server::acp_events::retry_test_gate::BlockingGate::arm(
+            &format!("{}#terminal-preflight", row.id),
+        );
+        let mut request = if detach {
+            // Cancel the actual router waiter, not a TCP connection that might be retained.
+            let pending = app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&operation)
+                    .header("host", "localhost")
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .header(PREPARATION_KEY_HEADER, &key)
+                    .body(Body::empty())?,
+            );
+            tokio::spawn(async move { Ok::<_, anyhow::Error>(pending.await?) })
+        } else {
+            // Exercise the shared native transport with a scaled ordinary deadline
+            // against the real router and actual sandbox preparation path.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let base = format!("http://{}", listener.local_addr()?);
+            let app = app.clone();
+            server.spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+            let sessions_url = aoe_daemon_client::sessions_url(&base)?;
+            let http = aoe_daemon_client::native_http_client(&sessions_url, true)?;
+            let pending = http
+                .post(format!("{base}{operation}"))
+                .bearer_auth(TOKEN)
+                .header(PREPARATION_KEY_HEADER, &key)
+                .timeout(ORDINARY)
+                .build()?;
+            tokio::spawn(async move {
+                let response =
+                    aoe_daemon_client::transport::execute(&http, pending, &sessions_url).await?;
+                let mut reply = axum::http::Response::builder().status(response.status());
+                if let Some(code) = response.headers().get(crate::daemon::ERROR_CODE_HEADER) {
+                    reply = reply.header(crate::daemon::ERROR_CODE_HEADER, code);
+                }
+                Ok(reply.body(Body::from(response.bytes().await?))?)
+            })
+        };
+        let checked = std::panic::AssertUnwindSafe(async {
+            tokio::time::timeout(BOUND, async {
+                tokio::select! {
+                    entered = preparing => entered.expect("real blocking sandbox preflight"),
+                    result = &mut request => panic!("disable answered before preflight: {result:?}"),
+                }
+            })
+            .await
+            .expect("disable enters actual sandbox preflight");
+            let calls_before = std::fs::read_to_string(&calls).unwrap_or_default();
+            let before = progress().await;
+            assert_eq!(before.epoch, state.runtime.epoch());
+            assert_eq!(before.profile.as_str(), state.served_profile().as_str());
+            assert_eq!(before.operation, operation);
+            if detach {
+                request.abort();
+                assert!((&mut request).await.unwrap_err().is_cancelled());
+                assert_eq!(
+                    lookup().await.status(),
+                    StatusCode::OK,
+                    "disable owns progress after request drop"
+                );
+            }
+            let heartbeat = crate::server::preparation::test_observe_heartbeat(&key);
+            tokio::time::pause();
+            tokio::time::advance(aoe_daemon_client::deadlines::SANDBOX_PREPARATION_WINDOW / 3)
+                .await;
+            tokio::time::resume();
+            tokio::time::timeout(BOUND, heartbeat.wait())
+                .await
+                .expect("disable still publishes progress while preflight is blocked");
+            let after = progress().await;
+            assert_eq!(after.epoch, before.epoch);
+            assert_eq!(after.profile, before.profile);
+            assert_eq!(after.operation, before.operation);
+            assert!(after.revision > before.revision);
+            if !detach {
+                assert!(
+                    !request.is_finished(),
+                    "the original POST outlives its ordinary deadline"
+                );
+            }
+            calls_before
+        })
+        .catch_unwind()
+        .await;
+        // Release and drain even when a red control fails inside the gate.
+        gate.release();
+        let drained = tokio::time::timeout(BOUND, state.runtime.work.drain()).await;
+        let calls_before = checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        drained.expect("the original disable completes after preflight is released");
+        if !detach {
+            let response = tokio::time::timeout(BOUND, &mut request).await???;
+            let (status, body) = response_json(response).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"], "sandbox_start_failed", "{body}");
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "never resend disable");
+        assert_eq!(lookup().await.status(), StatusCode::NOT_FOUND);
+        let calls_after = std::fs::read_to_string(&calls)?;
+        let container = crate::containers::DockerContainer::generate_name(&row.id);
+        let inspect = format!("container inspect {container}");
+        let logs = format!("logs {container}");
+        let during_preflight = calls_after.strip_prefix(calls_before.as_str()).unwrap();
         assert!(
-            !std::fs::read_to_string(&calls)?.is_empty(),
-            "the runtime was asked to start the container"
+            during_preflight
+                .lines()
+                .any(|call| call == inspect || call == logs),
+            "preflight must probe this session's sandbox through the runtime: {during_preflight}"
         );
         let stored = crate::session::Storage::open_unwatched("default")?
             .load()?
@@ -6194,6 +6383,8 @@ mod tests {
             .find(|r| r.id == row.id)
             .unwrap();
         assert_eq!(stored.runtime, View::Structured);
+        assert_eq!(stored.lifecycle_generation, row.lifecycle_generation);
+        assert!(stored.lifecycle_reservation.is_none());
         assert!(stored.terminal_handoff.is_none());
         Ok(())
     }

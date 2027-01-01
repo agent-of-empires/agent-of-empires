@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { restartSession } from "../lib/api";
+import { reportRestartFailed } from "../lib/toastBus";
 import type { ShellOwner } from "../lib/pairedShells";
 import { BUTTON_SECONDARY } from "../lib/surfaces";
 import { RecoveryActionRow, RecoveryScreen, type RecoveryAction } from "./acp/RecoveryActionRow";
@@ -37,7 +38,11 @@ export function SessionErrorPanel({ session, readOnly }: Props) {
   const onRestart = async () => {
     setRestart({ state: "restarting" });
     const result = await restartSession(session.id);
-    if (!mounted.current) return;
+    // The image build replaces this panel, so a later refusal goes to a toast.
+    if (!mounted.current) {
+      if (!result.ok) reportRestartFailed(session.title.trim() || "the Session", result.message);
+      return;
+    }
     // A started Session leaves Error, which replaces this panel with the terminal.
     setRestart(
       result.ok ? { state: "idle" } : { state: "failed", message: result.message ?? "The Daemon didn't answer." },

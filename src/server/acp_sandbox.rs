@@ -229,30 +229,40 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
     launch_agent: Option<String>,
     request_env: Vec<(String, String)>,
 ) -> Result<(Option<crate::session::SandboxInfo>, LaunchExclusion)> {
-    ensure_container_holding_exclusion(store, instance, exclusion, launch_agent, request_env)
-        .await
-        .map_err(|(error, _)| error)
+    ensure_container_holding_exclusion(
+        store,
+        instance,
+        exclusion,
+        launch_agent,
+        request_env,
+        CancellationToken::new(),
+    )
+    .await
+    .map_err(|(error, _)| error)
 }
 
 /// [`ensure_container_for_session_with_request_env`], whose failure keeps the exclusion so the
 /// caller can publish it before another launch starts. `None` when the task panicked.
+/// `cancel` stops the image pull or layer build.
 pub(crate) async fn ensure_container_holding_exclusion(
     store: Arc<NativeSessionStore>,
     mut instance: Instance,
     mut exclusion: LaunchExclusion,
     launch_agent: Option<String>,
     request_env: Vec<(String, String)>,
+    cancel: CancellationToken,
 ) -> std::result::Result<
     (Option<crate::session::SandboxInfo>, LaunchExclusion),
     (anyhow::Error, Option<LaunchExclusion>),
 > {
-    let ensured = tokio::task::spawn_blocking(move || {
+    let ensured = crate::server::preparation::spawn_blocking(move || {
         let ensured = ensure_container_blocking(
             &store,
             &mut instance,
             &mut exclusion,
             launch_agent.as_deref(),
             &request_env,
+            &cancel,
         );
         (ensured, exclusion)
     })
@@ -271,10 +281,18 @@ fn ensure_container_blocking(
     exclusion: &mut LaunchExclusion,
     launch_agent: Option<&str>,
     request_env: &[(String, String)],
+    cancel: &CancellationToken,
 ) -> Result<Option<crate::session::SandboxInfo>> {
     validate_launch(&**store, instance)?;
     if !instance.is_sandboxed() {
         return Ok(None);
+    }
+    #[cfg(test)]
+    if instance.terminal_destination_preflight {
+        crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+            "{}#terminal-preflight",
+            instance.id
+        ));
     }
     instance.ensure_sandbox_launchable_for(
         &**store,
@@ -291,12 +309,7 @@ fn ensure_container_blocking(
         crate::containers::DockerContainer::from_session_id(id).discard()
     })?;
     let (container, created) = instance
-        .ensure_container_with_hook_in(
-            &**store,
-            &tokio_util::sync::CancellationToken::new(),
-            None,
-            exclusion.before_start_hook(store),
-        )
+        .ensure_container_with_hook_in(&**store, cancel, None, exclusion.before_start_hook(store))
         .context("ensuring sandbox container")?;
     publish_built_sandbox(store, instance, &container, created)?;
     Ok(instance.sandbox_info.clone())
@@ -471,7 +484,23 @@ find_resource() {
 }
 case "$1" in
     --version|info) exit 0 ;;
-    image) [ "$2" = inspect ]; exit 0 ;;
+    image)
+        [ "$2" = inspect ]
+        case "$3" in
+            --format) echo sha256:0123456789abcdef ;;
+            *) echo '[{"Config":{}}]' ;;
+        esac
+        for target do :; done
+        case "$target" in
+            aoe-sandbox:*)
+                [ -e "$root/layers-built" ] || {
+                    echo "Error: No such image: $target" >&2
+                    exit 1
+                } ;;
+        esac
+        exit 0 ;;
+    tag|rmi) exit 0 ;;
+    build) exit 1 ;;
     volume) [ "$2" = ls ]; exit 0 ;;
     exec) exit 1 ;;
     run)
@@ -660,6 +689,43 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn refused_construction(
+        store: Arc<NativeSessionStore>,
+        mut instance: Instance,
+    ) -> String {
+        tokio::task::spawn_blocking(move || {
+            instance
+                .ensure_container_with_hook_in(
+                    &*store,
+                    &tokio_util::sync::CancellationToken::new(),
+                    None,
+                    Instance::mint_before_start_env,
+                )
+                .err()
+                .map(|error| format!("{error:#}"))
+        })
+        .await
+        .unwrap()
+        .expect("the start is refused")
+    }
+
+    #[cfg(unix)]
+    fn refused_start(
+        store: &dyn crate::session::SessionStore,
+        instance: &mut Instance,
+    ) -> anyhow::Error {
+        instance
+            .ensure_container_with_hook_in(
+                store,
+                &tokio_util::sync::CancellationToken::new(),
+                None,
+                Instance::mint_before_start_env,
+            )
+            .err()
+            .expect("the start is refused")
+    }
+
+    #[cfg(unix)]
     fn seed_running_resource(root: &std::path::Path, id: &str, name: &str) {
         let resource = root.join("resources").join(id);
         std::fs::create_dir(&resource).unwrap();
@@ -675,6 +741,125 @@ mod tests {
         ] {
             std::fs::write(resource.join(field), value).unwrap();
         }
+    }
+
+    /// The launch reloads its row once the container is up, so only the stored row counts.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_failed_layer_build_is_stored_until_a_later_create_succeeds() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        crate::session::test_support::install_agent_plugin(
+            "acme.helper",
+            "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"0.1.0\"\napi_version = 76\n\
+             [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
+             [[agent_integrations.sandbox_layers]]\nrun = [[\"install-helper\"]]\n",
+        );
+        let (runtime, _path) = construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut instance = construction_instance(&project);
+        instance.tool = "helper".into();
+        let _hooks = ConstructionHookCleanup(instance.id.clone());
+        let (_failed_state, store) = native(&instance).await;
+        let stored = || {
+            crate::server::test_support::load_instances_from_disk_for_test("default")
+                .remove(0)
+                .sandbox_image_error
+        };
+
+        // A container whose fallback could not be recorded would be reused without a warning.
+        let failing = crate::server::test_support::fail_session_writes_for_test("default");
+        let refused = refused_construction(store.clone(), instance.clone()).await;
+        assert!(refused.contains("could not record"), "{refused}");
+        assert_eq!(
+            std::fs::read_dir(runtime.path().join("resources"))
+                .unwrap()
+                .count(),
+            0
+        );
+        drop(failing);
+        let (_state, store) = native(&instance).await;
+
+        let (instance, _container, _) = construct_for_test(store.clone(), instance).await;
+        assert_eq!(
+            stored(),
+            Some(aoe_daemon_client::SandboxImageError::BuildFailed)
+        );
+        assert_eq!(
+            instance.sandbox_info.as_ref().unwrap().image,
+            "alpine:latest"
+        );
+
+        // A replacement that cannot remove the fallback container keeps its warning.
+        std::fs::write(runtime.path().join("layers-built"), "").unwrap();
+        let old = runtime.path().join("resources/built-original");
+        std::fs::write(old.join("agent"), "other").unwrap();
+        let deny_remove = runtime.path().join("deny-remove");
+        std::fs::write(&deny_remove, "").unwrap();
+        let refused = refused_construction(store.clone(), instance.clone()).await;
+        assert!(refused.contains("removal refused"), "{refused}");
+        assert!(old.exists());
+        assert_eq!(
+            stored(),
+            Some(aoe_daemon_client::SandboxImageError::BuildFailed)
+        );
+        std::fs::remove_file(deny_remove).unwrap();
+
+        std::fs::remove_dir_all(&old).unwrap();
+        let (instance, _container, _) = construct_for_test(store.clone(), instance).await;
+        assert_eq!(stored(), None);
+
+        // The same refusal keeps the container that was about to be replaced.
+        std::fs::remove_file(runtime.path().join("layers-built")).unwrap();
+        std::fs::write(old.join("agent"), "other").unwrap();
+        let failing = crate::server::test_support::fail_session_writes_for_test("default");
+        let refused = refused_construction(store, instance.clone()).await;
+        assert!(refused.contains("could not record"), "{refused}");
+        assert!(old.exists(), "the old container was removed");
+        drop(failing);
+
+        // A write can land and still fail, on the directory sync that follows it.
+        let (_state, store) = native(&instance).await;
+        let mut unsynced = instance.clone();
+        let profile_dir = crate::session::get_profile_dir("default").unwrap();
+        let refused = tokio::task::spawn_blocking(move || {
+            // Compared as the store opened it: resolving `/tmp` on macOS would never match.
+            crate::session::anchored_fs::FAIL_SYNC_ONCE.set(Some(profile_dir));
+            refused_start(&*store, &mut unsynced)
+        })
+        .await
+        .unwrap();
+        assert!(
+            format!("{refused:#}").contains("injected anchored directory sync"),
+            "{refused:#}"
+        );
+        assert!(old.exists(), "the old container was removed");
+        assert_eq!(stored(), None);
+
+        // A write that applies and is not adopted leaves the store refusing the undo.
+        let (state, store) = native(&instance).await;
+        let refused = tokio::task::spawn_blocking(move || {
+            crate::server::session_store::before_next_adoption_for_test(move || {
+                state.canonical_metadata.blocking_write().profiles.clear();
+            });
+            let mut instance = instance;
+            refused_start(&*store, &mut instance)
+        })
+        .await
+        .unwrap();
+        assert!(
+            refused.is::<crate::session::SessionCommitApplied>(),
+            "{refused:#}"
+        );
+        assert!(old.exists(), "the old container was removed");
+        assert_eq!(stored(), None);
     }
 
     #[cfg(unix)]

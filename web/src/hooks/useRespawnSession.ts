@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { EstablishmentRecovery } from "../lib/acpTypes";
+import { preparationFetch as fetch } from "../lib/preparationFetch";
 
 export type RespawnState = "idle" | "retrying" | "ok" | "failed";
 

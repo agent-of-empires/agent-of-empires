@@ -103,8 +103,13 @@ pub use instance::DestinationContainerDeferred;
 pub use instance::FirstTurnHandoff;
 pub use instance::LastError;
 pub use instance::MintedLaunch;
+pub use instance::SandboxLaunchRenewal;
 pub use instance::ScheduledPrompt;
 pub use instance::UnwrittenPin;
+pub use instance::{
+    begin_sandbox_image_build, hold_sandbox_image_build, sessions_building_sandbox_image,
+    SandboxImageBuildHold,
+};
 pub use instance::{
     compose_initial_prompt, initial_prompt_title_text, sandbox_login_command, AuxiliaryObservation,
     AuxiliaryTarget, ConversationBinding, ConversationProvenance, DetectionState,
@@ -238,7 +243,8 @@ pub use storage::{
 };
 pub use storage::{
     load_recent_projects, load_workspace_ordering, recent_project_entry_for, record_recent_project,
-    update_workspace_ordering, RecentProjectEntry, Storage, WorkspaceOrdering,
+    update_workspace_ordering, RecentProjectEntry, Storage, StorageBindingIdentity,
+    WorkspaceOrdering,
 };
 
 use anyhow::{Context, Result};

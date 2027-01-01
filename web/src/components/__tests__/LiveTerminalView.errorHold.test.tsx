@@ -62,6 +62,12 @@ const errored = (over: Partial<SessionResponse> = {}) =>
   makeSession({ id: "e1", title: "Groceries", status: "Error", last_error: "resume failed\nsecond line", ...over });
 
 describe("LiveTerminalView holds an Error Session instead of starting it (#5055)", () => {
+  it("offers no Restart while the sandbox image is building", () => {
+    render(<LiveTerminalView readOnly={false} session={errored({ sandbox_image_building: true })} />);
+    expect(screen.getByText("Building the sandbox image")).toBeTruthy();
+    expect(screen.queryByTestId("session-error-restart")).toBeNull();
+  });
+
   it.each<[string, SessionResponse, boolean, boolean]>([
     ["an Error Session shows the panel and isn't ensured", errored(), false, true],
     ["a read-only Error Session shows the panel and isn't observed", errored(), true, true],

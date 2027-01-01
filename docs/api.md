@@ -1121,6 +1121,37 @@ installs it: `aoe acp doctor --fix --adapter @aoe:<adapter>` for a pinned adapte
 a plugin's adapter installs is decided when the Session starts or by `doctor --fix`;
 see [Structured view troubleshooting](structured-view/troubleshooting.md).
 
+## Preparation liveness
+
+Clients may send `AoE-Preparation-Key: <unique-key>` on a creation, launch, restart,
+ACP agent/provider switch, Structured-to-Terminal switch, terminal/tool preparation,
+sandbox login, or suggestion start request. The key does not make an action
+idempotent. Keep the original request pending and do not resend it for progress.
+Creation's `idempotency_key` remains a separate contract.
+
+`GET /api/preparations/{key}` is an authenticated, non-cached lookup scoped to the
+same caller, served profile and Daemon epoch. While that request owns active work,
+it returns `epoch`, `profile`, `operation` (the Daemon-relative request path,
+without a configured HTTP URL prefix) and an advancing `revision`. A missing,
+finished or superseded operation returns 404.
+It exposes neither hook output nor login credentials. Keys and progress are
+memory-only and disappear when the Daemon restarts.
+
+Native and dashboard preparation clients use a 30-minute **quiet window**, not a
+maximum runtime. Only a matching operation's advancing revision renews that wait;
+a healthy Daemon, an unchanged revision or another request's progress does not.
+A lost reply remains an unknown outcome, not permission to repeat the action.
+Clients without a preparation key retain their own request timeout policy,
+including response-body reads after headers arrive.
+
+Host preparation can report progress while its Launch is still current, without
+renewing its reservation or granting authority to commit a result. Stop or a
+superseding Launch invalidates the old progress. For an accepted unconditional
+Stop, AoE requests cancellation of that exact Launch's pending image work before
+waiting for its locks. This does not confirm a completed Stop: if the Stop later
+fails, preparation may already have been canceled. Check the reply and the current
+Session state before acting again. Conditional Stop refusals do not cancel work.
+
 ## POST /api/sessions
 
 Create a session. The web dashboard uses this endpoint for the new-session
@@ -1188,8 +1219,9 @@ A `--tool` or `--cmd` naming an agent whose dev plugin `--remote` holds is
 refused with `400 agent_unavailable` and that cause.
 A terminal creation with `cli` runs creation hooks and finishes **Stopped**, without
 launching the agent. Launch is a separate epoch-checked request. The CLI client
-allows up to 30 minutes for creation and launch, including host hooks. Requests without
-`cli` keep the existing lifecycle. `GET /api/runtime` advertises `cli_creation: true`;
+waits while its creation or launch reports liveness, giving up after a 30-minute
+quiet window. Repository `on_create` and `on_launch` hooks have no time limit.
+Requests without `cli` keep the existing lifecycle. `GET /api/runtime` advertises `cli_creation: true`;
 clients must require it before sending CLI intent to avoid an older Daemon ignoring it.
 `cli_no_sandbox: true` means the Daemon honours `cli.no_sandbox`.
 Concurrent CLI requests with the same title and working directory cannot create duplicates.
@@ -1230,6 +1262,9 @@ banner does.
 Only the local owner sees the runtime's output in its message; a replay
 of the cached failure does not include it. CityHall creations ignore the field.
 
+While a create waits for [plugin image layers](plugin-api.md#sandbox-image-layers-api-76)
+to build, the create-progress `stage` is `building_image`.
+
 With CLI intent, `extra_args` uses shell-style word grouping and each decoded
 argument is quoted for literal delivery. Only the authenticated owner on the
 Daemon's Unix socket may use shell metacharacters in decoded arguments or
@@ -1259,6 +1294,15 @@ one to skip. The `trust_hooks` decision and the other hook types still apply.
 A failed creation is cached under its key, so resend with a new
 `idempotency_key` to retry or to skip. Plugin and CityHall creations ignore
 `skip_on_create`.
+
+A sandboxed session whose [plugin image layers](plugin-api.md#sandbox-image-layers-api-76)
+could not be built runs on its base image, and its row carries
+`sandbox_image_error`: `build_failed`, `build_timed_out`, `unsupported_runtime`
+(Apple Container) or `base_image_onbuild` (the base image declares `ONBUILD` steps,
+so a retry fails until the image changes). The next container that is created with
+the layers clears it. A Session's row has `sandbox_image_building: true` from the start
+of that build until its launch ends, or until its Structured view Worker is reserved;
+the field is absent otherwise.
 
 `POST /api/sessions/creation-trust` reviews `{path, profile?, scratch?}` without
 granting trust or provisioning a session. It returns merged and repository-only

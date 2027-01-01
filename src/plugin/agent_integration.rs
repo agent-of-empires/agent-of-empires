@@ -1091,6 +1091,7 @@ fn claims_host_terminal(plugin_id: &str, entry: &AgentIntegrationContribution) -
         && entry.acp.is_none()
         && entry.extension.is_none()
         && entry.sandbox_mounts.is_empty()
+        && entry.sandbox_layers.is_empty()
         && entry.store.is_none()
 }
 
@@ -1299,6 +1300,25 @@ impl<'a> TakeoverPolicy<'a> {
 #[cfg(any(test, debug_assertions))]
 pub(crate) fn fixture_takeover_policy(manifest: &aoe_plugin_api::PluginManifest) -> Option<String> {
     TakeoverPolicy::for_manifest(manifest).digest()
+}
+
+/// What a declared layer does to the sandbox image, escaped for a terminal.
+pub fn sandbox_layer_lines(
+    layer: &aoe_plugin_api::agent_integration::AgentSandboxLayer,
+) -> Vec<String> {
+    let env: Vec<_> = layer
+        .env
+        .iter()
+        .map(|(key, value)| format!("{}={}", display_command(key), quoted(value)))
+        .collect();
+    let env =
+        (!env.is_empty()).then(|| format!("  sandbox image build environment: {}", env.join(", ")));
+    env.into_iter()
+        .chain(layer.run.iter().map(|argv| {
+            let argv: Vec<_> = argv.iter().map(|arg| display_arg(arg)).collect();
+            format!("  sandbox image build runs: {}", argv.join(" "))
+        }))
+        .collect()
 }
 
 /// Whether a launch applies `integration`'s `sandbox_mounts`, which is what
@@ -1926,6 +1946,12 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             display_command(&integration.tool)
         ));
     }
+    lines.extend(
+        integration
+            .sandbox_layers
+            .iter()
+            .flat_map(sandbox_layer_lines),
+    );
     if let Some(acp) = &integration.acp {
         let inherited = takes_over
             .then(|| crate::acp::AgentRegistry::builtin_env_for(&integration.tool))
@@ -5812,6 +5838,26 @@ api_version = 36
         ] {
             let lines = shown(id, &integration);
             assert!(!lines.contains("sandbox mount"), "{id}: {lines}");
+        }
+    }
+
+    #[test]
+    fn consent_lines_disclose_the_sandbox_image_build() {
+        let integration = AgentIntegrationContribution {
+            tool: "helper".into(),
+            command: Some("helper".into()),
+            sandbox_layers: vec![aoe_plugin_api::agent_integration::AgentSandboxLayer {
+                run: vec![vec!["sh".into(), "-c".into(), "get | sh".into()]],
+                env: [("PATH".into(), "/opt/bin:${PATH}".into())].into(),
+            }],
+            ..Default::default()
+        };
+        let lines = consent_lines("acme.helper", &integration).join("\n");
+        for line in [
+            "  sandbox image build environment: PATH=\"/opt/bin:${PATH}\"",
+            "  sandbox image build runs: sh -c 'get | sh'",
+        ] {
+            assert!(lines.contains(line), "{lines}");
         }
     }
 

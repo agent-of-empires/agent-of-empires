@@ -108,6 +108,10 @@ export interface SessionResponse {
   outside_repository?: boolean;
   /** Created with its `on_create` hooks skipped, so their setup never ran. */
   created_without_setup?: boolean;
+  /** Why the sandbox runs its base image without its agent plugin's layers. */
+  sandbox_image_error?: "build_failed" | "build_timed_out" | "unsupported_runtime" | "base_image_onbuild" | "unknown";
+  /** A launch of this Session is building its sandbox image, or finishing after that build. */
+  sandbox_image_building?: boolean;
   /** True when the session was created in scratch mode (`aoe add
    *  --scratch` or the wizard toggle). The `project_path` points
    *  at an auto-provisioned directory under `<app_dir>/scratch/<id>/`,
@@ -618,7 +622,13 @@ export interface CreateSessionRequest {
   retry_origin?: string;
 }
 
-export type CreateStage = "preparing" | "pulling_image" | "starting_container" | "running_hooks" | "starting";
+export type CreateStage =
+  | "preparing"
+  | "pulling_image"
+  | "building_image"
+  | "starting_container"
+  | "running_hooks"
+  | "starting";
 
 export interface CreateProgress {
   stage: CreateStage;

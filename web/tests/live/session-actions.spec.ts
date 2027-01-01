@@ -1,8 +1,10 @@
 // Sidebar session context menu against a real server: rename, group, delete, trash, fork.
 
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { test, expect, type ServeHandle } from "../helpers/liveTest";
-import { listSessions, seedSessionViaAoeAdd } from "../helpers/aoeServe";
+import { appDirFor, listSessions, resolveAoeBinary, seedSessionViaAoeAdd } from "../helpers/aoeServe";
 import { startAcpSession } from "../helpers/acp";
 
 /** Seed one session, open the dashboard, and wait for its row. */
@@ -22,6 +24,114 @@ async function openWithSession(
 
 const menuItem = (page: Page, name: string) => page.locator(`[data-testid='sidebar-context-menu-${name}']`);
 const firstSession = async (serve: ServeHandle) => (await listSessions(serve.baseUrl))[0];
+
+// Fault injection: a real daemon handles the one POST, but its response never reaches the browser.
+// This does not claim the daemon succeeded. The browser must retain the unknown outcome.
+test("Recreate warns about a lost response without Safari 17.4 APIs or a duplicate POST", async ({
+  page,
+  spawnServe,
+}, testInfo) => {
+  const serve = await spawnServe({
+    seedFn: (seed) => {
+      seedSessionViaAoeAdd({ title: "unknown-recreate" })(seed);
+      // Never use the builder's real container engine for this transport-failure fixture.
+      for (const runtime of ["docker", "podman"]) {
+        writeFileSync(join(seed.shimBin, runtime), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      }
+      const profiles = join(appDirFor(seed.home, seed.xdg, resolveAoeBinary()), "profiles");
+      let seeded = false;
+      for (const profile of readdirSync(profiles)) {
+        const path = join(profiles, profile, "sessions.json");
+        if (!existsSync(path)) continue;
+        const decoded: unknown = JSON.parse(readFileSync(path, "utf8"));
+        if (!Array.isArray(decoded)) throw new Error("Expected a native session registry array");
+        const rows: unknown[] = decoded;
+        const row = rows.find(
+          (candidate): candidate is Record<string, unknown> =>
+            candidate !== null &&
+            typeof candidate === "object" &&
+            "title" in candidate &&
+            candidate.title === "unknown-recreate",
+        );
+        if (row) {
+          row.sandbox_info = {
+            enabled: true,
+            image: "aoe-transport-fixture:local",
+            container_name: "aoe-transport-fixture",
+            provider: "docker",
+          };
+          seeded = true;
+        }
+        writeFileSync(path, JSON.stringify(decoded));
+      }
+      if (!seeded) throw new Error("Missing Recreate fixture session");
+    },
+  });
+  await page.addInitScript(() => {
+    Object.defineProperty(Promise, "withResolvers", { configurable: true, value: undefined });
+    Object.defineProperty(AbortSignal, "any", { configurable: true, value: undefined });
+    const nativeTimeout = window.setTimeout.bind(window);
+    // Scale only the preparation quiet window and its poll cadence, not daemon time or UI state.
+    window.setTimeout = ((handler: TimerHandler, delay?: number, ...args: unknown[]) =>
+      nativeTimeout(
+        handler,
+        delay === 1_800_000 ? 1_200 : delay === 300_000 ? 200 : delay,
+        ...args,
+      )) as typeof window.setTimeout;
+  });
+  const session = (await listSessions(serve.baseUrl)).find((row) => row.title === "unknown-recreate");
+  expect(session?.is_sandboxed).toBe(true);
+  const mutationPath = `/api/sessions/${session!.id}/recreate-container`;
+  const released = Promise.withResolvers<void>();
+  const posts: string[] = [];
+  let preparationKey: string | undefined;
+  let deliveredToDaemon = false;
+  const lookups: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/api/preparations/")) lookups.push(`${request.method()} ${path}`);
+  });
+  await page.route("**/api/sessions/*/recreate-container", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    posts.push(`${request.method()} ${path}`);
+    expect(request.method()).toBe("POST");
+    expect(path).toBe(mutationPath);
+    preparationKey = request.headers()["aoe-preparation-key"];
+    expect(preparationKey).toBeTruthy();
+    const response = await route.fetch();
+    // The unavailable fixture engine must refuse this exact Session, not return a wrong-ID 404.
+    expect(response.status()).toBe(500);
+    expect(await response.json()).toMatchObject({ error: "start_failed" });
+    deliveredToDaemon = true;
+    await released.promise;
+    await route.abort().catch(() => {});
+  });
+  try {
+    await page.goto(serve.baseUrl);
+    const row = page.getByTestId("sidebar-session-row").filter({ hasText: "unknown-recreate" });
+    await expect(row).toBeVisible();
+    await row.click({ button: "right" });
+    await menuItem(page, "more").click();
+    await menuItem(page, "recreate-container").click();
+    await page.getByTestId("recreate-container-confirm").click();
+    const dialog = page.getByRole("dialog", { name: "Recreate container" });
+    await expect(dialog.getByRole("alert")).toContainText(
+      "The Recreate outcome is unknown. It may still be running. Inspect the Session before retrying.",
+    );
+    await expect.poll(() => deliveredToDaemon).toBe(true);
+    expect(posts).toEqual([`POST ${mutationPath}`]);
+    expect(lookups.length).toBeGreaterThan(0);
+    expect(lookups.every((lookup) => lookup === `GET /api/preparations/${encodeURIComponent(preparationKey!)}`)).toBe(
+      true,
+    );
+    await expect(page.getByText("Restarting unknown-recreate on a new container…", { exact: true })).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath("recreate-unknown-safari.png"), animations: "disabled" });
+  } finally {
+    released.resolve();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+});
 
 test.describe("rename (#1220)", () => {
   // #2624: real Claude titles with shell metacharacters used to break.

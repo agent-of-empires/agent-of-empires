@@ -38,17 +38,20 @@ async function setupTerminal(checkResponse: Response | Promise<Response> = json(
   fetchSpy.mockResolvedValueOnce(checkResponse);
   const onCancel = vi.fn();
   const onSwitched = vi.fn();
-  const utils = render(
+  const dialog = (building = false) => (
     <SwitchViewDialog
       sessionTitle="my-session"
       toStructured={false}
       sessionId="s-1"
+      isSandboxed
+      building={building}
       onSwitched={onSwitched}
       onCancel={onCancel}
-    />,
+    />
   );
+  const { rerender } = render(dialog());
   const confirm = screen.getByTestId("switch-view-confirm") as HTMLButtonElement;
-  return { ...utils, onCancel, onSwitched, confirm };
+  return { onCancel, onSwitched, confirm, showBuild: () => rerender(dialog(true)) };
 }
 
 const disableCall = () => fetchSpy.mock.calls.find(([url]) => String(url).endsWith("/acp/disable"));
@@ -187,6 +190,31 @@ describe("SwitchViewDialog to terminal", () => {
       ]);
     },
   );
+
+  it("still dismisses a switch that starts fresh when its sandbox image begins building", async () => {
+    const { confirm, onCancel, showBuild } = await setupTerminal(
+      json(check({ context: "starts_fresh", reason: "no_conversation_yet" })),
+    );
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fetchSpy.mockReturnValueOnce(new Promise<Response>(() => {}));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(disableCall()).toBeDefined());
+    expect(onCancel).not.toHaveBeenCalled();
+    showBuild();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows an unknown outcome without offering another switch after the reply is lost", async () => {
+    const { confirm, onSwitched } = await setupTerminal();
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fetchSpy.mockRejectedValueOnce(new TypeError("connection closed"));
+    fireEvent.click(confirm);
+    expect((await screen.findByRole("alert")).textContent).toContain("The switch outcome is unknown");
+    expect(confirm.disabled).toBe(true);
+    fireEvent.keyDown(document, { key: "Enter" });
+    expect(fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/acp/disable"))).toHaveLength(1);
+    expect(onSwitched).not.toHaveBeenCalled();
+  });
 
   it("stays open and shows the server message when the switch fails, then allows a retry", async () => {
     const { confirm, onSwitched, onCancel } = await setupTerminal();

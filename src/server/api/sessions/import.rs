@@ -84,7 +84,7 @@ pub async fn plan_session_import(
     };
     let prepare_apply = body.prepare_apply;
     let worker = state.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         let _namespace = namespace;
         let store = NativeSessionStore::open(worker, &profile, None)
             .context(maintenance::ProfileReadFailed)?;
@@ -141,7 +141,7 @@ pub async fn apply_session_import(
         return response;
     }
     let worker = state.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         let _namespace = namespace;
         let store = NativeSessionStore::open(worker, &plan.profile.name, None)
             .context(maintenance::ProfileReadFailed)?;
@@ -683,7 +683,7 @@ mod import_tests {
         std::fs::write(project.join("import-adoption.jsonl"), row.to_string()).unwrap();
         Storage::new_unwatched("default").unwrap();
         let state = crate::server::test_support::build_native_test_app_state(vec![]).await;
-        tokio::task::spawn_blocking(move || {
+        crate::server::preparation::spawn_blocking(move || {
             let store = NativeSessionStore::open(state.clone(), "default", None).unwrap();
             let (plan, _) = preview_import(
                 &store,

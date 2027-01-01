@@ -868,6 +868,7 @@ fn terminal_status_converges_in_one_feed_apply_without_a_local_probe() {
         let row = &mut snapshot.contents.sessions[0];
         row.view = crate::session::View::Terminal;
         row.pane_dead_observed = true;
+        row.sandbox_image_building = true;
         row.last_error = Some("agent process exited".into());
         row.last_error_evidence = Some(evidence);
         row.agent_pane = PaneObservation {
@@ -889,6 +890,9 @@ fn terminal_status_converges_in_one_feed_apply_without_a_local_probe() {
     // No local tmux probe runs between publish and apply: one feed apply must
     // carry the whole transition.
     env.view.apply_session_feed();
+    // A storage reload rebuilds the rows, and must keep what only the Daemon knows.
+    env.view.reload_storage_only();
+    assert!(env.view.get_instance(&id).unwrap().sandbox_image_building);
 
     let instance = env.view.get_instance(&id).unwrap();
     assert_eq!(instance.status, Status::Stopped);

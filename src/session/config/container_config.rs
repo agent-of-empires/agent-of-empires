@@ -3242,6 +3242,17 @@ fn declared_sandbox_agent(
     })
 }
 
+/// The layers a sandbox running `tool` adds to its image.
+pub fn declared_sandbox_layers(
+    tool: &str,
+    command: Option<&str>,
+    session_config: &super::SessionConfig,
+) -> Vec<aoe_plugin_api::agent_integration::AgentSandboxLayer> {
+    declared_sandbox_agent(tool, command, session_config)
+        .map(|agent| agent.contribution().sandbox_layers.clone())
+        .unwrap_or_default()
+}
+
 /// The config directory a declared sandbox mounts: the directory its declared
 /// environment variable names in the container, else `rel` under the container
 /// home. `None` when the declared directory is unsafe.

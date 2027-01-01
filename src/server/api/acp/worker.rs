@@ -100,10 +100,11 @@ pub(in crate::server::api) async fn rate_limit_resume_probe(
 ) -> Result<ControlKnowledge<Option<(u64, crate::time::Timestamp)>>, SupervisorError> {
     let store = Arc::clone(&state.acp_event_store);
     let id_for_probe = id.to_string();
-    let park = tokio::task::spawn_blocking(move || store.rate_limit_park(&id_for_probe))
-        .await
-        .map_err(|_| SupervisorError::NativeStoreUnavailable)?
-        .map_err(|_| SupervisorError::NativeStoreUnavailable)?;
+    let park =
+        crate::server::preparation::spawn_blocking(move || store.rate_limit_park(&id_for_probe))
+            .await
+            .map_err(|_| SupervisorError::NativeStoreUnavailable)?
+            .map_err(|_| SupervisorError::NativeStoreUnavailable)?;
     Ok(match park {
         Known(park) => Known(park.and_then(|park| {
             rate_limit_resume_marker_resets_at(Some(&park), crate::time::Timestamp::now())
@@ -165,7 +166,12 @@ pub async fn spawn_acp(
     match work
         .run(
             "server.acp.spawn",
-            Box::pin(spawn_acp_inner(state, id, req, spawn_request)),
+            Box::pin(crate::server::preparation::scope_current(spawn_acp_inner(
+                state,
+                id,
+                req,
+                spawn_request,
+            ))),
         )
         .await
     {
@@ -180,6 +186,7 @@ async fn spawn_acp_inner(
     req: SpawnAcpRequest,
     spawn_request: crate::acp::supervisor::PendingSpawnGuard,
 ) -> Response {
+    let image_build = crate::session::hold_sandbox_image_build(&id);
     // A stop must be able to cancel a launch waiting on either exclusion guard.
     let mut exclusion = tokio::select! {
         biased;
@@ -419,6 +426,7 @@ async fn spawn_acp_inner(
                 exclusion,
                 Some(agent.clone()),
                 request_env,
+                spawn_request.cancellation().clone(),
             )
             .await
         }
@@ -494,7 +502,11 @@ async fn spawn_acp_inner(
     // The request owns its admitted selection; the MCP hint no longer applies.
     crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
     drop(exclusion);
-    if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
+    if let Err(e) = state
+        .acp_supervisor
+        .spawn_inner(request, reservation.holding(image_build))
+        .await
+    {
         if let Some(starting) = starting {
             starting.fail(&agent, &e);
         }
@@ -537,7 +549,9 @@ pub async fn restart_acp(
     match work
         .run(
             "server.acp.restart",
-            Box::pin(restart_acp_inner(state, id, req)),
+            Box::pin(crate::server::preparation::scope_current(
+                restart_acp_inner(state, id, req),
+            )),
         )
         .await
     {
@@ -606,6 +620,7 @@ impl Drop for AbandonCarried {
 }
 
 async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpRequest) -> Response {
+    let image_build = crate::session::hold_sandbox_image_build(&id);
     let restart = match state
         .acp_supervisor
         .try_begin_restart_with_reason(&id)
@@ -991,6 +1006,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
                 exclusion,
                 None,
                 Vec::new(),
+                restart.cancellation().clone(),
             )
             .await
         }
@@ -1056,7 +1072,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         recovery.action == crate::acp::establishment::EstablishmentRecoveryAction::Same
     });
     let park = if req.recovery.is_none() || retries_saved {
-        match tokio::task::spawn_blocking({
+        match crate::server::preparation::spawn_blocking({
             let (state, id) = (state.clone(), id.clone());
             move || {
                 state.acp_supervisor.flush_events();
@@ -1162,7 +1178,11 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     // The request owns its admitted selection; the MCP hint no longer applies.
     crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
     drop(exclusion);
-    match state.acp_supervisor.spawn_inner(request, reservation).await {
+    match state
+        .acp_supervisor
+        .spawn_inner(request, reservation.holding(image_build))
+        .await
+    {
         Ok(()) => {
             abandon.armed = false;
             if let Some(starting) = starting {
@@ -1325,7 +1345,7 @@ async fn current_is_noop(
     let id = expected.id.clone();
     let expected = expected.clone();
     let recovery = recovery.copied();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
         use crate::session::SessionStore as _;
         let native = crate::server::session_store::NativeSessionStore::open(
             owner,
@@ -1475,7 +1495,7 @@ async fn retire_restart_worker(
     let agent_name = expected.agent_name.clone();
     let agent_provider = expected.agent_provider.clone();
     let expected = expected.clone();
-    let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let prepared = crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
         use crate::session::SessionStore as _;
         let native = crate::server::session_store::NativeSessionStore::open(
             owner.clone(),
@@ -1647,7 +1667,7 @@ async fn retire_restart_worker(
         .await
         .map_err(|error| restart_supervisor_error_response("restart shutdown failed", &error))?;
     let owner = state.clone();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+    crate::server::preparation::spawn_blocking(move || -> anyhow::Result<()> {
         use crate::session::SessionStore as _;
         let _lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
         let delegated = || {
@@ -1970,7 +1990,9 @@ async fn stop_acp_worker_inner(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let probe_id = id.clone();
-    let record = tokio::task::spawn_blocking(move || worker_registry::load_strict(&probe_id)).await;
+    let record =
+        crate::server::preparation::spawn_blocking(move || worker_registry::load_strict(&probe_id))
+            .await;
     let record = match record {
         Ok(Ok(Some(record))) => record,
         Ok(Ok(None))
@@ -2107,7 +2129,7 @@ pub async fn list_acp_launches(
         }
     }
     let registry = state.acp_supervisor.registry_snapshot().await;
-    let launches = tokio::task::spawn_blocking(move || {
+    let launches = crate::server::preparation::spawn_blocking(move || {
         let path_tools = registry
             .agents
             .iter()
@@ -2129,7 +2151,7 @@ pub async fn list_acp_launches(
 
 /// `GET /api/acp/option-catalog`: config options each agent last advertised.
 pub async fn get_option_catalog() -> impl IntoResponse {
-    let catalog = tokio::task::spawn_blocking(crate::acp::option_catalog::load)
+    let catalog = crate::server::preparation::spawn_blocking(crate::acp::option_catalog::load)
         .await
         .unwrap_or_default();
     Json(catalog).into_response()
@@ -2208,7 +2230,7 @@ async fn persist_agent_switch(
     let id = id.to_owned();
     let target = target.to_owned();
     let model = model.map(str::to_owned);
-    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
         store.commit(&mut |rows, _| {
             let instance = rows
                 .iter_mut()
@@ -2252,7 +2274,7 @@ async fn prepare_agent_switch(
     model: Option<String>,
 ) -> anyhow::Result<Arc<crate::acp::establishment::EstablishmentAttempt>> {
     use crate::session::SessionStore;
-    tokio::task::spawn_blocking(move || {
+    crate::server::preparation::spawn_blocking(move || {
         let _lifecycle = store
             .storage()
             .acquire_instance_lifecycle_lock(&expected.id)?;
@@ -2315,12 +2337,8 @@ pub async fn switch_acp_agent(
     match work
         .run(
             "server.acp.switch_agent",
-            Box::pin(switch_acp_agent_inner(
-                state,
-                id,
-                target,
-                req,
-                switch_request,
+            Box::pin(crate::server::preparation::scope_current(
+                switch_acp_agent_inner(state, id, target, req, switch_request),
             )),
         )
         .await
@@ -2337,6 +2355,7 @@ async fn switch_acp_agent_inner(
     req: SwitchAgentRequest,
     _switch_request: crate::acp::supervisor::SwitchRequestGuard,
 ) -> Response {
+    let image_build = crate::session::hold_sandbox_image_build(&id);
     let exclusion = match crate::server::acp_sandbox::LaunchExclusion::acquire(
         state.clone(),
         &id,
@@ -2487,6 +2506,8 @@ async fn switch_acp_agent_inner(
             return supervisor_error_response("agent switch admission failed", &error);
         }
     };
+    #[cfg(test)]
+    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#prepare")).await;
     let (sandbox_info, exclusion) =
         match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
             native.clone(),
@@ -2530,7 +2551,11 @@ async fn switch_acp_agent_inner(
     let launch_lease = reservation.lease().clone();
     let launch_epoch = launch_lease.epoch();
     drop(exclusion);
-    if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
+    if let Err(e) = state
+        .acp_supervisor
+        .spawn_inner(request, reservation.holding(image_build))
+        .await
+    {
         return supervisor_error_response("spawn failed", &e);
     }
     let _exclusion = match complete_agent_switch(
@@ -2601,7 +2626,7 @@ async fn persist_provider_switch(
     use crate::session::SessionStore;
     let expected = expected.clone();
     let provider = provider.to_owned();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
         let _lifecycle = store
             .storage()
             .acquire_instance_lifecycle_lock(&expected.id)?;
@@ -2676,11 +2701,8 @@ pub async fn switch_acp_provider(
     match work
         .run(
             "server.acp.switch_provider",
-            Box::pin(switch_acp_provider_inner(
-                state,
-                id,
-                provider,
-                switch_request,
+            Box::pin(crate::server::preparation::scope_current(
+                switch_acp_provider_inner(state, id, provider, switch_request),
             )),
         )
         .await
@@ -2696,6 +2718,7 @@ async fn switch_acp_provider_inner(
     provider: String,
     _switch_request: crate::acp::supervisor::SwitchRequestGuard,
 ) -> Response {
+    let image_build = crate::session::hold_sandbox_image_build(&id);
     let exclusion = match crate::server::acp_sandbox::LaunchExclusion::acquire(
         state.clone(),
         &id,
@@ -2888,6 +2911,8 @@ async fn switch_acp_provider_inner(
         Ok(row) => row,
         Err(error) => return supervisor_error_response("provider switch admission failed", &error),
     };
+    #[cfg(test)]
+    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#prepare")).await;
     let ensured = match preparation_fault(&id) {
         Some(error) => Err((error, Some(exclusion))),
         None => {
@@ -2897,6 +2922,7 @@ async fn switch_acp_provider_inner(
                 exclusion,
                 None,
                 Vec::new(),
+                tokio_util::sync::CancellationToken::new(),
             )
             .await
         }
@@ -2917,7 +2943,11 @@ async fn switch_acp_provider_inner(
         ..spawn_request_for(&updated, agent, sandbox_info)
     };
     drop(exclusion);
-    if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
+    if let Err(e) = state
+        .acp_supervisor
+        .spawn_inner(request, reservation.holding(image_build))
+        .await
+    {
         return supervisor_error_response("spawn failed after provider switch", &e);
     }
     tracing::info!(
@@ -2971,6 +3001,177 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(vec![row]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         state
+    }
+
+    async fn assert_switch_preparation_survives_request_drop(
+        endpoint: &str,
+        body: serde_json::Value,
+    ) {
+        use aoe_daemon_client::preparation::{PreparationProgress, PREPARATION_KEY_HEADER};
+        use axum::body::Body;
+        use axum::http::Request;
+        use futures_util::FutureExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tower::ServiceExt as _;
+
+        async fn lookup(app: &axum::Router, key: &str) -> Response {
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/preparations/{key}"))
+                        .header("host", "localhost")
+                        .header("authorization", "Bearer switch-preparation-test")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+
+        async fn progress(app: &axum::Router, key: &str) -> PreparationProgress {
+            let response = lookup(app, key).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let mut row = crate::session::Instance::new(endpoint, project.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.runtime = crate::session::View::Structured;
+        row.status = crate::session::Status::Running;
+        row.tool = "claude".into();
+        row.agent_name = Some("claude".into());
+        row.agent_provider = Some("anthropic".into());
+        crate::server::test_support::select_retained_for_test(&mut row);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let launches = Arc::new(AtomicUsize::new(0));
+        let calls = launches.clone();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(crate::acp::acp_client::AcpError::Spawn(
+                    "controlled switch launch failure".into(),
+                ))
+            })
+        });
+        let state = crate::server::test_support::build_test_app_state_impl(
+            vec![row.clone()],
+            vec!["localhost".into()],
+            Vec::new(),
+            Some("switch-preparation-test".into()),
+            false,
+            |state| state.auth_mode = "token",
+            |supervisor| supervisor.with_launcher(launcher),
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let app = crate::server::test_support::build_router_for_test(state.clone());
+        let operation = format!("/api/sessions/{}/acp/{endpoint}", row.id);
+        let key = uuid::Uuid::new_v4().to_string();
+        let (gate, preparing) = crate::server::acp_events::retry_test_gate::RevertGate::arm(
+            &format!("{}#prepare", row.id),
+        );
+        let mut request = tokio::spawn(
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&operation)
+                    .header("host", "localhost")
+                    .header("authorization", "Bearer switch-preparation-test")
+                    .header("content-type", "application/json")
+                    .header(PREPARATION_KEY_HEADER, &key)
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            ),
+        );
+        let checked = std::panic::AssertUnwindSafe(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    entered = preparing => entered.expect("switch reaches container preparation"),
+                    result = &mut request => panic!("switch ended before preparation: {}",
+                        result.unwrap().unwrap().status()),
+                }
+            })
+            .await
+            .expect("switch enters preparation without a runner or external runtime");
+            request.abort();
+            assert!((&mut request).await.unwrap_err().is_cancelled());
+            assert_eq!(launches.load(Ordering::SeqCst), 0);
+            let before = progress(&app, &key).await;
+            assert_eq!(before.epoch, state.runtime.epoch());
+            assert_eq!(before.profile.as_str(), state.served_profile().as_str());
+            assert_eq!(before.operation, operation);
+            assert_eq!(
+                lookup(&app, &format!("{key}-unrelated")).await.status(),
+                StatusCode::NOT_FOUND
+            );
+            let heartbeat = crate::server::preparation::test_observe_heartbeat(&key);
+            tokio::time::pause();
+            tokio::time::advance(aoe_daemon_client::deadlines::SANDBOX_PREPARATION_WINDOW / 3)
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), heartbeat.wait())
+                .await
+                .expect("switch publishes a heartbeat while preparation remains blocked");
+            let after = progress(&app, &key).await;
+            tokio::time::resume();
+            assert_eq!(after.epoch, before.epoch);
+            assert_eq!(after.profile, before.profile);
+            assert_eq!(after.operation, before.operation);
+            assert!(after.revision > before.revision);
+
+            // Use the real store retained by native admission, not a test owner.
+            // Switches do not acquire a Launch reservation: this tests the store's
+            // ownership-loss callback, not a new Stop/cancel-build policy.
+            let lease = state.acp_supervisor.test_current_lease(&row.id).unwrap();
+            let admission = lease
+                .admission()
+                .expect("switch published native admission");
+            admission.store.lifecycle_ownership_lost();
+            assert_eq!(lookup(&app, &key).await.status(), StatusCode::NOT_FOUND);
+            assert!(!lease.cancellation().is_cancelled());
+            assert_eq!(launches.load(Ordering::SeqCst), 0);
+        })
+        .catch_unwind()
+        .await;
+        // A red assertion must not leave the detached producer in the isolated HOME.
+        gate.release();
+        let drained =
+            tokio::time::timeout(Duration::from_secs(5), state.runtime.work.drain()).await;
+        state.shutdown.cancel();
+        if let Err(panic) = checked {
+            std::panic::resume_unwind(panic);
+        }
+        drained.expect("the original switch completes after preparation is released");
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            1,
+            "progress lookups and caller disconnect must not resend the original switch"
+        );
+        assert_eq!(lookup(&app, &key).await.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn agent_switch_preparation_is_owned_after_request_drop() {
+        assert_switch_preparation_survives_request_drop(
+            "switch-agent",
+            serde_json::json!({"target": "codex"}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn provider_switch_preparation_is_owned_after_request_drop() {
+        assert_switch_preparation_survives_request_drop(
+            "switch-provider",
+            serde_json::json!({"provider": "vertex"}),
+        )
+        .await;
     }
 
     async fn assert_reconstructed_stop_does_not_resume(row: crate::session::Instance) {

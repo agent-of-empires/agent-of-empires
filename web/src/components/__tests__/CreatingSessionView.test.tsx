@@ -27,6 +27,12 @@ describe("CreatingSessionView", () => {
     expect(fetchCreateProgress).toHaveBeenCalledWith("k2");
   });
 
+  it("names the sandbox image build while it runs", async () => {
+    fetchCreateProgress.mockResolvedValue({ stage: "building_image", hook: null, output: [] });
+    render(<CreatingSessionView sessionId="s1" idempotencyKey="k4" />);
+    expect(await screen.findByText("Building the sandbox image...")).toBeTruthy();
+  });
+
   it("says the outcome is unknown and offers Delete once the Daemon has no create behind the row", async () => {
     fetchCreateProgress.mockResolvedValue("create_outcome_unknown");
     const onDelete = vi.fn();

@@ -11,7 +11,12 @@ import { computeSessionRowTag, useSessionRowTagMode } from "../../lib/sessionRow
 import { FoldChevron } from "../icons";
 import { PluginRowLine } from "../plugin/PluginSlots";
 import { workspaceQueuedReason } from "./sessionQueuedReason";
-import { formatDurationSecondsShort, formatSnoozeRemainingShort, subagentSummaryId } from "./format";
+import {
+  formatDurationSecondsShort,
+  formatSnoozeRemainingShort,
+  sandboxImageErrorText,
+  subagentSummaryId,
+} from "./format";
 import type { RowModel, SubagentGroup } from "./rowModel";
 
 const CHIP = "inline-flex shrink-0 items-center rounded border px-1 py-0 md:text-meta max-md:text-[12px]";
@@ -111,6 +116,7 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
       : null;
   const rowTag = computeSessionRowTag(workspace, useSessionRowTagMode(), model.label);
   const baseBranch = first?.base_branch ?? null;
+  const imageError = sandboxImageErrorText(workspace.sessions);
   const sessionIds = useMemo(() => workspace.sessions.map((s) => s.id), [workspace.sessions]);
   const hasDraft = useHasDraftForSessions(sessionIds);
   const queuedCounts = useQueuedCounts(workspace.sessions);
@@ -160,6 +166,13 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
         <span title="Created without setup" className={`${CHIP} ${MUTED}`}>
           <WrenchOff aria-hidden="true" className="h-3 w-3" />
           <span className="sr-only">Created without setup</span>
+        </span>
+      )}
+      {imageError && (
+        // Touch shows the reason as a line under the label, so the chip is for screen readers only there.
+        <span title={imageError} className={`${CHIP} ${AMBER} pointer-coarse:sr-only`}>
+          <span aria-hidden="true">base image</span>
+          <span className="sr-only">{imageError}</span>
         </span>
       )}
       {effectiveArchived && (

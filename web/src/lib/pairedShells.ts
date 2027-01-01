@@ -8,6 +8,7 @@ export type ShellOwner = Pick<SessionResponse, "id" | "title" | "status"> &
     Pick<
       SessionResponse,
       | "is_sandboxed"
+      | "sandbox_image_building"
       | "project_path"
       | "auxiliary"
       | "agent_profile"

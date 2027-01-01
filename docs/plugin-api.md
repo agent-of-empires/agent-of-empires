@@ -44,7 +44,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile`'s `tool_presentations`, `use_agent_wording`, `sign_in` and `startup_error_hints` require API 74, and `profile`'s `startup_banner`, `store`'s `transcript`, `acp.adapter.agent_cli`, `acp.transcript_shared_with_cli`, `acp.structured_fork`, `launch.fork` and `launch.startup_turns` require API 75, and `launch.yolo` `either_generation` and a bare-subcommand `launch.oneshot_flag` require API 76, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile`'s `tool_presentations`, `use_agent_wording`, `sign_in` and `startup_error_hints` require API 74, and `profile`'s `startup_banner`, `store`'s `transcript`, `acp.adapter.agent_cli`, `acp.transcript_shared_with_cli`, `acp.structured_fork`, `launch.fork` and `launch.startup_turns` require API 75, and `sandbox_layers`, `launch.yolo` `either_generation` and a bare-subcommand `launch.oneshot_flag` require API 76, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -421,6 +421,28 @@ Current limits of a takeover's rows, which core does not yet apply:
 - Imports named in `follow_imports_in` are followed from the sandbox store copy, so a file the sandbox wrote survives while the host file is absent, as for the bundled agents.
 
 The install and update consent prompt lists each row a launch applies: its source, its destination and the files copied.
+
+### Sandbox image layers (API 76)
+
+`[[agent_integrations.sandbox_layers]]` adds build steps on top of the sandbox image, for example to install the agent's CLI. It requires `api_version >= 76`, a nonblank `command` and a host implementing it. Any approved plugin can declare layers for the tool it provides; a bundled tool still needs a reserved-namespace takeover.
+
+```toml
+[[agent_integrations.sandbox_layers]]
+run = [["sh", "-c", "curl -fsSL https://example.com/install.sh -o /tmp/install.sh && sh /tmp/install.sh"]]
+env = { PATH = "/root/.local/bin:${PATH}" }
+```
+
+- `run` lists command lines as argv. They run in order without a shell, as the image's user, with network access and no build context. A command whose failure is hidden, such as `curl ... | sh`, is cached as a success.
+- `env` is set before the layer's `run` lines and stays in the image. `${NAME}` expands to the image's value. A value cannot hold a double quote or a backslash.
+- At most 4 rows, with at most 32 command lines, 32 arguments per line and 32 variables each.
+
+AoE builds the image with the user's Docker or Podman when a sandbox of that tool is created, and tags it `aoe-sandbox:<base image ID>-<layers hash>`. Later sandboxes reuse it until the base image or the layers change. Existing containers are not rebuilt.
+
+Layers follow the same rule as `sandbox_mounts`: with a `session.agent_command_override` for the tool, or a session command other than the declared one, the sandbox gets no layers and the Session shows no error. `aoe sandbox doctor` reports the override as not used, but does not check the commands of single sessions.
+
+If a build fails or takes longer than 10 minutes, the sandbox starts on the base image, and the Session shows why in the TUI and the web dashboard. The build output is in the AoE log. Apple Container builds no layers, so it always uses the base image. Stopping or cancelling ends the build only during session creation, a structured view start, restart or automatic resume, or a sandbox login. Other starts, such as a view, agent or provider switch or the container terminal, leave it running. Starts that need the same image share one build in the daemon, which ends only when none of them wants it any more.
+
+The install and update consent prompt lists every command line and variable. `aoe sandbox doctor` shows them with the image tag and whether it is built.
 
 ### Native conversation store (API 68)
 

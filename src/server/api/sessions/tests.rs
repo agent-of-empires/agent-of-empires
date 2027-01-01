@@ -22,6 +22,25 @@ async fn assert_response_status(
 }
 
 #[tokio::test]
+async fn a_row_says_while_its_sandbox_image_is_built() {
+    let row = crate::session::Instance::new("layers", "/tmp/layers");
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+    for building in [true, false] {
+        let _build = building.then(|| crate::session::begin_sandbox_image_build(&id));
+        let rows = super::list::project_sessions(
+            &state,
+            &Default::default(),
+            &Default::default(),
+            &crate::session::sessions_building_sandbox_image(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows[0].sandbox_image_building, building);
+    }
+}
+
+#[tokio::test]
 #[serial_test::serial]
 async fn permanent_delete_reaps_a_refused_owned_constructor_before_removing_its_scratch() {
     use crate::acp::runner_lifecycle::ProcessControl as _;
@@ -11347,9 +11366,14 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
 
     // Pure snapshot DATA only. Neither map installs a worker nor grants approval I/O.
     let mut workers = std::collections::HashMap::new();
-    let response = project_sessions(&state, &workers, &queue_control_states(&state).await)
-        .await
-        .expect("project canonical sessions");
+    let response = project_sessions(
+        &state,
+        &workers,
+        &queue_control_states(&state).await,
+        &Default::default(),
+    )
+    .await
+    .expect("project canonical sessions");
     assert!(
         response[0].pending_approvals.is_empty(),
         "a pending approval on a non-running worker must not be projected"
@@ -11363,9 +11387,14 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
             native_session_id: None,
         },
     );
-    let response = project_sessions(&state, &workers, &queue_control_states(&state).await)
-        .await
-        .expect("project canonical sessions");
+    let response = project_sessions(
+        &state,
+        &workers,
+        &queue_control_states(&state).await,
+        &Default::default(),
+    )
+    .await
+    .expect("project canonical sessions");
     assert_eq!(
         response[0].pending_approvals,
         vec![PendingApproval {
@@ -17984,8 +18013,15 @@ async fn check_restart_onto_the_pool_from_another_account_starts_on_its_first_fr
     .await;
 }
 async fn project_current(state: &Arc<AppState>) -> anyhow::Result<Vec<SessionResponse>> {
+    let building = crate::session::sessions_building_sandbox_image();
     let workers = state.acp_supervisor.worker_states_snapshot().await;
-    project_sessions(state, &workers, &queue_control_states(state).await).await
+    project_sessions(
+        state,
+        &workers,
+        &queue_control_states(state).await,
+        &building,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -18174,7 +18210,9 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
                 },
             );
             let controls = queue_control_states(&state).await;
-            let projected = project_sessions(&state, &workers, &controls).await.unwrap();
+            let projected = project_sessions(&state, &workers, &controls, &Default::default())
+                .await
+                .unwrap();
             let response: Vec<_> = ids
                 .iter()
                 .map(|id| {

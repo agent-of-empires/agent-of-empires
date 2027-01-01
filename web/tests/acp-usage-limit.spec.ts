@@ -1,7 +1,7 @@
 // A Session paused by the Agent's usage limit: switching its account from the banner.
 
 import type { Locator } from "@playwright/test";
-import { test, expect } from "./helpers/mockedTest";
+import { test, expect, publishedRequests } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
 
 const agent = (name: string) => ({
@@ -64,6 +64,77 @@ test("a limited Session switches account in the background and reports a refusal
   await expect(page.getByTestId("usage-limit-failover")).toBeHidden();
   await expect(page.getByTestId("usage-limit-switch-account")).toBeVisible();
   expect(restarts).toEqual([{ tool: "claude-b", require_account_carry: true }]);
+});
+
+test("Switch Agent refreshes the Session before showing an uncertain outcome", async ({ page }, testInfo) => {
+  const mock = await mockAcpSession(page, { agent: "claude", title: "unknown-agent-switch" });
+  await page.addInitScript(() => {
+    const schedule = window.setTimeout.bind(window);
+    window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) =>
+      // Make the quiet timeout short and prevent an unrelated list poll from satisfying the readback assertion.
+      schedule(
+        fn,
+        delay === 1_800_000 ? 1_200 : delay === 300_000 ? 200 : delay === 3_000 ? 60_000 : delay,
+        ...args,
+      )) as typeof window.setTimeout;
+  });
+  await page.route("**/api/agents", (r) => r.fulfill({ json: [agent("claude"), agent("codex")] }));
+  await page.route("**/api/acp/agents*", (r) =>
+    r.fulfill({ json: ["claude", "codex"].map((name) => ({ name, description: name, command: name })) }),
+  );
+  const path = `/api/sessions/${mock.sessionId}/acp/switch-agent`;
+  const releasePost = Promise.withResolvers<void>();
+  const releaseRead = Promise.withResolvers<void>();
+  const refresh = Promise.withResolvers<void>();
+  const bodies: unknown[] = [];
+  const lookups: string[] = [];
+  let key: string | undefined;
+  await page.route("**/api/preparations/*", (r) => {
+    lookups.push(new URL(r.request().url()).pathname);
+    return r.fulfill({ status: 404 });
+  });
+  await page.route(`**${path}`, async (r) => {
+    key = r.request().headers()["aoe-preparation-key"];
+    bodies.push(r.request().postDataJSON());
+    await releasePost.promise;
+    await r.abort().catch(() => {});
+  });
+  await page.route("**/api/sessions?state=untrashed", async (r) => {
+    if (bodies.length) {
+      refresh.resolve();
+      await releaseRead.promise;
+    }
+    await r.fallback();
+  });
+  try {
+    await openStructuredSession(page, mock);
+    await waitForComposerConnected(page);
+    await page.getByTestId("sidebar-session-row").first().click({ button: "right" });
+    await page.getByTestId("sidebar-context-menu-more").click();
+    await page.getByTestId("sidebar-context-menu-switch-agent").click();
+    const dialog = page.getByTestId("switch-agent-modal");
+    await dialog.getByRole("button", { name: "Switch to Codex" }).click();
+    await expect(dialog.getByRole("status")).toHaveText("Refreshing Session...");
+    await expect(dialog.getByRole("button", { name: "Close", exact: true })).toBeDisabled();
+    await refresh.promise;
+    await expect(dialog.getByRole("alert")).toHaveCount(0);
+    mock.setSessionFields({ title: "refreshed-agent-switch" });
+    releaseRead.resolve();
+    await expect(dialog.getByRole("alert")).toContainText("check which Agent is running in the refreshed Session");
+    await expect(page.getByTestId("sidebar-session-row").first()).toContainText("refreshed-agent-switch");
+    await expect(dialog.getByRole("button", { name: "Switch to Codex" })).toHaveCount(0);
+    expect(bodies).toEqual([{ target: "codex", reason: "manual" }]);
+    expect(key).toBeTruthy();
+    expect(lookups.length).toBeGreaterThan(0);
+    expect(lookups.every((p) => p === `/api/preparations/${encodeURIComponent(key!)}`)).toBe(true);
+    expect(await publishedRequests(page, `/api/sessions/${mock.sessionId}/acp/context-primer`, "GET")).toHaveLength(0);
+    await dialog.screenshot({ path: testInfo.outputPath("switch-agent-unknown.png"), animations: "disabled" });
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(dialog).toBeHidden();
+  } finally {
+    releaseRead.resolve();
+    releasePost.resolve();
+  }
 });
 
 test("a wide window keeps 12px between a notice and the message box, and none for a dialog", async ({ page }) => {

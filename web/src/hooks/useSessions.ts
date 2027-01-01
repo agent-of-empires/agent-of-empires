@@ -394,8 +394,8 @@ export function useSessions() {
         }
         const cursor = data.cursor;
         const floor = floorGet.current;
-        if (abandonedEpochs.current.has(cursor.epoch)) return;
-        if (floor?.epoch === cursor.epoch && cursor.revision < floor.revision) return;
+        if (abandonedEpochs.current.has(cursor.epoch)) return false;
+        if (floor?.epoch === cursor.epoch && cursor.revision < floor.revision) return false;
         // Before the first epoch, a failed read may be all that showed of a restart.
         const newEpoch = floor ? floor.epoch !== cursor.epoch : readFailed.current;
         if (floor && newEpoch) abandonedEpochs.current.add(floor.epoch);
@@ -515,6 +515,7 @@ export function useSessions() {
           setSidebarView((prev) => (sameView(prev, view) ? prev : view));
         }
         for (const listener of sharedReadListeners.current) listener(read);
+        return true;
       } else {
         setError(true);
         if (!authRejected) {
@@ -525,6 +526,7 @@ export function useSessions() {
             reportError("server down", { level: "info", target: "sessions.lifecycle" });
           }
         }
+        return false;
       }
     },
     [noteSeen],
@@ -622,13 +624,20 @@ export function useSessions() {
     void syncTrash();
   }, [syncTrash]);
 
-  const refreshList = useRef<(() => void) | null>(null);
+  type OnRead = (snapshot: SessionsEnvelope | null) => void;
+  const refreshList = useRef<((onRead?: OnRead) => void) | null>(null);
   const retryList = useRef<(() => void) | null>(null);
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | undefined;
     let refreshQueued = false;
+    let queuedReads: OnRead[] | undefined;
+    let activeReads: OnRead[] | undefined;
+    const finishReads = (snapshot: SessionsEnvelope | null) => {
+      activeReads?.forEach((onRead) => onRead(snapshot));
+      activeReads = undefined;
+    };
     let lastReadStartedAt = 0;
     // When the page last came back, so a read it fails before its network is up gets a pause instead of the banner.
     let resumedAt = 0;
@@ -647,10 +656,13 @@ export function useSessions() {
       lastReadStartedAt = Date.now();
       const request = new AbortController();
       controller = request;
+      activeReads = queuedReads;
+      queuedReads = undefined;
       deadline = setTimeout(() => {
         request.abort();
         reportError("poll deadline", { level: "info", target: "sessions.lifecycle" });
         applyResult(null, wasAuthRejected(request.signal));
+        finishReads(null);
         scheduleNext();
       }, POLL_DEADLINE_MS);
       let data = await fetchSessions(request.signal);
@@ -664,11 +676,12 @@ export function useSessions() {
       }
       if (controller !== request) return;
       clearTimeout(deadline);
-      applyResult(data, wasAuthRejected(request.signal));
+      finishReads(applyResult(data, wasAuthRejected(request.signal)) ? data : null);
       if (poll) void syncTrash();
       scheduleNext();
     };
-    refreshList.current = () => {
+    refreshList.current = (onRead) => {
+      if (onRead) (queuedReads ??= []).push(onRead);
       if (controller) {
         refreshQueued = true;
       } else {
@@ -684,6 +697,7 @@ export function useSessions() {
       const active = controller;
       controller = undefined;
       active?.abort();
+      finishReads(null);
       void readList(false);
     };
     retryList.current = retry;
@@ -748,6 +762,8 @@ export function useSessions() {
       const active = controller;
       controller = undefined;
       active?.abort();
+      finishReads(null);
+      queuedReads?.forEach((onRead) => onRead(null));
     };
   }, [applyResult, syncTrash]);
 
@@ -756,6 +772,16 @@ export function useSessions() {
     refreshList.current?.();
     void syncTrash();
   }, [syncTrash]);
+
+  /** Waits for a newly requested authoritative list read that includes this Session. */
+  const refreshSession = useCallback((id: string) => {
+    const read = refreshList.current;
+    if (!read) return Promise.resolve(false);
+    // Safari 17.0–17.3 does not support Promise.withResolvers.
+    return new Promise<boolean>((resolve) => {
+      read((snapshot) => resolve(snapshot?.sessions.some((s) => s.id === id) ?? false));
+    });
+  }, []);
 
   /** Reads the list now, dropping a read still in flight instead of queueing behind it. */
   const retry = useCallback(() => retryList.current?.(), []);
@@ -1036,6 +1062,7 @@ export function useSessions() {
     applySession,
     applySessionMutation,
     refresh,
+    refreshSession,
     retry,
     applyPushedStatus,
   };

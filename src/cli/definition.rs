@@ -193,7 +193,7 @@ pub enum Commands {
         command: ProjectCommands,
     },
 
-    /// Clean up sandbox agent stores and log in sandboxed agents
+    /// Clean up sandbox agent stores, log in sandboxed agents and inspect image layers
     Sandbox {
         #[command(subcommand)]
         command: SandboxCommands,

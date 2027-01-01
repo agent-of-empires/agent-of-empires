@@ -25,7 +25,7 @@ import { StatusGlyph } from "../StatusGlyph";
 import { Tooltip } from "../Tooltip";
 import { useContextMenu } from "../useContextMenu";
 import { GroupExpandToggle, RowSubRows, RowTrailingBadges } from "./RowBadges";
-import { subagentSummaryId } from "./format";
+import { sandboxImageErrorText, subagentSummaryId } from "./format";
 import { NAV_ITEM, onSidebarArrowKey } from "./keyboardNav";
 import { SessionActionsMenu, type SessionActionHandlers, type SessionMenuState } from "./SessionActions";
 import { useSessionRowModel } from "./useSessionRowModel";
@@ -204,6 +204,9 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
       });
   // Only a recorded error's first line is a detail; the glyph's aria-label doesn't carry it.
   const errorLine = tooltip.detail;
+  const imageError = sandboxImageErrorText(workspace.sessions);
+  // The chip's `title` serves a mouse; the keyboard reads the reason in the row's tooltip.
+  const focusImageError = glyphTip === "focus" ? imageError : null;
   // A phone row reads in two lines, as Claude's app lists sessions: what is happening, then where.
   const phoneStatusLine = [
     attention ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1) : model.status,
@@ -277,6 +280,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                     model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
                       ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
                       : null,
+                    focusImageError,
                     glyphTip === "focus" ? "Press Enter to open" : null,
                   ]
                     .filter(Boolean)
@@ -285,7 +289,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                 id={glyphTipId}
                 open={glyphTip !== null}
                 // A recorded error's first line can be a long path or token.
-                multiline={errorLine !== null}
+                multiline={errorLine !== null || focusImageError !== null}
                 bubbleClassName={errorLine !== null ? "break-words" : ""}
               >
                 <span
@@ -358,6 +362,21 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                   className="md:hidden mt-0.5 block truncate text-[15px] text-text-secondary"
                 >
                   {phoneStatusLine}
+                </span>
+              )}
+              {!compact && workspace.sessions.some((s) => s.sandbox_image_building) && (
+                <span className="mt-0.5 block text-[15px] text-text-secondary md:text-meta">
+                  Building the sandbox image
+                </span>
+              )}
+              {!compact && imageError && (
+                // Touch has neither hover nor keyboard focus. The chip already says it to a screen reader.
+                <span
+                  aria-hidden="true"
+                  data-testid="sidebar-image-error-line"
+                  className="mt-0.5 hidden text-[15px] text-text-secondary md:text-meta pointer-coarse:block"
+                >
+                  {imageError}
                 </span>
               )}
               {!compact && <RowSubRows first={model.firstSession} subagentGroups={subagentGroups} />}

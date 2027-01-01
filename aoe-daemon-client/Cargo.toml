@@ -18,7 +18,8 @@ serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 thiserror = "2.0"
 time = { version = "0.3.55", features = ["parsing"] }
-tokio = { version = "1.52", features = ["time"] }
+tokio = { version = "1.52", features = ["time", "macros"] }
+uuid = { version = "1.23", features = ["v4"] }
 tracing = "0.1"
 
 [target.'cfg(not(windows))'.dependencies]

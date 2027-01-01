@@ -31,6 +31,7 @@ export function SessionBanners({
   onSwitchToTerminal,
   dismissError,
   startingAgent,
+  buildingImage,
   canRestart,
   onRestarted,
   onRestartFailed,
@@ -41,6 +42,7 @@ export function SessionBanners({
   state: AcpState;
   /** Set while a new Session starts: the Agent, as copy names it. */
   startingAgent: string | null;
+  buildingImage?: boolean;
   /** False where the server refuses a restart: read-only and CityHall dashboards. */
   canRestart: boolean;
   onRestarted?: (epoch: number, retriedError?: string) => void;
@@ -148,7 +150,8 @@ export function SessionBanners({
   return (
     <>
       {/* A gone container and an incompatible adapter have their own card, which owns recovery. */}
-      {startupError &&
+      {!buildingImage &&
+        startupError &&
         !startupDiagnosticOnly &&
         state.startupCause?.kind !== "container_missing" &&
         !state.incompatibleAgent && (
@@ -211,6 +214,7 @@ export function SessionBanners({
       {state.workerRestarting && !startupError && !reason && !state.workerStopped && (
         <WorkerRestartingBanner agentUnresponsive={state.agentUnresponsive} agentOrphaned={state.agentOrphaned} />
       )}
+      {buildingImage && <PulseBanner>Building the sandbox image</PulseBanner>}
       {(needsRecovery || clockAgent !== null) && (
         <StartupWaitLine
           key={`${sessionId}:${state.restartEpoch}`}
@@ -225,6 +229,7 @@ export function SessionBanners({
           queuedPending={state.queuedPrompts.length > 0}
           canRestart={
             canRestart &&
+            !buildingImage &&
             !trashedAt &&
             !archivedAt &&
             !snoozedUntil &&

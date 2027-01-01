@@ -10,7 +10,7 @@ import {
 
 import { clearScheduleAttempt, getScheduleAttempt, saveScheduleAttempt } from "../../lib/acpDrafts";
 import { requestComposerPrefill } from "../../lib/composerPrefill";
-import { clearPendingSwitchAgent, getPendingSwitchAgent, requestSwitchAgent } from "../../lib/switchAgentTrigger";
+import { consumePendingSwitchAgent, getPendingSwitchAgent, requestSwitchAgent } from "../../lib/switchAgentTrigger";
 import type { PluginUiEntry, SpeechText } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
@@ -18,6 +18,7 @@ import { NoSound, startRecorder, type RecorderEvents } from "../../lib/speechRec
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
+import { SandboxImageBuildingContext } from "../dialogHooks";
 import { useCancelEscalation } from "./useCancelEscalation";
 // Composer loads it on demand, which can take longer than `waitFor` waits.
 import "../SpeechSetup";
@@ -1124,7 +1125,8 @@ it.each([false, true])(
       await act(async () =>
         primer.resolve(Response.json({ primer: "Prior conversation", unprocessed_prompt: "Finish the task" })),
       );
-      clearPendingSwitchAgent();
+      consumePendingSwitchAgent("sess");
+      consumePendingSwitchAgent("other");
     });
     const originalFetch = globalThis.fetch;
     vi.stubGlobal(
@@ -1513,7 +1515,7 @@ describe("dictation", () => {
     expect(window.localStorage.getItem("acp:draft:sess")).toBe("I edited notes.txt.");
   });
 
-  it("stores a primer loaded over dictated text, over another tab's draft", async () => {
+  it("puts dictated text after a handoff recap and stores both, over another tab's draft", async () => {
     vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
       onDraft("fix the work tree");
       return { levels: [], stop: () => null, cancel: () => {} };
@@ -1523,9 +1525,9 @@ describe("dictation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
     fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
     rerender(<Harness primerPrefill={{ id: "p", text: "Go on from here." }} />);
-    await waitFor(() => expect(textarea().value).toBe("Go on from here."));
+    await waitFor(() => expect(textarea().value).toBe("Go on from here.\n\nfix the work tree"));
     unmount();
-    expect(window.localStorage.getItem("acp:draft:sess")).toBe("Go on from here.");
+    expect(window.localStorage.getItem("acp:draft:sess")).toBe("Go on from here.\n\nfix the work tree");
   });
 
   it("Escape on its buttons brings the old text back, and a blocked box ends the recording with the draft kept", async () => {
@@ -1546,4 +1548,44 @@ describe("dictation", () => {
     expect(cancel).toHaveBeenCalledTimes(2);
     expect(textarea().value).toBe("draft fix the work tree");
   });
+});
+
+it("keeps another Session's switch dialog open when a switch closed for its image build completes", async () => {
+  onTestFinished(() => void consumePendingSwitchAgent("b"));
+  let finishSwitch: (response: unknown) => void = () => {};
+  const json = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string) => {
+      if (String(url).includes("/switch-agent")) return new Promise((resolve) => (finishSwitch = resolve));
+      if (String(url).startsWith("/api/acp/agents")) {
+        return Promise.resolve(json([{ name: "codex", description: "Codex", command: "codex-acp" }]));
+      }
+      return Promise.resolve(json(String(url).startsWith("/api/agents") ? [] : { primer: "recap" }));
+    }),
+  );
+  const view = (building: boolean) => (
+    <>
+      <SandboxImageBuildingContext.Provider value={building}>
+        <Harness sessionId="a" />
+      </SandboxImageBuildingContext.Provider>
+      <Harness sessionId="b" />
+    </>
+  );
+  const { rerender, container } = render(view(false));
+  act(() => requestSwitchAgent("a"));
+  const confirm = await screen.findByRole("button", { name: /^Switch to codex/i });
+  await waitFor(() => expect((confirm as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(confirm);
+  await screen.findByText("Switching...");
+  rerender(view(true));
+  await waitFor(() => expect(screen.queryByTestId("switch-agent-modal")).toBeNull());
+
+  act(() => requestSwitchAgent("b"));
+  await screen.findByTestId("switch-agent-modal");
+  finishSwitch(json({ session_id: "a", agent: "codex", before_seq: 1, switch_seq: 2, status: "switched" }));
+
+  await waitFor(() => expect(container.querySelector("textarea")!.value).toContain("CONTEXT HANDOFF"));
+  await flush();
+  expect(screen.queryByTestId("switch-agent-modal")).not.toBeNull();
 });

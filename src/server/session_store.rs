@@ -68,6 +68,7 @@ async fn settle_deferred_release<F>(
 }
 
 // The caller retains namespace and operation exclusion on a blocking worker.
+#[derive(Clone)]
 pub(crate) struct NativeSessionStore {
     storage: Storage,
     state: Arc<AppState>,
@@ -75,6 +76,7 @@ pub(crate) struct NativeSessionStore {
     status_id: Option<String>,
     launch_identity: Option<(String, String, u64, Option<String>)>,
     local_resume_repair: bool,
+    preparation: Option<super::preparation::PreparationOwner>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -92,7 +94,7 @@ impl NativeSessionStore {
         let title = expected.title.clone();
         let generation = expected.lifecycle_generation;
         let provider = expected.agent_provider.clone();
-        tokio::task::spawn_blocking(move || {
+        super::preparation::spawn_blocking(move || {
             let mut store = Self::open(state, &profile, Some(id.clone()))?;
             let row = store
                 .load()?
@@ -218,6 +220,7 @@ impl NativeSessionStore {
             status_id,
             launch_identity: None,
             local_resume_repair: false,
+            preparation: super::preparation::current(),
         }
     }
 
@@ -689,6 +692,57 @@ impl NativeSessionStore {
 impl SessionStore for NativeSessionStore {
     fn storage(&self) -> &Storage {
         &self.storage
+    }
+
+    fn lifecycle_renewal_store(&self) -> Result<Arc<dyn SessionStore>> {
+        Ok(Arc::new(self.clone()))
+    }
+
+    fn with_launch_cancellation(
+        &self,
+        id: &str,
+        generation: u64,
+        work: &mut dyn FnMut(&tokio_util::sync::CancellationToken) -> Result<()>,
+    ) -> Result<()> {
+        self.check_physical_source()?;
+        let registration = {
+            let _publication = self.state.publication.blocking_read();
+            let rows = self.state.instances.blocking_read();
+            let row = rows
+                .iter()
+                .find(|row| {
+                    row.id == id
+                        && row.source_profile == self.storage.profile()
+                        && row.lifecycle_reservation_is_owned(
+                            crate::session::LifecycleOperation::Launch,
+                            generation,
+                        )
+                })
+                .ok_or(crate::session::LifecycleReservationError::Superseded)?;
+            self.state
+                .runtime
+                .launch_cancellations
+                .register(&self.storage, row, &rows)?
+        };
+        work(registration.token())
+    }
+
+    fn lifecycle_lease_started(&self, id: &str, generation: u64, sandboxed: bool) {
+        if let Some(preparation) = &self.preparation {
+            preparation.bind_launch(
+                self.storage.profile(),
+                id,
+                generation,
+                sandboxed,
+                Some(&self.storage),
+            );
+        }
+    }
+
+    fn lifecycle_ownership_lost(&self) {
+        if let Some(preparation) = &self.preparation {
+            preparation.revoke();
+        }
     }
 
     fn release_lifecycle_reservation(

@@ -31,7 +31,7 @@ pub(crate) fn persisted_sample() -> Value {
     })
 }
 
-const RUNTIME_ROUTING_KEYS: &[&str] = &[
+pub(super) const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "HOME",
     "PATH",
     "XDG_CONFIG_HOME",

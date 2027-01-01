@@ -49,6 +49,7 @@ import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
 import { notifyTelemetryConsent } from "./telemetryConsentEvents";
 import { newRandomId } from "./randomId";
+import { preparationFetch as fetch, releasePreparationResponse } from "./preparationFetch";
 
 type Payload = Record<string, unknown>;
 
@@ -474,12 +475,14 @@ export interface EnsureSessionResult {
 }
 
 export async function ensureSession(id: string, signal?: AbortSignal): Promise<EnsureSessionResult> {
+  let res: Response | undefined;
   try {
-    const res = await fetch(`/api/sessions/${id}/ensure`, {
+    res = await fetch(`/api/sessions/${id}/ensure`, {
       method: "POST",
       signal,
     });
     const body = await readPayload(res);
+    if (signal?.aborted) return { ok: false, error: "aborted" };
     const message = stringField(body, "message");
     if (!res.ok) {
       return { ok: false, error: stringField(body, "error"), message: message ?? `Server error (${res.status})` };
@@ -494,6 +497,8 @@ export async function ensureSession(id: string, signal?: AbortSignal): Promise<E
       ok: false,
       message: e instanceof Error ? e.message : "Network error",
     };
+  } finally {
+    releasePreparationResponse(res);
   }
 }
 
@@ -513,8 +518,9 @@ export async function ensureTerminal(
     if (signal?.aborted) return { ok: false, error: "aborted" };
     let result: EnsureSessionResult;
     let launching: boolean;
+    let res: Response | undefined;
     try {
-      const res = await fetch(`/api/sessions/${id}/${path}?index=${index}`, {
+      res = await fetch(`/api/sessions/${id}/${path}?index=${index}`, {
         method: "POST",
         signal,
       });
@@ -530,6 +536,8 @@ export async function ensureTerminal(
     } catch (e) {
       if (signal?.aborted) return { ok: false, error: "aborted" };
       return { ok: false, message: e instanceof Error ? e.message : "Network error" };
+    } finally {
+      releasePreparationResponse(res);
     }
     const remaining = deadline - Date.now();
     if (!launching || remaining <= 0) return result;
@@ -1220,6 +1228,11 @@ export interface PluginAgentSandboxMount {
   home_seed_files?: { name: string; seed: string }[];
 }
 
+export interface PluginAgentSandboxLayer {
+  run?: string[][];
+  env?: Record<string, string>;
+}
+
 export interface PluginAgentIntegration {
   tool: string;
   acp?: PluginAcpDeclaration;
@@ -1231,6 +1244,7 @@ export interface PluginAgentIntegration {
   profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
   sandbox_mounts?: PluginAgentSandboxMount[];
+  sandbox_layers?: PluginAgentSandboxLayer[];
 }
 
 /** Structured disclosure for a capability-expanding plugin update, mirroring the
@@ -2380,23 +2394,28 @@ export interface SwitchAgentResponse {
 /** Hand off an acp session from its current ACP backend to
  *  `target` (registry key, e.g. "codex"). Backend stops the old
  *  worker, spawns the new one, persists the agent change, and emits
- *  an AgentSwitched event. On failure (unknown target, spawn error)
- *  the instance is left untouched. `reason` is recorded on the event
- *  and shown in the transcript divider: "rate_limited" for the
- *  recovery flow, "manual" for an explicit user switch. See #1282. */
+ *  an AgentSwitched event. A lost reply leaves the switch outcome unknown.
+ *  The transcript divider shows the event's `reason`: "rate_limited" for
+ *  recovery or "manual" for an explicit user switch. See #1282. */
 export async function switchAcpAgent(
   sessionId: string,
   target: string,
   model?: string | null,
   reason?: string | null,
-): Promise<SwitchAgentResponse | null> {
+): Promise<{ ok: true; data: SwitchAgentResponse } | { ok: false; outcomeUnknown?: true }> {
   const body: { target: string; model?: string; reason?: string } = { target };
   if (model) body.model = model;
   if (reason) body.reason = reason;
-  return fetchJson<SwitchAgentResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`,
-    jsonInit("POST", body),
-  );
+  let response: Response | undefined;
+  try {
+    response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`, jsonInit("POST", body));
+    if (!response.ok) return { ok: false };
+    return { ok: true, data: (await response.json()) as SwitchAgentResponse };
+  } catch {
+    return { ok: false, outcomeUnknown: true };
+  } finally {
+    releasePreparationResponse(response);
+  }
 }
 
 export interface SwitchProviderResponse {
@@ -2497,10 +2516,12 @@ export async function acpDisable(
   expected?: Pick<TerminalCheck, "context" | "reason">,
   preserveNativeHistory?: boolean,
 ): Promise<
-  { ok: true; data: ViewSwitchResponse } | { ok: false; message?: string; code?: string; managedResumeCause?: string }
+  | { ok: true; data: ViewSwitchResponse }
+  | { ok: false; message?: string; code?: string; managedResumeCause?: string; outcomeUnknown?: true }
 > {
+  let response: Response | undefined;
   try {
-    const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", {
+    response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", {
       method: "POST",
       ...((conversation || expected) && {
         headers: { "Content-Type": "application/json" },
@@ -2522,7 +2543,9 @@ export async function acpDisable(
       ...(managedResumeCause && { managedResumeCause }),
     };
   } catch {
-    return { ok: false };
+    return { ok: false, outcomeUnknown: true };
+  } finally {
+    releasePreparationResponse(response);
   }
 }
 
@@ -3674,7 +3697,31 @@ export async function summarizeSession(id: string): Promise<{ ok: boolean; messa
 
 /** Restarts a sandboxed session on a new container from the current local image. */
 export async function recreateSessionContainer(id: string): Promise<{ ok: boolean; message?: string }> {
-  return okWithMessage(`/api/sessions/${encodeURIComponent(id)}/recreate-container`, { method: "POST" });
+  const unknownOutcome =
+    "The Recreate outcome is unknown. It may still be running. Inspect the Session before retrying.";
+  try {
+    const reply = await fetch(`/api/sessions/${encodeURIComponent(id)}/recreate-container`, { method: "POST" });
+    // As with okWithMessage, accepted headers suffice; no response body is required.
+    if (reply.ok) return { ok: true };
+    const payload = await readPayload(reply);
+    const code = reply.headers.get("AoE-Error-Code") ?? stringField(payload, "error");
+    const message = stringField(payload, "message");
+    // These exact launch failures are definite, including their legacy body-only replies.
+    // Other 5xx codes (including outcome_unconfirmed) do not establish the mutation's outcome.
+    const daemonFailure =
+      (reply.status === 500 && code === "start_failed") ||
+      (reply.status === 502 && code === "before_start_hook_failed");
+    if (!daemonFailure && (reply.status === 408 || reply.status >= 500)) {
+      return { ok: false, message: message ? `${unknownOutcome} ${message}` : unknownOutcome };
+    }
+    return { ok: false, message };
+  } catch (error) {
+    const message = stringField(asPayload(error), "message");
+    return {
+      ok: false,
+      message: message ? `${unknownOutcome} ${message}` : unknownOutcome,
+    };
+  }
 }
 
 /** Restarts a session's Agent, replacing a running structured worker; the conversation resumes.

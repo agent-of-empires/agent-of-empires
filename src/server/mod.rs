@@ -24,6 +24,7 @@ pub mod exposure_auth;
 pub(crate) mod idle_reap;
 pub(crate) mod ingress;
 pub(crate) mod ip_discovery;
+mod launch_cancellation;
 pub mod lifecycle_feed;
 pub mod live_ws;
 pub mod login;
@@ -41,6 +42,7 @@ pub(crate) mod plugin_prompts;
 pub(crate) mod plugin_push;
 pub mod plugin_session_api;
 pub mod plugin_status;
+pub(crate) mod preparation;
 pub mod principal;
 #[cfg(test)]
 mod publication_recovery_tests;

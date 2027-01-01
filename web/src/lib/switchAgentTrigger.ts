@@ -35,16 +35,11 @@ export function getPendingSwitchAgent(): string | null {
   return pendingSwitchAgent;
 }
 
-export function clearPendingSwitchAgent(): void {
-  if (pendingSwitchAgent === null) return;
-  pendingSwitchAgent = null;
-  emitPendingSwitchAgent();
-}
-
 // Consumes the latch when it targets this session.
 export function consumePendingSwitchAgent(sessionId: string): boolean {
   if (pendingSwitchAgent === sessionId) {
-    clearPendingSwitchAgent();
+    pendingSwitchAgent = null;
+    emitPendingSwitchAgent();
     return true;
   }
   return false;

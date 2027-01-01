@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { type RefObject, createContext, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 /** Focuses `target` on mount; on unmount returns focus to `returnTo`, else the previously focused element. */
 export function useDialogFocus(
@@ -17,6 +17,24 @@ export function useDialogFocus(
     // Mount-only: focus moves once when the dialog opens.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+}
+
+/** Whether the Session behind a Structured view is building its sandbox image. */
+export const SandboxImageBuildingContext = createContext(false);
+
+/** Names the Session behind a Structured view, for a toast that can show on another Session's page. */
+export const SessionTitleContext = createContext("the Session");
+
+/** Waits for the dashboard's Session list to read the Session again. */
+export const RefreshSessionContext = createContext<((id: string) => Promise<boolean>) | null>(null);
+
+/** Closes a dialog waiting on a launch once that launch builds the sandbox image, so the progress shows. */
+export function useCloseOnBuild(waiting: boolean, building: boolean, close: () => void) {
+  useEffect(() => {
+    // The flag arrives from the Daemon, not from anything the user did here.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (waiting && building) close();
+  }, [waiting, building, close]);
 }
 
 /** Runs `action` with a busy flag that stays set on success (the dialog unmounts) and clears on failure. */

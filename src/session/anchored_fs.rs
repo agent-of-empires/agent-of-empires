@@ -157,6 +157,14 @@ pub struct ResolvedDataFile {
     _source: Option<AnchoredDir>,
 }
 
+/// Descriptor-free identity of the resolved publication slot, stable across
+/// atomic replacement of the JSON contents, exactly as `same_target` compares it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DataFileIdentity {
+    parent: (libc::dev_t, libc::ino_t),
+    leaf: OsString,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DataFileStamp {
     device: libc::dev_t,
@@ -229,6 +237,13 @@ impl ResolvedDataFile {
             parent = next;
         }
         unreachable!()
+    }
+
+    pub(crate) fn binding_identity(&self) -> Result<DataFileIdentity> {
+        Ok(DataFileIdentity {
+            parent: self.parent.identity()?,
+            leaf: self.leaf.clone(),
+        })
     }
 
     pub fn same_target(&self, other: &Self) -> Result<bool> {

@@ -241,7 +241,7 @@ async fn stored_fork_parents(
     profile: String,
 ) -> Result<Vec<Instance>, axum::response::Response> {
     let file_watch = state.file_watch.clone();
-    match tokio::task::spawn_blocking(move || {
+    match crate::server::preparation::spawn_blocking(move || {
         crate::session::Storage::new(&profile, file_watch)?.load()
     })
     .await
@@ -280,7 +280,7 @@ async fn sandboxed_terminal_fork_source(
     };
     let (tool, path) = (body.tool.clone(), body.path.clone());
     let new_folder = body.scratch || create_body_uses_worktree(body);
-    let checked = tokio::task::spawn_blocking(move || {
+    let checked = crate::server::preparation::spawn_blocking(move || {
         let source = match &parent_id {
             Some(parent) if source_id.is_none() => fork_parent(parent, false, &rows),
             _ => rows.first(),
@@ -357,7 +357,7 @@ async fn sandboxed_fork_source(
     refuse_own_sandbox_settings(body)?;
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     let tool = body.tool.clone();
-    let picked = tokio::task::spawn_blocking(move || {
+    let picked = crate::server::preparation::spawn_blocking(move || {
         let mut refusal = None;
         let source =
             rows.iter().find_map(
@@ -449,7 +449,7 @@ pub(super) async fn resolve_canonical_fork_seed(
         let source_id = source_id.to_owned();
         let requested_path = body.path.clone();
         let (source, _lifecycle, same_project) =
-            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            crate::server::preparation::spawn_blocking(move || -> anyhow::Result<_> {
                 use crate::session::SessionStore;
                 let native = crate::server::session_store::NativeSessionStore::open(
                     worker_state,
@@ -684,7 +684,7 @@ pub(crate) async fn default_view_for(
     let project_path = project_path.to_path_buf();
     let tool = tool.to_string();
     let agent_name = agent_name.map(str::to_string);
-    let structured = tokio::task::spawn_blocking(move || {
+    let structured = crate::server::preparation::spawn_blocking(move || {
         let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             &profile,
             &project_path,
@@ -749,7 +749,7 @@ async fn missing_structured_adapter(body: &CreateSessionBody, profile: &str) -> 
     let (command_override, sandboxed) = (body.command_override.clone(), body.sandbox == Some(true));
     let (scratch, trust_hooks, skip_on_create) =
         (body.scratch, body.trust_hooks, body.skip_on_create);
-    tokio::task::spawn_blocking(move || {
+    crate::server::preparation::spawn_blocking(move || {
         use crate::session::builder::structured::{
             preparation_hooks_apply, validate_structured_choice, StructuredChoice,
             StructuredChoiceError,
@@ -826,7 +826,7 @@ async fn request_structured_fork_capable(profile: &str, body: &CreateSessionBody
     let project_path = std::path::PathBuf::from(&body.path);
     let tool = body.tool.clone();
     let agent_name = body.agent_name.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::server::preparation::spawn_blocking(move || {
         crate::session::fork::structured_fork_capable_in(
             &profile,
             &project_path,
@@ -872,7 +872,7 @@ pub(crate) async fn first_free_pool_account(
     probe.source_profile = profile.to_owned();
     probe.runtime = crate::session::View::Structured;
     let store = Arc::clone(&state.acp_event_store);
-    tokio::task::spawn_blocking(move || {
+    crate::server::preparation::spawn_blocking(move || {
         crate::server::acp_reconciler::first_free_account_blocking(&store, &probe)
     })
     .await
@@ -884,7 +884,7 @@ pub(crate) async fn first_free_pool_account(
 /// or a session with its own launch command (`keeps`), stays on whichever pool account it names.
 async fn pins_account(tool: &str, profile: &str, keeps: bool) -> bool {
     let (tool, profile) = (tool.to_owned(), profile.to_owned());
-    tokio::task::spawn_blocking(move || {
+    crate::server::preparation::spawn_blocking(move || {
         let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
         if keeps {
             crate::session::account_pool::is_pooled(&config, &tool)
@@ -1145,7 +1145,7 @@ pub async fn review_creation_trust(
         .iter()
         .map(|row| row.title.clone())
         .collect();
-    let result = tokio::task::spawn_blocking(
+    let result = crate::server::preparation::spawn_blocking(
         move || -> anyhow::Result<crate::daemon::CreationTrustReview> {
             use crate::session::config::repo_config::{self, TrustSurface};
             anyhow::ensure!(!profile.is_empty(), "Missing profile");
@@ -1359,7 +1359,13 @@ pub(crate) fn run_create_hooks(
     if instance.sandbox_info.is_some() {
         // The create's cancel reaches a missing image's pull, which may be shared.
         instance
-            .ensure_container_with_hook_in(store, cancel, None, Instance::mint_before_start_env)
+            .ensure_container_reporting(
+                store,
+                cancel,
+                None,
+                Instance::mint_before_start_env,
+                progress,
+            )
             .map_err(|error| {
                 crate::server::session_service::CreationCancelled::or_error(cancel, error)
             })?;
@@ -1540,7 +1546,7 @@ pub(super) async fn claim_suggestion_link(
     let starting = crate::plugin::suggestions::mark_starting(session_id);
     let (item, claim_id) = (origin.clone(), session_id.to_owned());
     let auto_start = auto_start.cloned();
-    let claimed = tokio::task::spawn_blocking(move || {
+    let claimed = crate::server::preparation::spawn_blocking(move || {
         // Liveness is read under the instances lock the claim holds, so a Session
         // a concurrent start just recorded cannot be judged gone.
         let rows = instances.blocking_read();
@@ -1652,7 +1658,7 @@ pub(super) async fn settle_suggestion_link(
         return;
     };
     let (origin, session_id) = (origin.clone(), session_id.clone());
-    let settled = tokio::task::spawn_blocking(move || {
+    let settled = crate::server::preparation::spawn_blocking(move || {
         host.with_suggestions_db(|conn, _| {
             let settle = if created {
                 crate::plugin::suggestions::settle_link
@@ -1695,7 +1701,7 @@ async fn record_suggestion_start(
         return;
     };
     let id = origin.id.clone();
-    let criterion = tokio::task::spawn_blocking(move || {
+    let criterion = crate::server::preparation::spawn_blocking(move || {
         host.with_suggestions_db(|conn, profile| {
             crate::plugin::suggestions::find_item_with_mapping(conn, profile, &provider, &id)
         })
@@ -2012,7 +2018,7 @@ pub(crate) async fn create_session_with(
     if sandbox_omitted && !state.cityhall_mode {
         let profile = body.profile.clone().unwrap_or(default_profile.clone());
         let path = std::path::PathBuf::from(&body.path);
-        body.sandbox = match tokio::task::spawn_blocking(move || {
+        body.sandbox = match crate::server::preparation::spawn_blocking(move || {
             super::cli_create::default_sandbox(&profile, &path)
         })
         .await
@@ -2229,7 +2235,7 @@ pub(crate) async fn create_session_with(
     }
     if let Some(origin) = body.suggestion.clone() {
         let host = state.plugin_host.clone();
-        let published = tokio::task::spawn_blocking(move || {
+        let published = crate::server::preparation::spawn_blocking(move || {
             let Some(host) = host else {
                 return Ok(None);
             };
@@ -2397,7 +2403,7 @@ pub(crate) async fn create_session_with(
         let project_path = std::path::PathBuf::from(&body.path);
         let tool = body.tool.clone();
         let agent_name = body.agent_name.clone();
-        let acp_capable = tokio::task::spawn_blocking(move || {
+        let acp_capable = crate::server::preparation::spawn_blocking(move || {
             agent_is_acp_capable(&profile, &project_path, &tool, agent_name.as_deref())
         })
         .await
@@ -2632,7 +2638,7 @@ pub(crate) async fn create_session_with(
         let profile = validation_profile.to_string();
         let path = std::path::PathBuf::from(&body.path);
         let (tool, agent_name) = (body.tool.clone(), body.agent_name.clone());
-        let refusal = tokio::task::spawn_blocking(move || {
+        let refusal = crate::server::preparation::spawn_blocking(move || {
             crate::session::fork::sandbox_fork_refusal_in(
                 &profile,
                 &path,
@@ -2775,7 +2781,7 @@ pub(crate) async fn create_session_with(
     let key = body.idempotency_key;
     let task_progress = Arc::clone(&progress);
     let task_reference = reference.to_string();
-    let created = tokio::spawn(async move {
+    let created = crate::server::preparation::spawn(async move {
         let _idempotency_guard = _idempotency_guard;
         let _registration = registration;
         let _creation_profile = _creation_profile;

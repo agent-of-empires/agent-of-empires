@@ -16,8 +16,8 @@ use super::code::LoginCode;
 use super::AgentLogin;
 use crate::containers::RuntimeKind;
 use crate::session::config::container_config::{
-    ensure_shared_credential_file, login_target_with_command, read_shared_credential,
-    CONTAINER_HOME,
+    declared_sandbox_layers, ensure_shared_credential_file, login_target_with_command,
+    read_shared_credential, CONTAINER_HOME,
 };
 use crate::session::config::SharedCredentialMode;
 
@@ -377,11 +377,8 @@ struct Parts {
 }
 
 impl LoginHelper {
-    /// Logs in the file the sandboxes of `tool` are gated on, as
-    /// [`sandbox_login_status`](crate::session::config::container_config::sandbox_login_status) reads it.
-    /// `command` is the one a session's launch runs for `tool` when it overrides the
-    /// profile's; `None` is the profile's.
-    pub async fn start(
+    #[cfg(test)]
+    async fn start(
         profile: &str,
         tool: &str,
         command: Option<&str>,
@@ -391,10 +388,15 @@ impl LoginHelper {
         Self::start_admitted(profile, tool, command, force, &never, &|spawn| spawn()).await
     }
 
-    /// As [`start`](Self::start), spawning through `admit`: it may refuse, and what it does
-    /// around the spawn happens before the wait for the sign-in URL, so a caller can own the
-    /// helper from its first moment. `cancel` ends the preparation, the image pull included,
-    /// and releases the login lock.
+    /// Logs in the file the sandboxes of `tool` are gated on, as
+    /// [`sandbox_login_status`](crate::session::config::container_config::sandbox_login_status) reads it.
+    /// `command` is the one a session's launch runs for `tool` when it overrides the
+    /// profile's; `None` is the profile's.
+    ///
+    /// Spawns through `admit`: it may refuse, and what it does around the spawn happens before
+    /// the wait for the sign-in URL, so a caller can own the helper from its first moment.
+    /// `cancel` ends the preparation, the image pull and layer build included, and releases
+    /// the login lock.
     pub async fn start_admitted(
         profile: &str,
         tool: &str,
@@ -408,7 +410,7 @@ impl LoginHelper {
             tool.to_string(),
             command.map(str::to_string),
         );
-        let (config, runtime, target, lock) =
+        let (config, runtime, target, lock, layers) =
             blocking("the sandbox login preparation", move || {
                 let config =
                     crate::session::config::profile_config::resolve_config_or_warn(&profile);
@@ -433,7 +435,12 @@ impl LoginHelper {
                 if !force && target.login.usable(content.as_deref()) {
                     return Err(LoginError::AlreadyLoggedIn);
                 }
-                Ok((config, runtime, target, lock))
+                let command = command
+                    .filter(|command| !command.is_empty())
+                    .unwrap_or_else(|| config.session.launch_command_for(&tool));
+                let layers =
+                    declared_sandbox_layers(&tool, Some(command.as_str()), &config.session);
+                Ok((config, runtime, target, lock, layers))
             })
             .await?;
         // A held flock cannot be interrupted: a cancel takes effect once the step returns.
@@ -472,9 +479,18 @@ impl LoginHelper {
         // The automatic image may fall back to its minor tag: the helper runs what was ensured.
         let pull_cancel = cancel.clone();
         let pulled = tokio::task::spawn_blocking(move || {
-            runtime
+            let base = runtime
                 .ensure_image(&image, automatic, &pull_cancel)
-                .map_err(|e| anyhow::anyhow!("pulling the sandbox image: {e}"))
+                .map_err(|e| anyhow::anyhow!("pulling the sandbox image: {e}"))?;
+            runtime
+                .ensure_layered_image(&base, &layers, &pull_cancel, &|_| {})
+                .map(|layered| {
+                    if let Some(error) = layered.error {
+                        tracing::warn!(target: "containers.image", "sandbox login: plugin image layers not added: {error:?}");
+                    }
+                    layered.image
+                })
+                .map_err(|e| anyhow::anyhow!("building the sandbox image: {e}"))
         })
         .await
         .context("the sandbox image task failed")?;

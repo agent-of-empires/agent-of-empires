@@ -7,6 +7,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::*;
 
 use crate::session::Instance;
+use crate::tui::dialogs::wrap_to_width;
 use crate::tui::session_state::StatusColor;
 use crate::tui::styles::Theme;
 
@@ -37,21 +38,21 @@ impl<'a> CachedPreview<'a> {
 }
 
 /// Row count of the Agent-view info header (profile/tool, path, status,
-/// optional sandbox line, optional worktree block) for `instance`.
+/// optional sandbox lines, optional worktree block) for `instance` at `width` columns.
 ///
 /// Exposed at the module level so callers outside `Preview::render_with_cache`
 /// can compute the same split. In particular, render queues the live-send
 /// worker to size the tmux pane to the OUTPUT portion, not the full inner. The
 /// output portion is
-/// `inner.height - agent_info_height(inst) - 1`: subtract the info
+/// `inner.height - agent_info_height(inst, width) - 1`: subtract the info
 /// header, then subtract one more row for the inner ` Output ` banner
 /// that `render_output_cached` draws on top of the output sub-rect (a
 /// `Borders::TOP` block consumes one row). If the agent renders into a
 /// taller pane than the visible output area, the top of its output gets
 /// clipped on every frame and the user sees content shifted up.
-pub fn agent_info_height(instance: &Instance) -> u16 {
+pub fn agent_info_height(instance: &Instance, width: u16) -> u16 {
     let base: u16 = 3; // profile+tool / path / status
-    let sandbox_lines: u16 = if instance.is_sandboxed() { 1 } else { 0 };
+    let sandbox_lines = sandbox_lines(instance, width).len() as u16;
     if let Some(wt) = instance.worktree_info.as_ref() {
         // blank + header + branch + main (+ optional base)
         let base_branch_line: u16 = if wt.base_branch.is_some() { 1 } else { 0 };
@@ -62,21 +63,37 @@ pub fn agent_info_height(instance: &Instance) -> u16 {
 }
 
 /// Row count of the Terminal-view (and Tool-view) info header
-/// (title / path / status, plus one optional sandbox row) for
-/// `instance`.
+/// (title / path / status, plus optional sandbox rows) for
+/// `instance` at `width` columns.
 ///
 /// Symmetric with [`agent_info_height`]: the live-send sync resize
 /// against a terminal target needs the OUTPUT portion of the preview
-/// pane, which is `inner.height - terminal_info_height(inst) - 1`
+/// pane, which is `inner.height - terminal_info_height(inst, width) - 1`
 /// (info header + one row for the inner ` Terminal Output ` banner).
-pub fn terminal_info_height(instance: &Instance) -> u16 {
+pub fn terminal_info_height(instance: &Instance, width: u16) -> u16 {
     let base: u16 = 3; // title / path / status
-    let sandbox_lines: u16 = if instance.sandbox_info.as_ref().is_some_and(|s| s.enabled) {
-        1
-    } else {
-        0
+    base + sandbox_lines(instance, width).len() as u16
+}
+
+/// The container name, then why it runs its base image, wrapped to `width` columns.
+fn sandbox_lines(instance: &Instance, width: u16) -> Vec<(&'static str, String)> {
+    const IMAGE: &str = "Image:   ";
+    let Some(sandbox) = instance.sandbox_info.as_ref().filter(|s| s.enabled) else {
+        return Vec::new();
     };
-    base + sandbox_lines
+    let mut lines = vec![("Sandbox: ", sandbox.container_name.clone())];
+    // An archived or trashed Session can't recreate its container, as the text advises.
+    let actionable = !instance.is_archived() && !instance.is_trashed();
+    if instance.sandbox_image_building {
+        lines.push((IMAGE, "Building the sandbox image".to_owned()));
+    } else if let Some(error) = instance.sandbox_image_error.filter(|_| actionable) {
+        // The floor keeps a sliver of a pane from filling up with one-word rows.
+        let value_width = usize::from(width).saturating_sub(IMAGE.len()).max(20);
+        let rows = wrap_to_width(error.user_text(), value_width);
+        let labels = std::iter::once(IMAGE).chain(std::iter::repeat("         "));
+        lines.extend(labels.zip(rows));
+    }
+    lines
 }
 
 /// The geometry of the preview body, computed once so every consumer agrees on
@@ -174,8 +191,12 @@ impl Preview {
         // One source of truth for the header / banner / output split. Compact
         // viewports and the hidden-header toggle both collapse to "output owns
         // the whole area" inside `PreviewLayout::compute`.
-        let layout =
-            PreviewLayout::compute(area, compact, show_info, terminal_info_height(instance));
+        let layout = PreviewLayout::compute(
+            area,
+            compact,
+            show_info,
+            terminal_info_height(instance, area.width),
+        );
 
         if let Some(info_area) = layout.info {
             // Minimal info for terminal view.
@@ -208,13 +229,11 @@ impl Preview {
                     ),
                 ]),
             ];
-            if let Some(sandbox) = &instance.sandbox_info {
-                if sandbox.enabled {
-                    info_lines.push(Line::from(vec![
-                        Span::styled("Sandbox: ", Style::default().fg(theme.dimmed)),
-                        Span::styled(&sandbox.container_name, Style::default().fg(theme.sandbox)),
-                    ]));
-                }
+            for (label, value) in sandbox_lines(instance, area.width) {
+                info_lines.push(Line::from(vec![
+                    Span::styled(label, Style::default().fg(theme.dimmed)),
+                    Span::styled(value, Style::default().fg(theme.sandbox)),
+                ]));
             }
             frame.render_widget(Paragraph::new(info_lines), info_area);
         }
@@ -301,7 +320,12 @@ impl Preview {
     ) {
         // One source of truth for the split. With the header hidden or the
         // viewport compact the output claims the whole pane.
-        let layout = PreviewLayout::compute(area, compact, show_info, agent_info_height(instance));
+        let layout = PreviewLayout::compute(
+            area,
+            compact,
+            show_info,
+            agent_info_height(instance, area.width),
+        );
         if let Some(info_area) = layout.info {
             Self::render_info(frame, info_area, instance, theme, idle_decay_window);
         }
@@ -368,13 +392,11 @@ impl Preview {
         ]);
 
         // Add sandbox information if present
-        if let Some(sandbox) = &instance.sandbox_info {
-            if sandbox.enabled {
-                info_lines.push(Line::from(vec![
-                    Span::styled("Sandbox: ", Style::default().fg(theme.dimmed)),
-                    Span::styled(&sandbox.container_name, Style::default().fg(theme.sandbox)),
-                ]));
-            }
+        for (label, value) in sandbox_lines(instance, area.width) {
+            info_lines.push(Line::from(vec![
+                Span::styled(label, Style::default().fg(theme.dimmed)),
+                Span::styled(value, Style::default().fg(theme.sandbox)),
+            ]));
         }
 
         // Add worktree information if present

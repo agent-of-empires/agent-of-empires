@@ -5,7 +5,7 @@ import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
 import { reportError, reportInfo } from "../../lib/toastBus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
-import { useConfirmKeys, useDialogFocus } from "../dialogHooks";
+import { useCloseOnBuild, useConfirmKeys, useDialogFocus } from "../dialogHooks";
 
 // The Daemon persists the tool swap before launch hooks, so a failed restart may still have switched.
 const MAY_HAVE_APPLIED = "The switch may already have applied.";
@@ -27,6 +27,7 @@ export function SwitchToolDialog({
   hasWorktree,
   profile,
   onClose,
+  building = false,
   returnFocusTo,
 }: {
   sessionId: string;
@@ -36,6 +37,8 @@ export function SwitchToolDialog({
   hasWorktree: boolean;
   profile: string;
   onClose: () => void;
+  /** The Session is building its sandbox image. */
+  building?: boolean;
   /** Restores focus here on close; the menu item that opened the dialog is already gone. */
   returnFocusTo?: RefObject<HTMLElement | null>;
 }) {
@@ -69,6 +72,8 @@ export function SwitchToolDialog({
       live = false;
     };
   }, [profile, isSandboxed, hasWorktree]);
+
+  useCloseOnBuild(busy, building, onClose);
 
   const confirm = async () => {
     if (!picked || sendingRef.current) return;

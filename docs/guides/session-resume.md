@@ -162,6 +162,10 @@ With `auto_resume_on_restart = false`, a manual start or restart can start fresh
 
 For host Terminal launches, the Daemon resolves allowed environment passthrough values, including variables referenced by profile entries. Exporting a variable only in the calling shell does not supply it to an already-running Daemon. Configure the variable where the Daemon runs, then restart it through its launcher or service manager.
 
+In the dashboard, a sandboxed **Continue** switch to Terminal stays open while the sandbox image builds and shows that progress in the dialog. If a failed resume probe blocks Continue, explicitly choose **Fresh** to start a new conversation without deleting the original. If the switch plan changes, review the updated plan before confirming again.
+
+If the dashboard loses the reply to **Switch Agent**, it refreshes the Session. Check which Agent is running before trying another switch: the earlier request may still finish. If the refresh fails, refresh the dashboard before checking.
+
 If AoE cannot prove that a switch to Terminal launched its own pane, it leaves the switch pending and preserves the existing pane and conversation.
 
 To recover an unproven terminal handoff, close its exact pane explicitly in tmux

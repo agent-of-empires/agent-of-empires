@@ -208,6 +208,7 @@ fn a_cancellation_before_the_daemon_names_the_creation_is_delivered_later() {
         title: "Delayed".into(),
         profile: "default".into(),
         phase: CreationPhase::CreateHooks,
+        building_image: false,
         command: None,
         output: Vec::new(),
         cancelled: false,

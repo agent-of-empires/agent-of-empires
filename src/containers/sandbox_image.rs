@@ -97,10 +97,27 @@ pub(crate) fn ensure_sandbox_image(
     image: &str,
     automatic: bool,
 ) -> anyhow::Result<String> {
-    let minor = (automatic && image == automatic_sandbox_image())
+    ensure_with_fallback(source, image, fallback_tag(image, automatic))
+}
+
+/// The tag that may stand in for `image`, which only the automatic image has.
+fn fallback_tag(image: &str, automatic: bool) -> Option<&'static str> {
+    (automatic && image == automatic_sandbox_image())
         .then_some(AUTOMATIC.minor.as_deref())
-        .flatten();
-    ensure_with_fallback(source, image, minor)
+        .flatten()
+}
+
+/// [`ensure_sandbox_image`] without pulling: the fallback when only it is on the host.
+pub(crate) fn local_sandbox_image(
+    image: &str,
+    automatic: bool,
+    exists: impl Fn(&str) -> Result<bool, DockerError>,
+) -> Result<String, DockerError> {
+    Ok(match fallback_tag(image, automatic) {
+        Some(minor) if !exists(image)? && exists(minor)? => minor,
+        _ => image,
+    }
+    .to_string())
 }
 
 /// Neither automatic tag could be pulled. The tags are derived from the AoE version, so

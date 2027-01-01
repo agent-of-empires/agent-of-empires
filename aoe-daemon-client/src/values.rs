@@ -270,6 +270,34 @@ impl ProjectScope {
     }
 }
 
+/// Why a sandbox runs its base image instead of the one with its agent plugin's layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxImageError {
+    BuildFailed,
+    BuildTimedOut,
+    UnsupportedRuntime,
+    /// The base image declares ONBUILD steps, so no retry helps until the image changes.
+    BaseImageOnbuild,
+    /// A reason a newer version recorded.
+    #[serde(other)]
+    Unknown,
+}
+
+impl SandboxImageError {
+    pub fn user_text(self) -> &'static str {
+        match self {
+            Self::BuildFailed => "Couldn't add the plugin's tools to this sandbox, so its agent may be missing. Run `aoe logs` for the reason. To try again, recreate the container from the web dashboard.",
+            Self::BuildTimedOut => "Adding the plugin's tools took longer than 10 minutes, so this sandbox started without them and its agent may be missing. To try again, recreate the container from the web dashboard.",
+            Self::UnsupportedRuntime => {
+                "Apple Container can't add the plugin's tools, so this sandbox's agent may be missing. Use Docker or Podman for this agent."
+            }
+            Self::BaseImageOnbuild => "The sandbox image declares ONBUILD steps, so AoE can't add the plugin's tools and this sandbox's agent may be missing. Use an image without ONBUILD steps: recreating the container helps only once the image has changed.",
+            Self::Unknown => "Couldn't add the plugin's tools to this sandbox, so its agent may be missing. To try again, recreate the container from the web dashboard.",
+        }
+    }
+}
+
 /// How far a session's `/mcp` credential reaches. `Inherit` defers to the next layer up and
 /// is never an effective level.
 #[derive(

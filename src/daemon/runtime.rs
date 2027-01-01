@@ -38,6 +38,9 @@ pub struct CreationProgress {
     pub title: String,
     pub profile: String,
     pub phase: CreationPhase,
+    /// The phase is waiting for a build of the sandbox image.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub building_image: bool,
     /// Hook command currently running, when the phase runs commands.
     pub command: Option<String>,
     /// Bounded tail of the current phase output, oldest first.

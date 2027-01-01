@@ -760,10 +760,7 @@ async fn sandbox_image_status_pull_and_cancel_round_trip() {
 
     let runtime =
         crate::containers::ContainerRuntime::from(crate::session::ContainerRuntimeName::default());
-    let key = image_pull::PullKey {
-        runtime: runtime.display_name(),
-        image: IMAGE.into(),
-    };
+    let key = runtime.pull_key(IMAGE);
     // Ends by itself at the deadline, so a broken cancel fails the test instead of leaving
     // the router's waiter blocked through the runtime's shutdown.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);

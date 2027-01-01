@@ -479,7 +479,7 @@ async fn run(req: &Req) -> Res {
             });
             Res::StartedBatch(
                 client
-                    .start_suggestions(&body, items.len())
+                    .start_suggestions(&body)
                     .await
                     .map(|answers| {
                         answers

@@ -2,6 +2,14 @@
   "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
+      "id": "connectivity.preparation-liveness",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/lib/preparationFetch.test.ts", "src/lib/api.test.ts"],
+      "components": ["web/src/lib/preparationFetch.ts", "web/src/lib/api.ts"],
+      "notes": "Preparation keeps one original POST pending while only its own advancing heartbeat extends the quiet window. Short injected windows cover continued liveness with Promise.withResolvers and AbortSignal.any both absent, missing/unrelated/frozen progress, changed epoch/profile, caller cancellation through body consumption and explicit caller-scope listener cleanup. Repeated lifecycle-busy terminal responses release every fallback listener before retrying with the same caller signal. Recreate distinguishes definite daemon failures from plain-text/JSON proxy timeouts and uncertain error headers, and accepts successful headers without waiting for a body. No real multi-minute wait is exercised."
+    },
+    {
       "id": "acp.current-native-authority",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -2409,7 +2417,7 @@
         "web/src/lib/pendingCreates.ts",
         "web/src/lib/creatingSessions.ts"
       ],
-      "notes": "Launch keeps the form, with Creating session... on its button, until the create's progress (long-polled by its idempotency key with wait=session_id, retried every 100ms while it 404s before the create registers, then at the 700ms poll rate if it keeps failing) names the Session, which the Daemon does as soon as it accepts the create; then the form closes and the app opens the Session once a list read has its row, so kept views stay mounted (without the row, or after a 3s deadline, it opens anyway), which shows the create's stage, running on_create hook and its output until it leaves Creating. After the form closes, its background poll is the create's only poller, one request at a time, and records progress for the Session's view until the create settles; a missed read is retried, and after a run of them the view polls for itself. A create sent from another tab, or one whose wizard gave up past the replay window, is polled by the view under the row's key one request at a time; a row with no key (a plugin or MCP create) is asked by its Session id only whether a create is behind it. One with no create behind it (a Daemon restart mid-create) says its outcome is unknown and offers Delete, which the Daemon runs without waiting out the dead create's reservation. A refusal before that, an unapproved status hooks one included (the Daemon refuses it before the row, so the wait answer ends unnamed), stays in the form's failure box; one after it toasts with Reopen, which shows a status hooks refusal as the same question, and a success toasts only when another Session is open. A naming answer that lands after the create settled opens nothing."
+      "notes": "Launch keeps the form, with Creating session... on its button, until the create's progress (long-polled by its idempotency key with wait=session_id, retried every 100ms while it 404s before the create registers, then at the 700ms poll rate if it keeps failing) names the Session, which the Daemon does as soon as it accepts the create; then the form closes and the app opens the Session once a list read has its row, so kept views stay mounted (without the row, or after a 3s deadline, it opens anyway), which shows the create's stage ('Building the sandbox image' while a plugin's image layers are built), running on_create hook and its output until it leaves Creating. After the form closes, its background poll is the create's only poller, one request at a time, and records progress for the Session's view until the create settles; a missed read is retried, and after a run of them the view polls for itself. A create sent from another tab, or one whose wizard gave up past the replay window, is polled by the view under the row's key one request at a time; a row with no key (a plugin or MCP create) is asked by its Session id only whether a create is behind it. One with no create behind it (a Daemon restart mid-create) says its outcome is unknown and offers Delete, which the Daemon runs without waiting out the dead create's reservation. A refusal before that, an unapproved status hooks one included (the Daemon refuses it before the row, so the wait answer ends unnamed), stays in the form's failure box; one after it toasts with Reopen, which shows a status hooks refusal as the same question, and a success toasts only when another Session is open. A naming answer that lands after the create settled opens nothing."
     },
     {
       "id": "wizard.attach-existing-worktree",
@@ -3240,7 +3248,19 @@
         "web/src/components/sidebar/SessionActions.tsx",
         "web/src/lib/api.ts"
       ],
-      "notes": "Offered only for a sandboxed, unarchived session that is not creating or deleting. The confirmation names what is lost, sends one POST, and stays open with the server's message on a refusal. The daemon side is covered by recreate_container_removes_the_container_before_the_agent_restarts."
+      "notes": "Offered only for a sandboxed, unarchived session that is not creating or deleting. The confirmation names what is lost, sends one POST, and stays open with the server's message on a refusal. Quiet timeouts warn that the outcome is unknown and to inspect the Session before retrying, including after the dialog closes. The daemon side is covered by recreate_container_removes_the_container_before_the_agent_restarts."
+    },
+    {
+      "id": "sidebar.recreate-container-unknown-live",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/session-actions.spec.ts"],
+      "components": [
+        "web/src/components/sidebar/RecreateContainerDialog.tsx",
+        "web/src/lib/preparationFetch.ts",
+        "web/src/lib/api.ts"
+      ],
+      "notes": "A real isolated daemon handles one Recreate POST whose response is withheld as transport fault injection. The proof checks the seeded Session ID, POST method, expected start_failed daemon response and preparation-key-correlated GETs. With both Safari 17.4 APIs absent and scaled client quiet timers, the dashboard warns to inspect the Session before retrying, never claiming success or sending a second mutation. Saves a screenshot."
     },
     {
       "id": "sidebar.recreate-container-layout",
@@ -7306,6 +7326,14 @@
       "specs": ["src/components/__tests__/SessionRowTriage.test.tsx"],
       "components": ["web/src/components/sidebar/RowBadges.tsx"],
       "notes": "A row with a Session that has created_without_setup (a collapsed group row if any of its Sessions does) shows a muted \"Created without setup\" icon-only chip, labelled for hover and screen readers; an untagged row shows none."
+    },
+    {
+      "id": "sidebar.sandbox-image-error-chip",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/components/__tests__/SessionRowTriage.test.tsx"],
+      "components": ["web/src/components/sidebar/RowBadges.tsx", "web/src/components/sidebar/SessionRow.tsx"],
+      "notes": "A row with a Session whose plugin image layers could not be built shows a \"base image\" chip that names the reason on hover. Keyboard focus on the row shows it in the row's tooltip, and a touch device shows it as a line under the label in place of the chip. Archived and trashed Sessions show neither, since they cannot recreate the container, and a Session being rebuilt shows neither too. While an image is being built, the row reads \"Building the sandbox image\" under its label and the structured view shows the same banner."
     },
     {
       "id": "sidebar.session-new-session",

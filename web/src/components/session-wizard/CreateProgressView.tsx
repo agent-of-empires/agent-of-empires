@@ -4,6 +4,7 @@ import type { CreateProgress } from "../../lib/types";
 const STAGE_LABEL: Record<CreateProgress["stage"], string> = {
   preparing: "Setting up workspace",
   pulling_image: "Pulling latest image",
+  building_image: "Building the sandbox image",
   starting_container: "Starting container",
   running_hooks: "Running on_create hooks",
   starting: "Starting session",

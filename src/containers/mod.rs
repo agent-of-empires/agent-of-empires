@@ -1,4 +1,5 @@
 pub mod container_interface;
+pub mod derived_image;
 pub mod error;
 mod execution;
 pub mod image_pull;
@@ -506,8 +507,15 @@ mod tests {
         std::fs::write(
             &docker,
             format!(
-                "#!/bin/sh\nprintf '%s %s\\n' \"$DOCKER_HOST\" \"$*\" >> '{}'\n",
-                calls.display()
+                "#!/bin/sh\nprintf '%s %s\\n' \"$DOCKER_HOST\" \"$*\" >> '{}'\n{}",
+                calls.display(),
+                r#"case "$*" in
+    "image inspect aoe-sandbox:"*) [ -e "${0%/*}/built" ] || { echo "No such image" >&2; exit 1; } ;;
+    "image inspect --format"*) echo sha256:0123456789abcdef ;;
+    "image inspect"*) echo '[{"Config":{}}]' ;;
+    build*) : > "${0%/*}/built" ;;
+esac
+"#
             ),
         )
         .unwrap();
@@ -538,6 +546,26 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&calls).unwrap().trim(),
             "tcp://created:2375 inspect --format {{json .Config.Entrypoint}}|{{json .HostConfig.Init}}|{{json .Config.StopTimeout}}|{{json .State.Pid}} c1\ntcp://created:2375 stop c1"
+        );
+
+        // A layered image is inspected, looked up and built where the create runs.
+        std::fs::remove_file(&calls).unwrap();
+        let layers = [aoe_plugin_api::agent_integration::AgentSandboxLayer {
+            run: vec![vec!["true".into()]],
+            env: Default::default(),
+        }];
+        let runtime = ContainerRuntime::docker().for_create(&config.environment);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let layered = runtime
+            .ensure_layered_image("img", &layers, &cancel, &|_| {})
+            .unwrap();
+        assert_eq!(layered.error, None);
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(log.contains(" build -t "), "{log}");
+        assert!(
+            log.lines()
+                .all(|line| line.starts_with("tcp://created:2375 ")),
+            "{log}"
         );
     }
 

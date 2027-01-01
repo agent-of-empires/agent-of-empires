@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 
+import { RefreshSessionContext, SandboxImageBuildingContext, SessionTitleContext } from "../dialogHooks";
 import { SwitchAgentModal } from "./SwitchAgentModal";
 import { reportError } from "../../lib/toastBus";
 
@@ -31,6 +32,8 @@ const mockFetchAgents = vi.mocked(fetchAcpAgents);
 const mockSwitch = vi.mocked(switchAcpAgent);
 const mockPrimer = vi.mocked(fetchContextPrimer);
 
+type SwitchFailure = { ok: false; outcomeUnknown?: true };
+
 beforeEach(() => {
   vi.clearAllMocks();
   mockFetchAgents.mockResolvedValue([
@@ -55,11 +58,14 @@ beforeEach(() => {
     },
   ]);
   mockSwitch.mockResolvedValue({
-    session_id: "s-1",
-    agent: "codex",
-    before_seq: 41,
-    switch_seq: 42,
-    status: "switched",
+    ok: true,
+    data: {
+      session_id: "s-1",
+      agent: "codex",
+      before_seq: 41,
+      switch_seq: 42,
+      status: "switched",
+    },
   });
   mockPrimer.mockResolvedValue({
     primer: "user: hi\nagent: hello",
@@ -76,20 +82,25 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function mount(props?: Partial<React.ComponentProps<typeof SwitchAgentModal>>) {
+function mount(
+  props?: Partial<React.ComponentProps<typeof SwitchAgentModal>>,
+  refreshSession: React.ContextType<typeof RefreshSessionContext> = null,
+) {
   const onClose = vi.fn();
   const onPrefill = vi.fn();
   const utils = render(
-    <SwitchAgentModal
-      open
-      sessionId="s-1"
-      sessionTitle="Login test"
-      currentAgent="claude"
-      onClose={onClose}
-      onPrefill={onPrefill}
-      trigger="rate_limit"
-      {...props}
-    />,
+    <RefreshSessionContext.Provider value={refreshSession}>
+      <SwitchAgentModal
+        open
+        sessionId="s-1"
+        sessionTitle="Login test"
+        currentAgent="claude"
+        onClose={onClose}
+        onPrefill={onPrefill}
+        trigger="rate_limit"
+        {...props}
+      />
+    </RefreshSessionContext.Provider>,
   );
   return { onClose, onPrefill, ...utils };
 }
@@ -199,18 +210,135 @@ describe("SwitchAgentModal (rate_limit)", () => {
     }
   });
 
-  it.each([
-    ["a rejection", () => mockSwitch.mockRejectedValue(new Error("boom")), /boom/],
-    // The api helper returns null on 4xx/5xx without throwing.
-    ["a null response", () => mockSwitch.mockResolvedValue(null), /server returned no response/i],
-  ])("surfaces a switch failure (%s) and keeps the modal open", async (_label, arrange, message) => {
-    arrange();
-    const { findByText, findByRole, onPrefill, onClose } = mount();
+  it("keeps the existing retryable failure for a definite switch error", async () => {
+    mockSwitch.mockResolvedValue({ ok: false });
+    const refresh = vi.fn();
+    const { findByText, findByRole, onPrefill, onClose } = mount(undefined, refresh);
     fireEvent.click(await findByText(/Continue in Codex/));
-    await findByText(message);
+    await findByText(/The switch failed, and the Agent may have stopped/);
     expect(((await findByRole("button", { name: "Continue in Codex" })) as HTMLButtonElement).disabled).toBe(false);
+    expect(refresh).not.toHaveBeenCalled();
     expect(mockPrimer).not.toHaveBeenCalled();
     expect(onPrefill).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("waits for the Session refresh, then shows an unknown outcome without offering a retry", async () => {
+    mockSwitch.mockResolvedValueOnce({ ok: false, outcomeUnknown: true });
+    const read = Promise.withResolvers<boolean>();
+    const refresh = vi.fn(() => read.promise);
+    const view = mount({ sessionId: "unknown-visible" }, refresh);
+    const confirm = await view.findByRole("button", { name: "Continue in Codex" });
+    fireEvent.click(confirm);
+
+    expect((await view.findByRole("status")).textContent).toBe("Refreshing Session...");
+    expect(refresh).toHaveBeenCalledExactlyOnceWith("unknown-visible");
+    expect(view.queryByRole("alert")).toBeNull();
+    const close = view.getByRole("button", { name: "Close" }) as HTMLButtonElement;
+    expect(close.disabled).toBe(true);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(view.onClose).not.toHaveBeenCalled();
+
+    await act(async () => read.resolve(true));
+    expect(view.getByRole("alert").textContent).toMatch(
+      /couldn’t confirm.*check which Agent is running in the refreshed Session/,
+    );
+    expect(view.getAllByRole("button")).toEqual([close]);
+    expect(document.activeElement).toBe(close);
+    expect(mockSwitch).toHaveBeenCalledTimes(1);
+    expect(mockPrimer).not.toHaveBeenCalled();
+    expect(view.onPrefill).not.toHaveBeenCalled();
+    fireEvent.click(close);
+    expect(view.onClose).toHaveBeenCalledOnce();
+    expect(reportError).not.toHaveBeenCalled();
+  });
+
+  it("closes once for an image build, stays open when reopened, and names the Session in a later failure", async () => {
+    const held = Promise.withResolvers<SwitchFailure>();
+    mockSwitch.mockReturnValue(held.promise);
+    const onClose = vi.fn();
+    const modal = (open: boolean, building: boolean) => (
+      <SandboxImageBuildingContext.Provider value={building}>
+        <SessionTitleContext.Provider value="Groceries">
+          <SwitchAgentModal open={open} sessionId="s-1" currentAgent="claude" onClose={onClose} onPrefill={vi.fn()} />
+        </SessionTitleContext.Provider>
+      </SandboxImageBuildingContext.Provider>
+    );
+    const { rerender, findByText } = render(modal(true, false));
+    fireEvent.click(await findByText(/Switch to Codex/));
+    rerender(modal(true, true));
+    rerender(modal(false, true));
+    rerender(modal(true, true));
+    await findByText("Switching...");
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    rerender(modal(false, true));
+    held.resolve({ ok: false });
+    await waitFor(() =>
+      expect(reportError).toHaveBeenCalledWith(
+        "Couldn't switch Groceries to Codex. Its Agent may have stopped. Open the Session to start it, or try the switch again.",
+      ),
+    );
+  });
+
+  it("names the Session in a failure after the user left it with the dialog open", async () => {
+    const held = Promise.withResolvers<SwitchFailure>();
+    mockSwitch.mockReturnValue(held.promise);
+    const view = mount({ trigger: "manual", sessionTitle: "Left behind" });
+    fireEvent.click(await view.findByRole("button", { name: "Switch to Codex" }));
+    view.unmount();
+    await act(async () => held.resolve({ ok: false }));
+    expect(reportError).toHaveBeenCalledWith(
+      "Couldn't switch Left behind to Codex. Its Agent may have stopped. Open the Session to start it, or try the switch again.",
+    );
+  });
+
+  it("keeps the switch exclusive through auto-dismiss and unmount until the refresh settles", async () => {
+    const post = Promise.withResolvers<SwitchFailure>();
+    const read = Promise.withResolvers<boolean>();
+    const refresh = vi.fn(() => read.promise);
+    const onPrefill = vi.fn();
+    mockSwitch.mockReturnValueOnce(post.promise);
+    const modal = (building: boolean, onClose: () => void) => (
+      <RefreshSessionContext.Provider value={refresh}>
+        <SandboxImageBuildingContext.Provider value={building}>
+          <SwitchAgentModal
+            open
+            sessionId="unknown-build"
+            sessionTitle="Groceries"
+            currentAgent="claude"
+            onClose={onClose}
+            onPrefill={onPrefill}
+          />
+        </SandboxImageBuildingContext.Provider>
+      </RefreshSessionContext.Provider>
+    );
+    const onClose = vi.fn();
+    const first = render(modal(false, onClose));
+    fireEvent.click(await first.findByRole("button", { name: "Switch to Codex" }));
+    first.rerender(modal(true, onClose));
+    expect(onClose).toHaveBeenCalledOnce();
+    first.unmount();
+
+    const reopenedClose = vi.fn();
+    const reopened = render(modal(true, reopenedClose));
+    const pending = (await reopened.findByRole("button", { name: "Switching..." })) as HTMLButtonElement;
+    expect(pending.disabled).toBe(true);
+    expect(reopenedClose).not.toHaveBeenCalled();
+    await act(async () => post.resolve({ ok: false, outcomeUnknown: true }));
+    expect(refresh).toHaveBeenCalledExactlyOnceWith("unknown-build");
+    expect((reopened.getByRole("button", { name: "Close" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(reportError).not.toHaveBeenCalled();
+
+    await act(async () => read.resolve(false));
+    expect(reopened.getByRole("alert").textContent).toMatch(/couldn’t confirm.*refresh the dashboard/);
+    expect(reportError).toHaveBeenCalledWith(
+      "We couldn’t confirm whether the Agent switched in Groceries. Refresh the dashboard and open the Session to check which Agent is running.",
+    );
+    fireEvent.click(reopened.getByRole("button", { name: "Close" }));
+    expect(reopenedClose).toHaveBeenCalledOnce();
+    expect(mockSwitch).toHaveBeenCalledTimes(1);
+    expect(mockPrimer).not.toHaveBeenCalled();
+    expect(onPrefill).not.toHaveBeenCalled();
   });
 });

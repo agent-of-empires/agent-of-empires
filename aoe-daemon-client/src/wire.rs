@@ -2621,6 +2621,12 @@ pub struct SessionResponse {
     pub plugin_prompts: Vec<PluginPromptInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_container_name: Option<String>,
+    /// Why the sandbox runs its base image without its agent plugin's layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_image_error: Option<crate::SandboxImageError>,
+    /// A launch of this Session is building its sandbox image.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_image_building: bool,
     /// Negative so older daemon rows decode as repositories.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outside_repository: bool,

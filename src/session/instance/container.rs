@@ -23,10 +23,14 @@
 //! - A resolution is fresh for [`BEFORE_START_RESOLUTION_MAX_AGE`] and for the inputs its
 //!   hook ran on (the fingerprint: commands, project, profile, tool and the environment the
 //!   hook is given). Anything else is dropped and overwritten when found.
-//!   The come-up consumes it; an already-running container attaches with it without
-//!   consuming it, and forwards that fresh resolution rather than an older row cache.
+//!   The come-up consumes it, and mints again if it goes stale during the image steps (a
+//!   layered image needs it before them, to build on the engine the create reaches); an
+//!   already-running container attaches with it without consuming it, and forwards that
+//!   fresh resolution rather than an older row cache.
 //! - A come-up that has to mint again gates again, with the admission's agent and request
-//!   environment kept on the row ([`LaunchAdmission`]), before any destructive step.
+//!   environment kept on the row ([`LaunchAdmission`]), before any destructive step. A
+//!   container this launch replaces is removed only after the image steps and that last gate,
+//!   except where its store has to move first.
 //! - A restart resolves the hook first, before the title and lifecycle locks and before it
 //!   stops or discards anything, wanting [`RESTART_RESOLUTION_MARGIN`] of life left. Under the
 //!   locks it re-checks strictly and runs no hook.
@@ -37,6 +41,7 @@
 //! - Hook errors are [`BeforeStartHookError`]: fixed words, never the command or output.
 
 use super::*;
+use crate::session::config::repo_config::HookProgress;
 use crate::session::sandbox_login::LaunchAuth;
 use crate::session::{SessionStore, Storage};
 
@@ -91,6 +96,20 @@ fn identity_publisher_mount_matches(
 pub(crate) const BEFORE_START_RESOLUTION_MAX_AGE: std::time::Duration =
     std::time::Duration::from_secs(300);
 
+#[cfg(test)]
+thread_local! {
+    // Advance credential age during an image preparation without waiting five minutes.
+    static BEFORE_START_CLOCK_AHEAD: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+fn before_start_now() -> std::time::Instant {
+    let now = std::time::Instant::now();
+    #[cfg(test)]
+    let now = now + BEFORE_START_CLOCK_AHEAD.with(std::cell::Cell::get);
+    now
+}
+
 /// The `host_hooks.before_start` environment resolved for a session's next come-up. Secret:
 /// kept in memory only, never stored, logged or sent anywhere. Copies of it (the row's cache,
 /// the gate's environment, the container's run environment) are short-lived values the
@@ -107,7 +126,8 @@ impl ResolvedBeforeStart {
     /// Fresh for the hook with `fingerprint`, with at least `margin` of its life left.
     fn fresh_for(&self, fingerprint: u64, margin: std::time::Duration) -> bool {
         self.fingerprint == fingerprint
-            && self.at.elapsed() + margin < BEFORE_START_RESOLUTION_MAX_AGE
+            && before_start_now().saturating_duration_since(self.at) + margin
+                < BEFORE_START_RESOLUTION_MAX_AGE
     }
 }
 
@@ -361,6 +381,61 @@ pub fn forget_before_start_resolution(session_id: &str) {
     }
 }
 
+/// Sessions with a launch or an image build in this process. A session is listed from the start
+/// of a build until its last hold ends, so the old image error and stopped state do not show
+/// between the build and the end of its launch.
+static BUILDING_SANDBOX_IMAGE: std::sync::Mutex<std::collections::BTreeMap<String, ImageBuild>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[derive(Default)]
+struct ImageBuild {
+    holds: usize,
+    built: bool,
+}
+
+fn image_builds() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, ImageBuild>>
+{
+    BUILDING_SANDBOX_IMAGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Held by a launch, and by the build itself, which outlives a cancelled launch request.
+#[must_use]
+pub struct SandboxImageBuildHold(String);
+
+pub fn hold_sandbox_image_build(id: &str) -> SandboxImageBuildHold {
+    image_builds().entry(id.to_owned()).or_default().holds += 1;
+    SandboxImageBuildHold(id.to_owned())
+}
+
+/// The hold of a running build, which lists the session.
+pub fn begin_sandbox_image_build(id: &str) -> SandboxImageBuildHold {
+    let hold = hold_sandbox_image_build(id);
+    image_builds().entry(id.to_owned()).or_default().built = true;
+    hold
+}
+
+impl Drop for SandboxImageBuildHold {
+    fn drop(&mut self) {
+        let mut builds = image_builds();
+        if let Some(build) = builds.get_mut(&self.0) {
+            build.holds -= 1;
+            if build.holds == 0 {
+                builds.remove(&self.0);
+            }
+        }
+    }
+}
+
+pub fn sessions_building_sandbox_image() -> std::collections::BTreeSet<String> {
+    image_builds()
+        .iter()
+        .filter(|(_, build)| build.built)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 impl Instance {
     /// Resolve the effective `environment` list for this session's profile,
     /// falling back to the global list when the profile has no override.
@@ -508,8 +583,71 @@ impl Instance {
         launch_generation: Option<u64>,
         run_hook: impl BeforeStartHook,
     ) -> Result<(containers::DockerContainer, bool)> {
+        self.ensure_container_reporting(store, cancel, launch_generation, run_hook, None)
+    }
+
+    /// [`Self::ensure_container_with_hook_in`] that tells `progress` about an image build.
+    pub fn ensure_container_reporting(
+        &mut self,
+        store: &dyn SessionStore,
+        cancel: &tokio_util::sync::CancellationToken,
+        launch_generation: Option<u64>,
+        run_hook: impl BeforeStartHook,
+        progress: Option<&dyn Fn(HookProgress)>,
+    ) -> Result<(containers::DockerContainer, bool)> {
         let guard = self.is_structured();
-        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, guard)
+        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, guard, progress)
+    }
+
+    /// Stored before the create, which a failed write stops: a later start reuses the container
+    /// and cannot tell which image it got. A row not stored yet is saved with it later.
+    fn store_sandbox_image_error(
+        &mut self,
+        store: &dyn SessionStore,
+        error: Option<aoe_daemon_client::SandboxImageError>,
+    ) -> Result<()> {
+        if self.sandbox_image_error == error {
+            return Ok(());
+        }
+        store
+            .commit_metadata(&mut |rows, _| {
+                if let Some(row) = rows.iter_mut().find(|row| row.id == self.id) {
+                    row.sandbox_image_error = error;
+                }
+                Ok(())
+            })
+            .context("could not record which sandbox image the container uses")?;
+        self.sandbox_image_error = error;
+        Ok(())
+    }
+
+    /// Undoes a `written` error for a container that stays, if the stored row holds it. A write
+    /// that applied can leave the store refusing the next one, which then goes to disk directly.
+    fn restore_sandbox_image_error(
+        &mut self,
+        store: &dyn SessionStore,
+        written: Option<aoe_daemon_client::SandboxImageError>,
+        previous: Option<aoe_daemon_client::SandboxImageError>,
+    ) -> Result<()> {
+        if written == previous {
+            return Ok(());
+        }
+        self.sandbox_image_error = previous;
+        let mut undo = |rows: &mut Vec<Instance>, _: &mut Vec<crate::session::Group>| {
+            let ours = rows
+                .iter_mut()
+                .find(|row| row.id == self.id && row.sandbox_image_error == written);
+            if let Some(row) = ours {
+                row.sandbox_image_error = previous;
+            }
+            Ok(())
+        };
+        match store.commit_metadata(&mut undo) {
+            Err(error) if error.is::<crate::session::NativeStoreUnavailable>() => {
+                store.storage().update_complete(undo)
+            }
+            result => result,
+        }
     }
 
     fn ensure_container_guarded(
@@ -519,6 +657,7 @@ impl Instance {
         launch_generation: Option<u64>,
         mut run_hook: impl BeforeStartHook,
         acp_workspace_guard: bool,
+        progress: Option<&dyn Fn(HookProgress)>,
     ) -> Result<(containers::DockerContainer, bool)> {
         let launch_config = store.launch_configuration(self.repo_config_path())?;
         let global_config = &launch_config.global;
@@ -547,13 +686,12 @@ impl Instance {
         // to mint, before any destructive step below (store move, container removal, image
         // pull): a refusal then leaves everything as it was. A running container comes up
         // nothing and leaves the session's resolution alone.
-        self.before_start_minted_for_launch = false;
+        self.before_start_minted_for_launch = None;
         if self.launch_admission.is_some()
             && !launch_config.profile.host_hooks.before_start.is_empty()
             && !container.is_running()?
         {
             self.ensure_before_start_env(true, &launch_config, &mut run_hook)?;
-            self.before_start_minted_for_launch = true;
         }
         // Migration takes the transition lock exclusively, before the shared guard below.
         if self.sandbox_store_move_pending() {
@@ -570,6 +708,8 @@ impl Instance {
             .transpose()?;
         self.warn_legacy_agent_config_mounts(profile_config);
         let mut transition_lock = self.container_transition_lock()?;
+        // The container to replace, by ID, and whether to force its removal.
+        let mut replaced: Option<(String, bool)> = None;
         // A container built for another agent mounts that agent's config.
         // Decide on the disk row and a resolved profile: a stale in-memory copy
         // or a defaulted config would remove a valid container. A failed reload
@@ -583,7 +723,7 @@ impl Instance {
                 tracing::info!(
                     target: "containers.runtime",
                     session = %self.id,
-                    "removing sandbox container built for another tool; it will be recreated"
+                    "sandbox container was built for another tool; it will be replaced"
                 );
                 if self.terminal_destination_preflight && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
@@ -591,8 +731,7 @@ impl Instance {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
-                checkpoint()?;
-                container.remove(true)?;
+                replaced = Some((container.id()?, true));
             } else if let Err(error) = reloaded {
                 tracing::warn!(
                     target: "session.store",
@@ -657,7 +796,7 @@ impl Instance {
             },
         );
 
-        if container.is_running()? {
+        if replaced.is_none() && container.is_running()? {
             if acp_workspace_guard {
                 self.ensure_container_mounts_project(&container)?;
             }
@@ -710,14 +849,12 @@ impl Instance {
             );
         }
 
-        let mut recreate = false;
-        if container.exists()? {
+        if replaced.is_none() && container.exists()? {
             if container.sandbox_store_generation_matches()? == Some(false) {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
-                checkpoint()?;
-                container.remove(false)?;
+                replaced = Some((container.id()?, false));
             } else {
                 // Restart of a stopped container is a come-up: refresh so a
                 // short-lived token is re-minted.
@@ -737,13 +874,12 @@ impl Instance {
                 // Built before its agent shared a credential file, so it
                 // mounts only the store, whose copy the come-up no longer
                 // refreshes.
-                recreate = container.shared_credential_mounts_match(&config)? == Some(false);
+                let recreate = container.shared_credential_mounts_match(&config)? == Some(false);
                 if recreate {
                     if acp_workspace_guard {
                         self.ensure_config_mounts_project(&config)?;
                     }
-                    checkpoint()?;
-                    container.remove(false)?;
+                    replaced = Some((container.id()?, false));
                 } else {
                     if acp_workspace_guard {
                         self.ensure_container_mounts_project(&container)?;
@@ -778,40 +914,126 @@ impl Instance {
         // Pulls only a missing image, aborting when the start is cancelled. A create
         // that asks for the latest image force-pulls earlier, before its hooks.
         checkpoint()?;
-        let used_image =
-            containers::ContainerRuntime::from(global_config.sandbox.container_runtime)
-                .ensure_image(
-                    &image,
-                    launch_config.sandbox().picks_automatic_image(&image),
-                    cancel,
-                )?;
-        checkpoint()?;
-        // The automatic image may have fallen back to its minor tag; record
-        // what the container actually runs.
-        let container = if used_image == image {
-            container
-        } else {
-            if let Some(sandbox) = self.sandbox_info.as_mut() {
-                sandbox.image = used_image.clone();
-            }
-            DockerContainer::new(
-                &self.id,
-                &used_image,
-                global_config.sandbox.container_runtime.into(),
-            )
-        };
-
-        // Mint before building the container config so the docker-run env also
-        // carries the values (leak-safe via the inherit path in run_create).
-        // A container just removed for its credential mount was minted above.
-        if !recreate {
+        let layers = container_config::declared_sandbox_layers(
+            &self.tool,
+            Some(command.as_str()),
+            &profile_config.session,
+        );
+        // Layers are built on the engine the create reaches, which a `before_start` value
+        // can name, so a layered launch resolves it first.
+        if !layers.is_empty() {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+        }
+        let engine = |this: &Self| {
+            let runtime =
+                containers::ContainerRuntime::from(global_config.sandbox.container_runtime);
+            match this.sandbox_info.as_ref() {
+                Some(sandbox) if !layers.is_empty() => {
+                    runtime.for_create(&crate::session::environment::collect_environment(
+                        launch_config.sandbox(),
+                        sandbox,
+                    ))
+                }
+                _ => runtime,
+            }
+        };
+        let build = std::cell::Cell::new(None);
+        let id = self.id.clone();
+        let prepare = |runtime: &containers::ContainerRuntime| -> Result<_> {
+            let used_image = runtime.ensure_image(
+                &image,
+                launch_config.sandbox().picks_automatic_image(&image),
+                cancel,
+            )?;
+            let layered =
+                runtime.ensure_layered_image(&used_image, &layers, cancel, &|building| {
+                    build.set(building.then(|| begin_sandbox_image_build(&id)));
+                    if let Some(progress) = progress {
+                        progress(HookProgress::BuildingImage(building));
+                    }
+                })?;
+            Ok((used_image, layered))
+        };
+        let runtime = engine(self);
+        let (mut used_image, mut layered) = prepare(&runtime)?;
+        checkpoint()?;
+        // The automatic image may have fallen back to its minor tag; record that one. The
+        // layered tag is derived again on the next create, not persisted.
+        if let Some(sandbox) = self.sandbox_info.as_mut() {
+            sandbox.image = used_image.clone();
+        }
+        self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+        let current = engine(self);
+        if current.routing() != runtime.routing() {
+            (used_image, layered) = prepare(&current)?;
+            checkpoint()?;
+            // The second preparation can also outlive the credential window. Revalidate
+            // before removing anything, but do not chase indefinitely changing engines.
+            self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+            anyhow::ensure!(
+                engine(self).routing() == current.routing(),
+                "The sandbox runtime selected by before_start changed again while preparing its image. Start the Session again."
+            );
         }
         // A `before_start` hook may have reloaded the row, which records the
         // requested image again.
         if let Some(sandbox) = self.sandbox_info.as_mut() {
             sandbox.image = used_image;
         }
+        let container = if layered.image == image {
+            container
+        } else {
+            DockerContainer::new(
+                &self.id,
+                &layered.image,
+                global_config.sandbox.container_runtime.into(),
+            )
+        };
+
+        // Only now, so a failed image step or a refusal above keeps the old container's files.
+        if let Some((id, force)) = replaced {
+            checkpoint()?;
+            let previous = self.sandbox_image_error;
+            let mut written = false;
+            // The hook ran without the launch locks.
+            let removed = (|| -> Result<()> {
+                anyhow::ensure!(
+                    container.id()? == id,
+                    "This Session's sandbox changed while it was starting, so the start was stopped. Start the Session again."
+                );
+                // Last before the removal, so a refused write keeps the old container.
+                // A failed write may still have landed, so it is undone like a successful one.
+                written = true;
+                self.store_sandbox_image_error(store, layered.error)?;
+                checkpoint()?;
+                Ok(container.remove(force)?)
+            })();
+            // A container that is already gone needs no removal. Asked with `exists`, because
+            // Apple Container's `inspect` can succeed for a missing one.
+            if let Err(error) = removed {
+                let exists = container.exists();
+                if !matches!(exists, Ok(false)) {
+                    // The stored error describes the container that is still there.
+                    let restored = if written {
+                        self.restore_sandbox_image_error(store, layered.error, previous)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(restore) = restored {
+                        tracing::warn!(
+                            target: "containers.runtime",
+                            session = %self.id,
+                            error = %format_args!("{restore:#}"),
+                            "could not restore the sandbox image error of the kept container"
+                        );
+                    }
+                    exists?;
+                    return Err(error);
+                }
+            }
+        }
+        // Without a removal above, nothing is stored yet.
+        self.store_sandbox_image_error(store, layered.error)?;
         // No earlier container is left to mount a trust record this launch cannot clear.
         container_config::discard_staged_declared_trust(
             &self.tool,
@@ -1353,7 +1575,7 @@ impl Instance {
                 }
                 *state = Some(ResolvedBeforeStart {
                     env: env.clone(),
-                    at: std::time::Instant::now(),
+                    at: before_start_now(),
                     fingerprint,
                 });
             }
@@ -1379,7 +1601,7 @@ impl Instance {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(resolved) = state.as_mut() {
-            resolved.at = std::time::Instant::now()
+            resolved.at = before_start_now()
                 .checked_sub(BEFORE_START_RESOLUTION_MAX_AGE * 2)
                 .expect("an instant that far back");
         }
@@ -1854,8 +2076,10 @@ impl Instance {
         if !force {
             return self.backfill_before_start_env(config, run_hook);
         }
-        // Already resolved for this launch, ahead of its destructive steps.
-        if std::mem::take(&mut self.before_start_minted_for_launch) {
+        // Already resolved for this launch, and not stale since.
+        if self.before_start_minted_for_launch.is_some_and(|at| {
+            before_start_now().saturating_duration_since(at) < BEFORE_START_RESOLUTION_MAX_AGE
+        }) {
             return Ok(());
         }
         self.come_up_before_start_env(config, run_hook)
@@ -1925,6 +2149,7 @@ impl Instance {
                         sandbox.before_start_env.clone_from(&resolved.env);
                     }
                     scrub(&mut resolved.env);
+                    this.before_start_minted_for_launch = Some(resolved.at);
                     return Ok(());
                 }
                 Some(mut stale) => scrub(&mut stale.env),
@@ -1946,6 +2171,7 @@ impl Instance {
                 );
                 this.admission_result(gate)?;
             }
+            this.before_start_minted_for_launch = Some(before_start_now());
             Ok(())
         });
         self.settled(run_hook, come_up)
@@ -2402,21 +2628,19 @@ mod tests {
         let project = root.path().join("project");
         std::fs::create_dir(&project)?;
         let store = Storage::new_unwatched("default")?;
-        let mut raw = serde_json::to_value(Instance::new("expired", project.to_str().unwrap()))?;
+        let mut raw = serde_json::to_value(Instance::new("superseded", project.to_str().unwrap()))?;
         raw["tool"] = "codex".into();
         raw["command"] = "codex".into();
         raw["source_profile"] = "default".into();
         raw["sandbox_info"] = serde_json::json!({
-            "enabled": true, "image": "test-image", "container_name": "expired",
+            "enabled": true, "image": "test-image", "container_name": "superseded",
         });
         let mut stale: Instance = serde_json::from_value(raw)?;
         stale.source_profile = store.profile().into();
         let generation = stale.try_acquire_lifecycle_reservation(
             LifecycleOperation::Launch,
             Instance::LIFECYCLE_RESERVATION_TTL,
-            Timestamp::now()
-                - Instance::SANDBOX_PREPARATION_WINDOW
-                - crate::time::Duration::seconds(1),
+            Timestamp::now(),
         )?;
         store.update(|rows, _| {
             rows.push(stale.clone());
@@ -2448,7 +2672,7 @@ mod tests {
         );
         assert!(
             !effect.exists(),
-            "an expired launch brought up a container after Stop"
+            "a superseded live launch brought up a container after Stop"
         );
         let stopped = store.load()?;
         assert_eq!(stopped[0].status, Status::Stopped);
@@ -2557,6 +2781,27 @@ mod tests {
         crate::session::test_support::remove_fixture_file_if_present(&counter);
         assert!(inst.test_launchable().is_ok(), "the changed hook ran");
         assert_eq!(hook_runs(&counter), 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    fn a_launch_mints_before_start_again_only_once_it_is_stale() {
+        let (_hg, _, _base) = crate::hooks::test_support::BaseGuard::ready();
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        let counter = counting_before_start_hook(home.path(), "echo FOO=bar");
+        let mut inst = sandboxed_instance("claude");
+        inst.project_path = home.path().to_string_lossy().into_owned();
+
+        inst.test_ensure_before_start_env(true).unwrap();
+        inst.test_ensure_before_start_env(true).unwrap();
+        assert_eq!(hook_runs(&counter), 1, "fresh");
+
+        let stale = std::time::Instant::now().checked_sub(BEFORE_START_RESOLUTION_MAX_AGE);
+        inst.before_start_minted_for_launch = Some(stale.expect("an instant that far back"));
+        inst.test_ensure_before_start_env(true).unwrap();
+        assert_eq!(hook_runs(&counter), 2, "stale");
     }
 
     fn hook_prelude(home: &std::path::Path) {
@@ -2893,15 +3138,17 @@ mod tests {
         let label_path = temp.path().join("tool-label");
         let removed_path = temp.path().join("removed");
         // A stopped container carrying the tool label read from `label_path`.
-        // Removal makes it absent; every other call fails, so the launch stops
+        // Removal makes it absent, images exist, and every other call fails, so the launch stops
         // before tmux.
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
+             if [ \"$1\" = image ]; then exit 0; fi\n\
              if [ \"$1\" = rm ]; then touch '{removed}'; exit 0; fi\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then\n\
              if [ -e '{removed}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
              if [ \"$#\" -eq 3 ]; then echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]'; exit 0; fi\n\
              case \"$*\" in\n\
+             *.Id*) echo fake ;;\n\
              *agent-tool*) cat '{label}' ;;\n\
              *sandbox-store-generation*) echo 2 ;;\n\
              *State.Running*) echo false ;;\n\
@@ -3115,6 +3362,348 @@ mod tests {
                 "{tool}/{detect_as}"
             );
         }
+    }
+
+    /// A replacement refused after the image steps leaves the old container, and its files.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_refused_replacement_keeps_the_old_container() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        // A stopped container whose tool and store generation come from `labels`.
+        let script = r#"#!/bin/sh
+cd "${0%/*}"
+echo "$*" >> calls
+. ./labels
+case "$*" in
+    "image "*) ;;
+    *.Id*) echo old ;;
+    *agent-tool*) echo "$tool" ;;
+    *sandbox-store-generation*) echo "$generation" ;;
+    *State.Running*) echo false ;;
+    "container inspect "*) echo '[{"Id":"old","State":{"Running":false},"Mounts":[]}]' ;;
+    *) exit 1 ;;
+esac
+"#;
+        let docker = bin.join("docker");
+        std::fs::write(&docker, script).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(&bin);
+        let counter = counting_before_start_hook(temp.path(), "exit 1");
+
+        for labels in ["tool=claude generation=2", "tool=opencode generation=1"] {
+            std::fs::write(bin.join("labels"), labels).unwrap();
+            _ = std::fs::remove_file(&counter);
+            let mut instance = sandboxed_instance("opencode");
+            instance.project_path = project.to_string_lossy().into_owned();
+            super::test_helpers::admit_sandbox_fixture(&instance);
+            let error = instance.get_container_for_instance().err().unwrap();
+            let calls = std::fs::read_to_string(bin.join("calls")).unwrap();
+            assert_eq!(hook_runs(&counter), 1, "{labels}: {error:#}\n{calls}");
+            assert!(calls.contains("image inspect"), "{labels}: {calls}");
+            let removed = calls.lines().any(|call| call.starts_with("rm "));
+            assert!(!removed, "{labels}: {calls}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_layer_base_deleted_during_inspection_keeps_the_old_container() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let script = r#"#!/bin/sh
+cd "${0%/*}"
+echo "$*" >> calls
+case "$*" in
+    "image inspect --format"*)
+        [ ! -e base-gone ] || { echo "Error: No such image" >&2; exit 1; }
+        echo sha256:0123456789abcdef ;;
+    "image inspect aoe-sandbox:"*) echo "Error: No such image" >&2; exit 1 ;;
+    "image inspect sha256:"*) : > base-gone; echo "Error: No such image" >&2; exit 1 ;;
+    "image inspect"*) echo '[{"Config":{}}]' ;;
+    "container inspect "*)
+        case "$*" in
+            *.Id*) echo old ;;
+            *agent-tool*) echo other ;;
+            *State.Running*) echo false ;;
+            *) echo '[{"Id":"old","State":{"Running":false},"Mounts":[]}]' ;;
+        esac ;;
+    rm*|run*) : > replaced; exit 1 ;;
+esac
+"#;
+        let docker = temp.path().join("docker");
+        std::fs::write(&docker, script).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(temp.path());
+        crate::session::test_support::install_agent_plugin(
+            "acme.helper",
+            "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"0.1.0\"\napi_version = 76\n\
+             [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
+             [[agent_integrations.sandbox_layers]]\nrun = [[\"true\"]]\n",
+        );
+        let mut instance = sandboxed_instance("helper");
+        instance.project_path = temp.path().to_string_lossy().into_owned();
+        super::test_helpers::admit_sandbox_fixture(&instance);
+        let error = instance.get_container_for_instance().err().unwrap();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::containers::error::DockerError>(),
+                Some(crate::containers::error::DockerError::ImageNotFound(id))
+                    if id == "sha256:0123456789abcdef"
+            ),
+            "{error:#}"
+        );
+        assert!(
+            temp.path().join("base-gone").exists(),
+            "ONBUILD inspection was not reached"
+        );
+        assert!(
+            !temp.path().join("replaced").exists(),
+            "the old container was replaced"
+        );
+    }
+
+    /// Each engine's preparation can exhaust the credential window. A hook or login refusal,
+    /// or another routing change after the second preparation, keeps the old container.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn layers_are_built_on_the_engine_the_create_reaches() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct CredentialClock;
+        impl Drop for CredentialClock {
+            fn drop(&mut self) {
+                BEFORE_START_CLOCK_AHEAD.with(|ahead| ahead.set(std::time::Duration::ZERO));
+            }
+        }
+        let _clock = CredentialClock;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::unset(&[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "DOCKER_TLS_VERIFY",
+            "DOCKER_CERT_PATH",
+        ]);
+        hook_prelude(temp.path());
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_detect_as
+                .insert("helper".into(), "claude".into());
+        })
+        .unwrap();
+        let script = r#"#!/bin/sh
+cd "${0%/*}"
+echo "$DOCKER_HOST $*" >> calls
+case "$*" in
+    "image inspect aoe-sandbox:"*) [ -e "built-$DOCKER_HOST" ] || { echo "Error: No such image" >&2; exit 1; } ;;
+    "image inspect --format"*) echo sha256:0123456789abcdef ;;
+    "image inspect"*) echo '[{"Config":{}}]' ;;
+    "container inspect "*)
+        [ ! -e removed ] || { echo "Error: No such container" >&2; exit 1; }
+        case "$*" in
+            *.Id*) echo old ;;
+            *agent-tool*) echo other ;;
+            *State.Running*) echo false ;;
+            *) echo '[{"Id":"old","State":{"Running":false},"Mounts":[]}]' ;;
+        esac ;;
+    build*) : > "built-$DOCKER_HOST" ;;
+    rm*) : > removed ;;
+    run*) exit 1 ;;
+esac
+"#;
+        let docker = temp.path().join("docker");
+        std::fs::write(&docker, script).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(temp.path());
+        crate::session::test_support::install_agent_plugin(
+            "acme.helper",
+            "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"0.1.0\"\napi_version = 76\n\
+             [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
+             [[agent_integrations.sandbox_layers]]\nrun = [[\"true\"]]\n",
+        );
+        // The configured hook is supplied below, so its outputs and the build's elapsed
+        // credential time can be controlled independently without sleeps or real engines.
+        counting_before_start_hook(temp.path(), "true");
+        for (final_engine, lose_auth, reverse_routing) in [
+            (None, false, false),
+            (Some("engine-b"), true, false),
+            (Some("engine-b"), false, false),
+            (Some("engine-a"), false, false),
+            (Some("engine-b"), false, true),
+        ] {
+            BEFORE_START_CLOCK_AHEAD.with(|ahead| ahead.set(std::time::Duration::ZERO));
+            for file in ["calls", "removed", "built-engine-a", "built-engine-b"] {
+                _ = std::fs::remove_file(temp.path().join(file));
+            }
+            let mut instance = sandboxed_instance("helper");
+            instance.project_path = temp.path().to_string_lossy().into_owned();
+            super::test_helpers::admit_sandbox_fixture(&instance);
+            let store = instance.test_store();
+            let hooks = std::cell::Cell::new(0);
+            let builds = std::cell::Cell::new(0);
+            let removed = temp.path().join("removed");
+            let mut hook = |instance: &mut Instance, _: &crate::session::LaunchConfig| {
+                let turn = hooks.get() + 1;
+                hooks.set(turn);
+                assert!(!removed.exists(), "removed before credential revalidation");
+                writeln!(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(temp.path().join("calls"))?,
+                    "hook {turn}"
+                )?;
+                let endpoint = match turn {
+                    1 => "engine-a",
+                    2 => "engine-b",
+                    3 => final_engine.ok_or(BeforeStartHookError::Failed)?,
+                    _ => panic!("a fresh resolution was minted again"),
+                };
+                let mut env = vec![
+                    ("DOCKER_HOST".into(), endpoint.into()),
+                    ("DOCKER_TLS_VERIFY".into(), "1".into()),
+                    ("DOCKER_CERT_PATH".into(), "/certs".into()),
+                ];
+                if turn == 3 && reverse_routing {
+                    env.reverse();
+                }
+                if turn < 3 || !lose_auth {
+                    env.push(("ANTHROPIC_API_KEY".into(), format!("credential-{turn}")));
+                }
+                instance.sandbox_info.as_mut().unwrap().before_start_env = env;
+                Ok(())
+            };
+            instance
+                .ensure_sandbox_launchable_for(&store, None, &[], &mut hook)
+                .unwrap();
+            let progress = |event| {
+                if matches!(event, HookProgress::BuildingImage(false)) {
+                    builds.set(builds.get() + 1);
+                    assert!(!removed.exists(), "removed during image preparation");
+                    BEFORE_START_CLOCK_AHEAD.with(|ahead| {
+                        ahead.set(ahead.get() + BEFORE_START_RESOLUTION_MAX_AGE);
+                    });
+                }
+            };
+            let error = instance
+                .ensure_container_reporting(
+                    &store,
+                    &tokio_util::sync::CancellationToken::new(),
+                    None,
+                    hook,
+                    Some(&progress),
+                )
+                .err()
+                .expect("the fake runtime refuses create");
+            let calls = std::fs::read_to_string(temp.path().join("calls")).unwrap();
+            assert_eq!(builds.get(), 2, "{error:#}\n{calls}");
+            assert_eq!(hooks.get(), 3, "{error:#}\n{calls}");
+            for endpoint in ["engine-a", "engine-b"] {
+                for step in [" tag ", " build -t "] {
+                    assert!(
+                        calls
+                            .lines()
+                            .any(|line| line.starts_with(endpoint) && line.contains(step)),
+                        "{endpoint} {step}: {error:#}\n{calls}"
+                    );
+                }
+            }
+            let creates: Vec<_> = calls
+                .lines()
+                .filter(|line| line.contains(" run -d "))
+                .collect();
+            if final_engine == Some("engine-b") && !lose_auth {
+                assert!(removed.exists(), "{error:#}\n{calls}");
+                assert_eq!(creates.len(), 1, "{error:#}\n{calls}");
+                assert!(creates[0].starts_with("engine-b"), "{calls}");
+                let hook = calls.find("hook 3\n").unwrap();
+                let removal = calls.find(" rm ").unwrap();
+                assert!(hook < removal, "{calls}");
+                assert!(
+                    instance
+                        .sandbox_info
+                        .as_ref()
+                        .unwrap()
+                        .before_start_env
+                        .contains(&("ANTHROPIC_API_KEY".into(), "credential-3".into())),
+                    "the create must use the revalidated credential"
+                );
+            } else {
+                assert!(!removed.exists(), "{calls}");
+                assert!(creates.is_empty(), "{calls}");
+                if final_engine.is_none() {
+                    assert!(error.is::<BeforeStartHookError>(), "{error:#}");
+                } else if lose_auth {
+                    assert!(error.is::<SandboxLoginRequired>(), "{error:#}");
+                } else {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("runtime selected by before_start changed again"),
+                        "{error:#}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The container to replace was removed by hand meanwhile: the start creates a new one.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_replaced_container_already_gone_is_not_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        // Built for another tool, and gone once its ID has been read.
+        let script = r#"#!/bin/sh
+cd "${0%/*}"
+echo "$*" >> calls
+case "$*" in
+    "image "*) ;;
+    "container inspect "*) [ ! -e gone ] || { echo "Error: No such container" >&2; exit 1; }
+        case "$*" in
+            *.Id*) : > gone; echo old ;;
+            *agent-tool*) echo claude ;;
+            *State.Running*) echo false ;;
+        esac ;;
+    *) exit 1 ;;
+esac
+"#;
+        let docker = bin.join("docker");
+        std::fs::write(&docker, script).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(&bin);
+        let mut instance = sandboxed_instance("opencode");
+        instance.project_path = temp.path().to_string_lossy().into_owned();
+        super::test_helpers::admit_sandbox_fixture(&instance);
+
+        let error = instance.get_container_for_instance().err().unwrap();
+        let calls = std::fs::read_to_string(bin.join("calls")).unwrap();
+        let created = calls.lines().any(|call| call.starts_with("run "));
+        assert!(created, "{error:#}\n{calls}");
     }
 
     /// #4205: an archive or trash that completes while the `before_start` hook runs stops the
@@ -3364,5 +3953,36 @@ sandbox = "pane_scoped"
             crate::session::ResumeIntent::Default,
             "the pin is consumed once the launch publishes its own conversation"
         );
+    }
+
+    #[test]
+    fn a_held_launch_stays_listed_as_building_until_it_ends() {
+        let id = "held-image-build";
+        let listed = || sessions_building_sandbox_image().contains(id);
+        let launch = hold_sandbox_image_build(id);
+        assert!(!listed(), "a launch with no build is not listed");
+        drop(begin_sandbox_image_build(id));
+        assert!(listed(), "the container and Agent are still starting");
+        drop(launch);
+        assert!(!listed());
+
+        let cancelled = hold_sandbox_image_build(id);
+        let build = begin_sandbox_image_build(id);
+        drop(cancelled);
+        assert!(listed(), "the build outlives its cancelled request");
+        let later = hold_sandbox_image_build(id);
+        drop(build);
+        assert!(listed(), "a later launch keeps it listed");
+        drop(later);
+        assert!(!listed());
+
+        let reserved = hold_sandbox_image_build(id);
+        let waiting = hold_sandbox_image_build(id);
+        drop(begin_sandbox_image_build(id));
+        drop(reserved);
+        drop(begin_sandbox_image_build(id));
+        assert!(listed(), "a waiting launch keeps its own hold");
+        drop(waiting);
+        assert!(!listed());
     }
 }

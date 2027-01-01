@@ -4,7 +4,11 @@ use hyper::{
     body::{Bytes, Incoming},
     Request, Response,
 };
-use std::{convert::Infallible, future::Future};
+use std::{
+    convert::Infallible,
+    future::{poll_fn, Future},
+    task::Poll,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinHandle;
 
@@ -146,12 +150,17 @@ fn creation_failure_discloses_only_the_public_contract_remotely() {
         (
             r#"{"error":"hook_failed","message":"An on_create hook exited with code 7.","stage":"running_hooks","reference":"creation-ref"}"#,
             "exited with code 7",
-            "running_hooks",
+            "Running on_create hooks",
         ),
         (
             r#"{"error":"sandbox_image_update_failed","message":"Couldn't download the sandbox image: not enough disk space.","stage":"pulling_image","reference":"creation-ref"}"#,
             "Couldn't download the sandbox image: not enough disk space.",
-            "pulling_image",
+            "Pulling latest image",
+        ),
+        (
+            r#"{"error":"create_failed","message":"failed","stage":"building_image","reference":"creation-ref"}"#,
+            "failed",
+            "Building the sandbox image",
         ),
     ] {
         let rendered = public_creation_failure(public, false);
@@ -627,6 +636,489 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
         );
         server.await.unwrap();
     }
+}
+
+async fn await_fixture_arrival<T: std::fmt::Debug>(
+    arrival: impl Future<Output = ()>,
+    pending: &mut JoinHandle<T>,
+) {
+    tokio::select! {
+        biased;
+        () = arrival => {},
+        result = pending => panic!("client completed before the expected fixture request: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("fixture request did not arrive"),
+    }
+}
+
+#[tokio::test]
+async fn sandbox_preparation_tcp_and_suggestions_outlive_default_rpc_deadline() {
+    for (suggestion, prefix) in [
+        (false, ""),
+        (true, ""),
+        (false, "/aoe"),
+        (true, "/aoe/"),
+        (false, "/aoe//"),
+        (true, "/aoe//"),
+        (false, "/proxy/api/aoe/api/"),
+        (true, "/proxy/api/aoe/api"),
+    ] {
+        let (arrived, observed) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let (base, server) = serve_tcp(move |request| async move {
+            assert_eq!(request.method(), hyper::Method::POST);
+            assert_eq!(
+                request.uri().path(),
+                format!(
+                    "{}{}",
+                    prefix.strip_suffix('/').unwrap_or(prefix),
+                    if suggestion {
+                        "/api/suggestions/start"
+                    } else {
+                        "/api/sessions/session/restart"
+                    }
+                )
+            );
+            assert_eq!(request.headers()["authorization"], "Bearer prefix-token");
+            assert!(request
+                .headers()
+                .contains_key(preparation::PREPARATION_KEY_HEADER));
+            arrived.send(()).unwrap();
+            released.await.unwrap();
+            reply(
+                200,
+                [
+                    (RUNTIME_EPOCH_HEADER, "epoch-1"),
+                    (RUNTIME_REVISION_HEADER, "2"),
+                ],
+                if suggestion {
+                    r#"{"started":true}"#
+                } else {
+                    r#"{"outcome":{"lifecycle_generation":2,"profile":"work","target":null}}"#
+                },
+            )
+        })
+        .await;
+        let client = DaemonClient::new(&format!("{base}{prefix}"), Some("prefix-token")).unwrap();
+        let mut pending = tokio::spawn(async move {
+            if suggestion {
+                client
+                    .start_suggestion(&serde_json::json!({}))
+                    .await
+                    .map(|_| ())
+            } else {
+                client
+                    .restart_session("session", &RestartSessionBody::default(), "epoch-1")
+                    .await
+                    .map(|_| ())
+            }
+        });
+        await_fixture_arrival(
+            async { observed.await.expect("preparation request arrived") },
+            &mut pending,
+        )
+        .await;
+        tokio::time::pause();
+        tokio::time::advance(DEFAULT_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        release.send(()).unwrap();
+        pending
+            .await
+            .unwrap()
+            .expect("preparation response survives the ordinary deadline");
+        server.await.unwrap();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WireProgress {
+    Advancing,
+    Frozen,
+    WrongOperation,
+}
+
+#[tokio::test]
+async fn preparation_tcp_progress_keeps_public_prefix_and_canonical_switch_identity() {
+    let mut cases = tokio::task::JoinSet::new();
+    for configured_suffix in ["/aoe//", "/proxy/api/aoe/api"] {
+        for operation in [
+            "/api/sessions/session/acp/disable",
+            "/api/sessions/session/acp/switch-agent",
+            "/api/sessions/session/acp/switch-provider",
+        ] {
+            for progress in [
+                WireProgress::Advancing,
+                WireProgress::Frozen,
+                WireProgress::WrongOperation,
+            ] {
+                cases.spawn(tcp_progress_contract(
+                    configured_suffix,
+                    operation,
+                    progress,
+                ));
+            }
+        }
+    }
+    while let Some(result) = cases.join_next().await {
+        result.unwrap();
+    }
+}
+
+async fn tcp_progress_contract(
+    configured_suffix: &'static str,
+    operation: &'static str,
+    progress: WireProgress,
+) {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    // Run isolated cases concurrently with ample real-I/O scheduling slack.
+    // Eight observed lookups are causally necessary to release the POST, and
+    // span more than one quiet window even if every response is immediate.
+    let window = Duration::from_secs(3);
+    let prefix = configured_suffix
+        .strip_suffix('/')
+        .unwrap_or(configured_suffix);
+    let posts = Arc::new(AtomicUsize::new(0));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let key = Arc::new(Mutex::new(String::new()));
+    let (release, proceed) = tokio::sync::oneshot::channel();
+    let release = Arc::new(Mutex::new(Some(release)));
+    let proceed = Arc::new(Mutex::new(Some(proceed)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (shutdown, mut stopped) = tokio::sync::oneshot::channel();
+    let mut server = tokio::spawn({
+        let posts = posts.clone();
+        let polls = polls.clone();
+        let key = key.clone();
+        async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (stream, _) = tokio::select! {
+                    biased;
+                    result = connections.join_next(), if !connections.is_empty() => {
+                        result.unwrap().expect("TCP fixture handler panicked");
+                        continue;
+                    }
+                    _ = &mut stopped => break,
+                    accepted = listener.accept() => accepted.unwrap(),
+                };
+                let posts = posts.clone();
+                let polls = polls.clone();
+                let key = key.clone();
+                let release = release.clone();
+                let proceed = proceed.clone();
+                connections.spawn(async move {
+                    let stalled_post = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let request_stalled = stalled_post.clone();
+                    let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                        let request_stalled = request_stalled.clone();
+                        let posts = posts.clone();
+                        let polls = polls.clone();
+                        let key = key.clone();
+                        let release = release.clone();
+                        let proceed = proceed.clone();
+                        async move {
+                            assert_eq!(request.headers()["authorization"], "Bearer fixture");
+                            assert_eq!(request.headers()[RUNTIME_EPOCH_HEADER], "epoch-1");
+                            let response = if request.method() == hyper::Method::POST {
+                                assert_eq!(request.uri().path(), format!("{prefix}{operation}"));
+                                assert_eq!(request.uri().query(), Some("index=2"));
+                                posts.fetch_add(1, Ordering::SeqCst);
+                                *key.lock().unwrap() = request.headers()
+                                    [preparation::PREPARATION_KEY_HEADER]
+                                    .to_str()
+                                    .unwrap()
+                                    .to_owned();
+                                let proceed =
+                                    proceed.lock().unwrap().take().expect("one original POST");
+                                request_stalled.store(true, Ordering::SeqCst);
+                                proceed
+                                    .await
+                                    .expect("advancing progress releases the original POST");
+                                request_stalled.store(false, Ordering::SeqCst);
+                                reply(200, [], "original response")
+                            } else {
+                                assert_eq!(request.method(), hyper::Method::GET);
+                                assert_eq!(
+                                    request.uri().path(),
+                                    format!("{prefix}/api/preparations/{}", key.lock().unwrap())
+                                );
+                                assert!(request.uri().query().is_none());
+                                let revision = polls.fetch_add(1, Ordering::SeqCst) + 1;
+                                if revision == 8 {
+                                    release
+                                        .lock()
+                                        .unwrap()
+                                        .take()
+                                        .expect("one release")
+                                        .send(())
+                                        .unwrap();
+                                }
+                                reply(
+                                    200,
+                                    [],
+                                    serde_json::to_vec(&preparation::PreparationProgress {
+                                        epoch: "epoch-1".into(),
+                                        profile: "work".into(),
+                                        operation: if matches!(
+                                            progress,
+                                            WireProgress::WrongOperation
+                                        ) {
+                                            operation.replacen(
+                                                "/sessions/session/",
+                                                "/sessions/other/",
+                                                1,
+                                            )
+                                        } else {
+                                            operation.to_owned()
+                                        },
+                                        revision: if matches!(progress, WireProgress::Frozen) {
+                                            1
+                                        } else {
+                                            revision as u64
+                                        },
+                                    })
+                                    .unwrap(),
+                                )
+                            };
+                            Ok::<_, Infallible>(response)
+                        }
+                    });
+                    if let Err(error) = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await
+                    {
+                        // Only the deliberately stalled original POST is cancelled
+                        // when frozen or mismatched progress exhausts its window.
+                        assert!(!matches!(progress, WireProgress::Advancing));
+                        assert!(stalled_post.load(Ordering::SeqCst));
+                        let cancelled_io = std::error::Error::source(&error)
+                            .and_then(|source| source.downcast_ref::<std::io::Error>())
+                            .is_some_and(|error| {
+                                matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::BrokenPipe
+                                        | std::io::ErrorKind::UnexpectedEof
+                                )
+                            });
+                        assert!(
+                            error.is_incomplete_message()
+                                || error.is_closed()
+                                || error.is_canceled()
+                                || cancelled_io,
+                            "unexpected fixture I/O error: {error}"
+                        );
+                    }
+                });
+            }
+            connections.abort_all();
+            while let Some(result) = connections.join_next().await {
+                if let Err(error) = result {
+                    assert!(
+                        error.is_cancelled(),
+                        "TCP fixture handler panicked: {error}"
+                    );
+                }
+            }
+        }
+    });
+    let http = native_http_client(&native_url(&base).unwrap(), false).unwrap();
+    let request = http
+        .post(format!("{base}{prefix}{operation}?index=2"))
+        .header("authorization", "Bearer fixture")
+        .header(RUNTIME_EPOCH_HEADER, "epoch-1")
+        .json(&serde_json::json!({"expected_profile": "work"}))
+        .timeout(Duration::from_millis(1))
+        .build()
+        .unwrap();
+    let sessions_url = sessions_url(&format!("{base}{configured_suffix}")).unwrap();
+    let result = tokio::select! {
+        result = &mut server => panic!("TCP fixture exited before transport: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(10),
+            transport::execute_with_preparation_window(&http, request, &sessions_url, window),
+        ) => result.expect("transport preparation contract is bounded"),
+    };
+    if matches!(progress, WireProgress::Advancing) {
+        assert_eq!(
+            decode_text(result.unwrap()).await.unwrap(),
+            "original response"
+        );
+        assert!(polls.load(Ordering::SeqCst) >= 8);
+    } else {
+        assert!(matches!(result, Err(DaemonClientError::Timeout)));
+        assert!(polls.load(Ordering::SeqCst) < 8);
+    }
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+    assert!(polls.load(Ordering::SeqCst) > 0);
+    shutdown.send(()).expect("TCP fixture is still monitored");
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("TCP fixture shutdown is bounded")
+        .expect("TCP fixture and all connection assertions succeeded");
+}
+
+#[tokio::test]
+async fn preparation_transport_rejects_lookalike_prefixes_and_other_origins() {
+    for case in 0..4 {
+        let path = if case == 0 {
+            "/aoe-extra/api/sessions/session/ensure"
+        } else {
+            "/aoe/api/sessions/session/ensure"
+        };
+        let (base, server) = serve_tcp(move |request| async move {
+            assert_eq!(request.method(), hyper::Method::POST);
+            assert_eq!(request.uri().path(), path);
+            assert!(!request
+                .headers()
+                .contains_key(preparation::PREPARATION_KEY_HEADER));
+            reply(200, [], "ordinary")
+        })
+        .await;
+        let configured = match case {
+            0 => format!("{base}/aoe"),
+            1 => base.replace("127.0.0.1", "localhost") + "/aoe",
+            2 => "http://127.0.0.1:1/aoe".into(),
+            3 => format!("{base}/proxy/api/aoe/api"),
+            _ => unreachable!(),
+        };
+        let http = native_http_client(&native_url(&base).unwrap(), false).unwrap();
+        let request = http.post(format!("{base}{path}")).build().unwrap();
+        let response = transport::execute(&http, request, &sessions_url(&configured).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "ordinary");
+        server.await.unwrap();
+    }
+}
+
+/// Gate headers on an observed request, then stall the body until client EOF.
+async fn serve_stalled_http_body() -> (
+    String,
+    JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (arrived, observed) = tokio::sync::oneshot::channel();
+    let (release, proceed) = tokio::sync::oneshot::channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0; 1024];
+        while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            let count = stream.read(&mut buf).await.unwrap();
+            assert!(count > 0);
+            request.extend_from_slice(&buf[..count]);
+        }
+        arrived.send(()).unwrap();
+        proceed.await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n{")
+            .await
+            .unwrap();
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+    });
+    (base, server, observed, release)
+}
+
+async fn ordinary_body_deadline_contract(method: reqwest::Method, consumer: usize, explicit: bool) {
+    // These are independent user-facing contracts, not transport metadata or constants.
+    let budget = Duration::from_secs(if explicit { 30 } else { 15 });
+    let (base, server, observed, release) = serve_stalled_http_body().await;
+    let http = native_http_client(&native_url(&base).unwrap(), false).unwrap();
+    let mut request = http.request(method, format!("{base}/api/runtime"));
+    if explicit {
+        request = request.timeout(budget);
+    }
+    let request = request.build().unwrap();
+    let configured = sessions_url(&base).unwrap();
+    let start = tokio::time::Instant::now();
+    let mut pending =
+        tokio::spawn(async move { transport::execute(&http, request, &configured).await });
+    await_fixture_arrival(
+        async { observed.await.expect("ordinary request arrived") },
+        &mut pending,
+    )
+    .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(tokio::time::Instant::now() < start + budget - Duration::from_secs(1));
+    // Never await real socket headers on an idle paused runtime: its automatic
+    // timer advancement could exhaust the budget before the peer is scheduled.
+    tokio::time::resume();
+    release.send(()).unwrap();
+    let mut response = tokio::time::timeout(Duration::from_secs(2), pending)
+        .await
+        .expect("released headers arrive promptly")
+        .unwrap()
+        .unwrap();
+    let result = {
+        let body = async move {
+            match consumer {
+                0 => response
+                    .text()
+                    .await
+                    .map(|_| ())
+                    .map_err(transport::request_error),
+                1 => decode_json::<serde_json::Value>(response).await.map(|_| ()),
+                2 => discard_bounded_body(&mut response).await,
+                3 => DaemonClient::new(&base, None)
+                    .unwrap()
+                    .read_error_body(&mut response)
+                    .await
+                    .map(|_| ()),
+                4 => decode_text(response).await.map(|_| ()),
+                _ => unreachable!(),
+            }
+        };
+        tokio::pin!(body);
+        tokio::time::pause();
+        assert!(tokio::time::Instant::now() < start + budget - Duration::from_secs(1));
+        assert!(
+            poll_fn(|cx| Poll::Ready(body.as_mut().poll(cx).is_pending())).await,
+            "body must wait for its original budget"
+        );
+        tokio::time::advance(
+            (start + budget - Duration::from_secs(1)) - tokio::time::Instant::now(),
+        )
+        .await;
+        assert!(
+            poll_fn(|cx| Poll::Ready(body.as_mut().poll(cx).is_pending())).await,
+            "ordinary deadline must not be shortened"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::timeout_at(start + budget + Duration::from_secs(2), &mut body)
+            .await
+            .expect("header wait must count against the original body deadline")
+    };
+    assert!(matches!(result, Err(DaemonClientError::Timeout)));
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("client cancellation closes the body")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_http_default_deadline_reaches_raw_response_body() {
+    for method in [reqwest::Method::GET, reqwest::Method::POST] {
+        for consumer in 0..5 {
+            ordinary_body_deadline_contract(method.clone(), consumer, false).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_http_explicit_deadline_includes_header_wait() {
+    ordinary_body_deadline_contract(reqwest::Method::GET, 0, true).await;
 }
 
 #[tokio::test]

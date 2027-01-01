@@ -18,6 +18,7 @@ import { supportReasonText } from "../lib/mcpLogin";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { CancelButton, Dialog, Spinner } from "./Dialog";
 import { useDialogFocus } from "./dialogHooks";
+import { reportError } from "../lib/toastBus";
 import { ProvenanceBadge } from "./ProvenanceBadge";
 import { PanelMessage } from "./panelParts";
 
@@ -225,7 +226,12 @@ export function McpLoginDialog({
       }
     }
     completing.current = false;
-    if (!mounted.current || doneRef.current) return;
+    if (!mounted.current) {
+      if (!result.ok)
+        reportError(`Couldn't confirm the login to ${server}. Check its status and log in again if needed.`);
+      return;
+    }
+    if (doneRef.current) return;
     if (result.ok) {
       doneRef.current = true;
       setRedirect("");

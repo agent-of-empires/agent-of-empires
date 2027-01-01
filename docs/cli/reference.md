@@ -83,6 +83,7 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe sandbox`↴](#aoe-sandbox)
 * [`aoe sandbox reclaim`↴](#aoe-sandbox-reclaim)
 * [`aoe sandbox login`↴](#aoe-sandbox-login)
+* [`aoe sandbox doctor`↴](#aoe-sandbox-doctor)
 * [`aoe worktree`↴](#aoe-worktree)
 * [`aoe worktree list`↴](#aoe-worktree-list)
 * [`aoe worktree info`↴](#aoe-worktree-info)
@@ -191,7 +192,7 @@ Use `aoe plugin commands` to list CLI commands from the selected Daemon.
 * `plugin` — Manage plugins (list, info, enable, disable, install, update, uninstall)
 * `profile` — Manage profiles (separate workspaces)
 * `project` — Manage the project registry used by multi-repo session pickers
-* `sandbox` — Clean up sandbox agent stores and log in sandboxed agents
+* `sandbox` — Clean up sandbox agent stores, log in sandboxed agents and inspect image layers
 * `worktree` — Manage git worktrees for parallel development
 * `tmux` — tmux integration utilities
 * `sounds` — Test the built-in sound effects
@@ -1414,7 +1415,7 @@ Remove a project from the registry
 
 ## `aoe sandbox`
 
-Clean up sandbox agent stores and log in sandboxed agents
+Clean up sandbox agent stores, log in sandboxed agents and inspect image layers
 
 **Usage:** `aoe sandbox <COMMAND>`
 
@@ -1422,6 +1423,7 @@ Clean up sandbox agent stores and log in sandboxed agents
 
 * `reclaim` — Report per-session agent stores whose session no longer exists in any profile, and how much disk they hold. Reports only unless `--delete` is given: a store can hold a copy of that agent's credentials
 * `login` — Log an agent's sandboxes in (sandbox.shared_credential = "separate_login"): prints a sign-in link, then reads the code shown after sign-in. The login belongs to one shared credential file per profile and tool: an agent with its own `session.agent_config_dir` entry (a wrapper agent) has its own file, so a session of profile X running tool T waiting for the login needs `aoe sandbox login -p X --tool T`. The file follows the command T launches (`agent_command_override`, else `custom_agents`, else the built-in). Only agents that declare a sandbox login have one; today that is Claude
+* `doctor` — Show what plugins add to the sandbox image: the plugin, the build steps, the image tag and whether it is built. Pulls and builds nothing
 
 
 
@@ -1449,6 +1451,14 @@ Log an agent's sandboxes in (sandbox.shared_credential = "separate_login"): prin
 * `--command <COMMAND>` — The command the launch runs for `--tool` when a session overrides the profile's: the login lands in the file that launch is gated on. A session that waits for the login names it in the message it stops with; without `--command` the profile's command for the tool is used
 * `--check` — Only report whether the shared credential file needs a login: exit 0 when ok, 2 when needed, 3 when not applicable (`host_seed` mode, a tool without a shared credential file, or a login that is needed on Apple Container, which cannot run the login helper)
 * `--force` — Log in again even though the shared credential is usable
+
+
+
+## `aoe sandbox doctor`
+
+Show what plugins add to the sandbox image: the plugin, the build steps, the image tag and whether it is built. Pulls and builds nothing
+
+**Usage:** `aoe sandbox doctor`
 
 
 

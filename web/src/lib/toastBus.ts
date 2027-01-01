@@ -28,6 +28,11 @@ export function reportError(message: string): void {
   toastBus.handler?.error(message);
 }
 
+/** For a restart that fails once its own screen is gone, so it names the Session. */
+export function reportRestartFailed(title: string, reason = ""): void {
+  reportError(`Couldn't restart ${title}. Open it to try again. ${reason}`.trim());
+}
+
 export function reportInfo(message: string): void {
   toastBus.handler?.info(message);
 }

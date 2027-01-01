@@ -3,6 +3,8 @@
 #[cfg(unix)]
 use std::path::Path;
 
+use std::future::Future;
+
 use super::DaemonClientError;
 
 const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
@@ -67,6 +69,23 @@ impl UnixTransport {
         request: reqwest::Request,
         expected_pid: Option<u32>,
     ) -> Result<reqwest::Response, DaemonClientError> {
+        if super::preparation::matches(&request, "") {
+            return super::preparation::execute(
+                request,
+                "",
+                super::deadlines::SANDBOX_PREPARATION_WINDOW,
+                |request, preparing| {
+                    execute_unix_inner(
+                        &self.path,
+                        self.verify_peer,
+                        expected_pid,
+                        request,
+                        preparing,
+                    )
+                },
+            )
+            .await;
+        }
         execute_unix(&self.path, self.verify_peer, expected_pid, request).await
     }
 }
@@ -109,19 +128,91 @@ pub async fn connect_unix(
     Ok(stream)
 }
 
+/// Execute against the configured daemon mount, not an arbitrary `api` segment
+/// in the public request URL. The sessions URL retains both origin and prefix.
 pub async fn execute(
     http: &reqwest::Client,
     request: reqwest::Request,
+    sessions_url: &reqwest::Url,
 ) -> Result<reqwest::Response, DaemonClientError> {
-    let deadline = request_deadline(&request);
-    let mut response = tokio::time::timeout_at(deadline, http.execute(request))
-        .await
-        .map_err(|_| DaemonClientError::Timeout)?
+    execute_with_preparation_window(
+        http,
+        request,
+        sessions_url,
+        super::deadlines::SANDBOX_PREPARATION_WINDOW,
+    )
+    .await
+}
+
+pub(super) async fn execute_with_preparation_window(
+    http: &reqwest::Client,
+    request: reqwest::Request,
+    sessions_url: &reqwest::Url,
+    window: std::time::Duration,
+) -> Result<reqwest::Response, DaemonClientError> {
+    if let Some(base_path) = preparation_base_path(&request, sessions_url) {
+        return super::preparation::execute(request, base_path, window, |request, preparing| {
+            execute_http(http, request, preparing)
+        })
+        .await;
+    }
+    execute_http(http, request, false).await
+}
+
+fn preparation_base_path<'a>(
+    request: &reqwest::Request,
+    sessions_url: &'a reqwest::Url,
+) -> Option<&'a str> {
+    let url = request.url();
+    if request.method() != reqwest::Method::POST
+        || url.scheme() != sessions_url.scheme()
+        || url.host_str() != sessions_url.host_str()
+        || url.port_or_known_default() != sessions_url.port_or_known_default()
+    {
+        return None;
+    }
+    sessions_url
+        .path()
+        .strip_suffix("/api/sessions")
+        .filter(|base_path| super::preparation::matches(request, base_path))
+}
+
+async fn execute_http(
+    http: &reqwest::Client,
+    mut request: reqwest::Request,
+    preparing: bool,
+) -> Result<reqwest::Response, DaemonClientError> {
+    if !preparing && request.timeout().is_none() {
+        // Reqwest carries this same total budget into raw response body readers.
+        // Preparation must remain uncapped until its response headers arrive.
+        *request.timeout_mut() = Some(super::DEFAULT_TIMEOUT);
+    }
+    let deadline = (!preparing).then(|| request_deadline(&request));
+    let mut response = optional_deadline(deadline, http.execute(request))
+        .await?
         .map_err(request_error)?;
+    let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + super::DEFAULT_TIMEOUT);
     response
         .extensions_mut()
         .insert(OperationDeadline(deadline));
+    if preparing {
+        // Unlike reqwest ordinary responses and the wrapped Unix body stream,
+        // this body has no transport-owned timer after its renewable header wait.
+        response.extensions_mut().insert(TextBodyDeadline(deadline));
+    }
     Ok(response)
+}
+
+async fn optional_deadline<T>(
+    deadline: Option<tokio::time::Instant>,
+    future: impl Future<Output = T>,
+) -> Result<T, DaemonClientError> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future)
+            .await
+            .map_err(|_| DaemonClientError::Timeout),
+        None => Ok(future.await),
+    }
 }
 
 fn request_deadline(request: &reqwest::Request) -> tokio::time::Instant {
@@ -135,14 +226,25 @@ async fn execute_unix(
     expected_pid: Option<u32>,
     request: reqwest::Request,
 ) -> Result<reqwest::Response, DaemonClientError> {
+    execute_unix_inner(path, verify_peer, expected_pid, request, false).await
+}
+
+#[cfg(unix)]
+async fn execute_unix_inner(
+    path: &Path,
+    verify_peer: VerifyPeer,
+    expected_pid: Option<u32>,
+    request: reqwest::Request,
+    preparing: bool,
+) -> Result<reqwest::Response, DaemonClientError> {
     use hyper::body::Body;
     use hyper::header::{HeaderValue, HOST};
     use std::future::poll_fn;
     use std::pin::Pin;
     use std::task::{ready, Poll};
 
-    let deadline = request_deadline(&request);
-    tokio::time::timeout_at(deadline, async {
+    let deadline = (!preparing).then(|| request_deadline(&request));
+    optional_deadline(deadline, async {
         let stream = connect_unix(path, verify_peer, expected_pid).await?;
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
@@ -161,6 +263,8 @@ async fn execute_unix(
             .send_request(request)
             .await
             .map_err(|error| unix_transport_error("send", error))?;
+        let deadline =
+            deadline.unwrap_or_else(|| tokio::time::Instant::now() + super::DEFAULT_TIMEOUT);
         let response = response.map(|body| {
             let chunks = futures_util::stream::try_unfold(body, move |mut body| async move {
                 if tokio::time::Instant::now() >= deadline {
@@ -191,19 +295,24 @@ async fn execute_unix(
             .insert(OperationDeadline(deadline));
         Ok(response)
     })
-    .await
-    .map_err(|_| {
-        tracing::debug!(
-            target: "daemon.client",
-            ?deadline,
-            "daemon request deadline passed"
-        );
-        DaemonClientError::Timeout
-    })?
+    .await?
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct OperationDeadline(pub(super) tokio::time::Instant);
+
+#[derive(Clone, Copy)]
+struct TextBodyDeadline(tokio::time::Instant);
+
+/// The text consumer needs an outer timer only when the transport has none.
+/// Ordinary reqwest and Unix body streams already enforce their own deadline.
+#[doc(hidden)]
+pub fn text_body_deadline(response: &reqwest::Response) -> Option<tokio::time::Instant> {
+    response
+        .extensions()
+        .get::<TextBodyDeadline>()
+        .map(|deadline| deadline.0)
+}
 
 pub fn response_deadline(response: &reqwest::Response) -> tokio::time::Instant {
     response

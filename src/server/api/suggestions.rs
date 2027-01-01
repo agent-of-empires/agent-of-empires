@@ -198,7 +198,7 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
             .map(|inst| inst.id.clone())
             .collect()
     };
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         let providers = suggestions::providers();
         // Disk reads stay off the store lock.
         let registered = crate::session::projects::load_merged(&profile)?;
@@ -340,7 +340,7 @@ async fn set_dismissed(
     let Some(provider) = find_provider(&item.provider_id) else {
         return unknown_provider();
     };
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         host.with_suggestions_db(|conn, profile| {
             suggestions::set_dismissed(
                 conn,
@@ -398,7 +398,7 @@ pub(crate) async fn push_agent_suggestion(
         ));
     };
     let notify = host.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         host.with_suggestions_db(|conn, profile| suggestions::push_agent(conn, profile, input))
     })
     .await;
@@ -516,7 +516,7 @@ pub async fn update_suggestion_source(
             body.provider_id.clone(),
             body.criterion.clone(),
         );
-        tokio::task::spawn_blocking(move || {
+        crate::server::preparation::spawn_blocking(move || {
             host.with_suggestions_db(|conn, profile| {
                 suggestions::set_source(conn, profile, &provider_id, &criterion, body.enabled)
             })
@@ -600,7 +600,7 @@ pub async fn put_suggestion_auto_start(
             body.provider_id.clone(),
             body.criterion.clone(),
         );
-        tokio::task::spawn_blocking(move || {
+        crate::server::preparation::spawn_blocking(move || {
             host.with_suggestions_db(|conn, profile| {
                 suggestions::set_auto_start(
                     conn,
@@ -653,7 +653,7 @@ pub async fn patch_suggestion_prefs(
     if let Some(refused) = wrong_profile(&host, patch.expected_profile.as_deref()) {
         return refused;
     }
-    let result = tokio::task::spawn_blocking({
+    let result = crate::server::preparation::spawn_blocking({
         let host = host.clone();
         move || {
             let known: Vec<String> = suggestions::providers().into_iter().map(|p| p.id).collect();
@@ -858,7 +858,7 @@ async fn start_outcome(
         );
     }
     if code == "hooks_need_trust" {
-        let review = tokio::task::spawn_blocking(move || {
+        let review = crate::server::preparation::spawn_blocking(move || {
             super::sessions::review_start_trust(&profile, std::path::Path::new(&path))
         })
         .await;
@@ -985,10 +985,11 @@ where
 {
     use futures_util::StreamExt;
     let mut start = start;
+    let mut preparations = crate::server::preparation::batch(items.len());
     let mut done: Vec<(usize, serde_json::Value)> = futures_util::stream::iter(items)
         .enumerate()
         .map(|(index, item)| {
-            let run = start(item);
+            let run = preparations.branch(start(item));
             async move { (index, run.await) }
         })
         .buffer_unordered(START_BATCH_CONCURRENCY)
@@ -1134,7 +1135,7 @@ pub(super) async fn start_suggestion_with(
 
     let prefill = {
         let (host, id) = (host.clone(), id.clone());
-        tokio::task::spawn_blocking(move || {
+        crate::server::preparation::spawn_blocking(move || {
             if let Some(project) = project {
                 if let Err(message) = link_project(&host, &provider, &id, &project.path)? {
                     return Ok(Err(api_error(
@@ -1188,7 +1189,7 @@ pub(super) async fn start_suggestion_with(
     let profile = state.served_profile().to_string();
     if auto.is_some() {
         let (profile, prefill) = (profile.clone(), prefill.clone());
-        let verdict = tokio::task::spawn_blocking(move || {
+        let verdict = crate::server::preparation::spawn_blocking(move || {
             auto::eligible(&prefill, &auto::launch_session(&profile, &prefill))
         })
         .await;
@@ -1204,7 +1205,7 @@ pub(super) async fn start_suggestion_with(
     // A YOLO preset starts an unattended Session; a worker needs the grant for it.
     if let Some(ctx) = worker {
         let (profile, prefill) = (profile.clone(), prefill.clone());
-        let yolo = tokio::task::spawn_blocking(move || {
+        let yolo = crate::server::preparation::spawn_blocking(move || {
             auto::yolo_refusal(&prefill, &auto::launch_session(&profile, &prefill))
         })
         .await;
@@ -1252,7 +1253,7 @@ pub(super) async fn start_suggestion_with(
 
     // The create gate still refuses unapproved hooks; this tells the caller what to approve.
     let (review_profile, review_path) = (profile.clone(), path.clone());
-    let review = tokio::task::spawn_blocking(move || {
+    let review = crate::server::preparation::spawn_blocking(move || {
         super::sessions::review_start_trust(&review_profile, std::path::Path::new(&review_path))
     })
     .await;
@@ -1347,8 +1348,10 @@ pub async fn prepare_suggestion(
     let Some(provider) = find_provider(&item.provider_id) else {
         return unknown_provider();
     };
-    let result =
-        tokio::task::spawn_blocking(move || prefill_for(&host, &provider, &item.id, None)).await;
+    let result = crate::server::preparation::spawn_blocking(move || {
+        prefill_for(&host, &provider, &item.id, None)
+    })
+    .await;
     match result {
         Ok(Ok(Some(Ok(prefill)))) => Json(prefill).into_response(),
         Ok(Ok(Some(Err(refusal)))) => refusal_response(refusal),
@@ -1433,7 +1436,7 @@ pub async fn get_suggestion_presets(State(state): State<Arc<AppState>>) -> impl 
     let Some(host) = state.plugin_host.clone() else {
         return Json(json!({ "presets": [] })).into_response();
     };
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         let profile = host.suggestions_profile();
         let defaults = suggestions::default_preset(
             &crate::session::config::profile_config::resolve_config_or_warn(&profile),
@@ -1491,7 +1494,7 @@ pub async fn put_suggestion_preset(
         return refused;
     }
     let provider = find_provider(&body.provider_id);
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         // The profile config is a disk read: keep it off the executor.
         let config = crate::session::config::profile_config::resolve_config_or_warn(
             &host.suggestions_profile(),
@@ -1555,7 +1558,7 @@ pub async fn delete_suggestion_preset(
     }
     // No provider or criterion check: a stored preset must stay resettable
     // after its plugin is disabled or drops the criterion.
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         host.with_suggestions_db(|conn, profile| {
             suggestions::delete_preset(conn, profile, &key.provider_id, &key.criterion)
         })
@@ -1577,9 +1580,10 @@ pub async fn list_suggestion_mappings(State(state): State<Arc<AppState>>) -> imp
     let Some(host) = state.plugin_host.clone() else {
         return unavailable();
     };
-    let result =
-        tokio::task::spawn_blocking(move || host.with_suggestions_db(suggestions::list_mappings))
-            .await;
+    let result = crate::server::preparation::spawn_blocking(move || {
+        host.with_suggestions_db(suggestions::list_mappings)
+    })
+    .await;
     match result {
         Ok(Ok(mappings)) => Json(mappings).into_response(),
         Ok(Err(error)) => internal(error),
@@ -1593,7 +1597,7 @@ pub async fn list_suggestion_projects(State(state): State<Arc<AppState>>) -> imp
     let Some(host) = state.plugin_host.clone() else {
         return unavailable();
     };
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         let registered = crate::session::projects::load_merged(&host.suggestions_profile())?;
         let projects: Vec<_> = registered
             .into_iter()
@@ -1632,7 +1636,7 @@ pub async fn put_suggestion_mapping(
     if find_provider(&body.provider_id).is_none() {
         return unknown_provider();
     }
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         let profile = host.suggestions_profile();
         let registered = crate::session::projects::load_merged(&profile)?;
         let projects =
@@ -1866,7 +1870,7 @@ pub(super) async fn dispatch_from_worker(
             let reads = {
                 let host = host.clone();
                 let live_ids = live_ids.clone();
-                tokio::task::spawn_blocking(move || {
+                crate::server::preparation::spawn_blocking(move || {
                     host.with_suggestions_db(|conn, profile| {
                         Ok::<_, anyhow::Error>((
                             suggestions::links(conn, profile, &|id| live_ids.contains(id))?,
@@ -2142,7 +2146,7 @@ pub async fn delete_suggestion_mapping(
     if let Some(refused) = wrong_profile(&host, target.expected_profile.as_deref()) {
         return refused;
     }
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::server::preparation::spawn_blocking(move || {
         host.with_suggestions_db(|conn, profile| {
             suggestions::delete_mapping(conn, profile, &target.provider_id, &target.mapping_key)
         })

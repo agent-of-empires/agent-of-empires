@@ -1,5 +1,6 @@
-//! One image pull per Container runtime and image in this process. Every caller waits on the
-//! running pull as a waiter, so a second caller never starts a second runtime process.
+//! One image pull, and one build of sandbox image layers, per Container runtime and image in this
+//! process. Every caller waits on the running one as a waiter, so a second caller never starts a
+//! second runtime process.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -89,8 +90,19 @@ pub enum PullState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PullKey {
+    pub operation: Operation,
     pub runtime: &'static str,
     pub image: String,
+    /// `RuntimeBase::routing`: the same image on another engine is another operation.
+    pub routing: Vec<(String, String)>,
+}
+
+/// In the key, so different operations on one image never share a result or a cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Operation {
+    Pull,
+    Build,
+    Save,
 }
 
 struct Flight {
@@ -144,6 +156,8 @@ impl Flight {
     /// Gives up one waiter's place; the last one out kills the pull. Returns whether it was last.
     fn leave(&self, state: &mut FlightState) -> bool {
         state.waiters -= 1;
+        #[cfg(any(test, debug_assertions))]
+        WAITER_CHANGES.notify_waiters();
         if state.waiters > 0 {
             return false;
         }
@@ -162,6 +176,9 @@ enum Entry {
 }
 
 static FLIGHTS: LazyLock<Mutex<HashMap<PullKey, Entry>>> = LazyLock::new(Mutex::default);
+
+#[cfg(any(test, debug_assertions))]
+static WAITER_CHANGES: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -186,6 +203,8 @@ where
         // Under the flight's lock, so a pull its last waiter is killing can't gain a waiter.
         if !flight.kill.is_cancelled() {
             state.waiters += 1;
+            #[cfg(any(test, debug_assertions))]
+            WAITER_CHANGES.notify_waiters();
             return Waiter {
                 flight: flight.clone(),
                 image: key.image,
@@ -207,6 +226,8 @@ where
     });
     flights.insert(key.clone(), Entry::Running(flight.clone()));
     drop(flights);
+    #[cfg(any(test, debug_assertions))]
+    WAITER_CHANGES.notify_waiters();
     let runner = flight.clone();
     let image = key.image.clone();
     std::thread::spawn(move || {
@@ -222,17 +243,17 @@ where
                 Err(DockerError::ImagePullFailed {
                     runtime: key.runtime,
                     image: key.image.clone(),
-                    detail: "the pull panicked".into(),
+                    detail: "the pull or build panicked".into(),
                     reason: PullFailureReason::Other,
                 })
             });
         let duration_ms = started.elapsed().as_millis();
         match &outcome {
             Ok(()) => {
-                tracing::info!(target: "containers.image", image = %key.image, runtime = key.runtime, ok = true, duration_ms, "image pull finished")
+                tracing::info!(target: "containers.image", image = %key.image, runtime = key.runtime, ok = true, duration_ms, "image pull or build finished")
             }
             Err(error) => {
-                tracing::warn!(target: "containers.image", image = %key.image, runtime = key.runtime, ok = false, duration_ms, %error, "image pull finished")
+                tracing::warn!(target: "containers.image", image = %key.image, runtime = key.runtime, ok = false, duration_ms, %error, "image pull or build finished")
             }
         }
         let mut flights = lock(&FLIGHTS);
@@ -251,6 +272,8 @@ where
             };
         }
         drop(flights);
+        #[cfg(any(test, debug_assertions))]
+        WAITER_CHANGES.notify_waiters();
         lock(&runner.state).outcome = Some(outcome);
         runner.finished.notify_all();
     });
@@ -306,7 +329,10 @@ impl Waiter {
             if self.joined && cancel.is_cancelled() {
                 self.joined = false;
                 if !self.flight.leave(&mut state) {
-                    return Err(DockerError::Cancelled(format!("pull of {}", self.image)));
+                    return Err(DockerError::Cancelled(format!(
+                        "wait for image {}",
+                        self.image
+                    )));
                 }
             }
             state = self
@@ -351,6 +377,9 @@ fn reissue(error: &DockerError) -> DockerError {
             detail: detail.clone(),
             reason: *reason,
         },
+        DockerError::LayerBuildFailed(reason) => DockerError::LayerBuildFailed(*reason),
+        DockerError::ImageNotFound(image) => DockerError::ImageNotFound(image.clone()),
+        DockerError::NotInstalled => DockerError::NotInstalled,
         DockerError::Cancelled(what) => DockerError::Cancelled(what.clone()),
         DockerError::DaemonNotRunning => DockerError::DaemonNotRunning,
         DockerError::PermissionDenied => DockerError::PermissionDenied,
@@ -471,6 +500,21 @@ pub fn waiters_for_test(key: &PullKey) -> usize {
     }
 }
 
+/// Event-driven fixture observation, not a gate on the shared flight. Callers
+/// provide their own deadline. Register before sampling to avoid a lost wake.
+#[cfg(any(test, debug_assertions))]
+pub async fn wait_for_waiters_for_test(key: &PullKey, expected: usize) {
+    loop {
+        let changed = WAITER_CHANGES.notified();
+        tokio::pin!(changed);
+        let _ = changed.as_mut().enable();
+        if waiters_for_test(key) == expected {
+            return;
+        }
+        changed.await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,8 +536,10 @@ mod tests {
 
     fn key(runtime: &'static str, image: &str) -> PullKey {
         PullKey {
+            operation: Operation::Pull,
             runtime,
             image: image.to_string(),
+            routing: Vec::new(),
         }
     }
 
@@ -663,6 +709,40 @@ mod tests {
             "the replacement's outcome took the first one's id"
         );
         drop(second);
+    }
+
+    #[test]
+    fn a_pull_and_a_build_of_one_tag_are_separate() {
+        let pull_key = key("Docker", "both");
+        let build_key = PullKey {
+            operation: Operation::Build,
+            ..pull_key.clone()
+        };
+        let (finish, finished) = mpsc::channel();
+        let build = join_with(build_key.clone(), move |build: &PullContext| {
+            finished.recv_timeout(DEADLINE).unwrap();
+            assert!(
+                !build.kill.is_cancelled(),
+                "the pull's cancel hit the build"
+            );
+            Ok(())
+        });
+        let pull = join_with(pull_key.clone(), |pull: &PullContext| {
+            until_killed(pull.kill)?;
+            Err(DockerError::Cancelled("pull".into()))
+        });
+        let id = pull.flight_id();
+        assert_eq!(
+            cancel(&pull_key, None, DEADLINE),
+            Ok((PullState::Cancelled, Some(id)))
+        );
+        assert!(matches!(
+            within("the pull", move || pull.wait(&CancellationToken::new())),
+            Err(DockerError::PullCancelled(_))
+        ));
+        finish.send(()).unwrap();
+        within("the build", move || build.wait(&CancellationToken::new())).unwrap();
+        assert_eq!(state(&pull_key), PullState::Cancelled);
     }
 
     #[test]

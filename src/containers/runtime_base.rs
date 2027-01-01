@@ -49,7 +49,7 @@ impl PullCauses {
 /// What a stderr says about the daemon socket. Kept apart, so a text read in pieces gets the same
 /// answer as the whole.
 #[derive(Default)]
-struct SocketMarkers {
+pub(super) struct SocketMarkers {
     daemon_down: bool,
     denied: bool,
     socket_named: bool,
@@ -66,7 +66,7 @@ impl SocketMarkers {
     /// broad permission markers alone could match a registry refusal, which must stay a failed
     /// pull. Podman's socket-permission stderr also carries its daemon-down marker, so
     /// permission wins there.
-    fn error(&self) -> Option<DockerError> {
+    pub(super) fn error(&self) -> Option<DockerError> {
         if !self.daemon_down && !(self.denied && self.socket_named) {
             return None;
         }
@@ -211,9 +211,12 @@ fn joins_user_slice(output: &str, rootless_marker: &str) -> bool {
         && words.any(|word| word.trim_matches(['[', ']']) == rootless_marker)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct RuntimeBase {
     pub binary: &'static str,
+    /// Client variables that name another engine than this process's own, sorted by key
+    /// after first-entry-wins deduplication; see [`super::ContainerRuntime::for_create`].
+    pub routing: Vec<(String, String)>,
     pub name: &'static str,
     pub daemon_check_args: &'static [&'static str],
     pub pull_prefix: &'static [&'static str],
@@ -254,6 +257,7 @@ const ALL_RUN_FLAGS: &[RunFlag] = &[
 impl RuntimeBase {
     pub const DOCKER: Self = Self {
         binary: "docker",
+        routing: Vec::new(),
         name: "Docker",
         daemon_check_args: &["info"],
         pull_prefix: &["pull"],
@@ -285,6 +289,7 @@ impl RuntimeBase {
 
     pub const APPLE_CONTAINER: Self = Self {
         binary: "container",
+        routing: Vec::new(),
         name: "Apple Container",
         daemon_check_args: &["system", "status"],
         pull_prefix: &["image", "pull"],
@@ -310,6 +315,7 @@ impl RuntimeBase {
 
     pub const PODMAN: Self = Self {
         binary: "podman",
+        routing: Vec::new(),
         name: "Podman",
         daemon_check_args: &["info"],
         pull_prefix: &["pull"],
@@ -355,7 +361,7 @@ impl RuntimeBase {
         self.init_refusal_markers.iter().any(|m| stderr.contains(m))
     }
 
-    fn socket_markers(&self, stderr: &str) -> SocketMarkers {
+    pub(super) fn socket_markers(&self, stderr: &str) -> SocketMarkers {
         let lower = stderr.to_lowercase();
         SocketMarkers {
             daemon_down: self.is_daemon_down(stderr),
@@ -393,6 +399,7 @@ impl RuntimeBase {
 
     pub fn command(&self) -> Command {
         let mut command = Command::new(self.binary);
+        command.envs(self.routing.iter().map(|(key, value)| (key, value)));
         if self.is_podman() {
             command.env_remove("INVOCATION_ID");
         }
@@ -2353,7 +2360,7 @@ mod tests {
             .build();
             fake.runtime = RuntimeBase {
                 binary: fake.runtime.binary,
-                ..*base
+                ..(*base).clone()
             };
             let config = ContainerConfig {
                 run_policy: RunPolicy {

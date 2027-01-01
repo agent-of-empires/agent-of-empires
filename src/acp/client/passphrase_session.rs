@@ -136,7 +136,8 @@ pub async fn login(
         tokio::task::spawn_blocking(move || device_binding_secret(&owned_endpoint))
             .await
             .map_err(|_| HttpError::Transport)?;
-    let (client, url) = login_client(format!("{}/api/login", endpoint.base_url))?;
+    let prefix = super::http::api_join_prefix(&endpoint.base_url);
+    let (client, url) = login_client(format!("{prefix}/api/login"))?;
     let body = serde_json::json!({
         "passphrase": passphrase,
         "device_binding_secret": binding_secret,
@@ -182,7 +183,8 @@ pub(super) async fn elevate(
 ) -> Result<(), HttpError> {
     let session = cache.get(endpoint).ok_or(HttpError::Unauthorized)?;
     let passphrase = resolved_passphrase(endpoint).ok_or(HttpError::Unauthorized)?;
-    let (client, url) = login_client(format!("{}/api/login/elevate", endpoint.base_url))?;
+    let prefix = super::http::api_join_prefix(&endpoint.base_url);
+    let (client, url) = login_client(format!("{prefix}/api/login/elevate"))?;
     let body = serde_json::json!({ "passphrase": passphrase });
     let res = client
         .post(url)
@@ -200,7 +202,11 @@ pub(super) async fn elevate(
 
 fn login_client(url: impl reqwest::IntoUrl) -> Result<(reqwest::Client, reqwest::Url), HttpError> {
     let url = url.into_url()?;
-    let client = crate::daemon::native_http_client(&url, true).map_err(|_| HttpError::Transport)?;
+    let client = crate::daemon::native_http_client_builder(&url, true)
+        .map_err(|_| HttpError::Transport)?
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|_| HttpError::Transport)?;
     Ok((client, url))
 }
 

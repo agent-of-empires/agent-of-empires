@@ -161,6 +161,7 @@ async fn find(state: &AppState) -> anyhow::Result<(HashMap<String, Timestamp>, H
     let counted: Vec<&Instance> = rows.iter().filter(|row| old_count(row)).collect();
     lock(&state.unused.views)
         .retain(|id, view| view.strong_count() > 0 || counted.iter().any(|row| row.id == *id));
+    let building = crate::session::sessions_building_sandbox_image();
     let (mut found, mut in_use) = (HashMap::new(), HashSet::new());
     for row in counted {
         let start = row.unused_count_start();
@@ -169,6 +170,7 @@ async fn find(state: &AppState) -> anyhow::Result<(HashMap<String, Timestamp>, H
             || manages(&rows, &row.id)
             || state.unused.was_opened(&row.id)
             || has_terminal(&busy, &row.id)
+            || building.contains(&row.id)
             || has_work(state, &row.id).await
         {
             in_use.insert(row.id.clone());
@@ -259,6 +261,9 @@ pub(crate) fn still_unused(
     // have waited for its locks. First, because the rest takes no time.
     if has_terminal(&crate::tmux::busy_session_names()?, id) {
         drop(open_view(state, id));
+        return Ok(false);
+    }
+    if crate::session::sessions_building_sandbox_image().contains(id) {
         return Ok(false);
     }
     if by == ArchivedBy::Setting && setting()? != UnusedSessions::MarkAndArchive {
@@ -384,6 +389,43 @@ mod tests {
         drop(open_view(&state, &ids[1]));
         drop(held);
         assert_eq!(waiting.await?, ids[3..]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandbox_image_build_is_use() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let row = row("building", 10);
+        let id = row.id.clone();
+        let state = build_native_test_app_state(vec![row.clone()]).await;
+        look(&state).await;
+        let unused = || {
+            let (state, id, rows) = (state.clone(), id.clone(), [row.clone()]);
+            let decide = move || still_unused(&state, &id, ArchivedBy::User, &rows, &[]);
+            tokio::task::spawn_blocking(decide)
+        };
+        let listed = || async {
+            let building = crate::session::sessions_building_sandbox_image();
+            let workers = HashMap::new();
+            crate::server::api::sessions::project_sessions(
+                &state,
+                &workers,
+                &HashMap::new(),
+                &building,
+            )
+            .await
+            .unwrap()
+            .remove(0)
+        };
+        assert!(unused().await??);
+        assert!(listed().await.unused_since.is_some());
+
+        let _build = crate::session::begin_sandbox_image_build(&id);
+        assert!(!unused().await??, "started after the last look");
+        assert_eq!(listed().await.unused_since, None);
+        look(&state).await;
+        assert!(lock(&state.unused.found).is_empty());
         Ok(())
     }
 

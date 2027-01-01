@@ -3,6 +3,7 @@
 mod endpoint;
 mod error;
 mod plugin_commands;
+pub mod preparation;
 mod runtime;
 pub mod runtime_read;
 mod scope;
@@ -46,7 +47,7 @@ pub mod deadlines {
     pub const PURGE_DEADLINE: Duration = Duration::from_secs(600);
 }
 
-use deadlines::{PURGE_DEADLINE, RENAME_DEADLINE, SANDBOX_PREPARATION_WINDOW};
+use deadlines::{PURGE_DEADLINE, RENAME_DEADLINE};
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A destroy hook may run for minutes per row, so the bulk purge outlives `DEFAULT_TIMEOUT`.
@@ -304,6 +305,19 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
     }
 }
 
+/// What a user reads for a create-progress `stage`; an unknown one is shown as sent.
+pub fn create_stage_label(stage: &str) -> &str {
+    match stage {
+        "preparing" => "Setting up workspace",
+        "pulling_image" => "Pulling latest image",
+        "building_image" => "Building the sandbox image",
+        "starting_container" => "Starting container",
+        "running_hooks" => "Running on_create hooks",
+        "starting" => "Starting session",
+        other => other,
+    }
+}
+
 fn public_creation_failure(body: &str, local_owner: bool) -> String {
     #[derive(serde::Deserialize)]
     struct Failure {
@@ -336,7 +350,7 @@ fn public_creation_failure(body: &str, local_owner: bool) -> String {
     }
     let mut message = failure.message;
     if let Some(stage) = failure.stage {
-        message.push_str(&format!(" [stage: {stage}]"));
+        message.push_str(&format!(" [stage: {}]", create_stage_label(&stage)));
     }
     if let Some(reference) = failure.reference {
         message.push_str(&format!(" [reference: {reference}]"));
@@ -345,7 +359,8 @@ fn public_creation_failure(body: &str, local_owner: bool) -> String {
 }
 
 impl DaemonClient {
-    /// Build a client with a 15-second timeout and redirects disabled.
+    /// Build a client with a 15-second ordinary-operation timeout and redirects
+    /// disabled. Preparation operations instead use a renewable quiet window.
     ///
     /// Bearer authentication requires HTTPS except for loopback HTTP endpoints.
     pub fn new(base_url: &str, bearer_token: Option<&str>) -> Result<Self, DaemonClientError> {
@@ -696,11 +711,7 @@ impl DaemonClient {
         epoch: &str,
         origin: PromptOrigin,
     ) -> Result<MutationReceipt<SessionResponse>, DaemonClientError> {
-        let mut request = self
-            .http
-            .post(self.sessions_url.clone())
-            .timeout(Duration::from_secs(30 * 60))
-            .json(body);
+        let mut request = self.http.post(self.sessions_url.clone()).json(body);
         if let Some(origin) = origin.as_header_value() {
             request = request.header(PromptOrigin::HEADER, origin);
         }
@@ -754,14 +765,8 @@ impl DaemonClient {
             self.sessions_url,
             transport::path_segment(session_id)?
         );
-        self.request_mutation_with_outcome(
-            self.http
-                .post(url)
-                .json(body)
-                .timeout(SANDBOX_PREPARATION_WINDOW),
-            epoch,
-        )
-        .await
+        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await
     }
 
     pub async fn ensure_terminal(
@@ -796,11 +801,7 @@ impl DaemonClient {
             transport::path_segment(session_id)?
         );
         self.request_mutation_with_outcome(
-            self.http
-                .post(url)
-                .query(&[("index", index)])
-                .json(body)
-                .timeout(SANDBOX_PREPARATION_WINDOW),
+            self.http.post(url).query(&[("index", index)]).json(body),
             epoch,
         )
         .await
@@ -819,14 +820,8 @@ impl DaemonClient {
             self.sessions_url,
             transport::path_segment(session_id)?
         );
-        self.request_mutation_with_outcome(
-            self.http
-                .post(url)
-                .json(body)
-                .timeout(SANDBOX_PREPARATION_WINDOW),
-            epoch,
-        )
-        .await
+        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await
     }
 
     pub async fn restart_session(
@@ -854,8 +849,7 @@ impl DaemonClient {
                 self.http
                     .post(url)
                     .json(body)
-                    .header(RUNTIME_EPOCH_HEADER, epoch)
-                    .timeout(SANDBOX_PREPARATION_WINDOW),
+                    .header(RUNTIME_EPOCH_HEADER, epoch),
                 None,
                 details,
             )
@@ -877,14 +871,8 @@ impl DaemonClient {
             "{}/restart-all",
             self.sessions_url.as_str().trim_end_matches('/')
         );
-        self.request_mutation_with_outcome(
-            self.http
-                .post(url)
-                .json(body)
-                .timeout(SANDBOX_PREPARATION_WINDOW),
-            epoch,
-        )
-        .await
+        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await
     }
 
     pub async fn set_pin_by_selector(
@@ -1032,11 +1020,7 @@ impl DaemonClient {
             transport::path_segment(session_id)?,
             route,
         );
-        Ok(self
-            .http
-            .post(url)
-            .json(body)
-            .timeout(SANDBOX_PREPARATION_WINDOW))
+        Ok(self.http.post(url).json(body))
     }
 
     pub async fn move_session_group(
@@ -1717,12 +1701,9 @@ impl DaemonClient {
         for (name, value) in &self.credentials {
             request = request.header(name.clone(), value.clone());
         }
-        let mut request = request.build().map_err(|_| DaemonClientError::Transport)?;
+        let request = request.build().map_err(|_| DaemonClientError::Transport)?;
         let creating =
             request.method() == reqwest::Method::POST && request.url() == &self.sessions_url;
-        if request.timeout().is_none() {
-            *request.timeout_mut() = Some(DEFAULT_TIMEOUT);
-        }
         let expected_epoch = {
             let mut values = request.headers().get_all(RUNTIME_EPOCH_HEADER).iter();
             let value = values.next();
@@ -1925,7 +1906,7 @@ impl DaemonClient {
         if expected_pid.is_some() {
             return Err(DaemonClientError::PeerIdentity);
         }
-        transport::execute(&self.http, request).await
+        transport::execute(&self.http, request, &self.sessions_url).await
     }
 
     async fn request_json<T: serde::de::DeserializeOwned>(
@@ -2113,8 +2094,9 @@ pub fn native_http_client_builder(
     if authenticated && url.scheme() == "http" && !is_loopback_url(url) {
         return Err(DaemonClientError::InsecureCredentialTransport);
     }
+    // The transport supplies ordinary request deadlines. A client-wide total
+    // timeout cannot be disabled per request for renewable preparation waits.
     let mut builder = reqwest::Client::builder()
-        .timeout(DEFAULT_TIMEOUT)
         .user_agent(concat!("aoe-daemon-client/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never());

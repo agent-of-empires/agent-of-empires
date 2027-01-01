@@ -16,6 +16,7 @@ import {
   type SandboxLoginState,
 } from "../lib/api";
 import { writeClipboard } from "../lib/clipboard";
+import { reportError } from "../lib/toastBus";
 import { CancelButton, Dialog, Spinner } from "./Dialog";
 
 type Phase =
@@ -42,6 +43,9 @@ const ELEVATION_SUBMIT_NOTICE = "Confirm your passphrase, then press Submit agai
 const TOO_LARGE_NOTICE = "That code is too long. Paste only the code the sign-in page shows.";
 const NOT_FOUND_NOTICE = "That login ended. Start again for a new link.";
 const OUTCOME_UNSETTLED_NOTICE = "Could not confirm the sign-in yet. Press Submit to check again.";
+
+const reportUnconfirmed = () =>
+  reportError("Couldn't confirm the sandbox login. If a Sandbox still asks you to log in, log in again.");
 
 const isHttps = (url: string) => /^https:\/\//i.test(url);
 
@@ -212,6 +216,12 @@ export function SandboxLoginDialog({
           result.status === 413 ||
           result.status === 0);
       if (stillRunning) void cancelSandboxLogin(loginId, lease);
+      if (result.kind === "ok") return;
+      // A lost earlier answer may have signed in although this one finds no login.
+      if (result.code === "login_not_found" && networkFailedRef.current) {
+        if ((await getSandboxLoginOutcome(loginId)) === "succeeded") return;
+      }
+      reportUnconfirmed();
       return;
     }
     if (result.kind === "ok") {
@@ -223,7 +233,10 @@ export function SandboxLoginDialog({
       // The first attempt may have landed although its answer got lost: the server knows what
       // this login's exchange came to, which a usable credential from before it cannot tell.
       const outcome = await getSandboxLoginOutcome(loginId);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) {
+        if (outcome !== "succeeded") reportUnconfirmed();
+        return;
+      }
       if (outcome === "succeeded") {
         finish();
         return;

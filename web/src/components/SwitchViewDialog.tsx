@@ -3,7 +3,8 @@ import { flushSync } from "react-dom";
 import { switchViewCopy, terminalSwitchPlan, type TerminalSwitchPlan } from "../lib/acpKeepContext";
 import { acpDisable, acpTerminalCheck, type TerminalCheck } from "../lib/api";
 import { CancelButton, ConfirmButton, Dialog } from "./Dialog";
-import { useBusyAction, useConfirmKeys, useDialogFocus } from "./dialogHooks";
+import { reportError } from "../lib/toastBus";
+import { useBusyAction, useCloseOnBuild, useConfirmKeys, useDialogFocus } from "./dialogHooks";
 
 type Props = {
   sessionTitle: string;
@@ -18,6 +19,9 @@ type Props = {
   | {
       toStructured: false;
       sessionId: string;
+      isSandboxed?: boolean;
+      /** The Session is building its sandbox image. */
+      building?: boolean;
       /** The user confirmed; the switch request has not been sent yet. */
       onConfirm?: () => void;
       /** The switch succeeded; the caller closes the dialog. */
@@ -34,6 +38,8 @@ export function SwitchViewDialog(props: Props) {
       sessionId={props.sessionId}
       onConfirm={props.onConfirm}
       onSwitched={props.onSwitched}
+      isSandboxed={props.isSandboxed}
+      building={props.building}
       onCancel={props.onCancel}
     />
   );
@@ -130,9 +136,13 @@ function ToTerminalDialog({
   onConfirm,
   onSwitched,
   onCancel,
+  isSandboxed = false,
+  building = false,
 }: {
   sessionTitle: string;
   sessionId: string;
+  isSandboxed?: boolean;
+  building?: boolean;
   onConfirm?: () => void;
   onSwitched: () => void;
   onCancel: () => void;
@@ -141,11 +151,12 @@ function ToTerminalDialog({
   const [switching, setSwitching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [offerFresh, setOfferFresh] = useState(false);
+  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const userMovedFocus = useRef(false);
   const plan = check.status === "ready" ? check.plan : null;
-  const canConfirm = plan !== null && !plan.confirmDisabled;
+  const canConfirm = plan !== null && !plan.confirmDisabled && !outcomeUnknown;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -162,6 +173,17 @@ function ToTerminalDialog({
     return () => controller.abort();
   }, [sessionId]);
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  // Continue can refuse after preparation. Keep the dialog to offer guarded Fresh recovery.
+  const awaitingSandboxContinue = switching && isSandboxed && !offerFresh && plan?.conversation === "continue";
+  useCloseOnBuild(switching && !awaitingSandboxContinue, building, onCancel);
+
   const handleConfirm = async () => {
     if (check.status !== "ready" || !plan || !canConfirm || switching) return;
     setSwitching(true);
@@ -171,8 +193,20 @@ function ToTerminalDialog({
     const conversation = offerFresh ? "fresh" : plan.conversation;
     const result = await acpDisable(sessionId, conversation, { context, reason }, offerFresh);
     if (result.ok) return onSwitched();
+    if (result.outcomeUnknown) {
+      const message = "The switch outcome is unknown. It may still be running. Check the Session before trying again.";
+      if (!mountedRef.current) return reportError(`${sessionTitle}: ${message}`);
+      setSwitching(false);
+      setOutcomeUnknown(true);
+      setError(message);
+      return;
+    }
+    const report = () =>
+      reportError(`Couldn't switch ${sessionTitle} to terminal: ${result.message ?? "please try again."}`);
+    if (!mountedRef.current) return report();
     if (result.code === "plan_changed") {
       const fresh = await acpTerminalCheck(sessionId);
+      if (!mountedRef.current) return report();
       setOfferFresh(false);
       setSwitching(false);
       if (fresh.ok) {
@@ -236,6 +270,11 @@ function ToTerminalDialog({
       >
         <span className="font-mono text-text-primary">{sessionTitle}</span>: {body}
       </p>
+      <div role="status">
+        {awaitingSandboxContinue && building && (
+          <p className="mt-2 text-meta text-text-secondary">Building sandbox image...</p>
+        )}
+      </div>
       {error && (
         <p role="alert" className="mt-2 text-[13px] md:text-body text-status-error">
           {error}

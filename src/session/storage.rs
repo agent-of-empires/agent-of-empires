@@ -1454,13 +1454,23 @@ impl SessionsFileCache {
     }
 }
 
+#[derive(Clone)]
 pub struct Storage {
     profile: String,
     sessions_path: PathBuf,
-    files: Option<Box<ProfileFiles>>,
+    files: Option<Arc<ProfileFiles>>,
     save_lock: Arc<Mutex<()>>,
     /// Dispatch successful in-process writes to file-watch subscribers.
     file_watch: Arc<FileWatchService>,
+}
+
+/// Descriptor-free identity of the same root and resolved data-file slots that
+/// a bound store verifies before writing. It carries no mutation authority.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StorageBindingIdentity {
+    profile: (u64, u64),
+    sessions: super::anchored_fs::DataFileIdentity,
+    groups: super::anchored_fs::DataFileIdentity,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1665,6 +1675,25 @@ pub(super) fn retry_deferred_lifecycle_release(
 
 pub trait SessionStore: Send + Sync {
     fn storage(&self) -> &Storage;
+    /// Retain the same anchored store while synchronous launch work releases its outer locks.
+    fn lifecycle_renewal_store(&self) -> Result<Arc<dyn SessionStore>> {
+        Ok(Arc::new(self.storage().bound_clone()?))
+    }
+    /// Scope advisory engine cancellation to this Launch. Local stores have no daemon
+    /// Stop registry; daemon stores must register/recheck exact canonical ownership.
+    /// User repository hooks keep their existing lifetime and do not consume the signal.
+    fn with_launch_cancellation(
+        &self,
+        _id: &str,
+        _generation: u64,
+        work: &mut dyn FnMut(&tokio_util::sync::CancellationToken) -> Result<()>,
+    ) -> Result<()> {
+        work(&tokio_util::sync::CancellationToken::new())
+    }
+    /// Bind an optional preparation observer to the generation it must prove live.
+    fn lifecycle_lease_started(&self, _id: &str, _generation: u64, _sandboxed: bool) {}
+    /// Stop reporting preparation once its exact lifecycle ownership is no longer proven.
+    fn lifecycle_ownership_lost(&self) {}
     fn load(&self) -> Result<Vec<Instance>>;
     /// Returns `None` when the profile store is locked by a writer.
     fn try_load(&self) -> Result<Option<Vec<Instance>>>;
@@ -1703,6 +1732,10 @@ pub trait SessionStore: Send + Sync {
     /// selection. Launch-only presentation fields are not metadata authority.
     fn commit_metadata_checkpoint(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
         self.commit(mutation)
+    }
+    /// Renew an owned sandbox launch lease. Refuses a replaced or incomplete store.
+    fn commit_launch_renewal(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_metadata(mutation)
     }
     /// Release the caller's exact unissued attempt without changing runtime status.
     fn commit_unissued_selection(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
@@ -1945,6 +1978,10 @@ impl SessionStore for Storage {
 
     fn commit(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
         self.update(mutation)
+    }
+
+    fn commit_launch_renewal(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.update_complete(mutation)
     }
 
     fn commit_sandbox_checkpoint(
@@ -2261,7 +2298,7 @@ impl Storage {
 
         Ok(Self {
             profile: profile_name,
-            files: Some(Box::new(ProfileFiles::open(
+            files: Some(Arc::new(ProfileFiles::open(
                 &sessions_path,
                 ProfileRootPolicy::Reference,
             )?)),
@@ -2338,7 +2375,7 @@ impl Storage {
 
         Ok(Self {
             profile: profile_name,
-            files: Some(Box::new(ProfileFiles::open(&sessions_path, policy)?)),
+            files: Some(Arc::new(ProfileFiles::open(&sessions_path, policy)?)),
             sessions_path,
             save_lock,
             file_watch,
@@ -2348,6 +2385,20 @@ impl Storage {
     /// [`Storage::open`] without file-watch subscriptions.
     pub fn open_unwatched(profile: &str) -> Result<Self> {
         Self::open(profile, FileWatchService::noop())
+    }
+
+    /// Pin an unbound local handle before moving it to a lifecycle renewal worker.
+    /// Already-bound handles share their immutable directory/data-file anchors.
+    fn bound_clone(&self) -> Result<Self> {
+        let mut storage = self.clone();
+        if storage.files.is_none() {
+            storage.files = Some(Arc::new(ProfileFiles::open(
+                &storage.sessions_path,
+                ProfileRootPolicy::Canonical,
+            )?));
+        }
+        storage.verify_bound_profile()?;
+        Ok(storage)
     }
 
     pub(crate) fn bind_native_input(self, instance_id: &str) -> Result<NativeInputStore> {
@@ -3120,6 +3171,18 @@ impl Storage {
         files.verify_current(&self.sessions_path)?;
         files.sessions.sync_parent()?;
         files.verify_current(&self.sessions_path)
+    }
+
+    pub fn bound_storage_identity(&self) -> Result<StorageBindingIdentity> {
+        let files = self
+            .files
+            .as_deref()
+            .context("profile store is not bound")?;
+        Ok(StorageBindingIdentity {
+            profile: self.bound_profile_identity()?,
+            sessions: files.sessions.binding_identity()?,
+            groups: files.groups.binding_identity()?,
+        })
     }
 
     #[allow(
@@ -6081,7 +6144,7 @@ mod tests {
         let bound = |dir: &Path| -> Result<Storage> {
             let path = dir.join("sessions.json");
             let mut store = Storage::new_for_test_path("copied-profile", path);
-            store.files = Some(Box::new(ProfileFiles::open(
+            store.files = Some(Arc::new(ProfileFiles::open(
                 &store.sessions_path,
                 ProfileRootPolicy::Canonical,
             )?));

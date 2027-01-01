@@ -83,6 +83,54 @@ describe("project container override serialization", () => {
   });
 });
 
+it.each<[number, string, string | undefined, string | undefined]>([
+  [408, "proxy timeout", undefined, undefined],
+  [502, "proxy timeout", undefined, undefined],
+  [504, JSON.stringify({ error: "Gateway Timeout" }), undefined, undefined],
+  [503, "{", "outcome_unconfirmed", undefined],
+  [
+    504,
+    JSON.stringify({ error: "gateway_timeout", message: "Upstream connection closed" }),
+    "gateway_timeout",
+    "Upstream connection closed",
+  ],
+])("keeps an untyped Recreate HTTP %s outcome unknown without retrying", async (status, body, code, message) => {
+  const headers = new Headers();
+  if (code) headers.set("AoE-Error-Code", code);
+  fetchSpy.mockResolvedValueOnce(new Response(body, { status, headers }));
+  const warning = "The Recreate outcome is unknown. It may still be running. Inspect the Session before retrying.";
+  expect(await api.recreateSessionContainer("s1")).toEqual({
+    ok: false,
+    message: message ? `${warning} ${message}` : warning,
+  });
+  expect(fetchSpy).toHaveBeenCalledTimes(1);
+});
+
+it("accepts Recreate headers without waiting for a stalled success body", async () => {
+  const reply = new Response(new ReadableStream(), { status: 200 });
+  const json = vi.spyOn(reply, "json");
+  fetchSpy.mockResolvedValueOnce(reply);
+  await expect(api.recreateSessionContainer("s1")).resolves.toEqual({ ok: true });
+  expect(json).not.toHaveBeenCalled();
+  expect(fetchSpy).toHaveBeenCalledTimes(1);
+});
+
+it.each<[number, string, boolean]>([
+  [500, "start_failed", true],
+  [500, "start_failed", false],
+  [502, "before_start_hook_failed", false],
+])("retains a daemon Recreate failure (HTTP %s, %s, header: %s)", async (status, code, withHeader) => {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (withHeader) headers.set("AoE-Error-Code", code);
+  fetchSpy.mockResolvedValueOnce(
+    new Response(JSON.stringify({ error: code, message: "launch refused" }), {
+      status,
+      headers,
+    }),
+  );
+  await expect(api.recreateSessionContainer("s1")).resolves.toEqual({ ok: false, message: "launch refused" });
+});
+
 const requestCases: RequestCase[] = [
   [
     "GET /api/sessions?state=untrashed",
@@ -251,7 +299,7 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sessions/weird%2Fid/acp/switch-agent",
     () => api.switchAcpAgent("weird/id", "codex"),
-    { body: { target: "codex" }, respond: json(switched), result: switched },
+    { body: { target: "codex" }, respond: json(switched), result: { ok: true, data: switched } },
   ],
   [
     "POST /api/sessions/s-1/acp/switch-agent",
@@ -1352,6 +1400,39 @@ describe("setTelemetryConsent", () => {
 });
 
 describe("ensureSession", () => {
+  it("keeps Safari body cancellation active until consumption and then releases its listeners", async () => {
+    const nativeAny = AbortSignal.any;
+    Object.defineProperty(AbortSignal, "any", { configurable: true, value: undefined });
+    const caller = new AbortController();
+    const added = vi.spyOn(caller.signal, "addEventListener");
+    const removed = vi.spyOn(caller.signal, "removeEventListener");
+    let reply: Response | undefined;
+    fetchSpy.mockImplementationOnce(async (_url, init) => {
+      reply = new Response(
+        new ReadableStream({
+          start(stream) {
+            init!.signal!.addEventListener("abort", () => stream.error(init!.signal!.reason), { once: true });
+          },
+        }),
+      );
+      return reply;
+    });
+    try {
+      const ensuring = api.ensureSession("s1", caller.signal);
+      await vi.waitFor(() => expect(reply?.bodyUsed).toBe(true));
+      caller.abort();
+      expect(await ensuring).toEqual({ ok: false, error: "aborted" });
+      for (const [type, listener] of added.mock.calls) {
+        if (type === "abort") expect(removed).toHaveBeenCalledWith("abort", listener);
+      }
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(AbortSignal, "any", { configurable: true, value: nativeAny });
+      added.mockRestore();
+      removed.mockRestore();
+    }
+  });
+
   it.each([
     ["success", json({ status: "restarted" }), { ok: true, status: "restarted" }],
     [
@@ -1385,6 +1466,31 @@ describe("ensureTerminal", () => {
       await vi.advanceTimersByTimeAsync(10_000);
       expect(await result).toEqual({ ok: true });
       expect(fetchSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it("releases every Safari fallback listener after each busy body before retrying", async () => {
+      const nativeAny = AbortSignal.any;
+      Object.defineProperty(AbortSignal, "any", { configurable: true, value: undefined });
+      const controller = new AbortController();
+      const added = vi.spyOn(controller.signal, "addEventListener");
+      const removed = vi.spyOn(controller.signal, "removeEventListener");
+      fetchSpy.mockResolvedValueOnce(busy()).mockResolvedValueOnce(busy()).mockResolvedValueOnce(empty());
+      try {
+        const result = api.ensureTerminal("s1", 0, false, controller.signal);
+        for (const [step, elapsed] of [0, 250, 500].entries()) {
+          await vi.advanceTimersByTimeAsync(elapsed);
+          expect(fetchSpy).toHaveBeenCalledTimes(step + 1);
+          for (const [type, listener] of added.mock.calls) {
+            if (type === "abort") expect(removed).toHaveBeenCalledWith("abort", listener);
+          }
+        }
+        expect(await result).toEqual({ ok: true });
+        expect(fetchSpy.mock.calls.every(([, init]) => !init?.signal?.aborted)).toBe(true);
+      } finally {
+        Object.defineProperty(AbortSignal, "any", { configurable: true, value: nativeAny });
+        added.mockRestore();
+        removed.mockRestore();
+      }
     });
 
     it("does not wait out a busy operation other than a launch", async () => {
@@ -1422,7 +1528,9 @@ describe("acpDisable", () => {
     fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
     const expected = { context: "command_decides", reason: "command_selects_conversation" } as const;
     await api.acpDisable("s-1", undefined, expected);
-    expect(lastCall().init?.headers).toEqual({ "Content-Type": "application/json" });
+    const headers = new Headers(lastCall().init?.headers);
+    expect(headers.get("Content-Type")).toBe("application/json");
+    expect(headers.get("AoE-Preparation-Key")).toBeTruthy();
     expect(JSON.parse(lastCall().init?.body as string)).toEqual({ expected });
   });
 });
@@ -1524,7 +1632,7 @@ describe("createSession", () => {
   it("names the dashboard, whose theme the session starts with", async () => {
     fetchSpy.mockResolvedValueOnce(json({ id: "s1" }));
     await api.createSession(body);
-    expect(lastCall().init?.headers).toMatchObject({ "X-Aoe-Prompt-Origin": "dashboard" });
+    expect(new Headers(lastCall().init?.headers).get("X-Aoe-Prompt-Origin")).toBe("dashboard");
   });
 
   it.each([

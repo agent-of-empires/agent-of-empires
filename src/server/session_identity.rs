@@ -74,8 +74,15 @@ fn apply_drained_lifecycle_if_unchanged(
 ) {
     let baseline_generation = baseline.5;
     if live.lifecycle_generation == baseline_generation {
+        let mut reservation = drained.lifecycle_reservation.clone();
+        if let (Some(current), Some(incoming)) = (&live.lifecycle_reservation, &mut reservation) {
+            if current.op == incoming.op && current.generation == incoming.generation {
+                // The walk's clone can predate a renewal of this same owner.
+                incoming.at = incoming.at.max(current.at);
+            }
+        }
         live.lifecycle_generation = drained.lifecycle_generation;
-        live.lifecycle_reservation = drained.lifecycle_reservation.clone();
+        live.lifecycle_reservation = reservation;
     }
 }
 
@@ -716,6 +723,15 @@ mod tests {
         apply_drained_lifecycle_if_unchanged(&mut relaunched, &drained, &baseline);
         assert_eq!(relaunched.lifecycle_generation, 9);
         assert_eq!(relaunched.lifecycle_reservation, Some(reservation));
+
+        // The generation can also remain current while its live launch renews.
+        let mut baseline = baseline;
+        baseline.5 = 9;
+        let mut stale = relaunched.clone();
+        stale.lifecycle_reservation.as_mut().unwrap().at =
+            crate::time::Timestamp::now() - crate::time::Duration::hours(1);
+        apply_drained_lifecycle_if_unchanged(&mut relaunched, &stale, &baseline);
+        assert!(relaunched.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()));
     }
 
     /// A tool swap or a disk write can move a row's execution without moving its lifecycle counter,

@@ -1,8 +1,8 @@
 // Sidebar row and group context menus: viewport clamping, multi-select bulk
 // actions, the switch-view confirm gate, and the Android long-press guard.
 
-import type { Locator, Page } from "@playwright/test";
-import { test, expect } from "./helpers/mockedTest";
+import type { Locator, Page, WebSocketRoute } from "@playwright/test";
+import { test, expect, publishedRequests } from "./helpers/mockedTest";
 import {
   diffFileResponse,
   diffFilesResponse,
@@ -234,6 +234,91 @@ test.describe("Sidebar Switch view (#2252)", () => {
     await rows(page).filter({ hasText: "Plain terminal" }).first().click({ button: "right" });
     await expect(menu(page)).toBeVisible();
     await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toHaveCount(0);
+  });
+
+  test("keeps the sandbox switch open during image build and requires explicit Fresh after refusal", async ({
+    page,
+  }, testInfo) => {
+    await page.addInitScript(() => {
+      const schedule = window.setTimeout.bind(window);
+      window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) =>
+        schedule(fn, delay === 300_000 ? 50 : delay, ...args)) as typeof window.setTimeout;
+    });
+    const worker = session("sess-sandbox", "Sandbox worker", "structured", true);
+    const fields = { ...worker.fields, is_sandboxed: true, sandbox_image_building: false };
+    await installSidebarMocks(page, { sessions: [{ ...worker, fields }] });
+    const statusStream = Promise.withResolvers<WebSocketRoute>();
+    await page.routeWebSocket("**/api/sessions/status/ws", statusStream.resolve);
+    await page.route("**/api/sessions/sess-sandbox/surfaces", (route) =>
+      route.fulfill({
+        json: {
+          runtime: "worker",
+          terminal: null,
+          structured: { transcript: "worker", prompt: "worker", plan: "worker", approvals: "control", keys: false },
+        },
+      }),
+    );
+    const expected = { context: "continues", reason: "earlier_conversation" };
+    await page.route("**/api/sessions/sess-sandbox/acp/terminal-check", (route) =>
+      route.fulfill({ json: { ...expected, agent: "fake-agent", container: "stopped" } }),
+    );
+    const disable = "/api/sessions/sess-sandbox/acp/disable";
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const posted: unknown[] = [];
+    let key: string | undefined;
+    const lookup = Promise.withResolvers<string>();
+    const refusal = "The previous terminal resume probe failed. Choose Fresh explicitly.";
+    await page.route("**/api/preparations/*", async (route) => {
+      const { pathname } = new URL(route.request().url());
+      await route.fulfill({ json: { operation: disable, revision: 1, epoch: "mock-runtime", profile: "default" } });
+      lookup.resolve(pathname);
+    });
+    await page.route(`**${disable}`, async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      posted.push(route.request().postDataJSON());
+      if (posted.length > 1) return route.fulfill({ json: { session_id: worker.id, view: "terminal" } });
+      key = route.request().headers()["aoe-preparation-key"];
+      started.resolve();
+      await release.promise;
+      return route.fulfill({
+        status: 409,
+        headers: {
+          "AoE-Error-Code": "managed_resume_refused",
+          "AoE-Managed-Resume-Cause": "previous_probe_failed_in_sandbox_transcript",
+        },
+        body: refusal,
+      });
+    });
+
+    await openSwitchMenu(page, worker.title);
+    const dialog = page.getByRole("dialog", { name: "Switch to terminal" });
+    try {
+      await dialog.getByTestId("switch-view-confirm").click();
+      await started.promise;
+      expect(posted).toEqual([{ conversation: "continue", expected }]);
+      fields.sandbox_image_building = true;
+      (await statusStream.promise).send(JSON.stringify({ kind: "resync" }));
+      await expect(dialog.getByRole("status")).toHaveText("Building sandbox image...");
+      expect(key).toBeTruthy();
+      expect(await lookup.promise).toBe(`/api/preparations/${encodeURIComponent(key!)}`);
+      await expect(dialog).toBeVisible();
+      await dialog.screenshot({ path: testInfo.outputPath("switch-view-tracked.png"), animations: "disabled" });
+    } finally {
+      release.resolve();
+    }
+
+    await expect(dialog.getByRole("alert")).toHaveText(refusal);
+    await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+    // Enter on a non-button target exercises the dialog shortcut, not Cancel's native activation.
+    await dialog.dispatchEvent("keydown", { key: "Enter" });
+    expect(await publishedRequests(page, disable, "POST")).toHaveLength(1);
+    await dialog.getByRole("button", { name: "Fresh", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    expect(posted).toEqual([
+      { conversation: "continue", expected },
+      { conversation: "fresh", expected, preserve_native_history: true },
+    ]);
   });
 
   test("a failed switch to structured view keeps the terminal available", async ({ page }) => {

@@ -249,6 +249,7 @@ export function MobileMainPane({
                   serverReadOnly={readOnly}
                   isSandboxed={session.is_sandboxed}
                   recreateContainer={recreateContainer(session)}
+                  sandboxImageBuilding={session.sandbox_image_building}
                   onSwitchToTerminal={onSwitchToTerminal ? () => onSwitchToTerminal(session.id) : undefined}
                   onOpenTerminal={onOpenTerminal ? (mode) => onOpenTerminal(session.id, mode) : undefined}
                   canRestartAgent={canRestartAgent}

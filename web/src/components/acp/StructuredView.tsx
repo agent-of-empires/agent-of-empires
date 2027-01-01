@@ -61,6 +61,7 @@ import { sessionState, type SessionState } from "./sessionState";
 import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
 import { useSandboxRequired } from "../../hooks/useSandboxRequired";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
+import { SandboxImageBuildingContext, SessionTitleContext } from "../dialogHooks";
 import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
 import type { RecreateContainer } from "../sidebar/sessionActionTargets";
@@ -147,6 +148,7 @@ interface Props {
   isSandboxed?: boolean;
   /** Whether the dashboard may recreate the container, and the title the dialog names. */
   recreateContainer: RecreateContainer;
+  sandboxImageBuilding?: boolean;
   onOpenAgentsPane?: (agentId?: string) => void;
   /** The server is read-only, so the session cannot be interrupted. */
   serverReadOnly?: boolean;
@@ -227,14 +229,18 @@ export function StructuredView(props: Props) {
                     readOnly: !!props.serverReadOnly || !!props.trashedAt || !!props.archivedAt,
                   }}
                 >
-                  <AcpChrome
-                    view={props}
-                    ctx={ctx}
-                    showClearedTurns={showClearedTurns}
-                    onToggleClearedTurns={() => setShowClearedTurns((v) => !v)}
-                    toolDensity={toolDensity}
-                    onToggleToolDensity={toggleToolDensity}
-                  />
+                  <SandboxImageBuildingContext.Provider value={!!props.sandboxImageBuilding}>
+                    <SessionTitleContext.Provider value={props.recreateContainer.title.trim() || "the Session"}>
+                      <AcpChrome
+                        view={props}
+                        ctx={ctx}
+                        showClearedTurns={showClearedTurns}
+                        onToggleClearedTurns={() => setShowClearedTurns((v) => !v)}
+                        toolDensity={toolDensity}
+                        onToggleToolDensity={toggleToolDensity}
+                      />
+                    </SessionTitleContext.Provider>
+                  </SandboxImageBuildingContext.Provider>
                 </BackgroundAgentsContext.Provider>
               )}
             </AcpRuntime>
@@ -306,7 +312,8 @@ function AcpChrome({
     !feedOnly && isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
       ? agentName(state.agent ?? acpAgent)
       : null;
-  const notRunning = feedOnly ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
+  const building = !!view.sandboxImageBuilding;
+  const notRunning = feedOnly || building ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
   const readOnly = !!view.trashedAt || !!view.archivedAt;
   const nativeReady = status === "open" && nativeInputAvailable(state);
@@ -322,11 +329,12 @@ function AcpChrome({
   const serverDown = useServerDown();
   // Idle-dormant and rate-limit-parked Workers wake on a send, so they aren't down.
   const workerDown =
+    !building &&
     (state.workerStopped || acpWorkerState === "absent") &&
     !state.workerRestarting &&
     !state.workerIdleStopped &&
     !state.rateLimitParked;
-  const workerStarting = state.workerRestarting || acpWorkerState === "resuming";
+  const workerStarting = building || state.workerRestarting || acpWorkerState === "resuming";
   // Held here, not in the Stopped card: Start unmounts that card, and a refusal can come after. A new Agent session
   // clears it, and so does a startup error arriving or clearing, as its card or banner reports that failure.
   const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
@@ -335,6 +343,7 @@ function AcpChrome({
   // Only a stop is known to need a launch: an absent Worker may be one the Daemon has yet to reattach.
   const hostRefused = useSandboxRequired(workerDown && state.workerStopped && view.isSandboxed === false);
   const session = sessionState({
+    building,
     agent: agentName(state.agent ?? acpAgent),
     incompatible: !nativeReady && state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
     // A send would start the Session, which rebuilds the container without Recreate's warning.
@@ -437,6 +446,7 @@ function AcpChrome({
           onSwitchToTerminal={view.onSwitchToTerminal}
           dismissError={ctx.dismissError}
           startingAgent={startingAgent}
+          buildingImage={view.sandboxImageBuilding}
           canRestart={!!view.canRestartAgent}
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}

@@ -41,6 +41,7 @@ export interface FailureView {
 const STEP: Record<CreateStage, string> = {
   preparing: "It failed while preparing the Session.",
   pulling_image: "It failed while pulling the latest Sandbox image.",
+  building_image: "It failed while building the Sandbox image.",
   starting_container: "It failed while starting the container.",
   running_hooks: "It failed while running the on_create hooks.",
   starting: "It failed while starting the Agent.",

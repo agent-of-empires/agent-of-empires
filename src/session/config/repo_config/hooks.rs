@@ -11,6 +11,8 @@ use crate::session::config::profile_config;
 pub enum HookProgress {
     Started(String),
     Output(String),
+    /// Whether the sandbox image is being built, before any hook runs in it.
+    BuildingImage(bool),
 }
 
 /// Produced only by `run_hook_with_timeout`, which runs only under a
@@ -1034,7 +1036,7 @@ mod tests {
             .into_iter()
             .filter_map(|p| match p {
                 HookProgress::Output(line) => Some(line),
-                HookProgress::Started(_) => None,
+                HookProgress::Started(_) | HookProgress::BuildingImage(_) => None,
             })
             .collect();
         assert_eq!(

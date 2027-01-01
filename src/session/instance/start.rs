@@ -245,11 +245,12 @@ impl Instance {
             )?
         };
 
+        let _renewal = self.hold_sandbox_launch_reservation(storage, generation)?;
+
         // Hooks may invoke aoe; retain the token, not the flocks, across them.
         drop(lifecycle_lock);
         drop(title_lock);
-        let hook_result =
-            self.run_agent_launch_hooks(skip_on_launch, storage, None, Some(generation));
+        let hook_result = self.run_agent_launch_hooks(skip_on_launch, storage, None, generation);
         let (_title_lock, _lifecycle_lock) =
             self.reacquire_launch_locks_after_hooks(storage, generation, hook_result)?;
         let current = crate::tmux::unique_agent_session_presence(&self.id).and_then(|presence| {
@@ -3129,7 +3130,7 @@ preassign = true
                 Some(Status::Starting),
             )
             .unwrap();
-        row.run_agent_launch_hooks(true, &storage, None, Some(generation))
+        row.run_agent_launch_hooks(true, &storage, None, generation)
             .unwrap();
         let _locks = row
             .reacquire_launch_locks_after_hooks(&storage, generation, Ok(()))
