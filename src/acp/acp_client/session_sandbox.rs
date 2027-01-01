@@ -447,7 +447,9 @@ mod tests {
             r#"{"message":{"id":"msg_2","content":[{"type":"thinking","thinking":"c"}]}}"#,
         );
         let latest = r#"{"message":{"id":"msg_2","content":[{"type":"text","text":"c"}]}}"#;
-        let cut_off = &latest[..latest.len() - 6];
+        let in_text = &latest[..latest.len() - 6];
+        let after_text = latest.strip_suffix("]}}").unwrap();
+        let last_brace = latest.strip_suffix('}').unwrap();
         for (case, written, exec_fails, saved) in [
             ("missing", None, false, false),
             ("empty", Some(("sid", "")), false, false),
@@ -459,7 +461,9 @@ mod tests {
             ),
             ("without the reply", Some(("sid", earlier)), false, false),
             ("only its thinking", Some(("sid", thinking)), false, false),
-            ("cut off", Some(("sid", cut_off)), false, false),
+            ("cut off in the text", Some(("sid", in_text)), false, false),
+            ("cut off after it", Some(("sid", after_text)), false, false),
+            ("no last brace", Some(("sid", last_brace)), false, false),
             ("saved", Some(("sid", latest)), false, true),
             ("exec fails", Some(("sid", latest)), true, false),
         ] {
