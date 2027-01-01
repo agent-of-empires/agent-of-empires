@@ -22,6 +22,7 @@ public final class AppModel: ObservableObject {
     private let loginItem: LoginItemControlling
     private let probe = OnboardingProbe()
     private let markerURL: URL
+    private let tailnetProbe: @Sendable () -> Bool
     private var timer: Timer?
     private var monitoringWindows = 0
     private var didAutoStart = false
@@ -37,10 +38,12 @@ public final class AppModel: ObservableObject {
 
     public init(
         controller: DaemonController? = nil,
-        loginItem: LoginItemControlling = SystemLoginItem()
+        loginItem: LoginItemControlling = SystemLoginItem(),
+        tailnetProbe: @escaping @Sendable () -> Bool = { Tailscale.isUsable() }
     ) {
         let supportDirectory = MacAppStorage.supportDirectory()
         self.markerURL = supportDirectory.appendingPathComponent("daemon.json")
+        self.tailnetProbe = tailnetProbe
         var installMessage: String?
         if let controller {
             self.controller = controller
@@ -166,9 +169,9 @@ public final class AppModel: ObservableObject {
 
     public func startDaemon() {
         let markerURL = markerURL
+        let tailnetProbe = tailnetProbe
         perform { controller in
-            let tailnet = Tailscale.isUsable()
-            let start = try controller.startOrAttach(tailnet: tailnet)
+            let start = try controller.startOrAttach(tailnetProbe: tailnetProbe)
             let version = try? controller.version()
             var owned = start.ownedByApp
             if start.ownedByApp, let pid = start.launchedPid {
@@ -220,9 +223,9 @@ public final class AppModel: ObservableObject {
         } else {
             expectedPid = nil
         }
+        let tailnetProbe = tailnetProbe
         perform { controller in
-            let tailnet = Tailscale.isUsable()
-            let start = try controller.restart(tailnet: tailnet, expectedPid: expectedPid)
+            let start = try controller.restart(tailnetProbe: tailnetProbe, expectedPid: expectedPid)
             let version = try? controller.version()
             var owned = start.ownedByApp
             if start.ownedByApp, let pid = start.launchedPid {
@@ -279,6 +282,7 @@ public final class AppModel: ObservableObject {
                     self.statusGeneration += 1
                 }
                 if let version { self.version = version }
+                self.probeError = nil
                 self.daemonOwnedByApp = ownedByApp
                 self.upgradePending = false
                 if status.running {

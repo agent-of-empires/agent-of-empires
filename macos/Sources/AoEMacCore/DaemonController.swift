@@ -146,9 +146,13 @@ public struct SystemCommandRunner: CommandRunning {
             inPipe.fileHandleForWriting.write(data)
         }
         try? inPipe?.fileHandleForWriting.close()
+        let closePipes = {
+            try? outRead.close()
+            try? errRead.close()
+        }
         if let deadline {
-            let limit = Date().addingTimeInterval(deadline)
-            while process.isRunning && Date() < limit {
+            let deadlineAt = DispatchTime.now() + deadline
+            while process.isRunning && DispatchTime.now() < deadlineAt {
                 Thread.sleep(forTimeInterval: 0.02)
             }
             if process.isRunning {
@@ -160,12 +164,22 @@ public struct SystemCommandRunner: CommandRunning {
                 if process.isRunning {
                     kill(process.processIdentifier, SIGKILL)
                 }
-                drainGroup.wait()
+                process.waitUntilExit()
+                closePipes()
+                _ = drainGroup.wait(timeout: .now() + 0.2)
                 throw CommandTimeoutError(seconds: deadline)
             }
+            process.waitUntilExit()
+            // A descendant can keep the pipes open after the direct child exits.
+            if drainGroup.wait(timeout: deadlineAt) == .timedOut {
+                closePipes()
+                _ = drainGroup.wait(timeout: .now() + 0.2)
+                throw CommandTimeoutError(seconds: deadline)
+            }
+        } else {
+            process.waitUntilExit()
+            drainGroup.wait()
         }
-        process.waitUntilExit()
-        drainGroup.wait()
         return CommandResult(
             stdout: String(decoding: outData, as: UTF8.self),
             stderr: String(decoding: errData, as: UTF8.self),
@@ -294,8 +308,20 @@ public final class DaemonController: @unchecked Sendable {
         try startOrAttach(tailnet: tailnet).status
     }
 
+    /// Like `start(tailnet:)`, but the tailnet probe runs only when a fresh
+    /// Daemon is launched, after the running check.
+    public func start(tailnetProbe: @escaping @Sendable () -> Bool) throws -> DaemonStatus {
+        try startOrAttach(tailnetProbe: tailnetProbe).status
+    }
+
     /// Like `start`, and says whether this call started the Daemon.
     public func startOrAttach(tailnet: Bool) throws -> DaemonStart {
+        try startOrAttach(tailnetProbe: { tailnet })
+    }
+
+    /// Like `startOrAttach(tailnet:)`, but the tailnet probe runs only on a
+    /// fresh launch, after the running check.
+    public func startOrAttach(tailnetProbe: @escaping @Sendable () -> Bool) throws -> DaemonStart {
         let current = try status()
         if current.running {
             return DaemonStart(status: current, ownedByApp: false)
@@ -304,6 +330,7 @@ public final class DaemonController: @unchecked Sendable {
             throw DaemonControllerError.cliTooOld
         }
         let passphrase = try vault.passphrase()
+        let tailnet = tailnetProbe()
         let reportURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("aoe-launch-\(UUID().uuidString).json")
         try? FileManager.default.removeItem(at: reportURL)
@@ -418,9 +445,18 @@ public final class DaemonController: @unchecked Sendable {
     /// one when none is running. With `expectedPid`, refuses a different
     /// running Daemon. An attachment reports `ownedByApp: false`.
     public func restart(tailnet: Bool, expectedPid: Int? = nil) throws -> DaemonStart {
+        try restart(tailnetProbe: { tailnet }, expectedPid: expectedPid)
+    }
+
+    /// Like `restart(tailnet:expectedPid:)`, but the tailnet probe runs only
+    /// when no Daemon is running and this call must launch one.
+    public func restart(
+        tailnetProbe: @escaping @Sendable () -> Bool,
+        expectedPid: Int? = nil
+    ) throws -> DaemonStart {
         let current = try status()
         guard current.running else {
-            return try startOrAttach(tailnet: tailnet)
+            return try startOrAttach(tailnetProbe: tailnetProbe)
         }
         guard let expectedPid else {
             throw DaemonControllerError.daemonChanged
