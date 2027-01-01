@@ -6110,8 +6110,12 @@ mod tests {
                 std::fs::rename(dir, &to).unwrap();
                 refused(&format!("{moved}/q3.xlsx"));
                 let altered = text.replace("/.gitignore", "*.tmp\n/.gitignore");
-                std::fs::write(to.join(".gitignore"), altered).unwrap();
-                refused(&format!("{moved}/.gitignore"));
+                // However much an agent added.
+                let grown = text.clone() + &"*.tmp\n".repeat(20_000);
+                for altered in [altered, grown] {
+                    std::fs::write(to.join(".gitignore"), altered).unwrap();
+                    refused(&format!("{moved}/.gitignore"));
+                }
                 std::fs::write(to.join(".gitignore"), &text).unwrap();
                 std::fs::rename(to, dir).unwrap();
             }

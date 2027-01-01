@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -113,7 +113,9 @@ impl AttachmentRoot {
     pub(crate) fn remove(&self, session_id: &str) -> Result<(), Failure> {
         // The worktree moves when another Session in it gets a project.
         let now = match &self.admin {
-            Some(admin) => GitWorktree::worktree_of(admin).map_err(|e| (admin.join("gitdir"), e))?,
+            Some(admin) => {
+                GitWorktree::worktree_of(admin).map_err(|e| (admin.join("gitdir"), e))?
+            }
             None => None,
         };
         let folder = now.as_ref().unwrap_or(&self.checkout).join(&self.path);
@@ -194,7 +196,9 @@ fn marker_head(session_id: &str) -> String {
 
 /// The Session that a marker names.
 fn marked_session(marker: &[u8]) -> Option<&str> {
-    let text = std::str::from_utf8(marker).ok()?;
+    // What an agent added below doesn't count.
+    let line = marker.split(|byte| *byte == b'\n').next()?;
+    let text = std::str::from_utf8(line).ok()?;
     let (session_id, _) = text.strip_prefix(MARKER_START)?.split_once(": ")?;
     Some(session_id)
 }
@@ -272,21 +276,22 @@ fn remove_from(folder: &Path, session_id: &str, numbers: &BTreeSet<u32>) -> Resu
     for dir in numbered(&worktree).map_err(listed)? {
         let marker = dir.join(MARKER);
         let own = number(&dir).is_some_and(|number| numbers.contains(&number));
-        let (file, removed) = match saved_file(&worktree, &dir) {
+        let removed = match saved_file(&worktree, &dir) {
             Ok(Saved::File(name, text)) if marked_session(&text) == Some(session_id) => {
                 let file = dir.join(name);
                 match is_unchanged(&worktree, &file, session_id, &text) {
-                    Ok(true) => (file.clone(), discard(&worktree, &file)),
+                    Ok(true) => discard(&worktree, &file),
                     // Without its marker, git shows the changed file.
-                    Ok(false) => (marker.clone(), discard(&worktree, &marker)),
-                    Err(error) => (file, Err(error)),
+                    Ok(false) => discard(&worktree, &marker),
+                    Err(error) => Err((file, error)),
                 }
             }
-            Ok(Saved::Altered(_)) if own => (marker, Err(anyhow::anyhow!("the marker changed"))),
-            Err(error) if own => (marker, Err(error)),
+            Ok(Saved::Altered(_)) if own => Err((marker, anyhow::anyhow!("the marker changed"))),
+            Err(error) if own => Err((marker, error)),
             _ => continue,
         };
-        result = removed.map_err(|e| (folder.join(file), e)).and(result);
+        let named = removed.map_err(|(file, error)| (folder.join(file), error));
+        result = named.and(result);
     }
     result
 }
@@ -302,8 +307,11 @@ enum Saved {
 
 fn saved_file(worktree: &AnchoredDir, dir: &Path) -> Result<Saved> {
     let path = dir.join(MARKER);
-    // Room for rules that an agent adds.
-    let text = worktree.read_regular(&path, 64 * 1024)?.unwrap_or_default();
+    // Its start names the Session, however much an agent added.
+    let mut text = Vec::new();
+    if let Some(file) = worktree.open_regular(&path, usize::MAX)? {
+        file.take(64 * 1024).read_to_end(&mut text)?;
+    }
     let name = marked_session(&text).and_then(|session_id| marked_file(&text, session_id));
     Ok(match name {
         Some(name) => Saved::File(name, text),
@@ -389,9 +397,10 @@ fn directories(worktree: &AnchoredDir) -> Result<Vec<PathBuf>> {
 }
 
 /// Removes a saved file with its marker. The directories stay while anything else is in them.
-fn discard(worktree: &AnchoredDir, path: &Path) -> Result<()> {
-    worktree.remove_file(path)?;
-    worktree.remove_file(&path.with_file_name(MARKER))?;
+fn discard(worktree: &AnchoredDir, path: &Path) -> Result<(), Failure> {
+    for file in [path.to_path_buf(), path.with_file_name(MARKER)] {
+        worktree.remove_file(&file).map_err(|error| (file, error))?;
+    }
     for dir in path.ancestors().skip(1).take(2) {
         _ = worktree.remove_empty_dir(dir);
     }
