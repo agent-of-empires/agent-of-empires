@@ -370,15 +370,26 @@ final class StorageTests: XCTestCase {
             bundleURL: bundle,
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
-            fileExists: fileExists
+            fileExists: fileExists,
+            isExecutable: { _ in true }
         )
         XCTAssertEqual(found?.path, "/Users/ada/.local/bin/aoe")
+
+        let executable = BinaryLocator.locate(
+            bundleURL: bundle,
+            homeDirectory: home,
+            pathEnvironment: "/usr/bin",
+            fileExists: fileExists,
+            isExecutable: { $0 != "/Users/ada/.local/bin/aoe" }
+        )
+        XCTAssertEqual(executable?.path, "/usr/local/bin/aoe")
 
         let bundled = BinaryLocator.locate(
             bundleURL: bundle,
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
-            fileExists: { $0 == "/Applications/Agent of Empires.app/Contents/Resources/bin/aoe" }
+            fileExists: { $0 == "/Applications/Agent of Empires.app/Contents/Resources/bin/aoe" },
+            isExecutable: { _ in true }
         )
         XCTAssertEqual(
             bundled?.path,
@@ -389,15 +400,23 @@ final class StorageTests: XCTestCase {
     func testTailscaleAndLoginItemDetection() {
         XCTAssertTrue(Tailscale.isInstalled(
             pathEnvironment: "",
-            fileExists: { $0 == "/opt/homebrew/bin/tailscale" }
+            fileExists: { $0 == "/opt/homebrew/bin/tailscale" },
+            isExecutable: { _ in true }
         ))
         XCTAssertFalse(Tailscale.isInstalled(
             pathEnvironment: "",
-            fileExists: { $0 == "/Applications/Tailscale.app/Contents/MacOS/Tailscale" }
+            fileExists: { $0 == "/opt/homebrew/bin/tailscale" },
+            isExecutable: { _ in false }
         ))
         XCTAssertFalse(Tailscale.isInstalled(
             pathEnvironment: "",
-            fileExists: { _ in false }
+            fileExists: { $0 == "/Applications/Tailscale.app/Contents/MacOS/Tailscale" },
+            isExecutable: { _ in true }
+        ))
+        XCTAssertFalse(Tailscale.isInstalled(
+            pathEnvironment: "",
+            fileExists: { _ in false },
+            isExecutable: { _ in true }
         ))
         XCTAssertTrue(Tailscale.appInstalled(fileExists: { $0 == "/Applications/Tailscale.app" }))
         XCTAssertEqual(LoginItemMapping.map(.enabled), .enabled)

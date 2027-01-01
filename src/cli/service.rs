@@ -174,6 +174,10 @@ pub async fn run(profile: &str, command: ServiceCommands) -> Result<()> {
             )
         }
         ServiceCommands::Uninstall(args) => {
+            // Hold the lifecycle lock across identity resolution, manager
+            // removal and cleanup, so a reinstall cannot take over the service
+            // between the stop and the delete.
+            let _reservation = crate::daemon::lifecycle::Transaction::acquire().await?;
             uninstall_with(&*backend, &paths, &target_profile, &default_profile, &args).map(|_| ())
         }
         ServiceCommands::Status(args) => {
@@ -294,8 +298,7 @@ fn install_with_reserved(
         .as_ref()
         .is_some_and(|record| record.supervised);
     let rendered = backend.render(&definition);
-    write_atomic(&unit_path, rendered.as_bytes())?;
-    let mut record = ServiceRecord {
+    let record = ServiceRecord {
         schema: RECORD_SCHEMA,
         platform: backend.platform_name().to_string(),
         namespace: namespace.as_str().to_string(),
@@ -310,7 +313,10 @@ fn install_with_reserved(
             true
         },
     };
+    // Persist the ownership reservation before the definition exists, so a
+    // failed record write never leaves a RunAtLoad job that no record covers.
     write_record(&record_path, &record)?;
+    write_atomic(&unit_path, rendered.as_bytes())?;
     drop(reservation);
     println!(
         "Installed the {} service {} at {}",
@@ -322,27 +328,10 @@ fn install_with_reserved(
         println!("Not started (--no-start). Run `aoe service install` again or start it with your service manager.");
         return Ok(());
     }
-    if let Err(error) = backend.load(&name, &unit_path, args.adopt) {
-        // Keep the definition for a retry. A fresh reservation that never
-        // became supervised releases Client autostart; a prior service keeps
-        // its ownership because the manager may still run it. Leave a newer
-        // install's record alone.
-        if !earlier_supervised {
-            let current = read_record(&record_path, backend, namespace)?;
-            let still_ours = current.as_ref().is_some_and(|current| {
-                current.name == record.name
-                    && current.unit_path == record.unit_path
-                    && current.binary == record.binary
-                    && current.profile == record.profile
-                    && current.supervised
-            });
-            if still_ours {
-                record.supervised = false;
-                write_record(&record_path, &record)?;
-            }
-        }
-        return Err(error);
-    }
+    // Keep the definition and supervision for a retry or uninstall: the
+    // manager may already start the service at login, and a concurrent retry
+    // may now own the same identity.
+    backend.load(&name, &unit_path, args.adopt)?;
     println!("Started the aoe daemon as a login service. Check it with `aoe service status`.");
     Ok(())
 }
@@ -621,10 +610,7 @@ fn read_record(
             path.display()
         )
     })?;
-    if record.schema != RECORD_SCHEMA
-        || record.platform != backend.platform_name()
-        || record.namespace != namespace.as_str()
-    {
+    if record.platform != backend.platform_name() || record.namespace != namespace.as_str() {
         return Ok(None);
     }
     Ok(Some(record))
@@ -1257,7 +1243,10 @@ mod tests {
         let record = read_record(&paths.record_path(), &backend, BuildNamespace::Release)
             .unwrap()
             .unwrap();
-        assert!(!record.supervised);
+        assert!(
+            record.supervised,
+            "failed fresh install keeps supervision while login startup may remain"
+        );
     }
 
     #[test]

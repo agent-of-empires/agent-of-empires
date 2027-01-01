@@ -5,7 +5,8 @@ public enum Tailscale {
     /// Tailscale's `tailscale` command on the PATH the child `aoe` process gets.
     public static func cliPath(
         pathEnvironment: String? = ProcessInfo.processInfo.environment["PATH"],
-        fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:)
+        fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:),
+        isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:)
     ) -> URL? {
         let childPath = ChildEnvironment.localValue(
             current: ["PATH": pathEnvironment ?? ""]
@@ -15,7 +16,7 @@ public enum Tailscale {
             guard !directory.isEmpty else { continue }
             let candidate = URL(fileURLWithPath: directory)
                 .appendingPathComponent("tailscale").path
-            if fileExists(candidate) {
+            if fileExists(candidate), isExecutable(candidate) {
                 return URL(fileURLWithPath: candidate)
             }
         }
@@ -24,9 +25,14 @@ public enum Tailscale {
 
     public static func isInstalled(
         pathEnvironment: String? = ProcessInfo.processInfo.environment["PATH"],
-        fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:)
+        fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:),
+        isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:)
     ) -> Bool {
-        cliPath(pathEnvironment: pathEnvironment, fileExists: fileExists) != nil
+        cliPath(
+            pathEnvironment: pathEnvironment,
+            fileExists: fileExists,
+            isExecutable: isExecutable
+        ) != nil
     }
 
     /// Whether the Tailscale app bundle is installed. The app bundle's

@@ -1908,6 +1908,11 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
             "input_line_busy",
             "the agent's input box holds text someone has not sent; retry once it is sent or cleared",
         ),
+        SendKeysError::InputLineUnreadable => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "input_line_unreadable",
+            crate::tmux::InputLine::UNREADABLE_MESSAGE,
+        ),
         SendKeysError::AgentBlocked => DispatchError::with_kind(
             codes::FAILED_PRECONDITION,
             "agent_blocked",
@@ -3132,6 +3137,7 @@ mod tests {
             ),
             (SendKeysError::NotRunning, "session_not_running"),
             (SendKeysError::InputLineBusy, "input_line_busy"),
+            (SendKeysError::InputLineUnreadable, "input_line_unreadable"),
             (SendKeysError::AgentBlocked, "agent_blocked"),
             (
                 SendKeysError::FirstRunDialog(
