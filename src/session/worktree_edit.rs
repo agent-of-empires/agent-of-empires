@@ -555,24 +555,23 @@ pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()
     let pin = row
         .sandbox_pin
         .as_ref()
-        .filter(|pin| recorded == Some(pin.container_id.as_str()))
-        .ok_or_else(super::SandboxCleanupBlocked::manual_recovery)?;
-    if pin.supports_cleanup_retry() {
-        pin.retry_stop()?;
-    } else {
-        pin.stop_legacy_local_podman(deadline)?;
-    }
-    // A replacement may need its own stop, but it never proves what happened to the pin.
-    if let Some(switch) = row.unsaved_container.as_deref() {
+        .filter(|pin| recorded == Some(pin.container_id.as_str()));
+    let stopped = match pin {
+        Some(pin) if pin.supports_cleanup_retry() => pin.retry_stop(),
+        Some(pin) => pin.stop_legacy_local_podman(deadline),
+        None => Err(super::SandboxCleanupBlocked::manual_recovery().into()),
+    };
+    // The switch label authorizes stopping the replacement, not settling the predecessor.
+    let replacement = row.unsaved_container.as_deref().map_or(Ok(()), |switch| {
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
             "sandbox stop deadline expired"
         );
         let runtime = crate::containers::get_container_runtime();
         let name = DockerContainer::generate_name(&row.id);
-        runtime.stop_configured_slot(&name, deadline, |_, label| label == Some(switch))?;
-    }
-    Ok(())
+        runtime.stop_configured_slot(&name, deadline, |_, label| label == Some(switch))
+    });
+    stopped.and(replacement)
 }
 
 /// Inputs for an in-place worktree workdir edit.
@@ -1364,12 +1363,23 @@ esac"#,
         for recorded in [None, Some("different-id")] {
             let mut row = pinned_stop_row(true, recorded);
             row.sandbox_pin = Some(pin.clone());
-            // Even a switch marker cannot stand in for proof of the predecessor.
-            row.unsaved_container = Some("switch".into());
             let error = stop_pinned_sandbox_container(&row).unwrap_err();
             assert!(error.is::<crate::session::SandboxCleanupBlocked>());
             assert!(!calls.exists());
             assert!(!configured_calls.exists());
+
+            // A switch marker does not authorize an unlabelled guest in the usual slot.
+            row.unsaved_container = Some("switch".into());
+            let error = stop_pinned_sandbox_container(&row).unwrap_err();
+            assert!(error.is::<crate::session::SandboxCleanupBlocked>());
+            assert!(!calls.exists());
+            let log = std::fs::read_to_string(&configured_calls).unwrap();
+            assert!(
+                log.lines()
+                    .all(|line| line.starts_with("container inspect ")),
+                "{log}"
+            );
+            std::fs::remove_file(&configured_calls).unwrap();
         }
     }
 

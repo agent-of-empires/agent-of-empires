@@ -2090,6 +2090,9 @@ mod tests {
         use crate::server::test_support as support;
         use axum::{extract::Path, extract::State, response::IntoResponse, Json};
         use std::sync::atomic::Ordering;
+        const ORIGINAL: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const TARGET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const NEXT: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         let _env = crate::session::test_support::unset_claude_auth_routes();
         let ends = [
             "saved",
@@ -2140,6 +2143,7 @@ mod tests {
             let _route =
                 crate::session::test_support::EnvGuard::set(&[("DOCKER_HOST", "fake://switch")])
                     .and_unset(&["DOCKER_CONTEXT"]);
+            std::fs::write(runtime.path().join("next-id"), ORIGINAL).unwrap();
             let project = runtime.path().join("project");
             std::fs::create_dir(&project).unwrap();
             let mut instance = construction_instance(&project);
@@ -2174,7 +2178,7 @@ mod tests {
             let saving = save_waits.clone();
             let go_on = opened.clone();
             let start = support::assigning_launcher();
-            let old = resource("built-original");
+            let old = resource(ORIGINAL);
             let launches = std::sync::atomic::AtomicUsize::new(0);
             let seat = Arc::new(std::sync::OnceLock::<std::sync::Weak<_>>::new());
             let at = seat.clone();
@@ -2259,15 +2263,12 @@ mod tests {
             let (built, container, created) = construct_for_test(store.clone(), instance).await;
             let publish = move || publish_built_sandbox(&store, &built, &container, created);
             tokio::task::spawn_blocking(publish).await.unwrap().unwrap();
-            assert_eq!(recorded(), "built-original");
+            assert_eq!(recorded(), ORIGINAL);
             let persisted = support::load_instances_from_disk_for_test("default").remove(0);
-            assert_eq!(
-                persisted.sandbox_pin.unwrap().container_id,
-                "built-original"
-            );
+            assert_eq!(persisted.sandbox_pin.unwrap().container_id, ORIGINAL);
             let shared = "/root/.claude/.credentials.json";
-            std::fs::write(resource("built-original").join("shared"), shared).unwrap();
-            std::fs::write(runtime.path().join("next-id"), "built-target").unwrap();
+            std::fs::write(resource(ORIGINAL).join("shared"), shared).unwrap();
+            std::fs::write(runtime.path().join("next-id"), TARGET).unwrap();
             if !stopped {
                 state
                     .acp_supervisor
@@ -2301,7 +2302,7 @@ mod tests {
                 }
             };
             let open_terminal = || async {
-                std::fs::write(resource("built-target").join("shared"), shared).unwrap();
+                std::fs::write(resource(TARGET).join("shared"), shared).unwrap();
                 let terminal = crate::server::pane::ensure_native_container_terminal(
                     &state, &id, 0, None, false, None,
                 );
@@ -2312,11 +2313,8 @@ mod tests {
                 }
                 let row = support::load_instances_from_disk_for_test("default").remove(0);
                 let _ = row.kill_container_terminal();
-                assert_eq!(recorded(), "built-original", "{what}, {end}: terminal");
-                assert!(
-                    resource("built-original").exists(),
-                    "{what}, {end}: terminal"
-                );
+                assert_eq!(recorded(), ORIGINAL, "{what}, {end}: terminal");
+                assert!(resource(ORIGINAL).exists(), "{what}, {end}: terminal");
             };
             let mut switch = Box::pin(request(what));
             let mut answer = tokio::select! {
@@ -2405,10 +2403,10 @@ mod tests {
                 drop(save_waits.lock().unwrap().take());
             }
             if end.starts_with("cut off") {
-                assert!(resource("built-target").exists(), "precondition");
-                assert_eq!(recorded(), "built-original", "{what}, {end}");
+                assert!(resource(TARGET).exists(), "precondition");
+                assert_eq!(recorded(), ORIGINAL, "{what}, {end}");
                 if end.contains("container stopped") {
-                    std::fs::write(resource("built-target").join("running"), "false").unwrap();
+                    std::fs::write(resource(TARGET).join("running"), "false").unwrap();
                 }
                 if end.ends_with("terminal") {
                     open_terminal().await;
@@ -2417,21 +2415,22 @@ mod tests {
                     let query = axum::extract::Query(Default::default());
                     let (at, path) = (State(state.clone()), Path(id.clone()));
                     let answer = crate::server::api::shutdown_acp(at, path, query).await;
-                    assert!(answer.into_response().status().is_success(), "{what}");
-                    for of in ["built-original", "built-target"] {
+                    let status = answer.into_response().status();
+                    assert!(status.is_success(), "{what}, {end}: {status}");
+                    for of in [ORIGINAL, TARGET] {
                         let running = std::fs::read_to_string(resource(of).join("running"));
                         assert_eq!(running.unwrap(), "false", "{what}, {of}");
                     }
                 }
                 if end.ends_with("switch") {
-                    std::fs::write(runtime.path().join("next-id"), "built-next").unwrap();
+                    std::fs::write(runtime.path().join("next-id"), NEXT).unwrap();
                     let answer = request("agent").await;
                     assert!(answer.contains("switch_seq"), "{what}, {end}: {answer}");
                     let row = support::load_instances_from_disk_for_test("default").remove(0);
                     assert_eq!(row.agent_name.as_deref(), Some("codex"), "{what}, {end}");
-                    assert_eq!(recorded(), "built-next", "{what}, {end}");
-                    assert!(!resource("built-original").exists(), "{what}, {end}");
-                    assert!(!resource("built-target").exists(), "{what}, {end}");
+                    assert_eq!(recorded(), NEXT, "{what}, {end}");
+                    assert!(!resource(ORIGINAL).exists(), "{what}, {end}");
+                    assert!(!resource(TARGET).exists(), "{what}, {end}");
                     continue;
                 }
                 let mut row = support::load_instances_from_disk_for_test("default").remove(0);
@@ -2449,8 +2448,8 @@ mod tests {
                     };
                     let set_aside = tokio::task::spawn_blocking(restart).await.unwrap();
                     assert!(set_aside.unwrap(), "{what}, {end}");
-                    assert!(resource("built-original").exists(), "{what}, {end}");
-                    assert!(!resource("built-target").exists(), "{what}, {end}");
+                    assert!(resource(ORIGINAL).exists(), "{what}, {end}");
+                    assert!(!resource(TARGET).exists(), "{what}, {end}");
                     continue;
                 }
                 let ensured =
@@ -2460,9 +2459,9 @@ mod tests {
             }
             let saved = end.starts_with("saved") || end == "disconnected";
             let (kept, gone) = if saved {
-                ("built-target", "built-original")
+                (TARGET, ORIGINAL)
             } else {
-                ("built-original", "built-target")
+                (ORIGINAL, TARGET)
             };
             assert!(!resource(gone).exists(), "{what}, {end}");
             let named = std::fs::read_to_string(resource(kept).join("name")).unwrap();
@@ -2524,6 +2523,7 @@ mod tests {
             (AppleContainer, Some("built-target"), "cut off"),
             (AppleContainer, Some("built-target"), "cut off, stop"),
             (Docker, None, "fails"),
+            (Docker, None, "cut off"),
             (Docker, None, "cut off, stop"),
         ];
         let runs = [("agent", "codex"), ("provider", "api")];
@@ -2599,28 +2599,32 @@ mod tests {
                     let query = Query(Default::default());
                     let stop = crate::server::api::shutdown_acp(State(state), Path(id), query);
                     let response = axum::response::IntoResponse::into_response(stop.await);
-                    if recorded.is_some() {
-                        // The switch's label authorizes stopping the replacement, not claiming
-                        // that the older, unpinned container was reached.
-                        assert_eq!(
-                            response.status(),
-                            axum::http::StatusCode::CONFLICT,
-                            "{case}"
-                        );
-                        let body = axum::body::to_bytes(response.into_body(), 4096)
-                            .await
-                            .unwrap();
-                        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                        assert_eq!(body["error"], "sandbox_cleanup_recovery_required", "{case}");
-                    } else {
-                        assert!(
-                            response.status().is_success(),
-                            "{case}: {}",
-                            response.status()
-                        );
-                    }
+                    assert_eq!(
+                        response.status(),
+                        axum::http::StatusCode::CONFLICT,
+                        "{case}"
+                    );
+                    assert_eq!(
+                        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                        "sandbox_cleanup_recovery_required",
+                        "{case}"
+                    );
                     let running = std::fs::read_to_string(built.join("running")).unwrap();
                     assert_eq!(running, "false", "{case}");
+                    // The labelled replacement stopped; the stopped row still has no verified pin.
+                    let stopped = support::load_instances_from_disk_for_test("default").remove(0);
+                    assert_eq!(stopped.status, crate::session::Status::Stopped, "{case}");
+                    assert_eq!(
+                        stopped
+                            .require_sandbox_cleanup_resolved()
+                            .unwrap_err()
+                            .code(),
+                        crate::daemon::ApiErrorCode::SandboxCleanupRecoveryRequired,
+                        "{case}"
+                    );
+                    assert!(stopped.sandbox_pin.is_none(), "{case}");
+                    assert_eq!(stored(), before, "{case}");
+                    continue;
                 }
                 // The next Daemon has only what is on disk. Its container gets the same id.
                 std::fs::write(built.join("unsaved"), "").unwrap();
