@@ -229,7 +229,15 @@ pub mod service {
             let fragment = self.show_property(name, "FragmentPath")?.stdout;
             let fragment = fragment.trim();
             if fragment.is_empty() {
-                return Ok(());
+                // An empty FragmentPath does not say which definition owns the
+                // job. Accept it only when the manager reports the job inactive.
+                let state = self.active_state(name)?;
+                if matches!(state.as_str(), "inactive" | "failed") {
+                    return Ok(());
+                }
+                bail!(
+                    "Refusing to replace or stop {name}: systemd did not report which unit file defines the running job. Pass --adopt to replace it."
+                );
             }
             let fragment = Path::new(fragment);
             if !Self::same_path(fragment, unit_path) {
@@ -245,17 +253,14 @@ pub mod service {
         fn load(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
             self.run_checked(&["--user", "daemon-reload"])?;
             self.check_job_origin(name, unit_path, adopt)?;
-            let active = self
-                .runner
-                .run("systemctl", &["--user", "is-active", "--quiet", name])?
-                .success;
             // Enable by absolute path so the running user manager finds the
             // unit even when the caller's XDG_CONFIG_HOME is not its own.
             let unit = unit_path.display().to_string();
             self.run_checked(&["--user", "enable", &unit])?;
             self.run_checked(&["--user", "daemon-reload"])?;
-            let action = if active { "restart" } else { "start" };
-            self.run_checked(&["--user", action, name])?;
+            // `restart` also starts an inactive unit, so an applying install
+            // replaces any old process without a separate state query.
+            self.run_checked(&["--user", "restart", name])?;
             Ok(())
         }
 
@@ -288,9 +293,11 @@ pub mod service {
         }
 
         fn is_active(&self, name: &str) -> Result<bool> {
+            // Only a fully running unit counts as active. Activating and
+            // deactivating units are transitional, not running.
             match self.active_state(name)?.as_str() {
-                "active" | "activating" | "reloading" | "deactivating" => Ok(true),
-                "inactive" | "failed" => Ok(false),
+                "active" => Ok(true),
+                "inactive" | "failed" | "activating" | "reloading" | "deactivating" => Ok(false),
                 state => bail!(
                     "unexpected ActiveState {state:?} for {name}; cannot determine whether the job is active"
                 ),
@@ -336,6 +343,7 @@ pub mod service {
                 log_path: PathBuf::from("/home/ada/.agent-of-empires/service.log"),
                 path_env: Some("/usr/local/bin:/usr/bin:/bin".to_string()),
                 xdg_config_home: None,
+                run_at_load: true,
             }
         }
 
@@ -406,7 +414,7 @@ pub mod service {
         }
 
         #[test]
-        fn load_restarts_an_active_job_when_the_definition_changes() {
+        fn load_restarts_the_job_after_enabling_the_absolute_unit() {
             let runner = TestRunner {
                 calls: RefCell::new(Vec::new()),
                 script: Box::new(|_, args| {
@@ -427,10 +435,55 @@ pub mod service {
                 calls[1],
                 "systemctl --user show --property=FragmentPath --value aoe.service"
             );
-            assert_eq!(calls[2], "systemctl --user is-active --quiet aoe.service");
-            assert_eq!(calls[3], "systemctl --user enable /tmp/aoe.service");
-            assert_eq!(calls[4], "systemctl --user daemon-reload");
-            assert_eq!(calls[5], "systemctl --user restart aoe.service");
+            assert_eq!(calls[2], "systemctl --user enable /tmp/aoe.service");
+            assert_eq!(calls[3], "systemctl --user daemon-reload");
+            assert_eq!(calls[4], "systemctl --user restart aoe.service");
+        }
+
+        #[test]
+        fn empty_fragment_refuses_an_active_job_but_accepts_an_inactive_one() {
+            let active_runner = || TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"--property=FragmentPath") {
+                        Ok(output(true, "\n", ""))
+                    } else if args.contains(&"--property=ActiveState") {
+                        Ok(output(true, "active\n", ""))
+                    } else {
+                        Ok(output(true, "", ""))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(active_runner());
+            let error = backend
+                .stop_and_disable("aoe.service", Path::new("/tmp/aoe.service"), false)
+                .unwrap_err();
+            assert!(error.to_string().contains("--adopt"));
+            assert!(backend
+                .runner
+                .calls
+                .borrow()
+                .iter()
+                .all(|call| !call.contains("disable")));
+
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"--property=FragmentPath") {
+                        Ok(output(true, "\n", ""))
+                    } else if args.contains(&"--property=ActiveState") {
+                        Ok(output(true, "inactive\n", ""))
+                    } else if args.contains(&"--property=LoadState") {
+                        Ok(output(true, "not-found\n", ""))
+                    } else {
+                        Ok(output(false, "", "Failed to disable the unit"))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            backend
+                .stop_and_disable("aoe.service", Path::new("/tmp/aoe.service"), false)
+                .unwrap();
         }
 
         #[test]
@@ -513,8 +566,6 @@ pub mod service {
                         Ok(output(true, "/tmp/aoe.service\n", ""))
                     } else if args.contains(&"--property=LoadState") {
                         Ok(output(true, "not-found\n", ""))
-                    } else if args.contains(&"--property=ActiveState") {
-                        Ok(output(false, "", "Failed to connect to bus"))
                     } else {
                         Ok(output(false, "", "Failed to connect to bus"))
                     }

@@ -68,6 +68,8 @@ pub struct ServiceDefinition {
     pub log_path: PathBuf,
     pub path_env: Option<String>,
     pub xdg_config_home: Option<String>,
+    /// Whether the manager starts the job automatically at login.
+    pub run_at_load: bool,
 }
 
 pub trait ServiceBackend {
