@@ -56,14 +56,14 @@ describe("useSessions polling", () => {
       .mockResolvedValue(envelope(["A"], 10n));
     const { result } = renderHook(() => useSessions());
     await settle();
-    const original = result.current.sessions;
+    const original = result.current;
     const read = vi.fn();
     const off = result.current.onSessionRead(read);
     await settle(GAP);
     expect(read).not.toHaveBeenCalled();
     await settle(GAP);
-    expect(read).toHaveBeenCalledWith(original, expect.any(Number));
-    expect(result.current.sessions).toBe(original);
+    expect(read).toHaveBeenCalledWith(original.sessions, expect.any(Number));
+    expect(result.current).toBe(original);
     off();
     await settle(GAP);
     expect(read).toHaveBeenCalledTimes(1);
@@ -736,5 +736,17 @@ describe("canonical session receipts", () => {
     expect(result.current.observedById.A).toEqual(cursor(2n, "new"));
     act(() => result.current.applySession({ ...result.current.sessions[0]!, branch: "green" }));
     expect(result.current.observedById.A).toBeUndefined();
+    // The metadata answer invalidates the public observation, not the ordering floor.
+    act(() =>
+      result.current.applySessionMutation({
+        session: { ...result.current.sessions[0]!, branch: "stale" },
+        cursor: cursor(1n, "new"),
+      }),
+    );
+    expect(result.current.sessions[0]?.branch).toBe("green");
+    expect(result.current.observedById.A).toBeUndefined();
+    vi.mocked(fetchSessions).mockResolvedValueOnce(envelope(["A"], 2n, "new"));
+    await settle(GAP);
+    expect(result.current.observedById.A).toEqual(cursor(2n, "new"));
   });
 });

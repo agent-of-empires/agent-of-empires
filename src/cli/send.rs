@@ -97,6 +97,7 @@ fn refusal(error: HttpError, identifier: &str) -> anyhow::Error {
             "Someone has typed text into {identifier}'s input box and not sent it. Send or clear \
              it in the terminal, then retry."
         ),
+        "input_line_unreadable" => anyhow::anyhow!(crate::tmux::InputLine::UNREADABLE_MESSAGE),
         "agent_blocked" => anyhow::anyhow!(
             "{identifier}'s agent is showing a dialog of its own. Answer it in the terminal, then \
              retry."

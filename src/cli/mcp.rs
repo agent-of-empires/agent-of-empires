@@ -885,7 +885,7 @@ fn auth_table(logins: &McpLoginList, now: u64) -> String {
             .zip(&widths)
             .map(|(cell, width)| format!("{cell:<width$}"))
             .collect();
-        let _ = writeln!(out, "{}", line.join("  ").trim_end());
+        _ = writeln!(out, "{}", line.join("  ").trim_end());
     }
     out
 }
@@ -1234,7 +1234,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     };
     let mut out = format!("MCP servers for agent `{agent}`:\n\n");
     if let Err(error) = toggles {
-        let _ = writeln!(out, "  (toggle state unavailable: {error})\n");
+        _ = writeln!(out, "  (toggle state unavailable: {error})\n");
     }
     if toggles.is_ok_and(|list| list.layers_unreadable) {
         out.push_str(
@@ -1256,7 +1256,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     }
     for s in &view.effective {
         let r = s.redacted();
-        let _ = write!(
+        _ = write!(
             out,
             "  {}  [{}]  {}",
             r.name,
@@ -1264,7 +1264,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
             transport_detail(&r)
         );
         if !r.shadowed.is_empty() {
-            let _ = write!(out, "  (shadows {})", r.shadowed.join(", "));
+            _ = write!(out, "  (shadows {})", r.shadowed.join(", "));
         }
         let state = match row_for(&r.name) {
             _ if toggles.is_err() => None,
@@ -1286,7 +1286,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
         };
         match state {
             Some(state) => {
-                let _ = writeln!(out, "  {state}");
+                _ = writeln!(out, "  {state}");
             }
             None => out.push('\n'),
         }
@@ -1298,19 +1298,19 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
         );
         for s in &view.kept_on_removal {
             let r = s.redacted();
-            let _ = writeln!(out, "  {}  {}", r.name, transport_detail(&r));
+            _ = writeln!(out, "  {}  {}", r.name, transport_detail(&r));
         }
     }
 
     if !disabled.is_empty() || !builtin_off.is_empty() {
         out.push_str("\nSwitched off by an MCP toggle (not forwarded):\n");
         for row in builtin_off {
-            let _ = writeln!(out, "  {}  [built-in]  {}", row.key, row_state(row));
+            _ = writeln!(out, "  {}  [built-in]  {}", row.key, row_state(row));
         }
         for s in disabled {
             let r = s.redacted();
             let state = row_for(&r.name).map_or_else(|| "off".to_string(), row_state);
-            let _ = writeln!(
+            _ = writeln!(
                 out,
                 "  {}  [{}]  {}  {state}",
                 r.name,
@@ -1324,7 +1324,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     if !builtin_rows.is_empty() {
         out.push_str("\nBuilt-in servers:\n");
         for row in builtin_rows {
-            let _ = writeln!(out, "  {}  [built-in]  {}", row.key, row_state(row));
+            _ = writeln!(out, "  {}  [built-in]  {}", row.key, row_state(row));
         }
     }
 
@@ -1335,7 +1335,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     if !plugin_rows.is_empty() {
         out.push_str("\nPlugin-served servers:\n");
         for row in plugin_rows {
-            let _ = writeln!(out, "  {}  {}", row.key, row_state(row));
+            _ = writeln!(out, "  {}  {}", row.key, row_state(row));
         }
     }
 
@@ -1351,7 +1351,7 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     if !silent.is_empty() {
         out.push_str("\nPlugins that listed no servers:\n");
         for (plugin_id, note) in silent {
-            let _ = writeln!(out, "  {plugin_id}  {note}");
+            _ = writeln!(out, "  {plugin_id}  {note}");
         }
     }
 
@@ -1359,21 +1359,21 @@ fn list_table(agent: &str, view: &McpSurfaceView, toggles: Result<&McpToggleList
     if !unknown.is_empty() {
         out.push_str("\nToggles matching no current server (kept until reset):\n");
         for row in unknown {
-            let _ = writeln!(out, "  {}  {}", row.key, row_state(row));
+            _ = writeln!(out, "  {}  {}", row.key, row_state(row));
         }
     }
 
     if !view.conflicts.is_empty() {
         out.push_str("\nConflicts (native config changed since AoE last saw it):\n");
         for c in &view.conflicts {
-            let _ = writeln!(out, "  {}", c.current.name);
-            let _ = writeln!(out, "    AoE:    {}", c.previous.redacted_summary());
-            let _ = writeln!(out, "    native: {}", c.current.redacted_summary());
+            _ = writeln!(out, "  {}", c.current.name);
+            _ = writeln!(out, "    AoE:    {}", c.previous.redacted_summary());
+            _ = writeln!(out, "    native: {}", c.current.redacted_summary());
         }
     }
 
     if view.drift_paused {
-        let _ = writeln!(
+        _ = writeln!(
             out,
             "\nNote: drift detection is paused for `{agent}` because its native MCP \
              config has a malformed entry."
@@ -2533,7 +2533,9 @@ mod tests {
         };
         let result = probe_mcp(&entry).await;
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
         assert_eq!(received.load(Ordering::SeqCst), 1);
         assert_eq!(result, RouteProbe::Unverified);
         assert_eq!(redirected.load(Ordering::SeqCst), 0);

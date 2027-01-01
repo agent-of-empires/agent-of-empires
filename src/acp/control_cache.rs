@@ -719,7 +719,7 @@ impl ControlStateCache {
         std::thread::spawn(move || {
             gate.write(|| {
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv();
+                _ = release_rx.recv();
             });
         });
         held_rx
@@ -1290,7 +1290,7 @@ fn fold_pages(
                 }
                 _ => {}
             }
-            let _ = state.apply_scoped_event(seq, &stored.event, &stored.metadata);
+            _ = state.apply_scoped_event(seq, &stored.event, &stored.metadata);
             last_seq = seq;
             replayed += 1;
         }
@@ -1662,7 +1662,7 @@ mod tests {
             let log = store.replay_from("s-1", 0).unwrap();
             let log_rows = log.len() as u64;
             for stored in log {
-                let _ = retained.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
+                _ = retained.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
             }
             assert_ne!(retained.sidebar_status(), Status::Waiting, "cap {cap}");
 
@@ -1674,7 +1674,7 @@ mod tests {
                 "cap {cap}: resumed from"
             );
             for stored in tail {
-                let _ = projected.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
+                _ = projected.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
             }
             assert_eq!(
                 comparable(&projected),
@@ -1875,7 +1875,7 @@ mod tests {
         let (ControlFold { state, .. }, _) = hydrate(&store, "s-1", claude(), None, None, &gate);
         let mut full = seed();
         for (seq, event) in (1..).zip(new_log) {
-            let _ = full.apply_scoped_event(seq, &event, &current());
+            _ = full.apply_scoped_event(seq, &event, &current());
         }
         assert_eq!(comparable(&state), comparable(&full));
 
@@ -1972,7 +1972,7 @@ mod tests {
         assert!(state.steering && state.turn_active);
         let mut full = seed();
         for stored in store.replay_from("s-1", 0).unwrap() {
-            let _ = full.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
+            _ = full.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
         }
         assert_eq!(comparable(&state), comparable(&full));
 
@@ -2087,7 +2087,7 @@ mod tests {
 
         let mut full = seed();
         for stored in store.replay_from("s-1", 0).unwrap() {
-            let _ = full.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
+            _ = full.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
         }
         for (name, fold) in [("seed", seeded), ("hydrate", hydrated)] {
             assert_eq!(fold.last_seq, head, "{name}");

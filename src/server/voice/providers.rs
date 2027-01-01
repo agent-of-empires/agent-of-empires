@@ -365,7 +365,10 @@ impl Connection {
 }
 
 /// Voice-specific error codes.
-#[allow(clippy::enum_variant_names)]
+#[allow(
+    clippy::enum_variant_names,
+    reason = "The Voice prefix matches the names exposed by the API"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceErrorCode {
     VoiceDisabled,

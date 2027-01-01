@@ -141,7 +141,7 @@ import {
 import {
   loginStatus,
   logout,
-  stopSession,
+  stopSessionWithReceipt,
   startSession,
   acpEnable,
   fetchSessionSurfaces,
@@ -766,6 +766,11 @@ function AppContent({
     applySession,
     applySessionMutation,
     observedById,
+    stoppedById,
+    stopAttemptsById,
+    beginStopAttempt,
+    completeStopAttempt,
+    refuseStopAttempt,
     runtimeEpoch,
     refresh: refreshSessions,
     retry: retrySessions,
@@ -1974,16 +1979,21 @@ function AppContent({
     // Close the dialog and show "Stopped" immediately; the 2s status poller
     // reconciles the true state and corrects this if the request fails.
     setStoppingSessionId(null);
+    const attempt = beginStopAttempt(sessionId);
     setSessionStatus(sessionId, "Stopped");
 
-    const result = await stopSession(sessionId);
-    if (!result) {
+    const result = await stopSessionWithReceipt(sessionId);
+    if (!result || "refused" in result) {
+      if (result && stoppingSession.view === "structured") refuseStopAttempt(sessionId, attempt);
       setSessionStatus(sessionId, "Error");
       toastBus.handler?.error("Failed to stop session");
+      refreshSessions();
       return;
     }
     toastBus.handler?.info("Session stopped");
-  }, [stoppingSession, setSessionStatus]);
+    completeStopAttempt(sessionId, attempt, result.mutation);
+    refreshSessions();
+  }, [stoppingSession, setSessionStatus, beginStopAttempt, completeStopAttempt, refuseStopAttempt, refreshSessions]);
 
   const switchViewSession = switchViewTarget
     ? (workspaces.flatMap((w) => w.sessions).find((s) => s.id === switchViewTarget.sessionId) ?? null)
@@ -3184,7 +3194,11 @@ function AppContent({
                           tool={session.tool}
                           acpAgent={session.acp_agent ?? null}
                           startedBefore={hasStartedBefore(session)}
-                          sessionStopped={session.status === "Stopped"}
+                          sessionStopped={stoppedById[session.id]}
+                          sessionGeneration={session.lifecycle_generation}
+                          sessionCursor={observedById[session.id]}
+                          sessionRuntimeEpoch={runtimeEpoch}
+                          sessionStopAttempt={stopAttemptsById[session.id]}
                           acpProvider={session.acp_provider ?? null}
                           agentProfile={session.agent_profile}
                           onStartSession={() => void handleStartSession(session.id)}
@@ -3552,6 +3566,10 @@ function AppContent({
           activeSessionId={activeSessionId}
           missingCreating={missingCreating}
           sessions={sessions}
+          stoppedById={stoppedById}
+          observedById={observedById}
+          runtimeEpoch={runtimeEpoch}
+          stopAttemptsById={stopAttemptsById}
           webSettings={webSettings}
           selectedFilePath={selectedFilePath}
           selectedFileExternal={selectedFileExternal}
