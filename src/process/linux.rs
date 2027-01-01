@@ -308,7 +308,27 @@ pub mod service {
             let output = self
                 .runner
                 .run("systemctl", &["--user", "is-enabled", name])?;
-            Ok(output.success)
+            if output.success {
+                return Ok(true);
+            }
+            let state = output.stdout.trim();
+            if matches!(
+                state,
+                "disabled"
+                    | "masked"
+                    | "static"
+                    | "indirect"
+                    | "transient"
+                    | "generated"
+                    | "alias"
+                    | "linked"
+            ) {
+                return Ok(false);
+            }
+            bail!(
+                "could not determine whether {name} starts at login: {}",
+                failure_detail(&output)
+            )
         }
     }
 

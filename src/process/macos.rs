@@ -16,7 +16,7 @@ pub mod service {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    use anyhow::{bail, Result};
+    use anyhow::{bail, Context as _, Result};
 
     use super::super::service::{
         BuildNamespace, CommandOutput, CommandRunner, ServiceBackend, ServiceDefinition,
@@ -352,9 +352,13 @@ pub mod service {
         }
 
         fn scheduled_at_login(&self, _name: &str, unit_path: &Path) -> Result<bool> {
-            Ok(std::fs::read_to_string(unit_path)
-                .map(|text| text.contains("<key>RunAtLoad</key>"))
-                .unwrap_or(false))
+            match std::fs::read_to_string(unit_path) {
+                Ok(text) => Ok(text.contains("<key>RunAtLoad</key>")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => {
+                    Err(error).with_context(|| format!("reading {}", unit_path.display()))
+                }
+            }
         }
     }
 
