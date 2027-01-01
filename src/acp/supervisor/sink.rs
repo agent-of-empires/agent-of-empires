@@ -1160,7 +1160,25 @@ impl Persister {
                             cancellation.as_ref(),
                         )
                         .then(publish),
-                        None => Some((seq, publish().1)),
+                        None => {
+                            let receipt = publish();
+                            if !receipt.1
+                                && matches!(
+                                    event.event.as_ref(),
+                                    Event::SessionNotice { key: None, .. }
+                                )
+                            {
+                                // Retain recent proofs only. An evicted or refused slot remains
+                                // an unknown gap, not permission to settle a Retry.
+                                let mut failures =
+                                    super::lock_recover(&counter.failed_retry_notices);
+                                if failures.len() == 64 {
+                                    _ = failures.pop_front();
+                                }
+                                failures.push_back(seq);
+                            }
+                            Some((seq, receipt.1))
+                        }
                     }
                 };
                 drop(retired);

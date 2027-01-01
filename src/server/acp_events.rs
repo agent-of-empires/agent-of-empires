@@ -2929,19 +2929,49 @@ impl Drop for RetryStartingGuard {
     }
 }
 
-// Only unkeyed host notices are display-only here. Keyed notices can
-// change quota state, and a qualified event can carry native effects.
+// Host handoff markers affect transcript delivery, not sidebar status or startup errors.
+// Keyed notices can change quota state, and qualified events can carry native effects.
 fn neutral_after_retry_failure(
     event: &Event,
     metadata: &crate::acp::event_sender::EventMetadata,
 ) -> bool {
-    match event {
-        Event::ConversationSummary { .. } => true,
-        Event::SessionNotice { key: None, .. } => {
-            *metadata == crate::acp::event_sender::EventMetadata::host(event)
+    matches!(
+        event,
+        Event::ConversationSummary { .. }
+            | Event::PromptHandoffFailed { .. }
+            | Event::SessionNotice { key: None, .. }
+    ) && *metadata == crate::acp::event_sender::EventMetadata::host(event)
+}
+
+fn retry_failure_tail_is_neutral(
+    mut frontier: u64,
+    latest: u64,
+    events: Vec<crate::acp::event_store::StoredEvent>,
+    failed_notices: Vec<u64>,
+) -> bool {
+    let mut failed = failed_notices.into_iter().peekable();
+    for event in events {
+        while let Some(seq) = failed.next_if(|seq| *seq < event.seq) {
+            if frontier.checked_add(1) != Some(seq) {
+                return false;
+            }
+            frontier = seq;
         }
-        _ => false,
+        if failed.peek() == Some(&event.seq)
+            || frontier.checked_add(1) != Some(event.seq)
+            || !neutral_after_retry_failure(&event.event, &event.metadata)
+        {
+            return false;
+        }
+        frontier = event.seq;
     }
+    for seq in failed {
+        if frontier.checked_add(1) != Some(seq) {
+            return false;
+        }
+        frontier = seq;
+    }
+    frontier == latest
 }
 
 async fn revert_retry_starting(
@@ -3029,21 +3059,23 @@ async fn revert_retry_starting(
                 .acp_supervisor
                 .publish_startup_error_for(id, message, cause, claim)
             {
-                Some((seq, true)) => (seq, Some(Box::new(diagnostic))),
+                Some((seq, true)) => (seq, Some(Box::new(diagnostic)), None),
                 _ => return,
             }
         } else {
             match launch_failure {
-                Some(RetryStartupPublication::Stored { seq, event }) => {
+                Some(RetryStartupPublication::Stored { seq, event, detail }) => {
                     drop(instances);
-                    (seq, Some(event))
+                    (seq, Some(event), detail)
                 }
                 Some(RetryStartupPublication::NotStored { seq }) => {
                     drop(instances);
-                    (seq, None)
+                    (seq, None, None)
                 }
                 Some(RetryStartupPublication::Rejected) => return,
-                Some(RetryStartupPublication::NotReported) => {
+                Some(
+                    RetryStartupPublication::NotReported | RetryStartupPublication::Unavailable,
+                ) => {
                     if let Some(old) =
                         commit_status_intent(inst, StatusPolicy::Authoritative, Status::Error)
                     {
@@ -3091,10 +3123,9 @@ async fn revert_retry_starting(
                 }
             }
         };
-        let (seq, diagnostic) = receipt;
-        // The durable diagnostic is history, not a Native status observation.
-        // A later allocation is safe only when every intervening durable
-        // event is explicitly status- and start-error-cache-neutral.
+        let (seq, diagnostic, detail) = receipt;
+        // The diagnostic is history. Every later position needs either a neutral
+        // durable event or a confirmed failure to append a neutral notice.
         let mut frontier = seq;
         loop {
             let mut rows = state.instances.write().await;
@@ -3128,6 +3159,9 @@ async fn revert_retry_starting(
                 };
                 owners.remove(id);
                 drop(owners);
+                if let Some(detail) = &detail {
+                    state.acp_control_cache.record_start_error(id, detail);
+                }
                 if let Some(diagnostic) = &diagnostic {
                     state.acp_control_cache.record_start_error(id, diagnostic);
                 }
@@ -3150,27 +3184,26 @@ async fn revert_retry_starting(
                     let supervisor = Arc::clone(&state.acp_supervisor);
                     let store = Arc::clone(&state.acp_event_store);
                     let session = id.to_owned();
-                    let Ok(Ok(events)) = tokio::task::spawn_blocking(move || {
+                    let Ok(Ok(neutral)) = tokio::task::spawn_blocking(move || {
                         // A notice can be allocated but not yet queued.
                         supervisor.wait_for_retry_history(&session);
                         supervisor.flush_events();
-                        store.replay_through(&session, frontier, latest)
+                        let failed =
+                            supervisor.retry_history_failed_notices(&session, frontier, latest);
+                        store
+                            .replay_through(&session, frontier, latest)
+                            .map(|events| {
+                                retry_failure_tail_is_neutral(frontier, latest, events, failed)
+                            })
                     })
                     .await
                     else {
                         return;
                     };
-                    for event in events {
-                        if frontier.checked_add(1) != Some(event.seq)
-                            || !neutral_after_retry_failure(&event.event, &event.metadata)
-                        {
-                            return;
-                        }
-                        frontier = event.seq;
-                    }
-                    if frontier != latest {
+                    if !neutral {
                         return;
                     }
+                    frontier = latest;
                 }
                 Err(_) => return,
             }
@@ -5017,7 +5050,7 @@ mod tests {
     }
 
     #[test]
-    fn only_unkeyed_host_notices_are_neutral_after_retry_failure() {
+    fn only_unkeyed_host_notices_are_neutral_notices_after_retry_failure() {
         let notice = |key| Event::SessionNotice {
             key,
             severity: "error".into(),
@@ -5036,6 +5069,58 @@ mod tests {
         ));
         assert!(!neutral_after_retry_failure(&quota, &host));
         assert!(!neutral_after_retry_failure(&Event::ThinkingStarted, &host));
+    }
+
+    #[test]
+    fn retry_replay_rejects_duplicate_evidence_at_a_sequence() {
+        let event = Arc::new(Event::SessionNotice {
+            key: None,
+            severity: "info".into(),
+            title: "notice".into(),
+            description: None,
+        });
+        let stored = crate::acp::event_store::StoredEvent {
+            seq: 2,
+            metadata: EventMetadata::host(&event),
+            event,
+        };
+        assert!(!retry_failure_tail_is_neutral(
+            1,
+            2,
+            vec![stored.clone(), stored.clone()],
+            vec![],
+        ));
+        assert!(!retry_failure_tail_is_neutral(1, 2, vec![stored], vec![2]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn resumed_retry_startup_restores_only_acknowledged_incompatible_detail() {
+        for case in [
+            "incompatible",
+            "incompatible-detail-failed",
+            "incompatible-replacement",
+        ] {
+            assert_resumed_retry_startup_publication(case).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn resumed_retry_startup_crosses_only_certified_failed_notices() {
+        for case in [
+            "incompatible-notice-failed",
+            "incompatible-unknown-gap",
+            "incompatible-keyed-notice",
+        ] {
+            assert_resumed_retry_startup_publication(case).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn resumed_retry_startup_detail_cannot_be_overtaken_by_a_handoff() {
+        assert_resumed_retry_startup_publication("incompatible-handoff-queue").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -5079,7 +5164,8 @@ mod tests {
     /// after sequence allocation cannot receive it; after a valid old publication
     /// neither a delayed listener nor the delayed receipt may fail its replacement.
     async fn assert_resumed_retry_startup_publication(case: &str) {
-        use crate::acp::acp_client::AcpError;
+        use crate::acp::acp_client::{AcpError, IncompatibleAgentError};
+        use crate::acp::state::{PromptHandoffFailure, PromptHandoffOutcome, StartupErrorDetail};
         use crate::acp::supervisor::{test_support::spawn_request, LaunchAdmission, Launcher};
         use crate::process::worker_registry::ResumeAuthority;
         use crate::server::session_store::NativeSessionStore;
@@ -5109,6 +5195,24 @@ mod tests {
         sentinel.status = Status::Idle;
         let sentinel_id = sentinel.id.clone();
         assert_ne!(id, sentinel_id);
+        const INSTALL_COMMAND: &str = "npm install -g @test/codex-acp";
+        let incompatible = case.starts_with("incompatible");
+        let unknown_tail = matches!(
+            case,
+            "incompatible-unknown-gap" | "incompatible-keyed-notice"
+        );
+        let detail = StartupErrorDetail::IncompatibleAgentVersion {
+            package_name: "@test/codex-acp".into(),
+            installed: "1.0.0".into(),
+            required: "2.0.0".into(),
+            install_command: INSTALL_COMMAND.into(),
+            auto_install: true,
+        };
+        let diagnostic = if incompatible {
+            detail.user_message()
+        } else {
+            "test Retry preparation diagnostic".into()
+        };
         let launches = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&launches);
         let launcher: Launcher = Arc::new(move |config, session| {
@@ -5120,7 +5224,15 @@ mod tests {
                 .admission()
                 .is_some_and(|admission| admission.native_scope.is_some()));
             counted.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Err(AcpError::Spawn("test Retry preparation diagnostic".into())) })
+            let error = if incompatible {
+                AcpError::IncompatibleAgent(Box::new(IncompatibleAgentError {
+                    detail: detail.clone(),
+                    message: detail.user_message(),
+                }))
+            } else {
+                AcpError::Spawn("test Retry preparation diagnostic".into())
+            };
+            Box::pin(async { Err(error) })
         });
         let state = test_support::build_test_app_state_with_launcher(
             vec![inst.clone(), sentinel],
@@ -5164,9 +5276,26 @@ mod tests {
         .await
         .expect("resume owns Starting");
         let mut changes = state.status_tx.subscribe();
+        let reject_append = |discriminant: &str| {
+            state
+                .acp_event_store
+                .hold_writer()
+                .execute_batch(&format!(
+                    "CREATE TRIGGER reject_retry_event BEFORE INSERT ON acp_events \
+                 WHEN NEW.discriminant = '{discriminant}' \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END"
+                ))
+                .unwrap();
+        };
+        if case == "incompatible-detail-failed" {
+            reject_append("IncompatibleAgent");
+        }
         // A previous worker's MCP check can finish after the failure was stored.
         let notice_fence = state.acp_supervisor.notice_fence(&id);
-        let gate_at = if matches!(case, "queue" | "notice-queue" | "summary-queue") {
+        let gate_at = if matches!(
+            case,
+            "queue" | "notice-queue" | "summary-queue" | "incompatible-handoff-queue"
+        ) {
             "queue"
         } else {
             "accepted"
@@ -5193,6 +5322,53 @@ mod tests {
             .lifecycle_generation;
 
         match case {
+            "incompatible-handoff-queue" => {
+                let detail_seq = state.acp_supervisor.latest_seq(&id);
+                assert!(state
+                    .acp_event_store
+                    .replay_through(&id, detail_seq - 1, detail_seq)
+                    .unwrap()
+                    .is_empty());
+                let (handoff_gate, parked) = BlockingGate::arm(&format!("{id}#notice_order"));
+                let supervisor = Arc::clone(&state.acp_supervisor);
+                let session = id.clone();
+                let publication = tokio::task::spawn_blocking(move || {
+                    supervisor.publish_prompt_handoff_failed(
+                        &session,
+                        "test-prompt".into(),
+                        PromptHandoffFailure {
+                            outcome: PromptHandoffOutcome::Refused,
+                            reason: "previous worker retired".into(),
+                            attempt: 1,
+                        },
+                    )
+                });
+                tokio::time::timeout(deadline, parked)
+                    .await
+                    .expect("handoff reaches the shared producer-order gate")
+                    .expect("handoff gate open");
+                assert_eq!(state.acp_supervisor.latest_seq(&id), detail_seq);
+                // Force settlement to replay the handoff, but release both publisher
+                // gates before awaiting the handoff receipt.
+                let rows = state.instances.write().await;
+                gate.release();
+                handoff_gate.release();
+                assert!(tokio::time::timeout(deadline, publication)
+                    .await
+                    .expect("handoff finishes")
+                    .expect("handoff task"));
+                let persisted = state
+                    .acp_event_store
+                    .replay_through(&id, detail_seq - 1, detail_seq + 2)
+                    .unwrap();
+                assert!(matches!(persisted.as_slice(), [detail, startup, handoff]
+                    if detail.seq == detail_seq && matches!(detail.event.as_ref(), Event::IncompatibleAgent { .. })
+                    && startup.seq == detail_seq + 1 && matches!(startup.event.as_ref(), Event::AgentStartupError { .. })
+                    && handoff.seq == detail_seq + 2 && matches!(handoff.event.as_ref(),
+                        Event::PromptHandoffFailed { row_id, failure }
+                            if row_id == "test-prompt" && failure.outcome == PromptHandoffOutcome::Refused)));
+                drop(rows);
+            }
             "notice-accepted" | "notice-queue" | "summary-queue" | "notice-reserved" => {
                 let seq = state.acp_supervisor.latest_seq(&id);
                 let reserved = case == "notice-reserved";
@@ -5302,7 +5478,11 @@ mod tests {
             | "summary"
             | "summary-replacement"
             | "notice"
-            | "notice-replacement" => {
+            | "notice-replacement"
+            | "incompatible-replacement"
+            | "incompatible-notice-failed"
+            | "incompatible-unknown-gap"
+            | "incompatible-keyed-notice" => {
                 // Force the durable publication to precede replacement,
                 // while both the listener and rollback receipt are unable
                 // to acquire the rows lock. Writer must not require it.
@@ -5324,9 +5504,9 @@ mod tests {
                 })
                 .await
                 .expect("writer persists and broadcasts without the rows lock");
-                if case != "delayed-listener" {
-                    let startup_seq = state.acp_supervisor.latest_seq(&id);
-                    if matches!(case, "notice" | "notice-replacement") {
+                let startup_seq = state.acp_supervisor.latest_seq(&id);
+                match case {
+                    "notice" | "notice-replacement" => {
                         assert!(state.acp_supervisor.publish_notice(
                             &notice_fence,
                             &id,
@@ -5334,20 +5514,92 @@ mod tests {
                             "MCP change pending",
                             "Background work is still running.",
                         ));
-                    } else {
+                    }
+                    "summary" | "summary-replacement" => {
                         state.acp_supervisor.publish_conversation_summary(
                             &id,
                             "summary written after startup".into(),
                             0,
                         );
                     }
+                    "incompatible-notice-failed" => {
+                        reject_append("SessionNotice");
+                        assert!(!state.acp_supervisor.publish_notice(
+                            &notice_fence,
+                            &id,
+                            "info",
+                            "MCP change pending",
+                            "test",
+                        ));
+                        // Cover both an interleaved missing slot and a missing tail.
+                        state.acp_supervisor.publish_conversation_summary(
+                            &id,
+                            "late summary".into(),
+                            0,
+                        );
+                        assert!(!state.acp_supervisor.publish_notice(
+                            &notice_fence,
+                            &id,
+                            "info",
+                            "MCP change pending",
+                            "test",
+                        ));
+                        assert_eq!(state.acp_supervisor.latest_seq(&id), startup_seq + 3);
+                        let tail = state
+                            .acp_event_store
+                            .replay_through(&id, startup_seq, startup_seq + 3)
+                            .unwrap();
+                        assert!(
+                            matches!(tail.as_slice(), [summary] if summary.seq == startup_seq + 2
+                            && matches!(summary.event.as_ref(), Event::ConversationSummary { .. }))
+                        );
+                    }
+                    "incompatible-unknown-gap" => {
+                        reject_append("ThinkingStarted");
+                        assert!(!state.acp_supervisor.publish_if_seq(
+                            &id,
+                            &Event::ThinkingStarted,
+                            startup_seq
+                        ));
+                        assert_eq!(state.acp_supervisor.latest_seq(&id), startup_seq + 1);
+                        assert!(state
+                            .acp_event_store
+                            .replay_through(&id, startup_seq, startup_seq + 1)
+                            .unwrap()
+                            .is_empty());
+                    }
+                    "incompatible-keyed-notice" => {
+                        assert!(state.acp_supervisor.publish_if_seq(
+                            &id,
+                            &Event::SessionNotice {
+                                key: Some("not-neutral".into()),
+                                severity: "info".into(),
+                                title: "keyed notice".into(),
+                                description: None,
+                            },
+                            startup_seq
+                        ));
+                        assert_eq!(state.acp_supervisor.latest_seq(&id), startup_seq + 1);
+                    }
+                    _ => {}
+                }
+                if matches!(
+                    case,
+                    "summary" | "summary-replacement" | "notice" | "notice-replacement"
+                ) {
                     state.acp_supervisor.flush_events();
                     assert_eq!(state.acp_supervisor.latest_seq(&id), startup_seq + 1);
-                    assert!(rows
-                        .iter()
-                        .any(|row| row.id == id && row.status == Status::Starting));
                 }
-                if !matches!(case, "summary" | "notice") {
+                assert!(rows
+                    .iter()
+                    .any(|row| row.id == id && row.status == Status::Starting));
+                if matches!(
+                    case,
+                    "delayed-listener"
+                        | "summary-replacement"
+                        | "notice-replacement"
+                        | "incompatible-replacement"
+                ) {
                     rows.iter_mut()
                         .find(|row| row.id == id)
                         .unwrap()
@@ -5357,14 +5609,23 @@ mod tests {
                 }
                 drop(rows);
             }
-            "same-row" => gate.release(),
+            "same-row" | "incompatible" | "incompatible-detail-failed" => gate.release(),
             _ => unreachable!(),
         }
-        tokio::time::timeout(deadline, launch)
+        let launch_error = tokio::time::timeout(deadline, launch)
             .await
             .expect("admitted launch finishes")
             .expect("launch task")
             .expect_err("launcher fails");
+        if incompatible {
+            assert!(
+                matches!(
+                    launch_error,
+                    crate::acp::supervisor::SupervisorError::Acp(AcpError::IncompatibleAgent(_))
+                ),
+                "{case}: {launch_error}"
+            );
+        }
         assert_eq!(launches.load(Ordering::SeqCst), 1, "{case}: one launch");
         drained(&state).await;
         state.acp_supervisor.flush_events();
@@ -5402,16 +5663,25 @@ mod tests {
                 count_raw += 1;
             }
         }
-        let messages: Vec<_> = state
-            .acp_event_store
-            .replay_from(&id, 0)
-            .unwrap()
-            .into_iter()
+        let persisted = state.acp_event_store.replay_from(&id, 0).unwrap();
+        let messages: Vec<_> = persisted
+            .iter()
             .filter_map(|stored| match stored.event.as_ref() {
-                crate::acp::Event::AgentStartupError { message, .. } => Some(message.clone()),
+                Event::AgentStartupError { message, .. } => Some(message.as_str()),
                 _ => None,
             })
             .collect();
+        if incompatible {
+            let details = persisted
+                .iter()
+                .filter(|stored| matches!(stored.event.as_ref(), Event::IncompatibleAgent { .. }))
+                .count();
+            assert_eq!(
+                details,
+                usize::from(case != "incompatible-detail-failed"),
+                "{case}"
+            );
+        }
         let row = state
             .instances
             .read()
@@ -5431,6 +5701,10 @@ mod tests {
                 | "notice-queue"
                 | "summary-queue"
                 | "notice-reserved"
+                | "incompatible"
+                | "incompatible-detail-failed"
+                | "incompatible-notice-failed"
+                | "incompatible-handoff-queue"
         ) {
             if case == "profile-move" {
                 assert_eq!(row.source_profile, "target");
@@ -5440,13 +5714,28 @@ mod tests {
             assert_eq!(errors, 1, "{case}");
             assert_eq!(count_raw, 1, "{case}");
             assert!(
-                matches!(messages.as_slice(), [message] if message.contains("test Retry preparation diagnostic"))
+                matches!(messages.as_slice(), [message] if message.contains(diagnostic.as_str()))
+            );
+            let cache = cache.expect("current diagnostic reaches the plugin cache");
+            assert!(cache.message.contains(diagnostic.as_str()));
+            if incompatible && case != "incompatible-detail-failed" {
+                assert_eq!(cache.kind, "incompatible_agent_version", "{case}");
+                assert_eq!(cache.hint.as_deref(), Some(INSTALL_COMMAND), "{case}");
+            } else {
+                assert_eq!(cache.kind, "startup_failed", "{case}");
+                assert_eq!(cache.hint, None, "{case}");
+            }
+        } else if unknown_tail {
+            assert_eq!(row.lifecycle_generation, original_generation);
+            assert_eq!(row.status, Status::Starting, "{case}");
+            assert_eq!(errors, 0, "{case}: unproven tail cannot settle");
+            assert_eq!(count_raw, 1, "{case}");
+            assert!(
+                matches!(messages.as_slice(), [message] if message.contains(diagnostic.as_str()))
             );
             assert!(
-                cache.is_some_and(|error| error
-                    .message
-                    .contains("test Retry preparation diagnostic")),
-                "{case}: current diagnostic reaches the plugin cache"
+                cache.is_none(),
+                "{case}: no cache update without settlement"
             );
         } else {
             assert_eq!(row.lifecycle_generation, original_generation + 1);
@@ -5458,13 +5747,16 @@ mod tests {
             );
             if matches!(
                 case,
-                "delayed-listener" | "summary-replacement" | "notice-replacement"
+                "delayed-listener"
+                    | "summary-replacement"
+                    | "notice-replacement"
+                    | "incompatible-replacement"
             ) {
                 // This diagnostic was legitimately stored for the old
                 // generation, before the replacement; retain it as history.
                 assert_eq!(count_raw, 1, "{case}");
                 assert!(
-                    matches!(messages.as_slice(), [message] if message.contains("test Retry preparation diagnostic"))
+                    matches!(messages.as_slice(), [message] if message.contains(diagnostic.as_str()))
                 );
             } else {
                 assert_eq!(count_raw, 0, "{case}: rejected startup must not broadcast");
@@ -5474,8 +5766,9 @@ mod tests {
                 );
             }
         }
-        assert!(
-            !state.retry_starting.lock().unwrap().contains_key(&id),
+        assert_eq!(
+            state.retry_starting.lock().unwrap().contains_key(&id),
+            unknown_tail,
             "{case}"
         );
     }

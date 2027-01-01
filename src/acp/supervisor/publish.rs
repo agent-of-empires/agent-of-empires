@@ -63,6 +63,12 @@ pub(super) struct RetryStartupLaunch<'a> {
     pub pending: &'a dyn Fn() -> bool,
 }
 
+pub(super) struct ClaimedStartupReceipt {
+    pub seq: u64,
+    pub stored: bool,
+    pub detail: Option<Box<Event>>,
+}
+
 /// Allocate, submit and wait on one exact history. Only a launch may retry a confirmed failed
 /// startup append, once. Preparation keeps its single attempt with no launch lease.
 pub(super) fn publish_claimed_startup(
@@ -73,7 +79,7 @@ pub(super) fn publish_claimed_startup(
     event: Cow<'_, Event>,
     detail: Option<Event>,
     launch: Option<RetryStartupLaunch<'_>>,
-) -> Option<(u64, bool)> {
+) -> Option<ClaimedStartupReceipt> {
     #[cfg(any(test, debug_assertions))]
     use crate::acp::startup_claim::retry_test_gate::BlockingGate;
     use std::sync::atomic::Ordering::Acquire;
@@ -119,21 +125,23 @@ pub(super) fn publish_claimed_startup(
             )
             .wait()
         };
-        // The richer incompatibility detail is also history, not an independent status frame.
-        // Never replay it, even when the primary diagnostic needs a second append.
-        let after_detail = match detail {
-            Some(detail) => Some(submit(detail, None)?.0),
-            None => None,
-        };
-        // Preparation owns its event and submits it once. A launch borrows its event for the
-        // receipt and only makes a second publication copy after a confirmed append failure.
-        if launch.is_none() {
-            return submit(event.into_owned(), after_detail);
-        }
-        match submit(event.as_ref().clone(), after_detail) {
-            Some((seq, false)) => submit(event.into_owned(), Some(seq)),
-            receipt => receipt,
-        }
+        // Detail is optional. The primary checks its own claim, lease and counter.
+        let detail = detail
+            .filter(|detail| matches!(submit(detail.clone(), None), Some((_, true))))
+            .map(Box::new);
+        let (seq, stored) = if launch.is_none() {
+            submit(event.into_owned(), None)
+        } else {
+            match submit(event.as_ref().clone(), None) {
+                Some((seq, false)) => submit(event.into_owned(), Some(seq)),
+                receipt => receipt,
+            }
+        }?;
+        Some(ClaimedStartupReceipt {
+            seq,
+            stored,
+            detail,
+        })
     })
 }
 
@@ -166,6 +174,22 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
             drop(super::lock_recover(&counter.retry_history));
         });
+    }
+
+    /// Writer-confirmed failures of display-only notices in this history, in sequence order.
+    pub fn retry_history_failed_notices(
+        &self,
+        session_id: &str,
+        after: u64,
+        through: u64,
+    ) -> Vec<u64> {
+        let counter = super::sequence_slot(&self.next_seqs, session_id);
+        let failures = super::lock_recover(&counter.failed_retry_notices);
+        failures
+            .iter()
+            .copied()
+            .filter(|&seq| after < seq && seq <= through)
+            .collect()
     }
 
     /// False when the notice could not be stored.
@@ -487,6 +511,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             None,
             None,
         )
+        .map(|receipt| (receipt.seq, receipt.stored))
     }
 
     /// The startup error of a launch held for the sandbox login: the instruction, and the
@@ -510,14 +535,18 @@ impl<S: BroadcastSink> Supervisor<S> {
         row_id: String,
         failure: PromptHandoffFailure,
     ) -> bool {
-        let event = Event::PromptHandoffFailed { row_id, failure };
-        publish_next_persisted(
-            self.sink.as_ref(),
-            &self.next_seqs,
-            session_id,
-            AcpEventData::from_host(event),
-        )
-        .1
+        let counter = super::sequence_slot(&self.next_seqs, session_id);
+        super::sink::blocking_io(|| {
+            let _order = neutral_history_order(&counter, session_id);
+            self.sink
+                .queue_summary_in_life(
+                    session_id,
+                    Arc::clone(&counter),
+                    Event::PromptHandoffFailed { row_id, failure },
+                )
+                .wait()
+                .is_some_and(|(_, stored)| stored)
+        })
     }
 
     /// Publish `Stopped { reason }` only if `expected_seq` is still the

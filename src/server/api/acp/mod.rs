@@ -248,6 +248,7 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
         | SupervisorError::EventStoreUnavailable(_)
         | SupervisorError::NativeStoreUnavailable
         | SupervisorError::NativeStoreUnavailableAfterHandshake
+        | SupervisorError::StartupReportLockUnavailable(_)
         | SupervisorError::RegistryBusy
         | SupervisorError::Acp(AcpError::RegistryBusy) => {
             (StatusCode::SERVICE_UNAVAILABLE, err.to_string())
@@ -1157,6 +1158,99 @@ mod tests {
                 "{endpoint}: {failures:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retry_losing_lifecycle_lock_preserves_launch_error_without_startup_event() {
+        use crate::acp::supervisor::{test_support::Gate, Launcher};
+        use crate::server::test_support as support;
+        use crate::session::{Status, Storage};
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        let limit = Duration::from_secs(10);
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let id = "retry-lifecycle-lock-unavailable";
+        let diagnostic = "test launcher: agent CLI missing";
+        let mut inst = retry_instance(project.path(), id, Status::Stopped);
+        inst.tool = "codex".into();
+        inst.agent_name = Some("codex".into());
+        support::select_retained_for_test(&mut inst);
+
+        let gate = Gate::default();
+        let entered = Arc::clone(&gate.entered);
+        let open = Arc::clone(&gate.open);
+        let launches = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&launches);
+        let launcher: Launcher = Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let entered = Arc::clone(&entered);
+            let open = Arc::clone(&open);
+            Box::pin(async move {
+                entered.notify_one();
+                open.notified().await;
+                Err(AcpError::AgentCliMissing {
+                    agent: "codex".into(),
+                    message: diagnostic.into(),
+                })
+            })
+        });
+        let state = stored_retry_state(inst, launcher).await;
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut launch = Box::pin(spawn_acp(
+            State(state.clone()),
+            Path(id.into()),
+            retry_request(),
+        ));
+        tokio::select! {
+            response = &mut launch => panic!("Retry ended before the launcher parked: {}", response.into_response().status()),
+            entered = tokio::time::timeout(limit, gate.entered.notified()) => {
+                entered.expect("Retry reaches the launcher");
+            }
+        }
+        assert_eq!(state.instances.read().await[0].status, Status::Starting);
+
+        // Break the lock that Storage::acquire_instance_lifecycle_lock opens, not the
+        // row read. Without that lock the failure report cannot establish ownership.
+        let lock_path = storage
+            .sessions_path()
+            .with_file_name(format!(".instance-lifecycle-{id}.lock"));
+        let saved_lock = lock_path.with_extension("bak");
+        std::fs::rename(&lock_path, &saved_lock).unwrap();
+        std::fs::create_dir(&lock_path).unwrap();
+        let lock_unavailable = storage.try_acquire_instance_lifecycle_lock(id).is_err();
+        gate.open.notify_one();
+
+        let response = tokio::time::timeout(limit, launch).await;
+        std::fs::remove_dir(&lock_path).unwrap();
+        std::fs::rename(&saved_lock, &lock_path).unwrap();
+        assert!(
+            lock_unavailable,
+            "the directory must prevent opening the lock"
+        );
+        let response = response
+            .expect("Retry finishes after the launcher returns")
+            .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(
+            body,
+            format!("spawn failed: acp client error: {diagnostic}")
+        );
+
+        support::drain_runtime_work_for_test(&state).await;
+        let failures = startup_failures(&state, id);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_eq!(state.instances.read().await[0].status, Status::Error);
     }
 
     #[tokio::test]

@@ -1329,6 +1329,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let next_seqs = Arc::clone(&self.next_seqs);
         let incompatible_binaries = Arc::clone(&self.incompatible_binaries);
         let cancellation = lease.cancellation().clone();
+        let lease_for_report = lease.clone();
         let retry_report =
             retry_report.filter(|_| matches!(outcome, Event::AgentStartupError { .. }));
         let claim = retry_report.as_ref().map(|report| report.claim.clone());
@@ -1340,7 +1341,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 RetryStartupPublication::NotReported
             }
         };
-        let (persisted, publication) = with_durable_row(
+        let reported = with_durable_row(
             admission,
             id.to_owned(),
             DurableRowAdmission::Report {
@@ -1378,16 +1379,18 @@ impl<S: BroadcastSink> Supervisor<S> {
                         }),
                     );
                     return Ok(match receipt {
-                        Some((seq, true)) => (
+                        Some(receipt) if receipt.stored => (
                             Some(true),
                             RetryStartupPublication::Stored {
-                                seq,
+                                seq: receipt.seq,
                                 event: Box::new(outcome),
+                                detail: receipt.detail,
                             },
                         ),
-                        Some((seq, false)) => {
-                            (Some(false), RetryStartupPublication::NotStored { seq })
-                        }
+                        Some(receipt) => (
+                            Some(false),
+                            RetryStartupPublication::NotStored { seq: receipt.seq },
+                        ),
                         // A history refusal is not a new launch error. An actual cancellation
                         // still takes precedence, just as it does before the first append.
                         None => (
@@ -1428,12 +1431,29 @@ impl<S: BroadcastSink> Supervisor<S> {
                 ))
             },
         )
-        .await
-        .unwrap_or_else(|refusal| {
-            warn!(target: "acp.supervisor", session = %id, %refusal, %error,
-                "startup failure not reported");
-            (None, unpublished())
-        });
+        .await;
+        let (persisted, publication) = match reported {
+            Ok(receipt) => receipt,
+            Err(refusal) => {
+                warn!(target: "acp.supervisor", session = %id, %refusal, %error,
+                    "startup failure not reported");
+                let pending = matches!(refusal, SupervisorError::StartupReportLockUnavailable(_))
+                    && {
+                        let table = lock_recover(&self.lifecycle);
+                        table.construction_is_pending(&lease_for_report)
+                            && table.cancel_requested(&lease_for_report).is_none()
+                            && !cancellation.is_cancelled()
+                    }
+                    && retry_report
+                        .as_ref()
+                        .is_some_and(|report| report.claim.owned().is_some());
+                if pending {
+                    (Some(false), RetryStartupPublication::Unavailable)
+                } else {
+                    (None, unpublished())
+                }
+            }
+        };
         if let Some(report) = retry_report {
             report.publication = publication;
         }
@@ -4339,8 +4359,7 @@ async fn with_durable_row<T: Send + 'static>(
         } else {
             let locked = match storage.acquire_instance_lifecycle_lock(&session_id) {
                 Err(error) if release_before_publish => {
-                    // A claimed report must at least reach the original bound store read.
-                    return Err(admission_error(error, &session_id));
+                    return Err(SupervisorError::StartupReportLockUnavailable(error));
                 }
                 lock => lock.and_then(|lock| {
                     let rows = if reporting {

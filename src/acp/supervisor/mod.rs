@@ -99,9 +99,10 @@ pub type SeqMap = std::sync::Mutex<HashMap<String, Arc<SeqCounter>>>;
 #[derive(Debug)]
 pub struct SeqCounter {
     retired: std::sync::atomic::AtomicBool,
-    // Serialize Retry failures with the two kinds of neutral history. Never
-    // acquired by the writer or while holding the sequence or owner lock.
+    // Serializes Retry failures with notice, summary and handoff producers.
+    // The writer never takes this lock.
     retry_history: std::sync::Mutex<()>,
+    failed_retry_notices: std::sync::Mutex<std::collections::VecDeque<u64>>,
     next: std::sync::Mutex<u64>,
     last: std::sync::atomic::AtomicU64,
     life: u64,
@@ -119,6 +120,7 @@ impl SeqCounter {
     fn starting_at(seq: u64) -> Self {
         Self {
             retry_history: Default::default(),
+            failed_retry_notices: Default::default(),
             next: std::sync::Mutex::new(seq),
             retired: Default::default(),
             last: std::sync::atomic::AtomicU64::new(seq),
@@ -305,6 +307,9 @@ pub enum SupervisorError {
     SessionGone(String),
     #[error("native session authority unavailable")]
     NativeStoreUnavailable,
+    /// Internal report refusal: ownership could not be verified, but it was not superseded.
+    #[error("could not lock the session to report its launch failure: {0}")]
+    StartupReportLockUnavailable(#[source] anyhow::Error),
     /// The launch reached a client, but the Daemon could not recheck its stored admission.
     #[error("native session authority unavailable")]
     NativeStoreUnavailableAfterHandshake,

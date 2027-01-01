@@ -68,6 +68,8 @@ pub enum RetryStartupPublication {
     /// No claimed startup publication was needed or reached.
     #[default]
     NotReported,
+    /// The report lock failed without revoking the current attempt.
+    Unavailable,
     /// The row, claim or counter refused publication, or the writer returned no receipt.
     Rejected,
     /// Both appends failed; the final sequence fences any status-only fallback.
@@ -76,6 +78,7 @@ pub enum RetryStartupPublication {
     Stored {
         seq: u64,
         event: Box<crate::acp::state::Event>,
+        detail: Option<Box<crate::acp::state::Event>>,
     },
 }
 
