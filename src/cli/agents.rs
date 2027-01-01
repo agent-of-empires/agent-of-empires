@@ -109,7 +109,7 @@ fn agents_json() -> Vec<AgentJson> {
                 agent
                     .command
                     .split([' ', '\t'])
-                    .last()
+                    .next_back()
                     .unwrap_or(agent.command)
                     .to_string()
             });

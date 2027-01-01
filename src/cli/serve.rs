@@ -780,7 +780,7 @@ pub async fn lock_for_startup(
     let status = tokio::task::spawn_blocking(daemon_status).await?;
     if args.attach_if_running
         && !matches!(status, DaemonStatus::Verified(pid) if pid != std::process::id())
-        && crate::cli::service::service_installed()
+        && crate::cli::service::service_installed()?
     {
         bail!(SERVICE_OWNS_DAEMON);
     }
