@@ -3364,7 +3364,7 @@ fn stage_declared_sandbox(
     }).transpose()?;
     let trust = declared_trust_mount(entry, instance_id, yolo)?
         .filter(|volume| !extra_targets.contains(&volume.container_path));
-    let validate_overlap = |overlap| -> Result<()> {
+    let validate_overlap = |overlap: bool| -> Result<()> {
         anyhow::ensure!(
             !overlap,
             "The agent's hooks or folder-trust path overlaps another sandbox mount. The Session was not started. Correct its plugin declaration, then try again."
@@ -3415,12 +3415,10 @@ fn stage_declared_sandbox(
                     crate::hooks::install_named_group_hooks(&settings_file, &events, target)
                 }
             }?;
-            if !settings_file.is_file() {
+            if events.is_empty() || !settings_file.is_file() {
                 return Ok::<_, anyhow::Error>(None);
             }
-            if !events.is_empty() {
-                mounts.identity_output = mount_hook_status_dir(instance_id, &mut mounts.volumes)?;
-            }
+            mounts.identity_output = mount_hook_status_dir(instance_id, &mut mounts.volumes)?;
             Ok(Some((config_dir, settings_file, events)))
         })();
         match staged {
@@ -7578,6 +7576,7 @@ sandbox = "always"
             ("trust-only", trust.to_string(), false, true),
             ("status-disabled", hooks.to_string(), false, false),
             ("status-enabled", hooks.to_string(), true, true),
+            ("status-disabled-retry", hooks.to_string(), false, false),
             (
                 "identity-active",
                 hooks.replace("status = \"idle\"", "identity_field = \"session_id\""),
@@ -7603,12 +7602,21 @@ CLAUDE_CONFIG_DIR = "/root/.claude"
             let mut launch =
                 crate::session::storage::local_launch_configuration("", project.path());
             launch.profile.session.agent_hooks = hooks_enabled;
+            let instance = if case == "status-disabled-retry" {
+                "status-enabled"
+            } else {
+                case
+            };
+            let stage = crate::hooks::declared_sandbox_dir(instance).unwrap();
+            if case == "status-disabled-retry" {
+                assert!(stage.join("config/settings.json").is_file());
+            }
             let plan = super::build_container_config(
                 project.path().to_str().unwrap(),
                 &build_minimal_sandbox_info(),
                 ContainerAgentSelection::new("claude", Some("claude-next")),
                 SandboxYolo::default(),
-                case,
+                instance,
                 None,
                 &launch,
             );
@@ -7622,13 +7630,12 @@ CLAUDE_CONFIG_DIR = "/root/.claude"
                 );
             } else {
                 let plan = plan.expect("disabled status hooks do not install a mount");
-                let stage = crate::hooks::declared_sandbox_dir(case).unwrap();
                 assert!(!plan
                     .volumes
                     .iter()
                     .any(|v| Path::new(&v.host_path).starts_with(&stage)));
             }
-            assert!(!Path::new(&staged_trust_mount(case, ".claude.json").host_path).exists());
+            assert!(!Path::new(&staged_trust_mount(instance, ".claude.json").host_path).exists());
         }
     }
 
