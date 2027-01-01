@@ -39,6 +39,11 @@ pub(super) struct BackgroundReport {
     resumed: bool,
 }
 
+pub(super) struct LiveSubagent {
+    record: SubagentRecord,
+    idle_before_unknown: bool,
+}
+
 fn patch<T>(slot: &mut Option<T>, incoming: MaybeUndefined<T>) {
     match incoming {
         MaybeUndefined::Undefined => {}
@@ -125,8 +130,8 @@ impl Shared {
             .lock()
             .expect("subagents mutex poisoned")
             .iter()
-            .any(|(id, record)| {
-                record.state.is_active() && heard_within_floor(&seen, id, now_ms, epoch)
+            .any(|(id, entry)| {
+                entry.record.state.is_active() && heard_within_floor(&seen, id, now_ms, epoch)
             })
     }
 
@@ -144,12 +149,13 @@ impl Shared {
                 .lock()
                 .expect("subagents mutex poisoned")
                 .iter_mut()
-                .filter(|(id, record)| {
-                    record.state.is_active()
+                .filter(|(id, entry)| {
+                    entry.record.state.is_active()
                         && (self.control.is_none() || seen.contains_key(*id))
                         && !heard_within_floor(&seen, id, now_ms, None)
                 })
-                .map(|(_, record)| {
+                .map(|(_, entry)| {
+                    let record = &mut entry.record;
                     record.state = SubagentState::Idle;
                     record.stop_reason = Some("cancelled".into());
                     record.clone()
@@ -182,7 +188,7 @@ impl Shared {
             .lock()
             .expect("subagents mutex poisoned")
             .values()
-            .any(|record| record.state.is_active())
+            .any(|entry| entry.record.state.is_active())
     }
 
     /// Merge `edit` into the child's snapshot and publish the result.
@@ -191,23 +197,34 @@ impl Shared {
         route: &(SessionId, ChildRoute),
         parent: &SessionId,
         child: &SessionId,
-        edit: impl FnOnce(&mut SubagentRecord),
+        edit: impl FnOnce(&mut SubagentRecord, bool),
     ) -> SubagentRecord {
-        let fresh = || SubagentRecord {
-            session_id: child.0.to_string(),
-            parent_session_id: parent.0.to_string(),
-            provenance: route.1.provenance.clone(),
-            parent_tool_call_id: None,
-            title: None,
-            description: None,
-            state: SubagentState::default(),
-            stop_reason: None,
-            error: None,
-            cancel_capable: route.1.cancel_capable,
-            model: None,
-            background: false,
-            report_id: None,
-            runs: 0,
+        let fresh = || LiveSubagent {
+            record: SubagentRecord {
+                session_id: child.0.to_string(),
+                parent_session_id: parent.0.to_string(),
+                provenance: route.1.provenance.clone(),
+                parent_tool_call_id: None,
+                title: None,
+                description: None,
+                state: SubagentState::default(),
+                stop_reason: None,
+                error: None,
+                cancel_capable: route.1.cancel_capable,
+                model: None,
+                background: false,
+                report_id: None,
+                runs: 0,
+            },
+            idle_before_unknown: false,
+        };
+        let apply = |entry: &mut LiveSubagent| {
+            let record = &mut entry.record;
+            // Null clears the published state, not the boundary between runs.
+            let was_idle = record.state == SubagentState::Idle || entry.idle_before_unknown;
+            edit(record, was_idle);
+            entry.idle_before_unknown = record.state == SubagentState::Unknown && was_idle;
+            record.clone()
         };
         // A late frame retains its display history, never the replacement's live cache.
         let current_route = self
@@ -216,17 +233,14 @@ impl Shared {
             .is_some_and(|current| current.same_delivery_route(&route.1));
         if current_route {
             let mut subagents = self.subagents.lock().expect("subagents mutex poisoned");
-            let record = subagents.entry(child.0.to_string()).or_insert_with(fresh);
-            if record.provenance != route.1.provenance {
-                *record = fresh();
+            let entry = subagents.entry(child.0.to_string()).or_insert_with(fresh);
+            if entry.record.provenance != route.1.provenance {
+                *entry = fresh();
             }
-            record.cancel_capable = route.1.cancel_capable;
-            edit(record);
-            record.clone()
+            entry.record.cancel_capable = route.1.cancel_capable;
+            apply(entry)
         } else {
-            let mut record = fresh();
-            edit(&mut record);
-            record
+            apply(&mut fresh())
         }
     }
 
@@ -238,7 +252,7 @@ impl Shared {
         child: &SessionId,
         edit: impl FnOnce(&mut SubagentRecord),
     ) {
-        let record = self.merge_subagent(route, parent, child, edit);
+        let record = self.merge_subagent(route, parent, child, |record, _| edit(record));
         _ = sender
             .send(Event::SubagentUpdated {
                 subagent: record,
@@ -285,7 +299,7 @@ impl Shared {
             }
             update.state = MaybeUndefined::Undefined;
         }
-        self.merge_subagent(route, &parent, &child, |record| {
+        self.merge_subagent(route, &parent, &child, |record, _| {
             merge_update(record, &parent, update);
         });
         let mut replayed = self
@@ -362,9 +376,10 @@ impl Shared {
         for id in replayed {
             let subagent = {
                 let mut subagents = self.subagents.lock().expect("subagents mutex poisoned");
-                let Some(record) = subagents.get_mut(&id) else {
+                let Some(entry) = subagents.get_mut(&id) else {
                     continue;
                 };
+                let record = &mut entry.record;
                 record.cancel_capable = false;
                 if record.state.is_active() {
                     record.state = SubagentState::Idle;
@@ -409,8 +424,7 @@ impl Shared {
             return;
         }
         let mut resumed_card = None;
-        let record = self.merge_subagent(route, &parent, &child, |record| {
-            let was_idle = record.state == SubagentState::Idle;
+        let record = self.merge_subagent(route, &parent, &child, |record, was_idle| {
             merge_update(record, &parent, update);
             if was_idle && record.background && record.state.is_active() {
                 record.report_id = None;
@@ -456,6 +470,7 @@ impl Shared {
             let subagents = self.subagents.lock().expect("subagents mutex poisoned");
             match subagents
                 .get(child.0.as_ref())
+                .map(|entry| &entry.record)
                 .filter(|record| record.provenance == route.1.provenance)
             {
                 Some(record) if record.state == SubagentState::Idle => {
@@ -555,6 +570,7 @@ impl Shared {
             let subagents = self.subagents.lock().expect("subagents mutex poisoned");
             let Some(record) = subagents
                 .get(child.0.as_ref())
+                .map(|entry| &entry.record)
                 .filter(|record| record.provenance == route.1.provenance)
             else {
                 return;
@@ -567,6 +583,7 @@ impl Shared {
                 record.description.clone(),
                 subagents
                     .get(parent.0.as_ref())
+                    .map(|entry| &entry.record)
                     .filter(|record| match (&record.provenance, &route.1.provenance) {
                         (Some(parent), Some(child)) => {
                             parent.origin == child.origin
@@ -616,6 +633,7 @@ impl Shared {
             .lock()
             .expect("subagents mutex poisoned")
             .get(child.0.as_ref())
+            .map(|entry| &entry.record)
             .filter(|record| record.provenance == route.1.provenance)
             .and_then(|record| record.parent_tool_call_id.clone())
         else {
@@ -665,6 +683,7 @@ impl Shared {
             let mut subagents = self.subagents.lock().expect("subagents mutex poisoned");
             subagents
                 .get_mut(child.0.as_ref())
+                .map(|entry| &mut entry.record)
                 .filter(|record| record.background && record.provenance == route.1.provenance)
                 .map(|record| {
                     // An error belongs to the same report as an already published hand-back.
@@ -763,6 +782,7 @@ impl Shared {
                     .lock()
                     .expect("subagents mutex poisoned")
                     .get(child.0.as_ref())
+                    .map(|entry| &entry.record)
                     .filter(|record| record.provenance == route.1.provenance)
                     .and_then(|record| record.parent_tool_call_id.clone());
                 let mut source = capture_tool_context_input(&tool);
@@ -1200,9 +1220,34 @@ mod tests {
         )));
     }
 
-    /// Text-only resumes replace a background card's prior answer. Only an
-    /// idle-to-active live update starts a new report, not replay or repeated
-    /// active snapshots between chunks.
+    #[tokio::test]
+    async fn a_first_background_run_from_unknown_completes_without_text() {
+        let (ingress, shared, events) = harness();
+        let mut cleared = subagent_state("child", "running");
+        cleared["update"]["state"] = serde_json::Value::Null;
+        let mut done = subagent_state("child", "idle");
+        done["update"]["state"]["stopReason"] = "end_turn".into();
+        for frame in [
+            cleared,
+            delegation("tool-1", "child", "dig"),
+            to_parent(
+                "tool-1:reply",
+                "child",
+                "Async agent launched successfully. agentId: a1",
+            ),
+            subagent_state("child", "running"),
+            done,
+        ] {
+            feed(&ingress, &shared, frame).await;
+        }
+        assert!(drain(shared, events).await.iter().any(|event| matches!(
+            event,
+            Event::ToolCallCompleted { tool_call_id, content, subagent_report_id: Some(_), is_error: false, .. }
+                if tool_call_id == "tool-1" && content.is_empty()
+        )));
+    }
+
+    /// Only a live resume after idle starts a new report, even across a null state.
     #[tokio::test]
     async fn resumed_background_child_replaces_its_answer_only_for_live_updates() {
         let chunk = |text: &str| {
@@ -1225,9 +1270,11 @@ mod tests {
             (Some("cancelled"), None),
             (None, None),
         ] {
-            for (resume, second_stop, second_error) in [
-                ("running", "end_turn", false),
-                ("requires_action", "error", true),
+            for (resume, second_stop, second_error, clear_idle) in [
+                ("running", "end_turn", false, false),
+                ("running", "end_turn", false, true),
+                ("requires_action", "error", true, false),
+                ("requires_action", "error", true, true),
             ] {
                 for suppressed in [false, true] {
                     let (ingress, shared, events) = harness();
@@ -1248,9 +1295,15 @@ mod tests {
                     shared
                         .suppress_history_replay
                         .store(suppressed, Ordering::Relaxed);
+                    let mut cleared = subagent_state("child", "idle");
+                    cleared["update"]["state"] = serde_json::Value::Null;
+                    if clear_idle {
+                        feed(&ingress, &shared, cleared.clone()).await;
+                    }
                     for frame in [
                         subagent_state("child", resume),
                         chunk("new "),
+                        cleared,
                         subagent_state("child", "running"),
                         subagent_state("child", "requires_action"),
                         subagent_state("child", "running"),
@@ -1261,6 +1314,13 @@ mod tests {
                         feed(&ingress, &shared, frame).await;
                     }
                     let events = drain(shared, events).await;
+                    if !suppressed {
+                        assert!(events.iter().any(|event| matches!(
+                            event,
+                            Event::SubagentUpdated { subagent, .. }
+                                if subagent.state == SubagentState::Unknown && subagent.background
+                        )));
+                    }
                     let completions: Vec<_> = events
                         .iter()
                         .filter_map(|event| match event {
@@ -1282,7 +1342,7 @@ mod tests {
                     }
                     assert_eq!(
                         completions, expected,
-                        "{first_stop:?} -> {resume} -> {second_stop}, suppressed={suppressed}"
+                        "{first_stop:?} -> {resume} -> {second_stop}, clear_idle={clear_idle}, suppressed={suppressed}"
                     );
                     let mut state = crate::acp::state::AcpState::default();
                     let mut report_ids = Vec::new();
@@ -1609,11 +1669,13 @@ mod tests {
             ("stale", SubagentState::Running, now - floor - 1),
             ("sibling", SubagentState::Idle, now),
         ] {
-            shared
-                .subagents
-                .lock()
-                .unwrap()
-                .insert(id.into(), child(id, state));
+            shared.subagents.lock().unwrap().insert(
+                id.into(),
+                LiveSubagent {
+                    record: child(id, state),
+                    idle_before_unknown: false,
+                },
+            );
             shared.subagent_seen.lock().unwrap().insert(
                 id.into(),
                 ChildActivity {
