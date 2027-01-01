@@ -154,7 +154,10 @@ impl Instance {
                 StartOutcome::Resumed | StartOutcome::Fresh => {}
             }
             return Ok(match self.wait_for_pane_ready() {
-                Ok(()) => EnsureReadyOutcome::Started,
+                Ok(()) => {
+                    self.sandbox_idle_required_generation = None;
+                    EnsureReadyOutcome::Started
+                }
                 Err(cause) => EnsureReadyOutcome::Indeterminate { cause },
             });
         }
@@ -171,12 +174,18 @@ impl Instance {
                 StartOutcome::Resumed | StartOutcome::Fresh => {}
             }
             return Ok(match self.wait_for_pane_ready() {
-                Ok(()) => EnsureReadyOutcome::Respawned,
+                Ok(()) => {
+                    self.sandbox_idle_required_generation = None;
+                    EnsureReadyOutcome::Respawned
+                }
                 Err(cause) => EnsureReadyOutcome::Indeterminate { cause },
             });
         }
         Ok(match self.positive_pane_readiness() {
-            Ok(true) => EnsureReadyOutcome::AlreadyAlive,
+            Ok(true) => {
+                self.sandbox_idle_required_generation = None;
+                EnsureReadyOutcome::AlreadyAlive
+            }
             Ok(false) => EnsureReadyOutcome::Indeterminate {
                 cause: LaunchIndeterminateCause::StabilizationExpired,
             },
@@ -220,16 +229,26 @@ impl Instance {
     }
 
     /// A sandboxed launch that has not produced its manifest idle screen is not
-    /// ready yet. `None` when this row is not a sandboxed launch still settling.
+    /// ready yet. `None` when this row is not awaiting a sandboxed launch screen.
     pub fn sandbox_startup_screen_idle(
         &self,
         pane: &crate::tmux::PaneMetadata,
     ) -> Result<Option<bool>> {
-        if !self.is_sandboxed() || self.status != Status::Starting {
+        self.sandbox_startup_screen_idle_before(pane, &crate::tmux::TmuxCommandDeadline::new())
+    }
+
+    fn sandbox_startup_screen_idle_before(
+        &self,
+        pane: &crate::tmux::PaneMetadata,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<Option<bool>> {
+        if !self.is_sandboxed()
+            || self.sandbox_idle_required_generation != Some(self.lifecycle_generation)
+        {
             return Ok(None);
         }
         let session = self.tmux_session()?;
-        Ok(self.screen_reads_idle(&session, &pane.pane_id))
+        Ok(self.screen_reads_idle_before(&session, &pane.pane_id, deadline))
     }
 
     fn pane_is_ready_before(
@@ -241,11 +260,11 @@ impl Instance {
         if !self.pane_is_live(pane)? {
             return Ok(false);
         }
-        if self.sandbox_startup_screen_idle(pane)? == Some(false) {
-            return Ok(false);
-        }
         if self.expects_shell() || !self.launches_agent_for_terminal_pane() {
             return Ok(true);
+        }
+        if self.sandbox_startup_screen_idle_before(pane, deadline)? == Some(false) {
+            return Ok(false);
         }
         if pane.pane_current_command.as_deref().is_some_and(|command| {
             !crate::tmux::utils::is_pane_running_shell_command(
@@ -502,13 +521,32 @@ mod tests {
             crate::session::environment::shell_escape_script_word(&script.to_string_lossy()),
             crate::session::environment::shell_escape_script_word(&trigger.to_string_lossy())
         );
+        let mut args = vec![
+            "new-session".to_string(),
+            "-d".to_string(),
+            "-s".to_string(),
+            name.clone(),
+            launch,
+        ];
+        crate::tmux::utils::append_pane_base_index_args(&mut args, &name);
         assert!(crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", &name, &launch])
+            .args(&args)
             .status()
             .unwrap()
             .success());
         let pane_id = crate::tmux::test_helpers::only_pane_id(&name);
-        crate::tmux::test_helpers::wait_for_pane_command(&pane_id, "python3");
+        let tmux_session = crate::tmux::Session::from_name(&name);
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tmux_session
+            .capture_pane_at(&pane_id, 0)
+            .is_none_or(|screen| !screen.contains("working"))
+        {
+            assert!(
+                std::time::Instant::now() < ready_deadline,
+                "fixture output never arrived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let pid = crate::tmux::test_helpers::pane_field(&pane_id, "#{pane_pid}")
             .parse::<u32>()
             .unwrap();
@@ -517,6 +555,21 @@ mod tests {
             .unwrap();
         let conversation = instance.conversation_state();
         let generation = instance.lifecycle_generation;
+        instance.sandbox_idle_required_generation = Some(generation);
+        assert_eq!(
+            instance.ensure_pane_ready().unwrap(),
+            EnsureReadyOutcome::Indeterminate {
+                cause: LaunchIndeterminateCause::StabilizationExpired,
+            }
+        );
+        let panes = crate::tmux::batch_pane_metadata().unwrap();
+        let (_, pane) = crate::tmux::agent_pane_metadata_in(&panes, &instance.id, &instance.title)
+            .unwrap()
+            .unwrap();
+        let pane = pane.clone();
+        instance.update_status_with_metadata(Some(&pane), Some(&name));
+        assert_ne!(instance.status, Status::Starting);
+        assert_eq!(instance.sandbox_idle_required_generation, Some(generation));
         assert_eq!(
             instance.ensure_pane_ready().unwrap(),
             EnsureReadyOutcome::Indeterminate {

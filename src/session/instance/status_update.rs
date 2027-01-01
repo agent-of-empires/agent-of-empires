@@ -233,6 +233,18 @@ impl Instance {
         }
         let baseline = self.live_status_baseline;
         self.update_status_with_metadata_inner(metadata, resolved_name);
+        if self.sandbox_idle_required_generation == Some(self.lifecycle_generation) {
+            if let Some(pane) = metadata.filter(|pane| !pane.pane_dead) {
+                let session = resolved_name
+                    .map(tmux::Session::from_name)
+                    .or_else(|| self.tmux_session().ok());
+                if let Some(session) = session {
+                    if self.screen_reads_idle(&session, &pane.pane_id) == Some(true) {
+                        self.sandbox_idle_required_generation = None;
+                    }
+                }
+            }
+        }
         if single_poll {
             if let Some(pending) = self.detection.pending.take() {
                 // Only a plain Idle is ever held, so there is no error explanation to keep or
@@ -1205,6 +1217,15 @@ impl Instance {
     /// `None` when no manifest rule can read idle from the screen, or configured rules replace
     /// the manifest (their no-match default reads idle on any screen).
     pub(super) fn screen_reads_idle(&self, session: &tmux::Session, pane_id: &str) -> Option<bool> {
+        self.screen_reads_idle_before(session, pane_id, &crate::tmux::TmuxCommandDeadline::new())
+    }
+
+    pub(super) fn screen_reads_idle_before(
+        &self,
+        session: &tmux::Session,
+        pane_id: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Option<bool> {
         let profile = &self.source_profile;
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
@@ -1213,7 +1234,8 @@ impl Instance {
         if !plan.screen_can_read_idle() {
             return None;
         }
-        let Some(content) = session.capture_pane_at(pane_id, plan.capture_policy().scope.lines())
+        let Some(content) =
+            session.capture_pane_at_before(pane_id, plan.capture_policy().scope.lines(), deadline)
         else {
             return Some(false);
         };

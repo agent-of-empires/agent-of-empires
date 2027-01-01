@@ -1373,6 +1373,10 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unproven_native_birth_generation: Option<u64>,
 
+    /// A sandboxed launch still needs its first manifest idle screen before it is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_idle_required_generation: Option<u64>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_birth_checkpoint: Option<Box<NativeBirthCheckpoint>>,
 

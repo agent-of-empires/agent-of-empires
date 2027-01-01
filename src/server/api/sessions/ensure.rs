@@ -637,11 +637,15 @@ pub(crate) fn ready_agent_pane_for_automatic_input(
 }
 
 pub(super) fn captured_agent_ready(
-    instance: &Instance,
+    instance: &mut Instance,
     pane: &crate::daemon::LegacyToolObservation,
     trust_hook_status: bool,
 ) -> anyhow::Result<bool> {
-    Ok(agent_pane_in(instance, Some(pane), trust_hook_status, |_, _, _| ())?.is_some())
+    let ready = agent_pane_in(instance, Some(pane), trust_hook_status, |_, _, _| ())?.is_some();
+    if ready {
+        instance.sandbox_idle_required_generation = None;
+    }
+    Ok(ready)
 }
 
 fn agent_pane_in<T>(
@@ -1397,13 +1401,13 @@ mod tests {
         assert!(confirmed);
         let target = instance.capture_revival_target()?.expect("live agent pane");
         assert!(captured_agent_ready(
-            &instance,
+            &mut instance,
             target.observation(),
             false
         )?);
         let mut stale = target.observation().clone();
         stale.identity.pane_id.push('0');
-        assert!(!captured_agent_ready(&instance, &stale, false)?);
+        assert!(!captured_agent_ready(&mut instance, &stale, false)?);
 
         instance.command = "sh".into();
         assert_eq!(

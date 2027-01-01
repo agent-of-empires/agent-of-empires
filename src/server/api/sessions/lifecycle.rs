@@ -6727,7 +6727,7 @@ async fn prepare_agent_session_inner(
             let terminal_start =
                 preparation == AgentPreparation::Start && !instance.is_structured();
             let observation = if worker_restart.is_none() {
-                let snapshot = store
+                let mut snapshot = store
                     .load()?
                     .into_iter()
                     .find(|row| row.id == instance.id)
@@ -6778,7 +6778,7 @@ async fn prepare_agent_session_inner(
                         };
                         let pane = live.observation();
                         if !terminal_start
-                            && super::ensure::captured_agent_ready(&snapshot, pane, false)?
+                            && super::ensure::captured_agent_ready(&mut snapshot, pane, false)?
                         {
                             return Ok((None, true));
                         }
@@ -6791,7 +6791,7 @@ async fn prepare_agent_session_inner(
                             // The preserved shell is never a revival or input target.
                             return Ok((None, false));
                         }
-                        if super::ensure::captured_agent_ready(&snapshot, pane, true)? {
+                        if super::ensure::captured_agent_ready(&mut snapshot, pane, true)? {
                             return Ok((None, true));
                         }
                         Err(super::ensure::RestoredShellCollision.into())
@@ -6898,6 +6898,7 @@ async fn prepare_agent_session_inner(
                     let (target, ready) =
                         observed.ok_or(crate::session::LifecycleReservationError::Superseded)??;
                     if ready {
+                        row.sandbox_idle_required_generation = None;
                         return Ok(None);
                     }
                     revival = target;
