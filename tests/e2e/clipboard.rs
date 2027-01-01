@@ -193,8 +193,8 @@ fn app_processes_input_and_exits_while_terminal_output_stays_stalled() {
     struct OwnedChild(Child);
     impl Drop for OwnedChild {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            _ = self.0.kill();
+            _ = self.0.wait();
         }
     }
     let mut command = harness.cli_command(&[]);
@@ -306,7 +306,7 @@ fn retained_copy_quit_reaps_hung_helper_before_its_thirty_second_timeout() {
     struct ReleaseGate(std::fs::File);
     impl Drop for ReleaseGate {
         fn drop(&mut self) {
-            let _ = writeln!(self.0, "release");
+            _ = writeln!(self.0, "release");
         }
     }
     let _release = ReleaseGate(
