@@ -985,6 +985,28 @@ describe("updates", () => {
     },
   );
 
+  it("reports explicit errors without unverified badges when a mixed check cannot revalidate", async () => {
+    const other = { ...EXAMPLE, id: "other.plugin", source: "gh:example/other", installation_id: "other-install-1" };
+    api.fetchCachedPluginUpdates.mockResolvedValue(cache());
+    api.fetchPluginUpdates.mockResolvedValue({
+      kind: "ok",
+      saved: false,
+      updates: [verdict(EXAMPLE), verdict(other, { available: null, needs_update: false, error: "offline" })],
+    });
+    renderWith([EXAMPLE, other]);
+    await screen.findByTestId("plugin-other.plugin");
+    await waitFor(() => expect(api.fetchCachedPluginUpdates).toHaveBeenCalledTimes(1));
+
+    const reload = Promise.withResolvers<null>();
+    api.fetchPlugins.mockReturnValueOnce(reload.promise);
+    await click("plugins-check-updates");
+    await waitFor(() => expect(api.fetchPlugins).toHaveBeenCalledTimes(2));
+    await act(async () => reload.resolve(null));
+
+    expect(screen.getByText(/Refresh plugins and check again/).textContent).toContain("other.plugin: offline");
+    expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
+  });
+
   it("does not mistake the oldest plugin dropping out for new shared evidence about another plugin", async () => {
     const other = { ...EXAMPLE, id: "other.plugin", source: "gh:example/other", installation_id: "other-install-1" };
     const older = verdict(EXAMPLE, { checked_at: "2026-12-01T01:00:00Z" });

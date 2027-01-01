@@ -413,11 +413,6 @@ export function usePluginUpdates(
         ? observeShared(baseline, rows, verified).updates
         : updatesFor(Object.values(latestCheck.current?.updates ?? {}), rows);
       errors.push(...unboundErrors(res.updates, rows), ...unboundErrors(shared?.updates ?? [], rows));
-      for (const u of Object.values(fresh)) {
-        if (u.error && authoritative && !known[u.id] && !sharedUpdates[u.id]) {
-          errors.push(`${u.id}: ${u.error}`);
-        }
-      }
       if (
         mismatchOf(res.updates, rows) ||
         mismatchOf(shared?.updates ?? [], rows) ||
@@ -425,17 +420,19 @@ export function usePluginUpdates(
       ) {
         errors.push(refreshMessage);
       }
-      if (errors.length) setError([...new Set(errors)].join(" "));
       outdatedShared.current = shared ? null : mismatchOf(baseline?.updates ?? [], rows);
       // A saved check's cache holds its answers or newer ones.
       const merged = authoritative ? { ...sharedUpdates } : { ...fresh };
       for (const u of Object.values(fresh)) {
         const { id } = u;
         if (!verified && omittedBy(u, baseline)) {
+          // Report the failure even when its installation could not be revalidated.
+          if (u.error) errors.push(`${id}: ${u.error}`);
           delete merged[id];
           continue;
         }
         const verdict = u.error ? (known[id] ?? (authoritative ? sharedUpdates[id] : undefined)) : undefined;
+        if (u.error && authoritative && !verdict) errors.push(`${id}: ${u.error}`);
         if (verdict) {
           // Report the failure without assigning its time to the last verdict that actually answered.
           merged[id] = { ...verdict, error: u.error };
@@ -451,6 +448,7 @@ export function usePluginUpdates(
         if (!res.saved) unsaved.current.add(id);
         else if (!u.error) unsaved.current.delete(id);
       }
+      if (errors.length) setError([...new Set(errors)].join(" "));
       manualChecks.current += 1;
       publishCheck({ at: Date.now(), updates: merged });
       announceChange(manualChecks);
