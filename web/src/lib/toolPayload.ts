@@ -122,7 +122,7 @@ function hasGitPreamble(text: string): boolean {
 
   const markers = /^(?:[ \t]*(`{3,}|~{3,})([^\r\n]*)|diff --(?:git|cc|combined) )/gm;
   let fence = "";
-  for (const [, delimiter, info] of text.matchAll(markers)) {
+  for (const [, delimiter, info = ""] of text.matchAll(markers)) {
     if (!delimiter) {
       if (!fence) return true;
     } else if (!fence) {
