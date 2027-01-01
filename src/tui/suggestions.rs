@@ -1345,6 +1345,10 @@ impl SuggestionsView {
                     self.error = Some(block_note(block).to_string());
                     return SuggestionsAction::Continue;
                 }
+                if store.batch.is_some() {
+                    self.notice = Some("A batch is still starting. Your marks are kept.".into());
+                    return SuggestionsAction::Continue;
+                }
                 let keys: Vec<ActionTarget> = std::mem::take(&mut self.marked)
                     .into_iter()
                     .filter(|target| {
@@ -1367,12 +1371,12 @@ impl SuggestionsView {
                 let Some(key) = self.selected_key() else {
                     return SuggestionsAction::Continue;
                 };
-                let item = self.item_at(store, self.selected);
-                if let Some(started) = item
-                    .and_then(|i| i.started_session.as_ref())
-                    .filter(|_| !another)
-                {
-                    if item.is_some_and(|i| self.retries(store, i, block)) {
+                let Some(item) = self.item_at(store, self.selected) else {
+                    self.notice = Some("Suggestions changed. Reload and try again.".into());
+                    return SuggestionsAction::Continue;
+                };
+                if let Some(started) = item.started_session.as_ref().filter(|_| !another) {
+                    if self.retries(store, item, block) {
                         return SuggestionsAction::TryAgain(store.target(&key), started.id.clone());
                     }
                     return SuggestionsAction::OpenSession(started.id.clone());
@@ -1381,7 +1385,7 @@ impl SuggestionsView {
                     self.error = Some(block_note(block).to_string());
                     return SuggestionsAction::Continue;
                 }
-                if item.is_some_and(|i| i.stale) {
+                if item.stale {
                     self.notice = Some(STALE_NOTE.to_string());
                     return SuggestionsAction::Continue;
                 }
@@ -2248,6 +2252,13 @@ pub(super) struct BatchStep {
     pub summary: Option<String>,
 }
 
+/// One worker response, with the tally for its own batch (never another Start).
+pub(super) struct StartReceipt {
+    pub target: ActionTarget,
+    pub answer: StartAnswer,
+    pub batch: Option<BatchStep>,
+}
+
 pub(super) struct FeedPoll {
     pub changed: bool,
     /// The daemon accepted a refresh request.
@@ -2255,7 +2266,7 @@ pub(super) struct FeedPoll {
     /// A prepared suggestion, with its key.
     pub start: Option<(ItemKey, Start)>,
     /// What the daemon answered to each start, with the item it was for.
-    pub started: Vec<(ActionTarget, StartAnswer)>,
+    pub started: Vec<StartReceipt>,
     /// Failure of a user-initiated request; background reloads only log.
     pub error: Option<String>,
     /// The item whose prepare `error` belongs to; `None` for a reload, refresh or dismiss.
@@ -2285,6 +2296,9 @@ pub(super) struct SuggestionsFeed {
     held_auto_start: Option<(String, String, Option<Origin>)>,
     /// The batch being started: what is still waiting for an answer, and the tally.
     batch: Option<Batch>,
+    /// The actual chunk sent to the sequential worker. Invalidating a batch
+    /// clears this, so an old reply cannot consume a newly queued batch.
+    in_flight_batch: Option<Vec<ActionTarget>>,
     /// The last start or prepare that failed, shown on its row in the pane
     /// until the next try.
     pub(super) failed: Option<(ItemKey, String)>,
@@ -2335,6 +2349,7 @@ impl SuggestionsFeed {
             held_pre_trust: None,
             held_auto_start: None,
             batch: None,
+            in_flight_batch: None,
             home_in_flight: None,
             failed: None,
             blocked_prompts: std::collections::HashMap::new(),
@@ -2383,6 +2398,7 @@ impl SuggestionsFeed {
                     origin: origin.clone(),
                 })
             }
+            Req::StartBatch { items, .. } => self.in_flight_batch = Some(items.clone()),
             Req::Dismiss {
                 provider_id,
                 id,
@@ -2507,9 +2523,11 @@ impl SuggestionsFeed {
             self.held_trust = None;
             self.loaded_at = None;
             self.load_attempt_at = None;
-            // Adopting the first profile keeps a prepare in flight unless its snapshot was foreign.
+            // Adopting the first profile keeps requests bound to a compatible
+            // snapshot. Leaving it invalidates their replies and queued starts
+            // even if the user later returns to exactly the same profile.
             if left_a_profile || foreign {
-                self.prepare_key = None;
+                self.abandon_starts();
             }
         }
     }
@@ -2968,8 +2986,30 @@ impl SuggestionsFeed {
         Ok(())
     }
 
+    /// Drop only work belonging to the abandoned batch, never any single Start.
+    fn abandon_batch(&mut self) {
+        self.batch = None;
+        self.in_flight_batch = None;
+        self.queued
+            .retain(|req| !matches!(req, Req::StartBatch { .. }));
+    }
+
+    /// The worker still finishes an already sent request; its reply must no
+    /// longer be attributed to this view or to any future request.
+    fn abandon_starts(&mut self) {
+        self.prepare_key = None;
+        self.start_key = None;
+        self.held_trust = None;
+        self.abandon_batch();
+        self.queued
+            .retain(|req| !matches!(req, Req::Prepare { .. } | Req::Start { .. }));
+    }
+
     /// Starts every key through the daemon's batch start, each as a one-click start.
-    pub(super) fn start_batch(&mut self, keys: Vec<ActionTarget>) {
+    fn start_batch(&mut self, keys: Vec<ActionTarget>) {
+        if self.batch.is_some() || keys.is_empty() {
+            return;
+        }
         let origin = self.origin();
         self.failed = None;
         self.batch = Some(Batch {
@@ -2987,17 +3027,12 @@ impl SuggestionsFeed {
         }
     }
 
-    /// Counts the answer for `key` when it belongs to the batch; the caller
-    /// shows the step. `None` for a start that is not part of one.
-    pub(super) fn batch_answer(
-        &mut self,
-        key: &ItemKey,
-        answer: &StartAnswer,
-    ) -> Option<BatchStep> {
+    /// Count an answer only after matching it to the sent batch chunk.
+    fn batch_answer(&mut self, target: &ActionTarget, answer: &StartAnswer) -> Option<BatchStep> {
         let batch = self.batch.as_mut()?;
         batch
             .pending
-            .remove(batch.pending.iter().position(|k| &k.key == key)?);
+            .remove(batch.pending.iter().position(|pending| pending == target)?);
         let failure = match answer {
             StartAnswer::Started { .. } | StartAnswer::AlreadyStarted(_) => {
                 batch.started += 1;
@@ -3164,7 +3199,7 @@ impl SuggestionsFeed {
             Err(TryRecvError::Disconnected) if self.busy => {
                 self.busy = false;
                 self.queued.clear();
-                self.batch = None;
+                self.abandon_starts();
                 self.home_in_flight = None;
                 out.error = Some("The suggestions worker stopped".into());
                 return out;
@@ -3175,6 +3210,7 @@ impl SuggestionsFeed {
         self.home_in_flight = None;
         let user = std::mem::take(&mut self.in_flight_user);
         let in_flight_dismiss = self.in_flight_dismiss.take();
+        let in_flight_batch = self.in_flight_batch.take();
         let req_kind = match &res {
             Res::Snapshot(_) => ResKind::Snapshot,
             Res::Prepared(_) => ResKind::Prepare,
@@ -3194,6 +3230,7 @@ impl SuggestionsFeed {
                 // dismissing or preparing from it would act on the wrong one.
                 self.foreign_profile = snapshot.profile;
                 self.snapshot = None;
+                self.abandon_starts();
                 self.loaded_at = Some(std::time::Instant::now());
                 out.changed = true;
             }
@@ -3209,7 +3246,7 @@ impl SuggestionsFeed {
                     self.dismissing.clear();
                     self.restoring.clear();
                     self.held_trust = None;
-                    self.batch = None;
+                    self.abandon_starts();
                 }
                 self.settle_dismissals();
                 self.loaded_at = Some(std::time::Instant::now());
@@ -3230,16 +3267,52 @@ impl SuggestionsFeed {
                 }
             }
             Res::Started(Ok(answer)) => match self.start_key.take() {
-                Some(key) => out.started.push((key, answer)),
-                None => out.error = Some("Profile changed, suggestion not started".into()),
+                Some(target) => out.started.push(StartReceipt {
+                    target,
+                    answer,
+                    batch: None,
+                }),
+                None => {
+                    out.error =
+                        Some("Suggestions changed while starting. Reload to see the result.".into())
+                }
             },
             Res::StartedBatch(Ok(answers)) => {
-                if let Some(batch) = &self.batch {
-                    out.started
-                        .extend(answers.into_iter().filter_map(|(key, answer)| {
-                            let target = batch.pending.iter().find(|target| target.key == key)?;
-                            Some((target.clone(), answer))
-                        }));
+                if let Some(items) = in_flight_batch {
+                    // A missing, repeated or unexpected result cannot be counted
+                    // as success or used to start the remaining chunks blindly.
+                    let expected: HashSet<_> = items.iter().map(|target| &target.key).collect();
+                    let received: HashSet<_> = answers.iter().map(|(key, _)| key).collect();
+                    let complete = expected.len() == items.len()
+                        && received.len() == answers.len()
+                        && expected == received
+                        && self.batch.as_ref().is_some_and(|batch| {
+                            items.iter().all(|target| batch.pending.contains(target))
+                        });
+                    if !complete {
+                        self.abandon_batch();
+                        out.error =
+                            Some("Incomplete batch response. Reload before retrying.".into());
+                    } else {
+                        for (key, answer) in answers {
+                            let Some(target) =
+                                items.iter().find(|target| target.key == key).cloned()
+                            else {
+                                continue;
+                            };
+                            if let Some(batch) = self.batch_answer(&target, &answer) {
+                                out.started.push(StartReceipt {
+                                    target,
+                                    answer,
+                                    batch: Some(batch),
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    out.error = Some(
+                        "Suggestions changed while starting. Reload to see the result.".into(),
+                    );
                 }
             }
             Res::Snapshot(Err(e))
@@ -3248,23 +3321,20 @@ impl SuggestionsFeed {
             | Res::Started(Err(e))
             | Res::StartedBatch(Err(e))
             | Res::PreTrusted(Err(e)) => {
-                if matches!(req_kind, ResKind::StartBatch) {
-                    // None of it started; a later chunk would only be answered with no batch to join.
-                    self.batch = None;
-                    self.queued
-                        .retain(|req| !matches!(req, Req::StartBatch { .. }));
-                }
+                let e = if matches!(req_kind, ResKind::StartBatch) {
+                    if in_flight_batch.is_some() {
+                        self.abandon_batch();
+                        format!("Could not confirm the batch result: {e}. Reload before retrying.")
+                    } else {
+                        "Suggestions changed while starting. Reload to see the result.".into()
+                    }
+                } else if matches!(req_kind, ResKind::Start) && self.start_key.take().is_none() {
+                    "Suggestions changed while starting. Reload to see the result.".into()
+                } else {
+                    e
+                };
                 if matches!(req_kind, ResKind::Prepare) {
                     out.prepare_failed = self.prepare_key.take().map(|target| target.key);
-                }
-                if matches!(req_kind, ResKind::Start) {
-                    if let (Some(key), Some(batch)) = (self.start_key.take(), self.batch.as_mut()) {
-                        batch.pending.retain(|k| k.key != key.key);
-                        batch.failed += 1;
-                        if batch.pending.is_empty() {
-                            self.batch = None;
-                        }
-                    }
                 }
                 if let (ResKind::Snapshot, Some((key, dismissed, _))) =
                     (req_kind, in_flight_dismiss)
@@ -4414,6 +4484,322 @@ mod tests {
         assert!(rig.store.dismissing.is_empty());
         assert!(!rig.store.is_busy_for_test());
         assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["load"]);
+    }
+
+    /// Hold a real worker request until the test supplies its reply: transitions
+    /// and further keypresses therefore happen before the first result.
+    fn held_starts() -> (
+        Rig,
+        std::sync::mpsc::Receiver<Req>,
+        std::sync::mpsc::Sender<Res>,
+    ) {
+        let (seen, requests) = std::sync::mpsc::channel();
+        let (answers, reply) = std::sync::mpsc::channel();
+        let worker = Worker::spawn("held-starts", move |req| {
+            let closed = failed(&req, "fixture closed".into());
+            if seen.send(req).is_err() {
+                return closed;
+            }
+            match reply.recv_timeout(Duration::from_secs(5)) {
+                Ok(response) => response,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => closed,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("fixture reply timed out")
+                }
+            }
+        });
+        let mut rig = view_with(vec![item("a", None, false), item("b", None, false)], worker);
+        // A legacy daemon may not name the publishing profile, so an A→B→A
+        // change can leave exactly the same item visible throughout.
+        rig.store.set_profile(Some("A".into()));
+        (rig, requests, answers)
+    }
+
+    fn next_start_result(store: &mut SuggestionsFeed) -> FeedPoll {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let polled = store.poll();
+            if polled.changed || !polled.started.is_empty() || polled.error.is_some() || !store.busy
+            {
+                return polled;
+            }
+            assert!(Instant::now() < deadline, "worker result did not arrive");
+            std::thread::yield_now();
+        }
+    }
+
+    fn reply_started(id: &str) -> StartAnswer {
+        StartAnswer::Started {
+            session_id: id.into(),
+            title: id.into(),
+        }
+    }
+
+    fn round_trip_profile(store: &mut SuggestionsFeed) {
+        store.set_profile(Some("B".into()));
+        store.set_profile(Some("A".into()));
+    }
+
+    #[test]
+    fn profile_round_trip_discards_the_old_batch_even_for_the_same_target() {
+        let (mut rig, requests, answers) = held_starts();
+        let key = ("p".into(), "a".into());
+        let target = rig.store.target(&key);
+        rig.store.start_batch(vec![target.clone()]);
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+
+        round_trip_profile(&mut rig.store);
+        assert!(rig.store.target(&key) == target, "same visible occurrence");
+        rig.store.start_batch(vec![target.clone()]);
+        answers
+            .send(Res::StartedBatch(Ok(vec![(key, reply_started("old"))])))
+            .unwrap();
+        let old = next_start_result(&mut rig.store);
+        assert!(
+            old.started.is_empty(),
+            "old batch result attributed to the new batch"
+        );
+        assert!(rig
+            .store
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.pending == [target]));
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+    }
+
+    #[test]
+    fn a_second_batch_keeps_its_marks_until_the_first_settles() {
+        let (mut rig, requests, answers) = held_starts();
+        press(&mut rig, KeyCode::Char(' '), true);
+        press(&mut rig, KeyCode::Enter, true);
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+        press(&mut rig, KeyCode::Down, true);
+        press(&mut rig, KeyCode::Char(' '), true);
+        press(&mut rig, KeyCode::Enter, true);
+        assert_eq!(rig.view.marked.len(), 1, "disjoint marks were lost");
+        assert_eq!(rig.view.marked[0].key.1, "b");
+        assert_eq!(rig.store.batch.as_ref().unwrap().pending[0].key.1, "a");
+        assert!(!rig
+            .store
+            .queued
+            .iter()
+            .any(|req| matches!(req, Req::StartBatch { .. })));
+        answers
+            .send(Res::StartedBatch(Ok(vec![(
+                ("p".into(), "a".into()),
+                reply_started("first"),
+            )])))
+            .unwrap();
+        let first = next_start_result(&mut rig.store);
+        assert_eq!(first.started.len(), 1);
+        assert_eq!(
+            first.started[0].batch.as_ref().unwrap().summary.as_deref(),
+            Some("Started 1.")
+        );
+        press(&mut rig, KeyCode::Enter, true);
+        let Req::StartBatch { items, .. } = requests.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected second batch")
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key.1, "b");
+        assert!(rig.view.marked.is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_batch_transport_error_cannot_erase_the_new_batch() {
+        let (mut rig, requests, answers) = held_starts();
+        let target = rig.store.target(&("p".into(), "a".into()));
+        rig.store.start_batch(vec![target.clone()]);
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+        round_trip_profile(&mut rig.store);
+        rig.store.start_batch(vec![target.clone()]);
+        answers
+            .send(Res::StartedBatch(Err("connection lost".into())))
+            .unwrap();
+        let old = next_start_result(&mut rig.store);
+        assert!(old.started.is_empty());
+        assert!(
+            rig.store
+                .batch
+                .as_ref()
+                .is_some_and(|batch| batch.pending == [target]),
+            "the stale transport error erased the new batch"
+        );
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+    }
+
+    #[test]
+    fn profile_round_trip_discards_the_old_single_start() {
+        let (mut rig, requests, answers) = held_starts();
+        let key = ("p".into(), "a".into());
+        rig.store.start(key.clone());
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::Start { .. }
+        ));
+        round_trip_profile(&mut rig.store);
+        rig.store.start(key);
+        answers
+            .send(Res::Started(Ok(reply_started("old"))))
+            .unwrap();
+        let old = next_start_result(&mut rig.store);
+        assert!(
+            old.started.is_empty(),
+            "old individual result attributed after profile round trip"
+        );
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::Start { .. }
+        ));
+    }
+
+    #[test]
+    fn an_individual_transport_error_does_not_consume_a_batch_item() {
+        let (mut rig, requests, answers) = held_starts();
+        let key = ("p".into(), "a".into());
+        rig.store.start(key.clone());
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::Start { .. }
+        ));
+        let target = rig.store.target(&key);
+        rig.store.start_batch(vec![target.clone()]);
+        answers
+            .send(Res::Started(Err("connection lost".into())))
+            .unwrap();
+        let first = next_start_result(&mut rig.store);
+        assert!(first.error.is_some());
+        assert!(
+            rig.store
+                .batch
+                .as_ref()
+                .is_some_and(|batch| batch.pending == [target]),
+            "the individual error consumed the independently queued batch item"
+        );
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+    }
+
+    #[test]
+    fn foreign_snapshot_cancels_the_batch_waiting_behind_it() {
+        let (mut rig, requests, answers) = held_starts();
+        rig.store.reload();
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::Load
+        ));
+        let target = rig.store.target(&("p".into(), "a".into()));
+        rig.store.start_batch(vec![target]);
+        let mut foreign = rig.store.snapshot.clone().unwrap();
+        foreign.profile = Some("B".into());
+        answers.send(Res::Snapshot(Ok(foreign))).unwrap();
+        let reply = next_start_result(&mut rig.store);
+        assert!(reply.changed);
+        assert!(rig.store.snapshot.is_none());
+        assert!(rig.store.batch.is_none());
+        assert!(rig.store.queued.is_empty());
+        assert!(!rig.store.busy, "must not dispatch a stale chunk");
+    }
+
+    #[test]
+    fn a_profile_switch_cannot_start_a_row_from_a_dropped_snapshot() {
+        let (mut rig, _requests, _answers) = held_starts();
+        rig.store.snapshot.as_mut().unwrap().profile = Some("A".into());
+        rig.store.set_profile(Some("B".into()));
+        assert!(rig.store.snapshot.is_none());
+        assert!(
+            rig.view.selected_key().is_some(),
+            "view has not yet synchronized"
+        );
+        press(&mut rig, KeyCode::Enter, true);
+        assert!(!rig.store.busy, "no unbound Start from the old row");
+        press(&mut rig, KeyCode::Char('e'), true);
+        assert!(!rig.store.busy, "no unbound Prepare from the old row");
+    }
+
+    #[test]
+    fn an_individual_success_cannot_be_tallied_for_a_batch_with_the_same_key() {
+        let (mut rig, requests, answers) = held_starts();
+        let key = ("p".into(), "a".into());
+        rig.store.start(key.clone());
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::Start { .. }
+        ));
+        let target = rig.store.target(&key);
+        rig.store.start_batch(vec![target.clone()]);
+        answers
+            .send(Res::Started(Ok(reply_started("single"))))
+            .unwrap();
+        let first = next_start_result(&mut rig.store);
+        assert_eq!(first.started.len(), 1);
+        assert!(first.started[0].batch.is_none());
+        assert!(rig
+            .store
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.pending == [target]));
+        assert!(matches!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Req::StartBatch { .. }
+        ));
+        answers
+            .send(Res::StartedBatch(Ok(vec![(key, reply_started("batch"))])))
+            .unwrap();
+        let second = next_start_result(&mut rig.store);
+        assert_eq!(second.started.len(), 1);
+        assert_eq!(
+            second.started[0].batch.as_ref().unwrap().summary.as_deref(),
+            Some("Started 1.")
+        );
+        assert!(rig.store.batch.is_none());
+    }
+
+    #[test]
+    fn an_incomplete_batch_response_never_emits_partial_results_or_dispatches_the_next_chunk() {
+        let (mut rig, requests, answers) = held_starts();
+        let targets = (0..=MAX_START_BATCH)
+            .map(|index| rig.store.target(&("p".into(), index.to_string())))
+            .collect();
+        rig.store.start_batch(targets);
+        let Req::StartBatch { items, .. } = requests.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected first chunk")
+        };
+        assert_eq!(items.len(), MAX_START_BATCH);
+        answers
+            .send(Res::StartedBatch(Ok(vec![(
+                items[0].key.clone(),
+                reply_started("partial"),
+            )])))
+            .unwrap();
+        let first = next_start_result(&mut rig.store);
+        assert!(first.started.is_empty());
+        assert!(first
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("Incomplete batch response")));
+        assert!(rig.store.batch.is_none());
+        assert!(rig.store.queued.is_empty());
+        assert!(!rig.store.busy);
     }
 
     #[test]

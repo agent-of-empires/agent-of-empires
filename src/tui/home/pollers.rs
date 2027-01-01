@@ -139,8 +139,8 @@ impl HomeView {
             self.update_selected();
             changed = true;
         }
-        for (target, answer) in polled.started {
-            self.apply_start_answer(target, answer);
+        for receipt in polled.started {
+            self.apply_start_answer(receipt.target, receipt.answer, receipt.batch);
             changed = true;
         }
         if let Some(error) = polled.error {
@@ -155,6 +155,7 @@ impl HomeView {
         &mut self,
         target: crate::tui::suggestions::ActionTarget,
         answer: StartAnswer,
+        batch: Option<crate::tui::suggestions::BatchStep>,
     ) {
         if target.origin != self.suggestions_feed.origin() {
             self.flash_status("Suggestions changed while starting. Reload to see the result.");
@@ -169,7 +170,7 @@ impl HomeView {
         };
         // Enter opens a started item only in the pane.
         let opens = if shown { " · Enter opens it" } else { "" };
-        if let Some(step) = self.suggestions_feed.batch_answer(&key, &answer) {
+        if let Some(step) = batch {
             if let StartAnswer::Started { session_id, .. }
             | StartAnswer::AlreadyStarted(Some(session_id)) = &answer
             {

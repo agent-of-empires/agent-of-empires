@@ -137,11 +137,11 @@ Strict mode moves the letters by Home's rule: a bare letter takes Shift, and a S
 | Key | Strict mode | Action |
 |---|---|---|
 | `j` / `k` | `j` / `k` | Select |
-| Tab, → / ← | Tab, → / ← | Toggle, expand or collapse related suggestions. Start or dismiss the selected member only |
-| Enter | Enter | Start with the preset. On a started item it opens the session |
+| Tab, → / ← | Tab, → / ← | Toggle, expand or collapse related suggestions |
+| Enter | Enter | With marks, start only eligible marked items still visible and unchanged. Otherwise start the selected item with its preset or open its existing Session |
 | `e` | `E` | Start with changes: opens the New session dialog prefilled from the kind's preset and the final prompt |
 | `N` | `Ctrl+N` | Another session for the item that does not take its link, so a started item can have more than one |
-| Space | Space | Mark or unmark the item. Enter then starts every marked item, up to four at once; a failure does not stop the rest, and one needing a hooks review stays on its row |
+| Space | Space | Mark or unmark the item. Enter starts eligible marked items up to four at once; a failure does not stop the rest, and one needing a hooks review stays on its row |
 | `a` | `A` | Turn auto start on or off for the item's kind. Turning it on asks first, and starts with the default caps (3 per refresh, 3 in flight per Project); change them in the dashboard |
 | `z` | `Z` | Dismiss until its trigger changes, or restore |
 | `X` | `Ctrl+F` | Dismiss forever, through later triggers. Press it, then Enter to confirm |
