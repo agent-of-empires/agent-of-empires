@@ -1,7 +1,7 @@
 //! Remote home screen for cross-machine structured-session attach.
 mod render;
 
-use crate::tui::terminal_output::Output;
+use crate::tui::terminal_output::{FrameId, FrameOutcome, Output};
 
 use crate::acp::client::HttpClient;
 use crate::daemon::DaemonEndpoint;
@@ -151,7 +151,14 @@ async fn run(
     refresh(&mut state).await;
     #[cfg(debug_assertions)]
     crate::tui::app::e2e_render_ack(true)?;
-    draw(terminal, theme, &state)?;
+    let mut pending_frame: Option<(FrameId, usize)> = None;
+    let mut presented_cursor: Option<usize> = None;
+    record_draw(
+        draw(terminal, theme, &state)?,
+        state.cursor,
+        &mut pending_frame,
+        &mut presented_cursor,
+    );
 
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(120));
     loop {
@@ -162,7 +169,14 @@ async fn run(
                 event
             }
             _ = ticker.tick() => {
-                if crate::tui::terminal_output::needs_redraw() { draw(terminal, theme, &state)?; }
+                if crate::tui::terminal_output::needs_redraw() {
+                    record_draw(
+                        draw(terminal, theme, &state)?,
+                        state.cursor,
+                        &mut pending_frame,
+                        &mut presented_cursor,
+                    );
+                }
                 continue;
             }
         };
@@ -172,7 +186,12 @@ async fn run(
         #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
             crate::tui::app::e2e_render_ack(false)?;
-            draw(terminal, theme, &state)?;
+            record_draw(
+                draw(terminal, theme, &state)?,
+                state.cursor,
+                &mut pending_frame,
+                &mut presented_cursor,
+            );
             continue;
         }
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
@@ -183,13 +202,18 @@ async fn run(
             KeyCode::Char('r') => {
                 state.loading = true;
                 state.status_text = Some("refreshing…".to_string());
-                draw(terminal, theme, &state)?;
+                record_draw(
+                    draw(terminal, theme, &state)?,
+                    state.cursor,
+                    &mut pending_frame,
+                    &mut presented_cursor,
+                );
                 refresh(&mut state).await;
             }
             KeyCode::Char('s') => state.cycle_sort(),
             KeyCode::Down | KeyCode::Char('j') => state.move_cursor(1),
             KeyCode::Up | KeyCode::Char('k') => state.move_cursor(-1),
-            KeyCode::Enter => {
+            KeyCode::Enter if presented_cursor == Some(state.cursor) => {
                 if let Some(session) = state.sessions.get(state.cursor).cloned() {
                     let endpoint = state.endpoint.clone();
                     super::structured_view::run_for_endpoint(
@@ -206,7 +230,30 @@ async fn run(
             }
             _ => {}
         }
-        draw(terminal, theme, &state)?;
+        record_draw(
+            draw(terminal, theme, &state)?,
+            state.cursor,
+            &mut pending_frame,
+            &mut presented_cursor,
+        );
+    }
+}
+
+fn record_draw(
+    outcome: FrameOutcome,
+    cursor: usize,
+    pending: &mut Option<(FrameId, usize)>,
+    presented: &mut Option<usize>,
+) {
+    if let Some(frame) = outcome.captured {
+        *pending = Some((frame, cursor));
+        *presented = None;
+    }
+    if let Some((frame, cursor)) = *pending {
+        if outcome.presented == Some(frame) {
+            *presented = Some(cursor);
+            *pending = None;
+        }
     }
 }
 
@@ -214,15 +261,14 @@ fn draw(
     terminal: &mut Terminal<CrosstermBackend<Output>>,
     theme: &Theme,
     state: &RemoteHomeState,
-) -> Result<()> {
+) -> Result<FrameOutcome> {
     crate::tui::terminal_output::frame(|redraw| {
         if redraw {
             crate::tui::clear_terminal(terminal)?;
         }
         terminal.draw(|f| render::render(f, f.area(), theme, state))?;
         Ok(())
-    })?;
-    Ok(())
+    })
 }
 
 fn sessions_from_snapshot(wire_sessions: Vec<SessionResponse>) -> Vec<RemoteSession> {

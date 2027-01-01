@@ -1274,7 +1274,11 @@ impl App {
                         }
                         Some(Ok(Event::Mouse(mouse))) => {
                             if !self.home.presentation_ready {
-                                self.home.finish_preview_mouse_release(mouse);
+                                if !self.home.finish_preview_mouse_release(mouse)
+                                    && matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left))
+                                {
+                                    self.home.handle_drag_end();
+                                }
                                 continue;
                             }
                             if !matches!(mouse.kind, MouseEventKind::Moved) {

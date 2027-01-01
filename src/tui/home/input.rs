@@ -1468,7 +1468,12 @@ impl HomeView {
             view.invalidate_presentation();
         }
         self.clear_preview_selection();
-        self.drag_state = None;
+        if !matches!(
+            self.drag_state,
+            Some(DragKind::ListDivider | DragKind::StackedListDivider)
+        ) {
+            self.drag_state = None;
+        }
         self.preview_drag_pos = None;
         self.preview_autoscroll_at = None;
         self.preview_copy_text = None;
