@@ -352,7 +352,13 @@ pub mod service {
         fn load_restarts_an_active_job_when_the_definition_changes() {
             let runner = TestRunner {
                 calls: RefCell::new(Vec::new()),
-                script: Box::new(|_, _| Ok(CommandOutput { success: true, stdout: "".into(), stderr: "".into() })),
+                script: Box::new(|_, _| {
+                    Ok(CommandOutput {
+                        success: true,
+                        stdout: "".into(),
+                        stderr: "".into(),
+                    })
+                }),
             };
             let backend = LinuxBackend::with_runner(runner);
             backend
