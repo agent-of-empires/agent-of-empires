@@ -97,8 +97,8 @@ struct CliChild(std::process::Child);
 impl Drop for CliChild {
     fn drop(&mut self) {
         if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            _ = self.0.kill();
+            _ = self.0.wait();
         }
     }
 }
@@ -114,8 +114,10 @@ impl HeldStorageUpdate {
         let (held, ready) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             storage.update(|_, _| {
-                let _ = held.send(());
-                let _ = released.recv();
+                held.send(())
+                    .expect("notify the test that the storage lock is held");
+                // Dropping the release sender is the normal signal.
+                _ = released.recv();
                 Ok(())
             })
         });
@@ -245,8 +247,8 @@ fn test_cross_process_lock_released_on_child_kill() -> Result<()> {
     struct ChildGuard(Pid);
     impl Drop for ChildGuard {
         fn drop(&mut self) {
-            let _ = signal::kill(self.0, Signal::SIGKILL);
-            let _ = waitpid(self.0, None);
+            _ = signal::kill(self.0, Signal::SIGKILL);
+            _ = waitpid(self.0, None);
         }
     }
     let _g = ChildGuard(child);
@@ -262,7 +264,6 @@ fn test_cross_process_lock_released_on_child_kill() -> Result<()> {
         if FileExt::try_lock_exclusive(&probe).is_err() {
             break;
         }
-        let _ = FileExt::unlock(&probe);
         drop(probe);
         if std::time::Instant::now() > deadline {
             anyhow::bail!("child did not acquire flock within deadline");

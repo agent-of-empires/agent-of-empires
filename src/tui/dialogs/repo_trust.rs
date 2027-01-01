@@ -51,7 +51,10 @@ pub enum RepoTrustAction {
 }
 
 impl RepoTrustDialog {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The consent dialog needs both hook outcomes and the exact hook and MCP fingerprints under review."
+    )]
     pub fn new(
         merged_hooks: HooksConfig,
         repo_hooks: HooksConfig,

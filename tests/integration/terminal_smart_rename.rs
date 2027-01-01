@@ -27,7 +27,7 @@ struct TmuxCleanup(Vec<String>);
 impl Drop for TmuxCleanup {
     fn drop(&mut self) {
         for name in &self.0 {
-            let _ = Command::new("tmux")
+            _ = Command::new("tmux")
                 .arg("-S")
                 .arg(tmux_socket())
                 .args(["kill-session", "-t", name])

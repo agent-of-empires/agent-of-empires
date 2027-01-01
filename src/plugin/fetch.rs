@@ -250,7 +250,7 @@ impl Drop for FetchedPlugin {
                     drop(runtime.spawn_blocking(move || cleanup_staging(staging, operation)));
                 }
                 Err(_) => {
-                    let _ = cleanup_staging(staging, operation);
+                    _ = cleanup_staging(staging, operation);
                 }
             }
         }
@@ -1528,7 +1528,7 @@ pub(super) fn sha256_label(digest: &[u8]) -> String {
     let mut out = String::with_capacity(7 + digest.len() * 2);
     out.push_str("sha256:");
     for byte in digest {
-        let _ = write!(out, "{byte:02x}");
+        write!(out, "{byte:02x}").expect("writing hex to a String cannot fail");
     }
     out
 }
@@ -2613,8 +2613,12 @@ mod tests {
                 let pause = pause_download.lock().unwrap().take();
                 async move {
                     if let Some((entered, release)) = pause {
-                        let _ = entered.send(());
-                        let _ = release.await;
+                        entered
+                            .send(())
+                            .expect("test must observe the paused download");
+                        release
+                            .await
+                            .expect("test must release the paused download");
                     }
                     download.lock().unwrap().clone()
                 }
@@ -3098,14 +3102,14 @@ pub mod test_gate {
 
         pub fn release(&mut self) {
             if let Some(release) = self.release.take() {
-                let _ = release.send(false);
+                _ = release.send(false);
             }
         }
 
         #[cfg(unix)]
         pub fn panic_on_release(&mut self) {
             if let Some(release) = self.release.take() {
-                let _ = release.send(true);
+                release.send(true).expect("test gate must still be waiting");
             }
         }
     }
@@ -3149,7 +3153,10 @@ pub mod test_gate {
                 .map(|index| hooks.remove(index))
         };
         if let Some(hook) = hook {
-            let _ = hook.entered.send(path.to_owned());
+            if hook.entered.send(path.to_owned()).is_err() {
+                // The gate was dropped; there is no test left to wait for.
+                return;
+            }
             if hook
                 .release
                 .recv_timeout(std::time::Duration::from_secs(30))

@@ -781,6 +781,22 @@ impl SessionStore for NativeSessionStore {
         }
     }
 
+    fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+        self.check_source()?;
+        match self.storage.try_load_complete_with_groups() {
+            Ok(Some((rows, _))) => {
+                self.validate_launch_identity(&rows)?;
+                Ok(Some(rows))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                let publication = self.state.publication.blocking_write();
+                mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
+                Err(error.context(NativeStoreUnavailable))
+            }
+        }
+    }
+
     fn check_available(&self) -> Result<()> {
         if self.launch_identity.is_some() {
             self.load().map(|_| ())
@@ -1339,7 +1355,7 @@ mod tests {
                     assert_eq!(committed.acp_load_session_capable, None);
                     assert_eq!(state.instances.read().await.iter().find(|row| row.id == id).unwrap().acp_load_session_capable, Some(capable));
                     listener.abort();
-                    let _ = listener.await;
+                    _ = listener.await;
                     managed.stop_and_forget().await;
                 }
             })
@@ -1422,7 +1438,7 @@ mod tests {
                     assert_eq!(stopped.status, Status::Stopped);
                     let stopped_generation = stopped.lifecycle_generation;
                     listener.abort();
-                    let _ = listener.await;
+                    _ = listener.await;
                     let error = tokio::task::spawn_blocking(move || {
                         let native = NativeSessionStore::open(state, "test", Some(id)).unwrap();
                         row.commit_created_launch(&native, generation, Status::Idle)

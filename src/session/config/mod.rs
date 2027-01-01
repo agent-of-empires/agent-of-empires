@@ -4901,7 +4901,7 @@ impl Config {
             return Vec::new();
         };
         let mut ignored = Vec::new();
-        let _ = serde_ignored::deserialize::<_, _, Config>(toml::Value::Table(table), |path| {
+        _ = serde_ignored::deserialize::<_, _, Config>(toml::Value::Table(table), |path| {
             ignored.push(path.to_string());
         });
         ignored
@@ -5212,7 +5212,9 @@ const BOOTSTRAP_PROFILE: &str = "main";
 /// `profiles/` has no entries, this creates `main`. It is idempotent: calling
 /// it when `main` already exists just returns the name.
 fn ensure_bootstrap_profile() -> String {
-    let _ = super::get_profile_dir(BOOTSTRAP_PROFILE);
+    if let Err(error) = super::get_profile_dir(BOOTSTRAP_PROFILE) {
+        tracing::warn!(target: "session.profile", profile = BOOTSTRAP_PROFILE, %error, "could not bootstrap the default profile");
+    }
     BOOTSTRAP_PROFILE.to_string()
 }
 

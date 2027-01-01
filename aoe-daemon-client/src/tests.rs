@@ -22,28 +22,26 @@ fn reply(
     response.body(Full::new(body.into())).unwrap()
 }
 
-fn serve_stream<S, H, F>(stream: S, handler: H) -> JoinHandle<()>
+async fn serve_stream<S, H, F>(stream: S, handler: H)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: FnOnce(Request<Incoming>) -> F + Send + 'static,
     F: Future<Output = TestResponse> + Send + 'static,
 {
     let handler = std::sync::Mutex::new(Some(handler));
-    tokio::spawn(async move {
-        let service = hyper::service::service_fn(move |request| {
-            let handler = handler
-                .lock()
-                .unwrap()
-                .take()
-                .expect("one request per fixture connection");
-            async move { Ok::<_, Infallible>(handler(request).await) }
-        });
-        hyper::server::conn::http1::Builder::new()
-            .keep_alive(false)
-            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-            .await
-            .unwrap();
-    })
+    let service = hyper::service::service_fn(move |request| {
+        let handler = handler
+            .lock()
+            .unwrap()
+            .take()
+            .expect("one request per fixture connection");
+        async move { Ok::<_, Infallible>(handler(request).await) }
+    });
+    hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
+        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+        .await
+        .unwrap();
 }
 
 async fn serve_tcp<H, F>(handler: H) -> (String, JoinHandle<()>)
@@ -55,7 +53,7 @@ where
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        serve_stream(stream, handler).await.unwrap();
+        serve_stream(stream, handler).await;
     });
     (base, server)
 }
@@ -87,7 +85,7 @@ where
     let listener = tokio::net::UnixListener::bind(path).unwrap();
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        serve_stream(stream, handler).await.unwrap();
+        serve_stream(stream, handler).await;
     })
 }
 
@@ -112,14 +110,15 @@ async fn serve_mutation_once(
             "unexpected request path: {path}"
         );
         incoming.collect().await.unwrap();
-        let _ = tx.send(CapturedRequest {
+        tx.send(CapturedRequest {
             method: parts.method.to_string(),
             path: path.to_string(),
             epoch: parts
                 .headers
                 .get(RUNTIME_EPOCH_HEADER)
                 .map(|value| value.to_str().unwrap().to_owned()),
-        });
+        })
+        .expect("request capture receiver must remain live");
         reply(status, headers, body)
     })
     .await
@@ -310,8 +309,7 @@ async fn group_move_does_not_repeat_a_refusal_or_an_unconfirmed_write() {
                         reply(status, [], "")
                     }
                 })
-                .await
-                .unwrap();
+                .await;
             }
         });
         let result = DaemonClient::new(&base, None)
@@ -991,7 +989,9 @@ async fn cli_creation_hook_details_stay_available_only_to_the_unix_owner() {
         ));
         assert_eq!(error.to_string().contains("LOCAL_HOOK_SENTINEL"), unix);
         server.abort();
-        let _ = server.await;
+        if let Err(error) = server.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
     }
 }
 
@@ -1023,7 +1023,9 @@ async fn empty_trash_waits_for_a_slow_batch_within_its_own_deadline() {
                 "{result:?}"
             );
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "{error}");
+            }
         } else {
             assert_eq!(result.unwrap().cursor.revision, 3);
             server.await.unwrap();
@@ -1044,12 +1046,20 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
         (false, false, "omp_transcript_binding_required"),
         (false, true, "omp_transcript_binding_required"),
         (true, false, "omp_transcript_binding_required"),
+        (false, true, "previous_probe_failed"),
+        (false, true, "previous_probe_failed_in_sandbox_transcript"),
+        (true, false, "automatic_resume_disabled"),
         (false, false, "secret-token"),
     ] {
         let expected = match cause {
             "wrapper_contract_required" => ManagedResumeCause::WrapperContractRequired,
             "pi_transcript_binding_required" => ManagedResumeCause::PiTranscriptBindingRequired,
             "omp_transcript_binding_required" => ManagedResumeCause::OmpTranscriptBindingRequired,
+            "previous_probe_failed" => ManagedResumeCause::PreviousProbeFailed,
+            "previous_probe_failed_in_sandbox_transcript" => {
+                ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
+            }
+            "automatic_resume_disabled" => ManagedResumeCause::AutomaticResumeDisabled,
             _ => ManagedResumeCause::ExecutionContextUnattested,
         };
         let handler = move |req: Request<Incoming>| async move {
@@ -1100,6 +1110,14 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
             assert_eq!(message, expected.message());
             assert!(!format!("{error:?}").contains("secret"));
             assert!(!message.contains("secret"), "{message}");
+            if expected == ManagedResumeCause::PreviousProbeFailedInSandboxTranscript {
+                assert!(
+                    message.contains("set-session-id <session> \"\""),
+                    "{message}"
+                );
+                assert!(!message.contains("<native-id>"), "{message}");
+                assert!(!message.contains("--store"), "{message}");
+            }
             if expected == ManagedResumeCause::WrapperContractRequired {
                 assert!(message.contains("session.agent_execution_as"), "{message}");
                 assert!(message.contains("session.agent_config_dir"), "{message}");

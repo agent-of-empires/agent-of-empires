@@ -980,7 +980,8 @@ pub(crate) fn terminate_and_reap_process_group(
         std::thread::sleep(WAIT_POLL_INTERVAL.min(grace_deadline - now));
     }
     platform::kill_process_group(child);
-    let _ = child.kill();
+    // The group signal may already have stopped the child; try_wait verifies the reap below.
+    _ = child.kill();
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut poll = Duration::from_millis(1);
     loop {
@@ -1153,8 +1154,11 @@ fn wait_with_timeout_inner_with_clock(
             if kill_process_group {
                 platform::kill_process_group(child);
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            match child.kill() {
+                Ok(()) => _ = child.wait()?,
+                Err(error) if child.try_wait()?.is_none() => return Err(error),
+                Err(_) => {}
+            }
             return Ok(None);
         }
         let wake_at = if kill_process_group && !termination_requested {
@@ -1944,8 +1948,8 @@ mod captured_process_tests {
 
     impl Drop for ChildGuard {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            _ = self.0.kill();
+            _ = self.0.wait();
         }
     }
 
@@ -2092,7 +2096,7 @@ impl Drop for DescendantKillGuard<'_> {
             }
             let deadline = Instant::now() + Duration::from_secs(2);
             for descendant in self.descendants {
-                let _ = descendant.handle.signal_owned(libc::SIGKILL, deadline);
+                _ = descendant.handle.signal_owned(libc::SIGKILL, deadline);
             }
         }
     }
@@ -2123,7 +2127,7 @@ impl<'a> HandleReservation<'a> {
     fn take(pool: &'a std::sync::atomic::AtomicUsize, wanted: usize, budget: usize) -> Self {
         use std::sync::atomic::Ordering::SeqCst;
         let mut granted = 0;
-        let _ = pool.try_update(SeqCst, SeqCst, |held| {
+        _ = pool.try_update(SeqCst, SeqCst, |held| {
             granted = wanted.min(budget.saturating_sub(held));
             Some(held + granted)
         });
@@ -2635,7 +2639,8 @@ impl RunnerProcessGuard {
                 if signal == libc::SIGTERM && covered {
                     continue;
                 }
-                let _ = descendant.handle.signal_owned(signal, deadline);
+                // Exit checks below still verify the descendant after any failed signal.
+                _ = descendant.handle.signal_owned(signal, deadline);
             }
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3480,7 +3485,7 @@ fn kill_with_fallback(root: u32) {
             continue;
         };
         tracing::debug!(target: "process.signal", pid = p, signal = "SIGTERM", "sending signal");
-        let _ = kill(target, Signal::SIGTERM);
+        _ = kill(target, Signal::SIGTERM);
     }
 
     std::thread::sleep(Duration::from_millis(100));
@@ -3518,7 +3523,7 @@ fn kill_with_fallback(root: u32) {
                 );
             }
             tracing::info!(target: "process.signal", pid = p, signal = "SIGKILL", "sending signal");
-            let _ = kill(target, Signal::SIGKILL);
+            _ = kill(target, Signal::SIGKILL);
         }
         walked.extend(found);
     }
@@ -3720,7 +3725,7 @@ mod tests {
             fn drop(&mut self) {
                 if let Some(handle) = &self.0 {
                     if matches!(handle.physically_exited(), Ok(false)) {
-                        let _ = handle
+                        _ = handle
                             .signal_owned(libc::SIGKILL, Instant::now() + Duration::from_secs(2));
                     }
                 }
@@ -3729,8 +3734,8 @@ mod tests {
         struct Reap(std::process::Child);
         impl Drop for Reap {
             fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                _ = self.0.kill();
+                _ = self.0.wait();
             }
         }
         let mut runner = Reap(
@@ -3937,8 +3942,8 @@ mod tests {
             guard.stop.lock().as_ref().unwrap().descendants[0].term_sent,
             "delivered direct SIGTERM must record term_sent on the descendant"
         );
-        let _ = runner.kill();
-        let _ = runner.wait();
+        _ = runner.kill();
+        _ = runner.wait();
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4045,8 +4050,8 @@ mod tests {
         assert!(captured.contains(&pids["b"]), "{captured:?}");
         assert!(!captured.contains(&pids["a"]), "{captured:?}");
         assert!(!captured.contains(&pids["gc"]), "{captured:?}");
-        let _ = runner.kill();
-        let _ = runner.wait();
+        _ = runner.kill();
+        _ = runner.wait().expect("reap test child");
     }
 
     #[test]
@@ -4191,7 +4196,7 @@ mod tests {
                 drop(self.input.take());
                 if let Some(mut group) = self.group.take() {
                     if group.settle(Duration::ZERO).is_ok() {
-                        let _ = group.reap();
+                        _ = group.reap();
                     } else {
                         std::mem::forget(group);
                     }
@@ -4353,8 +4358,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
+        _ = child.kill();
+        _ = child.wait().expect("reap test child");
 
         assert!(
             flags[0],
@@ -4384,8 +4389,8 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let _ = child.kill();
-        let _ = child.wait();
+        _ = child.kill();
+        _ = child.wait().expect("reap test child");
         assert_eq!(read, Some((std::process::id(), "sleep".to_string())));
     }
 
@@ -4428,8 +4433,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
+        _ = child.kill();
+        _ = child.wait().expect("reap test child");
 
         assert!(found, "AOE_INSTANCE_ID in the environment must be matched");
         assert!(
@@ -4487,11 +4492,11 @@ mod tests {
                 // SAFETY: sigaction is async-signal-safe and safe to call
                 // from a normal (non-signal-handler) context, which is all
                 // a `Drop` impl running on the test thread is.
-                let _ = unsafe { sigaction(Signal::SIGINT, prev) };
+                _ = unsafe { sigaction(Signal::SIGINT, prev) };
             }
             if let Some(prev) = &self.prev_sigquit {
                 // SAFETY: see above.
-                let _ = unsafe { sigaction(Signal::SIGQUIT, prev) };
+                _ = unsafe { sigaction(Signal::SIGQUIT, prev) };
             }
         }
     }
@@ -4604,9 +4609,8 @@ mod tests {
         struct Spawned(Child);
         impl Drop for Spawned {
             fn drop(&mut self) {
-                let _ =
-                    nix::sys::signal::killpg(Pid::from_raw(self.0.id() as i32), Signal::SIGKILL);
-                let _ = self.0.wait();
+                _ = nix::sys::signal::killpg(Pid::from_raw(self.0.id() as i32), Signal::SIGKILL);
+                _ = self.0.wait();
             }
         }
 
@@ -4870,10 +4874,10 @@ mod tests {
                     platform::kill_process_group(&self.child);
                 }
                 if let Some(descendant) = &self.descendant {
-                    let _ = descendant.signal(libc::SIGKILL);
+                    _ = descendant.signal(libc::SIGKILL);
                 }
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                _ = self.child.kill();
+                _ = self.child.wait();
             }
         }
 
@@ -5032,7 +5036,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         if running {
-            let _ = nix::sys::signal::kill(
+            _ = nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(pid),
                 nix::sys::signal::Signal::SIGKILL,
             );

@@ -1,5 +1,5 @@
 {
-  "current_version": 93,
+  "current_version": 94,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -1560,6 +1560,7 @@
         "launch_required": "boolean",
         "launch_started": "boolean",
         "outcome": "string",
+        "preserve_native_history": "boolean",
         "profile": "string",
         "profile_identity": [
           "number"

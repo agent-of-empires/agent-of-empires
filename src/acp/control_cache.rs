@@ -228,11 +228,31 @@ impl ControlStateCache {
         session_id: &str,
         frontier: u64,
     ) -> Result<OriginalDecisions> {
+        self.read_original_decisions(session_id, frontier, true)
+            .await
+    }
+
+    pub async fn try_original_decisions(
+        &self,
+        session_id: &str,
+        frontier: u64,
+    ) -> Result<OriginalDecisions> {
+        self.read_original_decisions(session_id, frontier, false)
+            .await
+    }
+
+    async fn read_original_decisions(
+        &self,
+        session_id: &str,
+        frontier: u64,
+        wait: bool,
+    ) -> Result<OriginalDecisions> {
         let mut decisions = self
             .project_original_requests(
                 session_id,
                 frontier,
                 None,
+                wait,
                 |event, decisions: &mut OriginalDecisions| match event {
                     Event::ApprovalRequested { approval } => {
                         decisions.nonces.push(approval.nonce.clone());
@@ -256,8 +276,10 @@ impl ControlStateCache {
         frontier: u64,
         event: &Arc<Event>,
     ) -> Result<bool> {
-        self.project_original_requests(session_id, frontier, Some(event), |_, live| *live = true)
-            .await
+        self.project_original_requests(session_id, frontier, Some(event), true, |_, live| {
+            *live = true
+        })
+        .await
     }
 
     async fn project_original_requests<T: Default + Send + 'static>(
@@ -265,14 +287,20 @@ impl ControlStateCache {
         session_id: &str,
         frontier: u64,
         event: Option<&Arc<Event>>,
+        wait: bool,
         project: impl Fn(&Event, &mut T) + Send + 'static,
     ) -> Result<T> {
+        use crate::process::worker_registry::RegistryBusy;
         let Some(responders) = self.original_responders(session_id) else {
             return Ok(T::default());
         };
         let slot = self.slot(session_id);
         let publications: Vec<_> = {
-            let responders = responders.lock().await;
+            let responders = if wait {
+                responders.lock().await
+            } else {
+                responders.try_lock().map_err(|_| RegistryBusy)?
+            };
             responders
                 .values()
                 .filter(|responder| responder.is_live())
@@ -294,11 +322,17 @@ impl ControlStateCache {
             let mut output = T::default();
             for publication in publications {
                 let _guard = loop {
-                    match publication.publication_guard() {
+                    let guard = if wait {
+                        publication.publication_guard()
+                    } else {
+                        publication.try_publication_guard()
+                    };
+                    match guard {
                         Ok(guard) => break Some(guard),
-                        Err(error)
-                            if error.is::<crate::process::worker_registry::RegistryBusy>() =>
-                        {
+                        Err(error) if error.is::<RegistryBusy>() => {
+                            if !wait {
+                                return Err(error);
+                            }
                             drop(crate::process::worker_registry::acquire_registry_lock(
                                 &session_id,
                             )?);
@@ -314,7 +348,11 @@ impl ControlStateCache {
                     Event::ElicitationRequested { elicitation } => &elicitation.nonce,
                     _ => continue,
                 };
-                let map = responders.blocking_lock();
+                let map = if wait {
+                    responders.blocking_lock()
+                } else {
+                    responders.try_lock().map_err(|_| RegistryBusy)?
+                };
                 let still_bound = {
                     let bound = lock_slot(&slot);
                     !slot.retired.load(std::sync::atomic::Ordering::Acquire)
@@ -681,7 +719,7 @@ impl ControlStateCache {
         std::thread::spawn(move || {
             gate.write(|| {
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv();
+                _ = release_rx.recv();
             });
         });
         held_rx
@@ -1252,7 +1290,7 @@ fn fold_pages(
                 }
                 _ => {}
             }
-            let _ = state.apply_scoped_event(seq, &stored.event, &stored.metadata);
+            _ = state.apply_scoped_event(seq, &stored.event, &stored.metadata);
             last_seq = seq;
             replayed += 1;
         }
@@ -1624,7 +1662,7 @@ mod tests {
             let log = store.replay_from("s-1", 0).unwrap();
             let log_rows = log.len() as u64;
             for stored in log {
-                let _ = retained.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
+                _ = retained.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
             }
             assert_ne!(retained.sidebar_status(), Status::Waiting, "cap {cap}");
 
@@ -1636,7 +1674,7 @@ mod tests {
                 "cap {cap}: resumed from"
             );
             for stored in tail {
-                let _ = projected.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
+                _ = projected.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
             }
             assert_eq!(
                 comparable(&projected),
@@ -1837,7 +1875,7 @@ mod tests {
         let (ControlFold { state, .. }, _) = hydrate(&store, "s-1", claude(), None, None, &gate);
         let mut full = seed();
         for (seq, event) in (1..).zip(new_log) {
-            let _ = full.apply_scoped_event(seq, &event, &current());
+            _ = full.apply_scoped_event(seq, &event, &current());
         }
         assert_eq!(comparable(&state), comparable(&full));
 
@@ -1934,7 +1972,7 @@ mod tests {
         assert!(state.steering && state.turn_active);
         let mut full = seed();
         for stored in store.replay_from("s-1", 0).unwrap() {
-            let _ = full.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
+            _ = full.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
         }
         assert_eq!(comparable(&state), comparable(&full));
 
@@ -2049,7 +2087,7 @@ mod tests {
 
         let mut full = seed();
         for stored in store.replay_from("s-1", 0).unwrap() {
-            let _ = full.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
+            _ = full.apply_scoped_event(stored.seq, &stored.event, &stored.metadata);
         }
         for (name, fold) in [("seed", seeded), ("hydrate", hydrated)] {
             assert_eq!(fold.last_seq, head, "{name}");

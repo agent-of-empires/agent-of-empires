@@ -486,7 +486,9 @@ async fn notify_ready(_status: &str) {}
 
 #[cfg(unix)]
 async fn notify_stopping() {
-    let _ = crate::process::systemd::notify::send(b"STOPPING=1\n").await;
+    if let Err(e) = crate::process::systemd::notify::send(b"STOPPING=1\n").await {
+        tracing::warn!(target: "serve.lifecycle", "sd_notify STOPPING failed: {e}");
+    }
 }
 
 #[cfg(not(unix))]
@@ -1321,7 +1323,7 @@ pub(crate) async fn start_server(
         {
             let state = state.clone();
             async move {
-                let _ = boot_seed.await;
+                _ = boot_seed.await;
                 super::acp_ws::warm_connect_seeds(state).await;
             }
         },
@@ -1622,7 +1624,7 @@ pub(crate) async fn start_server(
                 &update_check_shutdown,
             )
             .await;
-            let _ = auto_update_complete_tx.send(());
+            _ = auto_update_complete_tx.send(());
             if announce_plugin_updates {
                 refresh_plugin_updates_loop(&update_check_shutdown).await;
             }
@@ -1760,7 +1762,7 @@ pub(crate) async fn start_server(
     state.runtime.work.drain().await;
     // Removes the plugin socket; its directory stays mounted in sandboxes.
     if let Some(plugin_socket) = plugin_socket {
-        let _ = plugin_socket.await;
+        _ = plugin_socket.await;
     }
 
     // ACP runners outlive the daemon; detach only their control sockets.
@@ -2108,7 +2110,7 @@ mod tests {
         struct Guard(Option<tokio::sync::oneshot::Sender<()>>);
         impl Drop for Guard {
             fn drop(&mut self) {
-                let _ = self.0.take().unwrap().send(());
+                _ = self.0.take().unwrap().send(());
             }
         }
         let (dropped_tx, dropped) = tokio::sync::oneshot::channel();
@@ -2945,7 +2947,7 @@ mod tests {
             GRACE,
             async { tokio::time::advance(GRACE * 2).await },
             move || {
-                let _ = forced_tx.send(());
+                _ = forced_tx.send(());
             },
         )
         .await;

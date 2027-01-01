@@ -148,9 +148,8 @@ async fn execute_unix(
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
                 .await
                 .map_err(|error| unix_transport_error("handshake", error))?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
+        // The driver must outlive the response headers; request and body errors reach their callers.
+        drop(tokio::spawn(connection));
         let mut request: hyper::Request<reqwest::Body> =
             request.try_into().map_err(request_error)?;
         if !request.headers().contains_key(HOST) {
