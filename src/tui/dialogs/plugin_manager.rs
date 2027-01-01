@@ -17,10 +17,12 @@ use tokio::sync::oneshot;
 use super::{centered_rect, DialogResult};
 use crate::plugin::changelog::{ChangelogEntry, UpdateChangelog};
 use crate::plugin::discover::{DiscoveryBadge, DiscoveryResult};
+use crate::plugin::featured::{FeaturedIndex, Withdrawn};
 use crate::plugin::install::{
     capability_note, InstallConsent, LiveRestart, LiveToggle, ReapproveConsent, UpdateConsent,
     UpdatePreview,
 };
+use crate::plugin::lockfile::Lockfile;
 use crate::plugin::update_check::UpdateStatus;
 use crate::tui::components::hint_buttons::ListMouse;
 use crate::tui::components::text::wrapped_line_count;
@@ -88,7 +90,7 @@ enum Mode {
 /// A network task polled by [`PluginManagerDialog::tick`], spawned so a dead
 /// remote cannot freeze the UI.
 enum Pending {
-    Updates(oneshot::Receiver<Vec<UpdateStatus>>),
+    Updates(oneshot::Receiver<anyhow::Result<Vec<UpdateStatus>>>),
     Discover(oneshot::Receiver<Result<Vec<DiscoveryResult>, String>>),
     Preview(oneshot::Receiver<Result<(crate::acp::client::HttpClient, UpdatePreview), String>>),
     Apply(tokio::sync::watch::Receiver<UpdateObservation>),
@@ -178,6 +180,8 @@ pub struct PluginManagerDialog {
     /// The shared view-model the web dashboard also renders from, built off
     /// the registry so the TUI re-derives no plugin fields.
     rows: Vec<crate::plugin::PluginView>,
+    /// The registry the rows show, so `tick` can follow a reload made elsewhere.
+    revision: u64,
     load_errors: Vec<String>,
     selected: usize,
     error: Option<String>,
@@ -194,6 +198,8 @@ pub struct PluginManagerDialog {
     loading: Option<&'static str>,
     /// Update statuses from the last `c` check, driving the per-row marker.
     updates: HashMap<String, UpdateStatus>,
+    /// The installed releases that `updates` is about.
+    checked: Lockfile,
     discover_rows: Vec<DiscoveryResult>,
     discover_selected: usize,
     discover_query: String,
@@ -459,6 +465,7 @@ impl PluginManagerDialog {
     pub fn new() -> Self {
         let mut dialog = Self {
             rows: Vec::new(),
+            revision: 0,
             load_errors: Vec::new(),
             selected: 0,
             error: None,
@@ -471,6 +478,7 @@ impl PluginManagerDialog {
             observation_finished: None,
             loading: None,
             updates: HashMap::new(),
+            checked: Lockfile::default(),
             discover_rows: Vec::new(),
             discover_selected: 0,
             discover_query: String::new(),
@@ -527,12 +535,55 @@ impl PluginManagerDialog {
     fn reload(&mut self) {
         // Only a config-mutating action reloads, so flag the mutation here.
         self.mutated = true;
-        let registry = crate::plugin::reload_registry();
-        self.rows = registry.all().iter().map(|p| p.view()).collect();
+        crate::plugin::reload_registry();
+        self.show_registry();
+    }
+
+    fn show_registry(&mut self) {
+        // Before the registry: a reload in between then only shows it twice.
+        self.revision = crate::plugin::registry_revision();
+        let registry = crate::plugin::registry();
+        self.rows = registry.listed();
         self.load_errors = registry.load_errors().to_vec();
         if self.selected >= self.rows.len() {
             self.selected = self.rows.len().saturating_sub(1);
         }
+        self.drop_stale_updates();
+    }
+
+    /// A result stands only for the installed release and the pins it was made with.
+    fn drop_stale_updates(&mut self) {
+        let installed = Lockfile::load().unwrap_or_default();
+        let featured = FeaturedIndex::load().unwrap_or_default();
+        let checked = &self.checked;
+        self.updates.retain(|id, update| {
+            installed.get(id) == checked.get(id)
+                && featured.revision(id) == update.featured_revision
+        });
+    }
+
+    /// Shows a registry that something else reloaded, such as a new featured list.
+    fn follow_registry(&mut self) -> bool {
+        if crate::plugin::registry_revision() == self.revision {
+            return false;
+        }
+        let selected = self.rows.get(self.selected).map(|row| row.id.clone());
+        let results = self.updates.len();
+        self.show_registry();
+        if self.updates.len() < results {
+            // The footer summarized a result that is gone.
+            self.info = None;
+        }
+        // The settings screen rebuilds its fields and puts its unsaved toggles back.
+        self.mutated = true;
+        if let Some(at) = self
+            .rows
+            .iter()
+            .position(|row| Some(&row.id) == selected.as_ref())
+        {
+            self.selected = at;
+        }
+        true
     }
 
     fn open_popup(&mut self, popup: Popup) {
@@ -817,6 +868,23 @@ impl PluginManagerDialog {
         let Some(row) = self.rows.get(self.selected) else {
             return;
         };
+        if row.withdrawn {
+            let next = match self.updates.get(&row.id) {
+                Some(u) if u.needs_update => "Press u to update it, or x to uninstall it.",
+                Some(u) if u.withdrawn == Some(Withdrawn::NoReplacement) => {
+                    "There is no replacement yet. Check again later, or press x to uninstall it."
+                }
+                Some(u) if u.withdrawn == Some(Withdrawn::Reinstall) => {
+                    "To replace it, press x to uninstall it, then d to install it again."
+                }
+                _ => "Press c to check for a replacement, or x to uninstall it.",
+            };
+            self.info = Some(format!(
+                "{} {} was withdrawn. {next}",
+                row.name, row.version
+            ));
+            return;
+        }
         let id = row.id.clone();
         let target = !row.enabled;
         let (tx, rx) = oneshot::channel();
@@ -885,7 +953,8 @@ impl PluginManagerDialog {
             return;
         };
         let registry = crate::plugin::registry();
-        let Some(plugin) = registry.get(&row.id) else {
+        let withdrawn = || registry.withdrawn().iter().find(|p| p.id() == row.id);
+        let Some(plugin) = registry.get(&row.id).or_else(withdrawn) else {
             return;
         };
         let m = &plugin.manifest;
@@ -986,6 +1055,9 @@ impl PluginManagerDialog {
         if self.pending.is_some() {
             return;
         }
+        // The last results stay if this check fails, and no longer match the old `checked`.
+        self.drop_stale_updates();
+        self.checked = Lockfile::load().unwrap_or_default();
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             _ = tx.send(crate::plugin::update_check::outdated().await);
@@ -1210,20 +1282,39 @@ impl PluginManagerDialog {
     pub fn tick(&mut self) -> bool {
         use oneshot::error::TryRecvError;
         let Some(pending) = &mut self.pending else {
-            return false;
+            return self.follow_registry();
         };
         match pending {
             Pending::Updates(rx) => match rx.try_recv() {
-                Ok(statuses) => {
-                    let outdated = statuses.iter().filter(|s| s.needs_update).count();
-                    let errors = statuses.iter().filter(|s| s.error.is_some()).count();
+                Ok(Err(e)) => {
+                    tracing::warn!(target: "plugin.host", "plugin update check failed: {e:#}");
+                    self.error = Some(e.to_string());
+                    self.pending = None;
+                    self.loading = None;
+                    true
+                }
+                Ok(Ok(statuses)) => {
                     // outdated() skips builtins, so an empty result means no
                     // external plugins; "all up to date" would read as if the
                     // builtin rows had been checked.
                     let empty = statuses.is_empty();
+                    let checked = statuses.len();
                     self.updates = statuses.into_iter().map(|s| (s.id.clone(), s)).collect();
+                    // The featured list may have changed while the check ran.
+                    self.drop_stale_updates();
+                    let dropped = self.updates.len() < checked;
+                    let shown = self.updates.values();
+                    let outdated = shown.clone().filter(|s| s.needs_update).count();
+                    let errors = shown.clone().filter(|s| s.error.is_some()).count();
+                    let stuck = shown
+                        .clone()
+                        .any(|s| s.withdrawn.is_some() && !s.needs_update);
                     self.info = Some(if empty {
                         "No external plugins installed.".to_string()
+                    } else if dropped && outdated == 0 && errors == 0 {
+                        "Plugins changed during the check. Press c to check again.".into()
+                    } else if stuck && outdated == 0 && errors == 0 {
+                        "No updates. Press space on a withdrawn plugin to see what to do.".into()
                     } else {
                         match (outdated, errors) {
                             (0, 0) => "All plugins up to date.".to_string(),
@@ -1846,7 +1937,9 @@ impl PluginManagerDialog {
 
     fn render_details(&self, f: &mut Frame, area: Rect, theme: &Theme, details: &Details) {
         let view = &details.view;
-        let state = if !view.enabled {
+        let state = if view.withdrawn {
+            "withdrawn"
+        } else if !view.enabled {
             "disabled"
         } else if view.needs_reapproval {
             "needs approval"
@@ -2188,7 +2281,9 @@ impl PluginManagerDialog {
             .rows
             .iter()
             .map(|row| {
-                let state = if !row.enabled {
+                let state = if row.withdrawn {
+                    ("withdrawn", theme.waiting)
+                } else if !row.enabled {
                     ("disabled", theme.dimmed)
                 } else if row.needs_reapproval {
                     // Waiting on re-approval, not failed.
@@ -2350,6 +2445,9 @@ impl PluginManagerDialog {
         } else {
             vec!["space toggle", "enter details"]
         };
+        if self.rows.get(self.selected).is_some_and(|r| r.withdrawn) {
+            hints.retain(|hint| *hint != "space toggle");
+        }
         // Update / approve / uninstall only apply to some rows.
         if let Some(row) = self.rows.get(self.selected) {
             if self.updates.get(&row.id).is_some_and(|u| u.needs_update) {
@@ -2463,6 +2561,113 @@ mod popup_scroll_tests {
 mod mouse_tests {
     use super::*;
     use crate::tui::dialogs::test_render::{draw, find};
+
+    /// A branch install reports commits, not its manifest version, and still keeps its result
+    /// until the installed release or the plugin's featured pins change.
+    #[test]
+    #[serial_test::serial]
+    fn a_registry_reload_keeps_the_update_result_of_an_unchanged_plugin() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        let index = home.path().join("featured.toml");
+        let list = |policy: &str| {
+            let entry = format!("[plugins.\"acme.widget\"]\nsource = \"gh:acme/widget\"\n{policy}");
+            std::fs::write(&index, entry).unwrap();
+        };
+        list("versions = { \"1.1.0\" = \"sha256:a\" }");
+        let _featured =
+            crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+        let mut locked: crate::plugin::lockfile::LockedPlugin = toml::from_str(
+            "source = \"gh:acme/widget@main\"\nresolved_commit = \"aaaaaaaaaaaa\"\nversion = \"1.0.0\"\nmanifest_hash = \"\"\ntrust = \"\"",
+        )
+        .unwrap();
+        let mut lock = Lockfile::default();
+        lock.upsert("acme.widget", locked.clone());
+        lock.save().unwrap();
+        let mut dialog = PluginManagerDialog::embedded();
+        dialog.checked = lock.clone();
+        let status = UpdateStatus {
+            id: "acme.widget".into(),
+            source: locked.source.clone(),
+            current: "aaaaaaaa".into(),
+            available: Some("bbbbbbbb".into()),
+            needs_update: true,
+            withdrawn: None,
+            featured_revision: FeaturedIndex::load().unwrap().revision("acme.widget"),
+            error: None,
+        };
+        dialog.updates.insert(status.id.clone(), status.clone());
+
+        crate::plugin::reload_registry();
+        assert!(dialog.tick());
+        assert!(dialog.updates.contains_key("acme.widget"));
+
+        list("versions = {}\nrevoked = [\"1.1.0\"]");
+        dialog.info = Some("1 plugin(s) have updates available.".into());
+        crate::plugin::reload_registry();
+        assert!(dialog.tick());
+        assert!(
+            dialog.updates.is_empty(),
+            "the offered release is withdrawn"
+        );
+        assert_eq!(dialog.info, None);
+
+        let (tx, rx) = oneshot::channel();
+        tx.send(Ok(vec![status.clone()])).ok();
+        dialog.pending = Some(Pending::Updates(rx));
+        assert!(dialog.tick());
+        assert!(
+            dialog.updates.is_empty(),
+            "a check that ran meanwhile is stale"
+        );
+        assert_eq!(
+            dialog.info.as_deref(),
+            Some("Plugins changed during the check. Press c to check again.")
+        );
+
+        let featured_revision = FeaturedIndex::load().unwrap().revision("acme.widget");
+        let status = UpdateStatus {
+            featured_revision,
+            ..status
+        };
+        dialog.updates.insert(status.id.clone(), status);
+        locked.resolved_commit = Some("bbbbbbbbbbbb".into());
+        lock.upsert("acme.widget", locked);
+        lock.save().unwrap();
+        crate::plugin::reload_registry();
+        assert!(dialog.tick());
+        assert!(dialog.updates.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_update_check_without_a_readable_config_keeps_the_last_result() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut dialog = PluginManagerDialog::embedded();
+        let status = UpdateStatus {
+            id: "acme.widget".into(),
+            source: "gh:acme/widget".into(),
+            current: "1.0.0".into(),
+            available: Some("1.1.0".into()),
+            needs_update: true,
+            withdrawn: None,
+            featured_revision: None,
+            error: None,
+        };
+        dialog.updates.insert(status.id.clone(), status);
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        std::fs::write(config, "not toml").unwrap();
+
+        dialog.start_update_check();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while dialog.pending.is_some() {
+            assert!(std::time::Instant::now() < deadline, "no result");
+            tokio::task::yield_now().await;
+            dialog.tick();
+        }
+        assert!(dialog.updates.contains_key("acme.widget"));
+        assert!(dialog.error.is_some() && dialog.info.is_none());
+    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -2716,7 +2921,7 @@ mod daemon_update_tests {
             },
         );
         let host = state.plugin_host.as_ref().unwrap();
-        host.reconcile(&crate::plugin::registry()).await;
+        host.reconcile().await;
         let socket = effects.path().join("daemon.sock");
         let submissions = Arc::new(AtomicUsize::new(0));
         let server = crate::server::test_support::serve_local_plugin_fixture(

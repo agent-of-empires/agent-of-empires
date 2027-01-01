@@ -1,0 +1,55 @@
+name: Featured index
+
+# Signs plugins/featured.toml and publishes it as the `featured-index` release's asset,
+# so a new or withdrawn pin reaches aoe builds already in use
+# (docs/development/releases.md).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - plugins/featured.toml
+      - src/plugin/featured_remote.rs
+      - .github/scripts/publish-featured-index.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One at a time, each from main's newest commit, so a late run cannot publish an
+# older list.
+concurrency:
+  group: featured-index
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish the signed list
+    if: github.repository == 'agent-of-empires/agent-of-empires' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Holds the signing key. Limited to main, with no reviewer, or a pin would wait.
+    environment: featured-index
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          # The commit count orders the lists.
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Create the release once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view featured-index --repo "$GITHUB_REPOSITORY" --json tagName ||
+            gh release create featured-index --repo "$GITHUB_REPOSITORY" --target main --prerelease \
+              --title "Featured plugin list" \
+              --notes "The signed list of pinned featured plugin releases that aoe fetches. Not an aoe release."
+      - name: Sign and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FEATURED_INDEX_KEY: ${{ secrets.FEATURED_INDEX_KEY }}
+        run: python3 .github/scripts/publish-featured-index.py --publish --repo "$GITHUB_REPOSITORY"

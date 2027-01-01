@@ -1,7 +1,8 @@
-//! Opt-in clean-only plugin auto-update sweep at Daemon startup.
+//! Opt-in clean-only plugin auto-update sweep.
 //!
 //! Gated on `updates.auto_update_plugins` (off by default). When on, `aoe serve`
-//! runs [`run_if_enabled`] at startup; it checks installed
+//! runs [`run_if_enabled`] at startup and after each new featured list, then hourly while a
+//! plugin fails; it checks installed
 //! external plugins for updates and applies only the ones that need no new
 //! consent. Anything that changes capabilities, build steps, or UI slots is
 //! skipped and left for a manual `aoe plugin update`, so a background sweep never
@@ -44,7 +45,7 @@ impl UpdateNotifier for super::host::PluginHost {
         plugin_id: String,
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
-            self.restart_worker(&plugin_id, &super::registry()).await;
+            self.restart_worker(&plugin_id).await;
         })
     }
 }
@@ -57,7 +58,7 @@ pub struct SweepSummary {
     pub errors: Vec<(String, String)>,
 }
 
-/// Check outdated external plugins and apply only the clean updates. Logs each
+/// Check the external plugins in `config` and apply only the clean updates. Logs each
 /// outcome. Safe to call regardless of the setting; callers gate on it via
 /// [`run_if_enabled`].
 ///
@@ -67,9 +68,9 @@ pub struct SweepSummary {
 /// instead of only logging a CLI instruction, unless the user already dismissed
 /// that exact version. Without one, a running daemon is asked to reload each
 /// applied update.
-pub async fn sweep(notifier: Option<&Arc<dyn UpdateNotifier>>) -> SweepSummary {
+pub async fn sweep(config: &Config, notifier: Option<&Arc<dyn UpdateNotifier>>) -> SweepSummary {
     let mut summary = SweepSummary::default();
-    for status in update_check::outdated().await {
+    for status in update_check::check_installed(config).await {
         if let Some(error) = &status.error {
             tracing::warn!(
                 target: "plugin.auto_update",
@@ -151,12 +152,13 @@ fn already_dismissed(id: &str, fingerprint: &str) -> bool {
         == Some(fingerprint)
 }
 
-/// Run a consent-preserving sweep when enabled. The caller owns its lifetime.
-pub async fn run_if_enabled(config: &Config, notifier: Option<Arc<dyn UpdateNotifier>>) {
+/// Run a consent-preserving sweep when enabled. The caller owns its lifetime. False when a
+/// plugin failed, so that a later sweep may succeed.
+pub async fn run_if_enabled(config: &Config, notifier: Option<Arc<dyn UpdateNotifier>>) -> bool {
     if !config.updates.auto_update_plugins {
-        return;
+        return true;
     }
-    let summary = sweep(notifier.as_ref()).await;
+    let summary = sweep(config, notifier.as_ref()).await;
     tracing::info!(
         target: "plugin.auto_update",
         applied = summary.applied.len(),
@@ -164,4 +166,5 @@ pub async fn run_if_enabled(config: &Config, notifier: Option<Arc<dyn UpdateNoti
         errors = summary.errors.len(),
         "plugin auto-update sweep complete",
     );
+    summary.errors.is_empty()
 }

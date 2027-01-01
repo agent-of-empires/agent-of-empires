@@ -603,9 +603,9 @@ update_check_mode = "notify"   # auto | notify | off
 
 - `auto`: install a new release silently in the background through the same tarball path as `aoe update`, picked up on the next launch. Only when the install location is writable; Homebrew installs fall through to `brew upgrade`.
 - `notify` (default): show the TUI banner and the CLI nag. `Ctrl+x` snoozes the banner until a newer release ships.
-- `off`: no check, banner, or dashboard poll. Use it on offline networks.
+- `off`: no check, banner, dashboard poll, or background download of the featured plugin list. Use it on offline networks.
 
-Checks hit GitHub at most once a day; the dashboard re-polls the cached status hourly while open.
+Checks for a new aoe hit GitHub at most once a day. A Daemon also downloads the [featured plugin list](../development/releases.md#featured-plugin-pins) from GitHub at start and every hour. The dashboard re-polls the cached status hourly while open.
 
 ## Serve
 

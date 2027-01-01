@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import {
   applyPluginUpdate,
@@ -16,6 +16,7 @@ import {
   type PluginUpdateConsent,
   type PluginView,
 } from "../../lib/api";
+import { usePluginUiGeneration, usePluginUiRegistryRevision } from "../../lib/pluginUiContext";
 import { reportInfo } from "../../lib/toastBus";
 import { loadUpdateCheck, saveUpdateCheck, startUpdateCheck } from "./installedPlugins";
 
@@ -34,39 +35,49 @@ interface UpdateReview {
   fingerprint: string;
 }
 
-/** The installed plugins; `data` is null until they load. Read once at mount, and again each time `shown` turns true. */
-export function usePluginList(shown = true) {
+/** Pass `auto = false` when the owner refreshes the list together with the settings schema. */
+export function usePluginList(auto = true) {
   const [data, setData] = useState<PluginListResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const asked = useRef(false);
+  const registryRevision = usePluginUiRegistryRevision();
+  const generation = usePluginUiGeneration();
   // Moved on by each read and each write, so an answer older than either is dropped.
   const latest = useRef(0);
 
   const reload = useCallback(async () => {
     const read = ++latest.current;
     const next = await fetchPlugins();
-    if (read !== latest.current) return next;
-    if (next) setData(next);
+    if (read !== latest.current) return null;
+    if (next) {
+      latest.current += 1;
+      setData(next);
+    }
     setError(next ? null : "Failed to load plugins.");
     return next;
   }, []);
 
-  useEffect(() => {
-    if (asked.current && !shown) return;
-    // Deferred so the effect body does not set state synchronously.
-    const timer = setTimeout(() => {
-      asked.current = true;
-      void reload();
-    }, 0);
-    return () => clearTimeout(timer);
-  }, [reload, shown]);
-
-  const commit = useCallback((next: PluginListResponse) => {
+  const retireRead = useCallback(() => {
     latest.current += 1;
-    setData(next);
   }, []);
 
-  return { data, setData: commit, error, setError, reload };
+  useLayoutEffect(() => {
+    if (!auto) return;
+    const timer = setTimeout(() => void reload(), 0);
+    return () => {
+      clearTimeout(timer);
+      retireRead();
+    };
+  }, [auto, generation, registryRevision, reload, retireRead]);
+
+  const readTicket = useCallback(() => latest.current, []);
+  const commit = useCallback((next: PluginListResponse, expected = latest.current) => {
+    if (expected !== latest.current) return false;
+    latest.current += 1;
+    setData(next);
+    return true;
+  }, []);
+
+  return { data, setData: commit, error, setError, reload, retireRead, readTicket };
 }
 
 export type PluginList = ReturnType<typeof usePluginList>;
@@ -90,14 +101,16 @@ export function usePluginUpdates(setError: (e: string | null) => void, startJob:
       return next;
     });
 
-  /** `plugins` is the list the check ran against, so a later reinstall or update retires its result. */
-  const check = async (plugins: PluginView[]) => {
+  /** `plugins` is the list the check ran against, so a later reinstall or update retires its result.
+   *  `reloadList` reads it again before the result shows, since a check can withdraw a plugin. */
+  const check = async (plugins: PluginView[], reloadList: () => Promise<unknown>) => {
     const seq = startUpdateCheck();
     setChecking(true);
     setError(null);
     try {
       const res = await fetchPluginUpdates();
       if (res.kind === "ok") {
+        await reloadList();
         // A check started later, in this tab or another, has already saved its result; keep it.
         const stored = loadUpdateCheck();
         if (stored && (stored.seq ?? 0) > seq) {

@@ -1,13 +1,14 @@
 //! Update-availability checks for installed external plugins.
 
+use anyhow::{Context, Result};
 use serde::Serialize;
 
+use super::featured::{FeaturedIndex, Withdrawn};
 use super::fetch::FetchedPlugin;
-use super::install::{
-    FallbackVersionMismatch, FeaturedReleaseResolution, ReservedNamespaceRefusal,
-};
+use super::install::{FallbackVersionMismatch, ReservedNamespaceRefusal};
 use super::lockfile::{LockedPlugin, Lockfile};
 use super::source::PluginSource;
+use crate::session::Config;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateStatus {
@@ -16,22 +17,55 @@ pub struct UpdateStatus {
     pub current: String,
     pub available: Option<String>,
     pub needs_update: bool,
+    /// Set when the installed version was withdrawn, also when looking for its replacement failed.
+    pub withdrawn: Option<Withdrawn>,
+    /// [`FeaturedIndex::revision`] when the check started.
+    pub featured_revision: Option<String>,
     pub error: Option<String>,
 }
 
 struct Target {
     id: String,
     source: String,
+    dev: bool,
 }
 
-pub async fn outdated() -> Vec<UpdateStatus> {
-    let targets: Vec<Target> = super::registry()
-        .all()
+/// Downloads the featured list first, so only for a check that the user asked for.
+/// Fails without a readable config, which names the installed plugins.
+pub async fn outdated() -> Result<Vec<UpdateStatus>> {
+    let config = Config::load().context(
+        "Could not check for updates, because the AoE configuration could not be read. Your plugins did not change. Fix it, then check again.",
+    )?;
+    if config
+        .plugins
+        .values()
+        .any(|p| p.source.as_deref().is_some_and(|s| s.starts_with("gh:")))
+    {
+        super::featured_remote::refresh().await;
+    }
+    let statuses = check_installed(&config).await;
+    // Clients show this beside the registry, which may not have the new list yet.
+    let registry = super::registry();
+    if statuses
         .iter()
-        .filter_map(|p| {
+        .any(|s| s.withdrawn.is_some() && registry.get(&s.id).is_some())
+    {
+        super::featured_remote::reload().await;
+    }
+    Ok(statuses)
+}
+
+/// [`outdated`] against the featured list already on this host.
+pub(super) async fn check_installed(config: &Config) -> Vec<UpdateStatus> {
+    // Not from the registry, which leaves out a withdrawn plugin.
+    let targets: Vec<Target> = config
+        .plugins
+        .iter()
+        .filter_map(|(id, plugin)| {
             Some(Target {
-                id: p.id().to_string(),
-                source: p.source.clone()?,
+                id: id.clone(),
+                source: plugin.source.clone()?,
+                dev: plugin.dev,
             })
         })
         .collect();
@@ -39,7 +73,13 @@ pub async fn outdated() -> Vec<UpdateStatus> {
     let lock = Lockfile::load();
     let mut out = Vec::with_capacity(targets.len());
     for target in targets {
-        out.push(check_one(&target, lock.as_ref()).await);
+        let featured_revision = FeaturedIndex::load()
+            .ok()
+            .and_then(|index| index.revision(&target.id));
+        out.push(UpdateStatus {
+            featured_revision,
+            ..check_one(&target, lock.as_ref()).await
+        });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
@@ -60,6 +100,26 @@ async fn check_one(target: &Target, lock: Result<&Lockfile, &anyhow::Error>) -> 
         );
     };
 
+    let withdrawn = FeaturedIndex::load()
+        .ok()
+        .filter(|_| !target.dev)
+        .and_then(|index| index.withdrawn(&target.id, &locked.version, Some(&target.source)));
+    if matches!(
+        withdrawn,
+        Some(Withdrawn::Reinstall | Withdrawn::NoReplacement)
+    ) {
+        return UpdateStatus {
+            id: target.id.clone(),
+            source: target.source.clone(),
+            current: locked.version.clone(),
+            available: None,
+            needs_update: false,
+            withdrawn,
+            featured_revision: None,
+            error: None,
+        };
+    }
+
     let source = PluginSource::parse(&target.source);
     // A branch-tracked plugin reports commits on both sides; every other source
     // reports its manifest version.
@@ -73,7 +133,9 @@ async fn check_one(target: &Target, lock: Result<&Lockfile, &anyhow::Error>) -> 
         _ => locked.version.clone(),
     };
     let available = match source {
-        Ok(source @ PluginSource::Github { .. }) => github_available(target, &source, locked).await,
+        Ok(source @ PluginSource::Github { .. }) => {
+            github_available(target, &source, locked, withdrawn.is_some()).await
+        }
         Ok(PluginSource::Local(path)) => local_available(&path, locked).await,
         Err(e) => Err(format!("unparseable source {:?}: {e:#}", target.source)),
     };
@@ -84,9 +146,14 @@ async fn check_one(target: &Target, lock: Result<&Lockfile, &anyhow::Error>) -> 
             current,
             needs_update: available.is_some(),
             available,
+            withdrawn,
+            featured_revision: None,
             error: None,
         },
-        Err(msg) => failure(target, msg),
+        Err(msg) => UpdateStatus {
+            withdrawn,
+            ..failure(target, msg)
+        },
     }
 }
 
@@ -98,6 +165,8 @@ fn failure(target: &Target, msg: String) -> UpdateStatus {
         current: String::new(),
         available: None,
         needs_update: false,
+        withdrawn: None,
+        featured_revision: None,
         error: Some(crate::logging::redact(&msg)),
     }
 }
@@ -106,6 +175,7 @@ async fn github_available(
     target: &Target,
     source: &PluginSource,
     locked: &LockedPlugin,
+    withdrawn: bool,
 ) -> Result<Option<String>, String> {
     let PluginSource::Github {
         owner,
@@ -123,65 +193,53 @@ async fn github_available(
     };
     // The manifest version is authoritative, so a release tag only serves as
     // the ref to fetch; never decode it as a version.
-    let (target_ref, resolved_remote, expected_version) = match reference {
-        Some(reference) => (reference.clone(), None, None),
+    let (target_ref, chosen) = match reference {
+        Some(reference) => (reference.clone(), None),
         None => {
-            let Some(latest_tag) = super::fetch::latest_release_tag(owner, repo)
+            let installed = (!withdrawn).then_some(locked.version.as_str());
+            match super::fetch::preferred_release(owner, repo, installed, true, target.dev, None)
                 .await
-                .map_err(|e| format!("{e:#}"))?
-            else {
-                return Ok(None);
-            };
-            match super::install::resolve_featured_update_tag(
-                &target.id,
-                source,
-                &latest_tag,
-                Some(&locked.version),
-                false,
-                None,
-            )
-            .await
-            .map_err(|e| format!("{e:#}"))?
             {
-                FeaturedReleaseResolution::NoNewerPinned => return Ok(None),
-                FeaturedReleaseResolution::UseTag {
-                    tag,
-                    resolved_commit,
-                    expected_version,
-                    ..
-                } => (tag, resolved_commit, expected_version),
+                Ok(Some(release)) => release,
+                Ok(None) => return Ok(None),
+                Err(e)
+                    if e.is::<ReservedNamespaceRefusal>() || e.is::<FallbackVersionMismatch>() =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(format!("{e:#}")),
             }
         }
     };
-    let remote = match resolved_remote {
-        Some(remote) => remote,
+    let fetched = match chosen {
+        Some(fetched) => fetched,
         None => {
             let probe = target_ref.clone();
-            tokio::task::spawn_blocking(move || super::fetch::ls_remote(&url, Some(&probe)))
+            let remote =
+                tokio::task::spawn_blocking(move || super::fetch::ls_remote(&url, Some(&probe)))
+                    .await
+                    .map_err(|e| format!("ls-remote task failed: {e}"))?
+                    .map_err(|e| format!("{e:#}"))?;
+            if remote.eq_ignore_ascii_case(&current_commit) {
+                return Ok(None);
+            }
+            let candidate = PluginSource::Github {
+                owner: owner.clone(),
+                repo: repo.clone(),
+                reference: Some(target_ref),
+            };
+            // Staging is shared with installs, so a check holds the operation lease it
+            // stages under, as preview and update do.
+            let operation = super::install::begin_operation().map_err(|e| format!("{e:#}"))?;
+            super::fetch::fetch(&candidate, Some(operation))
                 .await
-                .map_err(|e| format!("ls-remote task failed: {e}"))?
                 .map_err(|e| format!("{e:#}"))?
         }
     };
-    if remote.eq_ignore_ascii_case(&current_commit) {
-        return Ok(None);
-    }
-
-    let candidate = PluginSource::Github {
-        owner: owner.clone(),
-        repo: repo.clone(),
-        reference: Some(target_ref),
-    };
-    // Staging is shared with installs, so a check holds the operation lease it
-    // stages under, as preview and update do.
-    let operation = super::install::begin_operation().map_err(|e| format!("{e:#}"))?;
-    let fetched = super::fetch::fetch(&candidate, Some(operation))
-        .await
-        .map_err(|e| format!("{e:#}"))?;
     // The ref may have moved since the probe, so report the commit the reviewed
     // candidate actually resolved to.
-    let reported_commit = fetched.resolved_commit.clone().unwrap_or(remote);
-    let version = candidate_version(target, &fetched, expected_version.as_deref());
+    let reported_commit = fetched.resolved_commit.clone().unwrap_or_default();
+    let version = candidate_version(target, &fetched);
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
     let Some(version) = version.map_err(|e| format!("{e:#}"))? else {
         return Ok(None);
@@ -189,12 +247,13 @@ async fn github_available(
     match reference {
         Some(_) => Ok((!reported_commit.eq_ignore_ascii_case(&current_commit))
             .then(|| short(&reported_commit))),
-        None => Ok(release_is_newer(
+        // A withdrawn version is replaced even by an older pin.
+        None => Ok((release_is_newer(
             &version,
             &locked.version,
             !reported_commit.eq_ignore_ascii_case(&current_commit),
-        )
-        .then_some(version)),
+        ) || withdrawn)
+            .then_some(version)),
     }
 }
 
@@ -209,24 +268,16 @@ fn release_is_newer(version: &str, locked_version: &str, commit_moved: bool) -> 
 
 /// The fetched candidate's version, or `None` when the update path would refuse
 /// it: an uninstallable candidate is not an update, and not a check error.
-fn candidate_version(
-    target: &Target,
-    fetched: &FetchedPlugin,
-    expected_version: Option<&str>,
-) -> anyhow::Result<Option<String>> {
+fn candidate_version(target: &Target, fetched: &FetchedPlugin) -> anyhow::Result<Option<String>> {
     anyhow::ensure!(
         fetched.manifest.id.as_str() == target.id,
         "source now resolves to plugin {:?}, not {}",
         fetched.manifest.id.as_str(),
         target.id
     );
-    match super::install::review_update_candidate(fetched, false, expected_version) {
+    match super::install::review_update_candidate(fetched, target.dev) {
         Ok(_) => Ok(Some(fetched.manifest.version.clone())),
-        Err(error)
-            if error.is::<ReservedNamespaceRefusal>() || error.is::<FallbackVersionMismatch>() =>
-        {
-            Ok(None)
-        }
+        Err(error) if error.is::<ReservedNamespaceRefusal>() => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -284,6 +335,7 @@ mod tests {
         let target = Target {
             id: "p".into(),
             source: "gh:o/r".into(),
+            dev: false,
         };
         let cause =
             anyhow::anyhow!("clone https://user:hunter2@example.com/o/r failed token=hunter2");

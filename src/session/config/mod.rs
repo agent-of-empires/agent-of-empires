@@ -3392,11 +3392,12 @@ pub struct UpdatesConfig {
     )]
     pub update_check_mode: UpdateCheckMode,
 
-    /// Auto-update installed external plugins when the Daemon (`aoe serve`) starts.
+    /// Auto-update installed external plugins when the Daemon (`aoe serve`) starts and
+    /// when it gets a new featured list.
     /// Off by default. The sweep applies only updates that need no new consent;
     /// any version that changes capabilities, build steps, or UI slots is left
     /// for a manual `aoe plugin update` so its new grant is reviewed.
-    // global_only: the startup sweep reads the global config
+    // global_only: the sweep reads the global config
     // (`Config::load_or_warn`), so a profile/repo override would be silently
     // ignored; show it but do not offer non-global scopes.
     #[serde(default)]
@@ -3404,7 +3405,7 @@ pub struct UpdatesConfig {
         label = "Update plugins automatically",
         widget = "toggle",
         global_only,
-        summary = "When the Daemon starts. Installs plugin updates that don't ask for anything new. Updates that need new permissions still wait for you."
+        summary = "When the Daemon starts, and when a featured plugin release is added or withdrawn. Installs plugin updates that don't ask for anything new. Updates that need new permissions still wait for you."
     )]
     pub auto_update_plugins: bool,
 }
@@ -4962,6 +4963,11 @@ pub fn load_config() -> Result<Option<Config>> {
 /// Closure errors do not undo edits. Validate before mutating when an edit
 /// must be all-or-nothing.
 pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
+    try_update_config(|config| Ok(f(config)))
+}
+
+/// Validates under the config locks and leaves the file untouched when the edit is refused.
+pub(crate) fn try_update_config<R>(f: impl FnOnce(&mut Config) -> Result<R>) -> Result<R> {
     let _mu = config_save_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -4973,7 +4979,7 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
         .plugins
         .get("aoe.web")
         .is_some_and(|plugin| !plugin.enabled);
-    let result = f(&mut config);
+    let result = f(&mut config)?;
     let web_is_disabled = config
         .plugins
         .get("aoe.web")

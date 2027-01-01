@@ -60,6 +60,13 @@ impl Lockfile {
         Ok(crate::session::get_app_dir()?.join("plugins.lock"))
     }
 
+    /// Every install, update and uninstall writes the file last, so this changes after each.
+    pub(super) fn modified() -> Option<std::time::SystemTime> {
+        std::fs::metadata(Self::path().ok()?)
+            .and_then(|meta| meta.modified())
+            .ok()
+    }
+
     pub fn load() -> Result<Self> {
         let path = Self::path()?;
         if !path.exists() {

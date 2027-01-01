@@ -1021,7 +1021,7 @@ Manage plugins (list, info, enable, disable, install, update, uninstall)
 * `logs` — Print the path of a plugin worker's most recent log
 * `enable` — Enable a plugin's contributions
 * `disable` — Disable a plugin; its settings stay on disk for re-enabling
-* `install` — Install an external plugin from a `gh:owner/repo[@ref]` slug or a local directory. With no `@ref`, installs the repo's latest release; an explicit `@ref` installs unverified, un-audited code. Community plugins run at your own risk
+* `install` — Install an external plugin from a `gh:owner/repo[@ref]` slug or a local directory. With no `@ref`, installs the repo's latest release, or a featured plugin's newest pinned release this aoe can run; an explicit `@ref` installs unverified, un-audited code. Community plugins run at your own risk
 * `update` — Update an installed external plugin from its recorded source and restart its worker in a running daemon. Prompts to re-approve capabilities if the update changes the capability set
 * `uninstall` — Uninstall an external plugin, removing its files and capability grant
 * `job` — Observe an accepted plugin job without submitting another operation
@@ -1092,13 +1092,13 @@ Disable a plugin; its settings stay on disk for re-enabling
 
 ## `aoe plugin install`
 
-Install an external plugin from a `gh:owner/repo[@ref]` slug or a local directory. With no `@ref`, installs the repo's latest release; an explicit `@ref` installs unverified, un-audited code. Community plugins run at your own risk
+Install an external plugin from a `gh:owner/repo[@ref]` slug or a local directory. With no `@ref`, installs the repo's latest release, or a featured plugin's newest pinned release this aoe can run; an explicit `@ref` installs unverified, un-audited code. Community plugins run at your own risk
 
 **Usage:** `aoe plugin install [OPTIONS] <SOURCE>`
 
 ###### **Arguments:**
 
-* `<SOURCE>` — `gh:owner/repo` (latest release) or `gh:owner/repo@ref` (unverified) or a local directory path
+* `<SOURCE>` — `gh:owner/repo` (the release named above) or `gh:owner/repo@ref` (unverified) or a local directory path
 
 ###### **Options:**
 

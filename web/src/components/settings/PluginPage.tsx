@@ -5,6 +5,7 @@ import { BUTTON_DANGER_GHOST_SM, BUTTON_INLINE, BUTTON_SECONDARY_SM, CARD, ROWS 
 import { Notice, PanelMessage } from "../panelParts";
 import { PluginBadges } from "./PluginBadges";
 import { PluginIdentityIcon } from "./PluginIdentityIcon";
+import { withdrawnHint } from "./installedPlugins";
 import { SettingsFoldsOutlet } from "./SettingsFolds";
 import { SettingsGroup } from "./SettingsGroup";
 import { SuggestionSwitch } from "./suggestionsShared";
@@ -27,7 +28,8 @@ interface Props {
 }
 
 /** Why a plugin's page shows no settings. */
-function noSettings({ name, enabled, needs_reapproval }: PluginView): string {
+function noSettings({ name, enabled, needs_reapproval, withdrawn }: PluginView): string {
+  if (withdrawn) return `${name} doesn't run, so it has no settings to show.`;
   if (needs_reapproval) return `Approve ${name} to see its settings.`;
   return enabled ? `${name} has no settings.` : `Turn ${name} on to see its settings.`;
 }
@@ -49,6 +51,7 @@ export function PluginPage({
 }: Props) {
   const slots = uniqueSlots(plugin.ui_contributions ?? []);
   const external = !plugin.builtin && !!plugin.source;
+  const hint = withdrawnHint(update, readOnly);
   return (
     <div className="space-y-6" data-testid={`plugin-page-${plugin.id}`}>
       <div className={`${CARD} flex items-start gap-3 py-3.5`}>
@@ -64,7 +67,7 @@ export function PluginPage({
           </div>
           <Description text={plugin.description} />
         </div>
-        {!readOnly && (
+        {!readOnly && !plugin.withdrawn && (
           <SuggestionSwitch
             label={`Enable ${plugin.name}`}
             checked={plugin.enabled}
@@ -74,6 +77,16 @@ export function PluginPage({
         )}
       </div>
 
+      {plugin.withdrawn && (
+        <Notice tone="warning" title="This version was withdrawn">
+          <p>
+            AoE no longer loads {plugin.name} {plugin.version}.
+            {hint
+              ? ` ${hint}`
+              : !readOnly && ` ${update?.needs_update ? "Update it" : "Check for updates"} below, or uninstall it.`}
+          </p>
+        </Notice>
+      )}
       {plugin.needs_reapproval && (
         <Notice tone="warning" title="Needs your approval before it runs">
           <p>
@@ -111,7 +124,11 @@ export function PluginPage({
                 </button>
               ) : (
                 <button type="button" className={BUTTON_INLINE} disabled={checking} onClick={onCheckUpdate}>
-                  {checking ? "Checking…" : update && !update.error ? "Up to date" : "Check for updates"}
+                  {checking
+                    ? "Checking…"
+                    : update && !update.error && !update.withdrawn && !plugin.withdrawn
+                      ? "Up to date"
+                      : "Check for updates"}
                 </button>
               ))}
           </Line>

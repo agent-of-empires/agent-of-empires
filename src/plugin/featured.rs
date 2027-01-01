@@ -1,17 +1,30 @@
 //! The curated / featured plugin index.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+use super::featured_remote::SignedList;
 
 const EMBEDDED: &str = include_str!("../../plugins/featured.toml");
+
+/// The verified repository and exact index content that authorized a candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct VerifiedEntry {
+    source: String,
+    fingerprint: String,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FeaturedEntry {
     pub source: String,
     pub versions: BTreeMap<String, String>,
+    /// Withdrawn versions, never pinned again: hosts merge lists of different ages, so
+    /// only a permanent withdrawal gives them all the same answer.
+    #[serde(default)]
+    pub revoked: BTreeSet<String>,
     /// The plugin's manifest declares `[suggestions]`; the Marketplace marks it
     /// without fetching the manifest.
     #[serde(default)]
@@ -19,18 +32,45 @@ pub struct FeaturedEntry {
     /// Agent ids the plugin provides, so a missing plugin can be named for them.
     #[serde(default)]
     pub provides_agents: Vec<String>,
+    #[serde(skip)]
+    verified: Option<VerifiedEntry>,
+}
+
+/// How a user replaces an installed version that was withdrawn. Each Client words it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Withdrawn {
+    /// An update installs a pinned release.
+    Update,
+    /// Only an uninstall and a new install do, because of how it was installed.
+    Reinstall,
+    NoReplacement,
 }
 
 /// Why a fetched candidate is not a release this build vouches for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinMismatch {
-    /// The candidate's version has no vetted tree in this build's index.
+    /// The candidate's version has no vetted tree in the index.
     Unpinned,
     /// The version is vetted, but the fetched tree is a different one.
     TreeHash,
 }
 
 impl FeaturedEntry {
+    pub(super) fn verified_identity(&self) -> Result<&VerifiedEntry> {
+        self.verified
+            .as_ref()
+            .filter(|identity| identity.source.eq_ignore_ascii_case(&self.source))
+            .context("featured entry has no verified provenance; refresh the featured list and review the candidate again")
+    }
+
+    fn bind_verified(&mut self, fingerprint: &str) {
+        self.verified = Some(VerifiedEntry {
+            source: self.source.to_ascii_lowercase(),
+            fingerprint: fingerprint.to_owned(),
+        });
+    }
+
     pub fn verifies(&self, tree_hash: &str) -> bool {
         self.versions.values().any(|v| v == tree_hash)
     }
@@ -39,29 +79,24 @@ impl FeaturedEntry {
         self.versions.contains_key(version)
     }
 
-    /// Whether a release tag (`v1.2.3`, `1.2.3`, or an equivalent partial
-    /// spelling like `v1.2` for `1.2.0`) names a version pinned here.
-    pub fn is_pinned_tag(&self, tag: &str) -> bool {
+    /// Which pin a release tag (`v1.2.3`, `1.2.3`, or an equivalent partial
+    /// spelling like `v1.2` for `1.2.0`) names.
+    pub(super) fn pinned_version_for_tag(&self, tag: &str) -> Option<&str> {
         let trimmed = tag.trim();
-        if self.is_pinned_version(trimmed)
-            || trimmed
-                .strip_prefix('v')
-                .is_some_and(|version| self.is_pinned_version(version))
-        {
-            return true;
+        let bare = trimmed.strip_prefix('v').unwrap_or(trimmed);
+        if let Some((version, _)) = self.versions.get_key_value(bare) {
+            return Some(version);
         }
         if let Some(parsed) = parse_orderable_version(trimmed) {
-            return self
-                .versions
-                .keys()
-                .any(|version| parse_orderable_version(version).as_ref() == Some(&parsed));
+            return self.versions.keys().find_map(|version| {
+                (parse_orderable_version(version).as_ref() == Some(&parsed))
+                    .then_some(version.as_str())
+            });
         }
-        let Some(numeric) = numeric_version(trimmed) else {
-            return false;
-        };
-        self.versions
-            .keys()
-            .any(|version| numeric_version(version).as_ref() == Some(&numeric))
+        let numeric = numeric_version(trimmed)?;
+        self.versions.keys().find_map(|version| {
+            (numeric_version(version).as_ref() == Some(&numeric)).then_some(version.as_str())
+        })
     }
 
     /// `None` only when `version` is pinned at exactly `tree_hash`: the version
@@ -110,18 +145,11 @@ impl FeaturedEntry {
                         return false;
                     }
                 }
-                if let Some(installed) = installed_version {
-                    if let Some(ordering) = version_ordering(candidate, installed) {
-                        if include_equal {
-                            if ordering.is_lt() {
-                                return false;
-                            }
-                        } else if !ordering.is_gt() {
-                            return false;
-                        }
-                    }
-                }
-                true
+                installed_version.is_none_or(|installed| {
+                    version_ordering(candidate, installed).is_some_and(|ordering| {
+                        ordering.is_gt() || (include_equal && ordering.is_eq())
+                    })
+                })
             })
             .map(str::to_owned)
             .collect()
@@ -179,20 +207,66 @@ pub struct FeaturedIndex {
 }
 
 impl FeaturedIndex {
+    /// The built-in list with the stored signed list merged in. No network.
     pub fn load() -> Result<Self> {
         #[cfg(debug_assertions)]
         if let Ok(path) = std::env::var("AOE_FEATURED_INDEX_PATH") {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading AOE_FEATURED_INDEX_PATH {path}"))?;
-            return Self::from_toml_str(&text);
+            return Self::from_verified_toml(&text);
         }
-        Self::from_toml_str(EMBEDDED)
+        let mut index = Self::from_verified_toml(EMBEDDED)?;
+        if let Some(list) = super::featured_remote::cached() {
+            index.merge(list)?;
+        }
+        Ok(index)
+    }
+
+    fn from_verified_toml(text: &str) -> Result<Self> {
+        let mut index = Self::from_toml_str(text)?;
+        let fingerprint = aoe_plugin_api::PluginManifest::hash_bytes(text.as_bytes());
+        for entry in index.plugins.values_mut() {
+            entry.bind_verified(&fingerprint);
+        }
+        Ok(index)
+    }
+
+    /// Adds the pins and withdrawals of plugins this build knows, from the same repository.
+    /// Everything else about an entry stays as built in.
+    fn merge(&mut self, list: SignedList) -> Result<()> {
+        let fingerprint = list.verified_payload_fingerprint()?.to_owned();
+        for (id, listed) in list.plugins {
+            let Some(entry) = self.plugins.get_mut(&id) else {
+                continue;
+            };
+            if !entry.source.eq_ignore_ascii_case(&listed.source) {
+                tracing::warn!(target: "plugin.install", plugin = %id, source = %listed.source, "the signed featured list names another repository; ignoring its entry");
+                continue;
+            }
+            for (version, tree_hash) in listed.versions {
+                entry.versions.entry(version).or_insert(tree_hash);
+            }
+            entry.revoked.extend(listed.revoked);
+            entry.versions.retain(|v, _| !entry.revoked.contains(v));
+            entry.bind_verified(&fingerprint);
+        }
+        Ok(())
     }
 
     pub fn from_toml_str(text: &str) -> Result<Self> {
         let index: Self = toml::from_str(text).context("parsing featured plugin index")?;
         index.validate_agent_providers()?;
+        index.validate_revocations()?;
         Ok(index)
+    }
+
+    fn validate_revocations(&self) -> Result<()> {
+        for (id, entry) in &self.plugins {
+            if let Some(version) = entry.versions.keys().find(|v| entry.revoked.contains(*v)) {
+                bail!("featured plugin `{id}` both pins and revokes {version}");
+            }
+        }
+        Ok(())
     }
 
     fn validate_agent_providers(&self) -> Result<()> {
@@ -226,10 +300,69 @@ impl FeaturedIndex {
         self.plugins.get(id)
     }
 
-    pub fn is_featured_source(&self, slug: &str) -> bool {
+    pub fn for_source(&self, slug: &str) -> Option<&FeaturedEntry> {
         self.plugins
             .values()
-            .any(|e| e.source.eq_ignore_ascii_case(slug))
+            .find(|e| e.source.eq_ignore_ascii_case(slug))
+    }
+
+    /// The withdrawn versions of each plugin that has some.
+    pub fn revoked(&self) -> impl Iterator<Item = (&str, &BTreeSet<String>)> {
+        let plugins = self.plugins.iter().map(|(id, e)| (id.as_str(), &e.revoked));
+        plugins.filter(|(_, revoked)| !revoked.is_empty())
+    }
+
+    pub fn is_revoked(&self, id: &str, version: &str) -> bool {
+        self.get(id).is_some_and(|e| e.revoked.contains(version))
+    }
+
+    /// Changes with the pins and withdrawals of `id`; `None` when it is not featured. An update
+    /// check made under another one may offer a withdrawn release.
+    pub fn revision(&self, id: &str) -> Option<String> {
+        let entry = self.get(id)?;
+        let policy = format!("{:?}{:?}", entry.versions, entry.revoked);
+        Some(aoe_plugin_api::PluginManifest::hash_bytes(
+            policy.as_bytes(),
+        ))
+    }
+
+    pub fn withdrawn(&self, id: &str, version: &str, source: Option<&str>) -> Option<Withdrawn> {
+        let entry = self.get(id).filter(|e| e.revoked.contains(version))?;
+        // An update takes a new release only for a repository installed without a ref.
+        let updates = source.is_some_and(|s| s.starts_with("gh:") && !s.contains('@'));
+        Some(match (entry.versions.is_empty(), updates) {
+            (true, _) => Withdrawn::NoReplacement,
+            (false, true) => Withdrawn::Update,
+            (false, false) => Withdrawn::Reinstall,
+        })
+    }
+
+    /// The terminal and log text for a withdrawn installed version.
+    pub fn withdrawal_notice(
+        &self,
+        id: &str,
+        name: &str,
+        version: &str,
+        source: Option<&str>,
+    ) -> Option<String> {
+        let fix = match self.withdrawn(id, version, source)? {
+            Withdrawn::Update => format!("To get a replacement, run: aoe plugin update {id}"),
+            Withdrawn::Reinstall => format!(
+                "To get a replacement, run: aoe plugin uninstall {id}, then: aoe plugin install {}",
+                self.get(id)?.source
+            ),
+            Withdrawn::NoReplacement => format!(
+                "There is no replacement yet. Check again later, or run: aoe plugin uninstall {id}"
+            ),
+        };
+        let name = if name.is_empty() { id } else { name };
+        Some(format!(
+            "{name} {version} was withdrawn, so AoE no longer runs it. {fix}"
+        ))
+    }
+
+    pub fn is_featured_source(&self, slug: &str) -> bool {
+        self.for_source(slug).is_some()
     }
 
     pub fn offers_suggestions(&self) -> bool {
@@ -260,6 +393,10 @@ versions = { "1.0" = "sha256:aaa", "1.1" = "sha256:bbb" }
         .unwrap();
 
         let entry = index.get("agent-of-empires.example").expect("present");
+        assert!(
+            entry.verified_identity().is_err(),
+            "parsing an index alone must not authorize publication"
+        );
         assert_eq!(entry.source, "gh:agent-of-empires/example");
         assert_eq!(
             entry.versions.get("1.0").map(String::as_str),
@@ -295,9 +432,9 @@ versions = { "1.0" = "sha256:aaa", "1.1" = "sha256:bbb" }
         assert!(!entry.verifies("sha256:ccc"));
 
         assert!(entry.is_pinned_version("1.0"));
-        assert!(entry.is_pinned_tag("v1.0.0"));
-        assert!(entry.is_pinned_tag("v1"));
-        assert!(!entry.is_pinned_tag("v1.0.1"));
+        assert!(entry.pinned_version_for_tag("v1.0.0").is_some());
+        assert!(entry.pinned_version_for_tag("v1").is_some());
+        assert!(!entry.pinned_version_for_tag("v1.0.1").is_some());
         assert!(!entry.is_pinned_version("1.2"));
         assert_eq!(entry.pin_mismatch("1.0", "sha256:aaa"), None);
         assert_eq!(
@@ -322,15 +459,15 @@ versions = { "0.9.0" = "sha256:a", "0.27.0" = "sha256:b", "0.30.0" = "sha256:c",
         )
         .unwrap();
         let entry = index.get("agent-of-empires.desks").unwrap();
-        assert!(entry.is_pinned_tag("v0.30.0"));
-        assert!(entry.is_pinned_tag("0.30.0"));
-        assert!(entry.is_pinned_tag("v0.30"));
-        assert!(entry.is_pinned_tag("0.30"));
-        assert!(!entry.is_pinned_tag("v0.30.1"));
-        assert!(!entry.is_pinned_tag("v0.30.0-rc.1"));
-        assert!(!entry.is_pinned_tag("v0.30.0+build.1"));
-        assert!(!entry.is_pinned_tag("v0.31.0"));
-        assert!(!entry.is_pinned_tag("v0.31"));
+        assert!(entry.pinned_version_for_tag("v0.30.0").is_some());
+        assert!(entry.pinned_version_for_tag("0.30.0").is_some());
+        assert!(entry.pinned_version_for_tag("v0.30").is_some());
+        assert!(entry.pinned_version_for_tag("0.30").is_some());
+        assert!(!entry.pinned_version_for_tag("v0.30.1").is_some());
+        assert!(!entry.pinned_version_for_tag("v0.30.0-rc.1").is_some());
+        assert!(!entry.pinned_version_for_tag("v0.30.0+build.1").is_some());
+        assert!(!entry.pinned_version_for_tag("v0.31.0").is_some());
+        assert!(!entry.pinned_version_for_tag("v0.31").is_some());
         assert_eq!(entry.newest_pinned_version(), Some("0.30.0"));
 
         assert_eq!(
@@ -350,6 +487,70 @@ versions = { "0.9.0" = "sha256:a", "0.27.0" = "sha256:b", "0.30.0" = "sha256:c",
         assert!(entry
             .pinned_fallback_versions("v0.29.0", Some("0.27.0"), false)
             .is_empty());
+    }
+
+    #[test]
+    fn a_signed_list_only_adds_and_revokes_versions_of_known_plugins() {
+        let mut index = FeaturedIndex::from_toml_str(
+            r#"
+[plugins."a.board"]
+source = "gh:acme/board"
+versions = { "1.9.0" = "sha256:a", "1.10.0" = "sha256:b" }
+[plugins."a.moved"]
+source = "gh:acme/moved"
+versions = { "1.0.0" = "sha256:c" }
+"#,
+        )
+        .unwrap();
+        let payload = br#"{"serial": 1, "plugins": {
+            "a.board": {"source": "gh:Acme/Board", "versions": {"1.9.0": "sha256:x", "1.11.0": "sha256:d"}, "revoked": ["1.10.0"]},
+            "a.moved": {"source": "gh:evil/moved", "versions": {"2.0.0": "sha256:e"}, "revoked": ["1.0.0"]},
+            "a.new": {"source": "gh:acme/new", "versions": {"1.0.0": "sha256:f"}}
+        }}"#;
+        assert!(
+            index
+                .merge(serde_json::from_slice(payload).unwrap())
+                .is_err(),
+            "a deserialized list without signature verification cannot authorize pins"
+        );
+        assert_eq!(
+            index.get("a.board").unwrap().pinned_versions_desc(),
+            ["1.10.0", "1.9.0"]
+        );
+        assert!(index.get("a.board").unwrap().verified_identity().is_err());
+        index
+            .merge(super::super::featured_remote::test_support::verified(
+                payload,
+            ))
+            .unwrap();
+
+        let board = index.get("a.board").unwrap();
+        assert_eq!(board.pinned_versions_desc(), ["1.11.0", "1.9.0"]);
+        assert!(!board.verifies("sha256:b"), "a built-in pin can be revoked");
+        assert!(!board.verifies("sha256:x"), "a built-in hash is kept");
+        assert!(index.is_revoked("a.board", "1.10.0"));
+        assert_eq!(
+            index.get("a.moved").unwrap().pinned_versions_desc(),
+            ["1.0.0"]
+        );
+        assert!(index.get("a.new").is_none());
+        assert!(index.get("a.moved").unwrap().verified_identity().is_err());
+        let identity = board.verified_identity().unwrap().clone();
+        let next_payload = String::from_utf8(payload.to_vec())
+            .unwrap()
+            .replace("\"serial\": 1", "\"serial\": 2");
+        index
+            .merge(super::super::featured_remote::test_support::verified(
+                next_payload.as_bytes(),
+            ))
+            .unwrap();
+        let board = index.get("a.board").unwrap();
+        assert_eq!(board.pin_mismatch("1.9.0", "sha256:a"), None);
+        assert_ne!(
+            board.verified_identity().unwrap(),
+            &identity,
+            "a newer signed payload invalidates a candidate even when its pin is unchanged"
+        );
     }
 
     #[test]
@@ -380,7 +581,7 @@ versions = { "0.9.0" = "sha256:a", "0.27.0" = "sha256:b", "0.30.0" = "sha256:c",
     /// vouch for are asserted here: a copy-paste cannot silently vouch for the wrong repo.
     #[test]
     fn embedded_index_lists_the_expected_ids_and_sources() {
-        let index = FeaturedIndex::from_toml_str(EMBEDDED).expect("embedded index parses");
+        let index = FeaturedIndex::from_verified_toml(EMBEDDED).expect("embedded index parses");
         let expected = [
             (
                 "agent-of-empires.github",
@@ -405,7 +606,14 @@ versions = { "0.9.0" = "sha256:a", "0.27.0" = "sha256:b", "0.30.0" = "sha256:c",
         for (id, source) in expected {
             let entry = index.get(id).unwrap_or_else(|| panic!("{id} is listed"));
             assert_eq!(entry.source, source, "{id} names its own repository");
-            assert!(!entry.versions.is_empty(), "{id} has no vetted release");
+            assert!(
+                entry.verified_identity().is_ok(),
+                "{id} has embedded provenance"
+            );
+            assert!(
+                !(entry.versions.is_empty() && entry.revoked.is_empty()),
+                "{id} never had a vetted release"
+            );
             assert!(
                 entry.versions.values().all(|v| v.starts_with("sha256:")),
                 "{id} has a non-sha256 version value"

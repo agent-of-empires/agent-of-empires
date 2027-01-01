@@ -28,6 +28,8 @@ import {
   updateProfileSettings,
   updateSettings,
   updateTheme,
+  type PluginListResponse,
+  type PluginView,
   type SaveOutcome,
   type SettingsResponse,
 } from "../lib/api";
@@ -81,6 +83,20 @@ import {
 import { RuntimeHintText, RuntimeStatusBadge } from "./settings/RuntimeStatus";
 import { runtimeStatusView, useRuntimeStatus } from "./settings/sandboxRuntimeStatus";
 import { usePluginList } from "./settings/pluginFlows";
+import { usePluginUiGeneration, usePluginUiRegistryRevision } from "../lib/pluginUiContext";
+
+function samePluginSettingsSource(current: PluginView, previous: PluginView | undefined): boolean {
+  return (
+    previous !== undefined &&
+    current.version === previous.version &&
+    current.revision === previous.revision &&
+    current.source === previous.source &&
+    current.enabled === previous.enabled &&
+    current.granted === previous.granted &&
+    current.needs_reapproval === previous.needs_reapproval &&
+    !previous.withdrawn
+  );
+}
 
 function page(id: TabId, icon?: ReactNode): SidebarTab {
   const { label, blurb, keywords } = settingsPage(id);
@@ -363,8 +379,10 @@ export function SettingsView({
     if (anchorRequest && anchorRequest.tab !== shownView) setAnchorRequest(null);
   }
   const wideViewport = useIsWideViewport();
-  // Under the phone's section list a wide screen still shows the last page.
-  const pluginList = usePluginList(activeTab === "plugins" && (!showList || wideViewport));
+  const pluginList = usePluginList(false);
+  const { reload: reloadPluginList, setData: setPluginList, retireRead: retirePluginRead } = pluginList;
+  const registryRevision = usePluginUiRegistryRevision();
+  const daemonGeneration = usePluginUiGeneration();
   const plugins = pluginList.data?.plugins;
   const pluginId = activeTab === "plugins" ? routePlugin : null;
   const openPlugin = pluginId === null ? undefined : plugins?.find((p) => p.id === pluginId);
@@ -417,12 +435,24 @@ export function SettingsView({
       live = false;
     };
   }, [phoneList]);
-  // Settings schema (single source of truth, #1692). The generic SchemaSection
-  // renderer builds sandbox/worktree from this; empty until the one-shot fetch
-  // resolves, at which point those tabs populate.
-  const [schema, setSchema] = useState<SettingsFieldDescriptor[]>([]);
-  const [schemaLoading, setSchemaLoading] = useState(true);
+  const [schemaRead, setSchemaRead] = useState<{
+    fields: SettingsFieldDescriptor[];
+    list: PluginListResponse | null;
+  } | null>(null);
   const [schemaError, setSchemaError] = useState<string | null>(null);
+  const schemaLoading = schemaRead === null && schemaError === null;
+  const schema = useMemo(() => {
+    if (!schemaRead) return [];
+    if (!plugins) return schemaRead.fields;
+    const current = new Map(plugins.map((plugin) => [plugin.id, plugin]));
+    const previous = new Map(schemaRead.list?.plugins.map((plugin) => [plugin.id, plugin]));
+    return schemaRead.fields.filter((field) => {
+      const id = pluginIdOf(field.section);
+      if (id === undefined) return true;
+      const plugin = current.get(id);
+      return plugin && !plugin.withdrawn && samePluginSettingsSource(plugin, previous.get(id));
+    });
+  }, [schemaRead, plugins]);
   // Search indexes the curated schema in CityHall mode, so it cannot offer a
   // field whose tab is hidden (the jump would clamp back to Theme).
   // It also leaves out fields in a section the Daemon's platform hides, as their page does.
@@ -480,38 +510,84 @@ export function SettingsView({
     });
   }, []);
 
-  const loadSchema = useCallback(async () => {
-    setSchemaLoading(true);
-    setSchemaError(null);
+  // List reads and writes retire both halves of any older refresh. Pair the schema
+  // only with the list the loader actually accepted, never an overtaken response.
+  const settingsRead = useRef(0);
+  const schemaLoaded = useRef(false);
+  const schemaRequested = useRef(false);
+  const settingsMounted = useRef(false);
+  const readSchema = useCallback(async (ticket: number, list: PluginListResponse | null, fresh: boolean) => {
+    schemaRequested.current = true;
     try {
-      const s = await getSettingsSchema();
-      if (!s) {
+      const fields = await (fresh ? refreshSettingsSchema() : getSettingsSchema());
+      if (ticket !== settingsRead.current) return;
+      if (fields) {
+        schemaLoaded.current = true;
+        setSchemaRead({ fields: fields.map(describePluginField), list });
+        setSchemaError(null);
+      } else {
         setSchemaError("Failed to load settings schema.");
-        return;
       }
-      setSchema(s.map(describePluginField));
     } catch {
-      setSchemaError("Failed to load settings schema.");
-    } finally {
-      setSchemaLoading(false);
+      if (ticket === settingsRead.current) setSchemaError("Failed to load settings schema.");
     }
   }, []);
 
-  // Quiet, so the page keeps what it shows until the new settings are in.
-  const refreshSchema = useCallback(() => {
-    void refreshSettingsSchema().then((s) => {
-      if (!s) return;
-      setSchema(s.map(describePluginField));
+  const reloadSettingsPlugins = useCallback(
+    async (fresh = true) => {
+      if (!settingsMounted.current) return null;
+      const ticket = ++settingsRead.current;
       setSchemaError(null);
-    });
-  }, []);
+      const list = await reloadPluginList();
+      if (ticket !== settingsRead.current) return null;
+      if (!list && schemaLoaded.current) {
+        setSchemaError("Failed to refresh plugin settings.");
+      } else {
+        void readSchema(ticket, list, fresh);
+      }
+      return list;
+    },
+    [readSchema, reloadPluginList],
+  );
 
-  useEffect(() => {
+  const commitSettingsPlugins = useCallback(
+    (list: PluginListResponse, expected?: number) => {
+      if (!settingsMounted.current || !setPluginList(list, expected)) return false;
+      void readSchema(++settingsRead.current, list, true);
+      return true;
+    },
+    [readSchema, setPluginList],
+  );
+
+  useLayoutEffect(() => {
+    settingsMounted.current = true;
+    const before = settingsRead.current;
     const timer = setTimeout(() => {
-      void loadSchema();
+      if (settingsRead.current === before) {
+        void reloadSettingsPlugins(schemaRequested.current || registryRevision !== 0 || daemonGeneration !== 0);
+      }
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      settingsMounted.current = false;
+      settingsRead.current += 1;
+      retirePluginRead();
+    };
+  }, [daemonGeneration, registryRevision, reloadSettingsPlugins, retirePluginRead]);
+
+  // Returning to Plugins still rereads installs made on older daemons that do not send a revision.
+  const showingPlugins = activeTab === "plugins" && (!showList || wideViewport);
+  const previouslyShowingPlugins = useRef(showingPlugins);
+  useLayoutEffect(() => {
+    const entering = showingPlugins && !previouslyShowingPlugins.current;
+    previouslyShowingPlugins.current = showingPlugins;
+    if (!entering) return;
+    const before = settingsRead.current;
+    const timer = setTimeout(() => {
+      if (settingsRead.current === before) void reloadSettingsPlugins();
     }, 0);
     return () => clearTimeout(timer);
-  }, [loadSchema]);
+  }, [reloadSettingsPlugins, showingPlugins]);
 
   // Follow `?profile=` when it changes after mount (e.g. a second deep-link
   // from the Profiles page while Settings stays mounted).
@@ -636,26 +712,13 @@ export function SettingsView({
 
     const common = { schema, focusRequest, onSaveField: sendSave };
 
-    // The spinner/retry shown in place of a SchemaSection while the schema
-    // loads or after it fails. Returns null once the schema is ready.
+    // Only the first load replaces the section. A background failure leaves
+    // the still-current fields visible and offers the same retry above them.
     const schemaGuard = () => {
       if (schemaLoading) {
         return <div className="text-sm text-text-secondary">Loading settings schema...</div>;
       }
-      if (schemaError) {
-        return (
-          <div className="space-y-3">
-            <div className="text-sm text-status-error">{schemaError}</div>
-            <button
-              type="button"
-              onClick={() => void loadSchema()}
-              className="rounded px-3 py-1 text-xs md:text-meta font-medium bg-surface-700 text-text-secondary hover:bg-surface-600 cursor-pointer"
-            >
-              Retry
-            </button>
-          </div>
-        );
-      }
+      if (!schemaRead) return schemaRetry;
       return null;
     };
 
@@ -676,7 +739,11 @@ export function SettingsView({
             readOnly={readOnly}
             onRenamed={onServerAboutRefresh}
             editTabs={profileScopedTabs}
-            editTabsError={schemaError ? { message: schemaError, retry: () => void loadSchema() } : null}
+            editTabsError={
+              !schemaRead && schemaError
+                ? { message: schemaError, retry: () => void reloadSettingsPlugins(false) }
+                : null
+            }
           />
         );
 
@@ -951,7 +1018,7 @@ export function SettingsView({
       case "plugins":
         return (
           <PluginsSettings
-            list={pluginList}
+            list={{ ...pluginList, reload: reloadSettingsPlugins, setData: commitSettingsPlugins }}
             readOnly={cityhall}
             initialMarketplaceFilter={
               new URLSearchParams(window.location.search).get("marketplace") === "suggestions"
@@ -961,7 +1028,6 @@ export function SettingsView({
             pluginId={pluginId}
             onOpenPlugin={(p) => onOpenPlugin?.(p.id, p.name)}
             onClosePlugin={() => onClosePlugin?.()}
-            onPluginsChanged={refreshSchema}
             renderSettings={
               cityhall
                 ? undefined
@@ -1127,6 +1193,18 @@ export function SettingsView({
   const showEveryProfile = !cityhall && showsEveryProfile(searchSchema, activeTab);
   const allWeb = allWebOnly(searchSchema, activeTab);
   const pageIntro = pluginId === null ? settingsPage(activeTab).intro : undefined;
+  const schemaRetry = schemaError && (
+    <div className="space-y-3">
+      <div className="text-sm text-status-error">{schemaError}</div>
+      <button
+        type="button"
+        onClick={() => void reloadSettingsPlugins(schemaRead !== null)}
+        className="rounded px-3 py-1 text-xs md:text-meta font-medium bg-surface-700 text-text-secondary hover:bg-surface-600 cursor-pointer"
+      >
+        Retry
+      </button>
+    </div>
+  );
 
   return (
     // On a wide screen the nav and the page share the canvas; each section is one card of rows.
@@ -1285,6 +1363,7 @@ export function SettingsView({
               )}
             </div>
             {pageIntro && <p className="-mt-3 text-[13.5px] leading-normal text-text-secondary">{pageIntro}</p>}
+            {schemaRead && schemaRetry}
             {/* Keying on tab + profileEpoch remounts the content subtree on a
                 tab switch or a user-initiated profile switch, which resets every
                 component-local <CollapsibleSection> "Advanced" fold back to

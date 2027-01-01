@@ -343,7 +343,7 @@ def list_ineligible(repo, plugin):
     if not entry["source"].startswith(SOURCE):
         return
     source = entry["source"][len("gh:"):].split("@")[0]
-    tags = unpinned(entry.get("versions", {}), stable_tags(source))
+    tags = unpinned([*entry.get("versions", {}), *entry.get("revoked", [])], stable_tags(source))
     if tags:
         for tag, why in ineligible(source, default_branch(source), tags, barred(repo, plugin, "main")).items():
             print(f"::warning title=Featured pins::{plugin} {tag} {why}, so it is left out; pin it by hand if it should be featured.", file=sys.stderr)

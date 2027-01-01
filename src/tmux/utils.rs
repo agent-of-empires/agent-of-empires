@@ -1228,12 +1228,28 @@ pub(crate) fn running_by_kind(
     kind: crate::tmux::SessionKind,
     prefix: &str,
 ) -> Result<Option<std::collections::HashMap<String, bool>>> {
+    Ok(
+        sessions_by_kind(kind, prefix, "#{pane_dead}")?.map(|sessions| {
+            sessions
+                .into_iter()
+                .map(|(name, dead)| (name, dead == "1"))
+                .collect()
+        }),
+    )
+}
+
+/// [`running_by_kind`] with `fields`, a tmux format, read from each session's program pane.
+pub(crate) fn sessions_by_kind(
+    kind: crate::tmux::SessionKind,
+    prefix: &str,
+    fields: &str,
+) -> Result<Option<std::collections::HashMap<String, String>>> {
     let output =
         match crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
             "list-panes",
             "-a",
             "-F",
-            "#{@aoe_kind}|#{pane_dead}|#{session_name}",
+            &format!("#{{@aoe_kind}}|#{{session_name}}|{fields}"),
         ])) {
             Ok(output) if output.status.success() => output,
             Ok(output) if crate::tmux::tmux_no_server_running(&output.stderr) => {
@@ -1245,16 +1261,16 @@ pub(crate) fn running_by_kind(
         };
     // An agent's title can give it a name with this prefix. The program has the first pane, as in
     // `probe_pane`; reversed, so that it is the one kept.
-    let running = String::from_utf8_lossy(&output.stdout)
+    let sessions = String::from_utf8_lossy(&output.stdout)
         .lines()
         .rev()
         .filter_map(|line| line.split_once('|'))
         .filter(|(marker, _)| crate::tmux::SessionKind::from_marker(marker) == Some(kind))
-        .filter_map(|(_, view)| view.split_once('|'))
-        .filter(|(_, name)| name.starts_with(prefix))
-        .map(|(dead, name)| (name.to_owned(), dead == "1"))
+        .filter_map(|(_, session)| session.split_once('|'))
+        .filter(|(name, _)| name.starts_with(prefix))
+        .map(|(name, fields)| (name.to_owned(), fields.to_owned()))
         .collect();
-    Ok(Some(running))
+    Ok(Some(sessions))
 }
 
 /// Whether the session's program is known to have ended; false when tmux did not answer.

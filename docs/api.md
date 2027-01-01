@@ -617,6 +617,15 @@ every search answers 503 `no_host`, and in CityHall mode 403.
 
 ## Plugin lifecycle
 
+`GET /api/plugins` includes loaded plugins and withdrawn installed entries.
+Withdrawn entries have `withdrawn: true` and do not load until updated.
+
+In `GET /api/plugins`, `revision` identifies what is installed and
+`featured_revision` the plugin's featured pins and withdrawals (null when the
+index has none). A Client drops an update check result once either differs from
+the one it was checked against. `GET /api/plugins/updates` answers `500
+config_unreadable` when `config.toml` cannot be read, rather than an empty list.
+
 Install uses `POST /api/plugins/install/preview` with `source` and optional
 `dev` (default `false`), then `POST /api/plugins/install` with those fields
 and `expected_fingerprint` set to the preview's `fingerprint`. Update uses
@@ -638,7 +647,7 @@ disclosures and fingerprints remain required, including update source notices.
 Generic preview failures return `502` with `AoE-Error-Code: preview_failed`.
 A reserved-namespace candidate the featured index will not vouch for names its
 reason instead, all `502`: `plugin_reserved_namespace` (the id is not in the
-index), `plugin_version_unpinned` (this build's index does not pin the version)
+index), `plugin_version_unpinned` (the featured index does not pin the version)
 and `plugin_tree_hash_mismatch` (the version is pinned at a different tree).
 While plugin changes are fenced for recovery, a preview returns `502` with
 `AoE-Error-Code: plugin_recovery_required`.

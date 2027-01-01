@@ -62,6 +62,15 @@ jobs:
       - run: python3 .github/scripts/select-internal-pr.py --self-test
       - run: python3 .github/scripts/check-dependabot-pr.py --self-test
       - run: python3 .github/scripts/check-pin-pr.py --self-test
+      - run: python3 .github/scripts/publish-featured-index.py --self-test
+      - name: Check featured pins and their signing key
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet --depth=1 origin "$BASE"
+          python3 .github/scripts/publish-featured-index.py --check "$BASE"
       - run: python3 .github/scripts/classify-cachix-failure.py --self-test
       - run: python3 .github/scripts/nightly-notes.py --self-test
       - run: .github/scripts/release-pr-fresh.sh --self-test

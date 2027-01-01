@@ -51,6 +51,7 @@ const NON_SUFFIX_HOST_STATE: Record<string, string> = {
   AOE_UDS_UMASK_TEST_CHILD: "1",
   AOE_UDS_UMASK_TEST_ENTERED: `${HOST}/umask-test-entered`,
   AOE_GITHUB_CLONE_BASE: `file://${HOST}/plugins`,
+  AOE_GITHUB_RAW_BASE: "https://host.invalid/raw",
   AOE_AGENT_BIN: "host-session",
   AOE_AGENT_PID: "host-session",
   AOE_AGENT_PROGRAM: "host-session",

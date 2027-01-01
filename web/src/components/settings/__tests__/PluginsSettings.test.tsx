@@ -8,6 +8,7 @@ import type {
   PluginInstallPreviewResult,
   PluginJobResult,
   PluginListResponse,
+  PluginToggleResult,
   PluginUpdateChangelog,
   PluginUpdatePreviewResult,
   PluginUpdateStatus,
@@ -31,6 +32,11 @@ const api = vi.hoisted(() => ({
 const reportInfo = vi.hoisted(() => vi.fn());
 vi.mock("../../../lib/api", () => api);
 vi.mock("../../../lib/toastBus", () => ({ reportInfo }));
+const registryRevision = vi.hoisted(() => ({ current: 0 }));
+vi.mock("../../../lib/pluginUiContext", () => ({
+  usePluginUiGeneration: () => 0,
+  usePluginUiRegistryRevision: () => registryRevision.current,
+}));
 
 import { PluginsSettings } from "../PluginsSettings";
 import { usePluginList } from "../pluginFlows";
@@ -141,7 +147,6 @@ beforeEach(() => {
 
 const click = async (testId: string) => fireEvent.click(await screen.findByTestId(testId));
 
-const onPluginsChanged = vi.fn();
 const onClosePlugin = vi.fn();
 
 /** The Plugins page as Settings hosts it, with the open plugin in state in place of the URL. */
@@ -156,7 +161,6 @@ function Host({ initial, settings, readOnly }: { initial: string | null; setting
         onClosePlugin();
         setOpen(null);
       }}
-      onPluginsChanged={onPluginsChanged}
       readOnly={readOnly}
       renderSettings={(id) => (settings ? <p>{`${settings} of ${id}`}</p> : null)}
     />
@@ -212,6 +216,27 @@ describe("installed plugins", () => {
     expect(result.current.data?.plugins[0].enabled).toBe(true);
   });
 
+  it("a late toggle response cannot replace a newer snapshot that withdrew the plugin", async () => {
+    const active = { ...EXAMPLE, enabled: true };
+    const withdrawn = list([{ ...active, withdrawn: true }]);
+    const toggle = Promise.withResolvers<PluginToggleResult>();
+    api.setPluginEnabled.mockReturnValueOnce(toggle.promise);
+    const view = renderWith([active], EXAMPLE.id);
+    fireEvent.click(await screen.findByLabelText("Enable Example"));
+    await waitFor(() => expect(api.setPluginEnabled).toHaveBeenCalledWith(EXAMPLE.id, false));
+
+    api.fetchPlugins.mockResolvedValue(withdrawn);
+    registryRevision.current += 1;
+    view.rerender(<Host initial={EXAMPLE.id} />);
+    await screen.findByText("This version was withdrawn");
+    const read = Promise.withResolvers<PluginListResponse>();
+    api.fetchPlugins.mockReturnValueOnce(read.promise);
+    await act(async () => toggle.resolve({ kind: "ok", data: list([{ ...active, enabled: false }]) }));
+    expect(screen.getByText("This version was withdrawn")).toBeTruthy();
+    await act(async () => read.resolve(withdrawn));
+    expect(screen.queryByRole("switch")).toBeNull();
+  });
+
   it("a row opens the plugin's own page with only its settings", async () => {
     renderWith([STATUS, { ...EXAMPLE, enabled: true }], null, "Settings");
     await click("plugin-open-example.plugin");
@@ -219,14 +244,12 @@ describe("installed plugins", () => {
     expect(screen.queryByTestId("plugin-aoe.status")).toBeNull();
   });
 
-  it("turning a plugin on from its page asks for the settings it brings", async () => {
-    onPluginsChanged.mockReset();
+  it("turning a plugin on from its page removes the disabled settings notice", async () => {
     renderWith([EXAMPLE], EXAMPLE.id);
     await screen.findByText("Turn Example on to see its settings.");
     api.setPluginEnabled.mockResolvedValue({ kind: "ok", data: list([{ ...EXAMPLE, enabled: true }]) });
     fireEvent.click(screen.getByLabelText("Enable Example"));
     await screen.findByText("Example has no settings.");
-    expect(onPluginsChanged).toHaveBeenCalledTimes(1);
   });
 
   it("says so when the address names a plugin that isn't installed", async () => {
@@ -436,6 +459,52 @@ describe("updates", () => {
     await screen.findByTestId("plugin-example.plugin");
     expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
     expect(screen.getByTestId("plugins-yours").textContent).not.toContain("update available");
+  });
+
+  it("an offered release that is withdrawn later goes away, though the installed revision stays", async () => {
+    outdated({ featured_revision: "pins1" });
+    const view = renderWith([{ ...EXAMPLE, featured_revision: "pins1" }]);
+    await click("plugins-check-updates");
+    await screen.findByTestId("plugin-update-example.plugin");
+    api.fetchPlugins.mockResolvedValue(list([{ ...EXAMPLE, featured_revision: "pins2" }]));
+    registryRevision.current += 1;
+    view.rerender(<Host initial={null} />);
+    await waitFor(() => expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull());
+  });
+
+  it("a withdrawn plugin without a replacement says so, not that the check failed", async () => {
+    outdated({ available: null, needs_update: false, withdrawn: "no_replacement" });
+    renderWith([STATUS, { ...EXAMPLE, withdrawn: true }]);
+    await click("plugins-check-updates");
+    const row = await screen.findByTestId("plugin-example.plugin");
+    await within(row).findByText(/no replacement yet\. Check again later, or uninstall it\./);
+    expect(row.textContent).not.toContain("failed");
+    await click("plugin-open-example.plugin");
+    await screen.findByText(/no replacement yet/);
+    expect(screen.getByRole("button", { name: "Check for updates" })).toBeTruthy();
+  });
+
+  it.each([null, EXAMPLE.id])("a check that withdraws an active plugin updates the open page (%s)", async (open) => {
+    outdated({ available: null, needs_update: false, withdrawn: "no_replacement" });
+    renderWith([STATUS, { ...EXAMPLE, enabled: true }], open);
+    const shown = await screen.findByTestId(open ? "plugin-page-example.plugin" : "plugin-example.plugin");
+    expect(within(shown).getByRole("switch")).toBeTruthy();
+    api.fetchPlugins.mockResolvedValue(list([STATUS, { ...EXAMPLE, enabled: true, withdrawn: true }]));
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
+    await within(shown).findByText(/no replacement yet/);
+    expect(within(shown).queryByRole("switch")).toBeNull();
+    expect(shown.textContent).not.toContain("Up to date");
+  });
+
+  it("a withdrawn plugin offers its replacement and Uninstall, and no switch", async () => {
+    outdated({ available: "0.0.9" });
+    renderWith([STATUS, { ...EXAMPLE, withdrawn: true }]);
+    const row = await screen.findByTestId("plugin-example.plugin");
+    expect(row.textContent).toContain("withdrawn");
+    expect(within(row).queryByRole("switch")).toBeNull();
+    expect(within(row).getByRole("button", { name: "More for Example" })).toBeTruthy();
+    await click("plugins-check-updates");
+    expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to 0.0.9");
   });
 
   it("a check another tab started later keeps its result, whatever its clock said", async () => {

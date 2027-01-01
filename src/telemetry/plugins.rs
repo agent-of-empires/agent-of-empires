@@ -1,5 +1,5 @@
 //! Plugin census: installed count per source, and active state for builtin and featured
-//! ids only. `Featured` is re-derived from the embedded index, so an id collision cannot reach it.
+//! ids only. `Featured` is re-derived from the featured index, so an id collision cannot reach it.
 
 use std::collections::BTreeMap;
 

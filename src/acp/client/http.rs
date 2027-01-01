@@ -163,7 +163,7 @@ pub enum HttpError {
     PluginRecoveryRequired,
     #[error("plugin id uses a reserved namespace (aoe.* / agent-of-empires.*) and is not featured-verified; only a featured-verified plugin may claim one")]
     PluginReservedNamespace,
-    #[error("plugin release is not pinned in this build's featured index; upgrade aoe before installing it{}", cause_suffix(.0))]
+    #[error("plugin release is not pinned in the featured list{}", cause_suffix(.0))]
     PluginVersionUnpinned(String),
     #[error("plugin source tree does not match its pinned featured release; the release may have been replaced")]
     PluginTreeHashMismatch,

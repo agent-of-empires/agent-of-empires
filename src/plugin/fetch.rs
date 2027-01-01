@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use aoe_plugin_api::{PluginManifest, RuntimeSpec};
+use aoe_plugin_api::{ManifestError, PluginManifest, RuntimeSpec};
 
 use crate::github::{GitHubClient, GitHubClientConfig, GitHubError, DEFAULT_USER_AGENT};
 
@@ -22,6 +22,7 @@ pub struct FetchedPlugin {
     pub manifest_bytes: Vec<u8>,
     pub tree_hash: String,
     publication_hash: String,
+    featured_identity: Option<super::featured::VerifiedEntry>,
     pub source: PluginSource,
     pub requested_ref: Option<String>,
     pub resolved_commit: Option<String>,
@@ -185,6 +186,10 @@ fn cleanup_staging(
 }
 
 impl FetchedPlugin {
+    pub(super) fn featured_identity(&self) -> Option<&super::featured::VerifiedEntry> {
+        self.featured_identity.as_ref()
+    }
+
     pub(super) fn journals_publication(&self) -> bool {
         matches!(&self.source, PluginSource::Github { .. })
             && self
@@ -397,6 +402,7 @@ fn stage_with_limits(
             manifest_bytes,
             tree_hash,
             publication_hash,
+            featured_identity: None,
             source,
             requested_ref,
             resolved_commit,
@@ -478,7 +484,7 @@ fn read_manifest(tree: &Path) -> Result<(PluginManifest, Vec<u8>)> {
         );
     };
     let text = std::str::from_utf8(&bytes).context("aoe-plugin.toml is not valid UTF-8")?;
-    let manifest = PluginManifest::from_toml_str(text).map_err(|e| anyhow!("{e}"))?;
+    let manifest = PluginManifest::from_toml_str(text)?;
     Ok((manifest, bytes))
 }
 
@@ -765,33 +771,194 @@ fn github_client() -> Result<GitHubClient> {
 pub async fn latest_release_tag(owner: &str, repo: &str) -> Result<Option<String>> {
     let client = github_client()?;
     match client.latest_release(owner, repo).await {
-        Ok(release) => Ok(Some(release.tag_name)),
-        Err(GitHubError::NotFound { .. }) => Ok(None),
+        Ok(release) if !release.draft && !release.prerelease => Ok(Some(release.tag_name)),
+        Ok(_) | Err(GitHubError::NotFound { .. }) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
-/// First candidate in `candidates` that still has a published, non-prerelease
-/// GitHub release for `owner/repo`.
-pub(super) async fn first_published_release_tag(
+/// Select and fetch a verified featured release, or return the ordinary latest tag.
+/// The installed-version floor applies only to fallback, not the latest release itself.
+pub(super) async fn preferred_release(
     owner: &str,
     repo: &str,
-    candidates: Vec<MatchedReleaseTag>,
-) -> Result<Option<MatchedReleaseTag>> {
-    if candidates.is_empty() {
+    installed: Option<&str>,
+    include_equal: bool,
+    dev: bool,
+    operation: Option<Arc<crate::session::StorageFlock>>,
+) -> Result<Option<(String, Option<FetchedPlugin>)>> {
+    let Some(latest) = latest_release_tag(owner, repo).await? else {
         return Ok(None);
+    };
+    if dev {
+        return Ok(Some((latest, None)));
     }
-    let client = github_client()?;
-    for candidate in candidates {
-        match client.release_by_tag(owner, repo, &candidate.tag).await {
-            Ok(release) if !release.draft && !release.prerelease => {
-                return Ok(Some(candidate));
+    let index = super::featured::FeaturedIndex::load()?;
+    let Some(entry) = index.for_source(&format!("gh:{owner}/{repo}")) else {
+        return Ok(Some((latest, None)));
+    };
+    if entry.versions.is_empty() {
+        bail!("{owner}/{repo} has no pinned release yet");
+    }
+    let mut mismatch = None;
+    let pinned_latest = entry.pinned_version_for_tag(&latest);
+    if let Some(version) = pinned_latest {
+        match fetch_pinned(owner, repo, &latest, version, entry, operation.clone()).await {
+            Ok(Some(fetched)) => return Ok(Some((latest, Some(fetched)))),
+            Ok(None) => (),
+            Err(error) if error.is::<super::install::ReservedNamespaceRefusal>() => {
+                mismatch = Some(error);
             }
-            Ok(_) | Err(GitHubError::NotFound { .. }) => continue,
-            Err(e) => return Err(e.into()),
+            Err(error) => return Err(error),
+        }
+    } else if super::featured::parse_orderable_version(&latest).is_none() {
+        // An ordinary release with an opaque tag is checked against its manifest pin.
+        return Ok(Some((latest, None)));
+    }
+
+    let mut versions = entry.pinned_fallback_versions(&latest, installed, include_equal);
+    // Another spelling can point to the right tree without changing the selected version.
+    if let Some(version) = pinned_latest.filter(|version| {
+        installed.is_none_or(|installed| {
+            super::featured::version_ordering(version, installed)
+                .is_some_and(|order| order.is_gt() || (include_equal && order.is_eq()))
+        })
+    }) {
+        versions.insert(0, version.to_owned());
+    }
+    if versions.is_empty() {
+        return mismatch.map_or(Ok(None), Err);
+    }
+    let source = PluginSource::Github {
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        reference: None,
+    };
+    let url = source
+        .github_clone_url()
+        .context("missing GitHub clone URL")?;
+    let listing_operation = operation.clone();
+    let (versions, tags) = tokio::task::spawn_blocking(move || {
+        let tags = ls_remote_matching_tags(&url, &versions, listing_operation)?;
+        Ok::<_, anyhow::Error>((versions, tags))
+    })
+    .await
+    .context("ls-remote task failed")??;
+    let client = github_client()?;
+    for version in versions {
+        if mismatch.is_some()
+            && installed.is_some_and(|installed| {
+                !super::featured::version_ordering(&version, installed)
+                    .is_some_and(|order| order.is_gt())
+            })
+        {
+            break;
+        }
+        let has_tag = tags.iter().any(|tag| tag.version == version);
+        for name in candidate_tag_names(&version) {
+            let tag = tags
+                .iter()
+                .find(|tag| tag.tag == name && tag.version == version);
+            if name == latest || (has_tag && tag.is_none()) {
+                continue;
+            }
+            match client.release_by_tag(owner, repo, &name).await {
+                Ok(release) if !release.draft && !release.prerelease => (),
+                Ok(_) | Err(GitHubError::NotFound { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            }
+            let tag = tag.with_context(|| {
+                format!("published release {name:?} of {owner}/{repo} has no Git tag")
+            })?;
+            match fetch_pinned(owner, repo, &tag.tag, &version, entry, operation.clone()).await {
+                Ok(Some(fetched)) => {
+                    if fetched.resolved_commit.as_deref() != Some(tag.commit.as_str()) {
+                        fetched.cleanup().await?;
+                        bail!(
+                            "release tag {:?} moved while it was fetched; check again",
+                            tag.tag
+                        );
+                    }
+                    return Ok(Some((name, Some(fetched))));
+                }
+                Ok(None) => (),
+                Err(error) if error.is::<super::install::ReservedNamespaceRefusal>() => {
+                    mismatch.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
-    Ok(None)
+    mismatch.map_or(Ok(None), Err)
+}
+
+/// Refuse both a different pinned version and a different tree at the expected version.
+async fn fetch_pinned(
+    owner: &str,
+    repo: &str,
+    tag: &str,
+    version: &str,
+    entry: &super::featured::FeaturedEntry,
+    operation: Option<Arc<crate::session::StorageFlock>>,
+) -> Result<Option<FetchedPlugin>> {
+    let source = PluginSource::Github {
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        reference: Some(tag.to_owned()),
+    };
+    let operation = match operation {
+        Some(operation) => operation,
+        None => super::install::begin_operation()?,
+    };
+    let mut fetched = match fetch(&source, Some(operation)).await {
+        Ok(fetched) => fetched,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<ManifestError>(),
+                Some(ManifestError::UnsupportedApiVersion { .. })
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    let result = if fetched.manifest.version != version {
+        Err(super::install::FallbackVersionMismatch {
+            id: fetched.manifest.id.as_str().to_owned(),
+            expected: version.to_owned(),
+            actual: fetched.manifest.version.clone(),
+        }
+        .into())
+    } else if entry.pin_mismatch(version, &fetched.tree_hash).is_some() {
+        Err(super::install::ReservedNamespaceRefusal::TreeHashMismatch {
+            id: fetched.manifest.id.as_str().to_owned(),
+            version: version.to_owned(),
+        }
+        .into())
+    } else if fetched
+        .manifest
+        .host_compat(env!("CARGO_PKG_VERSION"))
+        .is_err()
+        || fetched
+            .manifest
+            .capabilities
+            .iter()
+            .any(|cap| !cap.is_known())
+    {
+        Ok(None)
+    } else {
+        entry.verified_identity().cloned().map(Some)
+    };
+    match result {
+        Ok(Some(identity)) => {
+            fetched.featured_identity = Some(identity);
+            Ok(Some(fetched))
+        }
+        other => {
+            fetched.cleanup().await?;
+            other.map(|_| None)
+        }
+    }
 }
 
 pub(crate) fn is_full_commit_sha(s: &str) -> bool {

@@ -7,7 +7,7 @@ import { OverflowMenu, type OverflowItem } from "../OverflowMenu";
 import { CopyCommand } from "../UpdateBanner";
 import { WARNING_PILL } from "./PluginBadges";
 import { PluginIdentityIcon } from "./PluginIdentityIcon";
-import { githubUrl } from "./installedPlugins";
+import { githubUrl, withdrawnHint } from "./installedPlugins";
 import { SuggestionSwitch } from "./suggestionsShared";
 
 export const WEB_PLUGIN_ID = "aoe.web";
@@ -38,6 +38,7 @@ export function PluginRow({
   onUninstall,
 }: Props) {
   const repo = githubUrl(plugin.source);
+  const hint = withdrawnHint(update, readOnly);
   const [row, setRow] = useState<HTMLDivElement | null>(null);
   const uninstall = () => onUninstall(row?.querySelector<HTMLElement>('[aria-haspopup="menu"]') ?? null);
   const menu: OverflowItem[] = [
@@ -87,6 +88,7 @@ export function PluginRow({
               needs approval
             </span>
           )}
+          {plugin.withdrawn && <span className={WARNING_PILL}>withdrawn</span>}
           {plugin.validation === "dev" && <span className={WARNING_PILL}>dev</span>}
         </div>
         {plugin.id === WEB_PLUGIN_ID ? (
@@ -98,6 +100,7 @@ export function PluginRow({
         ) : (
           <p className="mt-0.5 truncate text-meta text-text-secondary">{plugin.description}</p>
         )}
+        {hint && <p className="mt-0.5 text-meta text-text-secondary">This version was withdrawn. {hint}</p>}
         {update?.error && (
           <p className="mt-0.5 text-meta text-status-error-text">Update check failed: {update.error}</p>
         )}
@@ -105,12 +108,14 @@ export function PluginRow({
       {updateButton}
       {!readOnly && (
         <div className="relative flex shrink-0 items-center gap-3">
-          <SuggestionSwitch
-            label={`Enable ${plugin.name}`}
-            checked={plugin.enabled}
-            disabled={toggleBusy}
-            onChange={onToggle}
-          />
+          {!plugin.withdrawn && (
+            <SuggestionSwitch
+              label={`Enable ${plugin.name}`}
+              checked={plugin.enabled}
+              disabled={toggleBusy}
+              onChange={onToggle}
+            />
+          )}
           {/* A row with nothing in its menu keeps the ⋯ slot, so the switches stay in line. */}
           {!plugin.builtin &&
             (menu.length > 0 ? (

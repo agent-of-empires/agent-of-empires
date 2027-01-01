@@ -1157,7 +1157,7 @@
         "web/src/components/settings/PluginBadges.tsx",
         "web/src/components/settings/installedPlugins.ts"
       ],
-      "notes": "Browser: a plugin's own address, the way back on a wide screen and a phone, and a ?field= link. Installed: Yours and Built in, an update offered and counted after a check, nothing of your own, and a phone's row. Vitest: the lists, the update count and the stored last check."
+      "notes": "Browser: a plugin's own address, the way back on a wide screen and a phone, and a ?field= link. Installed: Yours and Built in, an update offered and counted after a check, nothing of your own, and a phone's row. Vitest: the lists, the update count, the stored last check, and an active plugin that a check finds withdrawn, in the list and on its open page."
     },
     {
       "id": "settings.structured-widgets",

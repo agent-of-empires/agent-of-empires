@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use agent_of_empires::plugin::featured::Withdrawn;
 use agent_of_empires::plugin::install::{self, UpdatePreview};
 use agent_of_empires::plugin::lockfile::Lockfile;
 use agent_of_empires::plugin::registry::PluginRegistry;
@@ -46,6 +47,46 @@ fn write_plugin_dir(parent: &Path, manifest: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
     dir
+}
+
+#[cfg(unix)]
+#[test]
+fn a_delayed_page_launch_refuses_to_run_from_a_replacement_directory() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    for leaf in ["acme.board", "board's checkout"] {
+        let app = TempDir::new().unwrap();
+        let id = "acme.board";
+        let dir = app.path().join("plugins").join(leaf);
+        std::fs::create_dir_all(&dir).unwrap();
+        let metadata = dir.metadata().unwrap();
+        let generation = format!("{}:{}", metadata.dev(), metadata.ino());
+        let program = dir.join("view");
+        let launch = || {
+            Command::new(env!("CARGO_BIN_EXE_aoe"))
+                .arg("__plugin-page-exec")
+                .arg(app.path())
+                .arg(id)
+                .arg(&dir)
+                .args([&generation, "/bin/sh"])
+                .arg(&program)
+                .output()
+                .unwrap()
+        };
+        std::fs::write(&program, "echo old generation\n").unwrap();
+        let old = launch();
+        assert!(old.status.success(), "{old:?}");
+        assert_eq!(old.stdout, b"old generation\n");
+
+        std::fs::rename(&dir, dir.with_extension("old")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&program, "echo replacement generation\n").unwrap();
+        let delayed = launch();
+        assert!(!delayed.status.success(), "{delayed:?}");
+        assert!(delayed.stdout.is_empty(), "{delayed:?}");
+        assert!(String::from_utf8_lossy(&delayed.stderr).contains("changed before"));
+    }
 }
 
 fn load_registry() -> PluginRegistry {
@@ -123,6 +164,7 @@ fn tag_bare_repo(base: &Path, owner: &str, repo: &str, tag: &str, force: bool) {
 
 struct ReleaseSpec<'a> {
     tag: &'a str,
+    draft: bool,
     prerelease: bool,
 }
 
@@ -130,6 +172,7 @@ impl<'a> ReleaseSpec<'a> {
     fn published(tag: &'a str) -> Self {
         Self {
             tag,
+            draft: false,
             prerelease: false,
         }
     }
@@ -137,7 +180,15 @@ impl<'a> ReleaseSpec<'a> {
     fn prerelease(tag: &'a str) -> Self {
         Self {
             tag,
+            draft: false,
             prerelease: true,
+        }
+    }
+
+    fn draft(tag: &'a str) -> Self {
+        Self {
+            draft: true,
+            ..Self::published(tag)
         }
     }
 }
@@ -153,9 +204,9 @@ async fn spawn_releases(
 ) -> tokio::task::JoinHandle<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let json_route = |tag: &str, prerelease: bool| {
+    let json_route = |tag: &str, draft: bool, prerelease: bool| {
         let body = format!(
-            r#"{{"tag_name":"{tag}","draft":false,"prerelease":{prerelease},"assets":[]}}"#
+            r#"{{"tag_name":"{tag}","draft":{draft},"prerelease":{prerelease},"assets":[]}}"#
         );
         axum::routing::get(move || {
             let body = body.clone();
@@ -169,7 +220,7 @@ async fn spawn_releases(
     };
     let mut app = axum::Router::new().route(
         &format!("/repos/{owner}/{repo}/releases/latest"),
-        json_route(latest, false),
+        json_route(latest, false, false),
     );
     let mut served_latest = false;
     for release in releases {
@@ -178,13 +229,13 @@ async fn spawn_releases(
         }
         app = app.route(
             &format!("/repos/{owner}/{repo}/releases/tags/{}", release.tag),
-            json_route(release.tag, release.prerelease),
+            json_route(release.tag, release.draft, release.prerelease),
         );
     }
     if !served_latest {
         app = app.route(
             &format!("/repos/{owner}/{repo}/releases/tags/{latest}"),
-            json_route(latest, false),
+            json_route(latest, false, false),
         );
     }
     std::env::set_var("AOE_UPDATE_API_BASE", &base_url);
@@ -299,6 +350,7 @@ api_version = 2
     let needs_update = || async {
         update_check::outdated()
             .await
+            .unwrap()
             .into_iter()
             .find(|s| s.id == "acme.local")
             .expect("present")
@@ -523,14 +575,36 @@ async fn unverified_github_sources_require_confirmation_without_yes() {
 async fn status_of(id: &str) -> agent_of_empires::plugin::update_check::UpdateStatus {
     update_check::outdated()
         .await
+        .unwrap()
         .into_iter()
         .find(|s| s.id == id)
         .unwrap_or_else(|| panic!("{id} is present"))
 }
 
-/// Only a release this build pins by version and tree hash counts as an
-/// update. A newer upstream release with no pin is not advertised, while the
-/// pinned control still previews and installs through the update path.
+/// Serve `aoe-plugin.toml` at each tag as raw.githubusercontent.com does, through
+/// `AOE_GITHUB_RAW_BASE`.
+async fn spawn_raw_manifests(
+    owner: &str,
+    repo: &str,
+    manifests: &[(&str, String)],
+) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut app = axum::Router::new();
+    for (tag, manifest) in manifests {
+        let manifest = manifest.clone();
+        app = app.route(
+            &format!("/{owner}/{repo}/{tag}/aoe-plugin.toml"),
+            axum::routing::get(move || async move { manifest }),
+        );
+    }
+    std::env::set_var("AOE_GITHUB_RAW_BASE", format!("http://127.0.0.1:{port}"));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() })
+}
+
+/// Only a pinned release this aoe can run counts as an update: not a newer upstream
+/// release with no pin, nor a pinned one that needs a newer aoe. An install takes the
+/// newest pin that runs.
 #[tokio::test]
 #[serial]
 async fn outdated_advertises_only_featured_pinned_releases() {
@@ -551,9 +625,23 @@ async fn outdated_advertises_only_featured_pinned_releases() {
     let work = base.path().join("work");
     let v1_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
     write_featured_versions(base.path(), id, source, &[("1.0.0", v1_hash.as_str())]);
-    let v1_server = spawn_latest_release("agent-of-empires", "pinned", "v1.0.0").await;
+    let too_new = manifest("2.0.0").replace("api_version = 2", "api_version = 4")
+        + "aoe_version = \">=999.0.0\"\n";
+    let unknown_access = manifest("3.0.0") + "capabilities = [\"future.permission\"]\n";
+    let server = spawn_raw_manifests(
+        "agent-of-empires",
+        "pinned",
+        &[
+            ("v1.0.0", manifest("1.0.0")),
+            ("v1.1.0", manifest("1.1.0")),
+            ("v2.0.0", too_new.clone()),
+            ("v3.0.0", unknown_access.clone()),
+        ],
+    )
+    .await;
+    let initial = spawn_latest_release("agent-of-empires", "pinned", "v1.0.0").await;
     install::install(source, true, false).await.unwrap();
-    v1_server.abort();
+    initial.abort();
 
     // Upstream publishes 1.1.0; this build has no vetted tree for it.
     push_new_commit(
@@ -563,37 +651,265 @@ async fn outdated_advertises_only_featured_pinned_releases() {
         &[("aoe-plugin.toml", &manifest("1.1.0"))],
     );
     tag_bare_repo(base.path(), "agent-of-empires", "pinned", "v1.1.0", false);
-    let v2_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
-    let server = spawn_latest_release("agent-of-empires", "pinned", "v1.1.0").await;
+    let v11_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    let unpinned = spawn_releases(
+        "agent-of-empires",
+        "pinned",
+        "v1.1.0",
+        &[ReleaseSpec::published("v1.0.0")],
+    )
+    .await;
     let status = status_of(id).await;
     assert!(
         !status.needs_update && status.error.is_none(),
         "a newer unpinned release is not an update: {status:?}"
     );
 
-    // The same release, once pinned, is an installable update.
+    unpinned.abort();
+
+    // The pinned latest has a real, correctly hashed tree, but needs a future host.
+    push_new_commit(
+        base.path(),
+        "agent-of-empires",
+        "pinned",
+        &[("aoe-plugin.toml", &too_new)],
+    );
+    tag_bare_repo(base.path(), "agent-of-empires", "pinned", "v2.0.0", false);
+    let v2_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    push_new_commit(
+        base.path(),
+        "agent-of-empires",
+        "pinned",
+        &[("aoe-plugin.toml", &unknown_access)],
+    );
+    tag_bare_repo(base.path(), "agent-of-empires", "pinned", "v3.0.0", false);
+    let v3_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    let future = spawn_releases(
+        "agent-of-empires",
+        "pinned",
+        "v2.0.0",
+        &[
+            ReleaseSpec::published("v1.0.0"),
+            ReleaseSpec::published("v1.1.0"),
+            ReleaseSpec::published("v3.0.0"),
+        ],
+    )
+    .await;
     write_featured_versions(
         base.path(),
         id,
         source,
-        &[("1.1.0", v2_hash.as_str()), ("1.0.0", v1_hash.as_str())],
+        &[
+            ("3.0.0", v3_hash.as_str()),
+            ("2.0.0", v2_hash.as_str()),
+            ("1.1.0", v11_hash.as_str()),
+            ("1.0.0", v1_hash.as_str()),
+        ],
     );
     let status = status_of(id).await;
     assert_eq!(status.current, "1.0.0");
     assert_eq!(status.available.as_deref(), Some("1.1.0"), "{status:?}");
     assert!(status.needs_update, "{status:?}");
 
-    install::update(id, true).await.unwrap();
-    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "1.1.0");
+    let fingerprint = match install::preview_update(id, false).await.unwrap() {
+        UpdatePreview::SafeUpdate {
+            to_version,
+            fingerprint,
+            ..
+        } => {
+            assert_eq!(to_version, "1.1.0");
+            fingerprint
+        }
+        other => panic!("expected a safe fallback to 1.1.0, got {other:?}"),
+    };
+    let report =
+        install::apply_update(id, Some(fingerprint), false, install::OperationLog::Inherit)
+            .await
+            .unwrap();
+    assert_eq!(report.version, "1.1.0");
+    assert_eq!(report.validation.as_str(), "featured");
+    let locked = || Lockfile::load().unwrap().get(id).unwrap().clone();
+    assert_eq!(locked().tree_hash, v11_hash);
+    assert_eq!(locked().requested_ref.as_deref(), Some("v1.1.0"));
     assert!(
         !status_of(id).await.needs_update,
         "the update is now current"
     );
 
+    // Keep the installed version normally pinned, but remove its upstream release.
+    // With no eligible pin at or above 1.1.0, fallback must not downgrade it.
+    future.abort();
+    let future = spawn_releases(
+        "agent-of-empires",
+        "pinned",
+        "v2.0.0",
+        &[ReleaseSpec::published("v1.0.0")],
+    )
+    .await;
+    write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[
+            ("1.0.0", &v1_hash),
+            ("1.1.0", &v11_hash),
+            ("2.0.0", &v2_hash),
+        ],
+    );
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.available.is_none(),
+        "{status:?}"
+    );
+    assert!(status.withdrawn.is_none(), "{status:?}");
+    assert!(!matches!(
+        install::preview_update(id, false).await,
+        Ok(UpdatePreview::SafeUpdate { .. } | UpdatePreview::ConsentRequired { .. })
+    ));
+    if let Ok(report) = install::apply_update(id, None, false, install::OperationLog::Inherit).await
+    {
+        assert_eq!(
+            report.version, "1.1.0",
+            "apply must not downgrade a normal install"
+        );
+    }
+    assert_eq!(locked().version, "1.1.0");
+    assert_eq!(locked().tree_hash, v11_hash);
+
+    // With the same upstream releases and pins, explicit revocation allows the older fallback.
+    agent_of_empires::plugin::reload_registry();
+    let index = write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[("1.0.0", &v1_hash), ("2.0.0", &v2_hash)],
+    );
+    let pinned = std::fs::read_to_string(&index).unwrap();
+    let revoked = pinned + "revoked = [\"1.1.0\"]\n";
+    std::fs::write(&index, &revoked).unwrap();
+    let registry = load_registry();
+    assert!(registry.get(id).is_none());
+    // Its row shows it, so it is no load problem as well.
+    assert!(registry.load_errors().is_empty());
+    assert_eq!(registry.withdrawal_notices().len(), 1);
+    let listed = registry.listed();
+    assert!(listed.iter().any(|p| p.id == id && p.withdrawn));
+    // The check also brings the live registry, which the Clients list, up to date.
+    assert!(agent_of_empires::plugin::registry().get(id).is_some());
+    let status = status_of(id).await;
+    assert_eq!(status.available.as_deref(), Some("1.0.0"), "{status:?}");
+    assert_eq!(status.withdrawn, Some(Withdrawn::Update));
+    assert!(status.needs_update && status.error.is_none(), "{status:?}");
+    assert!(agent_of_empires::plugin::registry().get(id).is_none());
+    match install::preview_update(id, false).await.unwrap() {
+        UpdatePreview::SafeUpdate { to_version, .. } => assert_eq!(to_version, "1.0.0"),
+        other => panic!("expected a safe replacement at 1.0.0, got {other:?}"),
+    }
+
+    // Without another pin the check still succeeds, and says that nothing replaces it.
+    let index = write_featured_versions(base.path(), id, source, &[]);
+    let no_pins = std::fs::read_to_string(&index).unwrap() + "revoked = [\"1.1.0\"]\n";
+    std::fs::write(&index, no_pins).unwrap();
+    let status = status_of(id).await;
+    assert_eq!(status.withdrawn, Some(Withdrawn::NoReplacement));
+    assert!(status.error.is_none() && !status.needs_update);
+    std::fs::write(&index, &revoked).unwrap();
+
+    // Automatic updates replace it without asking.
+    let sweep = agent_of_empires::plugin::auto_update::sweep(&Config::load().unwrap(), None).await;
+    assert_eq!(sweep.applied, [id], "{sweep:?}");
+    assert!(load_registry().get(id).is_some());
+    assert_eq!(locked().version, "1.0.0");
+    assert_eq!(locked().tree_hash, v1_hash);
+    future.abort();
     server.abort();
     std::env::remove_var("AOE_FEATURED_INDEX_PATH");
     std::env::remove_var("AOE_GITHUB_CLONE_BASE");
+    std::env::remove_var("AOE_GITHUB_RAW_BASE");
+}
+
+/// `v1.0.0` and `1.0.0` can name different trees; install and the update check take the pinned one,
+/// or else that of the next older pin, but never go back behind the installed version for it.
+#[tokio::test]
+#[serial]
+async fn the_pinned_tree_decides_between_two_refs_of_one_version() {
+    let _home = isolate();
     std::env::remove_var("AOE_UPDATE_API_BASE");
+    let (id, owner, repo) = ("agent-of-empires.pinned", "agent-of-empires", "pinned");
+    let source = "gh:agent-of-empires/pinned";
+    let base = tempfile::tempdir().unwrap();
+    let work = base.path().join("work");
+    let manifest = |version: &str| {
+        format!("id = \"{id}\"\nname = \"Pinned\"\nversion = \"{version}\"\napi_version = 2\n")
+    };
+    make_bare_repo(base.path(), owner, repo, &[("README", "init")]);
+    let (mut raw, mut pins) = (Vec::new(), Vec::new());
+    for version in ["1.0.0", "1.1.0"] {
+        let toml = manifest(version);
+        for (tag, readme) in [(format!("v{version}"), "other"), (version.into(), "pinned")] {
+            let files = [("aoe-plugin.toml", toml.as_str()), ("README", readme)];
+            push_new_commit(base.path(), owner, repo, &files);
+            tag_bare_repo(base.path(), owner, repo, &tag, false);
+            raw.push((tag, toml.clone()));
+        }
+        pins.push(agent_of_empires::plugin::integrity::tree_hash(&work).unwrap());
+    }
+    // The only ref of 1.3.0, on another tree than its pin.
+    let toml = manifest("1.3.0");
+    push_new_commit(base.path(), owner, repo, &[("aoe-plugin.toml", &toml)]);
+    tag_bare_repo(base.path(), owner, repo, "v1.3.0", false);
+    raw.push(("v1.3.0".into(), toml));
+    // Served, but the repository has no such tag to clone.
+    raw.push(("v1.2.0".into(), manifest("1.2.0")));
+    // Latest is unpinned; both aliases and the API-only 1.2.0 are published.
+    let latest = manifest("9.0.0");
+    push_new_commit(base.path(), owner, repo, &[("aoe-plugin.toml", &latest)]);
+    tag_bare_repo(base.path(), owner, repo, "v9.0.0", false);
+    raw.push(("v9.0.0".into(), latest));
+    let raw: Vec<_> = raw.iter().map(|(t, m)| (t.as_str(), m.clone())).collect();
+    let server = spawn_raw_manifests(owner, repo, &raw).await;
+    let releases: Vec<_> = raw
+        .iter()
+        .map(|(tag, _)| ReleaseSpec::published(tag))
+        .collect();
+    let release_server = spawn_releases(owner, repo, "v9.0.0", &releases).await;
+
+    // 1.2.0 cannot be cloned, which does not prove that it is not the pinned release.
+    let unreadable = [("1.2.0", "sha256:unused"), ("1.0.0", &pins[0])];
+    write_featured_versions(base.path(), id, source, &unreadable);
+    assert!(install::install(source, true, false).await.is_err());
+
+    let unused = [("1.1.0", "sha256:unused"), ("1.0.0", &pins[0])];
+    write_featured_versions(base.path(), id, source, &unused);
+    install::install(source, true, false).await.unwrap();
+    let locked = || Lockfile::load().unwrap().get(id).unwrap().clone();
+    assert_eq!(locked().tree_hash, pins[0]);
+
+    // Neither tree is the pinned one: nothing is offered or installed, not even the older pin.
+    assert!(!status_of(id).await.needs_update);
+    let error = install::update(id, true).await.unwrap_err().to_string();
+    assert!(error.contains("does not hash to its pinned"), "{error}");
+
+    write_featured_versions(base.path(), id, source, &unreadable);
+    assert!(status_of(id).await.error.is_some());
+
+    // A refused release does not hide the newer pin below it.
+    let below = [
+        ("1.3.0", "sha256:unused"),
+        ("1.1.0", pins[1].as_str()),
+        ("1.0.0", &pins[0]),
+    ];
+    write_featured_versions(base.path(), id, source, &below);
+    let status = status_of(id).await;
+    assert_eq!(status.available.as_deref(), Some("1.1.0"), "{status:?}");
+    install::update(id, true).await.unwrap();
+    assert_eq!(locked().tree_hash, pins[1]);
+
+    release_server.abort();
+    server.abort();
+    std::env::remove_var("AOE_FEATURED_INDEX_PATH");
+    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
+    std::env::remove_var("AOE_GITHUB_RAW_BASE");
 }
 
 #[tokio::test]
@@ -677,7 +993,7 @@ async fn unpinned_newer_release_falls_back_to_newest_pinned_featured_update() {
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("not pinned in this build"),
+        err.to_string().contains("is not a pinned featured release"),
         "explicit unpinned ref must be refused: {err:#}"
     );
 
@@ -726,7 +1042,7 @@ async fn featured_update_fallback_handles_unprefixed_tag_and_explicit_unpinned_s
     install::install(&source, true, false).await.unwrap();
     v27_server.abort();
 
-    let v30_hash = fixture.commit_tag("0.30.0", "0.30.0");
+    let v30_hash = fixture.commit_tag("0.30.0", "0.30");
     let _v31_hash = fixture.commit_tag("0.31.0", "0.31.0");
 
     fixture.pin(&[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())]);
@@ -734,7 +1050,7 @@ async fn featured_update_fallback_handles_unprefixed_tag_and_explicit_unpinned_s
         .serve(
             "0.31.0",
             &[
-                ReleaseSpec::published("0.30.0"),
+                ReleaseSpec::published("0.30"),
                 ReleaseSpec::published("0.31.0"),
             ],
         )
@@ -752,7 +1068,7 @@ async fn featured_update_fallback_handles_unprefixed_tag_and_explicit_unpinned_s
             .unwrap()
             .requested_ref
             .as_deref(),
-        Some("0.30.0")
+        Some("0.30")
     );
 
     // An explicit unpinned @ref in config is still refused by update even though 0.30.0 is pinned.
@@ -762,7 +1078,7 @@ async fn featured_update_fallback_handles_unprefixed_tag_and_explicit_unpinned_s
     .unwrap();
     let err = install::preview_update(id, false).await.unwrap_err();
     assert!(
-        err.to_string().contains("not pinned in this build"),
+        err.to_string().contains("is not a pinned featured release"),
         "explicit unpinned source ref must still be refused: {err:#}"
     );
     server.abort();
@@ -792,6 +1108,18 @@ async fn featured_update_fallback_skips_withdrawn_pinned_releases() {
         ("0.30.0", v30_hash.as_str()),
     ]);
 
+    let draft = fixture
+        .serve(
+            "v0.31.0",
+            &[
+                ReleaseSpec::published("v0.29.0"),
+                ReleaseSpec::draft("v0.30.0"),
+            ],
+        )
+        .await;
+    assert_eq!(status_of(id).await.available.as_deref(), Some("0.29.0"));
+    draft.abort();
+
     // 0.30.0 is marked prerelease on GitHub, so fallback skips it for 0.29.0.
     let server = fixture
         .serve(
@@ -807,8 +1135,16 @@ async fn featured_update_fallback_skips_withdrawn_pinned_releases() {
     let status = status_of(id).await;
     assert_eq!(status.available.as_deref(), Some("0.29.0"), "{status:?}");
     assert!(status.needs_update && status.error.is_none(), "{status:?}");
+    match install::preview_update(id, false).await.unwrap() {
+        UpdatePreview::SafeUpdate { to_version, .. } => assert_eq!(to_version, "0.29.0"),
+        other => panic!("expected a safe fallback to 0.29.0, got {other:?}"),
+    }
     let report = install::update(id, true).await.unwrap();
     assert_eq!(report.version, "0.29.0");
+    assert_eq!(
+        Lockfile::load().unwrap().get(id).unwrap().tree_hash,
+        v29_hash
+    );
     server.abort();
 
     // With 0.30.0 deleted on GitHub (404) and 0.29.0 installed, no update is offered.
@@ -844,7 +1180,7 @@ async fn featured_update_fallback_refuses_tag_pointing_to_older_pinned_version()
     let source = fixture.source();
 
     let v27_hash = fixture.commit_tag("0.27.0", "v0.27.0");
-    let v28_hash = fixture.commit_tag("0.28.0", "v0.28.0");
+    let v28_hash = fixture.commit_tag("0.28.0", "v0.28");
     // Point fallback tag v0.30.0 at 0.28.0's pinned commit/tree.
     fixture.tag_current("v0.30.0");
     let v29_hash = fixture.commit_tag("0.29.0", "v0.29.0");
@@ -864,7 +1200,7 @@ async fn featured_update_fallback_refuses_tag_pointing_to_older_pinned_version()
         .serve(
             "v0.31.0",
             &[
-                ReleaseSpec::published("v0.28.0"),
+                ReleaseSpec::published("v0.28"),
                 ReleaseSpec::published("v0.29.0"),
                 ReleaseSpec::published("v0.30.0"),
                 ReleaseSpec::published("v0.31.0"),
@@ -894,7 +1230,7 @@ async fn featured_update_fallback_refuses_tag_pointing_to_older_pinned_version()
         .serve(
             "v0.31.0",
             &[
-                ReleaseSpec::published("v0.28.0"),
+                ReleaseSpec::published("v0.28"),
                 ReleaseSpec::published("v0.29.0"),
                 ReleaseSpec::published("v0.30.0"),
                 ReleaseSpec::published("v0.31.0"),
@@ -915,7 +1251,7 @@ async fn featured_update_fallback_refuses_tag_pointing_to_older_pinned_version()
     fallback_server.abort();
 
     // Normal latest-release repair/rollback (no fallback) still installs 0.28.0.
-    let v28_server = fixture.serve("v0.28.0", &[]).await;
+    let v28_server = fixture.serve("v0.28", &[]).await;
     let report = install::update(id, true).await.unwrap();
     assert_eq!(report.version, "0.28.0");
     assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.28.0");
@@ -940,6 +1276,10 @@ async fn community_update_follows_older_latest_release_after_withdrawal() {
 
     // Author withdraws 2.0.0 so latest is 1.9.0 again.
     let v19_server = fixture.serve("v1.9.0", &[]).await;
+    match install::preview_update(id, false).await.unwrap() {
+        UpdatePreview::SafeUpdate { to_version, .. } => assert_eq!(to_version, "1.9.0"),
+        other => panic!("expected a safe rollback to 1.9.0, got {other:?}"),
+    }
     let report = install::update(id, true).await.unwrap();
     assert_eq!(report.version, "1.9.0");
     assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "1.9.0");
@@ -1496,7 +1836,7 @@ async fn auto_update_applies_clean_github_update() {
     install::install("gh:acme/upd@main", true, false)
         .await
         .unwrap();
-    let before = update_check::outdated().await;
+    let before = update_check::outdated().await.unwrap();
     let s = before.iter().find(|s| s.id == "acme.upd").expect("present");
     assert!(
         !s.needs_update && s.error.is_none(),
@@ -1505,12 +1845,12 @@ async fn auto_update_applies_clean_github_update() {
 
     // A clean (no consent change) newer version on the remote.
     push_new_commit(base.path(), "acme", "upd", &[("aoe-plugin.toml", &v2)]);
-    let after = update_check::outdated().await;
+    let after = update_check::outdated().await.unwrap();
     let s = after.iter().find(|s| s.id == "acme.upd").expect("present");
     assert!(s.needs_update, "new commit detected: {s:?}");
     let rec = std::sync::Arc::new(RecordingNotifier::default());
     let notifier: std::sync::Arc<dyn auto_update::UpdateNotifier> = rec.clone();
-    let summary = auto_update::sweep(Some(&notifier)).await;
+    let summary = auto_update::sweep(&Config::load().unwrap(), Some(&notifier)).await;
     assert_eq!(summary.applied, vec!["acme.upd".to_string()], "{summary:?}");
     assert_eq!(
         rec.applied.lock().unwrap().as_slice(),
@@ -1636,6 +1976,25 @@ impl auto_update::UpdateNotifier for RecordingNotifier {
     }
 }
 
+/// A sweep that lost the config midway reports a failure, so that the Daemon tries again.
+#[tokio::test]
+#[serial]
+async fn a_sweep_fails_when_the_config_becomes_unreadable() {
+    let _home = isolate();
+    let src = tempfile::tempdir().unwrap();
+    let manifest = "id = \"acme.local\"\nname = \"Local\"\nversion = \"0.1.0\"\napi_version = 2\n";
+    let dir = write_plugin_dir(src.path(), manifest);
+    install::install(dir.to_str().unwrap(), true, false)
+        .await
+        .unwrap();
+    std::fs::write(dir.join("added.txt"), "changed").unwrap();
+    let mut config = Config::load().unwrap();
+    config.updates.auto_update_plugins = true;
+    let path = agent_of_empires::session::get_app_dir().unwrap();
+    std::fs::write(path.join("config.toml"), "not toml").unwrap();
+    assert!(!auto_update::run_if_enabled(&config, None).await);
+}
+
 #[tokio::test]
 #[serial]
 async fn sweep_notifies_then_respects_a_dismissal() {
@@ -1650,7 +2009,7 @@ async fn sweep_notifies_then_respects_a_dismissal() {
     // First sweep: not dismissed, so the consent-needed skip notifies.
     let rec = std::sync::Arc::new(RecordingNotifier::default());
     let notifier: std::sync::Arc<dyn auto_update::UpdateNotifier> = rec.clone();
-    auto_update::sweep(Some(&notifier)).await;
+    auto_update::sweep(&Config::load().unwrap(), Some(&notifier)).await;
     assert_eq!(
         rec.needs_approval.lock().unwrap().as_slice(),
         ["acme.upd".to_string()],
@@ -1670,7 +2029,7 @@ async fn sweep_notifies_then_respects_a_dismissal() {
     install::dismiss_update("acme.upd", &fingerprint).unwrap();
     let rec2 = std::sync::Arc::new(RecordingNotifier::default());
     let notifier2: std::sync::Arc<dyn auto_update::UpdateNotifier> = rec2.clone();
-    auto_update::sweep(Some(&notifier2)).await;
+    auto_update::sweep(&Config::load().unwrap(), Some(&notifier2)).await;
     assert!(
         rec2.needs_approval.lock().unwrap().is_empty(),
         "a dismissed version does not re-notify",

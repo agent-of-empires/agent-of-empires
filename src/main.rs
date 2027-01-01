@@ -70,6 +70,9 @@ fn main() -> Result<()> {
     if helper == Some("__frozen-env") {
         return agent_of_empires::process::exec_frozen_environment();
     }
+    if helper == Some("__plugin-page-exec") {
+        return agent_of_empires::plugin::page_terminal::exec_view(&argv[2..]);
+    }
     if helper == Some("__opencode-yolo") {
         return agent_of_empires::process::exec_post_login_opencode_yolo();
     }

@@ -20,7 +20,9 @@ export function PluginNotificationsWidget({ value, save, row }: CustomWidgetProp
 
   const muted = Array.isArray(value) ? (value as string[]) : [];
   const notifying =
-    typeof plugins === "string" ? [] : plugins.filter((p) => p.enabled && p.capabilities.includes("notifications"));
+    typeof plugins === "string"
+      ? []
+      : plugins.filter((p) => p.enabled && !p.withdrawn && p.capabilities.includes("notifications"));
 
   return (
     // 18px apart, so each switch's 44px tap box stops short of the next one's.

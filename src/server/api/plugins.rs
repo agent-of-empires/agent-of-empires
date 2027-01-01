@@ -108,25 +108,32 @@ struct ListedPlugin {
     view: plugin::view::PluginView,
     /// The installed revision, which retires an update check made before a reinstall.
     revision: Option<String>,
+    /// Retires an update check made before the plugin's pins or withdrawals changed.
+    featured_revision: Option<String>,
 }
 
-/// `GET /api/plugins`: every known plugin plus load errors.
+/// `GET /api/plugins`: every loaded or withdrawn plugin plus load errors.
 pub async fn list_plugins(State(state): State<std::sync::Arc<AppState>>) -> Response {
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    let lock = match tokio::task::spawn_blocking(plugin::lockfile::Lockfile::load).await {
-        Ok(Ok(lock)) => lock,
-        // The list still works without it; an update check reports the error.
-        _ => Default::default(),
-    };
+    // The list still works without them; an update check reports the error.
+    let (lock, featured) = tokio::task::spawn_blocking(|| {
+        (
+            plugin::lockfile::Lockfile::load().unwrap_or_default(),
+            plugin::featured::FeaturedIndex::load().unwrap_or_default(),
+        )
+    })
+    .await
+    .unwrap_or_default();
     let registry = plugin::registry();
     let plugins: Vec<_> = registry
-        .all()
-        .iter()
-        .map(|p| ListedPlugin {
-            view: p.view(),
-            revision: lock.get(p.id()).map(|l| l.revision().to_string()),
+        .listed()
+        .into_iter()
+        .map(|view| ListedPlugin {
+            revision: lock.get(&view.id).map(|l| l.revision().to_string()),
+            featured_revision: featured.revision(&view.id),
+            view,
         })
         .collect();
     Json(json!({
@@ -850,12 +857,23 @@ fn annotate_entry_plugin_names(body: &mut serde_json::Value) {
 /// available. An explicit, on-demand network check (the dashboard "Check for
 /// updates" button), kept off the always-on `GET /api/plugins` list path so a
 /// settings render never blocks on git/network. Allowed in read-only mode: it
-/// reads remote state and mutates nothing.
+/// reads remote state and stores only the signed featured list.
 pub async fn plugin_updates(State(state): State<std::sync::Arc<AppState>>) -> Response {
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    Json(json!({ "updates": plugin::update_check::outdated().await })).into_response()
+    match plugin::update_check::outdated().await {
+        Ok(updates) => Json(json!({ "updates": updates })).into_response(),
+        Err(e) => {
+            tracing::warn!(target: "plugin.host", "plugin update check failed: {e:#}");
+            // Without the cause, which can quote the config.
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_unreadable",
+                e.to_string(),
+            )
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1556,7 +1574,7 @@ pub async fn apply_plugin_update(
                 .await?;
         }
         if let Some(host) = host {
-            host.restart_worker(&plugin_id, &plugin::registry()).await;
+            host.restart_worker(&plugin_id).await;
         }
         Ok(())
     })
@@ -1625,7 +1643,7 @@ pub async fn set_plugin_enabled(
             // without a daemon restart. reconcile is async, so it runs after
             // the sync spawn_blocking returns, never inside it.
             if let Some(host) = state.plugin_host.clone() {
-                host.reconcile(&crate::plugin::registry()).await;
+                host.reconcile().await;
             }
             list_plugins(State(state)).await
         }
@@ -1777,13 +1795,12 @@ pub async fn restart_plugin_worker(
     if let Err(resp) = mutation_gate(&state, session.as_deref(), loopback.as_deref()).await {
         return resp;
     }
-    let registry = match tokio::task::spawn_blocking(plugin::reload_registry).await {
-        Ok(registry) => registry,
-        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
-    };
+    if let Err(e) = tokio::task::spawn_blocking(plugin::reload_registry).await {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string());
+    }
     tracing::info!(target: "plugin.host", plugin = %id, "worker restart requested");
     if let Some(host) = state.plugin_host.clone() {
-        host.restart_worker(&id, &registry).await;
+        host.restart_worker(&id).await;
     }
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
@@ -2018,7 +2035,7 @@ fn spawn_bundle_job(
             crate::session::cityhall_bundle::apply_plugins(&plugins, approval, &mut report, &log)
                 .await;
             if let Some(host) = task_state.plugin_host.clone() {
-                host.reconcile(&crate::plugin::registry()).await;
+                host.reconcile().await;
             }
             let failures = report.failures.clone();
             if let Some(finished) = finished {
@@ -2154,7 +2171,7 @@ pub async fn start_plugin_install(
         move |log| async move {
             plugin::install::apply_install(&source, &fingerprint, body.dev, log).await?;
             if let Some(host) = host {
-                host.reconcile(&plugin::registry()).await;
+                host.reconcile().await;
             }
             Ok(())
         },
@@ -2181,7 +2198,7 @@ pub async fn start_plugin_uninstall(
             .await
             .map_err(|e| anyhow::anyhow!("uninstall task failed: {e}"))??;
         if let Some(host) = host {
-            host.reconcile(&plugin::registry()).await;
+            host.reconcile().await;
         }
         Ok(())
     })
@@ -2246,6 +2263,19 @@ mod tests {
     use crate::plugin::install::UpdatePreview;
     use crate::session::{update_config, CapabilityGrant, Config, PluginConfig};
     use aoe_plugin_api::{PluginManifest, UiSlot};
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_update_check_without_a_readable_config_is_an_error() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        std::fs::write(config, "secret = not toml").unwrap();
+        let response = plugin_updates(State(state)).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        assert!(!String::from_utf8_lossy(&body.unwrap()).contains("secret"));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -2802,9 +2832,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(sent.path()).unwrap(), "");
 
         // Until the old worker is replaced, nobody can answer for the new version.
-        let registry = plugin::reload_registry();
+        plugin::reload_registry();
         assert_eq!(named().await, None);
-        host.restart_worker("acme.notes", &registry).await;
+        host.restart_worker("acme.notes").await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         let new = loop {
             let name = named().await;

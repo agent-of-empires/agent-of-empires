@@ -331,6 +331,8 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
         crate::file_watch::FileWatchService::noop()
     });
 
+    tokio::spawn(crate::plugin::featured_remote::follow_stored());
+
     let mut app = App::new(
         profile,
         available_tools,

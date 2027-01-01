@@ -183,7 +183,7 @@ fn drop_missing(
 
 fn installed_slugs() -> Vec<String> {
     super::registry()
-        .all()
+        .listed()
         .iter()
         .filter_map(|p| p.source.as_deref())
         .filter_map(|s| PluginSource::parse(s).ok())
@@ -323,10 +323,12 @@ fn resolve_icon_asset(
     screenshot_path_ok(&path).then(|| raw_url(owner, repo, reference, &path))
 }
 
-fn raw_url(owner: &str, repo: &str, reference: Option<&str>, path: &str) -> String {
+pub(super) fn raw_url(owner: &str, repo: &str, reference: Option<&str>, path: &str) -> String {
     let reference = reference.unwrap_or("HEAD");
+    let base = std::env::var("AOE_GITHUB_RAW_BASE")
+        .unwrap_or_else(|_| "https://raw.githubusercontent.com".to_string());
     format!(
-        "https://raw.githubusercontent.com/{}/{}/{}/{}",
+        "{base}/{}/{}/{}/{}",
         utf8_percent_encode(owner, RAW_PATH),
         utf8_percent_encode(repo, RAW_PATH),
         utf8_percent_encode(reference, RAW_PATH),

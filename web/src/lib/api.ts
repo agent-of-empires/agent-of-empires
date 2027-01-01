@@ -920,8 +920,12 @@ export interface PluginView {
   ui_contributions: { slot: string; id: string }[];
   granted: boolean;
   needs_reapproval: boolean;
+  /** Its version was withdrawn, so it does not load until it is updated. */
+  withdrawn: boolean;
   /** The installed commit or file hash, null when none is recorded. A reinstall can change it but not `version`. */
   revision: string | null;
+  /** Changes with the plugin's featured pins and withdrawals, null when it is not featured. */
+  featured_revision: string | null;
 }
 
 export interface PluginListResponse {
@@ -974,6 +978,10 @@ export interface PluginUpdateStatus {
   current: string;
   available: string | null;
   needs_update: boolean;
+  /** How to replace an installed version that was withdrawn. Absent in a check that an older AoE saved. */
+  withdrawn?: "update" | "reinstall" | "no_replacement" | null;
+  /** The plugin's `featured_revision` when the check ran. Absent in a check that an older AoE saved. */
+  featured_revision?: string | null;
   error: string | null;
 }
 

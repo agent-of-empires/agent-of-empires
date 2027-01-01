@@ -279,6 +279,98 @@ where
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// Keeps the signed featured list current, and applies one that any aoe process stored, so
+/// a withdrawn plugin's worker stops. Also runs the automatic plugin updates: at start, which
+/// `first_sweep_done` reports, after each new list, and hourly while a plugin fails.
+/// The list is fetched hourly, and one stored meanwhile applies within a minute.
+async fn follow_featured_list(
+    host: Option<Arc<crate::plugin::host::PluginHost>>,
+    read_only: bool,
+    shutdown: CancellationToken,
+    first_sweep_done: tokio::sync::oneshot::Sender<()>,
+) {
+    use crate::plugin::{auto_update, featured_remote};
+    if host.is_none() {
+        // The host's start does this. A view can outlive the Daemon that opened it.
+        _ = tokio::task::spawn_blocking(crate::plugin::page_terminal::stop_undeclared).await;
+    }
+    let mut first_sweep_done = Some(first_sweep_done);
+    let mut applied = None;
+    // A sweep writes plugin storage, which a read-only Daemon leaves alone.
+    let mut sweep_due = !read_only;
+    let mut retry_due = false;
+    // At most one. Not awaited in the loop: a stalled `git` must not hold back a withdrawal.
+    let mut sweep = tokio::task::JoinSet::new();
+    let ticks = |period| {
+        let mut ticks = tokio::time::interval(period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticks
+    };
+    let mut hourly = ticks(Duration::from_secs(60 * 60));
+    let mut follow = ticks(featured_remote::FOLLOW_INTERVAL);
+    follow.reset();
+    loop {
+        let hour = tokio::select! {
+            _ = shutdown.cancelled() => {
+                // An install that has started finishes; the shutdown deadline bounds it.
+                sweep.join_next().await;
+                return;
+            }
+            Some(retry) = sweep.join_next() => {
+                retry_due = retry.unwrap_or(true);
+                if let Some(done) = first_sweep_done.take() {
+                    _ = done.send(());
+                }
+                continue;
+            }
+            _ = hourly.tick() => true,
+            _ = featured_remote::stored() => false,
+            _ = follow.tick() => false,
+        };
+        // Not the defaults: they could fetch against the user's choice, or drop a due sweep.
+        let config = crate::session::Config::load()
+            .inspect_err(|e| {
+                if hour {
+                    tracing::warn!(target: "plugin.host", "plugin updates wait for a readable config: {e:#}");
+                }
+            })
+            .ok();
+        let checks = !read_only
+            && config
+                .as_ref()
+                .is_some_and(|c| c.updates.update_check_mode.is_enabled());
+        if hour && config.is_some() {
+            if checks {
+                featured_remote::refresh().await;
+            }
+            sweep_due |= std::mem::take(&mut retry_due);
+        }
+        // Also without a readable config, so that a withdrawn plugin's worker stops.
+        if featured_remote::apply_stored(&mut applied).await {
+            if let Some(host) = &host {
+                host.reconcile().await;
+            }
+            sweep_due = !read_only;
+        }
+        if let Some(config) = config.filter(|_| sweep_due && sweep.is_empty()) {
+            sweep_due = false;
+            let notifier = host
+                .clone()
+                .map(|h| h as Arc<dyn auto_update::UpdateNotifier>);
+            sweep.spawn(async move {
+                let done = auto_update::run_if_enabled(&config, notifier).await;
+                // With checks off, nothing asks GitHub again unprompted.
+                !done && checks
+            });
+        }
+        if sweep.is_empty() {
+            if let Some(done) = first_sweep_done.take() {
+                _ = done.send(());
+            }
+        }
+    }
+}
+
 /// Post-signal shutdown: cancel the shared token, arm the force-exit
 /// deadline, then reap plugin workers within four fifths of the window,
 /// leaving the rest for the caller's own cleanup.
@@ -1602,25 +1694,18 @@ pub(crate) async fn start_server(
         api::spawn_auto_start(&state);
     }
 
-    // Opt-in clean-only plugin auto-update sweep (off by default).
-    // Signal completion so bundle provisioning can wait out the sweep before taking the
-    // plugin storage lock.
+    // Bundle provisioning waits for the first automatic plugin update sweep before it takes
+    // the plugin storage lock.
     let (auto_update_complete_tx, auto_update_complete_rx) = tokio::sync::oneshot::channel::<()>();
-    let update_notifier = state
-        .plugin_host
-        .clone()
-        .map(|h| h as std::sync::Arc<dyn crate::plugin::auto_update::UpdateNotifier>);
-    state
-        .runtime
-        .work
-        .spawn("server.plugin_auto_update", async move {
-            let _ = crate::plugin::auto_update::run_if_enabled(
-                &crate::session::Config::load_or_warn(),
-                update_notifier,
-            )
-            .await;
-            _ = auto_update_complete_tx.send(());
-        });
+    state.runtime.work.spawn(
+        "server.featured_list",
+        follow_featured_list(
+            state.plugin_host.clone(),
+            state.read_only,
+            state.shutdown.clone(),
+            auto_update_complete_tx,
+        ),
+    );
 
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
     login_manager.spawn_cleanup_task(state.shutdown.clone());
@@ -1993,6 +2078,25 @@ fn record_daemon_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_daemon_without_a_worker_host_stops_a_view_left_by_an_earlier_one() {
+        use crate::tmux::utils::{probe_pane, PaneProbe};
+        crate::tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let view = crate::plugin::page_terminal::start_test_view("acme.gone");
+        assert_eq!(probe_pane(view.name()), PaneProbe::Alive);
+
+        let shutdown = CancellationToken::new();
+        let (done, first_pass) = tokio::sync::oneshot::channel();
+        let follower = tokio::spawn(follow_featured_list(None, true, shutdown.clone(), done));
+        first_pass.await.unwrap();
+        shutdown.cancel();
+        follower.await.unwrap();
+        assert_eq!(probe_pane(view.name()), PaneProbe::Missing);
+    }
 
     #[test]
     fn dashboard_url_brackets_ipv6_hosts() {

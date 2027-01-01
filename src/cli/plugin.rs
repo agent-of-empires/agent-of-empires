@@ -46,11 +46,12 @@ pub enum PluginCommands {
         id: String,
     },
     /// Install an external plugin from a `gh:owner/repo[@ref]` slug or a local
-    /// directory. With no `@ref`, installs the repo's latest release; an
-    /// explicit `@ref` installs unverified, un-audited code. Community plugins
-    /// run at your own risk.
+    /// directory. With no `@ref`, installs the repo's latest release, or a
+    /// featured plugin's newest pinned release this aoe can run; an explicit
+    /// `@ref` installs unverified, un-audited code. Community plugins run at
+    /// your own risk.
     Install {
-        /// `gh:owner/repo` (latest release) or `gh:owner/repo@ref` (unverified)
+        /// `gh:owner/repo` (the release named above) or `gh:owner/repo@ref` (unverified)
         /// or a local directory path
         source: String,
         /// Grant all requested capabilities without prompting
@@ -196,7 +197,7 @@ fn state_label(plugin: &crate::plugin::LoadedPlugin) -> &'static str {
 
 fn run_list() -> Result<()> {
     let registry = crate::plugin::registry();
-    if registry.all().is_empty() {
+    if registry.all().is_empty() && registry.withdrawn().is_empty() {
         println!("No plugins installed.");
     } else {
         println!("{:<20} {:<9} {:<12} STATE", "ID", "VERSION", "VALIDATION");
@@ -209,8 +210,20 @@ fn run_list() -> Result<()> {
                 state_label(plugin),
             );
         }
+        for plugin in registry.withdrawn() {
+            println!(
+                "{:<20} {:<9} {:<12} withdrawn",
+                plugin.id(),
+                plugin.manifest.version,
+                plugin.validation.as_str(),
+            );
+        }
     }
-    for err in registry.load_errors() {
+    for err in registry
+        .withdrawal_notices()
+        .iter()
+        .chain(registry.load_errors())
+    {
         eprintln!("warning: {err}");
     }
     Ok(())
@@ -218,14 +231,16 @@ fn run_list() -> Result<()> {
 
 fn run_info(id: &str) -> Result<()> {
     let registry = crate::plugin::registry();
-    let Some(plugin) = registry.get(id) else {
+    let withdrawn = registry.withdrawn().iter().find(|p| p.id() == id);
+    let Some(plugin) = registry.get(id).or(withdrawn) else {
         anyhow::bail!("unknown plugin {id:?}; see `aoe plugin list`");
     };
     let m = &plugin.manifest;
     println!("{} ({})", m.name, m.id);
     println!("  version:    {}", m.version);
     println!("  validation: {}", plugin.validation.as_str());
-    println!("  state:      {}", state_label(plugin));
+    let state = withdrawn.map_or_else(|| state_label(plugin), |_| "withdrawn");
+    println!("  state:      {state}");
     if let Some(source) = &plugin.source {
         println!("  source:     {source}");
     }
@@ -570,11 +585,12 @@ async fn run_discover(query: Option<&str>) -> Result<()> {
 }
 
 async fn run_outdated() -> Result<()> {
-    let statuses = crate::plugin::update_check::outdated().await;
+    let statuses = crate::plugin::update_check::outdated().await?;
     if statuses.is_empty() {
         println!("No external plugins installed.");
         return Ok(());
     }
+    let index = crate::plugin::featured::FeaturedIndex::load().unwrap_or_default();
     let mut any_outdated = false;
     for s in &statuses {
         if let Some(err) = &s.error {
@@ -583,6 +599,11 @@ async fn run_outdated() -> Result<()> {
             any_outdated = true;
             let available = s.available.as_deref().unwrap_or("modified");
             println!("needs update  {:<20} {} -> {}", s.id, s.current, available);
+        } else if let Some(notice) = index
+            .withdrawal_notice(&s.id, "", &s.current, Some(&s.source))
+            .filter(|_| s.withdrawn.is_some())
+        {
+            println!("withdrawn     {:<20} {notice}", s.id);
         } else {
             println!("up to date    {:<20} {}", s.id, s.current);
         }
@@ -622,6 +643,15 @@ mod tests {
                 "{input:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn outdated_fails_when_the_config_cannot_be_read() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        std::fs::write(config, "not toml").unwrap();
+        assert!(run_outdated().await.is_err());
     }
 
     #[cfg(unix)]
