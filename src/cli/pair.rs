@@ -28,7 +28,7 @@ pub enum PairCommand {
     Status(StatusArgs),
     /// Allow the device that claimed the code
     Allow(IdArgs),
-    /// End the code and refuse the device that claimed it
+    /// End the code and refuse the device that claimed it; an allowed code stays usable
     Close(IdArgs),
 }
 
@@ -175,9 +175,22 @@ async fn allow(client: &HttpClient, args: IdArgs) -> Result<()> {
 
 async fn close(client: &HttpClient, args: IdArgs) -> Result<()> {
     let id = path_segment(&args.id)?;
+
+    // Check the current state first so we can report accurately.
+    let status_value = call(client, Method::GET, &format!("{CODES}/{id}")).await?;
+    let status: DeviceCodeStatus =
+        serde_json::from_value(status_value).context("The Daemon answered with an unexpected status")?;
+
+    // If the code is already allowed or signed in, Close has no effect
+    // (it only refuses an unapproved claim; it does not undo Allow).
+    let already_allowed = matches!(status, DeviceCodeStatus::Allowed | DeviceCodeStatus::SignedIn);
+
     let value = call(client, Method::DELETE, &format!("{CODES}/{id}")).await?;
+
     if args.json {
         println!("{}", serde_json::to_string(&value)?);
+    } else if already_allowed {
+        println!("The code was already approved and remains active; Close does not undo an approval.");
     } else {
         println!("Closed the code.");
     }
