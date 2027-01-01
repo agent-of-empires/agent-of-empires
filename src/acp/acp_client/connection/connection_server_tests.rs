@@ -2011,16 +2011,17 @@ async fn a_confirmed_mode_is_applied_only_when_the_adapter_accepts_it() {
 #[serial_test::serial]
 async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
     let (new, high, refused) = (Some("new"), Some("high"), "not offered");
-    // (where the options are, refuses, model, picked, effort notice, model notice)
+    // (options in the reply, or when their update comes, refuses, model, picked, effort notice,
+    // model notice)
     let cases = [
         ("reply", true, None, high, Some(refused), None),
         ("reply", true, new, high, Some(refused), Some(refused)),
-        ("update before", true, new, high, Some(refused), Some(refused)),
-        ("update after", true, new, high, Some(refused), Some(refused)),
-        ("update after none", true, new, high, Some(refused), Some(refused)),
-        ("reply after update", true, new, high, Some(refused), Some(refused)),
+        ("early", true, new, high, Some(refused), Some(refused)),
+        ("late", true, new, high, Some(refused), Some(refused)),
+        ("late, none", true, new, high, Some(refused), Some(refused)),
+        ("stale", true, new, high, Some(refused), Some(refused)),
         // The update says that the picked model is current.
-        ("update beats reply", true, new, high, Some(refused), None),
+        ("racing", true, new, high, Some(refused), None),
         ("reply", false, new, high, Some("no effort setting"), None),
         ("reply", false, new, Some("default"), None, None),
         ("reply", false, None, high, None, None),
@@ -2029,12 +2030,15 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
     crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             for (place, refuse, model, picked, effort_notice, model_notice) in cases {
-                let (in_update, late) = (place != "reply", place.starts_with("update after"));
-                let racing = place == "update beats reply";
+                let (in_update, late) = (place != "reply", place.starts_with("late"));
+                let racing = place == "racing";
                 let directory = scope.tempdir();
                 let (opened, mut open) = mpsc::unbounded_channel();
-                let (mut config, peer) =
-                    scope.native_peer(directory.path().into(), "gemini", "gemini", move |request| {
+                let (mut config, peer) = scope.native_peer(
+                    directory.path().into(),
+                    "gemini",
+                    "gemini",
+                    move |request| {
                         let id = request.get("id")?;
                         let result = match request["method"].as_str()? {
                             "initialize" => serde_json::json!({"protocolVersion":1}),
@@ -2054,7 +2058,8 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                             _ => serde_json::json!({"stopReason":"end_turn"}),
                         };
                         Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
-                    });
+                    },
+                );
                 config.default_model = model.map(Into::into);
                 config.default_effort = picked.or(high).map(Into::into);
                 config.default_effort_explicit = picked.is_some();
@@ -2081,15 +2086,16 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                     mode["id"] = "mode".into();
                     mode["category"] = "mode".into();
                     options.as_array_mut().unwrap().push(mode);
-                    for (session, options) in [
-                        ("s-effort", options),
-                        ("s-other", serde_json::json!([])),
-                    ] {
-                        peer.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update",
+                    for (session, options) in
+                        [("s-effort", options), ("s-other", serde_json::json!([]))]
+                    {
+                        peer.send(
+                            serde_json::json!({"jsonrpc":"2.0","method":"session/update",
                             "params":{"sessionId":session,"update":{
                                 "sessionUpdate":"config_option_update",
-                                "configOptions":options}}}))
-                            .await;
+                                "configOptions":options}}}),
+                        )
+                        .await;
                     }
                 };
                 let (client, ()) = tokio::join!(scope.spawn(config, "s-effort"), async {
@@ -2100,10 +2106,8 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                         }
                         let mut result = serde_json::json!({"sessionId":"s-effort"});
                         match place {
-                            "update after none" => result["configOptions"] = serde_json::json!([]),
-                            "reply after update" | "update beats reply" => {
-                                result["configOptions"] = start_options()
-                            }
+                            "late, none" => result["configOptions"] = serde_json::json!([]),
+                            "stale" | "racing" => result["configOptions"] = start_options(),
                             _ => {}
                         }
                         peer.send(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
@@ -2138,11 +2142,13 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                 client.ready().await;
                 client.actual().send_prompt("hello", &[]).await.unwrap();
                 let mut notices = std::collections::BTreeMap::new();
+                let mut published = None;
                 loop {
                     match client.next_event().await.expect("the turn ends") {
                         Event::ConfigOptionSwitchFailed {
                             config_id, reason, ..
                         } => _ = notices.insert(config_id, reason),
+                        Event::ConfigOptionsUpdated { options } => published = Some(options),
                         Event::Stopped { .. } => break,
                         _ => {}
                     }
@@ -2159,12 +2165,16 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                     let fold = service.fold_control_state(&client.id).await.unwrap();
                     let shown = fold.config_options.iter().map(|o| o.current_value.as_str());
                     let expected: &[&str] = match place {
-                        "update before" => &[],
-                        "reply after update" => &["old", "low"],
-                        "update beats reply" => &["new", "low", "new"],
+                        "early" => &[],
+                        "stale" => &["old", "low"],
+                        "racing" => &["new", "low", "new"],
                         _ => &["old", "low", "old"],
                     };
                     assert_eq!(shown.collect::<Vec<_>>(), expected, "{place}");
+                    if racing {
+                        // The dashboard takes the last list as it comes, also another session's.
+                        assert_eq!(published.as_ref(), Some(&fold.config_options));
+                    }
                     let methods = peer.requests();
                     let sets = methods.iter().filter(|m| m.contains("set_config_option"));
                     assert_eq!(sets.count(), if racing { 1 } else { 2 }, "{place}");

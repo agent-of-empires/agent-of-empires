@@ -189,9 +189,14 @@ async fn config_option(
 /// switch counts on unchanged picks, and a requested launch may have read them
 /// already. A worker record that can't be read may belong to such a runner.
 async fn next_worker_takes_picks(state: &Arc<AppState>, id: &str) -> bool {
-    super::super::find_instance(state, id).await.is_some_and(|i| {
-        i.is_structured() && i.launch_is_finalized() && i.require_resolved_acp_selection().is_ok()
-    }) && state.acp_supervisor.worker_state(id).await == crate::daemon::AcpWorkerState::Absent
+    super::super::find_instance(state, id)
+        .await
+        .is_some_and(|i| {
+            i.is_structured()
+                && i.launch_is_finalized()
+                && i.require_resolved_acp_selection().is_ok()
+        })
+        && state.acp_supervisor.worker_state(id).await == crate::daemon::AcpWorkerState::Absent
         && !state.acp_supervisor.launch_requested(id)
         && no_runner_left(id).await
 }
