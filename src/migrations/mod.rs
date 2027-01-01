@@ -609,10 +609,6 @@ fn run_migrations_inner(
         }
     }
     debug!(target: "aoe_core::migrations::version", "Current schema version: {}", current);
-    // A preview used 94 for OMP cleanup instead. Never infer a decision from that marker.
-    if current == 94 {
-        v094_handoff_native_history::preflight(&crate::session::get_app_dir()?)?;
-    }
     if current < CURRENT_VERSION {
         let pending: Vec<&Migration> = MIGRATIONS
             .iter()

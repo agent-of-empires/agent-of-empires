@@ -7,7 +7,7 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
-use super::sessions_file::{MigratedSessions, PinnedSessions};
+use super::sessions_file::{raw_fields, MigratedSessions, PinnedSessions};
 use crate::session::{ResumeIntent, TerminalHandoffIntent, TerminalHandoffOutcome};
 
 pub fn run() -> Result<()> {
@@ -15,12 +15,12 @@ pub fn run() -> Result<()> {
 }
 
 fn run_in(app: &Path) -> Result<()> {
-    visit_components(app, Mode::RecordLegacy)
+    visit_components(app, Mode::RecordLegacy).map(|_| ())
 }
 
 /// The OMP preview and the handoff migration both published schema 94. Only an explicit
 /// decision proves what recovery may do. Check every component before v095 writes anything.
-pub(super) fn preflight(app: &Path) -> Result<()> {
+pub(super) fn preflight(app: &Path) -> Result<MigratedSessions<'_>> {
     visit_components(app, Mode::RequireRecorded)
 }
 
@@ -30,12 +30,13 @@ enum Mode {
     RequireRecorded,
 }
 
-fn visit_components(app: &Path, mode: Mode) -> Result<()> {
+fn visit_components(app: &Path, mode: Mode) -> Result<MigratedSessions<'_>> {
     let sessions = MigratedSessions::run(app, |path| {
         PinnedSessions::migrate(path, |pinned| migrate_sessions(path, pinned, mode))
     })?;
     migrate_purge_snapshots(app, mode)?;
-    sessions.verify_current()
+    sessions.verify_current()?;
+    Ok(sessions)
 }
 
 fn migrate_sessions(path: &Path, pinned: &PinnedSessions, mode: Mode) -> Result<()> {
@@ -87,7 +88,7 @@ fn migrate_purge_snapshots(app: &Path, mode: Mode) -> Result<()> {
     };
     let mut raw = Vec::new();
     snapshot.read_to_end(&mut raw)?;
-    if mode == Mode::RequireRecorded && no_frozen_handoff(&raw) {
+    if mode == Mode::RequireRecorded && !has_frozen_handoff(&raw)? {
         return Ok(());
     }
     let UniqueJson(mut journal) = read_component(&raw, &path)?;
@@ -136,29 +137,30 @@ struct HandoffProbe {
     terminal_handoff: Option<de::IgnoredAny>,
 }
 
-fn no_frozen_handoff(bytes: &[u8]) -> bool {
-    #[derive(Deserialize)]
-    struct Journal {
-        owners: Vec<Owner>,
+// A damaged sibling must neither block startup by itself nor hide a handoff in another owner.
+fn has_frozen_handoff(bytes: &[u8]) -> serde_json::Result<bool> {
+    use serde_json::value::RawValue;
+    let Ok(document) = serde_json::from_slice::<&RawValue>(bytes) else {
+        return Ok(false);
+    };
+    for list in raw_fields(document, "owners")? {
+        if !list.get().starts_with('[') {
+            continue;
+        }
+        for owner in serde_json::from_str::<Vec<&RawValue>>(list.get())? {
+            for request in raw_fields(owner, "request")? {
+                for instance in raw_fields(request, "instance")? {
+                    if raw_fields(instance, "terminal_handoff")?
+                        .iter()
+                        .any(|value| value.get() != "null")
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
     }
-    #[derive(Deserialize)]
-    struct Owner {
-        request: Option<Request>,
-    }
-    #[derive(Deserialize)]
-    struct Request {
-        instance: HandoffProbe,
-    }
-    match serde_json::from_slice::<Journal>(bytes) {
-        Ok(journal) => journal.owners.iter().all(|owner| {
-            owner
-                .request
-                .as_ref()
-                .is_none_or(|r| r.instance.terminal_handoff.is_none())
-        }),
-        // Invalid JSON cannot be replayed. The purge guard fences it until repaired.
-        Err(error) => error.is_syntax() || error.is_eof(),
-    }
+    Ok(false)
 }
 
 pub(super) fn check_ambiguous_rows(bytes: &[u8], path: &Path) -> Result<()> {
@@ -427,6 +429,24 @@ mod tests {
             )?;
             assert!(preflight(root.path()).is_err());
             fs::remove_file(journal)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_owner_cannot_hide_a_frozen_handoff_during_preflight() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(crate::session::purge_owners::FILE_NAME);
+        let old = old_row()?;
+        for bytes in [
+            format!(r#"{{"version":3,"owners":[null,{{"request":{{"instance":{old}}}}}]}}"#),
+            format!(
+                r#"{{"version":3,"owners":[{{"request":{{"instance":{old}}}}}],"own\u0065rs":null}}"#
+            ),
+        ] {
+            fs::write(&path, &bytes)?;
+            assert!(preflight(root.path()).is_err());
+            assert_eq!(fs::read_to_string(&path)?, bytes);
         }
         Ok(())
     }

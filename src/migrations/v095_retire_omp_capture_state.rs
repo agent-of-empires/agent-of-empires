@@ -2,9 +2,7 @@
 //! captures the session id. A saved `Omp` capture no longer decodes, so migrations that read
 //! typed rows before this one decode a stripped copy.
 
-use super::sessions_file::{
-    parse_rows, warn_ambiguous, MigratedSessions, PinnedSessions, Row, SessionsTarget,
-};
+use super::sessions_file::{parse_rows, raw_fields, warn_ambiguous, PinnedSessions, Row};
 use crate::session::AnchoredDir;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
@@ -13,14 +11,17 @@ use std::path::Path;
 type Object = Map<String, Value>;
 
 pub fn run() -> Result<()> {
+    run_with_database(&crate::session::get_app_dir()?, |path| {
+        super::v092_reconcile_acp::event_scope::migrate_with_snapshot(path, migrate_seals)
+    })
+}
+
+fn run_with_database(app: &Path, migrate_database: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     use super::v045_runner_scope_ownership::{migrate_journal, JournalOutcome};
-    let app = crate::session::get_app_dir()?;
-    super::v092_reconcile_acp::event_scope::migrate_with_snapshot(
-        &app.join("acp_events.db"),
-        migrate_seals,
-    )?;
-    let sessions = MigratedSessions::run(&app, migrate_file)?;
-    let root = AnchoredDir::open(&app)?;
+    let sessions = super::v094_handoff_native_history::preflight(app)?;
+    migrate_database(&app.join("acp_events.db"))?;
+    sessions.revisit(migrate_pinned)?;
+    let root = AnchoredDir::open(app)?;
     let _identity = crate::session::acquire_session_identity_lock()?;
     let path = app.join(crate::session::purge_owners::FILE_NAME);
     match migrate_journal(&root)? {
@@ -90,10 +91,6 @@ pub(crate) fn strip_purge_journal(journal: &mut Value) -> bool {
     changed
 }
 
-fn migrate_file(path: &Path) -> Result<Option<SessionsTarget>> {
-    PinnedSessions::migrate(path, |pinned| migrate_pinned(path, pinned))
-}
-
 fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
     let file = &pinned.file;
     let Some((mut snapshot, _)) = file
@@ -116,12 +113,17 @@ fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
     };
     let ambiguous = warn_ambiguous(path, "v095", &rows);
     let mut stripped = 0;
-    for row in rows
-        .iter_mut()
-        .filter_map(Row::value_mut)
-        .filter_map(Value::as_object_mut)
-    {
-        stripped += usize::from(strip_row(row));
+    for row in &mut rows {
+        match row {
+            Row::Parsed(Value::Object(fields)) => stripped += usize::from(strip_row(fields)),
+            Row::Ambiguous(raw) => {
+                if let Some(cleaned) = clean_readable_row(raw) {
+                    *raw = cleaned;
+                    stripped += 1;
+                }
+            }
+            _ => {}
+        }
     }
     // Storage's next save keeps one of an ambiguous row's values, so its text needs a copy too.
     if stripped > 0 || ambiguous {
@@ -133,6 +135,54 @@ fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
     }
     // Also on a rerun: an earlier attempt may have rewritten the file and failed to sync it.
     file.sync_parent()
+}
+
+// Replace only capture values at unique paths. Typed decoding still refuses duplicate session
+// fields, while ignored fields keep their original spelling and multiplicity.
+fn clean_readable_row(
+    raw: &serde_json::value::RawValue,
+) -> Option<Box<serde_json::value::RawValue>> {
+    use serde_json::value::RawValue;
+    let mut ranges = Vec::new();
+    for path in [
+        "active_execution",
+        "native_birth_checkpoint/prior/active",
+        "native_birth_checkpoint/launched/active",
+        "acp_establishment/attempt/preimage/choice/active",
+        "acp_establishment/attempt/destination/choice/active",
+        "acp_establishment/attempt/switch_source/binding/choice/active",
+    ] {
+        let mut current = raw;
+        for key in path.split('/').chain(["capture"]) {
+            let fields = raw_fields(current, key).ok()?;
+            match fields.as_slice() {
+                [] => break,
+                [field] => current = field,
+                _ => return None,
+            }
+            if key == "capture" {
+                let value =
+                    crate::session::serde_helpers::parse_unique(current.get().as_bytes()).ok()?;
+                if value
+                    .as_object()
+                    .is_some_and(|tags| tags.len() == 1 && tags.contains_key("Omp"))
+                {
+                    let start = current.get().as_ptr() as usize - raw.get().as_ptr() as usize;
+                    ranges.push(start..start + current.get().len());
+                }
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut cleaned = raw.get().to_owned();
+    ranges.sort_unstable_by_key(|range| range.start);
+    for range in ranges.into_iter().rev() {
+        cleaned.replace_range(range, "null");
+    }
+    serde_json::from_str::<crate::session::Instance>(&cleaned).ok()?;
+    RawValue::from_string(cleaned).ok()
 }
 
 /// Decode a row that may predate this migration.
@@ -216,9 +266,14 @@ fn object<'a>(parent: &'a mut Object, key: &str) -> Option<&'a mut Object> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::migrations::sessions_file::{MigratedSessions, SessionsTarget};
     use crate::session::Instance;
     use serde_json::json;
     use std::fs;
+
+    fn migrate_file(path: &Path) -> Result<Option<SessionsTarget>> {
+        PinnedSessions::migrate(path, |pinned| migrate_pinned(path, pinned))
+    }
 
     fn metadata() -> Value {
         json!({
@@ -489,7 +544,15 @@ mod tests {
         let old = purge_journal(&row, 3, json!({"Omp": metadata()})).into_bytes();
         let clean = purge_journal(&row, 3, Value::Null).into_bytes();
         let mixed = purge_journal(&row, 3, json!({"Omp": null, "Hooks": "/hooks"})).into_bytes();
-        let damaged = [mixed, Vec::new(), b"\xff".to_vec()].map(|bytes| (bytes.clone(), bytes));
+        let damaged = [
+            mixed,
+            Vec::new(),
+            b"\xff".to_vec(),
+            b"{}".to_vec(),
+            br#"{"version":3,"owners":{}}"#.to_vec(),
+            br#"{"version":3,"owners":[null,{"request":{}}]}"#.to_vec(),
+        ]
+        .map(|bytes| (bytes.clone(), bytes));
         for (before, after) in [(old, clean)].into_iter().chain(damaged) {
             let home = tempfile::tempdir()?;
             let _home = crate::session::test_support::isolate_app_dir_at(home.path());
@@ -502,6 +565,10 @@ mod tests {
             assert_eq!(std::fs::read(&journal)?, after);
             let backups = crate::session::migration_backups(&journal)?;
             assert_eq!(backups.len(), usize::from(before != after));
+            if before == after {
+                let store = crate::session::Storage::new_unwatched("default")?;
+                assert!(crate::session::purge_owners::protection(&store, None).is_err());
+            }
         }
         Ok(())
     }
@@ -645,6 +712,71 @@ mod tests {
         crate::migrations::run_migrations()?;
         assert!(!read(&second)?.contains("omp_capture_generation"));
         assert!(!crate::migrations::has_pending_migrations());
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_profile_relinked_during_database_migration_is_not_the_preflight_target() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir()?;
+        let first = home.path().join("first");
+        let second = home.path().join("second");
+        let alias = app.join("profiles/alias");
+        fs::create_dir_all(alias.parent().unwrap())?;
+        fs::create_dir(&first)?;
+        fs::create_dir(&second)?;
+        fs::write(first.join("sessions.json"), "[]")?;
+        let ambiguous = r#"[{"terminal_handoff":{},"omp_capture_generation":"g"}]"#;
+        fs::write(second.join("sessions.json"), ambiguous)?;
+        std::os::unix::fs::symlink(&first, &alias)?;
+        super::super::set_version(94)?;
+        rusqlite::Connection::open(app.join("acp_events.db"))?;
+        let result = run_with_database(&app, |path| {
+            super::super::v092_reconcile_acp::event_scope::migrate_with_snapshot(path, |tx| {
+                fs::remove_file(&alias)?;
+                std::os::unix::fs::symlink(&second, &alias)?;
+                migrate_seals(tx)
+            })
+        });
+        assert!(format!("{:#}", result.unwrap_err()).contains("changed profiles"));
+        assert_eq!(fs::read_to_string(alias.join("sessions.json"))?, ambiguous);
+        assert_eq!(super::super::get_current_version(), 94);
+        assert!(crate::migrations::run_migrations().is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_repeated_ignored_key_keeps_its_omp_session_through_save() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let store = crate::session::Storage::new_unwatched("default")?;
+        let instance = Instance::new("readable", "/tmp/repo");
+        let mut row = serde_json::to_value(&instance)?;
+        let capture = json!({"Omp": metadata()});
+        row["active_execution"] = execution(capture.clone());
+        let old = row
+            .to_string()
+            .replacen('{', r#"{"ignored":1, "ign\u006fred":2,"#, 1);
+        let original = format!("[{old}]");
+        fs::write(store.sessions_path(), &original)?;
+        super::super::set_version(94)?;
+        crate::migrations::run_migrations()?;
+        let bytes = fs::read(store.sessions_path())?;
+        let rows: Vec<&serde_json::value::RawValue> = serde_json::from_slice(&bytes)?;
+        assert_eq!(rows[0].get(), old.replace(&capture.to_string(), "null"));
+        let backups = crate::session::migration_backups(store.sessions_path())?;
+        assert_eq!(fs::read_to_string(&backups[0].1)?, original);
+        store.update(|rows, _| {
+            rows[0].title = "saved".into();
+            Ok(())
+        })?;
+        let loaded = store.load()?;
+        assert_eq!(loaded[0].id, instance.id);
+        assert_eq!(loaded[0].title, "saved");
+        assert_eq!(loaded[0].active_execution.as_ref().unwrap().launch_id, "l");
         Ok(())
     }
 

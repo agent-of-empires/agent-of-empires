@@ -113,6 +113,30 @@ impl<'a> MigratedSessions<'a> {
         Ok(Self { app_dir, files })
     }
 
+    /// Reopen only the bindings checked in the first pass, without holding locks across SQLite.
+    pub(super) fn revisit(
+        &self,
+        apply: impl Fn(&Path, &PinnedSessions) -> Result<()>,
+    ) -> Result<()> {
+        self.verify_current()?;
+        for (path, expected) in &self.files {
+            let target = PinnedSessions::migrate(path, |pinned| {
+                anyhow::ensure!(
+                    Some(&pinned.target()?) == expected.as_ref(),
+                    "{} changed profiles during the upgrade. Start AoE again to finish.",
+                    path.display()
+                );
+                apply(path, pinned)
+            })?;
+            anyhow::ensure!(
+                &target == expected,
+                "{} changed during the upgrade. Start AoE again to finish.",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
     /// Call after the migration's last lock wait: an account switcher can relink a profile during
     /// any of them, and the schema must not count a target that was never migrated.
     pub(super) fn verify_current(&self) -> Result<()> {
@@ -153,6 +177,39 @@ impl Row {
             Self::Ambiguous(_) => None,
         }
     }
+}
+
+/// Read every occurrence, including escaped spellings, without choosing a value for repeated keys.
+pub(super) fn raw_fields<'a>(
+    object: &'a RawValue,
+    name: &str,
+) -> serde_json::Result<Vec<&'a RawValue>> {
+    use serde::de::{MapAccess, Visitor};
+    use serde::Deserializer;
+
+    struct Fields<'a>(&'a str);
+    impl<'de> Visitor<'de> for Fields<'_> {
+        type Value = Vec<&'de RawValue>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut fields = Vec::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let value = map.next_value::<&RawValue>()?;
+                if key == self.0 {
+                    fields.push(value);
+                }
+            }
+            Ok(fields)
+        }
+    }
+    if !object.get().starts_with('{') {
+        return Ok(Vec::new());
+    }
+    serde_json::Deserializer::from_str(object.get()).deserialize_map(Fields(name))
 }
 
 /// Parse a session list row by row, so an ambiguous one does not hold back its neighbors.
