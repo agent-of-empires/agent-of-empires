@@ -647,8 +647,19 @@ mod tests {
                 let saved = line("msg_1") + &line("msg_2");
                 std::fs::write(&transcript, &saved).unwrap();
                 idle_pass(&live).await;
-                let busy = worker_registry::try_registry_lock(&id).unwrap();
-                idle_pass(&live).await;
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                *IDLE_DECISION_GATE.lock().unwrap() = Some((entered_tx, release_rx));
+                let refuse = async {
+                    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let busy = worker_registry::try_registry_lock(&id).unwrap().unwrap();
+                    release_tx.send(()).unwrap();
+                    busy
+                };
+                let (_, busy) = tokio::join!(idle_pass(&live), refuse);
                 drop(busy);
                 std::fs::write(&transcript, "").unwrap();
                 idle_pass(&live).await;

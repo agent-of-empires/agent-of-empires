@@ -140,7 +140,6 @@ impl Drop for ShutdownTask<'_> {
     }
 }
 
-/// The sandbox's confirmation that a conversation was saved up to an activity sequence.
 struct SandboxSave {
     conversation_id: String,
     activity_seq: u64,
@@ -1721,11 +1720,11 @@ impl AcpClient {
             return true;
         }
         let mut answer = self.sandbox_save.lock().expect("sandbox save lock");
-        *answer = answer
-            .take()
+        answer
+            .as_mut()
             .filter(|save| !save.used && self.sandbox_save_matches(save, activity_seq))
-            .map(|save| SandboxSave { used: true, ..save });
-        answer.is_some()
+            .map(|save| save.used = true)
+            .is_some()
     }
 
     fn sandbox_save_matches(&self, save: &SandboxSave, activity_seq: u64) -> bool {

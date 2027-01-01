@@ -452,9 +452,8 @@ mod tests {
     fn only_a_transcript_with_the_latest_reply_counts_as_saved() {
         use crate::session::capture::store;
         use crate::session::test_support::{
-            isolate_app_dir, local_exec_container_runtime, EnvGuard,
+            isolate_app_dir, local_exec_container_runtime, write_script, EnvGuard,
         };
-        use std::os::unix::fs::PermissionsExt as _;
         let _app = isolate_app_dir();
         let tmp = tempfile::tempdir().unwrap();
         let (_runtime, _, failing) = local_exec_container_runtime(tmp.path());
@@ -532,12 +531,7 @@ mod tests {
             resources.has_saved("claude", "sid", "msg_2"),
             "default folder"
         );
-        let fake = |name: &str, body: &str| {
-            let path = tmp.path().join("runtime-bin").join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
-        };
+        let bin = tmp.path().join("runtime-bin");
         let other = tmp.path().join(".claude/projects/other");
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("sid.jsonl"), earlier).unwrap();
@@ -545,8 +539,9 @@ mod tests {
             resources.has_saved("claude", "sid", "msg_2"),
             "another project without the reply"
         );
-        let grep = fake(
-            "grep",
+        let grep = bin.join("grep");
+        write_script(
+            &grep,
             "case \"$*\" in */other/*) exit 2;; esac; PATH=${PATH#*:}; exec grep \"$@\"",
         );
         assert!(
@@ -554,7 +549,7 @@ mod tests {
             "another project can't be read"
         );
         std::fs::remove_file(grep).unwrap();
-        fake("tail", &format!("echo '{latest}'; exit 1"));
+        write_script(&bin.join("tail"), &format!("echo '{latest}'; exit 1"));
         assert!(
             !resources.has_saved("claude", "sid", "msg_2"),
             "read fails after the reply's text"
