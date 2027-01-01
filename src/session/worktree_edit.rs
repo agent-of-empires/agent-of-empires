@@ -152,7 +152,7 @@ pub const RECORDED_ASIDE_REMOVED_NOTICE: &str = "A sandbox container that had be
 pub struct SandboxReleaseRemoval {
     /// A container was removed, even if another removal failed afterwards.
     pub container_removed: bool,
-    /// Only an aside is known to have been removed before a recorded runtime refused.
+    /// An aside was removed on the recorded runtime, without proof of pin removal.
     pub recorded_aside_removed: bool,
     /// The recorded binding may be forgotten. Removing another container is not enough.
     pub pin_removed: bool,
@@ -193,9 +193,9 @@ pub fn release_sandbox_container(
     }
     // First, so a refusal there loses nothing here. Never set aside, since no launch would find
     // it: deleted on consent, or refused.
-    let elsewhere = pinned_elsewhere(pin);
-    if let Some(pin) = &elsewhere {
-        let removed = pin.runtime.release_stopped_slot(
+    let recorded = pin.map(SandboxPin::resolve);
+    if let (Some(pin), Some((true, route))) = (pin, &recorded) {
+        let removed = route.release_stopped_slot(
             &container.name,
             &pin.container_id,
             true,
@@ -215,11 +215,19 @@ pub fn release_sandbox_container(
         removal.container_removed |= removed;
     }
     let set_aside = container.set_aside_for_new_mounts(remove, &mut removal.container_removed);
-    // The configured runtime removed the container a pin of its own names.
-    removal.pin_removed |= remove
-        && elsewhere.is_none()
-        && pin
-            .is_some_and(|pin| set_aside.is_ok() || confirmed_gone(&container, &pin.container_id));
+    if let (true, Some(pin), Some((false, route))) = (remove, pin, &recorded) {
+        // Removing the configured names does not remove a guest renamed outside AoE.
+        removal.pin_removed |= if pin.has_immutable_id() {
+            let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
+            matches!(
+                pin.exact_container_exists_before(route, deadline),
+                Ok(false)
+            )
+        } else {
+            // Preserve the name-only runtime's existing release behavior.
+            set_aside.is_ok() || confirmed_gone(&container, &pin.container_id)
+        };
+    }
     released.set_aside = set_aside.map_err(|error| release_refusal(session_id, error))?;
     released.container = Some(container);
     Ok(released)
@@ -248,7 +256,11 @@ pub(crate) fn purge_pinned_sandbox_container(
     match removed {
         Ok(removed) => {
             *pin_removed |= removed;
-            removed.then(|| "Container removed".to_string())
+            if removed {
+                Some("Container removed".to_string())
+            } else {
+                aside_removed.then(|| RECORDED_ASIDE_REMOVED_NOTICE.to_string())
+            }
         }
         Err(error) => {
             tracing::warn!(target: "containers.runtime", session = %row.id, %error,
@@ -1126,6 +1138,83 @@ mod tests {
                 removal.container_removed,
                 pinned_rm != "exit 1",
                 "{rm} {pinned_rm}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn removing_an_aside_does_not_release_a_separately_renamed_pin() {
+        use crate::session::test_support::{
+            container_files_runtime, fake_sandbox_pin, isolate_app_dir, write_script,
+        };
+        let _app = isolate_app_dir();
+        let session = "0123456789abcdef";
+        let name = DockerContainer::generate_name(session);
+        let aside = format!("old-{name}");
+        let id = "a".repeat(64);
+        let aside_id = "b".repeat(64);
+        let endpoint = "unix:///configured.sock";
+        for configured in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (path, _) = container_files_runtime(root.path(), ":");
+            let _path = path
+                .and_set("DOCKER_HOST", endpoint)
+                .and_unset(&["DOCKER_CONTEXT"]);
+            let (mut pin, _) = fake_sandbox_pin(root.path(), &id, 0, "");
+            if configured {
+                pin.runtime = crate::containers::RuntimeExecutionSnapshot::capture(
+                    &crate::containers::get_container_runtime(),
+                )
+                .unwrap();
+            }
+            let renamed = root.path().join("renamed");
+            let parked = root.path().join("parked");
+            std::fs::write(&renamed, "outside-mount data").unwrap();
+            std::fs::write(&parked, "aside data").unwrap();
+            write_script(
+                &pin.runtime.program,
+                &format!(
+                    r#"cd '{}'
+for target do :; done
+case "$1" in ps) [ ! -f parked ] || echo '{aside}'; exit 0 ;; esac
+case "$target" in
+    renamed|{id}) file=renamed; id='{id}' ;;
+    {aside}|{aside_id}) file=parked; id='{aside_id}' ;;
+    *) file=''; id='' ;;
+esac
+if [ ! -f "$file" ]; then
+    printf 'Error response from daemon: No such container: %s\n' "$target" >&2
+    exit 1
+fi
+case "$*" in
+    'container inspect -f {{{{.Id}}}} '*) echo "$id" ;;
+    'container inspect -f {{{{.State.Running}}}} '*) echo false ;;
+    'container inspect '*) printf '[{{"Id":"%s","Name":"/%s","State":{{"Running":false}},"Mounts":[]}}]\n' "$id" "$target" ;;
+    'rm '*) rm "$file" ;;
+    *) exit 64 ;;
+esac"#,
+                    root.path().display(),
+                ),
+            );
+            let mut removal = SandboxReleaseRemoval::default();
+            assert!(release_sandbox_container(
+                session,
+                true,
+                Some(&pin),
+                root.path(),
+                true,
+                &mut removal,
+            )
+            .is_ok());
+            assert!(removal.container_removed);
+            assert_eq!(removal.recorded_aside_removed, !configured);
+            assert!(!removal.pin_removed);
+            assert!(!parked.exists());
+            assert_eq!(
+                std::fs::read_to_string(&renamed).unwrap(),
+                "outside-mount data"
             );
         }
     }

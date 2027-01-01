@@ -497,30 +497,35 @@ fn run_hook_with_timeout(
     }
 }
 
-fn run_hooks_streamed(
+fn run_hooks_streamed<G>(
     commands: &[String],
     target: &HookTarget,
     progress: Option<&dyn Fn(HookProgress)>,
     extra_env: &[(&'static str, String)],
+    admit_spawn: impl Fn() -> Result<G>,
 ) -> Result<()> {
     use std::io::BufRead;
     // Streamed lines are gone when the failure dialog renders; keep a tail for the error.
     const ERROR_TAIL_LINES: usize = 20;
 
     for (idx, cmd) in commands.iter().enumerate() {
-        tracing::info!(target: "session.store", "Running hook (streamed): {}", cmd);
-        if let Some(progress) = progress {
-            progress(HookProgress::Started(cmd.clone()));
-        }
         let opts = HookSpawnOpts {
             merge_stderr: true,
             detach_tty: true,
         };
-        let mut child = build_hook_command(cmd, target, opts, extra_env)
+        let mut command = build_hook_command(cmd, target, opts, extra_env);
+        command
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .with_context(|| format!("Failed to execute hook: {}", cmd))?;
+            .stderr(std::process::Stdio::null());
+        let spawned = {
+            let _admission = admit_spawn()?;
+            tracing::info!(target: "session.store", "Running hook (streamed): {}", cmd);
+            command.spawn()
+        };
+        if let Some(progress) = progress {
+            progress(HookProgress::Started(cmd.clone()));
+        }
+        let mut child = spawned.with_context(|| format!("Failed to execute hook: {}", cmd))?;
 
         let mut tail = std::collections::VecDeque::new();
         let mut total_lines = 0usize;
@@ -853,21 +858,24 @@ pub fn execute_hooks_streamed(
     extra_env: &[(&'static str, String)],
 ) -> Result<()> {
     let target = HookTarget::Local { project_path };
-    run_hooks_streamed(commands, &target, progress, extra_env)
+    run_hooks_streamed(commands, &target, progress, extra_env, || Ok(()))
 }
 
-pub fn execute_hooks_in_container_streamed(
+/// The caller can fence each hook's spawn without holding lifecycle locks while
+/// streaming its output or waiting for it to exit.
+pub fn execute_hooks_in_container_streamed<G>(
     commands: &[String],
     container_name: &str,
     workdir: &str,
     progress: Option<&dyn Fn(HookProgress)>,
     extra_env: &[(&'static str, String)],
+    admit_spawn: impl Fn() -> Result<G>,
 ) -> Result<()> {
     let target = HookTarget::Container {
         container_name,
         workdir,
     };
-    run_hooks_streamed(commands, &target, progress, extra_env)
+    run_hooks_streamed(commands, &target, progress, extra_env, admit_spawn)
 }
 
 #[cfg(test)]

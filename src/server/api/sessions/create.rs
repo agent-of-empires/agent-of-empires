@@ -1346,6 +1346,7 @@ pub(crate) fn run_create_hooks(
     instance: &mut Instance,
     plan: &CreateHookPlan,
     store: &dyn crate::session::SessionStore,
+    generation: u64,
     cancel: &tokio_util::sync::CancellationToken,
     progress: Option<&dyn Fn(crate::session::config::repo_config::HookProgress)>,
 ) -> anyhow::Result<()> {
@@ -1357,21 +1358,61 @@ pub(crate) fn run_create_hooks(
 
     let hook_env = repo_config::lifecycle_env_vars(instance);
     if instance.sandbox_info.is_some() {
+        use crate::server::session_service::CreationCancelled;
+        let structured = instance.is_structured();
         // The create's cancel reaches a missing image's pull, which may be shared.
-        instance
-            .ensure_container_with_hook_in(store, cancel, None, Instance::mint_before_start_env)
-            .map_err(|error| {
-                crate::server::session_service::CreationCancelled::or_error(cancel, error)
-            })?;
+        if structured {
+            instance.ensure_structured_create_hook_container_in(store, cancel, generation)
+        } else {
+            instance
+                .ensure_container_with_hook_in(store, cancel, None, Instance::mint_before_start_env)
+                .map(|_| ())
+        }
+        .map_err(|error| CreationCancelled::or_error(cancel, error))?;
         let workdir = instance.hook_container_workdir(plan.on_create_from_repo);
         if let Some(sandbox) = instance.sandbox_info.as_ref() {
+            let target = if structured {
+                sandbox
+                    .container_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("create hook sandbox ID was not recorded"))?
+            } else {
+                &sandbox.container_name
+            };
             repo_config::execute_hooks_in_container_streamed(
                 plan.on_create(),
-                &sandbox.container_name,
+                target,
                 &workdir,
                 progress,
                 &hook_env,
-            )?;
+                || {
+                    if !structured {
+                        return Ok(None);
+                    }
+                    let title = crate::session::acquire_session_title_lock(&instance.id)?;
+                    let lifecycle = store
+                        .storage()
+                        .acquire_instance_lifecycle_lock(&instance.id)?;
+                    if cancel.is_cancelled() {
+                        return Err(CreationCancelled.into());
+                    }
+                    anyhow::ensure!(
+                        store.load()?.iter().any(|row| {
+                            row.id == instance.id
+                                && row.lifecycle_reservation_is_owned(
+                                    crate::session::LifecycleOperation::Launch,
+                                    generation,
+                                )
+                                && row.sandbox_info.as_ref().is_some_and(|sandbox| {
+                                    sandbox.container_id.as_deref() == Some(target)
+                                })
+                        }),
+                        crate::session::LifecycleReservationError::Superseded
+                    );
+                    Ok(Some((title, lifecycle)))
+                },
+            )
+            .map_err(|error| CreationCancelled::or_error(cancel, error))?;
         }
     } else {
         let workdir = instance.hook_workdir(plan.on_create_from_repo);
@@ -2841,7 +2882,7 @@ pub(crate) async fn create_session_with(
             if e.is::<crate::server::session_service::CreationCancelled>() {
                 return crate::server::api::api_error_with_code_header(
                     crate::daemon::ApiErrorCode::CreationCancelled,
-                    "The creation was cancelled; nothing was provisioned",
+                    "The creation was cancelled",
                 );
             }
             if let Some(required) = sandbox_refusal(&e) {

@@ -497,7 +497,10 @@ impl NativeSessionStore {
                 |candidates| before_commit(candidates).inspect_err(|_| rejected.set(true)),
             )
             .map_err(|error| {
-                if rejected.get() || error.is::<crate::session::ProfileMoveRejected>() {
+                if rejected.get()
+                    || error.is::<crate::session::ProfileMoveRejected>()
+                    || error.is::<crate::session::SandboxCleanupBlocked>()
+                {
                     error
                 } else {
                     unavailable(error)

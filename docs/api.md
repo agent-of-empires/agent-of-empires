@@ -2144,6 +2144,8 @@ End the link between two sessions, from either side. It only narrows reach, so i
 
 Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitted fields are left unchanged. For a tied worktree, `rename_branch: true` also renames the branch to match the title. See [Worktree naming](guides/worktrees.md#naming).
 
+While [sandbox cleanup](#explicit-structured-worker-stop) is unresolved, an edit that would change the profile or checkout location returns `409 sandbox_cleanup_pending` or `409 sandbox_cleanup_recovery_required`. Resolve cleanup before trying the move again.
+
 When the edit moves the folder of a session that has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`. Repeat the request with `remove_container: true` to go on: the next start creates a new container, and what the old one holds outside its mounts is lost.
 
 If a prompt submission or another operation holds the Session, the Daemon

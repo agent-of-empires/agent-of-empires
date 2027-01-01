@@ -8228,6 +8228,172 @@ async fn sandbox_cleanup_survives_reload_and_retries_only_the_observed_attempt(
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn sandbox_cleanup_blocks_binding_edits_until_retry_succeeds() -> anyhow::Result<()> {
+    use crate::daemon::{ApiErrorCode, ERROR_CODE_HEADER};
+    use crate::server::test_support as support;
+    use crate::session::test_support::{
+        fake_retryable_docker_pin, isolate_app_dir, missing_container_runtime,
+        TieWorkdirToNameGuard,
+    };
+    use axum::http::Method;
+    use serde_json::json;
+    use tower::ServiceExt as _;
+
+    let _home = isolate_app_dir();
+    let _tie = TieWorkdirToNameGuard::set(false);
+    let scratch = tempfile::tempdir()?;
+    let (_ambient, _) = missing_container_runtime(scratch.path());
+    let (_checkout, mut row) = explicit_branch_fixture(&scratch.path().canonicalize()?)?;
+    let (pin, calls) = fake_retryable_docker_pin(scratch.path());
+    row.view = crate::session::View::Structured;
+    row.group_path = "source-group".into();
+    row.sandbox_info = Some(serde_json::from_value(json!({
+        "enabled": true, "container_name": "fixture", "container_id": pin.container_id,
+        "image": "fixture",
+    }))?);
+    row.sandbox_pin = Some(pin.clone());
+    let id = row.id.clone();
+    let checkout = std::path::Path::new(&row.project_path);
+    let target_checkout = checkout.with_file_name("next");
+    let source = Storage::new_unwatched("default")?;
+    let target = Storage::new_unwatched("move-target")?;
+    // Give the empty destination a durable registry so refusal can check both stores.
+    target.update(|_, _| Ok(()))?;
+    let state = support::build_test_app_state_with_policy(
+        vec![row.clone()],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    support::seed_native_rows_for_test(&state).await;
+    let app = support::build_router_for_test(state);
+    let request = |method: Method, path: String, body: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let session = format!("/api/sessions/{id}");
+    let stop = request(Method::POST, format!("{session}/stop"), json!({})).await;
+    let stop = assert_response_status(stop, StatusCode::CONFLICT, "retryable Stop").await;
+    assert_eq!(
+        stop.headers()[ERROR_CODE_HEADER],
+        ApiErrorCode::SandboxCleanupPending.as_str()
+    );
+    let stopped = source.load()?.remove(0);
+    assert_eq!(stopped.status, Status::Stopped);
+    let record = stopped.sandbox_cleanup.as_ref().expect("Stop saved Retry");
+    let attempt = record.attempt_id();
+    let prior = std::fs::read_to_string(&calls)?;
+
+    // Non-binding edits still succeed; in particular this must not rotate Retry.
+    let title = request(
+        Method::PATCH,
+        session.clone(),
+        json!({"title": "New title", "profile": "default"}),
+    )
+    .await;
+    assert_response_status(title, StatusCode::OK, "title-only rename").await;
+    let renamed = source.load()?.remove(0);
+    assert_eq!(renamed.title, "New title");
+    assert_eq!(renamed.sandbox_cleanup.as_ref(), Some(record));
+    let source_before = std::fs::read(source.sessions_path())?;
+    let target_before = std::fs::read(target.sessions_path())?;
+    let unavailable = scratch.path().join("unavailable");
+    std::fs::rename(&pin.runtime.program, &unavailable)?;
+
+    let profile_edit = json!({"profile": "move-target", "title": "Moved title"});
+    for (path, body) in [
+        (session.clone(), profile_edit.clone()),
+        (
+            format!("{session}/worktree-name"),
+            // Even consent to leave an unreachable sandbox cannot discard Retry.
+            json!({"name": "next", "rename_branch": true, "leave_container": true}),
+        ),
+        (
+            "/api/groups".to_owned(),
+            json!({
+                "source": {"profile": "default", "path": "source-group"},
+                "target": {"profile": "move-target", "path": "moved-group"},
+                "expected_session_ids": [id],
+            }),
+        ),
+    ] {
+        let refusal = request(Method::PATCH, path.clone(), body).await;
+        let refusal = assert_response_status(refusal, StatusCode::CONFLICT, &path).await;
+        assert_eq!(
+            refusal.headers()[ERROR_CODE_HEADER],
+            ApiErrorCode::SandboxCleanupPending.as_str(),
+            "{path}"
+        );
+        assert_eq!(std::fs::read(source.sessions_path())?, source_before);
+        assert_eq!(std::fs::read(target.sessions_path())?, target_before);
+        assert_eq!(std::fs::read(checkout.join("uncommitted"))?, b"keep");
+        assert!(!target_checkout.exists());
+        assert_eq!(
+            git2::Repository::open(checkout)?.head()?.shorthand()?,
+            "old"
+        );
+        assert_eq!(std::fs::read_to_string(&calls)?, prior);
+    }
+
+    std::fs::rename(&unavailable, &pin.runtime.program)?;
+    std::fs::write(scratch.path().join("allow"), "")?;
+    let retry = request(
+        Method::POST,
+        format!("{session}/sandbox-cleanup/retry"),
+        json!({"attempt_id": attempt}),
+    )
+    .await;
+    assert_response_status(retry, StatusCode::NO_CONTENT, "original Retry").await;
+    let settled = source.load()?.remove(0);
+    assert!(settled.sandbox_cleanup.is_none());
+    assert_eq!(settled.sandbox_pin.as_ref(), Some(&pin));
+    assert_eq!(settled.status, Status::Stopped);
+    assert_eq!(settled.lifecycle_generation, stopped.lifecycle_generation);
+    let after = std::fs::read_to_string(&calls)?;
+    let operations = after
+        .strip_prefix(&prior)
+        .expect("runtime log was retained");
+    let expected_stop = format!(
+        "--host={} stop -t 5 {}",
+        pin.runtime.endpoint, pin.container_id
+    );
+    let mut stops = operations.lines().filter(|line| line.contains(" stop "));
+    assert_eq!(stops.next(), Some(expected_stop.as_str()));
+    assert_eq!(stops.next(), None);
+    assert!(scratch.path().join("stopped").exists());
+
+    let moved = request(Method::PATCH, session, profile_edit).await;
+    assert_response_status(moved, StatusCode::OK, "profile transfer after Retry").await;
+    assert!(source.load()?.is_empty());
+    let moved = target.load()?.remove(0);
+    assert_eq!(moved.id, id);
+    assert_eq!(moved.source_profile, "move-target");
+    assert_eq!(moved.project_path, row.project_path);
+    assert_eq!(moved.title, "Moved title");
+    assert!(moved.sandbox_cleanup.is_none());
+    Ok(())
+}
+
 /// The same gap for the explicit structured start, which flips the live row to `Idle`.
 #[tokio::test]
 async fn start_session_notifies_plugins() {
@@ -11174,6 +11340,65 @@ async fn worktree_edits_report_recorded_aside_loss_without_forgetting_the_pin() 
             );
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn successful_worktree_rename_keeps_the_pin_when_only_an_aside_is_removed(
+) -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_file_names, isolate_app_dir, TieWorkdirToNameGuard,
+    };
+
+    let _home = isolate_app_dir();
+    let _tie = TieWorkdirToNameGuard::set(false);
+    let root = tempfile::tempdir()?;
+    let (_, mut row) = explicit_branch_fixture(&root.path().canonicalize()?)?;
+    let (_runtime, recorded) = recorded_aside_removal_fixture(root.path(), &mut row)?;
+    // Simulate a known ID that still exists but is no longer in any managed name slot.
+    let pin = row.sandbox_pin.as_mut().unwrap();
+    let retained_id = "a".repeat(64);
+    std::fs::rename(
+        recorded.join(&pin.container_id),
+        recorded.join(&retained_id),
+    )?;
+    pin.container_id.clone_from(&retained_id);
+    let pin = pin.clone();
+    row.sandbox_info.as_mut().unwrap().container_id = Some(retained_id.clone());
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let response = set_worktree_name(
+        State(state),
+        Path(row.id.clone()),
+        Ok(Json(SetWorktreeNameBody {
+            name: "next".into(),
+            rename_branch: false,
+            expected_profile: Some("default".into()),
+            remove_container: true,
+            leave_container: false,
+        })),
+    )
+    .await
+    .into_response();
+    assert_response_status(
+        response,
+        StatusCode::OK,
+        "checkout moved after aside removal",
+    )
+    .await;
+    assert_eq!(container_file_names(&recorded), [retained_id.as_str()]);
+    let saved = storage.load()?.remove(0);
+    let destination = std::path::Path::new(&row.project_path).with_file_name("next");
+    assert_eq!(std::path::Path::new(&saved.project_path), destination);
+    assert_eq!(std::fs::read(destination.join("uncommitted"))?, b"keep");
+    assert_eq!(saved.sandbox_pin.as_ref(), Some(&pin));
+    assert_eq!(
+        saved.sandbox_info.as_ref().unwrap().container_id.as_deref(),
+        Some(retained_id.as_str())
+    );
     Ok(())
 }
 

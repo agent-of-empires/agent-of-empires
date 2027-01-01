@@ -762,11 +762,11 @@ async fn edit_session(
         )?;
         let lifecycle = native.storage().acquire_instance_lifecycle_lock(&live.id)?;
         let rows = native.load()?;
-        let mut before = rows
+        let durable = rows
             .iter()
             .find(|row| row.id == live.id)
-            .cloned()
             .ok_or(crate::session::SessionGone)?;
+        let mut before = durable.clone();
         before.source_profile.clone_from(&live.source_profile);
         before.merge_runtime_from_reload(&live);
         anyhow::ensure!(
@@ -857,6 +857,14 @@ async fn edit_session(
         } else {
             None
         };
+        let moves_directory =
+            FsPath::new(&after.project_path) != edit_checkout(&before, recovered.as_deref());
+        let moves_workspace = moves_directory || after.project_path != before.project_path;
+        // Retry owns the durable profile and checkout, not the live status overlay.
+        // Refuse before worker retirement, container release, or Git effects.
+        if moves_workspace || after.source_profile != before.source_profile {
+            durable.require_sandbox_cleanup_resolved()?;
+        }
         if let Some(change) = change {
             if allow_unchanged {
                 if cli_rename
@@ -921,8 +929,6 @@ async fn edit_session(
         // before git/container effects, including for cross-profile duplicates.
         let target_rows = target.as_ref().map(SessionStore::load).transpose()?;
         ensure_unique(target_rows.as_deref().unwrap_or(&rows), &before, &after)?;
-        let moves_directory = FsPath::new(&after.project_path) != current_path;
-        let moves_workspace = moves_directory || after.project_path != before.project_path;
         let explicit_branch = explicit_branch
             .map(|branch| {
                 let info = before
@@ -1283,8 +1289,9 @@ async fn edit_session(
                 return Err(error);
             }
         }
-        // One that was only set aside keeps its pin.
-        if left_behind.is_some() || removed_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        // Only explicit abandonment uses the unconditional forget. The drop guard
+        // handles verified pin removal; removing a different container is not enough.
+        if left_behind.is_some() {
             let store = target.as_ref().unwrap_or(&native);
             worktree_edit::forget_saved_pin(store, &changes[0].0.id);
         }
@@ -1407,6 +1414,9 @@ fn session_edit_error(
             );
         }
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if let Some(blocked) = error.downcast_ref::<crate::session::SandboxCleanupBlocked>() {
+        return api_error_with_code_header(blocked.code(), describe(&blocked.to_string()));
     }
     if error.is::<crate::session::LifecycleReservationError>()
         || error.is::<crate::session::ProfileMoveRejected>()

@@ -195,6 +195,12 @@ impl crate::session::SandboxPin {
         deadline: Instant,
         include_configured_endpoint: bool,
     ) -> anyhow::Result<(bool, Option<RuntimeExecutionSnapshot>)> {
+        if include_configured_endpoint && self.has_immutable_id() && self.is_legacy_local_podman() {
+            // A pre-store pin can prove presence by full ID, but not absence. This is a
+            // Stop/Trash observation, not authority to Retry a durable cleanup record.
+            self.stop_legacy_local_podman(deadline)?;
+            return Ok((true, None));
+        }
         let reachability = deadline.min(started + RECORDED_PROBE_LIMIT);
         let (elsewhere, route) = self.resolve_before(Some(reachability));
         if !elsewhere {
@@ -214,7 +220,13 @@ impl crate::session::SandboxPin {
         Ok((present, (!present).then_some(route)))
     }
 
-    fn has_immutable_id(&self) -> bool {
+    fn is_legacy_local_podman(&self) -> bool {
+        self.runtime.kind == crate::session::ContainerRuntimeName::Podman
+            && self.runtime.endpoint == "local://podman"
+            && self.store.is_none()
+    }
+
+    pub(crate) fn has_immutable_id(&self) -> bool {
         self.runtime.kind != crate::session::ContainerRuntimeName::AppleContainer
             && is_full_container_id(&self.container_id)
     }
@@ -226,31 +238,20 @@ impl crate::session::SandboxPin {
         route: &RuntimeExecutionSnapshot,
         deadline: Instant,
     ) -> super::error::Result<bool> {
-        use super::error::DockerError;
-
         if !self.has_immutable_id() {
             return Ok(false); // The caller still checks the names this legacy slot can use.
         }
-        let id = &self.container_id;
-        let runtime = route.runtime();
-        let output = runtime.base.probe_output_until(
-            route.command(&[]).args(["container", "inspect", id]),
-            deadline.min(Instant::now() + RECORDED_PROBE_LIMIT),
-        )?;
-        if output.status.success() {
-            return Ok(true);
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        runtime.base.classify_probe_failure(&stderr)?;
-        if output.status.code().is_some()
-            && output.stdout.iter().all(u8::is_ascii_whitespace)
-            && is_exact_container_absence(route.kind, &stderr, id)
-        {
-            Ok(false)
+        if self.runtime.endpoint == "local://podman" {
+            // Always ask the saved store when known; an unfrozen route could now reach a
+            // different store even if resolve() just observed the expected one.
+            let mut local = self.runtime.clone();
+            local.global_arguments.push("--remote=false".into());
+            if let Some(store) = &self.store {
+                local.global_arguments.extend(store.arguments());
+            }
+            local.inspect_exact_presence(&self.container_id, deadline, self.store.is_some())
         } else {
-            Err(DockerError::InspectFailed(
-                "the recorded sandbox container's absence could not be verified".into(),
-            ))
+            route.inspect_exact_presence(&self.container_id, deadline, true)
         }
     }
 
@@ -431,17 +432,14 @@ impl crate::session::SandboxPin {
         Ok(())
     }
 
-    /// Initial Structured Stop only: without a saved store, require positive identification
+    /// For an initial Stop or Trash without a saved store, require positive identification
     /// before Stop and a positive stopped observation afterward. This is not Retry authority.
     pub(crate) fn stop_legacy_local_podman(
         &self,
         deadline: std::time::Instant,
     ) -> anyhow::Result<()> {
-        use crate::session::ContainerRuntimeName::Podman;
         anyhow::ensure!(
-            self.runtime.kind == Podman
-                && self.runtime.endpoint == "local://podman"
-                && self.store.is_none()
+            self.is_legacy_local_podman()
                 && self.runtime.program.is_absolute()
                 && self.runtime.cwd.is_absolute()
                 && is_full_container_id(&self.container_id),
@@ -696,6 +694,36 @@ const RUNTIME_ROUTING_KEYS: &[&str] = &[
 struct InvalidPodmanStore;
 
 impl RuntimeExecutionSnapshot {
+    fn inspect_exact_presence(
+        &self,
+        id: &str,
+        deadline: Instant,
+        allow_absence: bool,
+    ) -> super::error::Result<bool> {
+        use super::error::DockerError;
+        let runtime = self.runtime();
+        let output = runtime.base.probe_output_until(
+            self.command(&[]).args(["container", "inspect", id]),
+            deadline.min(Instant::now() + RECORDED_PROBE_LIMIT),
+        )?;
+        if output.status.success() {
+            return Ok(true);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        runtime.base.classify_probe_failure(&stderr)?;
+        if allow_absence
+            && output.status.code().is_some()
+            && output.stdout.iter().all(u8::is_ascii_whitespace)
+            && is_exact_container_absence(self.kind, &stderr, id)
+        {
+            Ok(false)
+        } else {
+            Err(DockerError::InspectFailed(
+                "the recorded sandbox container's absence could not be verified".into(),
+            ))
+        }
+    }
+
     /// True if the exact guest is present and stopped; false only on confirmed absence.
     fn stop_exact_container(
         &self,
@@ -997,8 +1025,8 @@ impl RuntimeExecutionSnapshot {
 
     /// Checks that the recorded container is stopped, and with `release` deletes it: its folder
     /// has moved, so it must not run again. Without `remove`, which only the user's own consent
-    /// sets, it is refused instead. `true` when there was one to delete.
-    /// On failure, `aside_removed` records confirmed loss before the refusal, not loss of the pin.
+    /// sets, it is refused instead. `true` only when removal released the recorded ID.
+    /// `aside_removed` records a different removal when the recorded ID was not released.
     pub fn release_stopped_slot(
         &self,
         name: &str,
@@ -1057,44 +1085,68 @@ impl RuntimeExecutionSnapshot {
         if !release {
             return Ok(false);
         }
-        // The pinned one can be set aside: it goes after the other ones too.
-        if !present && asides.len() > 1 {
-            for index in 0..asides.len() {
-                let name = &asides[index];
-                if runtime.inspect_container_id_with_command(name, &mut self.command(&[]))? == id {
-                    let pinned = asides.remove(index);
-                    asides.push(pinned);
-                    break;
-                }
+        // Resolve asides before removal. An aside may itself be the pin, and a name can
+        // be rebound before removal. Apple does not support asides and identifies by name.
+        let mut other_ids = Vec::new();
+        for aside in &asides {
+            match runtime.inspect_container_id_with_command(aside, &mut self.command(&[])) {
+                Ok(observed) if observed == id => present = true,
+                Ok(observed) => other_ids.push(observed),
+                Err(DockerError::ContainerNotFound(_)) => {}
+                Err(error) => return Err(error.into()),
             }
         }
-        // By id: another container can have taken the name since the check.
+        // Remove the pin last so confirmed pin removal cannot be lost in a later error.
         let current = present.then_some(id);
-        // A removal is not a question: it gets the full limit.
         let runtime = self.runtime();
-        // The pinned one last: on an error, any earlier confirmed removal was an aside.
-        let mut removed = false;
-        for name in asides.iter().map(String::as_str).chain(current) {
+        let mut other_removed = false;
+        let confirmed_gone = |target: &str| {
+            if !apple && is_full_container_id(target) {
+                // This helper has a route, not a local Podman store identity.
+                self.endpoint != "local://podman"
+                    && matches!(
+                        self.inspect_exact_presence(
+                            target,
+                            Instant::now() + RECORDED_PROBE_LIMIT,
+                            true,
+                        ),
+                        Ok(false)
+                    )
+            } else {
+                matches!(exists(target), Ok(false))
+            }
+        };
+        for target in other_ids.iter().map(String::as_str).chain(current) {
             match runtime
                 .base
-                .remove_with_command(name, false, &mut self.command(&[]))
+                .remove_with_command(target, false, &mut self.command(&[]))
             {
-                Ok(()) => removed = true,
+                Ok(()) if target == id => return Ok(true),
+                Ok(()) => other_removed = true,
+                Err(DockerError::ContainerNotFound(_)) if target == id => {
+                    if apple || confirmed_gone(target) {
+                        return Ok(true);
+                    }
+                }
                 Err(DockerError::ContainerNotFound(_)) => {}
                 // The engine can remove it and the command still fail, as when the answer
-                // is lost.
-                Err(error) if matches!(exists(name), Ok(false)) => {
-                    removed = true;
-                    tracing::warn!(target: "containers.runtime", %error, container = %name,
+                // is lost. Ask about the same target, not its former name.
+                Err(error) if confirmed_gone(target) => {
+                    tracing::warn!(target: "containers.runtime", %error, container = %target,
                         "removed a recorded sandbox container despite an error");
+                    if target == id {
+                        return Ok(true);
+                    }
+                    other_removed = true;
                 }
                 Err(error) => {
-                    *aside_removed |= removed;
+                    *aside_removed |= other_removed;
                     return Err(error.into());
                 }
             }
         }
-        Ok(present || !asides.is_empty())
+        *aside_removed |= other_removed;
+        Ok(false)
     }
 
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {
@@ -1949,6 +2001,9 @@ case "$*" in
                 "{before:?}: {released:?}"
             );
             assert_eq!(container_file_names(&containers), after, "{before:?}");
+            if let Ok(released) = released {
+                assert_eq!(released, before.contains(&"slot"), "{before:?}");
+            }
         }
     }
 

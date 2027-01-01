@@ -2023,6 +2023,7 @@ fn commit_structured_user_stop(
         (target, None)
     };
     let mut generation = None;
+    let mut cancelling_create = false;
     let mut cancelled_before_guest_creation = false;
     let mut mutation = |rows: &mut Vec<Instance>, _: &mut Vec<crate::session::Group>| {
         #[cfg(test)]
@@ -2038,8 +2039,14 @@ fn commit_structured_user_stop(
         if exact && matching.next().is_some() {
             return Err(crate::acp::supervisor::SupervisorError::Superseded(id.into()).into());
         }
+        cancelling_create = !exact
+            && row.status == Status::Creating
+            && row.lifecycle_reservation_is_owned(
+                LifecycleOperation::Launch,
+                row.lifecycle_generation,
+            );
         cancelled_before_guest_creation =
-            !exact && row.can_cancel_initial_sandbox_preparation(native.storage());
+            cancelling_create && row.can_cancel_initial_sandbox_preparation(native.storage());
         generation = Some(reserve_structured_user_stop(row)?);
         if !worker_only
             && row
@@ -2061,6 +2068,11 @@ fn commit_structured_user_stop(
         Err(error) => return Err(error),
     };
     let generation = generation.ok_or_else(|| anyhow::anyhow!("stop commit has no generation"))?;
+    if cancelling_create {
+        // The Stop is durable. Cancel before the hook spawn gate can take the flock back,
+        // whether this was a pre-guest pull or a Create with a recorded guest to stop.
+        state.session_service.cancel_creation(id);
+    }
     // Both flocks drop here, before a late constructor's admission or cleanup.
     Ok(StructuredStopCommit {
         native,
@@ -2088,9 +2100,6 @@ async fn finish_structured_user_stop(
         worker_only,
         cancelled_before_guest_creation,
     } = committed;
-    if cancelled_before_guest_creation {
-        state.session_service.cancel_creation(id);
-    }
     let deadline = std::time::Duration::from_secs(5);
     let retirement = if worker_only {
         state
@@ -7408,6 +7417,9 @@ mod durable_stop_tests {
         MissingImagePull,
         ForcePull,
         GuestCreated,
+        OnCreateMissingImagePull,
+        OnCreateGuestCreated,
+        OnCreateHookRunning,
     }
 
     #[tokio::test]
@@ -7432,6 +7444,24 @@ mod durable_stop_tests {
     #[serial_test::serial]
     async fn structured_stop_waits_for_the_first_guests_durable_pin() {
         stop_at_first_guest_cut(FirstGuestCut::GuestCreated).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn structured_stop_cancels_the_on_create_image_pull_and_allows_start() {
+        stop_at_first_guest_cut(FirstGuestCut::OnCreateMissingImagePull).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn structured_stop_waits_for_the_on_create_guests_durable_pin() {
+        stop_at_first_guest_cut(FirstGuestCut::OnCreateGuestCreated).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn structured_stop_prevents_the_next_on_create_hook_from_spawning() {
+        stop_at_first_guest_cut(FirstGuestCut::OnCreateHookRunning).await;
     }
 
     async fn stop_at_first_guest_cut(cut: FirstGuestCut) {
@@ -7484,39 +7514,72 @@ mod durable_stop_tests {
             shell_escape(python),
             shell_escape(&gate_path.to_string_lossy()),
         );
-        let pull = matches!(
+        const FIRST_HOOK: &str = "echo first-create-hook";
+        const STALE_HOOK: &str = "echo stale-create-hook";
+        let with_on_create = matches!(
             cut,
-            FirstGuestCut::MissingImagePull | FirstGuestCut::ForcePull
+            FirstGuestCut::OnCreateMissingImagePull
+                | FirstGuestCut::OnCreateGuestCreated
+                | FirstGuestCut::OnCreateHookRunning
         );
+        let missing = matches!(
+            cut,
+            FirstGuestCut::MissingImagePull | FirstGuestCut::OnCreateMissingImagePull
+        );
+        let pull = missing || cut == FirstGuestCut::ForcePull;
+        let guest_creation = matches!(
+            cut,
+            FirstGuestCut::GuestCreated | FirstGuestCut::OnCreateGuestCreated
+        );
+        let running_hook = cut == FirstGuestCut::OnCreateHookRunning;
+        let expect_no_hooks = |log: &str| {
+            assert!(
+                !log.contains(FIRST_HOOK) && !log.contains(STALE_HOOK),
+                "{log}"
+            );
+        };
         if cut != FirstGuestCut::BeforeStartHook {
             let docker = runtime.path().join("bin/docker");
             let real = runtime.path().join("inner/docker");
             std::fs::create_dir(real.parent().unwrap()).unwrap();
             std::fs::rename(&docker, &real).unwrap();
             let real = shell_escape(&real.to_string_lossy());
-            let action = if pull { "pull" } else { "run" };
-            let effect = if pull {
-                "".into()
+            let runtime_gate = if pull {
+                format!("if [ \"$action\" = pull ]; then exec {hold}; fi")
+            } else if guest_creation {
+                format!("if [ \"$action\" = run ]; then {real} \"$@\" || exit $?; exec {hold}; fi")
             } else {
-                format!("{real} \"$@\" || exit $?")
+                String::new()
+            };
+            let first_hook = if running_hook {
+                format!("exec {hold}")
+            } else {
+                "exit 0".into()
             };
             session_support::write_script(
                 &docker,
                 &format!(
                     "action=$1\ncase \"$1\" in --host=*) action=$2;; esac\n\
-                     if [ \"$action\" = {action} ]; then\n{effect}\nexec {hold}\nfi\n\
-                     exec {real} \"$@\""
+                     case \"$action:$*\" in\n\
+                       exec:*'{FIRST_HOOK}'*) printf '%s\\n' \"$*\" >> {calls}; {first_hook};;\n\
+                       exec:*'{STALE_HOOK}'*) printf '%s\\n' \"$*\" >> {calls}; exit 0;;\n\
+                     esac\n\
+                     {runtime_gate}\nexec {real} \"$@\"",
+                    calls = shell_escape(&runtime.path().join("calls").to_string_lossy()),
                 ),
             );
         }
         let missing_image = runtime.path().join("no-image");
-        if cut == FirstGuestCut::MissingImagePull {
+        if missing {
             std::fs::write(&missing_image, "").unwrap();
         }
         crate::session::config::update_config(|config| {
             config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
             config.sandbox.default_image = Some("alpine:latest".into());
             config.sandbox.allow_image_pull = true;
+            if with_on_create {
+                config.hooks.on_create = vec![FIRST_HOOK.into(), STALE_HOOK.into()];
+            }
             if cut == FirstGuestCut::BeforeStartHook {
                 config.host_hooks.before_start = vec![hold];
             }
@@ -7553,8 +7616,7 @@ mod durable_stop_tests {
         let state = support::build_test_app_state_with_launcher(vec![legacy.clone()], launcher);
         support::seed_native_rows_for_test(&state).await;
         let app = support::build_router_for_test(state.clone());
-        let mut commit = (cut == FirstGuestCut::GuestCreated)
-            .then(|| state.session_service.arm_creation_commit());
+        let mut commit = guest_creation.then(|| state.session_service.arm_creation_commit());
         let mut create = tokio::spawn(post(
             app.clone(),
             "/api/sessions",
@@ -7597,16 +7659,61 @@ mod durable_stop_tests {
             LifecycleOperation::Launch,
             initial.lifecycle_generation,
         ));
-        assert!(initial.sandbox_pin.is_none());
-        assert!(initial
+        let calls = runtime.path().join("calls");
+        let resources = runtime.path().join("resources");
+        let before_stop = std::fs::read_to_string(&calls).unwrap();
+        let recorded_id = initial
             .sandbox_info
             .as_ref()
             .unwrap()
             .container_id
-            .is_none());
-        let calls = runtime.path().join("calls");
-        let resources = runtime.path().join("resources");
-        let before_stop = std::fs::read_to_string(&calls).unwrap();
+            .as_deref();
+        if running_hook {
+            assert_eq!(recorded_id, Some(guest.as_str()));
+            assert_eq!(initial.sandbox_pin.as_ref().unwrap().container_id, guest);
+            assert!(before_stop.contains(FIRST_HOOK), "{before_stop}");
+            assert!(!before_stop.contains(STALE_HOOK), "{before_stop}");
+            let stop = post(
+                app.clone(),
+                &format!("/api/sessions/{id}/stop"),
+                serde_json::json!({}),
+            )
+            .await;
+            assert!(
+                stop.status().is_success(),
+                "Stop while the admitted hook is held: {}",
+                stop.status()
+            );
+            drop(socket);
+            let cancelled = create.await.unwrap();
+            let log = std::fs::read_to_string(&calls).unwrap();
+            assert!(!log.contains(STALE_HOOK), "{log}");
+            assert!(
+                log.contains(&format!(" {guest} bash -c {FIRST_HOOK}")),
+                "{log}"
+            );
+            assert_eq!(
+                cancelled.headers()[crate::daemon::ERROR_CODE_HEADER],
+                crate::daemon::ApiErrorCode::CreationCancelled.as_str(),
+            );
+            let stopped = load(id);
+            assert_eq!(stopped.status, Status::Stopped);
+            assert_eq!(
+                stopped.lifecycle_generation,
+                initial.lifecycle_generation + 1
+            );
+            assert!(stopped.lifecycle_reservation.is_none() && stopped.sandbox_cleanup.is_none());
+            assert_eq!(stopped.sandbox_pin.unwrap().container_id, guest);
+            assert_eq!(
+                std::fs::read_to_string(resources.join(&guest).join("running")).unwrap(),
+                "false"
+            );
+            assert!(workers.lock().unwrap().is_empty());
+            return;
+        }
+        assert!(initial.sandbox_pin.is_none());
+        assert!(recorded_id.is_none());
+        expect_no_hooks(&before_stop);
         if let Some(commit) = commit.as_mut() {
             let running = resources.join(&guest).join("running");
             assert_eq!(std::fs::read_to_string(&running).unwrap(), "true");
@@ -7710,7 +7817,7 @@ mod durable_stop_tests {
         assert!(after_create.sandbox_pin.is_none() && after_create.sandbox_cleanup.is_none());
         assert_eq!(std::fs::read_dir(&resources).unwrap().count(), 0);
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), before_stop);
-        if cut == FirstGuestCut::MissingImagePull {
+        if missing {
             std::fs::remove_file(missing_image).unwrap();
         }
         crate::session::config::update_config(|config| config.host_hooks.before_start.clear())
@@ -7760,6 +7867,7 @@ mod durable_stop_tests {
             "true"
         );
         assert_eq!(workers.lock().unwrap().len(), 1);
+        expect_no_hooks(&log);
         if cut != FirstGuestCut::BeforeStartHook {
             return;
         }

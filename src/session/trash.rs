@@ -1949,6 +1949,100 @@ esac"#,
         }
     }
 
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn trash_checks_a_persisted_pre_store_podman_pin_by_exact_id() {
+        use crate::session::test_support::{isolate_app_dir, path_prepended, write_script};
+        use crate::session::{ContainerRuntimeName, Storage};
+
+        let _app = isolate_app_dir();
+        let _tmux = no_tmux_server();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = ContainerRuntimeName::Podman;
+        })
+        .unwrap();
+        let (tmp, mut inst) = sandboxed_trashed_instance();
+        let checkout = inst.project_path.clone();
+        let name = DockerContainer::generate_name(&inst.id);
+        let id = "a".repeat(64);
+        let other_id = "b".repeat(64);
+        let _path = path_prepended(tmp.path());
+        write_script(
+            &tmp.path().join("podman"),
+            &format!(
+                r#"cd '{}'
+case "$*" in
+    'info --format {{{{json .Host.ServiceIsRemote}}}}') echo false ;;
+    'ps -a '*) ;;
+    'container inspect {name}'|'container inspect -f {{{{.State.Running}}}} {name}')
+        printf 'Error: no container with name or ID "%s" found: no such container\n' '{name}' >&2
+        exit 125 ;;
+    '--remote=false container inspect -f {{{{.ID}}}}|{{{{json .State.Running}}}} {id}'|'--remote=false container inspect {id}')
+        if [ ! -f renamed ]; then
+            printf 'Error: no container with name or ID "%s" found: no such container\n' '{id}' >&2
+            exit 125
+        fi
+        case "$4" in
+            -f) printf '%s|false\n' "$(cat renamed)" ;;
+            *) printf '[{{"Id":"%s","Name":"/renamed","State":{{"Running":false}},"Mounts":[]}}]\n' "$(cat renamed)" ;;
+        esac ;;
+    *) exit 64 ;;
+esac"#,
+                tmp.path().display(),
+            ),
+        );
+        let runtime = crate::containers::RuntimeExecutionSnapshot::capture(
+            &crate::containers::get_container_runtime(),
+        )
+        .unwrap();
+        assert_eq!(runtime.endpoint, "local://podman");
+        let sandbox = inst.sandbox_info.as_mut().unwrap();
+        sandbox.container_id = Some(id.clone());
+        sandbox.container_name = name;
+        // Pre-store rows do not have a persisted `store` field.
+        inst.sandbox_pin = Some(
+            serde_json::from_value(serde_json::json!({"runtime": runtime, "container_id": id}))
+                .unwrap(),
+        );
+        let storage = Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+        let mut inst = storage.load().unwrap().remove(0);
+        let pin = inst.sandbox_pin.clone().unwrap();
+        assert!(!pin.is_elsewhere());
+        assert!(!pin.supports_cleanup_retry());
+
+        let guest = tmp.path().join("renamed");
+        std::fs::write(&guest, &id).unwrap();
+        let outcome = prepare_trashed_worktree(&mut inst).unwrap();
+        assert!(matches!(outcome, RelocateOutcome::KeptForContainer));
+        assert_eq!(inst.project_path, checkout);
+        assert_eq!(inst.sandbox_pin.as_ref(), Some(&pin));
+
+        std::fs::write(&guest, other_id).unwrap();
+        assert_eq!(
+            prepare_trashed_worktree(&mut inst).unwrap_err(),
+            STOP_FAILED
+        );
+        std::fs::remove_file(&guest).unwrap();
+        assert_eq!(
+            prepare_trashed_worktree(&mut inst).unwrap_err(),
+            STOP_FAILED
+        );
+        // Startup relocation, which only checks existence, must likewise preserve custody.
+        assert!(matches!(
+            relocate_worktree_to_trash(&mut inst),
+            RelocateOutcome::Failed { .. }
+        ));
+        assert_eq!(inst.project_path, checkout);
+        assert_eq!(inst.sandbox_pin, Some(pin));
+    }
+
     /// The configured runtime has no container; the endpoint the pin records may.
     #[test]
     #[cfg(unix)]

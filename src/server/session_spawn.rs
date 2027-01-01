@@ -788,11 +788,8 @@ pub(crate) async fn spawn_structured_session(
             rollback(native, instance, provisioning_failed);
             return Err(error);
         }
-        // The on_create path can build a guest before the reserved constructor runs.
-        let initial_sandbox = generated_session_id
-            && instance.is_structured()
-            && instance.is_sandboxed()
-            && hook_plan.on_create().is_empty();
+        let initial_sandbox =
+            generated_session_id && instance.is_structured() && instance.is_sandboxed();
         let creation = match provision_error.or(validation_error) {
             Some(error) => Err(error),
             None => creation_guard
@@ -828,14 +825,23 @@ pub(crate) async fn spawn_structured_session(
                             );
                         }
                     }
-                    crate::server::api::sessions::run_create_hooks(
-                        &mut instance,
-                        &hook_plan,
-                        store,
-                        &creation_guard.cancellation(),
-                        Some(&creation_progress),
-                    )
-                    .map_err(|error| {
+                    let cancel = creation_guard.cancellation();
+                    let run_hooks = |instance: &mut Instance| {
+                        crate::server::api::sessions::run_create_hooks(
+                            instance,
+                            &hook_plan,
+                            store,
+                            generation,
+                            &cancel,
+                            Some(&creation_progress),
+                        )
+                    };
+                    let hooks = if initial_sandbox && !hook_plan.on_create().is_empty() {
+                        instance.with_initial_sandbox_preparation(store.storage(), generation, run_hooks)
+                    } else {
+                        run_hooks(&mut instance)
+                    };
+                    hooks.map_err(|error| {
                         let hint = hook_plan
                             .hooks
                             .as_ref()
@@ -929,7 +935,7 @@ pub(crate) async fn spawn_structured_session(
                 &cancel,
             )
         };
-        let hooks = if initial_sandbox {
+        let hooks = if initial_sandbox && hook_plan.on_create().is_empty() {
             instance.with_initial_sandbox_preparation(store.storage(), generation, run_hooks)
         } else {
             run_hooks(&mut instance)

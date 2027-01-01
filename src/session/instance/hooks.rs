@@ -461,6 +461,7 @@ impl Instance {
                             &workdir,
                             Some(progress),
                             &hook_env,
+                            || Ok(()),
                         )
                     }
                     None => crate::session::config::repo_config::execute_hooks_in_container(
