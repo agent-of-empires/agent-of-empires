@@ -315,8 +315,10 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // Shared, never split: closing stdin makes an ACP adapter exit.
     let agent_stdin = Arc::new(Mutex::new(agent_stdin));
     #[cfg(any(test, debug_assertions))]
-    let _ = test_support::managed_runner::OBSERVE_RUNNER
-        .try_with(|observer| observer.send((Arc::clone(&shared), Arc::clone(&agent_stdin))));
+    {
+        _ = test_support::managed_runner::OBSERVE_RUNNER
+            .try_with(|observer| observer.send((Arc::clone(&shared), Arc::clone(&agent_stdin))));
+    }
 
     let agent_stdout_task = tokio::spawn(fanout_agent_stdout(
         agent_stdout,
@@ -418,8 +420,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
                         session = %session_id,
                         "shutdown signal received; terminating agent"
                     );
-                    let _ = agent_child.start_kill();
-                    let _ = agent_child.wait().await;
+                    kill_and_reap_agent(&mut agent_child, &session_id).await;
                 }
                 _ = shared.fatal_triggered() => {
                     warn!(
@@ -427,8 +428,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
                         session = %session_id,
                         "fatal runner state detected; terminating agent"
                     );
-                    let _ = agent_child.start_kill();
-                    let _ = agent_child.wait().await;
+                    kill_and_reap_agent(&mut agent_child, &session_id).await;
                 }
                 reason = &mut watchdog_rx => {
                     if let Ok(reason) = reason {
@@ -443,8 +443,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
                     debug_assert!(terminate_runner);
                     // The daemon may already have spawned a replacement; never unlink it.
                     preserve_registry = true;
-                    let _ = agent_child.start_kill();
-                    let _ = agent_child.wait().await;
+                    kill_and_reap_agent(&mut agent_child, &session_id).await;
                 }
             }
         };
@@ -509,7 +508,8 @@ async fn run_watchdog(
                 session = %session_id,
                 "detached past retention with no daemon; self-terminating"
             );
-            let _ = tx.send(WatchdogShutdown::DetachedRetentionExpired);
+            // A dropped receiver means the main loop is already shutting down.
+            _ = tx.send(WatchdogShutdown::DetachedRetentionExpired);
             return;
         }
 
@@ -525,7 +525,7 @@ async fn run_watchdog(
                     session = %session_id,
                     "registry record now owned by a different pid; superseded, self-terminating"
                 );
-                let _ = tx.send(WatchdogShutdown::Superseded);
+                _ = tx.send(WatchdogShutdown::Superseded);
                 return;
             }
             RunnerRecordState::Missing => {
@@ -542,11 +542,20 @@ async fn run_watchdog(
                         session = %session_id,
                         "registry record gone; abandoned, self-terminating"
                     );
-                    let _ = tx.send(WatchdogShutdown::RecordMissing);
+                    _ = tx.send(WatchdogShutdown::RecordMissing);
                     return;
                 }
             }
         }
+    }
+}
+
+async fn kill_and_reap_agent(agent_child: &mut Child, session_id: &str) {
+    if let Err(error) = agent_child.start_kill() {
+        warn!(target: "acp.runner", session = %session_id, %error, "agent kill failed");
+    }
+    if let Err(error) = agent_child.wait().await {
+        warn!(target: "acp.runner", session = %session_id, %error, "agent wait failed");
     }
 }
 
@@ -573,9 +582,12 @@ async fn self_terminate_agent_tree(
     if let Some(agent_pid) = agent_child.id() {
         use nix::sys::signal::{kill, Signal};
         use nix::unistd::Pid;
-        let _ = kill(Pid::from_raw(agent_pid as i32), Signal::SIGTERM);
+        _ = kill(Pid::from_raw(agent_pid as i32), Signal::SIGTERM);
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), agent_child.wait()).await;
+    // Only a grace period; native cleanup and the final group kill still run on timeout.
+    if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(2), agent_child.wait()).await {
+        warn!(target: "acp.runner", session = %session_id, %error, "agent wait failed during TERM grace period");
+    }
 
     let cleanup_record = record.clone();
     let cleanup_proven = loop {
@@ -606,9 +618,15 @@ async fn self_terminate_agent_tree(
         warn!(target: "acp.runner", session = %session_id, "settled runner record could not be retired");
     }
     // Kill only the runner's own group after retaining or retiring its evidence.
-    if !crate::process::worker::kill_own_process_group_if_leader(own_pid) {
-        let _ = agent_child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), agent_child.wait()).await;
+    if !crate::process::worker::kill_own_process_group_if_leader(own_pid)
+        && tokio::time::timeout(
+            Duration::from_secs(2),
+            kill_and_reap_agent(agent_child, session_id),
+        )
+        .await
+        .is_err()
+    {
+        warn!(target: "acp.runner", session = %session_id, "timed out reaping the agent after SIGKILL");
     }
 }
 
@@ -757,7 +775,7 @@ async fn wait_for_shutdown() {
 
 #[cfg(not(unix))]
 async fn wait_for_shutdown() {
-    let _ = tokio::signal::ctrl_c().await;
+    _ = tokio::signal::ctrl_c().await;
 }
 
 fn init_runner_logging(session_id: &str) -> Result<SizeRotatingWriter> {
@@ -765,15 +783,15 @@ fn init_runner_logging(session_id: &str) -> Result<SizeRotatingWriter> {
         "runner.startup: structured view runner up session={session_id}"
     ));
     let mut worker_log = worker_registry::open_log(session_id)?;
-    let _ = worker_log.write_all(startup.as_bytes());
+    _ = worker_log.write_all(startup.as_bytes());
     // The Daemon opened our stderr on this log before the lines above could rotate it.
-    let _ = crate::process::move_stderr_file_to(&worker_log);
+    _ = crate::process::move_stderr_file_to(&worker_log);
     let default_hook = std::panic::take_hook();
     let session = session_id.to_owned();
     std::panic::set_hook(Box::new(move |info| {
         // A later rotation leaves stderr on an old file again.
         if let Ok(log) = worker_registry::open_log(&session) {
-            let _ = crate::process::move_stderr_file_to(&log);
+            _ = crate::process::move_stderr_file_to(&log);
         }
         default_hook(info);
     }));
@@ -834,7 +852,7 @@ async fn drain_stderr(
         let line = String::from_utf8_lossy(line);
         debug!(target: "acp.runner.agent.stderr", session = %session, "{line}");
         let entry = worker_log_line(&format!("agent.stderr: {line}"));
-        let _ = log.write_all(entry.as_bytes());
+        _ = log.write_all(entry.as_bytes());
     }
 }
 
@@ -1339,8 +1357,8 @@ mod tests {
                     break status;
                 }
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    _ = child.kill();
+                    _ = child.wait();
                     panic!("expired runner did not exit");
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

@@ -158,7 +158,7 @@ async fn session_delete_outcome_follows_the_adapter() {
                 let started = std::time::Instant::now();
                 let outcome = client.delete_session(acp_id.clone()).await;
                 let elapsed = started.elapsed();
-                let _ = client.shutdown().await;
+                _ = client.shutdown().await;
 
                 assert_eq!(format!("{outcome:?}"), expected, "{case}");
                 assert!(

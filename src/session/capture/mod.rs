@@ -289,7 +289,7 @@ pub(crate) fn run_with_timeout_limit(
                 .ok();
             buf
         });
-        let _ = stdout_tx.send(buf);
+        _ = stdout_tx.send(buf);
     });
 
     let deadline = std::time::Instant::now() + timeout;
@@ -298,8 +298,8 @@ pub(crate) fn run_with_timeout_limit(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    _ = child.kill();
+                    _ = child.wait();
                     return Err(anyhow::anyhow!("{} timed out", label));
                 }
                 std::thread::sleep(Duration::from_millis(50));

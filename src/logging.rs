@@ -659,7 +659,7 @@ pub fn init_subscriber_with_options(
 
     match install_result {
         Ok(()) => {
-            let _ = ACTIVE_SINK.set(sink);
+            _ = ACTIVE_SINK.set(sink);
             let controller = Arc::new(FilterController {
                 inner: handle,
                 current: Mutex::new(filter),
@@ -692,8 +692,8 @@ fn write_raw_startup_marker(writer: &mut dyn Write) {
         crate::time::Timestamp::now().to_rfc3339(),
         env!("CARGO_PKG_VERSION"),
     );
-    let _ = writer.write_all(line.as_bytes());
-    let _ = writer.flush();
+    _ = writer.write_all(line.as_bytes());
+    _ = writer.flush();
 }
 
 /// Size-based rotating writer safe across processes. Buffers to `\n` so rotation never
@@ -724,19 +724,23 @@ impl SizeRotatingWriter {
             line_buf: Vec::with_capacity(1024),
             unsynced_archive: None,
         };
-        let _ = writer.check_rotation();
+        _ = writer.check_rotation();
         Ok(writer)
     }
 
     fn open_and_stat(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         let meta = file.metadata()?;
         Ok((file, file_inode(&meta)))
@@ -746,11 +750,11 @@ impl SizeRotatingWriter {
         if line.is_empty() {
             return Ok(());
         }
-        let _ = self.check_rotation();
+        _ = self.check_rotation();
         let written = self.file.write_all(line);
         // Sync last: during a slow sync another process can rotate the file just opened.
         if let Some(archive) = self.unsynced_archive.take() {
-            let _ = archive.sync_all();
+            _ = archive.sync_all();
         }
         written
     }
@@ -798,20 +802,21 @@ impl SizeRotatingWriter {
         });
         if still_full {
             let keep = self.policy.keep_count.max(1);
+            // A blocked archive must not prevent rotation of the active log.
             for i in (1..keep).rev() {
                 let src = path_with_suffix(&self.path, &format!(".{i}"));
                 let dst = path_with_suffix(&self.path, &format!(".{}", i + 1));
-                let _ = std::fs::rename(&src, &dst);
+                _ = std::fs::rename(&src, &dst);
             }
             let dst = path_with_suffix(&self.path, ".1");
-            let _ = std::fs::rename(&self.path, &dst);
+            std::fs::rename(&self.path, &dst)?;
             // Sweep indices above keep_count left behind when the user lowered it.
             let mut misses = 0;
             let mut i = u32::from(keep) + 1;
             while misses < 2 {
                 let p = path_with_suffix(&self.path, &format!(".{i}"));
                 if p.exists() {
-                    let _ = std::fs::remove_file(&p);
+                    _ = std::fs::remove_file(&p);
                     misses = 0;
                 } else {
                     misses += 1;
@@ -873,7 +878,7 @@ impl Write for SizeRotatingWriter {
 
 impl Drop for SizeRotatingWriter {
     fn drop(&mut self) {
-        let _ = self.flush();
+        _ = self.flush();
     }
 }
 
@@ -956,7 +961,10 @@ pub fn persist_runtime_filter(directive: &str, app_dir: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(target: "log.runtime", error = %e, "could not restrict runtime_filter.tmp permissions");
+            return;
+        }
     }
     if let Err(e) = std::fs::rename(&tmp, &path) {
         tracing::warn!(target: "log.runtime", error = %e, "could not rename runtime_filter");
@@ -1180,6 +1188,27 @@ mod tests {
                 ".{n} with keep_count=2"
             );
         }
+    }
+
+    #[test]
+    fn blocked_older_archive_does_not_prevent_rotating_active_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("debug.log");
+        let archive = path_with_suffix(&path, ".1");
+        std::fs::write(&archive, b"old archive").unwrap();
+        std::fs::create_dir(path_with_suffix(&path, ".2")).unwrap();
+        let first = b"first line\n";
+        let policy = RotationPolicy {
+            kind: RotationKind::Size,
+            max_size_bytes: first.len() as u64,
+            keep_count: 2,
+        };
+        let mut writer = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+        writer.write_all(first).unwrap();
+        writer.write_all(b"next line\n").unwrap();
+
+        assert_eq!(std::fs::read(&archive).unwrap(), first);
+        assert_eq!(std::fs::read(&path).unwrap(), b"next line\n");
     }
 
     #[cfg(unix)]

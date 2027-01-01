@@ -64,7 +64,7 @@ pub fn open(index: u32, size: Option<(u16, u16)>, only_if_running: bool) -> Resu
         if !pane_ended(shell.name()) {
             if created {
                 // No Client could name this shell to end it.
-                let _ = shell.kill();
+                _ = shell.kill();
             }
             bail!("tmux did not answer");
         }

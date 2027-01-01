@@ -563,8 +563,11 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..n]);
-                let _ = tx.send(request.lines().next().unwrap_or("").to_string());
-                let _ = stream.write_all(response.as_bytes()).await;
+                _ = tx.send(request.lines().next().unwrap_or("").to_string());
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write the canned HTTP response");
             }
         });
         (format!("http://{addr}"), rx)

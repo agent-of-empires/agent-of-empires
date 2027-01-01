@@ -119,7 +119,7 @@ async fn shim_agent_round_trips_approval_allow() {
                 }
             }
 
-            let _ = client.shutdown().await;
+            _ = client.shutdown().await;
 
             let saw_request = events
                 .iter()
@@ -262,7 +262,7 @@ async fn shim_agent_round_trips_a_question_option_list() {
                 }
             }
 
-            let _ = client.shutdown().await;
+            _ = client.shutdown().await;
 
             assert!(was_choice, "option list should classify as a question");
             assert_eq!(
@@ -390,7 +390,7 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
                 }
             }
 
-            let _ = client.shutdown().await;
+            _ = client.shutdown().await;
 
             assert!(
                 events.iter().any(|e| match e {
@@ -495,7 +495,7 @@ async fn shim_agent_round_trips_fs() {
                 }
             }
 
-            let _ = client.shutdown().await;
+            _ = client.shutdown().await;
 
             let saw_read = events.iter().any(|e| match e {
                 Event::AgentMessageChunk { text, .. } => {
@@ -592,7 +592,10 @@ async fn shim_usage_updates_preserve_cost_before_real_prompt_completion() {
             let mut client = scope.spawn(config, "usage-schema").await
                 .expect("managed original Node session");
             client.ready().await;
-            inspection.query("observe-producer").await;
+            assert_eq!(
+                inspection.query("observe-producer").await["observing"],
+                true
+            );
 
             for (prompt, expected_cost) in [
                 ("USAGE_BEFORE_COST", Some((0.01, "USD"))),

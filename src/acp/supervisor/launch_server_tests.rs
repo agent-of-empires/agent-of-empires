@@ -185,8 +185,18 @@ async fn deferred_installation_reuses_the_exact_running_original_after_its_deadl
                     eprintln!("deferred installation {mode} assertions completed before cleanup: {id}");
                     return;
                 }
-                let resumed = tokio::time::timeout(Duration::from_secs(10), supervisor.resume_deferred(&id))
-                    .await.expect("bounded retry of retained installation");
+                let resumed = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        match supervisor.resume_deferred(&id).await {
+                            Err(error) if error.is_registry_busy() => {
+                                assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
+                                assert!(lease.retirement().has_deferred());
+                                tokio::task::yield_now().await;
+                            }
+                            result => break result,
+                        }
+                    }
+                }).await.expect("bounded retry of retained installation");
                 assert!(matches!(resumed, Ok(true)), "the exact Running original must resume, not retire: {resumed:?}");
                 let managed = scope.observe_external_resume(id.clone(), frames.resubscribe()).await;
                 supervisor.test_assert_installed_client(&id, &original).await;
