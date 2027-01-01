@@ -172,6 +172,7 @@ public struct OnboardingProbe: @unchecked Sendable {
     private let homeDirectory: URL
     private let pathEnvironment: String?
     private let fileExists: (String) -> Bool
+    private let isExecutable: (String) -> Bool
     private let fileContents: (String) -> Data?
     private let keychainHas: (String) -> Bool
     private let declaredAgents: [AgentCandidate]?
@@ -182,6 +183,9 @@ public struct OnboardingProbe: @unchecked Sendable {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         pathEnvironment: String? = ProcessInfo.processInfo.environment["PATH"],
         fileExists: @escaping (String) -> Bool = FileManager.default.fileExists(atPath:),
+        isExecutable: @escaping (String) -> Bool = {
+            FileManager.default.isExecutableFile(atPath: $0)
+        },
         fileContents: @escaping (String) -> Data? = { FileManager.default.contents(atPath: $0) },
         keychainHas: @escaping (String) -> Bool = KeychainPresence.hasGenericPassword,
         declaredAgents: [AgentCandidate]? = nil
@@ -191,6 +195,7 @@ public struct OnboardingProbe: @unchecked Sendable {
         self.homeDirectory = homeDirectory
         self.pathEnvironment = pathEnvironment
         self.fileExists = fileExists
+        self.isExecutable = isExecutable
         self.fileContents = fileContents
         self.keychainHas = keychainHas
         self.declaredAgents = declaredAgents
@@ -204,17 +209,17 @@ public struct OnboardingProbe: @unchecked Sendable {
         )
     }
 
+    /// Matches the Daemon child `PATH` order in `ChildEnvironment.value`.
     private func extraDirectories() -> [String] {
         var directories = [
-            homeDirectory.appendingPathComponent(".local/bin").path,
-            homeDirectory.appendingPathComponent(".opencode/bin").path,
             "/opt/homebrew/bin",
             "/usr/local/bin",
+            homeDirectory.appendingPathComponent(".local/bin").path,
+            homeDirectory.appendingPathComponent(".opencode/bin").path,
         ]
         if let bundleURL {
-            directories.insert(
-                bundleURL.appendingPathComponent("Contents/Resources/bin").path,
-                at: 0
+            directories.append(
+                bundleURL.appendingPathComponent("Contents/Resources/bin").path
             )
         }
         return directories
@@ -228,13 +233,15 @@ public struct OnboardingProbe: @unchecked Sendable {
             expanded = tool
         }
         if expanded.contains("/") {
-            return fileExists(expanded) ? URL(fileURLWithPath: expanded) : nil
+            return fileExists(expanded) && isExecutable(expanded)
+                ? URL(fileURLWithPath: expanded)
+                : nil
         }
         return BinaryLocator.locate(
             tool: expanded,
             extraDirectories: extraDirectories(),
             pathEnvironment: pathEnvironment,
-            fileExists: fileExists
+            fileExists: { self.fileExists($0) && self.isExecutable($0) }
         )
     }
 
@@ -380,12 +387,13 @@ public struct OnboardingProbe: @unchecked Sendable {
     private func signInCommand(_ candidate: AgentCandidate, executable: URL) -> String {
         var prefix: [String] = []
         var remaining = signInWords(candidate)
-        while let first = remaining.first,
-              let (key, _) = first.split(separator: "=", maxSplits: 1).first.map({ (String($0), "") }),
-              !key.isEmpty,
-              key.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }),
-              first.contains("=") {
-            prefix.append(first)
+        while let first = remaining.first {
+            let parts = first.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { break }
+            let key = String(parts[0])
+            guard !key.isEmpty,
+                  key.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else { break }
+            prefix.append("\(key)=\(shellQuote(String(parts[1])))")
             remaining.removeFirst()
         }
         let name = remaining.first ?? executableName(candidate)
@@ -473,13 +481,10 @@ public struct OnboardingProbe: @unchecked Sendable {
             return OnboardingItem(
                 id: "tailscale",
                 title: title,
-                detail: appPath != nil
-                    ? "Could not check Tailscale. Open Tailscale and sign in."
-                    : "Could not check Tailscale. Run `tailscale up` in Terminal.",
+                detail: "Could not check Tailscale. Make sure Tailscale is running, then try again.",
                 status: .unknown,
-                actionTitle: appPath != nil ? "Open Tailscale" : "Sign in with Terminal",
-                action: appPath.map { .openApplication($0) }
-                    ?? .openAgentSignIn(agent: "Tailscale", command: "\(shellQuote(cli.path)) up")
+                actionTitle: "Check again",
+                action: .retry
             )
         case .notInstalled:
             return tailscaleSignInItem(appPath: appPath, cli: cli)
@@ -583,7 +588,7 @@ public struct OnboardingProbe: @unchecked Sendable {
                     current: ProcessInfo.processInfo.environment
                 )
             )
-            guard result.exitCode == 0 else { return .needsLogin }
+            guard result.exitCode == 0 else { return .unknown }
             return TailscaleStatusParser.parse(result.stdout)
         } catch {
             return .unknown
