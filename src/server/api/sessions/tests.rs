@@ -5541,7 +5541,7 @@ fn fork_parent_in_work() -> Instance {
     let mut parent = make_test_instance();
     parent.id = "parent".into();
     parent.source_profile = "work".into();
-    parent.view = crate::session::View::Structured;
+    parent.runtime = crate::session::View::Structured;
     parent.acp_session_id = Some(FORK_PARENT_ACP_ID.into());
     parent
 }
@@ -5914,6 +5914,85 @@ async fn create_picks_a_forks_source_after_its_hooks_settle_the_folder() {
         let fork = fork.unwrap();
         assert!(fork.mcp_toggles.keys().eq(["test"]), "{profile}");
         assert!(fork.workspace_info.is_some(), "{profile}");
+    }
+}
+
+/// Puts a `git` on PATH that touches the first file before it adds a checkout, then waits for
+/// the second.
+fn git_that_waits_before_a_checkout(
+    dir: &std::path::Path,
+) -> (
+    crate::session::test_support::EnvGuard,
+    [std::path::PathBuf; 2],
+) {
+    let files = ["reached", "go"].map(|name| dir.join(name));
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let script = format!(
+        "case \" $* \" in *' worktree add '*) touch '{}'\n\
+         until [ -e '{}' ]; do sleep 0.02; done;; esac\nPATH='{}' exec git \"$@\"\n",
+        files[0].display(),
+        files[1].display(),
+        std::env::var("PATH").unwrap(),
+    );
+    crate::session::test_support::write_script(&bin.join("git"), &script);
+    (crate::session::test_support::path_prepended(&bin), files)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_fork_keeps_a_toggle_set_during_its_checkout_and_can_change_source() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let (temp, repo, _checkouts) = repo_beside_a_shared_folder();
+    for (profile, dir) in [("apart", "/apart"), ("moves", "/apart")] {
+        save_claude_folder_profile(profile, dir, serde_json::json!({}));
+    }
+    let mut rows = vec![fork_parent_in_work(), fork_parent_in_work()];
+    (rows[0].id, rows[0].source_profile) = ("a-apart".into(), "apart".into());
+    for row in &mut rows {
+        row.mcp_toggles = [(row.source_profile.clone(), false), ("docs".into(), true)].into();
+    }
+    let state = state_in_work(rows).await;
+    let (_path, [reached, go]) = git_that_waits_before_a_checkout(temp.path());
+    for (profile, source) in [("moves", "work"), ("apart", "apart")] {
+        let request = serde_json::json!({
+            "path": repo, "tool": "claude", "view": "structured", "profile": profile,
+            "worktree_branch": profile, "create_new_branch": true,
+            "fork_from": FORK_PARENT_ACP_ID,
+        });
+        let during = async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !reached.exists() {
+                assert!(tokio::time::Instant::now() < deadline, "no checkout");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let rows = state.instances.read().await;
+            let fork = rows.iter().find(|row| row.status == Status::Creating);
+            let id = fork.unwrap().id.clone();
+            drop(rows);
+            let set = update::set_session_mcp_toggle(&state, id, "docs".into(), Some(false)).await;
+            assert!(set.status().is_success());
+            if source == "work" {
+                let shared = temp.path().join("repo-worktrees/shared");
+                save_claude_folder_profile(
+                    profile,
+                    shared.to_str().unwrap(),
+                    serde_json::json!({}),
+                );
+            }
+            std::fs::write(&go, "").unwrap();
+        };
+        let ((status, _, body), ()) = tokio::join!(post_create_raw(&state, request), during);
+        assert_eq!(status, StatusCode::CREATED, "{profile}: {body}");
+        let rows = state.instances.read().await;
+        let fork = rows.iter().find(|row| body["id"] == *row.id).unwrap();
+        let want = [(source.to_string(), false), ("docs".into(), false)].into();
+        assert_eq!(fork.mcp_toggles, want, "{profile}");
+        drop(rows);
+        for file in [&reached, &go] {
+            std::fs::remove_file(file).unwrap();
+        }
     }
 }
 

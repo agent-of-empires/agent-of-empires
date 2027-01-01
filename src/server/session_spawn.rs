@@ -201,6 +201,38 @@ fn as_fork_of(instance: &Instance, parent: &Instance, own_workspace: bool) -> In
     fork
 }
 
+/// Gives the stored `row` what `fork` inherits from its source, keeping the MCP toggles and diff
+/// bases changed since `planned`.
+fn move_to_source(row: &mut Instance, planned: &Instance, fork: &Instance) {
+    let mut toggles = fork.mcp_toggles.clone();
+    for key in row.mcp_toggles.keys().chain(planned.mcp_toggles.keys()) {
+        let current = row.mcp_toggles.get(key);
+        if current == planned.mcp_toggles.get(key) {
+            continue;
+        }
+        match current {
+            Some(&enabled) => toggles.insert(key.clone(), enabled),
+            None => toggles.remove(key),
+        };
+    }
+    let mut workspace = fork.workspace_info.clone();
+    for repo in workspace.iter_mut().flat_map(|info| &mut info.repos) {
+        let find = |side: &Instance| {
+            let mut repos = side.all_repos().iter();
+            let same = repos.find(|other| other.worktree_path == repo.worktree_path)?;
+            Some((same.base_branch_override.clone(), same.diff_base_generation))
+        };
+        let current = find(row);
+        if current != find(planned) {
+            if let Some(edited) = current {
+                (repo.base_branch_override, repo.diff_base_generation) = edited;
+            }
+        }
+    }
+    row.mcp_toggles = toggles;
+    row.workspace_info = workspace;
+}
+
 /// A CLI Terminal create with no `on_create` to run needs only an installed runtime; a pull needs it running.
 fn sandbox_readiness(
     cli: bool,
@@ -530,22 +562,18 @@ pub(crate) async fn spawn_structured_session(
         }
         instance.agent_name = agent_name;
         let mut possible_parents = Vec::new();
+        let mut planned_fork = None;
         if instance.is_structured() && !fork_parents.is_empty() {
             let hooks_run = !hook_plan.on_create().is_empty();
             let (mut fitting, mut undecided) = (None, None);
             for parent in fork_parents {
                 let planned = as_fork_of(instance, &parent, own_workspace);
                 match structured_fork_profile_compatible(&parent, &planned) {
-                    ForkFit::Fits if !hooks_run => {
-                        fitting = Some(planned);
-                        possible_parents = vec![parent];
-                        break;
-                    }
                     ForkFit::Never => continue,
-                    ForkFit::OtherFolder if !hooks_run => continue,
                     ForkFit::Fits => {
                         fitting.get_or_insert(planned);
                     }
+                    ForkFit::OtherFolder if !hooks_run => {}
                     ForkFit::OtherFolder | ForkFit::Unsettled => {
                         undecided.get_or_insert(planned);
                     }
@@ -553,6 +581,7 @@ pub(crate) async fn spawn_structured_session(
                 possible_parents.push(parent);
             }
             *instance = fitting.or(undecided).ok_or(ForkProfileMismatch)?;
+            planned_fork = Some(instance.clone());
         }
         // Refused before the row so a Client that opens the Session mid-create never sees it;
         // a CLI create meets the same check at launch.
@@ -740,7 +769,7 @@ pub(crate) async fn spawn_structured_session(
             None
         };
 
-        let checks_fork = instance.is_structured() && !possible_parents.is_empty();
+        let planned_fork = planned_fork.filter(|_| instance.is_structured());
         let settled_fork = |instance: &Instance| {
             possible_parents
                 .iter()
@@ -752,7 +781,7 @@ pub(crate) async fn spawn_structured_session(
                 .ok_or(ForkProfileMismatch)
         };
         // The checkout exists now, and only a hook can still change the answer.
-        if provision_error.is_none() && checks_fork && hook_plan.on_create().is_empty() {
+        if provision_error.is_none() && planned_fork.is_some() && hook_plan.on_create().is_empty() {
             if let Err(mismatch) = settled_fork(&instance) {
                 validation_error = Some(mismatch.into());
             }
@@ -914,25 +943,21 @@ pub(crate) async fn spawn_structured_session(
                     })
                 })
                 .and_then(|()| creation_guard.check().map_err(anyhow::Error::from))
-                // The hooks may have made the folder or changed the profile.
+                // The folder or the profile may have changed during the create.
                 .and_then(|()| {
-                    if !checks_fork {
+                    let Some(planned) = &planned_fork else {
                         return Ok(());
-                    }
+                    };
                     let fork = settled_fork(&instance)?;
-                    if instance.mcp_toggles != fork.mcp_toggles
-                        || instance.workspace_info != fork.workspace_info
+                    if planned.mcp_toggles != fork.mcp_toggles
+                        || planned.workspace_info != fork.workspace_info
                     {
                         store.update(|rows, _| {
                             let row = rows.iter_mut().find(|row| row.id == instance.id)
                                 .ok_or(crate::session::LifecycleReservationError::Superseded)?;
                             anyhow::ensure!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
                                 crate::session::LifecycleReservationError::Superseded);
-                            // A toggle the user set while the hooks ran stays.
-                            if row.mcp_toggles == instance.mcp_toggles {
-                                row.mcp_toggles = fork.mcp_toggles.clone();
-                            }
-                            row.workspace_info = fork.workspace_info.clone();
+                            move_to_source(row, planned, &fork);
                             instance.mcp_toggles = row.mcp_toggles.clone();
                             instance.workspace_info = row.workspace_info.clone();
                             Ok(())
@@ -1634,6 +1659,56 @@ pub(crate) async fn finish_structured_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fork_that_changes_source_keeps_what_was_changed_on_it() {
+        let workspace = |api: &str, web: &str| {
+            let dir = std::path::Path::new("/ws");
+            let mut info = crate::acp::mcp_rewrite::test_support::workspace_info(
+                dir,
+                &[("api", dir), ("web", dir)],
+            );
+            for (repo, base) in info.repos.iter_mut().zip([api, web]) {
+                repo.base_branch_override = Some(base.into());
+            }
+            Some(info)
+        };
+        let side = |toggles: &[(&str, bool)], workspace_info| {
+            let mut side = Instance::new("fork", "/ws");
+            side.mcp_toggles = toggles.iter().map(|(k, on)| ((*k).into(), *on)).collect();
+            side.workspace_info = workspace_info;
+            side
+        };
+        let planned = side(
+            &[("set", true), ("cleared", false), ("old", false)],
+            workspace("old", "old"),
+        );
+        let fork = side(
+            &[("set", true), ("cleared", false), ("new", false)],
+            workspace("new", "new"),
+        );
+        let mut row = side(
+            &[("set", false), ("added", false), ("old", false)],
+            workspace("old", "picked"),
+        );
+        row.workspace_info.as_mut().unwrap().repos[1].diff_base_generation = 1;
+
+        move_to_source(&mut row, &planned, &fork);
+
+        let want = side(&[("set", false), ("added", false), ("new", false)], None);
+        assert_eq!(row.mcp_toggles, want.mcp_toggles);
+        let bases: Vec<_> = row
+            .all_repos()
+            .iter()
+            .map(|repo| {
+                (
+                    repo.base_branch_override.as_deref(),
+                    repo.diff_base_generation,
+                )
+            })
+            .collect();
+        assert_eq!(bases, [(Some("new"), 0), (Some("picked"), 1)]);
+    }
 
     #[tokio::test]
     #[serial_test::serial]
