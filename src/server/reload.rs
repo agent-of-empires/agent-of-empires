@@ -1523,13 +1523,14 @@ fn projection_fingerprint(rows: &[Instance], cache: &RuntimeReadCache) -> u64 {
             })
             .collect()
     };
-    let _ = write!(
+    write!(
         out,
         "{:?}{:?}{:?}",
         projected(rows),
         cache.inventory,
         projected(&cache.alias_only_instances)
-    );
+    )
+    .expect("formatting into a hash writer is infallible");
     cache.health.enumeration_failed.hash(&mut out.0);
     let mut unreadable: Vec<_> = cache.health.unreadable_profiles.iter().collect();
     unreadable.sort();

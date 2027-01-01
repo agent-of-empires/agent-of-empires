@@ -2737,7 +2737,7 @@ impl PluginManifest {
         let mut out = String::with_capacity(7 + digest.len() * 2);
         out.push_str("sha256:");
         for byte in digest {
-            let _ = write!(out, "{byte:02x}");
+            write!(out, "{byte:02x}").expect("writing hex to a String cannot fail");
         }
         out
     }
