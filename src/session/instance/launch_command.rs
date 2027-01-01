@@ -36,7 +36,7 @@ pub(super) struct PreparedLaunch {
     pub(super) sandbox_launch: Option<super::SandboxLaunch>,
     /// The takeover declaration the launch branch taken runs, recorded on commit.
     pub(super) launch_declaration: Option<super::LaunchDeclaration>,
-    /// Relocated and store-adopted conversations require durable confirmation.
+    /// Intentional replacement, relocation and store adoption require durable confirmation.
     pub(super) require_conversation_publication: bool,
 }
 
@@ -1245,6 +1245,7 @@ impl Instance {
             expected_conversation
         };
         let prior_probe_failed_sid = self.resume_probe_failed_sid.clone();
+        let selects_fresh = self.resume_intent == ResumeIntent::Cleared;
         let preparation = (|| -> Result<_> {
             if matches!(self.resume_intent, ResumeIntent::Default) {
                 if let Some(observation) = self.capture_freshest_conversation_in(stores) {
@@ -1357,11 +1358,12 @@ impl Instance {
                 &self.resolved_host_environment(),
             ));
         }
-        let require_conversation_publication = execution
-            .as_ref()
-            .is_some_and(|execution| execution.binding.agent == "opencode")
-            && !fork_mints_child
-            && self.stored_fork_child().is_some();
+        let require_conversation_publication = selects_fresh
+            || (execution
+                .as_ref()
+                .is_some_and(|execution| execution.binding.agent == "opencode")
+                && !fork_mints_child
+                && self.stored_fork_child().is_some());
         Ok(PreparedLaunch {
             command,
             is_existing,

@@ -41,7 +41,9 @@ fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
             return Ok(());
         }
     };
-    warn_ambiguous(path, "v060", &rows);
+    if warn_ambiguous(path, "v060", &rows) {
+        super::v094_handoff_native_history::check_ambiguous_rows(&bytes, path)?;
+    }
     let mut recorded = 0;
     let mut handoffs = 0;
     for (index, row) in rows.iter_mut().enumerate() {
@@ -64,7 +66,7 @@ fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
             // Validate a copy of every handoff, as v048 does, so a malformed one is refused before
             // any other row is rewritten.
             let mut copy = fields.clone();
-            super::v094_retire_omp_capture_state::strip_handoff(&mut copy);
+            super::v095_retire_omp_capture_state::strip_handoff(&mut copy);
             let outcome = match recorded_already.clone() {
                 Some(outcome) => outcome,
                 None => serde_json::to_value(outcome_of(&copy)?)?,
@@ -148,7 +150,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_repeated_field_keeps_its_row_while_every_migration_reaches_the_neighbor() -> Result<()> {
+    fn a_repeated_field_fences_handoff_rewrites_until_repaired() -> Result<()> {
         let home = tempfile::tempdir()?;
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
         let app = crate::session::get_app_dir()?;
@@ -163,13 +165,15 @@ mod tests {
         };
         let repeated = old("repeated")?.replacen('{', r#"{"id":"other","#, 1);
         let path = app.join("sessions.json");
-        std::fs::write(&path, format!("[{repeated},{}]", old("neighbor")?))?;
+        let original = format!("[{repeated},{}]", old("neighbor")?);
+        std::fs::write(&path, &original)?;
         std::fs::write(app.join(".schema_version"), "59")?;
+        assert!(crate::migrations::run_migrations().is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, original);
+        std::fs::write(&path, format!("[{}]", old("neighbor")?))?;
         crate::migrations::run_migrations()?;
-        let rows: Vec<Box<serde_json::value::RawValue>> =
-            serde_json::from_slice(&std::fs::read(path)?)?;
-        assert_eq!(rows[0].get(), repeated);
-        let neighbor: Value = serde_json::from_str(rows[1].get())?;
+        let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(path)?)?;
+        let neighbor = &rows[0];
         assert_eq!(neighbor["terminal_handoff"]["outcome"], "fresh", "v060");
         assert_eq!(neighbor["default_instructions_sent"], true, "v072");
         Ok(())

@@ -1666,6 +1666,8 @@ pub(super) fn retry_deferred_lifecycle_release(
 pub trait SessionStore: Send + Sync {
     fn storage(&self) -> &Storage;
     fn load(&self) -> Result<Vec<Instance>>;
+    /// Returns `None` when the profile store is locked by a writer.
+    fn try_load(&self) -> Result<Option<Vec<Instance>>>;
     fn check_available(&self) -> Result<()>;
     fn configuration(&self, profile: Option<&str>) -> Result<super::config::Config>;
     fn sandbox_configuration(
@@ -1914,6 +1916,10 @@ impl SessionStore for Storage {
 
     fn load(&self) -> Result<Vec<Instance>> {
         Storage::load(self)
+    }
+
+    fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+        self.try_read_profile(|_| self.load_instances_readonly())
     }
 
     fn check_available(&self) -> Result<()> {
@@ -2714,7 +2720,7 @@ impl Storage {
             ReadPolicy::ReadOnly,
             "group",
             self.files.as_deref().map(|files| &files.groups),
-            |_| Ok(()),
+            (|content| Ok(serde_json::from_str(content)?), |_, _| Ok(())),
             |_| Ok(()),
         )
     }
@@ -2753,6 +2759,19 @@ impl Storage {
         Ok(())
     }
 
+    fn require_migrated_handoff(row: &serde_json::Value) -> Result<()> {
+        if let Some(intent) = row
+            .get("terminal_handoff")
+            .filter(|intent| !intent.is_null())
+        {
+            anyhow::ensure!(
+                intent.get("preserve_native_history").is_some(),
+                "terminal handoff needs migration; stop the daemon and run aoe migrate"
+            );
+        }
+        Ok(())
+    }
+
     fn validate_stored_acp_establishment(&self, instance: &Instance) -> Result<()> {
         instance
             .validate_acp_establishment(self)
@@ -2765,14 +2784,28 @@ impl Storage {
             policy,
             "session",
             self.profile_files(policy).map(|files| &files.sessions),
-            |instance: &Instance| {
-                if let Some(intent) = &instance.terminal_handoff {
-                    intent.validate_relationships().with_context(|| {
-                        format!("invalid terminal handoff for session {}", instance.id)
-                    })?;
-                }
-                self.validate_stored_acp_establishment(instance)
-            },
+            (
+                |content| {
+                    let rows: Vec<Instance> = serde_json::from_str(content)?;
+                    if rows.iter().any(|row| row.terminal_handoff.is_some()) {
+                        for row in serde_json::from_str::<Vec<serde_json::Value>>(content)? {
+                            Self::require_migrated_handoff(&row)?;
+                        }
+                    }
+                    Ok(rows)
+                },
+                |instance: &Instance, raw| {
+                    if let Some(intent) = &instance.terminal_handoff {
+                        if let Some(raw) = raw {
+                            Self::require_migrated_handoff(raw)?;
+                        }
+                        intent.validate_relationships().with_context(|| {
+                            format!("invalid terminal handoff for session {}", instance.id)
+                        })?;
+                    }
+                    self.validate_stored_acp_establishment(instance)
+                },
+            ),
             Self::on_corrupt_session,
         )?;
         for instance in &mut instances {
@@ -2791,7 +2824,10 @@ impl Storage {
         policy: ReadPolicy<'_>,
         kind: &str,
         source: Option<&super::anchored_fs::ResolvedDataFile>,
-        validate: impl Fn(&T) -> Result<()>,
+        (parse_complete, validate): (
+            impl Fn(&str) -> Result<Vec<T>>,
+            impl Fn(&T, Option<&serde_json::Value>) -> Result<()>,
+        ),
         on_corrupt: impl Fn(&serde_json::Value) -> Result<()>,
     ) -> Result<Vec<T>> {
         let result = (|| {
@@ -2803,9 +2839,9 @@ impl Storage {
                 return Ok(Vec::new());
             };
             if matches!(policy, ReadPolicy::Complete(_)) {
-                let rows: Vec<T> = serde_json::from_str(&content)?;
+                let rows = parse_complete(&content)?;
                 for row in &rows {
-                    validate(row)?;
+                    validate(row, None)?;
                 }
                 return Ok(rows);
             }
@@ -2817,9 +2853,9 @@ impl Storage {
             let mut corrupt = Vec::new();
             for (index, row) in rows.into_iter().enumerate() {
                 match T::deserialize(&row) {
-                    Ok(row) => {
-                        validate(&row)?;
-                        valid.push(row);
+                    Ok(decoded) => {
+                        validate(&decoded, Some(&row))?;
+                        valid.push(decoded);
                     }
                     Err(error) => {
                         if let Err(refusal) = on_corrupt(&row) {
@@ -2953,6 +2989,13 @@ impl Storage {
     }
 
     pub fn try_load_complete_with_groups(&self) -> Result<Option<(Vec<Instance>, Vec<Group>)>> {
+        self.try_read_profile(|files| self.read_complete_bundle(files, None))
+    }
+
+    fn try_read_profile<T>(
+        &self,
+        read: impl FnOnce(&ProfileFiles) -> Result<T>,
+    ) -> Result<Option<T>> {
         let files = self
             .files
             .as_deref()
@@ -2966,7 +3009,7 @@ impl Storage {
             Err(error) => return Err(error.into()),
         }
         let _flock = StorageFlock { file };
-        self.read_complete_bundle(files, None).map(Some)
+        read(files).map(Some)
     }
 
     pub fn load_complete_with_groups_cached(
@@ -3009,7 +3052,7 @@ impl Storage {
             ReadPolicy::Complete(files),
             "group",
             Some(&files.groups),
-            |_| Ok(()),
+            (|content| Ok(serde_json::from_str(content)?), |_, _| Ok(())),
             |_| Ok(()),
         )?;
         files.verify_current(&self.sessions_path)?;
@@ -3121,7 +3164,7 @@ impl Storage {
             ReadPolicy::Complete(files),
             "group",
             Some(&files.groups),
-            |_| Ok(()),
+            (|content| Ok(serde_json::from_str(content)?), |_, _| Ok(())),
             |_| Ok(()),
         )?;
         self.verify_bound_profile()?;
@@ -3151,7 +3194,7 @@ impl Storage {
             policy,
             "group",
             self.profile_files(policy).map(|files| &files.groups),
-            |_| Ok(()),
+            (|content| Ok(serde_json::from_str(content)?), |_, _| Ok(())),
             |_| Ok(()),
         )?;
         Ok((instances, groups))
@@ -5962,7 +6005,7 @@ mod tests {
                 ReadPolicy::Recover,
                 "record",
                 None,
-                |_| Ok(()),
+                (|content| Ok(serde_json::from_str(content)?), |_, _| Ok(())),
                 Storage::on_corrupt_session,
             );
             let quarantine = path.with_file_name("records.corrupt.jsonl");

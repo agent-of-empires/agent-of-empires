@@ -81,6 +81,7 @@ pub(crate) fn instance() -> Value {
         },
         "terminal": state,
         "outcome": "continue",
+        "preserve_native_history": false,
         "launch_required": true,
         "launch_started": true,
         "launch": {

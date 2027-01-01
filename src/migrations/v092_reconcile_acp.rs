@@ -22,7 +22,7 @@ pub(super) fn migrate_database(path: &Path) -> anyhow::Result<()> {
         event_scope::apply(tx)?;
         prompt_publication::apply(tx)?;
         budget_knowledge::apply(tx)?;
-        super::v094_retire_omp_capture_state::migrate_seals(tx)?;
+        super::v095_retire_omp_capture_state::migrate_seals(tx)?;
         apply_autonomous_metadata(tx)
     })
 }

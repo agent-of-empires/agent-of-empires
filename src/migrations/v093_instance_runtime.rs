@@ -28,6 +28,9 @@ fn rename_instance_view_to_runtime(path: &Path, pinned: &PinnedSessions) -> Resu
         warn!(target: "migrations.v093", path = %path.display(), "Preserved unreadable session component; repair it and run aoe migrate");
         return Ok(());
     };
+    if rows.iter().any(|row| matches!(row, Row::Ambiguous(_))) {
+        super::v094_handoff_native_history::check_ambiguous_rows(&bytes, path)?;
+    }
     let mut changed = 0;
     for row in &mut rows {
         match row {
@@ -272,6 +275,27 @@ mod tests {
             rename_instance_view_to_runtime(&path, pinned)
         })?;
         assert_eq!(fs::read(&path)?, after);
+        Ok(())
+    }
+
+    #[test]
+    fn a_view_rename_cannot_erase_duplicate_keys_before_v094() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("sessions.json");
+        let row = serde_json::to_string(&crate::session::Instance::new("legacy", "/tmp/repo"))?;
+        let bytes = format!(
+            r#"[{{"view":"structured","terminal_handoff":{{}},"extra":1,"extra":2,{}]"#,
+            &row[1..]
+        );
+        fs::write(&path, &bytes)?;
+
+        let error = PinnedSessions::migrate(&path, |pinned| {
+            rename_instance_view_to_runtime(&path, pinned)
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("duplicate object key \"extra\""));
+        assert_eq!(fs::read(&path)?, bytes.as_bytes());
+        assert!(crate::session::migration_backups(&path)?.is_empty());
         Ok(())
     }
 

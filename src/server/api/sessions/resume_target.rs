@@ -698,6 +698,7 @@ mod session_mutation_tests {
             launch_started: false,
             launch: None,
             selector_ended: false,
+            preserve_native_history: false,
         }));
         storage
             .update(|rows, _| {

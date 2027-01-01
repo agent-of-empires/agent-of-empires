@@ -729,7 +729,7 @@ pub(crate) fn upcast_journal(
     // Restore can bypass the numbered migrations.
     let renamed = crate::migrations::v093_instance_runtime::rename_journal_owner_views(&mut value);
     let stripped =
-        crate::migrations::v094_retire_omp_capture_state::strip_purge_journal(&mut value);
+        crate::migrations::v095_retire_omp_capture_state::strip_purge_journal(&mut value);
     match value.get("version").and_then(serde_json::Value::as_u64) {
         Some(3) => {
             if matches!(input, JournalInput::CompleteBackup) {
