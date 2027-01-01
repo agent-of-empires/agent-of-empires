@@ -170,7 +170,7 @@ mod managed_switch {
 
     impl Fixture {
         async fn start(sandboxed: bool, fail: bool) -> Self {
-            let home = crate::common::setup_temp_home();
+            let mut home = crate::common::setup_temp_home();
             let project = home.path().join("project");
             let binary_dir = home.path().join("bin");
             std::fs::create_dir(&project).unwrap();
@@ -199,18 +199,33 @@ mod managed_switch {
             row.agent_provider = Some("vertex".into());
             row.acp_session_id = Some("acp-old".into());
             row.acp_load_session_capable = Some(true);
+            let paths = std::env::join_paths(std::iter::once(binary_dir.clone()).chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+            ))
+            .unwrap();
             if sandboxed {
+                let endpoint = format!("unix://{}/.docker/run/docker.sock", home.path().display());
+                home.env.set("DOCKER_HOST", &endpoint);
+                home.env.set("DOCKER_CONTEXT", "");
                 Self::seed_sandbox(&home, &project, &binary_dir, &mut row);
+                let mut env = crate::common::EnvGuard::new(&[]);
+                env.set("PATH", &paths);
+                use agent_of_empires::containers::{ContainerRuntime, RuntimeExecutionSnapshot};
+                let runtime =
+                    RuntimeExecutionSnapshot::capture(&ContainerRuntime::docker()).unwrap();
+                assert_eq!(runtime.program, binary_dir.join("docker"));
+                assert_eq!(runtime.endpoint, endpoint);
+                row.sandbox_pin = Some(agent_of_empires::session::SandboxPin {
+                    runtime,
+                    container_id: "built-original".into(),
+                    store: None,
+                });
             }
             let session = row.id.clone();
             agent_of_empires::server::test_support::seed_instances_on_disk_for_test(
                 "default",
                 vec![row],
             );
-            let paths = std::env::join_paths(std::iter::once(binary_dir.clone()).chain(
-                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-            ))
-            .unwrap();
             let mut fixture = Self {
                 home,
                 project,
@@ -528,6 +543,8 @@ mod managed_switch {
             (false, false, true),
         ] {
             let mut fixture = Fixture::start(true, fail).await;
+            let original_pin = fixture.stored().sandbox_pin.unwrap();
+            assert_eq!(original_pin.container_id, "built-original");
             let id = uuid::Uuid::new_v4().to_string();
             let mut switch = fixture.switch(&id);
             fixture.load_waiting(&mut switch).await;
@@ -628,7 +645,24 @@ mod managed_switch {
                 assert_eq!(stored.agent_provider.as_deref(), Some(provider));
                 assert_eq!(fixture.outcome(&id).await.state, state);
             }
+            let stored = fixture.stored();
+            let retained = stored.sandbox_info.unwrap().container_id.unwrap();
+            let pin = stored.sandbox_pin.unwrap();
+            assert_eq!(pin.container_id, retained);
+            assert_eq!(pin.runtime.endpoint, original_pin.runtime.endpoint);
             fixture.stop().await;
+            assert_eq!(
+                std::fs::read_to_string(
+                    fixture
+                        .home
+                        .path()
+                        .join("resources")
+                        .join(retained)
+                        .join("running")
+                )
+                .unwrap(),
+                "false"
+            );
         }
     }
 }

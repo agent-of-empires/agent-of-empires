@@ -145,10 +145,15 @@ impl Drop for ReleasedContainer {
     }
 }
 
+/// Public notice for a confirmed recorded aside loss, without asserting what happened to the pin.
+pub const RECORDED_ASIDE_REMOVED_NOTICE: &str = "A sandbox container that had been set aside was removed, including files it held outside its mounted folders";
+
 #[derive(Default)]
 pub struct SandboxReleaseRemoval {
     /// A container was removed, even if another removal failed afterwards.
     pub container_removed: bool,
+    /// Only an aside is known to have been removed before a recorded runtime refused.
+    pub recorded_aside_removed: bool,
     /// The recorded binding may be forgotten. Removing another container is not enough.
     pub pin_removed: bool,
 }
@@ -190,17 +195,22 @@ pub fn release_sandbox_container(
     // it: deleted on consent, or refused.
     let elsewhere = pinned_elsewhere(pin);
     if let Some(pin) = &elsewhere {
-        let removed = pin
-            .runtime
-            .release_stopped_slot(&container.name, &pin.container_id, true, remove)
-            .map_err(|error| match error.downcast::<DockerError>() {
-                Ok(error) => release_refusal(session_id, error),
-                Err(error) => {
-                    tracing::warn!(target: "containers.runtime", session = %session_id, %error,
-                        "could not release the pinned sandbox container");
-                    RenameRefusal::ContainerHoldsWorktree
-                }
-            })?;
+        let removed = pin.runtime.release_stopped_slot(
+            &container.name,
+            &pin.container_id,
+            true,
+            remove,
+            &mut removal.recorded_aside_removed,
+        );
+        removal.container_removed |= removal.recorded_aside_removed;
+        let removed = removed.map_err(|error| match error.downcast::<DockerError>() {
+            Ok(error) => release_refusal(session_id, error),
+            Err(error) => {
+                tracing::warn!(target: "containers.runtime", session = %session_id, %error,
+                    "could not release the pinned sandbox container");
+                RenameRefusal::ContainerHoldsWorktree
+            }
+        })?;
         removal.pin_removed |= removed;
         removal.container_removed |= removed;
     }
@@ -226,13 +236,14 @@ pub(crate) fn purge_pinned_sandbox_container(
     let name = DockerContainer::generate_name(&row.id);
     let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
     let route = &pin.runtime;
+    let mut aside_removed = false;
     let removed = route
         .stop_container_elsewhere(&pin.container_id, deadline)
         .and_then(|_| {
             if !remove {
                 return Ok(false);
             }
-            route.release_stopped_slot(&name, &pin.container_id, true, true)
+            route.release_stopped_slot(&name, &pin.container_id, true, true, &mut aside_removed)
         });
     match removed {
         Ok(removed) => {
@@ -242,11 +253,17 @@ pub(crate) fn purge_pinned_sandbox_container(
         Err(error) => {
             tracing::warn!(target: "containers.runtime", session = %row.id, %error,
                 "could not stop or remove the pinned sandbox container");
-            Some(format!(
+            let mut warning = format!(
                 "AoE could not remove this session's sandbox container from {}, so it may still \
                  be there. Remove the container {name} there.",
                 pin.runtime.place()
-            ))
+            );
+            if aside_removed {
+                warning.push(' ');
+                warning.push_str(RECORDED_ASIDE_REMOVED_NOTICE);
+                warning.push('.');
+            }
+            Some(warning)
         }
     }
 }

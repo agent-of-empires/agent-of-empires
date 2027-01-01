@@ -10481,6 +10481,214 @@ async fn both_name_edits_report_the_first_removal_when_the_second_engine_refuses
     Ok(())
 }
 
+/// The recorded engine removes an aside but refuses the pinned guest. No configured removal
+/// can mask that result, and a retry finds no aside to remove.
+#[cfg(unix)]
+fn recorded_aside_removal_fixture(
+    root: &std::path::Path,
+    row: &mut Instance,
+) -> anyhow::Result<(crate::session::test_support::EnvGuard, std::path::PathBuf)> {
+    use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+
+    crate::session::config::update_config(|c| {
+        c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    let engine = root.join("recorded-engine");
+    let (_, recorded) = container_files_runtime(
+        &engine,
+        &format!(
+            r#"if [ "$target" = '{name}' ]; then printf 'Could not remove %s/%s\n' "$PWD" "$target" >&2; exit 1; fi"#
+        ),
+    );
+    let (path, _) = container_files_runtime(root, ":");
+    let runtime = path
+        .and_unset(&["DOCKER_CONTEXT"])
+        .and_set("DOCKER_HOST", "unix:///configured-test.sock");
+    let (mut pin, _) = fake_sandbox_pin(root, &name, 0, "");
+    pin.runtime.program = engine.join("runtime-bin/docker");
+    std::fs::write(recorded.join(&name), "false")?;
+    std::fs::write(recorded.join(format!("old-{name}")), "false")?;
+    row.sandbox_pin = Some(pin);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": name, "container_id": name,
+    }))?);
+    row.source_profile = "default".into();
+    row.status = Status::Stopped;
+    Ok((runtime, recorded))
+}
+
+#[cfg(unix)]
+fn assert_recorded_aside_notice(body: &serde_json::Value, had_aside: bool) {
+    let message = body["message"].as_str().unwrap();
+    assert_eq!(
+        message.contains("outside its mounted folders"),
+        had_aside,
+        "{body}"
+    );
+    assert_eq!(
+        message.contains("set aside was removed"),
+        had_aside,
+        "{body}"
+    );
+    assert!(
+        !message.contains('/') && !message.contains("next start"),
+        "{body}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn worktree_edits_report_recorded_aside_loss_without_forgetting_the_pin() -> anyhow::Result<()>
+{
+    use crate::session::test_support::{
+        container_file_names, isolate_app_dir, TieWorkdirToNameGuard,
+    };
+
+    for recover in [false, true] {
+        let _home = isolate_app_dir();
+        let _tie = TieWorkdirToNameGuard::set(false);
+        let (root, mut row, checkout, original_mount) = if recover {
+            let (root, row, moved, mount) = moved_worktree_fixture()?;
+            (root, row, moved, Some(mount))
+        } else {
+            let root = tempfile::tempdir()?;
+            let (_, row) = explicit_branch_fixture(root.path())?;
+            let checkout = std::path::PathBuf::from(&row.project_path);
+            (root, row, checkout, None)
+        };
+        let (_runtime, recorded) = recorded_aside_removal_fixture(root.path(), &mut row)?;
+        if let Some(mount) = original_mount {
+            let (dev, ino) = crate::process::metadata_identity(&mount);
+            let mut info = serde_json::to_value(row.sandbox_info.as_ref().unwrap())?;
+            info["workspace_root_identity"] = serde_json::json!({ "dev": dev, "ino": ino });
+            row.sandbox_info = Some(serde_json::from_value(info)?);
+        }
+        let pin = row.sandbox_pin.clone().unwrap();
+        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        for had_aside in [true, false] {
+            let response = if recover {
+                rename_session(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    cli_rename_test_headers(),
+                    Ok(Json(RenameSessionBody {
+                        title: None,
+                        group: None,
+                        profile: None,
+                        rename_branch: false,
+                        cli: Some(crate::daemon::CliRenameOptions {
+                            expected_profile: "default".into(),
+                            branch: Some("next".into()),
+                        }),
+                        remove_container: true,
+                        leave_container: false,
+                    })),
+                )
+                .await
+                .into_response()
+            } else {
+                set_worktree_name(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    Ok(Json(SetWorktreeNameBody {
+                        name: "next".into(),
+                        rename_branch: false,
+                        expected_profile: Some("default".into()),
+                        remove_container: true,
+                        leave_container: false,
+                    })),
+                )
+                .await
+                .into_response()
+            };
+            let response =
+                assert_response_status(response, StatusCode::CONFLICT, "pinned removal refused")
+                    .await;
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                "session_running"
+            );
+            let body = start_response_json(response).await;
+            assert_eq!(body["error"], "session_running", "{body}");
+            assert_recorded_aside_notice(&body, had_aside);
+            assert_eq!(container_file_names(&recorded), [pin.container_id.as_str()]);
+            let saved = &storage.load()?[0];
+            assert_eq!(saved.project_path, row.project_path);
+            assert_eq!(saved.sandbox_pin.as_ref(), Some(&pin));
+            assert_eq!(
+                saved.sandbox_info.as_ref().unwrap().container_id.as_deref(),
+                Some(pin.container_id.as_str()),
+            );
+            let checkout = git2::Repository::open(&checkout)?;
+            assert_eq!(
+                checkout.head()?.shorthand()?,
+                if recover { "recorded" } else { "old" }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn attach_refusal_reports_recorded_aside_loss_without_forgetting_the_pin(
+) -> anyhow::Result<()> {
+    use crate::server::principal::Principal;
+    use crate::session::test_support::{container_file_names, isolate_app_dir};
+
+    let _home = isolate_app_dir();
+    let root = tempfile::tempdir()?;
+    let (main, _) = crate::git::test_support::init_repo();
+    let (added, _) = crate::git::test_support::init_repo();
+    let mut row = Instance::new("Recorded aside loss", main.path().to_str().unwrap());
+    row.view = crate::session::View::Structured;
+    let (_runtime, recorded) = recorded_aside_removal_fixture(root.path(), &mut row)?;
+    let pin = row.sandbox_pin.clone().unwrap();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    for had_aside in [true, false] {
+        let response = attach_session_project(
+            State(state.clone()),
+            Path(row.id.clone()),
+            Some(axum::Extension(Principal::TokenHolder)),
+            Ok(Json(AttachProjectBody {
+                project: added.path().display().to_string(),
+                attach_existing_branch: false,
+                expected_profile: Some("default".into()),
+                remove_container: true,
+                leave_container: false,
+            })),
+        )
+        .await
+        .into_response();
+        let response =
+            assert_response_status(response, StatusCode::BAD_REQUEST, "attachment refused").await;
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "attach_project_refused",
+        );
+        let body = start_response_json(response).await;
+        assert_eq!(body["error"], "attach_project_refused", "{body}");
+        assert_recorded_aside_notice(&body, had_aside);
+        assert_eq!(container_file_names(&recorded), [pin.container_id.as_str()]);
+        let saved = &storage.load()?[0];
+        assert_eq!(saved.project_path, row.project_path);
+        assert!(saved.workspace_info.is_none());
+        assert_eq!(saved.sandbox_pin.as_ref(), Some(&pin));
+        assert_eq!(
+            saved.sandbox_info.as_ref().unwrap().container_id.as_deref(),
+            Some(pin.container_id.as_str()),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
