@@ -280,8 +280,9 @@ async fn group_move_does_not_repeat_a_refusal_or_an_unconfirmed_write() {
     ] {
         // Keep the HTTP client's retry policy, but avoid a loopback TCP connect
         // per case on macOS. Only the socket underneath reqwest changes.
+        // A long TMPDIR can exhaust the 104-byte socket path on macOS.
         #[cfg(unix)]
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         #[cfg(unix)]
         let (listener, client) = {
             let path = root.path().join("api.sock");
