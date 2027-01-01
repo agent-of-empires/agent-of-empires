@@ -32,7 +32,9 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(DeviceCodeState(json: #"{"state":"allowed"}"#), .allowed)
         XCTAssertEqual(DeviceCodeState(json: #"{"state":"signed_in"}"#), .signedIn)
         XCTAssertEqual(DeviceCodeState(json: #"{"state":"too_many_guesses"}"#), .tooManyGuesses)
-        XCTAssertEqual(DeviceCodeState(json: "not json"), .ended)
+        XCTAssertEqual(DeviceCodeState(json: #"{"state":"ended"}"#), .ended)
+        XCTAssertNil(DeviceCodeState(json: "not json"))
+        XCTAssertNil(DeviceCodeState(json: #"{"state":"surprise"}"#))
     }
 
     func testPairingClientDrivesPairCommands() throws {
@@ -58,7 +60,7 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(code.id, "abc")
         XCTAssertEqual(try client.status(id: "abc"), .open(expiresInSecs: 80))
         try client.allow(id: "abc")
-        try client.close(id: "abc")
+        XCTAssertEqual(try client.close(id: "abc"), .closed)
         XCTAssertEqual(calls, [
             "pair create --json",
             "pair status abc --json",
@@ -73,9 +75,9 @@ final class PairingTests: XCTestCase {
         runner.handler = { invocation in
             if invocation.arguments.contains("status") {
                 return CommandResult(
-                    stdout: "",
-                    stderr: "Error: This code is wrong, was already used, or has ended. Get a new one.\n",
-                    exitCode: 1
+                    stdout: #"{"state":"ended"}"#,
+                    stderr: "",
+                    exitCode: 0
                 )
             }
             return CommandResult(
@@ -92,5 +94,18 @@ final class PairingTests: XCTestCase {
                 "This dashboard's address only works on this computer."
             )
         }
+    }
+
+    func testPairingClientReportsCloseOutcome() throws {
+        let runner = FakeRunner()
+        runner.handler = { _ in
+            CommandResult(
+                stdout: #"{"ok":false,"state":"allowed"}"#,
+                stderr: "",
+                exitCode: 0
+            )
+        }
+        let client = PairingClient(binary: binary, runner: runner)
+        XCTAssertEqual(try client.close(id: "abc"), .alreadyApproved(.allowed))
     }
 }

@@ -484,26 +484,59 @@ final class AppModel: ObservableObject {
         pairing = .closing(code, message: pending)
         let client = PairingClient(binary: controller.binary)
         Task { @MainActor [weak self] in
-            let closeError = await Self.closeError(client: client, id: code.id)
+            let result = await Self.closeOutcome(client: client, id: code.id)
             guard let self, generation == self.pairGeneration else { return }
-            if let closeError {
+            if let error = result.error {
                 // Keep the code so Close can try again.
-                self.pairing = .failed("Could not close the code. \(closeError)")
-            } else {
+                self.pairing = .failed("Could not close the code. \(error)")
+                return
+            }
+            switch result.outcome {
+            case .closed:
                 self.activePairCode = nil
                 self.pairing = .ended(done)
+            case .alreadyApproved(let state):
+                switch state {
+                case .allowed:
+                    self.pairing = .allowed(code)
+                case .signedIn:
+                    self.activePairCode = nil
+                    self.pairing = .signedIn
+                default:
+                    self.pairing = .unconfirmed(
+                        code,
+                        "The code was already approved and remains active; Close does not undo an approval."
+                    )
+                }
+            case .none:
+                self.pairing = .failed("Could not close the code.")
             }
         }
     }
 
-    private static func closeError(client: PairingClient, id: String) async -> String? {
-        await Task.detached(priority: .utility) { () -> String? in
+    private static func closeOutcome(
+        client: PairingClient,
+        id: String
+    ) async -> (outcome: PairCloseOutcome?, error: String?) {
+        await Task.detached(priority: .utility) { () -> (PairCloseOutcome?, String?) in
             do {
-                try client.close(id: id)
-                return nil
+                return (try client.close(id: id), nil)
             } catch {
-                return error.localizedDescription
+                return (nil, error.localizedDescription)
             }
         }.value
+    }
+
+    private static func closeError(client: PairingClient, id: String) async -> String? {
+        let result = await closeOutcome(client: client, id: id)
+        if let error = result.error { return error }
+        switch result.outcome {
+        case .closed:
+            return nil
+        case .alreadyApproved:
+            return "The code was already approved and remains active; Close does not undo an approval."
+        case .none:
+            return "The Daemon did not confirm the close."
+        }
     }
 }
