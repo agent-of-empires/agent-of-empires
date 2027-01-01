@@ -439,6 +439,7 @@ mod tests {
         let path = root.path().join(crate::session::purge_owners::FILE_NAME);
         let old = old_row()?;
         for bytes in [
+            format!(r#"{{"\uDEAD":1,"version":3,"owners":[{{"request":{{"instance":{old}}}}}]}}"#),
             format!(r#"{{"version":3,"owners":[null,{{"request":{{"instance":{old}}}}}]}}"#),
             format!(
                 r#"{{"version":3,"owners":[{{"request":{{"instance":{old}}}}}],"own\u0065rs":null}}"#

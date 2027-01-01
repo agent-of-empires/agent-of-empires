@@ -518,9 +518,12 @@ fn open_for(storage: &Storage) -> Result<ResolvedDataFile> {
 fn decode(content: Option<&str>) -> Result<Journal> {
     let content = content.context("Pending purge ownership journal is missing")?;
     // Unknown fields include retired ownership evidence. Reject duplicates there too.
-    let mut journal = super::serde_helpers::parse_unique(content.as_bytes())
-        .and_then(serde_json::from_value::<Journal>)
+    let document = super::serde_helpers::parse_unique(content.as_bytes())
         .context("reading pending purge ownership")?;
+    // Serde also accepts positional structs, which the handoff preflight cannot inspect.
+    anyhow::ensure!(document.is_object(), "Invalid pending purge journal");
+    let mut journal =
+        serde_json::from_value::<Journal>(document).context("reading pending purge ownership")?;
     anyhow::ensure!(
         journal.version == 3,
         "Unsupported pending purge ownership version"

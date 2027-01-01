@@ -483,7 +483,11 @@ mod tests {
         ]);
 
         let run = |args: &[String], global: &Path| {
-            let _ = std::fs::remove_file(&log);
+            match std::fs::remove_file(&log) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("could not reset the credential helper log: {error}"),
+            }
             let mut child = Command::new("git")
                 .args(args)
                 .args(["credential", "fill"])
@@ -499,7 +503,7 @@ mod tests {
                 .spawn()
                 .unwrap();
             let request = b"protocol=https\nhost=github.com\n\n";
-            let _ = child.stdin.take().unwrap().write_all(request);
+            child.stdin.take().unwrap().write_all(request).unwrap();
             let out = child.wait_with_output().unwrap();
             let ran: Vec<String> = std::fs::read_to_string(&log)
                 .unwrap_or_default()

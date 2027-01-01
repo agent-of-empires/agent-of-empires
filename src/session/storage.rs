@@ -203,7 +203,7 @@ fn atomic_write_resolved(path: &Path, content: &[u8]) -> Result<()> {
     tmp.persist(path)?;
     // Best-effort dir fsync so the rename itself survives power loss.
     if let Ok(dir_file) = fs::File::open(dir) {
-        let _ = dir_file.sync_all();
+        _ = dir_file.sync_all();
     }
     Ok(())
 }
@@ -332,7 +332,7 @@ pub(crate) fn replace_anchored_file(
         Ok(())
     })();
     if written.is_err() {
-        let _ = unlinkat(dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+        _ = unlinkat(dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
     }
     written
 }
@@ -672,7 +672,7 @@ where
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
     }
     Ok(result)
@@ -835,7 +835,7 @@ pub struct StorageFlock {
 
 impl Drop for StorageFlock {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
+        _ = FileExt::unlock(&self.file);
     }
 }
 
@@ -1080,7 +1080,7 @@ impl Storage {
 fn report_lock_contention_for_test(path: &Path, shared_flock: bool) {
     LOCK_CONTENTION_OBSERVER.with(|slot| {
         if let Some(sender) = slot.borrow().as_ref() {
-            let _ = sender.send(path.to_path_buf());
+            _ = sender.send(path.to_path_buf());
         }
     });
     if shared_flock {
@@ -1092,7 +1092,7 @@ fn report_lock_contention_for_test(path: &Path, shared_flock: bool) {
                 .and_then(|observer| observer.sender.take())
         };
         if let Some(sender) = sender {
-            let _ = sender.send(());
+            _ = sender.send(());
         }
     }
 }
@@ -6327,7 +6327,7 @@ mod tests {
         // Dropping the sender releases the paused loader on every exit path.
         *QUARANTINE_READ_HOOK.lock().unwrap() = Some(Box::new(move || {
             paused_tx.send(()).unwrap();
-            let _ = release_rx.recv();
+            _ = release_rx.recv();
         }));
         let _clear_hook = ClearHook;
         let deadline = std::time::Duration::from_secs(30);
@@ -6342,7 +6342,7 @@ mod tests {
             let updater = scope.spawn(move || -> Result<()> {
                 let _observer = observe_lock_contention_for_test(event_tx.clone());
                 let result = storage.update(|_, _| Ok(()));
-                let _ = event_tx.send(PathBuf::new());
+                _ = event_tx.send(PathBuf::new());
                 result
             });
             match event_rx.recv_timeout(deadline) {
@@ -6602,12 +6602,15 @@ mod tests {
         let _guard = setup_test_home(temp.path());
 
         let storage_outer = Storage::new_unwatched("test-poison-recovery")?;
-        let _ = std::thread::spawn(move || {
-            let _ = storage_outer.update(|_instances, _groups| -> Result<()> {
+        let Err(panic) = std::thread::spawn(move || {
+            storage_outer.update(|_instances, _groups| -> Result<()> {
                 panic!("forced poison");
-            });
+            })
         })
-        .join();
+        .join() else {
+            panic!("the update must panic while holding the save lock");
+        };
+        assert_eq!(panic.downcast_ref::<&str>().copied(), Some("forced poison"));
 
         let storage_after = Storage::new_unwatched("test-poison-recovery")?;
         storage_after.update(|instances, _groups| {
@@ -7131,11 +7134,11 @@ mod tests {
     ) {
         let _crash = ArmedCrashPoint::arm(point);
         // Panic output for the simulated crash is expected noise.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut after = source.load().unwrap().remove(0);
             after.group_path = "moved".to_string();
             let before = source.load().unwrap().remove(0);
-            let _ = source.move_instances_to_inner(
+            source.move_instances_to_inner(
                 target,
                 &[(before, after)],
                 MoveTransactionPlan {
@@ -7149,8 +7152,12 @@ mod tests {
                 |_existing, _candidates| Ok(()),
                 |_| Ok(()),
                 sync_resolved_parent_directory,
-            );
-        }));
+            )
+        })) else {
+            panic!("crash point {point} did not fire");
+        };
+        let expected = format!("simulated crash at crash point `{point}`");
+        assert_eq!(panic.downcast_ref::<String>(), Some(&expected));
     }
 
     #[test]
@@ -7756,7 +7763,7 @@ mod tests {
         let effect_ran = std::cell::Cell::new(false);
         let crash = ArmedCrashPoint::arm("profile-move-journal");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = source.move_instances_to_inner(
+            source.move_instances_to_inner(
                 &target,
                 &[(before, after)],
                 MoveTransactionPlan {
@@ -7773,10 +7780,17 @@ mod tests {
                     Ok(())
                 },
                 sync_resolved_parent_directory,
-            );
+            )
         }));
         drop(crash);
-        assert!(result.is_err(), "journal crash point must fire");
+        let Err(panic) = result else {
+            panic!("journal crash point must fire");
+        };
+        let expected = "simulated crash at crash point `profile-move-journal`";
+        assert_eq!(
+            panic.downcast_ref::<String>().map(String::as_str),
+            Some(expected)
+        );
         assert!(
             !effect_ran.get(),
             "journal must precede the external effect"

@@ -232,7 +232,7 @@ mod migrated_tui_identity_tests {
         }
 
         fn create_named(name: String) -> Self {
-            let _ = crate::tmux::tmux_command()
+            _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &name])
                 .output();
             let status = crate::tmux::tmux_command()
@@ -250,7 +250,7 @@ mod migrated_tui_identity_tests {
 
     impl Drop for TmuxSession {
         fn drop(&mut self) {
-            let _ = crate::tmux::tmux_command()
+            _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &self.0])
                 .output();
             crate::tmux::refresh_session_cache();

@@ -549,6 +549,8 @@ mod tests {
             Vec::new(),
             b"\xff".to_vec(),
             b"{}".to_vec(),
+            b"[3,[]]".to_vec(),
+            br#"{"version":3,"owners":[],"\uDEAD":1}"#.to_vec(),
             br#"{"version":3,"owners":{}}"#.to_vec(),
             br#"{"version":3,"owners":[null,{"request":{}}]}"#.to_vec(),
         ]
@@ -590,7 +592,7 @@ mod tests {
         let row = Instance::new("omp", "/tmp/repo");
         std::fs::write(&journal, purge_journal(&row, 3, json!({"Omp": metadata()})))?;
         // Scope recovery comes after the cleanup and may still refuse the unresolved runner.
-        let _ = crate::migrations::run_migrations_announced(None);
+        _ = crate::migrations::run_migrations_announced(None);
         let clean = purge_journal(&row, 3, Value::Null);
         assert_eq!(std::fs::read_to_string(&journal)?, clean);
         Ok(())

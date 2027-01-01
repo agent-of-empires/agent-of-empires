@@ -131,7 +131,7 @@ async fn assert_scratch_delete_cancels_initialize(daemon: ServeDaemon) {
                 if let Some(slice) = &self.slice {
                     stop.arg(slice);
                 }
-                let _ = stop.output();
+                _ = stop.output();
             }
         }
     }
@@ -372,11 +372,11 @@ impl ServeDaemon {
 impl Drop for ServeDaemon {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            _ = child.kill();
+            _ = child.wait();
         }
         if let Some(slice) = &self.scope_slice {
-            let _ = manager_command("systemctl", self._runtime.path(), true)
+            _ = manager_command("systemctl", self._runtime.path(), true)
                 .args(["--user", "stop", slice])
                 .output();
         }
@@ -419,7 +419,7 @@ fn scope_available(runtime: &std::path::Path, slice: &str) -> bool {
         Ok(Some(output)) if output.status.success() => true,
         result => {
             eprintln!("Scoped escapee coverage unavailable; unscoped cancellation was exercised: {result:?}");
-            let _ = manager_command("systemctl", runtime, true)
+            _ = manager_command("systemctl", runtime, true)
                 .args(["--user", "stop", slice])
                 .output();
             false

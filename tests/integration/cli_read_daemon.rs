@@ -77,9 +77,9 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if self.app.join("serve.pid").exists() {
-            let _ = self.run(&["serve", "--stop"]);
+            _ = self.run(&["serve", "--stop"]);
         }
-        let _ = Command::new("tmux")
+        _ = Command::new("tmux")
             .args(["-S"])
             .arg(self.home.path().join("tmux.sock"))
             .arg("kill-server")
@@ -782,7 +782,7 @@ async fn acp_restart_requires_the_selected_daemons_ack_without_replay() {
     assert_refused(&legacy, "upgrade and restart it on its host");
     assert_eq!(legacy_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     server.abort();
-    let _ = server.await;
+    _ = server.await;
     let empty = fixture.run(&["--daemon-url", "", "acp", "restart", "daemon-only-row"]);
     assert_refused(
         &empty,
@@ -998,7 +998,7 @@ async fn acp_stop_and_kill_worker_never_replay_or_use_local_store() {
     }
     fixture.assert_not_started();
     server.abort();
-    let _ = server.await;
+    _ = server.await;
 }
 
 #[test]
@@ -1427,8 +1427,8 @@ async fn a_cityhall_daemon_answers_reads_from_its_local_owner() {
     struct Foreground(std::process::Child);
     impl Drop for Foreground {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            _ = self.0.kill();
+            _ = self.0.wait();
         }
     }
 
@@ -1548,7 +1548,7 @@ async fn peer_refusals_never_switch_to_a_live_local_daemon() {
                         ))
                         .await
                         .unwrap();
-                    let _ = socket.next().await;
+                    _ = socket.next().await;
                 } else {
                     assert!(socket.is_err());
                 }

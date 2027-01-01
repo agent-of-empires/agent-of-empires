@@ -1651,7 +1651,7 @@ fn cli_scratch_session_provisions_and_purges_its_dir() {
                 .is_some_and(|rows| rows.is_empty()),
             "the session row goes even with --keep-scratch"
         );
-        let _ = std::fs::remove_dir_all(&path);
+        _ = std::fs::remove_dir_all(&path);
     }
 }
 
@@ -1902,9 +1902,9 @@ impl GatedCli {
 #[cfg(target_os = "linux")]
 impl Drop for GatedCli {
     fn drop(&mut self) {
-        let _ = std::fs::write(&self.release, "release");
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        _ = std::fs::write(&self.release, "release");
+        _ = self.child.kill();
+        _ = self.child.wait();
     }
 }
 

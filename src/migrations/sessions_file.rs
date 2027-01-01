@@ -197,9 +197,10 @@ pub(super) fn raw_fields<'a>(
 
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut fields = Vec::new();
-            while let Some(key) = map.next_key::<String>()? {
+            while let Some(key) = map.next_key::<&RawValue>()? {
                 let value = map.next_value::<&RawValue>()?;
-                if key == self.0 {
+                // An invalid escape cannot match, but a later field can still carry a handoff.
+                if serde_json::from_str::<String>(key.get()).is_ok_and(|name| name == self.0) {
                     fields.push(value);
                 }
             }

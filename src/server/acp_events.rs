@@ -87,7 +87,7 @@ struct AssignmentApplicationAck(Option<tokio::sync::oneshot::Sender<()>>);
 impl Drop for AssignmentApplicationAck {
     fn drop(&mut self) {
         if let Some(applied) = self.0.take() {
-            let _ = applied.send(());
+            _ = applied.send(());
         }
     }
 }
@@ -112,8 +112,8 @@ async fn pause_assignment_for_test(
         return AssignmentApplicationAck(None);
     };
     let ack = AssignmentApplicationAck(Some(pause.applied));
-    let _ = pause.arrived.send(());
-    let _ = pause.release.await;
+    _ = pause.arrived.send(());
+    _ = pause.release.await;
     ack
 }
 
@@ -3115,7 +3115,7 @@ async fn persist_last_idle_at(
     profile: String,
     at: crate::time::Timestamp,
 ) {
-    let _ = api::persist_session_update(profile, "acp idle time", file_watch, move |all| {
+    _ = api::persist_session_update(profile, "acp idle time", file_watch, move |all| {
         if let Some(inst) = all.iter_mut().find(|i| i.id == id) {
             inst.last_idle_at = inst.last_idle_at.max(Some(at));
         }
@@ -4073,7 +4073,7 @@ mod tests {
                 );
                 assert_eq!(live.native.requests().len(), request_count);
                 listener.abort();
-                let _ = listener.await;
+                _ = listener.await;
             })
         })
         .await;
@@ -4153,7 +4153,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 listener.abort();
-                let _ = listener.await;
+                _ = listener.await;
                 let memory = state
                     .instances
                     .read()
@@ -4211,7 +4211,9 @@ mod tests {
                 assert_eq!(row.status, Status::Idle);
                 assert!(load_profile_row("test", &id).unwrap().unread);
                 listener.abort();
-                let _ = listener.await;
+                if let Err(error) = listener.await {
+                    assert!(error.is_cancelled(), "listener failed: {error}");
+                }
             })
         })
         .await;
@@ -4395,7 +4397,7 @@ mod tests {
         let control = state.session_service.fold_control_state(&id).await.unwrap();
         assert!(!control.sign_in_required);
         listener.abort();
-        let _ = listener.await;
+        _ = listener.await;
     }
 
     #[test]
@@ -4515,7 +4517,7 @@ mod tests {
                 .expect("the new worker's frame moves the row")
                 .expect("status channel open");
             listener.abort();
-            let _ = listener.await;
+            _ = listener.await;
             assert_eq!(
                 (change.old, change.new),
                 (Status::Starting, want),
@@ -4815,7 +4817,7 @@ mod tests {
                     let (release, held) = std::sync::mpsc::sync_channel::<()>(1);
                     state.acp_supervisor.test_run_on_writer(move || {
                         entered_tx.send(()).expect("test waits");
-                        let _ = held.recv_timeout(Duration::from_secs(30));
+                        _ = held.recv_timeout(Duration::from_secs(30));
                     });
                     entered
                         .recv_timeout(Duration::from_secs(10))
@@ -5436,7 +5438,7 @@ mod tests {
                     );
                 }
                 listener.abort();
-                let _ = listener.await;
+                _ = listener.await;
             })
         })
         .await;
@@ -5587,7 +5589,7 @@ mod tests {
                         .unwrap()
                         .unwrap();
                     listener.abort();
-                    let _ = listener.await;
+                    _ = listener.await;
                     let cached = state
                         .instances
                         .read()
@@ -5841,7 +5843,7 @@ mod tests {
                 drop(rows);
                 drop(namespace);
                 listener.abort();
-                let _ = listener.await;
+                _ = listener.await;
             })
         })
         .await;
@@ -5935,7 +5937,7 @@ mod tests {
                     );
                     let native_requests = live.native.requests();
                     initial_listener.abort();
-                    let _ = initial_listener.await;
+                    _ = initial_listener.await;
                     let mut publications = live.client.subscribe_publications();
                     let (loss_gate, original_drain, loss_published) = scope.gate();
                     live.client
@@ -6151,7 +6153,7 @@ mod tests {
                         .unwrap()
                         .clone();
                     listener.abort();
-                    let _ = listener.await;
+                    _ = listener.await;
                     if condition == "superseded" {
                         let restore = original.clone();
                         let restore_id = id.clone();
@@ -6218,7 +6220,7 @@ mod tests {
         let listener = scope.spawn_helper(async move {
             if let Ok((state, subscribed)) = state.await {
                 let listener = acp_event_listener(state);
-                let _ = subscribed.send(());
+                _ = subscribed.send(());
                 listener.await;
             }
         });
