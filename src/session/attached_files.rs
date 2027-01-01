@@ -59,7 +59,7 @@ impl SavedFiles {
 impl Drop for SavedFiles {
     fn drop(&mut self) {
         for path in self.paths.values() {
-            let _ = discard(&self.worktree, path);
+            _ = discard(&self.worktree, path);
         }
     }
 }
@@ -172,7 +172,7 @@ fn create(
             Ok(Some(copy)) => return Ok((path, copy)),
             // Only the marker goes: a file that is there now is not ours.
             other => {
-                let _ = discard(worktree, &path.with_file_name(MARKER));
+                _ = discard(worktree, &path.with_file_name(MARKER));
                 other?;
             }
         }
@@ -393,7 +393,7 @@ fn discard(worktree: &AnchoredDir, path: &Path) -> Result<()> {
     worktree.remove_file(path)?;
     worktree.remove_file(&path.with_file_name(MARKER))?;
     for dir in path.ancestors().skip(1).take(2) {
-        let _ = worktree.remove_empty_dir(dir);
+        _ = worktree.remove_empty_dir(dir);
     }
     Ok(())
 }
@@ -475,7 +475,7 @@ pub(crate) mod tests {
         std::fs::create_dir(&closed).unwrap();
         let set_mode = |path: &Path, mode| {
             // Root reads and removes them all the same.
-            let _ = std::fs::set_permissions(path, PermissionsExt::from_mode(mode));
+            _ = std::fs::set_permissions(path, PermissionsExt::from_mode(mode));
         };
         set_mode(&closed, 0);
 
