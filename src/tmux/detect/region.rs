@@ -66,6 +66,7 @@ pub(super) struct InputBox {
     pub(super) prompt: regex::Regex,
     pub(super) chrome: Vec<regex::Regex>,
     pub(super) status_suffix: Option<regex::Regex>,
+    pub(super) status_footer: Option<regex::Regex>,
 }
 
 /// A landmark line (a turn divider, an input box rule, a banner) that regions
@@ -387,10 +388,29 @@ impl<'a> Screen<'a> {
         } else {
             0
         };
-        below[..draft_end].iter().all(|line| line.starts_with("  "))
-            && below[draft_end..]
-                .iter()
-                .all(|line| line_is_input_box_chrome(line, input_box))
+        if below[..draft_end]
+            .iter()
+            .any(|line| !line.starts_with("  "))
+        {
+            return false;
+        }
+        let tail = &below[draft_end..];
+        if tail
+            .iter()
+            .all(|line| line_is_input_box_chrome(line, input_box))
+        {
+            return true;
+        }
+        let Some((bottom, footer)) = tail.split_first() else {
+            return false;
+        };
+        boxed
+            && line_is_horizontal_rule(bottom.trim_end())
+            && !self.blank_before[row + draft_end + 2..].contains(&true)
+            && input_box
+                .status_footer
+                .as_ref()
+                .is_some_and(|pattern| pattern.is_match(&footer.join("\n")))
     }
 
     fn compute_above_input_box(&self, input_box: &InputBox) -> Option<String> {

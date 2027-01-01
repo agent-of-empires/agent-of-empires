@@ -156,6 +156,8 @@ struct RawInputBox {
     /// Optional trailing status suffix, matched with ASCII whitespace removed.
     /// A match can recover the status from up to four contiguous wrapped rows.
     status_suffix: Option<String>,
+    /// Optional pattern for the complete footer below a bordered prompt, never above it.
+    status_footer: Option<String>,
 }
 
 /// A compiled matcher: regexes compiled once, substrings pre-lowered.
@@ -694,6 +696,11 @@ impl Manifest {
                         .map(|p| compile("chrome", p))
                         .collect::<anyhow::Result<_>>()?,
                     status_suffix,
+                    status_footer: geometry
+                        .status_footer
+                        .as_deref()
+                        .map(|p| compile("status_footer", &format!(r"\A(?:{p})\z")))
+                        .transpose()?,
                 })
             })
             .transpose()?;
@@ -933,6 +940,20 @@ contains = ["working"]
         let suffix = geometry.status_suffix.unwrap();
         assert!(suffix.is_match("workinghidden"));
         assert!(!suffix.is_match("hiddenworking"));
+        assert!(geometry.status_footer.is_none());
+        let with_footer = source.replace(
+            "status_suffix = 'PATTERN'",
+            "status_suffix = 'hidden'\nstatus_footer = 'mode\\nlist'",
+        );
+        let footer = Manifest::parse(&with_footer, &[])
+            .unwrap()
+            .input_box
+            .unwrap()
+            .status_footer
+            .unwrap();
+        assert!(footer.is_match("mode\nlist"));
+        assert!(!footer.is_match("output\nmode\nlist"));
+        assert!(!footer.is_match("mode\nlist\noutput"));
         let omitted = source.replace("status_suffix = 'PATTERN'\n", "");
         assert!(Manifest::parse(&omitted, &[])
             .unwrap()

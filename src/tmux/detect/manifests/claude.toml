@@ -21,6 +21,14 @@ chrome = [
 # Only this suffix may wrap onto the rows below a status.
 status_suffix = '\x{b7}\d+messages?hidden\(/focustoshow\)'
 
+# A mode row followed by the live agent list. Neither a bullet in a
+# transcript nor the list on its own should count as input-box furniture.
+status_footer = '''(?x)
+  [\x20\t]*[\x{23F5}\x{23F8}][^\n]*←\x20for\x20agents[^\n]*\n
+  [\x20\t]*●\x20main[\x20\t]*
+  (?:\n[\x20\t]*◯\x20+[^\n]+\x20·\x20↓\x20\d+(?:\.\d+)?[kmg]?\x20tokens[\x20\t]*)+
+'''
+
 # The mode footer under the input box: `⏵⏵ auto mode on (shift+tab to cycle) · ← for agents`. The label
 # ends at " on"; a footer with no label (`⏸ shift+tab to cycle`) reads as no mode.
 [mode]

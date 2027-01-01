@@ -3475,6 +3475,44 @@ enter to select · esc to cancel";
 
     #[test]
     fn test_claude_background_work_survives_focus_mode_suffix() {
+        let agents = "⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents · ↓ to manage\n● main\n◯ general-purpose  Summarize tmux module pub fns    19s · ↓ 36.4k tokens";
+        let wait =
+            "✻ Waiting for 1 background agent to finish\n · 1 message hidden (/focus to show)";
+        let prompt = "──────\n❯ \n──────";
+        for footer in [
+            agents.to_owned(),
+            format!("  {}", agents.replace('\n', "\n  ")),
+            format!("{agents}\n◯ researcher  Lookup    3s · ↓ 728 tokens"),
+        ] {
+            let pane = format!("{wait}\n{prompt}\n{footer}");
+            assert!(
+                claude_rule_matches("background_agent_wait", &pane),
+                "{pane}"
+            );
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", hook(Status::Idle, None)),
+                Status::Running,
+                "{pane}"
+            );
+        }
+        for stale in [
+            format!("{prompt}\n{agents}\n✻ Worked for 12s"),
+            format!("❯ next task\n{agents}"),
+            format!("{prompt}\n✻ Worked for 12s\n{agents}"),
+            format!("{prompt}\n● main\n◯ general-purpose  Summarize    19s · ↓ 36.4k tokens"),
+            format!("{prompt}\n{}", agents.replace("● main", "● main\n")),
+        ] {
+            let pane = format!("{wait}\n{stale}");
+            assert!(
+                !claude_rule_matches("background_agent_wait", &pane),
+                "{pane}"
+            );
+            assert_eq!(
+                detect_via_manifest("claude", &pane, "", hook(Status::Idle, None)),
+                Status::Idle,
+                "{pane}"
+            );
+        }
         for (rule, status) in [
             (
                 "background_agent_wait",
