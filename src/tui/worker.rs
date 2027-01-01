@@ -19,7 +19,7 @@ pub(crate) fn spawn_once<T: Send + 'static>(
 ) -> mpsc::Receiver<Result<T, String>> {
     let (tx, rx) = mpsc::channel();
     let run = move || {
-        let _ = tx.send(work());
+        _ = tx.send(work());
     };
     if let Err(error) = thread::Builder::new().name(name.to_string()).spawn(run) {
         tracing::warn!(target: "tui.worker", worker = name, %error, "could not start the worker thread");

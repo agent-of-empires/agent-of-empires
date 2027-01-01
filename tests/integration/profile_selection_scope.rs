@@ -76,7 +76,7 @@ struct DaemonCleanup {
 
 impl Drop for DaemonCleanup {
     fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_aoe"))
+        _ = Command::new(env!("CARGO_BIN_EXE_aoe"))
             .current_dir(&self.home)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))

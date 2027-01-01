@@ -360,7 +360,7 @@ fn fingerprint(session_id: &str, message: &str) -> String {
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        let _ = write!(out, "{byte:02x}");
+        write!(out, "{byte:02x}").expect("writing hex to a String cannot fail");
     }
     out
 }

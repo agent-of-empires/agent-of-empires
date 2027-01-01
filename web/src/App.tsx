@@ -667,6 +667,11 @@ function AppContent({
     applySession,
     applySessionMutation,
     observedById,
+    stoppedById,
+    stopAttemptsById,
+    beginStopAttempt,
+    completeStopAttempt,
+    refuseStopAttempt,
     runtimeEpoch,
     refresh: refreshSessions,
     retry: retrySessions,
@@ -1715,7 +1720,14 @@ function AppContent({
     cancelStop,
     confirmStop: handleConfirmStop,
     start: handleStartSession,
-  } = useSessionActions({ sessions, setSessionStatus });
+  } = useSessionActions({
+    sessions,
+    setSessionStatus,
+    beginStopAttempt,
+    completeStopAttempt,
+    refuseStopAttempt,
+    refreshSessions,
+  });
   const {
     moveToTrash,
     emptyTrash: handleEmptyTrash,
@@ -2915,7 +2927,11 @@ function AppContent({
                           tool={session.tool}
                           acpAgent={session.acp_agent ?? null}
                           startedBefore={hasStartedBefore(session)}
-                          sessionStopped={session.status === "Stopped"}
+                          sessionStopped={stoppedById[session.id]}
+                          sessionGeneration={session.lifecycle_generation}
+                          sessionCursor={observedById[session.id]}
+                          sessionRuntimeEpoch={runtimeEpoch}
+                          sessionStopAttempt={stopAttemptsById[session.id]}
                           acpProvider={session.acp_provider ?? null}
                           agentProfile={session.agent_profile}
                           onStartSession={() => void handleStartSession(session.id)}
@@ -3283,6 +3299,10 @@ function AppContent({
           activeSessionId={activeSessionId}
           missingCreating={missingCreating}
           sessions={sessions}
+          stoppedById={stoppedById}
+          observedById={observedById}
+          runtimeEpoch={runtimeEpoch}
+          stopAttemptsById={stopAttemptsById}
           webSettings={webSettings}
           selectedFilePath={selectedFilePath}
           selectedFileExternal={selectedFileExternal}

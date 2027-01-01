@@ -50,7 +50,7 @@ pub fn hermetic_home() -> TestHome {
 /// Restore environment before the caller drops its temporary directory.
 pub fn set_temp_home(path: &Path) -> EnvGuard {
     let mut env = EnvGuard::new(&["HOME", "XDG_CONFIG_HOME", "AOE_TMUX_SOCKET"]);
-    let _ = tmux_socket();
+    _ = tmux_socket();
     env.set("HOME", path);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     env.set("XDG_CONFIG_HOME", path.join(".config"));
@@ -98,7 +98,7 @@ impl HomeDir {
 
     fn stop_daemon(&self) {
         if self.daemon_pid_file().exists() {
-            let _ = std::process::Command::new(env!("CARGO_BIN_EXE_aoe"))
+            _ = std::process::Command::new(env!("CARGO_BIN_EXE_aoe"))
                 .args(["serve", "--stop"])
                 .env("HOME", self.0.path())
                 .env("XDG_CONFIG_HOME", self.0.path().join(".config"))

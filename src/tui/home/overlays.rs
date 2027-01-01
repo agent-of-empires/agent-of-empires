@@ -72,10 +72,13 @@ impl HomeView {
         changed
     }
 
-    pub(crate) fn poll_diff_scan(&mut self) -> bool {
-        self.diff_view
-            .as_mut()
-            .is_some_and(|diff| diff.land_scan(std::time::Duration::ZERO))
+    /// Applies the diff view's finished background work. True means redraw.
+    pub(crate) fn poll_diff(&mut self) -> bool {
+        let Some(diff) = &mut self.diff_view else {
+            return false;
+        };
+        let wait = std::time::Duration::ZERO;
+        diff.land_scan(wait) | diff.land_file(wait)
     }
 
     /// Apply the Daemon's answer to a pending creation's extension offer, or a
