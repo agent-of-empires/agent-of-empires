@@ -443,7 +443,10 @@ impl UnifiedDeleteDialog {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each row supplies its own label, help text, and selection state to the shared checkbox renderer."
+    )]
     fn render_checkbox(
         &self,
         frame: &mut Frame,

@@ -800,7 +800,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
             crate::daemon::DaemonClientError::ResponseTooLarge { .. }
         ));
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 }
 
@@ -942,7 +942,7 @@ async fn retained_replay_preserves_reducer_state_across_pages() {
         );
     }
     server.abort();
-    let _ = server.await;
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
@@ -1005,7 +1005,7 @@ async fn retained_endpoint_returns_raw_conflict_for_stale_identity() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
     server.abort();
-    let _ = server.await;
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
@@ -1086,7 +1086,7 @@ async fn retained_replay_rejects_content_changes_during_pagination() {
         .iter()
         .any(|row| row.text.contains("retained-4")));
     server.abort();
-    let _ = server.await;
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
@@ -1170,7 +1170,7 @@ async fn retained_snapshot_tolerates_appends_and_stays_inside_the_first_high_wat
     assert!(text.contains("retained-3"), "{text}");
     assert!(!text.contains("retained-4"), "{text}");
     server.abort();
-    let _ = server.await;
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
@@ -1244,7 +1244,7 @@ async fn retained_replay_marks_pinned_sequence_gaps() {
         );
     }
     server.abort();
-    let _ = server.await;
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 /// Against the real router, a bearer alone is refused on a token-plus-passphrase

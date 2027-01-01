@@ -130,8 +130,8 @@ mod tests {
     impl Drop for Started {
         fn drop(&mut self) {
             for (_, child) in &mut self.0 {
-                let _ = child.kill();
-                let _ = child.wait();
+                _ = child.kill();
+                _ = child.wait();
             }
         }
     }

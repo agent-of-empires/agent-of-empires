@@ -219,7 +219,7 @@ mod linux {
                 inode: (meta.dev(), meta.ino()),
             })),
             Err(error) => {
-                let _ = std::fs::remove_file(&path);
+                _ = std::fs::remove_file(&path);
                 Err(error.into())
             }
         }
@@ -241,7 +241,7 @@ mod linux {
         }
         if let Ok(path) = anchored(&dir, SOCKET_FILE) {
             if std::fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == inode) {
-                let _ = std::fs::remove_file(&path);
+                _ = std::fs::remove_file(&path);
             }
         }
     }
@@ -444,7 +444,7 @@ mod linux {
                 body.len()
             );
             Box::new(move |stream: &mut Conn, _: &Value| {
-                let _ = std::io::Write::write_all(stream, response.as_bytes());
+                _ = std::io::Write::write_all(stream, response.as_bytes());
             })
         }
 

@@ -6,7 +6,8 @@ use anyhow::Result;
 use serde::Serialize;
 
 pub(super) fn diagnostic(message: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr().lock(), "{message}");
+    // Diagnostics are best effort; a closed stderr cannot report its own error.
+    _ = writeln!(std::io::stderr().lock(), "{message}");
 }
 
 pub fn print_json<T: Serialize>(value: &T) -> Result<()> {
