@@ -60,4 +60,57 @@ test.describe("Command palette", () => {
     await search.fill("settings");
     await expect(page.getByRole("option", { name: /Open settings/i })).toBeVisible();
   });
+
+  test("opening a session expands its collapsed group and scrolls it into view without moving visible rows", async ({
+    page,
+  }) => {
+    const make = (id: string, group: string) => ({ id, title: id, project_path: `/src/${id}`, branch: id, group });
+    const sessions = [
+      ...Array.from({ length: 20 }, (_, i) => make(`alpha-${String(i).padStart(2, "0")}`, "alpha")),
+      make("omega-a", "omega"),
+      make("omega-z", "omega"),
+    ];
+    await installSidebarMocks(page, { sessions, view: { group_by: "group", sort: "name" } });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/");
+
+    const sidebar = page.getByRole("navigation", { name: "Sessions sidebar" });
+    const scroller = sidebar.locator(".overflow-y-auto").first();
+    const omegaToggle = sidebar
+      .getByTestId("sidebar-group-header")
+      .filter({ hasText: "omega" })
+      .locator("[aria-expanded]");
+    await omegaToggle.click();
+    await expect(omegaToggle).toHaveAttribute("aria-expanded", "false");
+    await omegaToggle.evaluate((el) => (el as HTMLElement).blur());
+    await scroller.evaluate((el) => (el.scrollTop = 0));
+
+    const pick = async (query: string) => {
+      await pressShortcut(page, "ControlOrMeta+k");
+      await page.getByPlaceholder("Search actions, sessions, settings…").fill(query);
+      await page.getByRole("option", { name: new RegExp(query) }).click();
+    };
+
+    await pick("omega-z");
+    await expect(omegaToggle).toHaveAttribute("aria-expanded", "true");
+    const activeRow = sidebar.locator("[data-active-session-row]");
+    await expect(activeRow).toContainText("omega-z");
+    await expect
+      .poll(() =>
+        scroller.evaluate((el) => {
+          const row = el.querySelector<HTMLElement>("[data-active-session-row]");
+          if (!row) return false;
+          const [box, rect] = [el.getBoundingClientRect(), row.getBoundingClientRect()];
+          return rect.top >= box.top && rect.bottom <= box.bottom;
+        }),
+      )
+      .toBe(true);
+
+    const scrollTopBefore = await scroller.evaluate((el) => el.scrollTop);
+    expect(scrollTopBefore).toBeGreaterThan(0);
+
+    await pick("omega-a");
+    await expect(activeRow).toContainText("omega-a");
+    expect(await scroller.evaluate((el) => el.scrollTop)).toBe(scrollTopBefore);
+  });
 });

@@ -93,6 +93,8 @@ interface Props {
   activeId: string | null;
   /** The session the URL currently points at; lets an expanded sibling row tell it apart from the rest of its group. */
   activeSessionId: string | null;
+  revealRequest?: { sessionId: string; seq: number } | null;
+  onRevealHandled?: (seq: number) => void;
   open: boolean;
   /** Closes from the phone backdrop or close button; a resize drag also closes and reopens it. */
   onOpenChange: (open: boolean) => void;
@@ -168,6 +170,16 @@ export function WorkspaceSidebar(props: Props) {
     open,
     onOpenChange: props.onOpenChange,
   });
+
+  const { revealRequest, onRevealHandled } = props;
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (!open || !revealRequest || activeSessionId !== revealRequest.sessionId) return;
+    const matches = panelRef.current?.querySelectorAll<HTMLElement>("[data-active-session-row]");
+    const row = matches?.[matches.length - 1];
+    if (row && row.getClientRects().length > 0) row.scrollIntoView({ block: "nearest" });
+    onRevealHandled?.(revealRequest.seq);
+  }, [open, revealRequest, activeSessionId, panelRef, onRevealHandled]);
 
   const pluginUiEntries = usePluginUiEntries();
   const pluginSorts = useMemo(() => pluginSortSpecs(pluginUiEntries), [pluginUiEntries]);

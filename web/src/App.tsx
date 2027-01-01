@@ -188,7 +188,7 @@ import {
   type PanelDefaults,
 } from "./lib/panelDefaults";
 import { MobileKeyBarContext, parseMobileKeyBar, type MobileKeyBar } from "./lib/mobileKeyBar";
-import { latestSession } from "./lib/sidebarSort";
+import { latestSession, workspaceIsListed } from "./lib/sidebarSort";
 import { onSettingsChanged } from "./lib/settingsEvents";
 import { parseSidebarCountsShown, SidebarCountsShownContext } from "./lib/sidebarCounts";
 import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/systemHealth";
@@ -1619,6 +1619,37 @@ function AppContent({
     ],
   );
 
+  const [sidebarReveal, setSidebarReveal] = useState<{ sessionId: string; seq: number } | null>(null);
+  const clearSidebarReveal = useCallback(
+    (seq: number) => setSidebarReveal((cur) => (cur?.seq === seq ? null : cur)),
+    [],
+  );
+  const sidebarRef = useLatestRef(sidebar);
+  const handleSelectSessionFromPalette = useCallback(
+    (sessionId: string) => {
+      handleSelectSession(sessionId);
+      const sb = sidebarRef.current;
+      const hasListed = (g: SidebarGroup) =>
+        g.workspaces.some(
+          (v) => workspaceIsListed(v.workspace) && v.workspace.sessions.some((s) => s.id === sessionId),
+        );
+      if (sb.groupBy === "group") {
+        const g = sb.groups.find(hasListed);
+        if (g?.collapsed) sb.toggleGroupCollapsed(g.id);
+      } else if (sb.groupBy === "project") {
+        for (const ng of sb.nestedGroups) {
+          const sg = ng.subgroups.find(hasListed);
+          if (!sg) continue;
+          if (ng.repo.collapsed) sb.toggleRepoCollapsed(ng.repo.id);
+          if (sg.collapsed && sg.groupPath !== undefined) sb.toggleSubgroupCollapsed(ng.repo.id, sg.groupPath);
+          break;
+        }
+      }
+      setSidebarReveal((prev) => ({ sessionId, seq: (prev?.seq ?? 0) + 1 }));
+    },
+    [handleSelectSession, sidebarRef],
+  );
+
   const handleSelectWorkspace = (workspaceId: string, sessionId: string | null) => {
     const ws = workspaces.find((w) => w.id === workspaceId);
     if (ws) {
@@ -2961,7 +2992,7 @@ function AppContent({
     readOnly: caps.readOnly,
     onNewSession: handleNewSession,
     onNewScratch: handleNewScratch,
-    onSelectSession: handleSelectSession,
+    onSelectSession: handleSelectSessionFromPalette,
     onSessionStateAction: handleSessionStateAction,
     onToggleDiff: toggleDiff,
     onOpenSettings: handleOpenSettings,
@@ -3013,9 +3044,9 @@ function AppContent({
         ? []
         : buildConversationActions(conversationHits, sessions, activeSessionId).map(({ sessionId, ...rest }) => ({
             ...rest,
-            perform: () => handleSelectSession(sessionId),
+            perform: () => handleSelectSessionFromPalette(sessionId),
           })),
-    [conversationHits, sessions, activeSessionId, handleSelectSession, focusMode],
+    [conversationHits, sessions, activeSessionId, handleSelectSessionFromPalette, focusMode],
   );
 
   // A sandboxed Session's shell switches Host or Container from its dock's strip.
@@ -3882,6 +3913,8 @@ function AppContent({
                     onMoveGroup={sidebar.moveGroupHeader}
                     activeId={activeWorkspace?.id ?? null}
                     activeSessionId={activeSessionId}
+                    revealRequest={sidebarReveal}
+                    onRevealHandled={clearSidebarReveal}
                     open={sidebarOpen}
                     onOpenChange={setSidebarOpen}
                     onSelect={handleSelectWorkspace}
