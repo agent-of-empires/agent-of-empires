@@ -122,7 +122,7 @@ impl Drop for CarriedTurn<'_> {
 
 impl CarriedPrompts {
     pub fn extend(&self, prompts: Vec<PromptInput>) {
-        let _ = self.try_extend(prompts);
+        _ = self.try_extend(prompts);
     }
 
     /// Like `extend`, but hands the prompts back when a stop closed the list.

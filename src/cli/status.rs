@@ -51,7 +51,7 @@ pub(crate) fn verbose_group(
     }
     let mut output = format!("{label} ({}):\n", rows.len());
     for (title, tool, path) in rows {
-        let _ = writeln!(
+        _ = writeln!(
             output,
             "  {symbol} {:<16} {:<10} {path}",
             title.as_ref(),

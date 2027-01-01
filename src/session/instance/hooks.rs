@@ -2007,7 +2007,7 @@ mod tests {
                 std::fs::write(&release, b"release").unwrap();
                 let result = launch.join().unwrap();
                 let spawned = !restart && session.exists();
-                let _ = session.kill();
+                _ = session.kill();
 
                 assert!(hook_started, "{label}: hook did not start");
                 let err = result.expect_err(&label);
@@ -2074,7 +2074,7 @@ mod tests {
         // A restart, with or without the tool-swap container discard, is refused before the
         // old pane or container is touched.
         for label in ["start", "restart", "restart-discard"] {
-            let _ = std::fs::remove_file(&counter);
+            crate::session::test_support::remove_fixture_file_if_present(&counter);
             let profile = format!("sandbox-login-gate-{label}");
             let storage = crate::session::storage::Storage::new_unwatched(&profile).unwrap();
             let mut instance = Instance::new(label, temp.path().to_str().unwrap());
@@ -2113,7 +2113,7 @@ mod tests {
                     .map(|_| ()),
             };
             let live_pane = session.exists() && !session.is_pane_dead();
-            let _ = session.kill();
+            _ = session.kill();
 
             let err = result.expect_err(label);
             let mut expected =

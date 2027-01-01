@@ -1204,7 +1204,7 @@ impl ConversationCarry {
     /// nothing. The launch falls back to a fresh conversation the same way it
     /// does for any sid whose transcript is missing.
     pub fn run(&self) {
-        let _ = self.run_best_effort();
+        self.run_best_effort();
     }
 
     fn run_best_effort(&self) -> HashSet<String> {
@@ -2131,7 +2131,7 @@ fn publish_newer(
         Ok(false) if replace.is_some() => Ok(target.regular_exists(relative)),
         Ok(false) => Ok(false),
         Err(error) => {
-            let _ = target.remove_file(&staging);
+            _ = target.remove_file(&staging);
             Err(error)
         }
     }
@@ -2482,7 +2482,7 @@ esac
         plant(&source);
         let before = entries(&source);
         for name in ["run", "rm", "broken", "stuck", "locked"] {
-            let _ = std::fs::remove_file(bin.join(name));
+            crate::session::test_support::remove_fixture_file_if_present(bin.join(name));
         }
         if !fault.is_empty() {
             std::fs::write(bin.join(fault), "").unwrap();

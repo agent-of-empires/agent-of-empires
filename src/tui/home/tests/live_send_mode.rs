@@ -1372,12 +1372,14 @@ fn a_superseded_send_keeps_its_text_as_a_draft() {
             By::TogglingTheView => env.view.view_mode = ViewMode::Terminal,
             By::TogglingTheTerminalMode => env.view.toggle_terminal_mode(&id),
             By::SwitchingTheProfile => {
-                let _ = env.view.switch_profile(Some("other".into()));
+                env.view
+                    .switch_profile(Some("other".into()))
+                    .expect("switch the active profile");
             }
             By::StartingAnotherPreparation => {
-                let _ = env
-                    .view
-                    .prepare_live_send_target(&id, LiveSendTarget::Agent, None);
+                env.view
+                    .prepare_live_send_target(&id, LiveSendTarget::Agent, None)
+                    .expect("prepare a replacement for the pending send");
             }
             By::OpeningTheSendDialogAgain
             | By::TypingInTheSendDialogAgain

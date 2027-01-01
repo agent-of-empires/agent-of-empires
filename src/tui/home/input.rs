@@ -5635,7 +5635,8 @@ impl HomeView {
             self.sort_changes += 1;
         }
         self.show_sidebar_view(self.group_by, new_order);
-        let _ = self.save_sidebar_view(crate::daemon::SidebarViewPatch {
+        // The helper already reports refusal and restores the Daemon view when needed.
+        _ = self.save_sidebar_view(crate::daemon::SidebarViewPatch {
             sort: Some(new_order),
             ..Default::default()
         });
@@ -5644,7 +5645,7 @@ impl HomeView {
     pub(super) fn apply_group_by(&mut self, new_mode: GroupByMode) {
         crate::tui::telemetry::report_feature_use(new_mode.into());
         self.show_sidebar_view(new_mode, self.sort_order);
-        let _ = self.save_sidebar_view(crate::daemon::SidebarViewPatch {
+        _ = self.save_sidebar_view(crate::daemon::SidebarViewPatch {
             group_by: Some(new_mode),
             ..Default::default()
         });

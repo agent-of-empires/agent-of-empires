@@ -87,7 +87,7 @@ impl Drop for FileStage<'_> {
                 ),
             ) {
                 if same_inode(&held, &entry) {
-                    let _ = unlinkat(
+                    _ = unlinkat(
                         self.directory,
                         self.name.as_os_str(),
                         UnlinkatFlags::NoRemoveDir,

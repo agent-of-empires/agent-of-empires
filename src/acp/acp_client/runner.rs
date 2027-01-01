@@ -351,7 +351,7 @@ async fn poll_runner_spawn(
     let log_path = crate::process::worker_registry::log_path_for(&session_id)
         .map_err(|e| AcpError::Spawn(format!("log path: {e:#}")))?;
     if let Some(parent) = log_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        _ = std::fs::create_dir_all(parent);
     }
 
     // A sandboxed session wraps the agent in `docker exec`, so host PATH
@@ -767,7 +767,7 @@ async fn poll_runner_spawn(
                     |error| format!("wait failed: {error}"),
                     |status| status.to_string(),
                 );
-                let _ = exited_tx.send(Some(status));
+                _ = exited_tx.send(Some(status));
             });
         }
         Ok(identity)

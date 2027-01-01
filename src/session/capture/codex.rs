@@ -153,7 +153,8 @@ fn collect_codex_sessions_anchored(
             .is_some_and(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()));
         if numeric && depth < CODEX_SCAN_MAX_DEPTH {
             if root.directory_modified(&path).ok().flatten().is_some() {
-                let _ = collect_codex_sessions_anchored(root, &path, depth + 1, visited, entries);
+                // An unreadable date directory must not hide other dates.
+                _ = collect_codex_sessions_anchored(root, &path, depth + 1, visited, entries);
             }
         } else if is_codex_rollout(&path) {
             if let Some(modified) = root.regular_modified(&path).ok().flatten() {

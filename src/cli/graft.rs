@@ -149,7 +149,7 @@ fn graft(mut core: Command, aliases: &Aliases<'_>) -> Command {
 }
 
 fn print_parse_error(error: &clap::Error, code: i32) -> i32 {
-    let _ = error.print();
+    _ = error.print();
     if error.use_stderr() {
         code
     } else {
@@ -210,7 +210,7 @@ pub fn handle_parse_error(args: &[OsString], error: clap::Error) -> i32 {
             Ok(selection) => selection,
             Err(failure) => {
                 if !explicit_help {
-                    let _ = error.print();
+                    _ = error.print();
                 }
                 super::output::diagnostic(format_args!(
                     "Could not check the selected Daemon's plugin command catalog: {failure}"
