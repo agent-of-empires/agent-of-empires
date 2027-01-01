@@ -6,6 +6,7 @@ use super::*;
 pub enum PaneReadiness {
     Ready,
     WaitingForIdleScreen,
+    Unavailable,
     NotReady,
 }
 
@@ -281,7 +282,7 @@ impl Instance {
                 return Ok(PaneReadiness::WaitingForIdleScreen);
             }
             Some(super::status_update::ScreenIdleState::Unavailable) => {
-                return Ok(PaneReadiness::NotReady);
+                return Ok(PaneReadiness::Unavailable);
             }
             Some(super::status_update::ScreenIdleState::Idle) | None => {}
         }

@@ -801,9 +801,9 @@ impl Instance {
             self.last_error_evidence = None;
         }
         self.last_error_check = Some(std::time::Instant::now());
-        self.sandbox_idle_required_generation = (self.is_sandboxed()
-            && cause == LaunchIndeterminateCause::StabilizationExpired)
-            .then_some(generation);
+        if self.is_sandboxed() && cause == LaunchIndeterminateCause::StabilizationExpired {
+            self.sandbox_idle_required_generation = Some(generation);
+        }
         self.release_indeterminate_launch(storage, generation, probe, sandbox_prior)
             .map_err(|error| {
                 error.context(LaunchFinalizationPending {

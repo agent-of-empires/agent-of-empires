@@ -545,6 +545,11 @@ pub(super) async fn status_poll_loop_observed(
         let sandbox_health = health.borrow().clone();
         let updated = tokio::task::spawn_blocking(move || {
             let (mut loaded, mut metadata) = sessions_cache.load(&file_watch_for_poll);
+            let idle_before: std::collections::HashMap<String, Option<u64>> = loaded
+                .instances
+                .iter()
+                .map(|row| (row.id.clone(), row.sandbox_idle_required_generation))
+                .collect();
             drop(snapshot_guard);
             let sample_started = std::time::Instant::now();
             seed_tick_tracking(&mut loaded.instances, &prev_tracking);
@@ -609,6 +614,17 @@ pub(super) async fn status_poll_loop_observed(
                 pane_metadata.as_ref().ok(),
             );
             let sample_ms = sample_started.elapsed().as_millis() as u64;
+            let idle_cleared: Vec<String> = loaded
+                .instances
+                .iter()
+                .filter(|row| {
+                    idle_before
+                        .get(&row.id)
+                        .is_some_and(|before| before.is_some())
+                        && row.sandbox_idle_required_generation.is_none()
+                })
+                .map(|row| row.id.clone())
+                .collect();
             (
                 loaded,
                 metadata,
@@ -616,6 +632,7 @@ pub(super) async fn status_poll_loop_observed(
                 prev,
                 sessions_cache,
                 sample_ms,
+                idle_cleared,
             )
         })
         .await;
@@ -635,8 +652,15 @@ pub(super) async fn status_poll_loop_observed(
             }
         };
         {
-            let (mut loaded, metadata, live_worker_records, prev, returned_cache, sample_ms) =
-                updated;
+            let (
+                mut loaded,
+                metadata,
+                live_worker_records,
+                prev,
+                returned_cache,
+                sample_ms,
+                idle_cleared,
+            ) = updated;
             if state.runtime.has_subscribers() {
                 let (next_ms, next_streak) = next_poll_period(
                     STATUS_POLL_BASE_SUBSCRIBED_MS,
@@ -669,6 +693,20 @@ pub(super) async fn status_poll_loop_observed(
                 if decision.mark_unread {
                     bundle.unread_ids.push(inst.id.clone());
                 }
+            }
+            for id in idle_cleared {
+                let Some(inst) = instances.iter().find(|inst| inst.id == id) else {
+                    continue;
+                };
+                if inst.is_structured() {
+                    continue;
+                }
+                bundles
+                    .entry(inst.source_profile.clone())
+                    .or_default()
+                    .patches
+                    .entry(inst.id.clone())
+                    .or_insert_with(|| crate::session::PassiveStatusPatch::from_instance(inst));
             }
             let changes = reload_state_instances_from_disk(
                 &state,

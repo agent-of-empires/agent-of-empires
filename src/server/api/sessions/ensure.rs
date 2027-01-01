@@ -662,6 +662,9 @@ fn agent_pane_in<T>(
         crate::session::PaneReadiness::WaitingForIdleScreen => {
             return Err(crate::session::LaunchIndeterminateCause::StabilizationExpired.into());
         }
+        crate::session::PaneReadiness::Unavailable => {
+            return Err(crate::session::LaunchIndeterminateCause::ObservationFailed.into());
+        }
         crate::session::PaneReadiness::NotReady => return Ok(None),
     }
     let agent_process_confirmed = !instance.expects_shell()
