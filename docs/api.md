@@ -1954,9 +1954,9 @@ the reply is published and the plugin's wake keys reach the pane, `404` with `pe
 under the nonce, `409` when the prompt cannot take that answer or the Session
 is archived or trashed (`session_archived`, `session_trashed`), and `503` when
 the plugin's report cannot be read, which writes nothing and can be retried.
-A prompt takes one answer: the Daemon records the decision it published and
-refuses a second one under the same nonce with `409 approval_refused`, naming the
-decision already taken, so two attached Clients cannot replace each other's reply
+A prompt takes one decision: the Daemon records the decision it published and
+refuses a different decision under the same nonce with `409 approval_refused`,
+naming the decision already taken, so another Client cannot overwrite the choice
 before the provider reads it. That record is kept in the app directory
 (`pane_approvals.json`), so a Daemon restart while the provider still awaits its
 reply keeps the accepted decision instead of taking the opposite one; if saving
