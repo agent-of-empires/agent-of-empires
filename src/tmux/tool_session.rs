@@ -361,10 +361,6 @@ impl ToolSession {
         Ok(Some(pane_pid))
     }
 
-    pub(crate) fn server_identity() -> Result<crate::session::TmuxServerIdentity> {
-        Self::server_identity_before(&super::TmuxCommandDeadline::new())
-    }
-
     pub(crate) fn server_identity_before(
         deadline: &super::TmuxCommandDeadline,
     ) -> Result<crate::session::TmuxServerIdentity> {
@@ -1190,7 +1186,10 @@ mod tests {
         let mut stale = crate::session::LegacyToolAdoption {
             tmux_session: tool.name.clone(),
             identity: identity.clone(),
-            server: std::sync::Arc::new(ToolSession::server_identity().unwrap()),
+            server: std::sync::Arc::new(
+                ToolSession::server_identity_before(&crate::tmux::TmuxCommandDeadline::new())
+                    .unwrap(),
+            ),
             profile: "default".into(),
             lifecycle_generation: 0,
         };
