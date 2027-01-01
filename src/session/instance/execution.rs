@@ -2681,7 +2681,35 @@ impl Instance {
                 configuration.push(root);
                 vec![store]
             }
-            "omp" => Vec::new(),
+            "omp" => {
+                // OMP store routing moved to the plugin, but existing bindings
+                // recorded before that move still hold a valid store route.
+                // Use the target binding's recorded store so existing conversations
+                // can still resume; the bundled fallback otherwise launches without
+                // claiming a managed conversation.
+                let binding = target.and_then(|(_, binding, _)| binding);
+                if let Some(binding) = binding {
+                    if binding.is_known() {
+                        if let Some(execution) = binding.execution.as_ref() {
+                            if !execution.stores.is_empty() {
+                                // Use the first recorded store path so the
+                                // conversation can resume with its original store.
+                                vec![
+                                    inputs.canonical_path(&absolute(execution.stores[0].clone()))?
+                                ]
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
             "kimi" | "copilot" => {
                 let (key, suffix) = if agent.name == "kimi" { ("KIMI_SHARE_DIR", ".kimi") } else { ("COPILOT_HOME", ".copilot") };
                 let root = absolute(declared.clone().or_else(|| value(key).filter(|value| !value.is_empty()).map(PathBuf::from)).unwrap_or_else(|| home.join(suffix)));
