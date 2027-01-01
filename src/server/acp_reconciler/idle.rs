@@ -343,7 +343,7 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         }
         if !state
             .acp_supervisor
-            .has_idle_save_evidence(&lease, activity_seq, reply_id.as_deref())
+            .begin_idle_stop(&lease, activity_seq, reply_id.as_deref())
             .await
         {
             continue;

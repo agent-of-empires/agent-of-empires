@@ -1703,7 +1703,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Without evidence, asks the sandbox so that a later idle pass has an answer.
-    pub async fn has_idle_save_evidence(
+    pub async fn begin_idle_stop(
         &self,
         lease: &Lease,
         activity_seq: u64,
@@ -1712,7 +1712,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let Some(client) = self.leased_client(lease).await else {
             return false;
         };
-        let saved = client.has_idle_save_evidence(activity_seq);
+        let saved = client.begin_idle_stop(activity_seq);
         if !saved {
             client.check_sandbox_save(activity_seq, reply_id);
         }

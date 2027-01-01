@@ -140,6 +140,13 @@ impl Drop for ShutdownTask<'_> {
     }
 }
 
+/// The sandbox's confirmation that a conversation was saved up to an activity sequence.
+struct SandboxSave {
+    conversation_id: String,
+    activity_seq: u64,
+    used: bool,
+}
+
 pub struct AcpClient {
     pub session_id: AcpSessionId,
     /// Taken by the supervisor's drain task so polling events never holds the
@@ -163,8 +170,7 @@ pub struct AcpClient {
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
-    /// The last (conversation id, activity sequence) the sandbox confirmed as saved.
-    sandbox_save: Arc<std::sync::Mutex<Option<(String, u64)>>>,
+    sandbox_save: Arc<std::sync::Mutex<Option<SandboxSave>>>,
     turns: Arc<TurnTracker>,
     claims: Arc<aoe_ingress::Claims>,
     /// Prompts accepted before the session exists.
@@ -1699,17 +1705,34 @@ impl AcpClient {
 
     /// Host evidence, or the sandbox's answer for this conversation and activity.
     pub(crate) fn has_idle_save_evidence(&self, activity_seq: u64) -> bool {
-        self.has_native_save_evidence() || self.sandbox_saved(activity_seq)
+        self.has_native_save_evidence()
+            || self
+                .sandbox_save
+                .lock()
+                .expect("sandbox save lock")
+                .as_ref()
+                .is_some_and(|save| self.sandbox_save_matches(save, activity_seq))
     }
 
-    fn sandbox_saved(&self, activity_seq: u64) -> bool {
-        let Some(receipt) = self.applied_receipt() else {
-            return false;
-        };
-        let saved = self.sandbox_save.lock().expect("sandbox save lock");
-        saved
-            .as_ref()
-            .is_some_and(|(id, seq)| receipt.session_id() == Some(id) && *seq == activity_seq)
+    /// Starts a stop attempt. A sandbox's answer serves one attempt, because the transcript can
+    /// change before the next.
+    pub(crate) fn begin_idle_stop(&self, activity_seq: u64) -> bool {
+        if self.has_native_save_evidence() {
+            return true;
+        }
+        let mut answer = self.sandbox_save.lock().expect("sandbox save lock");
+        *answer = answer
+            .take()
+            .filter(|save| !save.used && self.sandbox_save_matches(save, activity_seq))
+            .map(|save| SandboxSave { used: true, ..save });
+        answer.is_some()
+    }
+
+    fn sandbox_save_matches(&self, save: &SandboxSave, activity_seq: u64) -> bool {
+        save.activity_seq == activity_seq
+            && self
+                .applied_receipt()
+                .is_some_and(|receipt| receipt.session_id() == Some(&save.conversation_id))
     }
 
     /// A running check holds its own handle on the answer.
@@ -1719,7 +1742,11 @@ impl AcpClient {
 
     #[cfg(any(test, debug_assertions))]
     pub fn test_note_sandbox_save(&self, conversation_id: &str, activity_seq: u64) {
-        *self.sandbox_save.lock().unwrap() = Some((conversation_id.into(), activity_seq));
+        *self.sandbox_save.lock().unwrap() = Some(SandboxSave {
+            conversation_id: conversation_id.into(),
+            activity_seq,
+            used: false,
+        });
     }
 
     pub(crate) fn check_sandbox_save(&self, activity_seq: u64, reply_id: Option<&str>) {
@@ -1745,7 +1772,11 @@ impl AcpClient {
         let saved = Arc::clone(&self.sandbox_save);
         tokio::task::spawn_blocking(move || {
             if sandbox.has_saved(&agent_key, &id, &reply_id) {
-                *saved.lock().expect("sandbox save lock") = Some((id, activity_seq));
+                *saved.lock().expect("sandbox save lock") = Some(SandboxSave {
+                    conversation_id: id,
+                    activity_seq,
+                    used: false,
+                });
             }
         });
     }
