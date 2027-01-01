@@ -473,7 +473,7 @@ pub mod service {
                     } else if args.contains(&"--property=ActiveState") {
                         Ok(output(true, "inactive\n", ""))
                     } else {
-                        Ok(output(false, "", "Unit aoe.service not loaded"))
+                        Ok(output(true, "", ""))
                     }
                 }),
             };
