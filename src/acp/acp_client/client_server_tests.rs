@@ -4185,7 +4185,8 @@ mod test_helpers {
                         Box::pin(scope.finish_conversation_case()).await;
             }
             server.abort();
-            let _ = server.await;
+            let error = server.await.expect_err("the fixture server should run until aborted");
+            assert!(error.is_cancelled(), "fixture server failed: {error}");
         })
     }).await;
     }

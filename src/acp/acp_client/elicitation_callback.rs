@@ -331,8 +331,8 @@ pub(super) async fn forward_callback_with_timeout(
         result = async {
             #[cfg(any(test, debug_assertions))]
             if let Some((entered, release)) = before_send {
-                let _ = entered.send(());
-                let _ = release.await;
+                _ = entered.send(());
+                _ = release.await;
             }
             // Revalidate after every pre-send wait. Native and registry guards
             // never cross the HTTP await. Cancellation also drops an in-flight
@@ -341,8 +341,8 @@ pub(super) async fn forward_callback_with_timeout(
             deliver_callback(url, address, timeout).await?;
             #[cfg(any(test, debug_assertions))]
             if let Some((entered, release)) = after_delivery {
-                let _ = entered.send(());
-                let _ = release.await;
+                _ = entered.send(());
+                _ = release.await;
             }
             // Resolution may wait for custody again after HTTP succeeds. Once
             // it removes the responder, the synchronous send completes in the

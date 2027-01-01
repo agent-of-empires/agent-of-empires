@@ -254,7 +254,9 @@ async fn callback_timeout_keeps_pending_and_blocks_competing_resolutions() {
         let (mut stream, _) = listener.accept().await.unwrap();
         read_request(&mut stream).await;
         seen_tx.send(()).await.unwrap();
-        let _ = stalled.await;
+        stalled
+            .await
+            .expect("release the stalled callback listener");
         drop(stream);
         let (mut stream, _) = listener.accept().await.unwrap();
         read_request(&mut stream).await;

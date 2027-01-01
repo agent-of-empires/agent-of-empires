@@ -4834,6 +4834,14 @@
       ]
     },
     {
+      "id": "acp.remote-sign-in",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/acp-url-elicitation.spec.ts"],
+      "components": ["web/src/components/acp/UrlElicitationCard.tsx", "web/src/hooks/useAcpSession.ts"],
+      "notes": "Opening an eligible remote sign-in link leaves the request pending. A refused return address keeps the card available for retry; confirmed delivery of the pasted address clears it."
+    },
+    {
       "id": "acp.elicitation",
       "kind": "live-playwright",
       "risk": "high",
