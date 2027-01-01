@@ -2472,7 +2472,7 @@ impl AcpClient {
                 Ok(ApprovalResolutionMessage::Cancelled) => None,
                 Err(_) => return,
             };
-            let _ = answer_tx.send(answer);
+            _ = answer_tx.send(answer);
         });
         answer_rx
     }
@@ -2497,7 +2497,7 @@ impl AcpClient {
         let (answer_tx, answer_rx) = oneshot::channel();
         tokio::spawn(async move {
             if let Ok(answer) = resolve_rx.await {
-                let _ = answer_tx.send(answer.response);
+                _ = answer_tx.send(answer.response);
             }
         });
         answer_rx

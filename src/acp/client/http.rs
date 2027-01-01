@@ -2233,7 +2233,7 @@ mod tests {
             }
         }
         server.abort();
-        let _ = server.await;
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
