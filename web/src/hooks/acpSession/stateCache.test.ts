@@ -580,17 +580,20 @@ describe("pending queued rows", () => {
     expect(loadPersistedState("pr-retry")).toBeUndefined();
   });
 
-  it("keeps a transcript that another tab gives an only copy while the others are read", () => {
+  it.each([
+    ["saves an only copy in", "race-old"],
+    ["removes", "race-new"],
+  ])("takes no other than it must when another tab %s the oldest one meanwhile", (how, left) => {
     writeEntry("race-old", undefined, Date.now() - 2000);
     writeEntry("race-new", undefined, Date.now() - 1000);
     const { getItem } = Storage.prototype;
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, k) {
-      if (k === key("race-new")) writeEntry("race-old", rejected);
+      if (k === key("race-new") && how === "removes") localStorage.removeItem(key("race-old"));
+      else if (k === key("race-new")) writeEntry("race-old", rejected);
       return getItem.call(this, k);
     });
     expect(evictOldestPersistedAcpState("")).toBe(true);
-    expect(localStorage.length).toBe(1);
-    expect(loadPersistedState("race-old")?.rejectedPrompts).toHaveLength(1);
+    expect(Object.keys(localStorage)).toEqual([key(left)]);
   });
 
   it("keeps an edit that another tab saves while its transcript is evicted", async () => {
