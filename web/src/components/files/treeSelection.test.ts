@@ -110,15 +110,15 @@ describe("tree selection", () => {
 
   it("counts what the person opened or showed, not the tree following a move or closing a deleted file", () => {
     const file = { path: "a.rs" };
-    const was = { file, agentTab: null, view: "files" };
+    const was = { file, fileShown: true, view: "files" };
     const moved = movedSelection(file, "a.rs", "b.rs", folderOf);
     expect(navigated(was, { ...was, file: moved }, false)).toBe(false);
     expect(navigated(was, { ...was, file: followUp({ ...file, kept: false }) }, false)).toBe(false);
-    expect(navigated(was, { ...was, file: null }, true)).toBe(false);
-    // Closed, opened, a tab or a phone view picked by the person.
-    expect(navigated(was, { ...was, file: null }, false)).toBe(true);
+    expect(navigated(was, { ...was, file: null, fileShown: false }, true)).toBe(false);
+    // Closed, opened, a tab or a phone view picked by the person, also on a file the tree moved.
+    expect(navigated(was, { ...was, file: null, fileShown: false }, false)).toBe(true);
     expect(navigated(was, { ...was, file: { path: "c.rs" } }, false)).toBe(true);
-    expect(navigated(was, { ...was, agentTab: file }, false)).toBe(true);
+    expect(navigated({ ...was, file: moved }, { ...was, file: moved, fileShown: false }, false)).toBe(true);
     expect(navigated(was, { ...was, view: "diff" }, false)).toBe(true);
   });
 });

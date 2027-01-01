@@ -2371,13 +2371,13 @@ function AppContent({
   // again, counts as an opening; the tree following a move or closing a deleted file does not.
   const [openings] = useState(openingGate);
   const closedByTree = useRef(false);
-  const shown = useRef<Shown>({ file: selectedFile, agentTab: agentTabFor, view: agentView });
+  const shown = useRef<Shown>({ file: selectedFile, fileShown, view: agentView });
   useEffect(() => {
-    const now = { file: selectedFile, agentTab: agentTabFor, view: agentView };
+    const now = { file: selectedFile, fileShown, view: agentView };
     if (navigated(shown.current, now, closedByTree.current)) openings.opened();
     shown.current = now;
     closedByTree.current = false;
-  }, [openings, selectedFile, agentTabFor, agentView]);
+  }, [openings, selectedFile, fileShown, agentView]);
 
   // The `/file` viewer resolves tree paths against the session root.
   const handleOpenProjectFile = useCallback(

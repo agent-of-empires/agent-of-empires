@@ -54,18 +54,21 @@ export function followUp<T extends object>(file: T): T {
   return file;
 }
 
-/** What the main area shows: the open file, the file whose Agent tab is shown, and a phone's view. */
+/** What the main area shows: the open file, whether its tab or the Agent's is in front, and a phone's view. */
 export interface Shown {
   file: object | null;
-  agentTab: object | null;
+  fileShown: boolean;
   view: string;
 }
 
 /** Whether the main area changed by the person's doing, not by the tree following a move or closing what it deleted. */
 export function navigated(was: Shown, now: Shown, closedByTree: boolean): boolean {
-  const changed = (from: object | null, to: object | null) =>
-    from !== to && !(to === null ? closedByTree : followUps.has(to));
-  return changed(was.file, now.file) || changed(was.agentTab, now.agentTab) || was.view !== now.view;
+  const byTree = now.file === null ? closedByTree : followUps.has(now.file);
+  return (
+    (was.file !== now.file && !byTree) ||
+    (was.fileShown !== now.fileShown && !(now.file === null && closedByTree)) ||
+    was.view !== now.view
+  );
 }
 
 /** The tree path a file viewer resolved an opening to, once its read landed. */
