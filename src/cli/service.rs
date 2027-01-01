@@ -271,6 +271,9 @@ fn install_with_reserved(
         paths.current_exe.as_deref(),
         &std::env::current_dir().context("Cannot read the current directory")?,
     )?;
+    let earlier_supervised = existing_record
+        .as_ref()
+        .is_some_and(|record| record.supervised);
     let definition = ServiceDefinition {
         namespace,
         profile: profile.to_string(),
@@ -280,6 +283,11 @@ fn install_with_reserved(
         log_path: paths.app_dir.join(SERVICE_LOG),
         path_env: paths.path_env.clone(),
         xdg_config_home: paths.xdg_config_home.clone(),
+        run_at_load: if args.no_start {
+            earlier_supervised
+        } else {
+            true
+        },
     };
     backend.check_job_origin(&name, &unit_path, args.adopt)?;
     let earlier_supervised = existing_record

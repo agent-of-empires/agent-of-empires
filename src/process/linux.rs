@@ -343,6 +343,7 @@ pub mod service {
                 log_path: PathBuf::from("/home/ada/.agent-of-empires/service.log"),
                 path_env: Some("/usr/local/bin:/usr/bin:/bin".to_string()),
                 xdg_config_home: None,
+                run_at_load: true,
             }
         }
 
