@@ -942,6 +942,9 @@ pub async fn trash_session(
             Ok(reserved) => reserved,
             // The first answer may not have reached its client, so ask the container again.
             Err(trashed) => {
+                if trashed.sandbox_cleanup.is_some() {
+                    return Ok((crate::session::trash::RelocateOutcome::Skipped, None));
+                }
                 let stop = crate::session::trash::stop_trashed_sandbox(&trashed);
                 store.update(|rows, _| {
                     if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
@@ -1266,7 +1269,7 @@ pub async fn restore_session(
                 .as_ref()
                 .is_some_and(|original| original != &instance.project_path);
             // One that answers stays for the move below to judge.
-            let left_behind = moves
+            let left_behind = (moves && instance.sandbox_cleanup.is_none())
                 .then(|| crate::session::worktree_edit::leave_unreachable_pin(&mut instance))
                 .and_then(Result::ok)
                 .flatten();
@@ -2272,7 +2275,7 @@ pub async fn retry_sandbox_cleanup(
         let record = row
             .sandbox_cleanup
             .as_ref()
-            .filter(|record| record.attempt_id() == body.attempt_id)
+            .filter(|record| record.matches_request(row, &body.attempt_id))
             .ok_or(crate::session::LifecycleReservationError::Superseded)?;
         anyhow::ensure!(
             !row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()),

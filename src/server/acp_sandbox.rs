@@ -1900,6 +1900,185 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn uncertain_apple_stop_keeps_start_and_retry_blocked_after_reload() {
+        use crate::server::test_support as support;
+        use crate::session::test_support::{admit_sandbox_store, path_prepended, write_script};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use serde_json::json;
+        use tower::ServiceExt as _;
+
+        async fn post(
+            app: &axum::Router,
+            id: &str,
+            action: &str,
+            body: serde_json::Value,
+        ) -> axum::response::Response {
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/sessions/{id}/{action}"))
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .extension(axum::extract::ConnectInfo(
+                            crate::server::peer::ConnectionPeer::UnixOwner {
+                                uid: nix::unistd::geteuid().as_raw(),
+                            },
+                        ))
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+
+        let _app = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::unset_claude_auth_routes();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::AppleContainer;
+        })
+        .unwrap();
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+        let (runtime, _path) = construction_runtime();
+        let root = runtime.path();
+        let bin = root.join("bin");
+        let engine = bin.join("container");
+        std::os::unix::fs::symlink(bin.join("docker"), &engine).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let saved_bin = root.join("saved");
+        std::fs::create_dir(&saved_bin).unwrap();
+        let saved_cli = saved_bin.join("container");
+        let route_log = root.join("saved-calls");
+        let shell = |path: &std::path::Path| {
+            crate::session::environment::shell_escape(path.to_str().unwrap())
+        };
+        write_script(
+            &saved_cli,
+            &format!(
+                r#"set -eu
+printf '%s|%s\n' "$(pwd -P)" "$*" >> {log}
+case "$1" in
+    inspect)
+        if [ -e {uncertain} ]; then
+            printf '[{{"id":"%s","status":{{"state":"starting"}}}}]\n' "$2"
+            exit 0
+        fi ;;
+    stop)
+        {engine} "$@"
+        : > {uncertain}
+        exit 0 ;;
+esac
+exec {engine} "$@""#,
+                log = shell(&route_log),
+                engine = shell(&engine),
+                uncertain = shell(&root.join("uncertain")),
+            ),
+        );
+        let _saved_path = path_prepended(&saved_bin);
+        let mut row = construction_instance(&project);
+        row.tool = "claude".into();
+        row.agent_name = Some("claude".into());
+        row.agent_provider = Some("vertex".into());
+        row.status = crate::session::Status::Running;
+        let sandbox = row.sandbox_info.as_mut().unwrap();
+        sandbox.provider = row.agent_provider.clone();
+        let name = sandbox.container_name.clone();
+        let id = row.id.clone();
+        let _hooks = ConstructionHookCleanup(id.clone());
+        admit_sandbox_store(&row);
+        // Apple IDs are the requested container name, including after explicit removal.
+        std::fs::write(root.join("next-id"), &name).unwrap();
+        let (_, store) = native(&row).await;
+        let (built, guest, created) = construct_for_test(store.clone(), row).await;
+        assert!(created);
+        tokio::task::spawn_blocking(move || publish_built_sandbox(&store, &built, &guest, created))
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = || support::load_instances_from_disk_for_test("default").remove(0);
+        let original = stored();
+        let pin = original.sandbox_pin.as_ref().unwrap();
+        assert_eq!(pin.container_id, name);
+        assert_eq!(pin.runtime.program, saved_cli);
+        let saved_cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let path = root.join("resources").join(&name);
+        let guest_file = path.join("outside-mount.txt");
+        std::fs::write(&guest_file, b"keep these bytes").unwrap();
+        let state = support::build_test_app_state_with_policy(
+            vec![original.clone()],
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+        );
+        support::seed_native_rows_for_test(&state).await;
+        let app = support::build_router_for_test(state.clone());
+        let decoy = root.join("decoy");
+        std::fs::create_dir(&decoy).unwrap();
+        let decoy_log = root.join("decoy-calls");
+        write_script(
+            &decoy.join("container"),
+            &format!("printf '%s\\n' \"$*\" >> {}\nexit 1", shell(&decoy_log)),
+        );
+        std::fs::write(&route_log, "").unwrap();
+        let _decoy_path = path_prepended(&decoy);
+        let stop = post(&app, &id, "stop", json!({})).await;
+        assert!(
+            !decoy_log.exists(),
+            "Stop must not use the configured Apple client"
+        );
+        let trace = std::fs::read_to_string(&route_log).unwrap();
+        let cwd = saved_cwd.display();
+        assert_eq!(
+            trace,
+            format!("{cwd}|inspect {name}\n{cwd}|stop -t 5 {name}\n{cwd}|inspect {name}\n")
+        );
+        let stopped = stored();
+        assert_eq!(stopped.status, crate::session::Status::Stopped);
+        assert_eq!(stopped.sandbox_pin.as_ref(), Some(pin));
+        assert_eq!(
+            std::fs::read_to_string(path.join("running")).unwrap(),
+            "false"
+        );
+        assert_eq!(std::fs::read(&guest_file).unwrap(), b"keep these bytes");
+        let code = crate::daemon::ERROR_CODE_HEADER;
+        let manual = "sandbox_cleanup_recovery_required";
+        assert_eq!(stop.status(), StatusCode::CONFLICT);
+        assert_eq!(stop.headers()[code], manual);
+        let pending = stopped.sandbox_cleanup.as_ref().unwrap();
+        assert_eq!(
+            pending.projection(&stopped).status,
+            crate::daemon::SandboxCleanupStatus::Manual
+        );
+        assert!(pending.retry_pin(&stopped).is_none());
+        let attempt = pending.attempt_id().to_owned();
+        drop(app);
+        drop(state);
+        let reopened = support::build_test_app_state_with_policy(
+            vec![stopped],
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+        );
+        support::refresh_canonical_metadata_for_test(&reopened).await;
+        let app = support::build_router_for_test(reopened);
+        for (route, body) in [
+            ("start", json!({})),
+            ("sandbox-cleanup/retry", json!({"attempt_id": &attempt})),
+            ("acp/switch-provider", json!({"provider":"api"})),
+        ] {
+            let refused = post(&app, &id, route, body).await;
+            assert_eq!(refused.status(), StatusCode::CONFLICT, "{route}");
+            assert_eq!(refused.headers()[code], manual, "{route}");
+        }
+        assert_eq!(std::fs::read_to_string(&route_log).unwrap(), trace);
+        assert!(!decoy_log.exists());
+        assert_eq!(stored().sandbox_cleanup.unwrap().attempt_id(), attempt);
+    }
+
     /// A switch its container stops leaves the session on what it has and says so: before the
     /// worker is stopped, or with a `before_start` hook after it, and then the worker is asked
     /// back.

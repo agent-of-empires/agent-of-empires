@@ -208,7 +208,7 @@ fn relocate(
     if !inst.is_trashed() || !is_managed_single_worktree(inst) {
         return RelocateOutcome::Skipped;
     }
-    if inst.pre_trash_project_path.is_some() {
+    if inst.pre_trash_project_path.is_some() || inst.sandbox_cleanup.is_some() {
         return RelocateOutcome::Skipped;
     }
     // A default branch's checkout is infrastructure: sibling tooling expects `<project>/main` to
@@ -461,6 +461,10 @@ fn stop_and_find(inst: &Instance, find: bool) -> Result<RecordedFound, String> {
 /// and supplies the source profile. Ownership is rechecked after container stop.
 /// Blocking: container stop and git movement must run off the UI/async thread.
 pub fn prepare_trashed_worktree(inst: &mut Instance) -> RelocateOutcome {
+    // An unresolved Structured Stop owns the cleanup. Trash must not guess another route.
+    if inst.sandbox_cleanup.is_some() {
+        return RelocateOutcome::Skipped;
+    }
     // A failed stop ends here: asking a silent endpoint again would outlast the client.
     match stop_and_find(inst, is_managed_single_worktree(inst)) {
         // What the recorded endpoint answered during the stop, not a second search.
@@ -706,6 +710,9 @@ fn plan_trashed_reconcile_cached(
         // A recreated original must not hide a proven move.
         if holding_matches_registered_worktree(inst, &holding, &original) {
             return ReconcilePlan::PointAtHolding { holding, original };
+        }
+        if inst.sandbox_cleanup.is_some() {
+            return ReconcilePlan::Nothing;
         }
         // Terminal state for a relocation that can never succeed.
         if is_stranded_checkout(&current) {

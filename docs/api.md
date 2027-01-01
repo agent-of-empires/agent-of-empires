@@ -2221,6 +2221,10 @@ The Session response includes optional `sandbox_cleanup: {status, attempt_id}`. 
 
 `POST /api/sessions/:id/sandbox-cleanup/retry` takes `{ "attempt_id": "…" }` from the Session response. It returns `204` after confirming that the saved container stopped or is absent on its recorded route. It does not stop another worker, rerun hooks, remove containers or start the Session. A stale attempt is refused without sending Stop; a runtime failure keeps the record for another retry.
 
+Apple Container can use its saved runtime for the initial Stop. If AoE cannot confirm that Stop, the session needs manual recovery. Retry cannot target a container by name alone.
+
+Trash keeps the worktree in place while sandbox cleanup is unresolved. After Restore, use the new attempt ID from the Session response. Retry remains available only if the saved checkout and container binding are unchanged.
+
 Admitted stop work survives HTTP cancellation; its committed native fence survives daemon reconstruction. Automatic reconciliation does not resume a committed stop. A later explicit spawn, start, restart, backend/provider switch or accepted prompt proves original retirement before consuming only its observed stop generation and token; a newer stop wins. A `no_revive` prompt cannot clear the stop.
 
 A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /api/sessions/{id}/acp/prompt` without `no_revive` or a queued prompt id) starts it. If a newer stop wins that start, the answer is `409` with header `aoe-error-code: resume_failed` and a `stop_fenced: ...` body. The prompt is not queued, so do not retry it automatically. Prompts from other origins stay queued behind the stop until an explicit start.

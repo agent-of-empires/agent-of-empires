@@ -147,6 +147,11 @@ impl Instance {
                 .map_err(LifecycleReservationError::SandboxCleanupBlocked)?;
         }
         let generation = self.next_available_lifecycle_generation(ttl, now)?;
+        if operation == LifecycleOperation::Trash
+            || (operation == LifecycleOperation::Restore && self.is_trashed())
+        {
+            super::super::SandboxCleanupRecord::carry_through_trash_transition(self, generation);
+        }
         self.lifecycle_generation = generation;
         self.failed_purge = None;
         self.lifecycle_reservation = Some(LifecycleReservation {

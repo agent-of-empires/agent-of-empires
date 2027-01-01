@@ -7953,9 +7953,106 @@ async fn sandbox_cleanup_survives_reload_and_retries_only_the_observed_attempt(
         support::load_instances_from_disk_for_test("default")[0].sandbox_cleanup,
         stopped.sandbox_cleanup
     );
+
+    let trash_path = format!("/api/sessions/{id}/trash");
+    for _ in 0..2 {
+        let trash = request(
+            app.clone(),
+            trash_path.clone(),
+            serde_json::json!({"kill_pane":false}),
+        )
+        .await;
+        assert_eq!(trash.status(), StatusCode::OK);
+    }
+    let trashed = support::load_instances_from_disk_for_test("default").remove(0);
+    assert!(trashed.is_trashed());
+    assert_eq!(trashed.sandbox_pin, stopped.sandbox_pin);
+    let trash_token = trashed
+        .sandbox_cleanup
+        .as_ref()
+        .unwrap()
+        .attempt_id()
+        .to_owned();
+    assert_ne!(trash_token, token);
+    let denied = request(
+        app,
+        retry.clone(),
+        serde_json::json!({"attempt_id":trash_token}),
+    )
+    .await;
+    assert_eq!(
+        denied.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "lifecycle_superseded"
+    );
+
+    let reopened = support::build_test_app_state_with_policy(
+        vec![trashed],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    support::refresh_canonical_metadata_for_test(&reopened).await;
+    let app = support::build_router_for_test(reopened);
+    let restore = request(
+        app.clone(),
+        format!("/api/sessions/{id}/restore"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(restore.status(), StatusCode::OK);
+    let restored = support::load_instances_from_disk_for_test("default").remove(0);
+    assert!(!restored.is_trashed());
+    assert_eq!(restored.project_path, stopped.project_path);
+    assert_eq!(restored.sandbox_pin, stopped.sandbox_pin);
+    assert_eq!(
+        restored.lifecycle_generation,
+        stopped.lifecycle_generation + 2
+    );
+    let record = restored.sandbox_cleanup.as_ref().unwrap();
+    assert_eq!(
+        record.projection(&restored).status,
+        crate::daemon::SandboxCleanupStatus::Retryable
+    );
+    let restored_token = record.attempt_id();
+    assert_ne!(restored_token, token);
+    assert_ne!(restored_token, trash_token);
+    for stale_token in [token, trash_token] {
+        let stale = request(
+            app.clone(),
+            retry.clone(),
+            serde_json::json!({"attempt_id":stale_token}),
+        )
+        .await;
+        assert_eq!(
+            stale.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "lifecycle_superseded"
+        );
+    }
+    let blocked = request(
+        app.clone(),
+        format!("/api/sessions/{id}/start"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        blocked.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    let unavailable_after_restore = request(
+        app.clone(),
+        retry.clone(),
+        serde_json::json!({"attempt_id":restored_token}),
+    )
+    .await;
+    assert_eq!(
+        unavailable_after_restore.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "sandbox_cleanup_pending"
+    );
+    assert_eq!(std::fs::read_to_string(&calls)?, prior);
+
     std::fs::rename(&unavailable, &program)?;
     std::fs::write(scratch.path().join("allow"), "")?;
-    let success = request(app, retry, serde_json::json!({"attempt_id":token})).await;
+    let success = request(app, retry, serde_json::json!({"attempt_id":restored_token})).await;
     assert_eq!(success.status(), StatusCode::NO_CONTENT);
     assert!(success
         .headers()
@@ -7963,7 +8060,7 @@ async fn sandbox_cleanup_survives_reload_and_retries_only_the_observed_attempt(
     let current = support::load_instances_from_disk_for_test("default").remove(0);
     assert!(current.sandbox_cleanup.is_none());
     assert_eq!(current.status, Status::Stopped);
-    assert_eq!(current.lifecycle_generation, stopped.lifecycle_generation);
+    assert_eq!(current.lifecycle_generation, restored.lifecycle_generation);
     assert_eq!(current.sandbox_pin, stopped.sandbox_pin);
     let after = std::fs::read_to_string(&calls)?;
     let operations = after.strip_prefix(&prior).unwrap();

@@ -257,6 +257,94 @@ impl crate::session::SandboxPin {
         recorded.stop_exact_container(&self.container_id, deadline, true)
     }
 
+    /// Initial Structured Stop only. Apple exposes a name, not an immutable ID, so a stopped
+    /// observation on this saved route can settle this request but cannot authorize a Retry.
+    #[cfg(unix)]
+    pub(crate) fn stop_initial_apple(
+        &self,
+        name: &str,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let manual = crate::session::SandboxCleanupBlocked::manual_recovery;
+        let saved = &self.runtime;
+        anyhow::ensure!(
+            saved.kind == crate::session::ContainerRuntimeName::AppleContainer
+                && saved.endpoint == "local://apple-container"
+                && saved.program.is_absolute()
+                && saved.cwd.is_absolute()
+                && self.container_id == name
+                && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')),
+            manual()
+        );
+        let client_identity = || -> std::io::Result<_> {
+            let metadata = std::fs::metadata(&saved.program)?;
+            Ok((
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mode(),
+                metadata.len(),
+                metadata.modified()?,
+            ))
+        };
+        let client = client_identity()?;
+        let runtime = saved.runtime();
+        let probe = |args: &[&str], until| -> anyhow::Result<_> {
+            anyhow::ensure!(client_identity()? == client, manual());
+            let output = runtime
+                .base
+                .probe_output_until(saved.command(&[]).args(args), until)?;
+            anyhow::ensure!(client_identity()? == client, manual());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::ensure!(
+                output.status.success()
+                    && !runtime.base.is_not_found(&stderr)
+                    && !runtime.base.is_permission_denied(&stderr)
+                    && !runtime.base.is_daemon_down(&stderr),
+                manual()
+            );
+            Ok(output)
+        };
+        let running = || -> anyhow::Result<bool> {
+            let until = deadline.min(std::time::Instant::now() + RECORDED_PROBE_LIMIT);
+            let output = probe(&["inspect", name], until)?;
+            let inspected: Value = serde_json::from_slice(&output.stdout)?;
+            let Some([guest]) = inspected.as_array().map(Vec::as_slice) else {
+                return Err(manual().into());
+            };
+            let id = guest.get("id");
+            let configured_id = guest.pointer("/configuration/id");
+            anyhow::ensure!(
+                id.or(configured_id).is_some()
+                    && id
+                        .into_iter()
+                        .chain(configured_id)
+                        .all(|id| id.as_str() == Some(name)),
+                manual()
+            );
+            let status = guest.get("status").ok_or_else(manual)?;
+            match status
+                .as_str()
+                .or_else(|| status.get("state").and_then(Value::as_str))
+            {
+                Some("running") => Ok(true),
+                Some("stopped") => Ok(false),
+                _ => Err(manual().into()),
+            }
+        };
+        if running()? {
+            // Apple offers no atomic inspect-and-stop by immutable ID: the same name can
+            // still be rebound on this route between the observation and the command.
+            probe(&["stop", "-t", RECORDED_STOP_GRACE, name], deadline)?;
+            anyhow::ensure!(!running()?, manual());
+        }
+        Ok(())
+    }
+
     /// Initial Structured Stop only: without a saved store, require positive identification
     /// before Stop and a positive stopped observation afterward. This is not Retry authority.
     pub(crate) fn stop_legacy_local_podman(

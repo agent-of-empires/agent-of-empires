@@ -558,6 +558,15 @@ pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()
         .filter(|pin| recorded == Some(pin.container_id.as_str()));
     let stopped = match pin {
         Some(pin) if pin.supports_cleanup_retry() => pin.retry_stop(),
+        #[cfg(unix)]
+        Some(pin) if pin.runtime.kind == crate::session::ContainerRuntimeName::AppleContainer => {
+            match (&row.sandbox_info, &row.unsaved_container) {
+                (Some(sandbox), None) => pin.stop_initial_apple(&sandbox.container_name, deadline),
+                // The name can already belong to a replacement. Only its separate switch label
+                // can authorize stopping it; that does not confirm the predecessor's cleanup.
+                _ => Err(super::SandboxCleanupBlocked::manual_recovery().into()),
+            }
+        }
         Some(pin) => pin.stop_legacy_local_podman(deadline),
         None => Err(super::SandboxCleanupBlocked::manual_recovery().into()),
     };
@@ -568,6 +577,15 @@ pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()
             "sandbox stop deadline expired"
         );
         let runtime = crate::containers::get_container_runtime();
+        if runtime.kind == crate::containers::RuntimeKind::AppleContainer
+            && row.sandbox_pin.as_ref().is_some_and(|pin| {
+                pin.runtime.kind == crate::session::ContainerRuntimeName::AppleContainer
+            })
+        {
+            // With a saved Apple guest and an Apple switch, the same name is ambiguous.
+            // Do not fall through to a second, configured name-based operation.
+            return Err(super::SandboxCleanupBlocked::manual_recovery().into());
+        }
         let name = DockerContainer::generate_name(&row.id);
         runtime.stop_configured_slot(&name, deadline, |_, label| label == Some(switch))
     });
@@ -1330,6 +1348,39 @@ esac"#,
         stop_pinned_sandbox_container(&row).unwrap();
         let log = std::fs::read_to_string(&podman_calls).unwrap();
         assert_eq!(log.lines().last(), Some("stop -t 5 switch-container-id"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn structured_stop_does_not_target_an_ambiguous_apple_switch_name() {
+        use crate::session::test_support::{isolate_app_dir, path_prepended, write_script};
+
+        let _app = isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::AppleContainer;
+        })
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let calls = root.path().join("calls");
+        write_script(
+            &root.path().join("container"),
+            &format!("echo called >> '{}'\nexit 1", calls.display()),
+        );
+        let _path = path_prepended(root.path());
+        let mut row = pinned_stop_row(true, Some("aoe-pinned"));
+        row.unsaved_container = Some("switch".into());
+        row.sandbox_pin = Some(crate::session::SandboxPin {
+            runtime: crate::containers::RuntimeExecutionSnapshot::capture(
+                &crate::containers::get_container_runtime(),
+            )
+            .unwrap(),
+            container_id: "aoe-pinned".into(),
+            store: None,
+        });
+        let refused = stop_pinned_sandbox_container(&row).unwrap_err();
+        assert!(refused.is::<crate::session::SandboxCleanupBlocked>());
+        assert!(!calls.exists(), "neither Apple name may be targeted");
     }
 
     #[cfg(unix)]

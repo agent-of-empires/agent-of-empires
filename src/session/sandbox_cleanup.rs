@@ -42,7 +42,6 @@ impl SandboxCleanupRecord {
         let sandbox = row.sandbox_info.as_ref()?;
         let pin = row.sandbox_pin.as_ref()?;
         (sandbox.enabled
-            && !row.is_trashed()
             && row.status == Status::Stopped
             && !row.source_profile.is_empty()
             && row.unsaved_container.is_none()
@@ -59,8 +58,22 @@ impl SandboxCleanupRecord {
         self.manual_recovery = true;
     }
 
+    /// Whether a request still names this stopped generation (even if it needs manual recovery).
+    pub fn matches_request(&self, row: &Instance, attempt_id: &str) -> bool {
+        !row.is_trashed()
+            && self.stopped_generation == row.lifecycle_generation
+            && self.attempt_id == attempt_id
+    }
+
     /// Check the current durable row under lifecycle exclusion before using this pin.
     pub fn retry_pin(&self, row: &Instance) -> Option<&SandboxPin> {
+        if row.is_trashed() {
+            return None;
+        }
+        self.bound_pin(row)
+    }
+
+    fn bound_pin(&self, row: &Instance) -> Option<&SandboxPin> {
         if self.manual_recovery
             || row.lifecycle_generation != self.stopped_generation
             || row.source_profile != self.profile
@@ -71,6 +84,23 @@ impl SandboxCleanupRecord {
         self.pin
             .as_ref()
             .filter(|pin| Some(*pin) == Self::stop_pin(row))
+    }
+
+    // Trash and Restore may carry exact cleanup authority, but they never carry a client's
+    // permission to retry against the old generation. Keep the saved path and pin unchanged.
+    pub(super) fn carry_through_trash_transition(row: &mut Instance, generation: u64) {
+        if row
+            .sandbox_cleanup
+            .as_ref()
+            .and_then(|record| record.bound_pin(row))
+            .is_none()
+        {
+            return;
+        }
+        if let Some(record) = row.sandbox_cleanup.as_mut() {
+            record.stopped_generation = generation;
+            record.attempt_id = uuid::Uuid::new_v4().to_string();
+        }
     }
 
     fn status(&self, row: &Instance) -> SandboxCleanupStatus {
@@ -181,6 +211,48 @@ mod tests {
             assert_eq!(
                 record.projection(&changed).status,
                 SandboxCleanupStatus::Manual
+            );
+        }
+    }
+
+    #[test]
+    fn trash_restore_does_not_reauthorize_a_changed_cleanup_binding() {
+        let now = crate::time::Timestamp::now();
+        for change in ["generation", "path", "profile", "runtime", "id", "manual"] {
+            let mut row = stopped_sandbox();
+            let reserve = |row: &mut Instance, op| {
+                let gen = row
+                    .try_acquire_lifecycle_reservation(op, Instance::LIFECYCLE_RESERVATION_TTL, now)
+                    .unwrap();
+                assert!(row.release_lifecycle_reservation_if_owned(op, gen));
+            };
+            reserve(&mut row, LifecycleOperation::Trash);
+            row.trash();
+            match change {
+                "generation" => row.lifecycle_generation += 1,
+                "path" => row.project_path.push_str("-other"),
+                "profile" => row.source_profile.push_str("-other"),
+                "runtime" => {
+                    row.sandbox_pin.as_mut().unwrap().runtime.program = "/changed/docker".into()
+                }
+                "id" => {
+                    let id = "b".repeat(64);
+                    row.sandbox_info.as_mut().unwrap().container_id = Some(id.clone());
+                    row.sandbox_pin.as_mut().unwrap().container_id = id;
+                }
+                "manual" => row
+                    .sandbox_cleanup
+                    .as_mut()
+                    .unwrap()
+                    .require_manual_recovery(),
+                _ => unreachable!(),
+            }
+            reserve(&mut row, LifecycleOperation::Restore);
+            row.untrash();
+            assert_eq!(
+                row.require_sandbox_cleanup_resolved().unwrap_err().code(),
+                ApiErrorCode::SandboxCleanupRecoveryRequired,
+                "{change}"
             );
         }
     }
