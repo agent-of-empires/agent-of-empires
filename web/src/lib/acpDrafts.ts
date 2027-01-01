@@ -133,6 +133,7 @@ const refused = new Set<string>();
 
 /** Whether storage took the write. */
 export function setDraft(sessionId: string, text: string): boolean {
+  invalidateDiscard(sessionId);
   // A refused removal isn't "storage full", so only a refused write toasts.
   const ok = text.length === 0 || safeSetItem(draftKey(sessionId), text);
   const stored = text.length === 0 ? safeRemoveItem(draftKey(sessionId)) : ok;
@@ -153,11 +154,13 @@ export function setDraft(sessionId: string, text: string): boolean {
   return stored;
 }
 
-/** The draft to open with, as this tab's starting point for `saveOwnDraft`: dictated text that yielded to another
- *  tab's draft, else the stored one. */
+/** The draft to open with: dictated text that yielded to another tab's draft, a write storage refused, else the
+ *  stored one. After a refusal this tab's starting point for `saveOwnDraft` stays the text it last stored, so a later
+ *  save retries the write. */
 export function loadDraft(sessionId: string): string {
+  invalidateDiscard(sessionId);
   const text = yielded.get(sessionId) ?? getDraft(sessionId);
-  synced.set(sessionId, text);
+  if (!refused.has(sessionId)) synced.set(sessionId, text);
   return text;
 }
 
@@ -181,6 +184,7 @@ export function saveOwnDraft(sessionId: string, text: string, late = false): boo
 /** Clears the draft just sent: in storage only while storage still holds what this tab last loaded or stored, so a
  *  newer draft another tab stored stays. */
 export function clearSentDraft(sessionId: string): void {
+  invalidateDiscard(sessionId);
   yielded.delete(sessionId);
   refused.delete(sessionId);
   const own = synced.get(sessionId);
@@ -591,7 +595,8 @@ export function useHasDraftForSessions(sessionIds: readonly string[]): boolean {
   );
 }
 
-// A fresh token on every Compose write and opening, so a discard's Undo can tell it is stale.
+// A fresh token on every write and opening of a Session's draft, from either view, so a discard's Undo can tell it
+// is stale.
 const discards = new Map<string, { at: object; dismiss?: () => void }>();
 
 function invalidateDiscard(sessionId: string): void {
@@ -607,18 +612,29 @@ export function agentComposeDrafts(sessionId: string): ComposeDrafts {
     invalidateDiscard(sessionId);
     return saveOwnDraft(sessionId, text, late);
   };
+  // Text kept only in this page, refused or yielded to another tab, is not saved.
+  const stored = () => !yielded.has(sessionId);
   return {
-    read: () => ({ text: loadDraft(sessionId), stored: !refused.has(sessionId) }),
+    read: () => ({ text: loadDraft(sessionId), stored: stored() }),
     save: (text) => save(text, false),
-    saveLate: (text) => save(text, true) && !refused.has(sessionId),
+    saveLate: (text) => save(text, true) && stored(),
     clearSent: () => clearSentDraft(sessionId),
     markOpened: () => invalidateDiscard(sessionId),
     discard: (text, offerUndo) => {
-      if ((yielded.get(sessionId) ?? getDraft(sessionId)) !== text) return;
+      const pageOnly = yielded.get(sessionId) === text;
+      const wasRefused = refused.has(sessionId);
+      if (!pageOnly && getDraft(sessionId) !== text) return;
       clearSentDraft(sessionId);
       const at = discards.get(sessionId)?.at ?? {};
+      // Another tab's stored draft stays: the Undo of text kept only here puts it back only here.
+      const storedThen = getDraft(sessionId);
       const dismiss = offerUndo(() => {
-        if (discards.get(sessionId)?.at === at && !hasDraftText(sessionId)) setDraft(sessionId, text);
+        if (discards.get(sessionId)?.at !== at) return;
+        if (!pageOnly) return void (!hasDraftText(sessionId) && setDraft(sessionId, text));
+        if (getDraft(sessionId) !== storedThen || yielded.has(sessionId)) return;
+        yielded.set(sessionId, text);
+        if (wasRefused) refused.add(sessionId);
+        notify(sessionId);
       });
       discards.set(sessionId, { at, dismiss });
     },
@@ -631,6 +647,6 @@ export function agentComposeDrafts(sessionId: string): ComposeDrafts {
  *  lost. Whether storage holds both. */
 export function adoptComposeDraft(sessionId: string, text: string): boolean {
   const current = getDraft(sessionId);
-  if (!text.trim() || current === text) return true;
+  if (!text.trim() || current === text || current.endsWith(`\n\n${text}`)) return true;
   return safeSetItem(draftKey(sessionId), current ? `${current}\n\n${text}` : text);
 }

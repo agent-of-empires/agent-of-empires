@@ -1,6 +1,7 @@
 import { test, expect, observeFor } from "./helpers/mockedTest";
-import type { MockHandle } from "./helpers/terminal-mocks";
+import { mockTerminalApis, type MockHandle } from "./helpers/terminal-mocks";
 import { openLiveTerminal } from "./helpers/liveTerminal";
+import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
 import { iPhone13 } from "./helpers/viewports";
 
 const pastes = (handle: MockHandle) =>
@@ -44,21 +45,51 @@ test.describe("Live terminal mobile controls", () => {
     expect(handle.liveInput.length).toBe(typedBefore);
   });
 
-  test("Compose opens with the Structured view's draft and keeps its edits there", async ({ page }) => {
-    await page.addInitScript(() => {
-      if (!sessionStorage.getItem("seeded")) localStorage.setItem("acp:draft:pinch-test", "typed in Structured");
-      sessionStorage.setItem("seeded", "1");
+  test("words typed in the Structured view are in Compose after a switch to the terminal, and an edit there comes back", async ({
+    page,
+  }) => {
+    const handle = await mockTerminalApis(page);
+    // Registered after the terminal mocks, so the Session and its Structured view are this mock's.
+    const acp = await mockAcpSession(page, { sessionId: "pinch-test", title: "pinch-test" });
+    await page.route(/\/api\/sessions\/pinch-test\/acp\/(terminal-check|disable|enable)$/, (r) => {
+      const step = r.request().url().split("/").pop();
+      if (step === "terminal-check") {
+        return r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } });
+      }
+      const view = step === "disable" ? "terminal" : "structured";
+      acp.setSessionFields({ view, acp_capable: true, keeps_context: true });
+      return r.fulfill({ json: { session_id: "pinch-test", view } });
     });
-    await openLiveTerminal(page, { mobile: true, settings: null });
+    // A terminal Session without a Structured view, so the way back is a switch too.
+    await page.route(/\/api\/sessions\/pinch-test\/surfaces$/, (r) =>
+      r.fulfill({
+        json: {
+          runtime: "pane",
+          terminal: { keys: true, live_send: "single", attachment: "many" },
+          structured: { transcript: "none", prompt: "none", plan: "none", approvals: "none", keys: false },
+        },
+      }),
+    );
+    await openStructuredSession(page, acp);
+    const switchTo = async (item: RegExp) => {
+      await page.locator("header").getByRole("button", { name: "More options" }).tap();
+      await page.getByRole("menuitem", { name: item }).tap();
+      await page.getByTestId("switch-view-confirm").tap();
+    };
+    const composer = page.locator("[data-session-composer] textarea");
+    await composer.tap();
+    await page.keyboard.insertText("typed in Structured");
+    // Right after typing, so the save timer may not have fired: leaving the view saves the words.
+    await switchTo(/^Switch to terminal/);
+    await handle.waitForLiveReady();
+
     await page.getByRole("button", { name: "Compose" }).tap();
     const message = page.getByRole("textbox", { name: "Message" });
     await expect(message).toHaveValue("typed in Structured");
     await page.keyboard.type(", then here");
     await page.getByRole("button", { name: /^Minimize/ }).tap();
-    await expect
-      .poll(() => page.evaluate(() => localStorage.getItem("acp:draft:pinch-test")))
-      .toBe("typed in Structured, then here");
-    expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes("compose-draft")))).toEqual([]);
+    await switchTo(/^Switch to structured view/);
+    await expect(composer).toHaveValue("typed in Structured, then here");
   });
 
   test("the message box frame marks the field's focus", async ({ page }) => {

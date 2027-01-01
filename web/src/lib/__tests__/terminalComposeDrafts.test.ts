@@ -191,6 +191,13 @@ describe("an agent terminal's draft from before Compose shared the Session's dra
     ["moves into an empty Session draft", null, "compose", "compose", false],
     ["leaves a Session draft that is the same", "same", "same", "same", false],
     ["joins a different one, Structured first", "structured", "compose", "structured\n\ncompose", false],
+    [
+      "leaves a draft an earlier load already joined",
+      "structured\n\ncompose",
+      "compose",
+      "structured\n\ncompose",
+      false,
+    ],
     ["stays for the next load when storage refuses the copy", "structured", "compose", "structured", true],
   ])("%s", async (_name, structured, compose, after, refuse) => {
     if (structured !== null) window.localStorage.setItem("acp:draft:s", structured);

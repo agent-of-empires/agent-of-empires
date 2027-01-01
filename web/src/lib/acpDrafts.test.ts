@@ -153,6 +153,8 @@ describe("text drafts", () => {
   });
 
   it("keeps a write storage refuses for this page, and never reports it as saved", () => {
+    setDraft("r", "old");
+    loadDraft("r");
     const refuse = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("full", "QuotaExceededError");
     });
@@ -162,8 +164,34 @@ describe("text drafts", () => {
     expect(saveOwnDraft("r", "typed"), "so leaving the page asks first").toBe(false);
     expect(agentComposeDrafts("r").read()).toEqual({ text: "typed", stored: false });
     refuse.mockRestore();
-    expect(setDraft("r", "typed")).toBe(true);
+    expect(saveOwnDraft("r", "typed"), "after a reopen, the write is tried again").toBe(true);
     expect(agentComposeDrafts("r").read()).toEqual({ text: "typed", stored: true });
+
+    refuse.mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    setDraft("r", "more");
+    loadDraft("r");
+    clearSentDraft("r");
+    expect(getDraft("r"), "Send clears what this tab stored").toBe("");
+  });
+
+  it("reports dictation that yielded to another tab as kept only here, and a discard's Undo brings it back only here", () => {
+    const drafts = agentComposeDrafts("y");
+    setDraft("y", "old");
+    drafts.read();
+    localStorage.setItem("acp:draft:y", "theirs");
+    expect(drafts.saveLate("old words", "old"), "dictation yields").toBe(false);
+    expect(drafts.read(), "reopened").toEqual({ text: "old words", stored: false });
+    const undos: (() => void)[] = [];
+    const discard = () => drafts.discard("old words", (undo) => void undos.push(undo));
+    discard();
+    undos[0]!();
+    expect([loadDraft("y"), getDraft("y")], "Undo").toEqual(["old words", "theirs"]);
+    discard();
+    localStorage.setItem("acp:draft:y", "theirs again");
+    undos[1]!();
+    expect(loadDraft("y"), "another write since").toBe("theirs again");
   });
 
   it("keeps dictated text across what another tab does to its own draft, until it is sent", () => {

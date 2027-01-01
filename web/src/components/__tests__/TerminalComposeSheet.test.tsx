@@ -9,7 +9,7 @@ import { startRecorder, type Recorder } from "../../lib/speechRecorder";
 import type { SpeechText } from "../../lib/api";
 import { composeDraftKey, getComposeDraft, setComposeDraft, shellComposeDrafts } from "../../lib/terminalComposeDrafts";
 import type { ComposeDrafts } from "../../lib/composeDrafts";
-import { agentComposeDrafts, getDraft, loadDraft, setDraft } from "../../lib/acpDrafts";
+import { agentComposeDrafts, clearSentDraft, getDraft, loadDraft, setDraft } from "../../lib/acpDrafts";
 
 vi.mock("../../lib/speechRecorder");
 // jsdom draws nothing and complains about it.
@@ -132,6 +132,15 @@ describe("TerminalComposeSheet", () => {
     undo!();
     expect(getDraft("s1"), "Undo").toBe("typed in Structured, then Compose");
     cleanup();
+    renderSheet(agent);
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+    cleanup();
+    // The Structured view types and sends meanwhile.
+    setDraft("s1", "sent from Structured");
+    clearSentDraft("s1");
+    undo!();
+    expect(getDraft("s1"), "an Undo after a Structured write").toBe("");
+    setDraft("s1", "typed in Structured, then Compose");
 
     renderSheet(agent);
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
