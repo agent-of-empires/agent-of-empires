@@ -1290,7 +1290,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let mut lifecycle = lock_recover(&self.lifecycle);
         if lifecycle.phase(session_id) == WorkerPhase::Resuming {
             // Retain the cancelled producer until its runner and scope settle.
-            let _ = lifecycle.begin_stop(session_id, "user_stopped", false);
+            _ = lifecycle.begin_stop(session_id, "user_stopped", false);
             drop(lifecycle);
             self.worker_notify.notify_waiters();
             return Err(SupervisorError::TeardownPending(session_id.into()));
@@ -1816,7 +1816,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                     // A stop that closed the restart's carrier owns these turns' Stopped
                     // through its Publish upgrade of the Handoff debt; dropping is right.
-                    let _ = carry_to.try_extend(moved);
+                    _ = carry_to.try_extend(moved);
                 }
                 current
                     .filter(|_| cancelled && !was_cancelled)

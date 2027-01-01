@@ -2674,14 +2674,14 @@ mod tests {
 
         // The hook now emits nothing useful: the stale key does not admit the launch.
         let counter = counting_before_start_hook(home.path(), "echo FOO=bar");
-        let _ = std::fs::remove_file(&counter);
+        crate::session::test_support::remove_fixture_file_if_present(&counter);
         let mut inst = session();
         assert!(required(inst.test_launchable()), "stale cache");
         assert_eq!(hook_runs(&counter), 1, "re-resolved, not trusted");
 
         // The hook now emits a different key: that one is the launch's.
         let counter = counting_before_start_hook(home.path(), "echo ANTHROPIC_API_KEY=sk-new");
-        let _ = std::fs::remove_file(&counter);
+        crate::session::test_support::remove_fixture_file_if_present(&counter);
         let mut inst = session();
         assert!(inst.test_launchable().is_ok());
         assert_eq!(hook_runs(&counter), 1);
@@ -2692,12 +2692,12 @@ mod tests {
 
         // A resolution of one hook is not reused once the hook changed.
         let counter = counting_before_start_hook(home.path(), "echo FOO=bar");
-        let _ = std::fs::remove_file(&counter);
+        crate::session::test_support::remove_fixture_file_if_present(&counter);
         let mut inst = session();
         assert!(required(inst.test_launchable()));
         assert_eq!(hook_runs(&counter), 1);
         let counter = counting_before_start_hook(home.path(), "echo ANTHROPIC_API_KEY=sk-changed");
-        let _ = std::fs::remove_file(&counter);
+        crate::session::test_support::remove_fixture_file_if_present(&counter);
         assert!(inst.test_launchable().is_ok(), "the changed hook ran");
         assert_eq!(hook_runs(&counter), 1);
     }
@@ -2740,7 +2740,7 @@ mod tests {
             home.path(),
             "echo token=sekret-token >&2; echo \"K=$HOOK_ONLY_VALUE\"; sleep 30",
         );
-        let _ = std::fs::remove_file(&counter);
+        crate::session::test_support::remove_fixture_file_if_present(&counter);
         let started = std::time::Instant::now();
         let error = {
             let _deadline =
@@ -2756,7 +2756,7 @@ mod tests {
         // Exits unsuccessfully: only the class.
         let counter =
             counting_before_start_hook(home.path(), "echo token=sekret-token >&2; set -x; exit 3");
-        let _ = std::fs::remove_file(&counter);
+        crate::session::test_support::remove_fixture_file_if_present(&counter);
         let error = session().test_launchable().unwrap_err();
         assert_eq!(format!("{error:#}"), "the before_start hook failed");
         let logged = logs.contents();
@@ -2768,7 +2768,7 @@ mod tests {
 
         // The slot was left unresolved: a working hook resolves on the next attempt.
         let counter = counting_before_start_hook(home.path(), "echo ANTHROPIC_API_KEY=sk-hook");
-        let _ = std::fs::remove_file(&counter);
+        crate::session::test_support::remove_fixture_file_if_present(&counter);
         assert!(session().test_launchable().is_ok());
     }
 
@@ -2810,7 +2810,7 @@ mod tests {
         // The hook picks its key by the profile it is run for.
         let counter =
             counting_before_start_hook(home.path(), "echo ANTHROPIC_API_KEY=key-$AOE_PROFILE");
-        let _ = std::fs::remove_file(&counter);
+        crate::session::test_support::remove_fixture_file_if_present(&counter);
         let key = |value: &str| vec![("ANTHROPIC_API_KEY".to_string(), value.to_string())];
         let mut in_a = sandboxed_instance("claude");
         in_a.project_path = project.to_string_lossy().into_owned();
@@ -2864,7 +2864,8 @@ mod tests {
             "ANTHROPIC_API_KEY".to_string(),
             "sekret-request-key".to_string(),
         )];
-        let _ = inst.test_launchable_for(None, &request);
+        inst.test_launchable_for(None, &request)
+            .expect("admit the sandbox with its request credentials");
         let printed = format!("{inst:?} {:?}", inst.sandbox_info);
         assert!(!printed.contains("sekret-hook-key"), "{printed}");
         assert!(!printed.contains("sekret-request-key"), "{printed}");
@@ -3131,10 +3132,17 @@ mod tests {
             ),
         ];
         for ((tool, detect_as), built_for, disk, expected_removals, expected_store) in cases {
-            let _ = std::fs::remove_file(&calls_path);
-            let _ = std::fs::remove_file(&removed_path);
+            crate::session::test_support::remove_fixture_file_if_present(&calls_path);
+            crate::session::test_support::remove_fixture_file_if_present(&removed_path);
             for root in [".claude", ".codex"] {
-                let _ = std::fs::remove_dir_all(temp.path().join(root).join("sandbox-v2"));
+                let store = temp.path().join(root).join("sandbox-v2");
+                if let Err(error) = std::fs::remove_dir_all(&store) {
+                    assert_eq!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound,
+                        "reset fixture store: {error}"
+                    );
+                }
             }
             std::fs::write(&label_path, built_for).unwrap();
             let mut instance = Instance::new("tool label", project.to_str().unwrap());
@@ -3157,8 +3165,8 @@ mod tests {
             instance.sandbox_store_generation =
                 crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
             super::test_helpers::admit_sandbox_fixture(&instance);
-            let _ = std::fs::remove_file(storage.sessions_path());
-            let _ = std::fs::remove_file(&profile_config);
+            crate::session::test_support::remove_fixture_file_if_present(storage.sessions_path());
+            crate::session::test_support::remove_fixture_file_if_present(&profile_config);
             storage
                 .update(|instances, _groups| {
                     instances.clear();
@@ -3220,7 +3228,7 @@ mod tests {
                 );
             }
         }
-        let _ = std::fs::remove_file(&profile_config);
+        crate::session::test_support::remove_fixture_file_if_present(&profile_config);
 
         // The label written at create is the identity the check compares.
         for (tool, detect_as) in [("codex", ""), ("alias-b", "codex")] {
@@ -3311,9 +3319,9 @@ mod tests {
                 if present { "stopped" } else { "create" },
                 dismissal.map_or("control", |(name, ..)| name)
             );
-            let _ = std::fs::remove_file(&calls_path);
+            crate::session::test_support::remove_fixture_file_if_present(&calls_path);
             if present {
-                let _ = std::fs::remove_file(&absent_path);
+                crate::session::test_support::remove_fixture_file_if_present(&absent_path);
             } else {
                 std::fs::write(&absent_path, "").unwrap();
             }
