@@ -77,7 +77,7 @@ import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
 import { unansweredPromptId } from "./signInSteps";
-import { TranscriptActiveContext } from "./transcriptActive";
+import { TranscriptSelectedContext } from "./transcriptSelected";
 import { useTranscriptScroll } from "./useTranscriptScroll";
 import { WorkingSpinner } from "./WorkingSpinner";
 import type { ShellMode } from "../PairedTerminal";
@@ -218,7 +218,7 @@ export function StructuredView(props: Props) {
                     readOnly: !!props.serverReadOnly || !!props.trashedAt || !!props.archivedAt,
                   }}
                 >
-                  <TranscriptActiveContext.Provider value={inView}>
+                  <TranscriptSelectedContext.Provider value={props.selected ?? true}>
                     <AcpChrome
                       view={props}
                       ctx={ctx}
@@ -227,7 +227,7 @@ export function StructuredView(props: Props) {
                       toolDensity={toolDensity}
                       onToggleToolDensity={toggleToolDensity}
                     />
-                  </TranscriptActiveContext.Provider>
+                  </TranscriptSelectedContext.Provider>
                 </BackgroundAgentsContext.Provider>
               )}
             </AcpRuntime>

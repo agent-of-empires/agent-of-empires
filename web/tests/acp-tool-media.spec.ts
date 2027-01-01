@@ -12,14 +12,14 @@ const PNG = Buffer.from(
 );
 const servePng = (route: Route) => route.fulfill({ contentType: "image/png", body: PNG });
 
-const imageCall = (size: [number, number]) => [
+const imageCall = (size: [number, number], mimeType = "image/png") => [
   toolCallStarted({ id: "shot", name: "Screenshot", kind: "other", args_preview: "{}" }),
   {
     ToolCallCompleted: {
       tool_call_id: "shot",
       is_error: false,
       content: "",
-      output: [{ kind: "image", mime_type: "image/png", stored: { seq: 2, index: 0, hash: "0", size } }],
+      output: [{ kind: "image", mime_type: mimeType, stored: { seq: 2, index: 0, hash: "0", size } }],
     },
   },
 ];
@@ -53,6 +53,7 @@ test("a kept view hidden behind another Session stops loading media until it is 
   const abandoned = page.waitForEvent("requestfailed", (request) => request === held[0]!.route.request());
   await clickSidebarSession(page, "media-second");
   await abandoned;
+  await expect(page.locator('[aria-hidden="true"]').getByText("image (image/png)")).toBeAttached();
   await expect.poll(sessionsAsked).toEqual([mock.sessionId, other]);
   await servePng(held[1]!.route);
   await expect(shownImage).toBeVisible();
@@ -65,10 +66,12 @@ test("a kept view hidden behind another Session stops loading media until it is 
 });
 
 test("a short image above the reader fails, retries and loads without moving the text", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  const mimeType = `image/png; comment=${"long words ".repeat(20)}`;
   const paragraphs = Array.from({ length: 40 }, (_, i) => `Paragraph ${i}.`).join("\n\n");
   const mock = await mockAcpSession(page, {
     title: "media-short",
-    initialEvents: [...imageCall([300, 8]), agentMessageChunk(paragraphs), stopped()],
+    initialEvents: [...imageCall([300, 8], mimeType), agentMessageChunk(paragraphs), stopped()],
   });
   const held = await holdMedia(page);
   await openStructuredSession(page, mock);
@@ -76,12 +79,12 @@ test("a short image above the reader fails, retries and loads without moving the
   const viewport = page.getByTestId("acp-viewport");
   const reading = viewport.getByText("Paragraph 20.", { exact: true });
   await expect(reading).toBeVisible();
+  await expect.poll(() => held.length).toBe(1);
   await viewport.hover();
-  await expect(async () => {
-    await page.mouse.wheel(0, -100);
-    expect(held).toHaveLength(1);
-  }).toPass();
-  const label = viewport.getByText("image (image/png)");
+  await page.mouse.wheel(0, -100);
+  const fromEnd = () => viewport.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+  await expect.poll(fromEnd).toBeGreaterThanOrEqual(99);
+  const label = viewport.getByText(/^image \(image\/png/);
   await expect(label).not.toBeInViewport();
   const top = async () => (await reading.boundingBox())!.y;
   const before = await top();
@@ -96,7 +99,7 @@ test("a short image above the reader fails, retries and loads without moving the
   expect(await top()).toBe(before);
 
   await servePng(held[1]!.route);
-  const image = viewport.getByAltText("tool output image (image/png)");
+  const image = viewport.getByAltText(/^tool output image/);
   await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth)).toBe(1);
   await expect(image).not.toBeInViewport();
   expect(await top()).toBe(before);
