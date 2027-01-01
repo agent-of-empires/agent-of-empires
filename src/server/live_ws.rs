@@ -330,7 +330,9 @@ impl InputWake {
     /// input the pane accepted is not lost when the tab closes.
     async fn stop(self) {
         drop(self.requests);
-        let _ = self.worker.await;
+        if let Err(error) = self.worker.await {
+            tracing::error!(target: "task.panic", %error, "live input wake task failed");
+        }
     }
 }
 
@@ -686,7 +688,7 @@ async fn send_size_owner(
     };
     *sent = Some(holder_kind(is_owner, holder.as_deref(), own_id));
     let json = size_owner_json(is_owner, holder.as_deref(), own_id);
-    let _ = tx.send(Message::Text(json.into())).await;
+    _ = tx.send(Message::Text(json.into())).await;
 }
 
 /// Tells a non-owner when the kind of window holding the lock changes, such as the TUI
@@ -703,7 +705,7 @@ async fn refresh_size_holder(
     }
     let holder = read_size_holder(tmux_name).await;
     if let Some(json) = holder_update(&mut sent, holder.as_deref(), own_id) {
-        let _ = tx.send(Message::Text(json.into())).await;
+        _ = tx.send(Message::Text(json.into())).await;
     }
 }
 
@@ -863,7 +865,7 @@ pub async fn live_terminal_ws(
                 let kind = LiveKind::Agent {
                     stopped: instance.status == crate::session::Status::Stopped,
                 };
-                let _ = work
+                _ = work
                     .run(
                         "server.live_terminal",
                         handle_live_ws(
@@ -1099,7 +1101,7 @@ fn stream_shell(
     let work = state.runtime.work.clone();
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| async move {
-            let _ = work
+            _ = work
                 .run(
                     "server.live_shell",
                     handle_live_ws(socket, tmux_name, input, stop, LiveTransport::Snapshot, 0),
@@ -1302,7 +1304,7 @@ async fn close_unbound_input(
     out: &tokio::sync::mpsc::Sender<Message>,
     stopped: &tokio_util::sync::CancellationToken,
 ) {
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+    _ = tokio::time::timeout(Duration::from_secs(1), async {
         let frame = axum::extract::ws::CloseFrame {
             code: CLOSE_CODE_TRY_AGAIN_LATER,
             reason: "input_unavailable".into(),
@@ -1537,7 +1539,7 @@ async fn handle_live_ws_inner(
                     code: CLOSE_CODE_PTY_DEAD,
                     reason: "pty_dead".into(),
                 };
-                let _ = capture_tx.send(Message::Close(Some(frame))).await;
+                _ = capture_tx.send(Message::Close(Some(frame))).await;
                 return;
             }
             close_unbound_input(&capture_tx, &capture_cancelled).await;
@@ -1701,11 +1703,14 @@ async fn handle_live_ws_inner(
                 let who = capture_owner.clone();
                 let is_owner = capture_settings.is_owner.load(Ordering::Relaxed);
                 let ch = live_grid.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                if let Err(error) = tokio::task::spawn_blocking(move || {
                     let deadline = crate::tmux::TmuxCommandDeadline::new();
                     retry_pending_resync(&name, &who, is_owner, ch.as_deref(), &deadline);
                 })
-                .await;
+                .await
+                {
+                    tracing::error!(target: "task.panic", %error, "live grid resync task failed");
+                }
                 // Throttle from the end of the attempt.
                 last_grid_resync = Instant::now();
             }
@@ -1715,10 +1720,13 @@ async fn handle_live_ws_inner(
             if capture_osc52.as_ref().is_some_and(|ch| !ch.is_alive()) {
                 output_rx = None;
                 if let Some(dead) = capture_osc52.take() {
-                    let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(error) = tokio::task::spawn_blocking(move || {
                         dead.shutdown_with_deadline(&crate::tmux::TmuxCommandDeadline::new());
                     })
-                    .await;
+                    .await
+                    {
+                        tracing::error!(target: "task.panic", %error, "clipboard observer shutdown task failed");
+                    }
                 }
             }
             // A leftover pipe refuses the guarded arm until the pane next writes.
@@ -2389,7 +2397,7 @@ async fn handle_live_ws_inner(
                         if capture_cancelled.is_cancelled() {
                             break;
                         }
-                        let _ = capture_tx
+                        _ = capture_tx
                             .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                                 code: CLOSE_CODE_PTY_DEAD,
                                 reason: "pty_dead".into(),
@@ -2440,7 +2448,7 @@ async fn handle_live_ws_inner(
             let _receipt = capture_fence.lock().await;
             if !capture_cancelled.is_cancelled() {
                 warn!(target: "terminal.ws", tmux = %capture_tmux, code, reason, "live capture lost; closing");
-                let _ = capture_tx
+                _ = capture_tx
                     .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                         code,
                         reason: reason.into(),
@@ -2503,7 +2511,7 @@ async fn handle_live_ws_inner(
                 },
                 reason: "connection closed".into(),
             };
-            let _ = tokio::time::timeout(
+            _ = tokio::time::timeout(
                 Duration::from_millis(200),
                 ws_sender.send(Message::Close(Some(frame))),
             )
@@ -2527,7 +2535,7 @@ async fn handle_live_ws_inner(
             }
             sizing.invalidate_captures(&name);
             if let Some(requests) = requests.take() {
-                let _ = requests.try_send(());
+                _ = requests.try_send(());
             }
             #[cfg(test)]
             if let Some(hook) = &hook {
@@ -2543,7 +2551,7 @@ async fn handle_live_ws_inner(
             _ = capture_stop.cancelled() => {
                 if close_sent.load(Ordering::Acquire) {
                     // Drain racing input until the peer acknowledges the close.
-                    let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                    _ = tokio::time::timeout(Duration::from_millis(200), async {
                         while let Some(Ok(message)) = ws_receiver.next().await {
                             if matches!(message, Message::Close(_)) {
                                 break;
@@ -2564,7 +2572,9 @@ async fn handle_live_ws_inner(
                         }
                         if !input_allowed(read_only, settings.is_owner.load(Ordering::Relaxed)) {
                             let json = live_json(&LiveServerMessage::InputUnconfirmed);
-                            let _ = out_tx.send(Message::Text(json.into())).await;
+                            if out_tx.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
                             continue;
                         }
                         let name = tmux_name.clone();
@@ -2581,7 +2591,9 @@ async fn handle_live_ws_inner(
                         if !matches!(sent, Ok(Ok(()))) {
                             warn!(target: "terminal.ws", tmux = %tmux_name, "bound input not confirmed");
                             let json = live_json(&LiveServerMessage::InputUnconfirmed);
-                            let _ = out_tx.send(Message::Text(json.into())).await;
+                            if out_tx.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
                         }
                         // A write refusal alone does not establish that the pane disappeared.
                         nudge.notify_one();
@@ -2741,7 +2753,7 @@ async fn handle_live_ws_inner(
                             LiveClientMessage::Paste { text, submit } => {
                                 let report_unconfirmed = async || {
                                     let json = live_json(&LiveServerMessage::InputUnconfirmed);
-                                    let _ = out_tx.send(Message::Text(json.into())).await;
+                                    _ = out_tx.send(Message::Text(json.into())).await;
                                 };
                                 let text = paste_payload(text, submit);
                                 if text.is_empty() {
@@ -2792,9 +2804,13 @@ async fn handle_live_ws_inner(
     }
 
     capture_stop.cancel();
-    let _ = capture_task.await;
+    if let Err(error) = capture_task.await {
+        tracing::error!(target: "task.panic", %error, tmux = %tmux_name, "live capture task failed");
+    }
     drop(out_tx);
-    let _ = send_task.await;
+    if let Err(error) = send_task.await {
+        tracing::error!(target: "task.panic", %error, tmux = %tmux_name, "live send task failed");
+    }
     if let Some(wake) = wake {
         wake.stop().await;
     }
@@ -2804,10 +2820,13 @@ async fn handle_live_ws_inner(
     {
         let name = tmux_name.clone();
         let who = owner_id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        if let Err(error) = tokio::task::spawn_blocking(move || {
             sizing.release(&crate::tmux::Session::from_name(&name), &who);
         })
-        .await;
+        .await
+        {
+            tracing::error!(target: "task.panic", %error, "live size lease release task failed");
+        }
     }
     debug!(target: "terminal.ws", tmux = %tmux_name, kind = "live", "live ws closed");
 }
@@ -4074,7 +4093,7 @@ mod tests {
                                 },
                             )
                             .await;
-                            let _ = closed_tx.send(());
+                            _ = closed_tx.send(());
                         })
                     }
                 }),
@@ -4274,7 +4293,7 @@ mod tests {
                             },
                         )
                         .await;
-                        let _ = closed_tx.send(());
+                        _ = closed_tx.send(());
                     })
                 }
             }),
@@ -4464,11 +4483,11 @@ mod tests {
         let checked = std::panic::AssertUnwindSafe(body(&mut first, &mut second))
             .catch_unwind()
             .await;
-        let _ = tokio::time::timeout(timeout, first.close(None)).await;
-        let _ = tokio::time::timeout(timeout, second.close(None)).await;
+        _ = tokio::time::timeout(timeout, first.close(None)).await;
+        _ = tokio::time::timeout(timeout, second.close(None)).await;
         for mut server in servers {
             server.shutdown.cancel();
-            let _ = tokio::time::timeout(timeout, server.closed_rx.recv()).await;
+            _ = tokio::time::timeout(timeout, server.closed_rx.recv()).await;
             server.server.await.expect("HTTP server exits");
         }
         if let Err(panic) = checked {
@@ -5100,7 +5119,7 @@ mod tests {
                     let before = admitted();
                     *planted.lock().unwrap() = Some((Box::new(admitted), before));
                 } else if let Some((admitted, before)) = planted.lock().unwrap().take() {
-                    let _ = seen_tx.send((before, admitted()));
+                    _ = seen_tx.send((before, admitted()));
                 }
             })),
             LiveKind::Shell,

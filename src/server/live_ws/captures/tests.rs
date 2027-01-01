@@ -32,7 +32,7 @@ fn held(
     let (entered, entry) = tokio::sync::oneshot::channel();
     let (release, released) = std::sync::mpsc::channel();
     (entry, release, move || {
-        let _ = entered.send(());
+        _ = entered.send(());
         released.recv_timeout(Duration::from_secs(10)).unwrap();
         work()
     })
@@ -557,7 +557,7 @@ async fn canceled_initializer_releases_waiter_and_canceled_last_caller_leaves_no
     let (entry, release, work) = held(|| frame("detached"));
     let mut first = Box::pin(registry.run(None, Some(key()), move || {
         let result = work();
-        let _ = done.send(());
+        _ = done.send(());
         result
     }));
     assert!(matches!(futures_util::poll!(&mut first), Poll::Pending));

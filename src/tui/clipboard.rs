@@ -121,8 +121,8 @@ fn run_subprocess(cmd: &'static str, args: &[&str], text: &str) -> Result<&'stat
         Ok(Some(status)) => Err(format!("{cmd} exit {status}")),
         Ok(None) => Err(format!("{cmd} timed out after {:?}", SUBPROCESS_WAIT)),
         Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            _ = child.kill();
+            _ = child.wait();
             Err(format!("{cmd} wait: {error}"))
         }
     }
@@ -170,7 +170,7 @@ mod tests {
         struct ReleaseGate(std::fs::File);
         impl Drop for ReleaseGate {
             fn drop(&mut self) {
-                let _ = self.0.write_all(b"release\n");
+                _ = self.0.write_all(b"release\n");
             }
         }
 
@@ -231,8 +231,10 @@ mod tests {
                 reaped_before_release,
                 Ok(nix::sys::wait::WaitStatus::StillAlive)
             ) {
-                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
-                let _ = nix::sys::wait::waitpid(pid, None);
+                // Cleanup after the test has already caught a live helper. The worker may
+                // reap it before either call below.
+                _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+                _ = nix::sys::wait::waitpid(pid, None);
             }
             drop(release);
             worker.join().unwrap();

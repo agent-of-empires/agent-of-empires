@@ -131,7 +131,8 @@ async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> R
     let mut response = String::new();
     let input = io::stdin().read_line(&mut response);
     if input.is_err() || !matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        let _ = client
+        // Best effort: cancelling here never authorizes the plan, even if it cannot be discarded.
+        _ = client
             .apply_orphan_session_plan(
                 &OrphanSessionApplyBody {
                     plan_id,

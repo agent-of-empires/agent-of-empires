@@ -469,7 +469,7 @@ pub(super) fn decrement_reported_count(counter: &std::sync::atomic::AtomicU32, r
         return;
     }
     use std::sync::atomic::Ordering;
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+    _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         Some(current.saturating_sub(reported))
     });
 }
