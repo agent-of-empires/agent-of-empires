@@ -206,15 +206,53 @@ async fn close(client: &HttpClient, args: IdArgs) -> Result<()> {
     // DELETE is idempotent and reports whether an already-approved code was
     // left usable. A code that has already ended (or was removed before its
     // reply arrived) is already closed, so treat DeviceCodeEnded as success.
-    let value = match call_coded(client, Method::DELETE, &format!("{CODES}/{id}")).await {
+    let mut value = match call_coded(client, Method::DELETE, &format!("{CODES}/{id}")).await {
         Ok(value) => value,
         Err(error) if is_ended(&error) => serde_json::json!({ "ok": true, "state": "ended" }),
         Err(error) => return Err(coded_error(error)),
     };
-    let ok = value.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
-    let state = value.get("state").and_then(serde_json::Value::as_str);
-    let closed = ok && state == Some("closed");
-    let already_ended = ok && state == Some("ended");
+    let mut ok = value.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+    let mut state = value
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if ok && state.is_none() {
+        // An older Daemon sends a bare acknowledgement for both a removed code
+        // and one it left usable. Ask status before reporting either outcome.
+        match call_coded(client, Method::GET, &format!("{CODES}/{id}")).await {
+            Ok(status_value) => {
+                let status: DeviceCodeStatus = serde_json::from_value(status_value)
+                    .context("The Daemon answered with an unexpected status")?;
+                match status {
+                    DeviceCodeStatus::Allowed => {
+                        ok = false;
+                        state = Some("allowed".to_string());
+                    }
+                    DeviceCodeStatus::SignedIn => {
+                        ok = false;
+                        state = Some("signed_in".to_string());
+                    }
+                    DeviceCodeStatus::TooManyGuesses => {
+                        state = Some("ended".to_string());
+                    }
+                    DeviceCodeStatus::Open { .. } | DeviceCodeStatus::Claimed { .. } => {
+                        bail!(
+                            "The Daemon did not confirm that the code closed. It may still be usable. Check it with `aoe pair status {}`.",
+                            args.id
+                        );
+                    }
+                }
+                value = serde_json::json!({ "ok": ok, "state": state });
+            }
+            Err(error) if is_ended(&error) => {
+                value = serde_json::json!({ "ok": true, "state": "ended" });
+                state = Some("ended".to_string());
+            }
+            Err(error) => return Err(coded_error(error)),
+        }
+    }
+    let closed = ok && state.as_deref() == Some("closed");
+    let already_ended = ok && state.as_deref() == Some("ended");
 
     if ok && !closed && !already_ended {
         bail!(
