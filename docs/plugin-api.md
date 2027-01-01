@@ -1156,17 +1156,19 @@ Each call replaces the provider's whole list. It fails with invalid-params, and 
 
 ### Suggestions API
 
+The snapshot, source switch and repair routes return 409 `profile_mismatch` when `expected_profile` does not match the profile used for the operation. Clients can omit it to use the Daemon's current profile.
+
 Suggestions are stored per profile. The routes below list and act on them; only `POST /api/suggestions/start` and `start-batch` create sessions. Mutations return 403 `read_only` in read-only mode and are refused in CityHall mode; the `GET` routes below stay readable in both, and so does `POST /api/suggestions/prepare`, which mutates nothing (CityHall's "Start with changes" needs it, and `POST /api/sessions` is allowed there). `start` is refused. Item bodies name an item by `{ "provider_id", "id" }`, since an `id` is only unique within a provider.
 
 | Route | Body | Result |
 |---|---|---|
-| `GET /api/suggestions` | none | `{ profile?, providers: [{ id, name, enabled, status, error?, updated_at?, refreshing, sources: [{ criterion, label, description, variables, enabled, preset, customized }], checks: [{ id, label, status, detail, fix }] }], items, prefs: { homepage, sidebar, refresh_minutes, show_source_ref, provider_order }, setup_offered }`; `setup_offered` says whether the host may offer suggested-session setup |
+| `GET /api/suggestions` | none; optional `expected_profile` query | `{ profile?, providers: [{ id, name, enabled, status, error?, updated_at?, refreshing, sources: [{ criterion, label, description, variables, enabled, preset, customized }], checks: [{ id, label, status, detail, fix }] }], items, prefs: { homepage, sidebar, refresh_minutes, show_source_ref, provider_order }, setup_offered }`; `profile` is the storage profile read, and `setup_offered` says whether the host may offer suggested-session setup |
 | `POST /api/suggestions/refresh` | none | `{ ok, notified }` |
 | `POST /api/suggestions/checks/run` | none | `{ ok, notified }` |
 | `POST /api/suggestions/push` | `{ title, prompt, reason?, project?, id?, pushed_by? }` | `{ ok, id }`; adds or replaces a built-in `builtin.agent` item. Used by `aoe suggest` and the `suggest_session` MCP tool |
 | `POST /api/suggestions/dismiss` | `{ provider_id, id, scope?: "item" \| "trigger", trigger? }` | `{ ok }`; an omitted `scope` is `"item"`. When `scope` is `"trigger"` and `trigger` is sent, a value that no longer matches the stored occurrence fails with 409 `stale_suggestion` and stores nothing |
 | `POST /api/suggestions/undismiss` | `{ provider_id, id }` | `{ ok }` |
-| `PATCH /api/suggestions/sources` | `{ provider_id, criterion, enabled }` | `{ provider_id, criterion, enabled }` |
+| `PATCH /api/suggestions/sources` | `{ provider_id, criterion, enabled, expected_profile? }` | `{ provider_id, criterion, enabled }` |
 | `PATCH /api/suggestions/prefs` | any of `{ homepage, sidebar, refresh_minutes, show_source_ref, provider_order, provider_move, provider_enabled }` | `{ ok }`; `provider_order` replaces the whole order, `provider_move: { id, neighbor, after }` moves one provider just before or after another in the order stored now (send one of the two) |
 | `GET /api/suggestions/presets` | none | `{ presets: [{ provider_id, criterion, customized, preset, defaults }] }`, one per declared source |
 | `PUT /api/suggestions/presets` | `{ provider_id, criterion, preset }` | `{ provider_id, criterion, customized: true, preset, defaults }` |
@@ -1174,7 +1176,7 @@ Suggestions are stored per profile. The routes below list and act on them; only 
 | `PUT /api/suggestions/auto-start` | `{ provider_id, criterion, enabled, cap?, in_flight? }` | `{ provider_id, criterion, auto_start: { cap, in_flight } \| null }`; `cap` (per refresh) and `in_flight` (Sessions this kind auto started, running at once in one Project) are each 1 to 10, default 3; `builtin.agent` is refused with 400 |
 | `POST /api/suggestions/start` | `{ provider_id, id, project?: { path }, approve_hooks?, review_fingerprint? }` | 201 `{ session_id, title }` |
 | `POST /api/suggestions/start-batch` | `{ items: [{ provider_id, id }] }` (1 to 25) | 200 `{ results: [{ provider_id, id, status, body }] }`; each `status` and `body` is what `start` answers for that item |
-| `POST /api/suggestions/fix` | `{ provider_id }` | `{ ok, notified }` |
+| `POST /api/suggestions/fix` | `{ provider_id, expected_profile? }` | `{ ok, notified }` |
 | `POST /api/suggestions/prepare` | `{ provider_id, id }` | `{ title, initial_prompt, customized, source_ref, project, extra_projects, tool, view, yolo, sandbox, worktree }`; `view` is `structured` or `terminal` |
 | `GET /api/suggestions/mappings` | none | `{ mappings: [{ provider_id, mapping_key, projects }] }` |
 | `PUT /api/suggestions/mappings` | `{ provider_id, mapping_key, projects }` | `{ provider_id, mapping_key, projects }` |

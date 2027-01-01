@@ -350,7 +350,7 @@ fn text(e: impl std::fmt::Display) -> String {
 
 #[cfg(not(test))]
 async fn load(client: &DaemonClient, daemon: &str) -> Result<Snapshot, String> {
-    let mut snapshot = client.suggestions().await.map_err(text)?;
+    let mut snapshot = client.suggestions(None).await.map_err(text)?;
     snapshot.daemon = Some(daemon.to_owned());
     snapshot.pre_trust = client.settings().await.ok().and_then(|settings| {
         settings

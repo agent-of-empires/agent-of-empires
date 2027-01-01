@@ -72,6 +72,9 @@ fn kind_key(provider: &str, criterion: &str) -> String {
     json!(["kind", provider, criterion]).to_string()
 }
 
+const OTHER_PROFILE: &str =
+    "The Daemon serves another Profile's suggestions. Pick that Profile with { and }.";
+
 fn refusal_message(code: Option<ApiErrorCode>) -> &'static str {
     match code {
         Some(ApiErrorCode::ProfileMismatch) => {
@@ -141,10 +144,7 @@ async fn execute_at(
             .as_deref()
             .is_some_and(|served| served != request.profile)
         {
-            return Err(
-                "The Daemon serves another Profile's suggestions. Pick that Profile with { and }."
-                    .into(),
-            );
+            return Err(OTHER_PROFILE.into());
         }
         snapshot.daemon = Some(daemon.into());
         Ok(snapshot)
@@ -185,7 +185,13 @@ impl Item {
 #[cfg(not(test))]
 fn read_failed(error: DaemonClientError) -> String {
     tracing::warn!(target: "tui.settings", error = %error, "suggestion settings read failed");
-    "Could not load suggestion settings. Press r to try again.".into()
+    match error {
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::ProfileMismatch),
+            ..
+        } => OTHER_PROFILE.into(),
+        _ => "Could not load suggestion settings. Press r to try again.".into(),
+    }
 }
 
 #[cfg(not(test))]
@@ -220,7 +226,12 @@ async fn execute(request: &Request) -> Response {
                 None => Ok(false),
             }
         },
-        async { client.suggestions().await.map_err(read_failed) },
+        async {
+            client
+                .suggestions(Some(&request.profile))
+                .await
+                .map_err(read_failed)
+        },
     )
     .await
 }

@@ -365,10 +365,18 @@ impl DaemonClient {
         Ok(answer["notified"].as_u64().is_some_and(|n| n > 0))
     }
 
-    /// `GET /api/suggestions`.
-    pub async fn suggestions(&self) -> Result<Snapshot, DaemonClientError> {
+    /// `GET /api/suggestions`, optionally guarded by the selected Profile.
+    pub async fn suggestions(
+        &self,
+        expected_profile: Option<&str>,
+    ) -> Result<Snapshot, DaemonClientError> {
         let url = self.suggestions_url("suggestions")?;
-        self.request_json(self.http.get(url)).await
+        let request = self.http.get(url);
+        let request = match expected_profile {
+            Some(profile) => request.query(&[("expected_profile", profile)]),
+            None => request,
+        };
+        self.request_json(request).await
     }
 
     /// `POST /api/suggestions/refresh`. Asks every provider to discover again;

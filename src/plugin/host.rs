@@ -193,6 +193,14 @@ fn session_status_changed_params(
     params
 }
 
+/// Result of looking up and dispatching a provider's recorded repair.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SuggestionFixOutcome {
+    ProfileMismatch(String),
+    NoFix,
+    Notified(bool),
+}
+
 /// The plugin worker host, owned by the daemon for its lifetime.
 pub struct PluginHost {
     /// Tells this host's workers from those of another Daemon start.
@@ -305,7 +313,18 @@ impl PluginHost {
     /// publish again, passing the user's `refresh_minutes` hint. Returns how
     /// many workers were notified.
     pub async fn refresh_suggestions(&self, provider_id: Option<&str>) -> usize {
-        self.refresh_providers(provider_id, Self::provider_ids())
+        self.refresh_providers(provider_id, Self::provider_ids(), None)
+            .await
+    }
+
+    /// Refresh only if `profile` is the host's suggestions profile at both
+    /// preference lookup and worker enqueue.
+    pub async fn refresh_suggestions_for_profile(
+        &self,
+        provider_id: Option<&str>,
+        profile: &str,
+    ) -> usize {
+        self.refresh_providers(provider_id, Self::provider_ids(), Some(profile))
             .await
     }
 
@@ -316,41 +335,114 @@ impl PluginHost {
             .collect()
     }
 
-    async fn refresh_providers(&self, provider_id: Option<&str>, ids: Vec<String>) -> usize {
-        let minutes = self
-            .with_suggestions_db_blocking(crate::plugin::suggestions::refresh_minutes)
+    async fn refresh_providers(
+        &self,
+        provider_id: Option<&str>,
+        ids: Vec<String>,
+        expected_profile: Option<&str>,
+    ) -> usize {
+        use crate::plugin::suggestions::{enabled_providers, refresh_minutes};
+
+        let expected_profile = expected_profile.map(str::to_owned);
+        let prefs = self
+            .with_suggestions_db_blocking(move |conn, profile| {
+                if expected_profile
+                    .as_deref()
+                    .is_some_and(|key| key != profile)
+                {
+                    return Ok(None);
+                }
+                let enabled = enabled_providers(conn, profile)?;
+                Ok::<_, rusqlite::Error>(Some((
+                    profile.to_owned(),
+                    enabled,
+                    refresh_minutes(conn, profile),
+                )))
+            })
             .await
-            .and_then(|minutes| Ok(minutes?))
-            .unwrap_or_else(|error| {
-                tracing::warn!(target: "plugin.host", error = %error, "suggestions: refresh_minutes unreadable");
-                crate::plugin::suggestions::DEFAULT_REFRESH_MINUTES
-            });
-        self.notify_providers(
-            aoe_plugin_api::suggestions::SUGGESTIONS_REFRESH,
-            serde_json::json!({ "refresh_minutes": minutes }),
-            provider_id,
-            ids,
-        )
-        .await
+            .and_then(|prefs| Ok(prefs?));
+        let (profile, enabled, minutes) = match prefs {
+            Ok(Some(prefs)) => prefs,
+            Ok(None) => return 0,
+            Err(error) => {
+                tracing::warn!(target: "plugin.host", error = %error, "suggestions: provider switches unreadable, skipping refresh");
+                return 0;
+            }
+        };
+        let minutes = minutes.unwrap_or_else(|error| {
+            tracing::warn!(target: "plugin.host", error = %error, "suggestions: refresh_minutes unreadable");
+            crate::plugin::suggestions::DEFAULT_REFRESH_MINUTES
+        });
+        let method = aoe_plugin_api::suggestions::SUGGESTIONS_REFRESH;
+        let params = serde_json::json!({ "refresh_minutes": minutes });
+        let mut sent = 0;
+        for id in ids {
+            if provider_id.is_some_and(|only| only != id) || !enabled.contains(&id) {
+                continue;
+            }
+            match self
+                .enqueue_notification(&id, method, params.clone(), Some(&profile), true)
+                .await
+            {
+                Ok(notified) => sent += usize::from(notified),
+                Err(_) => break,
+            }
+        }
+        sent
     }
 
-    /// Send the fix method the provider stored with its current error to that
-    /// worker. `None` when the provider has no fix; otherwise whether a live
-    /// worker was notified.
-    pub async fn run_suggestion_fix(&self, provider_id: &str) -> anyhow::Result<Option<bool>> {
+    /// Send the fix stored with the provider's current error, but only under
+    /// the profile key used for the lookup. `None` accepts the lookup's key.
+    pub async fn run_suggestion_fix(
+        &self,
+        provider_id: &str,
+        expected_profile: Option<&str>,
+    ) -> anyhow::Result<SuggestionFixOutcome> {
         let provider = provider_id.to_string();
-        let method = self
+        let expected_profile = expected_profile.map(str::to_owned);
+        let lookup = self
             .with_suggestions_db_blocking(move |conn, profile| {
-                crate::plugin::suggestions::fix_method(conn, profile, &provider)
+                if expected_profile
+                    .as_deref()
+                    .is_some_and(|key| key != profile)
+                {
+                    return Err(profile.to_owned());
+                }
+                Ok((
+                    profile.to_owned(),
+                    crate::plugin::suggestions::fix_method(conn, profile, &provider),
+                ))
             })
-            .await??;
-        let Some(method) = method else {
-            return Ok(None);
+            .await?;
+        let (profile, method) = match lookup {
+            Ok(lookup) => lookup,
+            Err(actual) => return Ok(SuggestionFixOutcome::ProfileMismatch(actual)),
         };
-        Ok(Some(
-            self.notify_worker(provider_id, &method, serde_json::json!({}))
-                .await,
-        ))
+        match method {
+            Ok(Some(method)) => Ok(
+                match self
+                    .enqueue_notification(
+                        provider_id,
+                        &method,
+                        serde_json::json!({}),
+                        Some(&profile),
+                        false,
+                    )
+                    .await
+                {
+                    Ok(notified) => SuggestionFixOutcome::Notified(notified),
+                    Err(actual) => SuggestionFixOutcome::ProfileMismatch(actual),
+                },
+            ),
+            outcome => {
+                let actual = self.suggestions_profile();
+                if actual != profile {
+                    return Ok(SuggestionFixOutcome::ProfileMismatch(actual));
+                }
+                outcome?;
+                Ok(SuggestionFixOutcome::NoFix)
+            }
+        }
     }
 
     /// Providers with a refresh in flight.
@@ -361,22 +453,8 @@ impl PluginHost {
     /// Ask every suggestions worker to report its setup checks again.
     /// Returns how many workers were notified.
     pub async fn run_suggestion_checks(&self) -> usize {
-        self.notify_providers(
-            aoe_plugin_api::suggestions::SUGGESTIONS_CHECKS_RUN,
-            serde_json::json!({}),
-            None,
-            Self::provider_ids(),
-        )
-        .await
-    }
-
-    async fn notify_providers(
-        &self,
-        method: &str,
-        params: Value,
-        provider_id: Option<&str>,
-        ids: Vec<String>,
-    ) -> usize {
+        let method = aoe_plugin_api::suggestions::SUGGESTIONS_CHECKS_RUN;
+        let ids = Self::provider_ids();
         // Providers are off until switched on, and an unreadable switch store
         // notifies nobody.
         let enabled = match self
@@ -394,19 +472,9 @@ impl PluginHost {
         };
         let mut sent = 0;
         for id in ids {
-            if provider_id.is_some_and(|only| only != id) || !enabled.contains(&id) {
-                continue;
+            if enabled.contains(&id) {
+                sent += usize::from(self.notify_worker(&id, method, serde_json::json!({})).await);
             }
-            let refresh = method == aoe_plugin_api::suggestions::SUGGESTIONS_REFRESH;
-            // Marked first, so a report that races the notification still clears it.
-            if refresh {
-                self.api.mark_refreshing(&id);
-            }
-            let notified = self.notify_worker(&id, method, params.clone()).await;
-            if refresh && !notified {
-                self.api.clear_refreshing(&id);
-            }
-            sent += usize::from(notified);
         }
         sent
     }
@@ -462,18 +530,47 @@ impl PluginHost {
     /// worker is the trust boundary: it acts only on methods it implements and
     /// ignores the rest (the honest-plugin model, D8).
     pub async fn notify_worker(&self, plugin_id: &str, method: &str, params: Value) -> bool {
+        self.enqueue_notification(plugin_id, method, params, None, false)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// A profile mismatch returns the actual key without touching the worker or
+    /// its refresh marker. Check after taking the async lock, at enqueue time.
+    async fn enqueue_notification(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: Value,
+        profile: Option<&str>,
+        refresh: bool,
+    ) -> Result<bool, String> {
         let line = serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params })
             .to_string()
             + "\n";
         let table = self.state.lock().await;
-        match table
+        if let Some(profile) = profile {
+            let actual = self.suggestions_profile();
+            if actual != profile {
+                return Err(actual);
+            }
+        }
+        let Some(tx) = table
             .running
             .get(plugin_id)
             .and_then(|w| w.inbound.as_ref())
-        {
-            Some(tx) => tx.send(WorkerInput::Reliable(line)).is_ok(),
-            None => false,
+        else {
+            return Ok(false);
+        };
+        // Mark before sending, so a report that races the notification clears it.
+        if refresh {
+            self.api.mark_refreshing(plugin_id);
         }
+        let notified = tx.send(WorkerInput::Reliable(line)).is_ok();
+        if refresh && !notified {
+            self.api.clear_refreshing(plugin_id);
+        }
+        Ok(notified)
     }
 
     /// Sends a JSON-RPC request to a running worker and awaits its reply. A worker that is
@@ -2091,9 +2188,55 @@ mod tests {
         assert_executor_runs_while_locked(&host, host.refresh_suggestions(None)).await;
         assert_executor_runs_while_locked(&host, host.run_suggestion_checks()).await;
         assert_executor_runs_while_locked(&host, async {
-            host.run_suggestion_fix("acme.github").await.unwrap();
+            host.run_suggestion_fix("acme.github", None).await.unwrap();
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn suggestion_fix_enqueues_only_for_the_matching_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = PluginHost::new(
+            tmp.path(),
+            "current",
+            None,
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
+        )
+        .unwrap();
+        let provider = "acme.github";
+        let method = "suggestions.fix.reconnect";
+        let mut worker = host.register_inbound_test_worker(provider).await;
+        host.with_suggestions_db(|conn, profile| {
+            conn.execute(
+                "INSERT INTO suggestion_fixes (profile, provider_id, label, method) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![profile, provider, "Reconnect", method],
+            )
+        })
+        .unwrap();
+
+        assert_eq!(
+            host.run_suggestion_fix(provider, Some("previous"))
+                .await
+                .unwrap(),
+            SuggestionFixOutcome::ProfileMismatch("current".into()),
+        );
+        assert!(worker.try_recv().is_err());
+
+        assert_eq!(
+            host.run_suggestion_fix(provider, Some("current"))
+                .await
+                .unwrap(),
+            SuggestionFixOutcome::Notified(true),
+        );
+        let line = worker
+            .try_recv()
+            .expect("worker gets its recorded fix")
+            .line();
+        let notification: Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(
+            notification,
+            json!({ "jsonrpc": "2.0", "method": method, "params": {} })
+        );
     }
 
     #[tokio::test]
@@ -2154,7 +2297,7 @@ mod tests {
         };
 
         // Providers start off: no query reaches a worker until it is switched on.
-        assert_eq!(host.refresh_providers(None, ids()).await, 0);
+        assert_eq!(host.refresh_providers(None, ids(), None).await, 0);
         assert!(worker.try_recv().is_err());
         assert!(!apply(
             json!({ "provider_enabled": { "acme.github": true } })
@@ -2165,7 +2308,7 @@ mod tests {
         assert!(worker.try_recv().is_err());
 
         assert!(apply(json!({ "refresh_minutes": 60 })));
-        assert_eq!(host.refresh_providers(None, ids()).await, 1);
+        assert_eq!(host.refresh_providers(None, ids(), None).await, 1);
         let line = worker.try_recv().expect("worker gets a refresh").line();
         let msg: Value = serde_json::from_str(line.trim_end()).unwrap();
         assert_eq!(msg["method"], json!("suggestions.refresh"));

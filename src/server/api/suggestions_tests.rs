@@ -106,6 +106,17 @@ impl Fixture {
     }
 
     async fn call(&self, method: Method, uri: &str, body: Value) -> (StatusCode, String, Value) {
+        let response = self.response(method, uri, body).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let code = body["error"].as_str().unwrap_or_default().to_string();
+        (status, code, body)
+    }
+
+    async fn response(&self, method: Method, uri: &str, body: Value) -> axum::response::Response {
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
@@ -118,14 +129,7 @@ impl Fixture {
                 uid: nix::unistd::geteuid().as_raw(),
             },
         ));
-        let response = self.app.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        let code = body["error"].as_str().unwrap_or_default().to_string();
-        (status, code, body)
+        self.app.clone().oneshot(request).await.unwrap()
     }
 }
 
@@ -496,12 +500,50 @@ async fn a_suggestion_request_for_another_profile_is_refused_untouched() {
     assert_eq!(status, StatusCode::OK);
 }
 
+fn set_suggestion_test_profile(profile: &str) {
+    crate::session::update_config(|config| config.default_profile = profile.into()).unwrap();
+}
+
+/// Occupy the only blocking thread until the router has started the request.
+async fn switch_profile_during_request(
+    f: &Fixture,
+    method: Method,
+    uri: &str,
+    body: Value,
+) -> axum::response::Response {
+    set_suggestion_test_profile("default");
+    assert_eq!(f.host.suggestions_profile(), "default");
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocker = tokio::task::spawn_blocking(move || {
+        started.send(()).unwrap();
+        let _ = blocked.recv();
+    });
+    ready.await.unwrap();
+    let mut stale = Box::pin(f.response(method, uri, body));
+    assert!(futures_util::poll!(stale.as_mut()).is_pending());
+    set_suggestion_test_profile("other");
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+    stale.await
+}
+
+async fn assert_profile_conflict(path: &str, refused: axum::response::Response) {
+    use crate::daemon::{ApiErrorCode, ERROR_CODE_HEADER};
+    let code = ApiErrorCode::ProfileMismatch;
+    assert_eq!(refused.status(), StatusCode::CONFLICT, "{path}");
+    assert_eq!(
+        refused.headers()[ERROR_CODE_HEADER],
+        code.as_str(),
+        "{path}"
+    );
+    let (_, body) = super::suggestions::response_json(refused).await.unwrap();
+    assert_eq!(body["error"], code.as_str());
+}
+
 #[test]
 #[serial_test::serial]
-fn prefs_patch_checks_the_profile_used_by_the_write() {
-    use crate::daemon::{ApiErrorCode, ERROR_CODE_HEADER};
-    use axum::{extract::State, response::IntoResponse, Json};
-
+fn settings_actions_check_the_profile_used_by_blocking_work() {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -509,17 +551,19 @@ fn prefs_patch_checks_the_profile_used_by_the_write() {
         .unwrap()
         .block_on(async {
             let f = fixture_with_profile(Vec::new(), false, false, "");
-            let set_profile = |profile: &str| {
-                crate::session::update_config(|config| config.default_profile = profile.into())
-                    .unwrap();
-            };
             let snapshot = || async {
                 let (status, _, body) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
                 assert_eq!(status, StatusCode::OK, "{body}");
                 assert_eq!(body["profile"], "other");
                 body
             };
-            set_profile("other");
+            set_suggestion_test_profile("other");
+            f.host.with_suggestions_db(|conn, profile| {
+                conn.execute(
+                    "INSERT INTO suggestion_fixes (profile, provider_id, label, method) VALUES (?1, ?2, 'Repair other', 'suggestions.fix.other')",
+                    [profile, PROVIDER],
+                ).unwrap();
+            });
             let before = snapshot().await;
             let mut order = before["prefs"]["provider_order"]
                 .as_array()
@@ -535,35 +579,42 @@ fn prefs_patch_checks_the_profile_used_by_the_write() {
                 "provider_enabled": { (PROVIDER): true },
             });
 
-            // Hold the only blocking thread until the handler has queued the write.
-            set_profile("default");
-            assert_eq!(f.host.suggestions_profile(), "default");
-            let (started, ready) = tokio::sync::oneshot::channel();
-            let (release, blocked) = std::sync::mpsc::channel::<()>();
-            let blocker = tokio::task::spawn_blocking(move || {
-                started.send(()).unwrap();
-                blocked.recv().unwrap();
+            let mut source = json!({
+                "expected_profile": "default", "provider_id": PROVIDER,
+                "criterion": "assigned", "enabled": false,
             });
-            ready.await.unwrap();
-            let mut stale = Box::pin(super::suggestions::patch_suggestion_prefs(
-                State(f.state.clone()),
-                Ok(Json(serde_json::from_value(patch.clone()).unwrap())),
-            ));
-            assert!(futures_util::poll!(stale.as_mut()).is_pending());
-            set_profile("other");
-            release.send(()).unwrap();
-            blocker.await.unwrap();
-
-            let refused = stale.await.into_response();
-            let code = ApiErrorCode::ProfileMismatch;
-            assert_eq!(refused.status(), StatusCode::CONFLICT);
-            assert_eq!(refused.headers()[ERROR_CODE_HEADER], code.as_str());
-            let (_, body) = super::suggestions::response_json(refused).await.unwrap();
-            assert_eq!(body["error"], code.as_str());
+            let mut repair = json!({ "expected_profile": "default", "provider_id": PROVIDER });
+            for (method, path, body) in [
+                (Method::PATCH, "/api/suggestions/prefs", patch.clone()),
+                (Method::GET, "/api/suggestions?expected_profile=default", Value::Null),
+                (Method::PATCH, "/api/suggestions/sources", source.clone()),
+                (Method::POST, "/api/suggestions/fix", repair.clone()),
+            ] {
+                assert_profile_conflict(path, switch_profile_during_request(&f, method, path, body).await).await;
+            }
+            // Legacy reads still work and report the Profile that provided the data.
+            let (status, raced) = super::suggestions::response_json(
+                switch_profile_during_request(&f, Method::GET, "/api/suggestions", Value::Null).await,
+            ).await.unwrap();
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(raced["profile"], "other");
+            assert_eq!(raced["providers"], before["providers"]);
             let after = snapshot().await;
             assert_eq!(after["prefs"], before["prefs"]);
             assert_eq!(after["providers"], before["providers"]);
 
+            for (method, path, body) in [
+                (Method::GET, "/api/suggestions?expected_profile=other", Value::Null),
+                (Method::PATCH, "/api/suggestions/sources", {
+                    source["expected_profile"] = json!("other"); source
+                }),
+                (Method::POST, "/api/suggestions/fix", {
+                    repair["expected_profile"] = json!("other"); repair
+                }),
+            ] {
+                let (status, _, body) = f.call(method, path, body).await;
+                assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            }
             patch["expected_profile"] = json!("other");
             let (status, _, body) = f.call(Method::PATCH, "/api/suggestions/prefs", patch).await;
             assert_eq!(status, StatusCode::OK, "{body}");
@@ -584,6 +635,7 @@ fn prefs_patch_checks_the_profile_used_by_the_write() {
                 .find(|provider| provider["id"] == PROVIDER)
                 .unwrap();
             assert_eq!(provider["enabled"], true);
+            assert_eq!(provider["sources"][0]["enabled"], false);
         });
 }
 
