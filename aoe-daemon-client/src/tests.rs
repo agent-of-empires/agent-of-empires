@@ -187,6 +187,42 @@ fn error_body_policy_exposes_hook_failures_only_to_local_owner() {
     }
 }
 #[test]
+fn maintenance_refusals_explain_the_operation_without_a_remote_body() {
+    for (code, guidance) in [
+        (ApiErrorCode::ResumeTargetRefused, "conversation ID"),
+        (ApiErrorCode::ImportRefused, "import mode"),
+        (ApiErrorCode::StaleTarget, "fresh preview"),
+    ] {
+        let remote = daemon_status_message(code.status(), Some(code), "");
+        assert!(remote.contains(guidance), "{remote}");
+        let local = daemon_status_message(
+            code.status(),
+            Some(code),
+            r#"{"message":"Exact local detail"}"#,
+        );
+        assert_eq!(local, "Exact local detail");
+    }
+}
+
+#[test]
+fn unconfirmed_outcome_does_not_claim_a_commit() {
+    let code = ApiErrorCode::OutcomeUnconfirmed;
+    let message = daemon_status_message(code.status(), Some(code), "");
+    assert!(message.contains("unconfirmed"));
+    assert!(!message.contains("committed"));
+}
+
+#[test]
+fn committed_outcome_accepts_missing_revision_but_rejects_stale_epoch() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(RUNTIME_EPOCH_HEADER, HeaderValue::from_static("current"));
+    assert!(validate_receipt_epoch(&headers, "current").is_ok());
+    assert!(validate_receipt_epoch(&headers, "previous").is_err());
+    headers.append(RUNTIME_EPOCH_HEADER, HeaderValue::from_static("current"));
+    assert!(validate_receipt_epoch(&headers, "current").is_err());
+}
+
+#[test]
 fn mutation_receipt_requires_an_unambiguous_current_cursor() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(RUNTIME_EPOCH_HEADER, HeaderValue::from_static("current"));
@@ -1008,12 +1044,20 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
         (false, false, "omp_transcript_binding_required"),
         (false, true, "omp_transcript_binding_required"),
         (true, false, "omp_transcript_binding_required"),
+        (false, true, "previous_probe_failed"),
+        (false, true, "previous_probe_failed_in_sandbox_transcript"),
+        (true, false, "automatic_resume_disabled"),
         (false, false, "secret-token"),
     ] {
         let expected = match cause {
             "wrapper_contract_required" => ManagedResumeCause::WrapperContractRequired,
             "pi_transcript_binding_required" => ManagedResumeCause::PiTranscriptBindingRequired,
             "omp_transcript_binding_required" => ManagedResumeCause::OmpTranscriptBindingRequired,
+            "previous_probe_failed" => ManagedResumeCause::PreviousProbeFailed,
+            "previous_probe_failed_in_sandbox_transcript" => {
+                ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
+            }
+            "automatic_resume_disabled" => ManagedResumeCause::AutomaticResumeDisabled,
             _ => ManagedResumeCause::ExecutionContextUnattested,
         };
         let handler = move |req: Request<Incoming>| async move {
@@ -1064,6 +1108,14 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
             assert_eq!(message, expected.message());
             assert!(!format!("{error:?}").contains("secret"));
             assert!(!message.contains("secret"), "{message}");
+            if expected == ManagedResumeCause::PreviousProbeFailedInSandboxTranscript {
+                assert!(
+                    message.contains("set-session-id <session> \"\""),
+                    "{message}"
+                );
+                assert!(!message.contains("<native-id>"), "{message}");
+                assert!(!message.contains("--store"), "{message}");
+            }
             if expected == ManagedResumeCause::WrapperContractRequired {
                 assert!(message.contains("session.agent_execution_as"), "{message}");
                 assert!(message.contains("session.agent_config_dir"), "{message}");

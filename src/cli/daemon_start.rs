@@ -53,7 +53,7 @@ pub(crate) async fn require_config_daemon() -> Result<DaemonEndpoint, ManagerErr
 
 fn announce_start(started: Option<u32>) {
     if let Some(pid) = started {
-        eprintln!("Started aoe daemon (pid {pid})");
+        super::output::diagnostic(format_args!("Started aoe daemon (pid {pid})"));
     }
 }
 

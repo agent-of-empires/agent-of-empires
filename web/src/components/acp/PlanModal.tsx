@@ -17,6 +17,7 @@ import { Markdown } from "./Markdown";
 
 interface Props {
   plan: string;
+  canDecide: boolean;
   submitting: boolean;
   offline: boolean;
   /** Which of Allow, Always and Deny the request has an option kind for; an answer list ignores them. */
@@ -69,6 +70,7 @@ type View = (typeof VIEWS)[number];
 
 export function PlanModal({
   plan,
+  canDecide,
   submitting,
   offline,
   canAllowOnce,
@@ -112,7 +114,7 @@ export function PlanModal({
     setView(next);
     document.getElementById(`plan-tab-${next}`)?.focus();
   };
-  const blocked = offline || submitting;
+  const blocked = !canDecide || offline || submitting;
   const decide = (label: string, decision: ApprovalDecision, className: string, optionId?: string) => (
     <button
       key={optionId ?? decision}
@@ -120,7 +122,9 @@ export function PlanModal({
       className={className}
       disabled={blocked}
       title={offline ? OFFLINE_TITLE : undefined}
-      onClick={() => onDecide(decision, optionId)}
+      onClick={() => {
+        if (!blocked) onDecide(decision, optionId);
+      }}
     >
       {label}
     </button>

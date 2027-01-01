@@ -2,6 +2,7 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { Locator, Page } from "@playwright/test";
 import { test, expect, type ServeHandle } from "../helpers/liveTest";
 import { listSessions, resolveAoeBinary, waitForSessions } from "../helpers/aoeServe";
@@ -49,7 +50,10 @@ test.describe("wizard", () => {
 test.describe("scratch sessions", () => {
   test("deleting a scratch session removes its scratch dir", async ({ page, spawnServe }) => {
     const profile = "scratch-owner";
+    let stallMarker = "";
     const serve = await spawnServe({
+      acp: true,
+      extraEnv: (home) => ({ FAKE_ACP_STALL_NEW: (stallMarker = join(home, "stall-new")) }),
       seedFn: ({ env }) => {
         for (const args of [
           ["profile", "create", profile],
@@ -72,6 +76,8 @@ test.describe("scratch sessions", () => {
     const [created] = await waitForSessions(serve.baseUrl);
     const projectPath = created!.project_path as string;
     expect(existsSync(projectPath)).toBe(true);
+    // Delete during a real unanswered session/new rather than racing an adapter that exits on launch.
+    await expect.poll(() => existsSync(stallMarker), { timeout: 15_000 }).toBe(true);
 
     const row = page.locator("[data-testid='sidebar-session-row']").first();
     await expect(row).toBeVisible({ timeout: 10_000 });
@@ -86,14 +92,19 @@ test.describe("scratch sessions", () => {
     );
     await dialog.getByRole("button", { name: /^Delete$/ }).click();
     const deleteRes = await deletePromise;
-    // This is the assertion the launch reservation used to break: a structured
-    // create released that reservation when its registration window closed
-    // (row, worktree, branch, sandbox, scratch dir), so a delete issued while
-    // the agent's ACP handshake is still unanswered is answered at once rather
-    // than refused as Busy(Launch) for the length of that handshake. Nothing
-    // below waits on the reservation, so re-holding it fails here instead of
-    // being absorbed by the polls.
+    // The marker proves an unanswered session/new, not that launch completion
+    // or its reservation is still pending: readiness can precede this request.
+    // HTTP 200 can still be partial (row removed, resources retained), so
+    // require complete deletion while the agent's request is unanswered.
     expect(deleteRes.ok()).toBe(true);
+    const deletion = await deleteRes.json();
+    expect(deletion, JSON.stringify(deletion)).toMatchObject({
+      status: "deleted",
+      deleted: [created!.id],
+      kept: [],
+      failed: [],
+      busy: [],
+    });
     expect((deleteRes.request().postDataJSON() as { session_ids: string[] }).session_ids).toEqual([created!.id]);
 
     await expect.poll(async () => (await listSessions(serve.baseUrl)).length, { timeout: 10_000 }).toBe(0);

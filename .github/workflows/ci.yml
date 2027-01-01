@@ -173,19 +173,6 @@ jobs:
           AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo clippy -p agent-of-empires -p aoe-core -p aoe-daemon-client -p aoe-featured-pins --all-features --all-targets -- -D warnings
           # `test = false` keeps e2e out of --all-targets.
           AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo clippy -p agent-of-empires -p aoe-core -p aoe-daemon-client -p aoe-featured-pins --all-features --test e2e -- -D warnings
-      # `serve` is a deprecated alias that only turns on `web` (#3619). A
-      # `cfg(feature = "serve")` would therefore compile out under
-      # `--features web` while still working under the alias: a silent split.
-      # Gate on the source so the alias stays inert until it is removed.
-      - name: Deprecated `serve` feature-gate guard
-        run: |
-          set -euo pipefail
-          hits="$(grep -rn 'feature *= *"serve"' --include='*.rs' src/ tests/ aoe-core/ build.rs || true)"
-          if [ -n "$hits" ]; then
-            echo "::error::cfg(feature = serve) found; the serve feature is an alias for web. Use feature = web:"
-            printf '%s\n' "$hits"
-            exit 1
-          fi
       - name: file_watch consolidation guard
         run: |
           set -euo pipefail
@@ -227,13 +214,15 @@ jobs:
         env:
           MSRV: ${{ steps.msrv.outputs.version }}
         run: cargo +"$MSRV" check --locked --workspace
+      # Without debug assertions, as a release builds; Clippy sees the debug build. xtask needs them.
       - name: Check the locked graph on rust-version (web)
         env:
           MSRV: ${{ steps.msrv.outputs.version }}
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'false'
         run: |
           mkdir -p target/ci-web-dist
           printf '<!doctype html><title>aoe msrv placeholder</title>\n' > target/ci-web-dist/index.html
-          AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo +"$MSRV" check --locked --workspace --features web
+          AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo +"$MSRV" check --locked --workspace --exclude xtask --features web
 
   web-lint:
     name: Lint (web)

@@ -7,6 +7,10 @@ use super::resolved_agent::{AcpAgentSource, Provenance, ResolvedAcpAgent};
 /// The bundled adapter retired in v086. Existing sessions and commands that
 /// name it get an explicit refusal instead of a silent fallback.
 pub const RETIRED_BUNDLED_AGENT: &str = "aoe-agent";
+
+/// A legacy agent name and the tool it stands for.
+pub(super) const LEGACY_AGENT: (&str, &str) = ("claude-code", "claude");
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -367,6 +371,21 @@ impl AgentRegistry {
             }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
+            // A takeover that says nothing keeps the bundled agent's answer.
+            agent.structured_fork = acp.structured_fork.unwrap_or_else(|| {
+                replaced
+                    .iter()
+                    .filter_map(|id| self.agents.get(id))
+                    .any(|bundled| bundled.structured_fork)
+            });
+            // A takeover that says nothing keeps the replaced adapter's answer.
+            if acp.transcript_shared_with_cli.is_none() {
+                agent.transcript_shared_with_cli = replaced.iter().any(|id| {
+                    self.agents
+                        .get(id)
+                        .is_some_and(|row| row.transcript_shared_with_cli)
+                });
+            }
             if profile.is_some_and(|declared| {
                 SessionProfile::trusted(agent.provenance)
                     && resolve(&agent.id).execution.merged(declared).is_none()
@@ -419,15 +438,15 @@ impl AgentRegistry {
     }
 
     /// The agent `name` addresses: by id, by alias, else the agent paired to the tool `name`
-    /// (`claude-code` is the legacy name of tool `claude`), so a takeover that removed the
-    /// built-in rows still answers to their persisted names.
+    /// (`LEGACY_AGENT` included), so a takeover that removed the built-in rows still
+    /// answers to their persisted names.
     pub fn resolved(&self, name: &str) -> Option<&ResolvedAcpAgent> {
         self.agents
             .get(name)
             .or_else(|| self.agents.values().find(|agent| agent.answers_to(name)))
             .or_else(|| {
-                self.paired_agent(if name == "claude-code" {
-                    "claude"
+                self.paired_agent(if name == LEGACY_AGENT.0 {
+                    LEGACY_AGENT.1
                 } else {
                     name
                 })
@@ -541,31 +560,27 @@ pub fn inherited_acp_base(tool: &str, agent_detect_as: &HashMap<String, String>)
     AgentRegistry::with_defaults().inherited_base(tool, agent_detect_as)
 }
 
-/// Whether `agent` always runs in Yolo mode in `view`: a built-in that does, or a custom agent
-/// whose base does. A terminal session runs the `agent_detect_as` base CLI; a structured one
-/// runs the agent's own valid adapter when it has one, else the base's.
+/// Whether `agent` always runs in Yolo mode in `view`, judged by what that view launches. A
+/// terminal session runs a known agent's own CLI, else its `agent_detect_as` base's; a
+/// structured one runs the agent's built-in or own valid adapter, else the base's.
 pub fn runs_always_yolo(
     agent: &str,
     view: crate::session::View,
     agent_acp_cmd: &HashMap<String, String>,
     agent_detect_as: &HashMap<String, String>,
 ) -> bool {
-    if crate::agents::get_agent(agent).is_some() {
-        return crate::agents::is_always_yolo(agent);
-    }
-    match view {
-        crate::session::View::Terminal => agent_detect_as
-            .get(agent)
-            .is_some_and(|base| crate::agents::is_always_yolo(base)),
+    let base = agent_detect_as.get(agent).filter(|base| match view {
+        crate::session::View::Terminal => crate::agents::get_agent(agent).is_none(),
         crate::session::View::Structured => {
-            let own_adapter = agent_acp_cmd
-                .get(agent)
-                .is_some_and(|cmd| AgentSpec::from_acp_cmd(agent, cmd).is_ok());
-            !own_adapter
-                && inherited_acp_base(agent, agent_detect_as)
-                    .is_some_and(|base| crate::agents::is_always_yolo(&base))
+            let registry = AgentRegistry::with_defaults();
+            registry.builtin_row(agent).is_none()
+                && registry.get(base).is_some()
+                && !agent_acp_cmd
+                    .get(agent)
+                    .is_some_and(|cmd| AgentSpec::from_acp_cmd(agent, cmd).is_ok())
         }
-    }
+    });
+    crate::agents::is_always_yolo(base.map_or(agent, String::as_str))
 }
 
 /// The name users know a registry agent by, for headlines such as
@@ -935,6 +950,112 @@ mod tests {
             .all(|a| a.source == AcpAgentSource::Builtin));
     }
 
+    /// The bit follows the adapter a session launches, whichever name the session records, and
+    /// the user's own command is not the plugin's adapter.
+    #[test]
+    fn a_declared_structured_fork_follows_the_row_a_session_launches() {
+        use crate::session::fork::{configured_structured_fork_capable, structured_fork_capable};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        let row = |plugin: &str, tool: &str, id: &str, structured: Option<bool>| {
+            let mut loaded = acp_plugin(plugin, tool, id, &[], &dir);
+            if let Some(structured) = structured {
+                let acp = loaded.manifest.agent_integrations[0].acp.as_mut();
+                acp.unwrap().structured_fork = Some(structured);
+            }
+            registry_of(vec![loaded])
+        };
+        let zeta = row("acme.zeta", "zzzeta", "zeta-acp", Some(true));
+        let mut session = crate::session::config::SessionConfig::default();
+        for name in ["zzzeta", "zeta-acp"] {
+            assert!(configured_structured_fork_capable(
+                &zeta, name, None, &session
+            ));
+        }
+        session
+            .agent_acp_cmd
+            .insert("zzzeta".into(), "my-adapter".into());
+        assert!(!configured_structured_fork_capable(
+            &zeta, "zzzeta", None, &session
+        ));
+
+        // A takeover that declares no fork keeps the bundled agent's.
+        for (declared, forks) in [(None, true), (Some(false), false)] {
+            let claude = row("aoe.claude", "claude", "claude", declared);
+            for name in ["claude", "claude-code"] {
+                assert_eq!(
+                    structured_fork_capable(&claude, name, None),
+                    forks,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// A takeover keeps the bundled answer unless it states its own; any other agent has none.
+    #[test]
+    fn transcript_shared_with_cli_is_inherited_only_by_a_silent_takeover() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        for (plugin, tool, declared, want) in [
+            ("aoe.claude", "claude", None, true),
+            ("aoe.claude", "claude", Some(false), false),
+            ("acme.zz", "zzplain", None, false),
+            ("acme.zz", "zzplain", Some(true), true),
+        ] {
+            let mut entry = acp_plugin(plugin, tool, tool, &[], &dir);
+            let acp = entry.manifest.agent_integrations[0].acp.as_mut().unwrap();
+            acp.transcript_shared_with_cli = declared;
+            let registry = registry_of(vec![entry]);
+            assert_eq!(
+                registry.resolved(tool).unwrap().transcript_shared_with_cli,
+                want,
+                "{plugin} {declared:?}"
+            );
+            // Without a declared transcript layout the flag has no effect.
+            assert_eq!(
+                crate::agents::acp_transcript_cli_resumable(&registry, tool, tool),
+                want && tool == "claude",
+                "{plugin} {declared:?}"
+            );
+            // An unshared adapter's id must not replace the Terminal binding.
+            let mut row = crate::session::Instance::new("row", "/w");
+            row.tool = tool.into();
+            let observed = crate::session::ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec!["/s".into()],
+                configuration: vec![],
+                cwd: "/w".into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            };
+            let mut choice = row.conversation_state();
+            choice.establish_acp_identity(
+                "adapter",
+                Some(&observed),
+                false,
+                false,
+                Some(crate::agents::acp_transcript_cli_resumable(
+                    &registry, tool, tool,
+                )),
+            );
+            assert_eq!(
+                choice.binding.is_some(),
+                want && tool == "claude",
+                "{plugin} {declared:?}"
+            );
+        }
+        // The worker records no store under an alias, so there is nothing to resume from.
+        let entry = acp_plugin("aoe.claude", "claude", "claude", &["claude-next"], &dir);
+        let registry = registry_of(vec![entry]);
+        assert!(!crate::agents::acp_transcript_cli_resumable(
+            &registry,
+            "claude",
+            "claude-next"
+        ));
+    }
+
     #[test]
     fn a_community_plugin_cannot_claim_a_name_a_takeover_freed() {
         let temp = tempfile::tempdir().unwrap();
@@ -1283,6 +1404,45 @@ mod tests {
                 ),
                 want,
                 "{tool} / {explicit:?}"
+            );
+        }
+
+        // Copilot has a Terminal definition but no adapter of its own, so it launches Pi's.
+        let copilot_as_pi = HashMap::from([
+            ("copilot".to_string(), "pi".to_string()),
+            ("claude".to_string(), "pi".to_string()),
+        ]);
+        let own_copilot_acp = HashMap::from([("copilot".to_string(), "copilot-acp".to_string())]);
+        for (agent, view, acp_cmd, always) in [
+            (
+                "copilot",
+                crate::session::View::Structured,
+                &HashMap::new(),
+                true,
+            ),
+            (
+                "copilot",
+                crate::session::View::Terminal,
+                &HashMap::new(),
+                false,
+            ),
+            (
+                "copilot",
+                crate::session::View::Structured,
+                &own_copilot_acp,
+                false,
+            ),
+            (
+                "claude",
+                crate::session::View::Structured,
+                &HashMap::new(),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                runs_always_yolo(agent, view, acp_cmd, &copilot_as_pi),
+                always,
+                "{agent} / {view:?}"
             );
         }
 

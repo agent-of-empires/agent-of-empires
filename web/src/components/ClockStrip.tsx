@@ -14,7 +14,8 @@ export function ClockStrip({ surface }: { surface: PageSurface }) {
   }, [surface]);
   return (
     <div
-      className={`md:hidden fixed inset-x-0 top-[var(--vv-offset-top,0px)] z-30 h-[env(safe-area-inset-top)] transition-colors duration-[400ms] [mask-image:linear-gradient(to_bottom,#000_calc(100%-0.375rem),transparent)] ${
+      data-testid="clock-strip"
+      className={`md:hidden fixed inset-x-0 top-[var(--vv-offset-top,0px)] z-30 h-(--page-top) transition-colors duration-[400ms] ${
         surface === "950" ? "bg-surface-950" : "bg-surface-900"
       }`}
     />

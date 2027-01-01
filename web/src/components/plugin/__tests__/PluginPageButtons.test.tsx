@@ -13,7 +13,10 @@ const h = vi.hoisted(() => ({
   navigate: vi.fn(),
 }));
 vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages, usePluginUiEntries: () => h.entries }));
-vi.mock("../../../lib/sessionRoute", () => ({ requestNavigate: (path: string) => h.navigate(path) }));
+vi.mock("../../../lib/sessionRoute", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../lib/sessionRoute")>()),
+  requestNavigate: (path: string) => h.navigate(path),
+}));
 
 const page = (id: string, title: string, placement?: PluginPage["placement"]): PluginPage => ({
   plugin_id: "acme.kit",
@@ -27,6 +30,7 @@ const page = (id: string, title: string, placement?: PluginPage["placement"]): P
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   h.entries = [];
 });
 
@@ -41,6 +45,25 @@ it("renders one button per page, marks the open one, and navigates on click", ()
   expect(screen.getByRole("button", { name: "Stats" }).getAttribute("aria-current")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Stats" }));
   expect(h.navigate).toHaveBeenCalledExactlyOnceWith("/plugins/acme.kit/stats");
+});
+
+it("shows the waiting colour on +N only while a page folded into it has a count", () => {
+  // Every box as wide as the strip, so all its items fold.
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 32, 32));
+  h.pages = [page("board", "Board"), page("stats", "Stats")];
+  const chip = (count: number) => {
+    h.entries = [{ plugin_id: "acme.kit", id: "stats", slot: "page", payload: { aoe: { count, label: "3 waiting" } } }];
+    render(
+      <MemoryRouter>
+        <TopBarPluginStrip floating={false} sidebarVisible={false} />
+      </MemoryRouter>,
+    );
+    const { className, ariaLabel, textContent } = screen.getByTestId("topbar-plugin-more");
+    cleanup();
+    return [textContent, ariaLabel, className.includes("text-status-waiting-badge-text")];
+  };
+  expect(chip(0)).toEqual(["+2", "2 more plugin items", false]);
+  expect(chip(3)).toEqual(["+2", "2 more plugin items; Stats, 3 waiting", true]);
 });
 
 it("lists one drawer row per page, with its title, and navigates on tap", () => {
@@ -66,7 +89,7 @@ it("leaves a page whose setting is off out of the header, the sidebar and the dr
           <TopBarPluginStrip floating={false} sidebarVisible={false} />
         </div>
         <div data-list="sidebar">
-          <PluginPageSidebarRows compact={false} rowClass="row" />
+          <PluginPageSidebarRows compact={false} />
         </div>
         <div data-list="drawer">
           <PluginPageDrawerRows />
@@ -94,7 +117,7 @@ it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and
   h.navigate.mockClear();
   h.pages = [page("board", "Board"), page("stats", "Stats", "sidebar")];
   window.history.pushState({}, "", "/plugins/acme.kit/stats");
-  const { rerender } = render(<PluginPageSidebarRows compact={false} rowClass="row" />);
+  const { rerender } = render(<PluginPageSidebarRows compact={false} />);
   const row = screen.getByRole("button");
   expect(row.textContent).toBe("Stats");
   expect(row.getAttribute("aria-label")).toBeNull();
@@ -103,11 +126,25 @@ it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and
   fireEvent.click(row);
   expect(h.navigate).toHaveBeenCalledExactlyOnceWith("/plugins/acme.kit/stats");
 
-  rerender(<PluginPageSidebarRows compact rowClass="row" />);
+  rerender(<PluginPageSidebarRows compact />);
   const compact = screen.getByRole("button", { name: "Stats" });
   expect(compact.textContent).toBe("");
   expect(compact.getAttribute("aria-current")).toBe("page");
   window.history.pushState({}, "", "/");
+});
+
+it("gives a waiting page's icon the colour checked for the sidebar on the compact rail, and for the page in the header", () => {
+  h.pages = [{ ...page("desk", "Desk", "sidebar"), icon: null }]; // a named one loads later
+  h.entries = [{ plugin_id: "acme.kit", id: "desk", slot: "page", payload: { aoe: { count: 3 } } }];
+  render(
+    <MemoryRouter>
+      <PluginPageSidebarRows compact />
+      <TopBarPluginStrip floating={false} sidebarVisible={false} />
+    </MemoryRouter>,
+  );
+  const [rail, header] = screen.getAllByRole("button", { name: "Desk, 3" }).map((b) => b.querySelector("svg")!);
+  expect(rail.classList).toContain("text-status-waiting-text");
+  expect(header.classList).toContain("text-status-waiting-badge-text");
 });
 
 it("ends a sidebar or drawer row with its capped count, the count in the row's name", () => {
@@ -118,7 +155,7 @@ it("ends a sidebar or drawer row with its capped count, the count in the row's n
   ];
   render(
     <>
-      <PluginPageSidebarRows compact={false} rowClass="row" />
+      <PluginPageSidebarRows compact={false} />
       <PluginPageDrawerRows />
     </>,
   );

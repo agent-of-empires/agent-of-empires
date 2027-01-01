@@ -35,8 +35,9 @@ pub(super) struct SilentOrphanWatchdogConfig {
 /// Per-prompt silent-orphan state machine. Time is injected for tests.
 ///
 /// An open tool call or a future wake always suppresses firing. Off-protocol
-/// work and a running subagent use the grace floor; otherwise `cost_seen`
-/// switches to the fast grace until the next non-accounting signal clears it.
+/// work, a running subagent and a running background job use the grace floor;
+/// otherwise `cost_seen` switches to the fast grace until the next
+/// non-accounting signal clears it.
 #[derive(Debug, Default)]
 pub(super) struct SilentOrphanWatchdog {
     saw_first_progress: bool,
@@ -132,19 +133,19 @@ impl SilentOrphanWatchdog {
         }
     }
 
-    /// `subagents_active`: a child session is still running; the adapter
-    /// hides the parent's Agent call, so no tool call holds the turn open.
+    /// `work_running`: a child session or background job is still running
+    /// with no tool call in flight to hold the turn open.
     pub(super) fn effective_grace(
         &self,
         cfg: SilentOrphanWatchdogConfig,
-        subagents_active: bool,
+        work_running: bool,
     ) -> Duration {
         // A background command whose last refresh was stream output is a dead
         // stream, not a quietly running command (#2645).
         let background_stream_stall = self.off_protocol_work_seen
             == Some(OffProtocolWorkKind::BackgroundCommand)
             && self.last_refresh_was_progress;
-        if subagents_active || (self.off_protocol_work_seen.is_some() && !background_stream_stall) {
+        if work_running || (self.off_protocol_work_seen.is_some() && !background_stream_stall) {
             cfg.base_grace.max(cfg.off_protocol_grace_floor)
         } else if self.cost_seen && cfg.fast_grace > Duration::ZERO {
             cfg.fast_grace
@@ -158,7 +159,7 @@ impl SilentOrphanWatchdog {
         &mut self,
         now: Instant,
         cfg: SilentOrphanWatchdogConfig,
-        subagents_active: bool,
+        work_running: bool,
     ) -> bool {
         if self.wakeup_suppress_until.is_some_and(|d| now >= d) {
             self.wakeup_suppress_until = None;
@@ -166,13 +167,9 @@ impl SilentOrphanWatchdog {
         self.saw_first_progress
             && self.tool_calls_in_flight.is_empty()
             && self.wakeup_suppress_until.is_none()
-            && self.last_progress_at.is_some_and(|t| {
-                now.duration_since(t) >= self.effective_grace(cfg, subagents_active)
-            })
-    }
-
-    pub(super) fn tool_calls_in_flight_len(&self) -> usize {
-        self.tool_calls_in_flight.len()
+            && self
+                .last_progress_at
+                .is_some_and(|t| now.duration_since(t) >= self.effective_grace(cfg, work_running))
     }
 
     pub(super) fn off_protocol_work_seen(&self) -> Option<OffProtocolWorkKind> {
@@ -286,7 +283,7 @@ pub(super) fn classify_watchdog_notification_signals(
 mod tests {
     use super::*;
     use crate::acp::acp_client::test_helpers::text_chunk;
-    use crate::acp::agent_profiles::{CLAUDE, CODEX};
+    use crate::acp::agent_profiles::{CLAUDE, CODEX, OMP};
     use LifecycleSignal as L;
     use OffProtocolWorkKind as K;
 
@@ -664,7 +661,7 @@ mod tests {
 
     #[test]
     fn agent_floor_outlasts_measured_silence_and_respects_the_setting() {
-        for (profile, silence) in [(&CLAUDE, 444), (&CODEX, 194)] {
+        for (profile, silence) in [(&CLAUDE, 444), (&CODEX, 194), (&OMP, 201)] {
             let grace = |secs| floored_grace(Some(secs), profile.silent_orphan_grace_floor);
             assert!(grace(120) > Duration::from_secs(silence));
             assert_eq!(grace(900), Duration::from_secs(900));

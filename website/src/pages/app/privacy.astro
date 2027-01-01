@@ -1,0 +1,107 @@
+---
+import Base from '../../layouts/Base.astro';
+import Nav from '../../components/Nav.astro';
+import Footer from '../../components/Footer.astro';
+import AppPublisher from '../../components/AppPublisher.astro';
+---
+
+<Base
+  title="aoe app privacy policy - Agent of Empires"
+  description="What the aoe app keeps on your device, what it sends, and to whom."
+>
+  <Nav />
+
+  <main class="max-w-3xl mx-auto pt-28 pb-16 px-6">
+    <h1 class="text-4xl md:text-5xl font-semibold tracking-hero font-display text-white mb-6">Privacy in the aoe app</h1>
+    <p class="text-lg md:text-xl text-gray-300 leading-relaxed">
+      The app has no account with us and no ads, and it does not track you across other apps or websites. What you write,
+      attach and dictate goes to the aoe servers you add, not to us.
+    </p>
+
+    <div class="prose-content mt-8">
+      <AppPublisher />
+      <p>This policy is about the app on iPhone, iPad and Mac, from version 6.0 on. It is not about this website. Last changed: 30 December 2026.</p>
+
+      <h2>What stays on your device</h2>
+      <ul>
+        <li>The app keeps your list of servers, their colors, what you allowed each of them, its own settings, and how much speech one server turned into text for others.</li>
+        <li>Each server's page keeps its sign-in, its settings, copies of conversations, drafts and files you did not send, as in a browser. Old copies are cleared from time to time. "Sign out" in the dashboard's menu, there with a passphrase, ends the sign-in to aoe and clears most copies while the server can be reached.</li>
+        <li>For notifications, the app keeps keys, names, addresses and the icon's number in a store of Apple's system.</li>
+        <li>Removing a server clears what its page keeps, also messages you have not sent. That can fail; see <a href="/app/support/#remove">what to do then</a>. A sign-in to a service in front of aoe can stay, even if no other server uses it, and Apple's web view can still remember the address.</li>
+      </ul>
+
+      <h2>What goes to your server</h2>
+      <p>
+        A server is a computer that runs aoe, usually your own. The app asks a new address whether aoe is there. While open, it
+        contacts every server in your list.
+      </p>
+      <ul>
+        <li>A service between you and your server, such as Tailscale or Cloudflare, passes your data on, and some can read it.</li>
+        <li>A server with a passphrase keeps a list of <a href="/guides/web-dashboard/#authentication">signed-in devices</a>: the whole text with which your device names itself, an internet address, times, and values to check the sign-in. aoe clears old ones from time to time. To end one sooner, sign out, or revoke the device under Settings, Devices &amp; passkeys. Removing the server in the app is not enough.</li>
+        <li>aoe's log there can hold that text, the address, times, session names and errors of the page. By default it is limited by size, not by time.</li>
+        <li>The coding agents on your server get your messages. What they keep, and send to an AI service, depends on them.</li>
+        <li>Sessions stay there until they are deleted. By default they go to the Trash first, which aoe empties after a while.</li>
+      </ul>
+
+      <h2>Dictation</h2>
+      <p>
+        A recording goes to your server, or to another of yours that you chose in the app's settings. aoe does not save it. It
+        goes on to the speech service set up there, with some words to expect, such as the session's title. That is a speech server of your own, or a service
+        such as OpenAI, ElevenLabs or xAI.
+      </p>
+      <p>
+        With a speech server of your own, your server also keeps words you corrected, before and after, with a count and a date,
+        but not the message. aoe clears old ones from time to time. Ones you dismissed stay until newer ones take their place or
+        you delete them. My words, your own list, stays
+        until you delete it. You can turn corrections off under Settings, Speech. To delete them all, delete{' '}
+        <code>speech-fixes.json</code> in <a href="/docs/guides/configuration/#file-locations">aoe's folder</a> there.{' '}
+        <a href="/docs/structured-view/interface/#dictation">More about dictation</a>
+      </p>
+
+      <h2>Camera, microphone and photos</h2>
+      <p>
+        Your device asks you before the app first uses the camera or the microphone. The app reads sign-in codes with the
+        camera and does not save that picture. A server's page gets no camera, and the microphone only after you allow it and
+        while it is the open page in the app. To attach a picture, you pick or take it in Apple's own window. The page gets
+        only that. When you first save a picture from a server to Photos, your device asks you.
+      </p>
+
+      <h2>What goes to Expo and Apple</h2>
+      <p>
+        <strong>Updates.</strong> The app asks Expo, a service for app makers, for updates. Expo gets a random number for
+        this installation, your internet address, versions of the app and your system, which updates ran or failed, and
+        the error text after a breakdown. Nothing filters that text, but the app puts nothing about your servers or
+        messages into it on purpose. You can't switch this off. Expo counts from it how much the app is used. We see these
+        counts and use them only for the app itself, not for ads.
+      </p>
+      <p>
+        <strong>Notifications.</strong> Only if you turn them on, Expo also gets a second random number, the app's id and Apple's
+        address for your device. Your server keeps an address of your device, keys, the text with which it names itself, times,
+        and values that tie this to your sign-in. It sends notifications through Expo and Apple. Expo also sees your server's internet address. The content
+        is encrypted for your device; they see its address, a neutral text and technical values.
+      </p>
+      <p>
+        To delete this from your server, but not from Expo, turn notifications off in its dashboard or sign out there,
+        while it can be reached. Do this before you remove the server from the app, or it can go on sending alerts without
+        their text. Your device's settings, or deleting the app, are not enough. By <a href="https://expo.dev/privacy">its
+        privacy policy</a>, Expo keeps data only as long as reasonably necessary for its purposes and protects it with
+        reasonable security measures.
+      </p>
+
+      <h2>Other websites and usage counts</h2>
+      <ul>
+        <li>The dashboard loads some pictures from GitHub, and some plugins from other websites. These see your internet address.</li>
+        <li>aoe on your computer sends usage counts to the project only if you turn that on there. They have a random number for that installation, but no messages, file names or project names. <a href="/docs/telemetry/">What is counted</a></li>
+      </ul>
+
+      <h2>What you can do</h2>
+      <p>
+        Take back the camera, the microphone or notifications in your device's settings at any time. Delete the app to delete
+        most of what it keeps there. What it keeps for notifications, backups of your device, and on a Mac its other data can
+        stay.
+      </p>
+    </div>
+  </main>
+
+  <Footer />
+</Base>

@@ -142,6 +142,33 @@ describe("usePluginUiState generation", () => {
   });
 
   it.each([
+    { name: "the page's older answer comes last", first: "poll", poll: 2, page: 1, shown: 2 },
+    { name: "the poll's newer answer comes last", first: "page", poll: 2, page: 1, shown: 1 },
+    { name: "the poll fails last", first: "page", poll: null, page: 2, shown: 2 },
+  ])("shows one of two reads that cross, then asks again: $name", async ({ first, poll, page, shown }) => {
+    const at = (config_revision: number) => ({ ...revised({ "acme.kit": { s1: 1 } }), config_revision });
+    const { result } = mountPolling(at(1));
+    await tick(0);
+    const answers: Record<string, (state: PluginUiState | null) => void> = {};
+    fetchMock
+      .mockReturnValueOnce(new Promise((r) => (answers.poll = r)))
+      .mockReturnValueOnce(new Promise((r) => (answers.page = r)))
+      .mockResolvedValue(at(2));
+    await tick(3000);
+    void result.current.read();
+    const answer = (who: string) => {
+      const config = who === "poll" ? poll : page;
+      return act(async () => answers[who]!(config === null ? null : at(config)));
+    };
+    await answer(first);
+    await answer(first === "poll" ? "page" : "poll");
+    expect(result.current.configRevision).toBe(shown);
+    await tick(poll === null ? 3000 : 0);
+    expect(result.current.configRevision).toBe(2);
+    expect(result.current.generation).toBe(0);
+  });
+
+  it.each([
     { name: "keeps an open pane when the same Daemon comes back", restarted: false, pollFails: false, extraLoads: 0 },
     {
       name: "loads an open pane again after a restart no poll noticed",

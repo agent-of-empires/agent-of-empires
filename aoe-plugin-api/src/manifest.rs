@@ -99,6 +99,17 @@ pub struct CommandContribution {
     /// Ungrouped commands keep their flat top-level name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<CommandCliContext>,
+}
+
+const COMMAND_CLI_API_VERSION: u32 = 75;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandCliContext {
+    Daemon,
+    Session,
 }
 
 /// A CLI verb that nests the commands naming it as `aoe <id> <command-id>`.
@@ -540,6 +551,8 @@ const PAGE_TERMINAL_API_VERSION: u32 = 61;
 const PAGE_FILES_API_VERSION: u32 = 63;
 /// The first schema with `web_images` on a page.
 const PAGE_WEB_IMAGES_API_VERSION: u32 = 64;
+/// The first schema with `search` on a page.
+const PAGE_SEARCH_API_VERSION: u32 = 75;
 
 const SCREENSHOT_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -678,6 +691,10 @@ pub struct UiContribution {
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
+    /// `page` only: the provider call that answers what the user types in the command palette. Its results open the
+    /// page with their deep-link value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
     /// `page` only: where the dashboard lists the page, and how the open page is framed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<PagePlacement>,
@@ -902,6 +919,23 @@ fn managed_option_ok(value: &str) -> bool {
             .strip_prefix("--")
             .or_else(|| value.strip_prefix('-'))
             .is_some_and(managed_word_ok)
+}
+
+/// Fork arguments: single-spaced options, with one `{parent}` and at most one
+/// `{child}`, each right after an option.
+fn fork_args_ok(value: &str) -> bool {
+    let words: Vec<&str> = value.split(' ').collect();
+    let count = |placeholder| words.iter().filter(|word| **word == placeholder).count();
+    value.len() <= crate::agent_integration::AGENT_FORK_ARGS_MAX
+        && count("{parent}") == 1
+        && count("{child}") <= 1
+        && words.iter().enumerate().all(|(index, word)| {
+            if matches!(*word, "{parent}" | "{child}") {
+                index > 0 && managed_option_ok(words[index - 1])
+            } else {
+                managed_option_ok(word)
+            }
+        })
 }
 
 /// At most [`MANAGED_ARGV_LIST_MAX`](crate::agent_integration::MANAGED_ARGV_LIST_MAX)
@@ -1371,7 +1405,8 @@ fn validate_agent_profile(
     use crate::agent_integration::{
         AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_MCP_TITLE_SEPARATOR_MAX,
         AGENT_PROFILE_ALIASES_MAX, AGENT_PROFILE_ALIAS_MAX, AGENT_PROFILE_LIST_MAX,
-        AGENT_PROFILE_MODE_ID_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
+        AGENT_PROFILE_MODE_ID_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_REGEX_SIZE_MAX,
+        AGENT_PROFILE_STRING_MAX,
     };
     const AGENT_PROFILE_REGEX_QUANTIFIER_MAX: usize = 2;
     let cards = &profile.card_aliases;
@@ -1482,7 +1517,7 @@ fn validate_agent_profile(
             && pattern.is_ascii()
             && pattern.chars().all(declaration_character_ok)
             && regex::RegexBuilder::new(pattern)
-                .size_limit(1 << 20)
+                .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
                 .build()
                 .is_ok();
         check(
@@ -1524,6 +1559,52 @@ fn validate_agent_profile(
                      `\\u{{`), the Unicode-aware `\\d`, `\\s`, `\\w` and `\\b`, or a `]` first in a bracket class, which browsers do not read the same"
                 ),
             );
+        }
+    }
+    if let Some(banner) = &profile.startup_banner {
+        let pattern_ok = |pattern: &String| {
+            !pattern.is_empty()
+                && pattern.len() <= AGENT_PROFILE_REGEX_MAX
+                && pattern.chars().all(declaration_character_ok)
+        };
+        let lines_ok = (1..=AGENT_PROFILE_LIST_MAX).contains(&banner.lines.len())
+            && banner.lines.iter().all(pattern_ok);
+        let gate_ok = banner.gate.iter().all(pattern_ok);
+        check(
+            lines_ok,
+            format!(
+                "agent_integrations[{i}].profile.startup_banner.lines must hold \
+                 1..={AGENT_PROFILE_LIST_MAX} nonempty printable regexes of at most \
+                 {AGENT_PROFILE_REGEX_MAX} bytes"
+            ),
+        );
+        check(
+            gate_ok,
+            format!(
+                "agent_integrations[{i}].profile.startup_banner.gate must be a nonempty printable \
+                 regex of at most {AGENT_PROFILE_REGEX_MAX} bytes"
+            ),
+        );
+        if lines_ok && gate_ok {
+            if let Err(field) = banner.matcher() {
+                let invalid = banner
+                    .gate
+                    .iter()
+                    .chain(&banner.lines)
+                    .find_map(|pattern| Some((pattern, regex::Regex::new(pattern).err()?)));
+                let problem = match invalid {
+                    Some((pattern, error)) => {
+                        let error = error.to_string();
+                        let reason = error.lines().last().unwrap_or_default();
+                        format!("has an invalid pattern `{pattern}`: {reason}")
+                    }
+                    None => "must compile within 1 MiB".to_string(),
+                };
+                check(
+                    false,
+                    format!("agent_integrations[{i}].profile.startup_banner.{field} {problem}"),
+                );
+            }
         }
     }
     validate_agent_help(i, profile, check);
@@ -2088,6 +2169,19 @@ fn validate_agent_store(
             "agent_integrations[{i}].store.pin_per_conversation must be true; the host has no unpinned store route"
         ),
     );
+    check(
+        store.transcript.is_none()
+            || store.transcript_layout().is_some_and(|layout| {
+                declaration_rel_path_ok(layout.directory)
+                    && !layout.directory.contains(['{', '}'])
+                    && layout.suffix.starts_with('.')
+                    && layout.suffix.len() <= 32
+                    && !layout
+                        .suffix
+                        .contains(|c: char| c.is_control() || matches!(c, '/' | '{' | '}'))
+            }),
+        format!("agent_integrations[{i}].store.transcript must be <dir>/{{cwd}}/{{id}}<suffix>"),
+    );
 }
 
 /// Sandbox mounts name plain relative paths and host-owned seeds, so a plugin
@@ -2211,6 +2305,7 @@ fn validate_agent_sandbox_mounts(
 fn validate_agent_declaration(
     i: usize,
     integration: &crate::agent_integration::AgentIntegrationContribution,
+    api_version: u32,
     status_integration: bool,
     worker_runtime: bool,
     check: &mut impl FnMut(bool, String),
@@ -2290,8 +2385,19 @@ fn validate_agent_declaration(
         for (j, alias) in launch.aliases.iter().enumerate() {
             check(!alias.is_empty() && alias.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') && alias != &integration.tool && !launch.aliases[..j].contains(alias), format!("agent_integrations[{i}].launch.aliases[{j}] must be a unique lowercase agent id"));
         }
+        if let Some(flag) = &launch.oneshot_flag {
+            let ends_with_dash = flag.starts_with('-');
+            // Some CLIs spell one-shot mode as a subcommand, such as `opencode run`.
+            let bare_subcommand = declaration_word_ok(flag) && !ends_with_dash;
+            check(
+                declaration_flag_ok(flag)
+                    || (bare_subcommand && api_version >= 76),
+                format!(
+                    "agent_integrations[{i}].launch.oneshot_flag must be one shell-safe flag, or from api_version 76 a bare subcommand"
+                ),
+            );
+        }
         for (field, flag) in [
-            ("oneshot_flag", &launch.oneshot_flag),
             ("model_flag", &launch.model_flag),
             ("session_name_flag", &launch.session_name_flag),
         ] {
@@ -2316,17 +2422,38 @@ fn validate_agent_declaration(
                     .all(declaration_word_ok);
             check(valid, format!("agent_integrations[{i}].launch.instruction_flag must contain one whole shell-safe placeholder"));
         }
-        if let Some(yolo) = &launch.yolo {
-            let valid = match yolo {
+        fn yolo_valid(yolo: &AgentYoloDeclaration, nested: bool) -> bool {
+            match yolo {
                 AgentYoloDeclaration::Flag { flag } => declaration_flag_ok(flag),
                 AgentYoloDeclaration::Always => true,
                 AgentYoloDeclaration::Env { key, value } => {
                     declaration_env_name_ok(key) && declaration_value_ok(value)
                 }
-            };
+                AgentYoloDeclaration::EitherGeneration {
+                    legacy_help_flag,
+                    legacy,
+                    current,
+                } => {
+                    !nested
+                        && !matches!(**legacy, AgentYoloDeclaration::EitherGeneration { .. })
+                        && !matches!(**current, AgentYoloDeclaration::EitherGeneration { .. })
+                        && legacy_help_flag.as_deref().is_none_or(declaration_flag_ok)
+                        && yolo_valid(legacy, true)
+                        && yolo_valid(current, true)
+                }
+            }
+        }
+        if let Some(yolo) = &launch.yolo {
             check(
-                valid,
+                yolo_valid(yolo, false),
                 format!("agent_integrations[{i}].launch.yolo is invalid"),
+            );
+            check(
+                api_version >= 76
+                    || !matches!(yolo, AgentYoloDeclaration::EitherGeneration { .. }),
+                format!(
+                    "agent_integrations[{i}].launch.yolo either_generation requires api_version >= 76"
+                ),
             );
         }
         for (key, value) in &launch.container_env {
@@ -2662,6 +2789,13 @@ impl PluginManifest {
             .any(|u| u.slot == UiSlot::Page && u.id == id && u.deep_link)
     }
 
+    /// The provider call that answers a search for page `id`.
+    pub fn page_search(&self, id: &str) -> Option<&ProviderCall> {
+        let page = |u: &&UiContribution| u.slot == UiSlot::Page && u.id == id;
+        let name = self.ui.iter().find(page)?.search.as_deref()?;
+        self.provider_calls.iter().find(|call| call.name == name)
+    }
+
     /// Whether pane `id` is lazy: the host asks the worker for its content when it is opened.
     pub fn pane_lazy(&self, id: &str) -> bool {
         self.ui
@@ -2824,6 +2958,22 @@ impl PluginManifest {
                     ),
                 );
             }
+            if c.cli.is_some() {
+                check(
+                    !c.id.starts_with('-') && !c.id.contains('\0'),
+                    format!(
+                        "commands[{i}].id cannot start with '-' or contain NUL when cli is set"
+                    ),
+                );
+                check(
+                    self.api_version >= COMMAND_CLI_API_VERSION,
+                    format!("commands[{i}].cli requires api_version >= {COMMAND_CLI_API_VERSION}"),
+                );
+                check(
+                    c.action.is_none(),
+                    format!("commands[{i}].cli cannot be used with a client action"),
+                );
+            }
             if let Some(ClientAction::OpenUiLink { slot, id }) = &c.action {
                 check(
                     self.api_version >= 6,
@@ -2962,6 +3112,7 @@ impl PluginManifest {
             validate_agent_declaration(
                 i,
                 integration,
+                self.api_version,
                 status_integration,
                 worker_runtime,
                 &mut check,
@@ -3055,6 +3206,14 @@ impl PluginManifest {
                 self.api_version >= 68 || integration.store.is_none(),
                 format!("agent_integrations[{i}].store requires api_version >= 68"),
             );
+            check(
+                self.api_version >= 75
+                    || integration
+                        .store
+                        .as_ref()
+                        .is_none_or(|store| store.transcript.is_none()),
+                format!("agent_integrations[{i}].store.transcript requires api_version >= 75"),
+            );
             if let Some(profile) = &integration.profile {
                 check(
                     integration.command.is_some(),
@@ -3094,6 +3253,12 @@ impl PluginManifest {
                     format!(
                         "agent_integrations[{i}].profile.use_agent_wording, sign_in and \
                          startup_error_hints require api_version >= 74"
+                    ),
+                );
+                check(
+                    self.api_version >= 75 || profile.startup_banner.is_none(),
+                    format!(
+                        "agent_integrations[{i}].profile.startup_banner requires api_version >= 75"
                     ),
                 );
                 if profile.declares_execution() {
@@ -3138,9 +3303,21 @@ impl PluginManifest {
                     ),
                 );
                 check(
+                    self.api_version >= 75 || acp.transcript_shared_with_cli.is_none(),
+                    format!(
+                        "agent_integrations[{i}].acp.transcript_shared_with_cli requires api_version >= 75"
+                    ),
+                );
+                check(
                     self.api_version >= 60 || acp.profile.initial_mode.is_none(),
                     format!(
                         "agent_integrations[{i}].acp.profile.initial_mode requires api_version >= 60"
+                    ),
+                );
+                check(
+                    self.api_version >= 75 || acp.structured_fork.is_none(),
+                    format!(
+                        "agent_integrations[{i}].acp.structured_fork requires api_version >= 75"
                     ),
                 );
                 validate_acp_declaration(i, acp, &mut check);
@@ -3205,6 +3382,20 @@ impl PluginManifest {
                     ),
                 );
             }
+            // The worker reports forks, and from API 75 claude conversations, through
+            // `session.capture.*`.
+            let forks = integration
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.fork.is_some());
+            check(
+                integration.session_id.is_none()
+                    || !(forks || (integration.tool == "claude" && self.api_version >= 75))
+                    || self.capabilities.iter().any(|c| c.as_str() == "session.write"),
+                format!(
+                    "agent_integrations[{i}]: session_id with launch.fork, or for claude from api_version 75, requires the session.write capability"
+                ),
+            );
             if let Some(launch) = integration.launch.as_ref() {
                 for (field, set) in [
                     ("session_name_flag", launch.session_name_flag.is_some()),
@@ -3228,6 +3419,49 @@ impl PluginManifest {
                         resume_command_ok(command),
                         format!(
                             "agent_integrations[{i}].launch.resume_command must be a shell-safe command of at most 128 bytes with exactly one {{id}} placeholder"
+                        ),
+                    );
+                }
+                if let Some(fork) = &launch.fork {
+                    check(
+                        self.api_version >= 75,
+                        format!("agent_integrations[{i}].launch.fork requires api_version >= 75"),
+                    );
+                    check(
+                        launch.capture.is_some(),
+                        format!("agent_integrations[{i}].launch.fork requires launch.capture"),
+                    );
+                    // A declared fork runs on the host only.
+                    check(
+                        launch.capture.as_ref().is_none_or(|capture| {
+                            capture.host == crate::agent_integration::AgentCaptureContext::PaneScoped
+                        }),
+                        format!(
+                            "agent_integrations[{i}].launch.fork requires launch.capture.host = \"pane_scoped\""
+                        ),
+                    );
+                    // AoE chooses a `{child}` id, so it mints it as for a fresh launch.
+                    check(
+                        !fork.args.contains("{child}")
+                            || launch.capture.as_ref().is_none_or(|capture| capture.preassign),
+                        format!(
+                            "agent_integrations[{i}].launch.fork.args with {{child}} requires launch.capture.preassign = true"
+                        ),
+                    );
+                    // Only the capture worker can report a chosen child as never written.
+                    // AoE reads a claude takeover's transcript itself.
+                    check(
+                        !fork.args.contains("{child}")
+                            || integration.session_id.is_some()
+                            || integration.tool == "claude",
+                        format!(
+                            "agent_integrations[{i}].launch.fork.args with {{child}} requires session_id"
+                        ),
+                    );
+                    check(
+                        fork_args_ok(&fork.args),
+                        format!(
+                            "agent_integrations[{i}].launch.fork.args must be at most 128 bytes of single-spaced options with exactly one {{parent}} and at most one {{child}}, each right after an option"
                         ),
                     );
                 }
@@ -3285,16 +3519,57 @@ impl PluginManifest {
                         }) => vec![existing, new_session],
                         _ => Vec::new(),
                     };
+                    let fork_args = launch.fork.iter().flat_map(|fork| fork.args.split(' '));
                     check(
                         !argv
                             .selector_flags
                             .iter()
                             .chain(resume_flags)
+                            .map(String::as_str)
+                            .chain(fork_args)
                             .any(|flag| {
-                                argv.switches.contains(flag) || argv.value_options.contains(flag)
+                                argv.switches
+                                    .iter()
+                                    .chain(&argv.value_options)
+                                    .any(|option| option == flag)
                             }),
                         format!(
-                            "agent_integrations[{i}].launch.managed_argv lists a selector or resume flag as a switch or value option"
+                            "agent_integrations[{i}].launch.managed_argv lists a selector, resume or fork flag as a switch or value option"
+                        ),
+                    );
+                }
+                if let Some(turns) = &launch.startup_turns {
+                    check(
+                        self.api_version >= 75,
+                        format!(
+                            "agent_integrations[{i}].launch.startup_turns requires api_version >= 75"
+                        ),
+                    );
+                    for (field, list) in [
+                        ("value_options", &turns.value_options),
+                        ("optional_value_options", &turns.optional_value_options),
+                        ("switches", &turns.switches),
+                    ] {
+                        check(
+                            managed_list_ok(list.iter(), managed_option_ok),
+                            format!(
+                                "agent_integrations[{i}].launch.startup_turns.{field} must hold at most 64 distinct entries of at most 64 bytes, each [A-Za-z0-9][-A-Za-z0-9_]* (options start with - or --)"
+                            ),
+                        );
+                    }
+                    let lists = [
+                        &turns.value_options,
+                        &turns.optional_value_options,
+                        &turns.switches,
+                    ];
+                    check(
+                        (0..lists.len()).all(|left| {
+                            (left + 1..lists.len()).all(|right| {
+                                !lists[left].iter().any(|flag| lists[right].contains(flag))
+                            })
+                        }),
+                        format!(
+                            "agent_integrations[{i}].launch.startup_turns declares an option in more than one list"
                         ),
                     );
                 }
@@ -3773,7 +4048,7 @@ impl PluginManifest {
                 "the speech.input capability requires api_version >= 74".into(),
             );
         }
-        for cap in ["suggestions.read", "suggestions.write"] {
+        for cap in ["suggestions.read", "suggestions.write", "search.provide"] {
             if self.capabilities.iter().any(|c| c.as_str() == cap) {
                 check(
                     self.api_version >= 75,
@@ -3808,12 +4083,13 @@ impl PluginManifest {
                         && u.files.is_none()
                         && !u.web_images
                         && !u.deep_link
+                        && u.search.is_none()
                         && u.placement.is_none()
                         && !u.split_view
                         && u.visible_when.is_none()
                         && u.terminal.is_empty(),
                     format!(
-                        "ui[{i}]: title, icon, entry, files, web_images, deep_link, placement, split_view, visible_when and terminal are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, files, web_images, deep_link, search, placement, split_view, visible_when and terminal are only valid on a page slot"
                     ),
                 );
                 continue;
@@ -3836,6 +4112,28 @@ impl PluginManifest {
                 !u.web_images || self.api_version >= PAGE_WEB_IMAGES_API_VERSION,
                 format!("ui[{i}].web_images requires api_version >= {PAGE_WEB_IMAGES_API_VERSION}"),
             );
+            if let Some(call) = &u.search {
+                check(
+                    self.api_version >= PAGE_SEARCH_API_VERSION,
+                    format!("ui[{i}].search requires api_version >= {PAGE_SEARCH_API_VERSION}"),
+                );
+                check(
+                    self.capabilities
+                        .iter()
+                        .any(|c| c.as_str() == "search.provide"),
+                    format!("ui[{i}].search requires the search.provide capability"),
+                );
+                check(
+                    u.deep_link,
+                    format!("ui[{i}].search requires deep_link = true, which opens its results"),
+                );
+                check(
+                    self.provider_calls.iter().any(|c| &c.name == call),
+                    format!(
+                        "ui[{i}].search {call:?} must name one of this plugin's provider_calls"
+                    ),
+                );
+            }
             if let Some(folder) = &u.files {
                 check(
                     self.api_version >= PAGE_FILES_API_VERSION,
@@ -4391,6 +4689,45 @@ mod tests {
     }
 
     #[test]
+    fn page_search_needs_its_permission_a_deep_link_and_a_declared_call() {
+        let page = |version: u32, capabilities: &str, extra: &str| {
+            format!(
+                "{HEAD}{version}\ncapabilities = [\"runtime.worker\"{capabilities}]\n\n\
+                 [runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n\n\
+                 [[provider_calls]]\nname = \"notes.find\"\n\n\
+                 [[ui]]\nslot = \"page\"\nid = \"b\"\ntitle = \"B\"\nentry = \"x.html\"\n{extra}"
+            )
+        };
+        let grant = ", \"search.provide\"";
+        let linked = "deep_link = true\nsearch = \"notes.find\"\n";
+        let m = PluginManifest::from_toml_str(&page(75, grant, linked)).expect("parses");
+        assert_eq!(m.page_search("b").unwrap().name, "notes.find");
+        assert!(m.page_search("other").is_none());
+        rejects(&[
+            (
+                "old version",
+                page(74, "", linked),
+                "requires api_version >= 75",
+            ),
+            (
+                "no permission",
+                page(75, "", linked),
+                "search.provide capability",
+            ),
+            (
+                "no deep link",
+                page(75, grant, "search = \"notes.find\"\n"),
+                "requires deep_link",
+            ),
+            (
+                "unknown call",
+                page(75, grant, "deep_link = true\nsearch = \"x\"\n"),
+                "must name one of",
+            ),
+        ]);
+    }
+
+    #[test]
     fn page_deep_link_is_a_page_only_opt_in_and_values_are_checked() {
         let page = |extra: &str| {
             format!(
@@ -4732,6 +5069,40 @@ mod tests {
                 "exactly one ui slot",
             ),
         ]);
+    }
+
+    #[test]
+    fn cli_command_opt_in_requires_its_api_version_and_no_client_action() {
+        let commands = "[[commands]]\nid = \"repo.status\"\ncli = \"daemon\"\n";
+        let action = open_ui_link_toml(75, "\"browser_open\"", "row-badge", "row-badge");
+        rejects(&[
+            (
+                "CLI before API 75",
+                format!("{HEAD}74\n{commands}"),
+                "cli requires api_version >= 75",
+            ),
+            (
+                "CLI identity that cannot be passed before --",
+                format!("{HEAD}75\n{}", commands.replace("repo.status", "--status")),
+                "id cannot start with '-'",
+            ),
+            (
+                "CLI with an action",
+                action.replace("[commands.action]", "cli = \"session\"\n[commands.action]"),
+                "cli cannot be used with a client action",
+            ),
+        ]);
+        for (text, context) in [
+            ("daemon", CommandCliContext::Daemon),
+            ("session", CommandCliContext::Session),
+        ] {
+            let manifest = PluginManifest::from_toml_str(&format!(
+                "{HEAD}75\n{}",
+                commands.replace("daemon", text)
+            ))
+            .unwrap();
+            assert_eq!(manifest.commands[0].cli, Some(context));
+        }
     }
 
     fn grouped_commands_toml(api_version: u32, groups: &str, commands: &str) -> String {

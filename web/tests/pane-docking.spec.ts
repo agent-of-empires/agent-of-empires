@@ -91,7 +91,9 @@ async function terminalAfterPendingDiff(page: Page) {
   await page.goto(`/session/${SESSION}`);
   await terminalBelowDiff(page);
   const diff = await tabCenter(page, "diff");
-  await dragTab(page, "terminal:pinch-test:0", { x: diff.x + 24, y: diff.y });
+  await dragTab(page, "terminal:pinch-test:0", { x: diff.x + 24, y: diff.y }, async () => {
+    await expect(page.getByTestId("pane-insertion-marker")).toBeVisible();
+  });
   await expect.poll(() => dockGroupCount(page, "right")).toBe(1);
   await expect(page.getByTestId("pane-tab-terminal:pinch-test:0")).toHaveAttribute("aria-selected", "true");
   return {

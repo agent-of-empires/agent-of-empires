@@ -8,16 +8,17 @@ use std::time::Instant;
 
 use ratatui::layout::Rect;
 use ratatui_textarea::TextArea;
+use tokio::task::JoinSet;
 
 use super::input::{Focus, Intent};
 use super::queue::QueueMirror;
 use super::reducer::AcpTranscript;
 use super::{slash, PromptDraft};
-use crate::acp::client::{HttpClient, PluginCommandView, WsHandle};
+use crate::acp::client::{HttpClient, HttpError, PluginCommandView, WsHandle};
 use crate::acp::session_paths::SessionPathRoots;
 use crate::acp::state::{AvailableCommand, SessionNotice};
-use crate::daemon::DaemonEndpoint;
 use crate::daemon::QueuedPromptView;
+use crate::daemon::{DaemonEndpoint, WsError};
 use crate::plugin::ui_state::{Notification, UiSnapshot};
 use crate::session::config::NoticePolicy;
 use crate::tui::components::hover::HoverState;
@@ -52,9 +53,15 @@ pub struct StructuredViewState {
     /// make the highlighted request diverge from the request the keys resolve.
     pub selected_approval: Option<String>,
     pub ws: Option<WsHandle>,
-    /// True once a reduced state has arrived since the socket last dropped or
-    /// lagged. Gates actions with side effects the Daemon may have outdated.
-    pub snapshot_fresh: bool,
+    /// The user has this view open; it began as the preview of a row.
+    pub opened: bool,
+    /// The view was opened while no stream could say so.
+    pub opened_offline: bool,
+    /// The reconnect running off the UI loop, if any.
+    pub reconnect: JoinSet<Result<WsHandle, WsError>>,
+    /// The queue refresh running off the UI loop. A newer queue change replaces it, so
+    /// its older answer is never applied.
+    pub queue_refresh: JoinSet<Result<Vec<QueuedPromptView>, HttpError>>,
     /// Toast banner that appears briefly above the composer, e.g.
     /// "prompt sent" or an HTTP error.
     pub toast: Option<ToastBanner>,
@@ -142,6 +149,9 @@ pub struct StructuredViewState {
     /// resolve the `u16::MAX` "stick to bottom" sentinel to a concrete position.
     /// Interior-mutable: the render borrows the state immutably. See `apply_scroll`.
     pub last_scroll_max: std::cell::Cell<u16>,
+    /// First line of the prompt that the last frame kept in a row at the top, if any.
+    /// Interior-mutable for the same reason.
+    pub prompt_above: Cell<Option<u16>>,
     /// Whether thoughts render in full instead of as one preview line
     /// (transcript `e`). Reasoning is often the part that explains a turn, so
     /// collapsing is a choice rather than the only option.
@@ -493,7 +503,10 @@ impl StructuredViewState {
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
-            snapshot_fresh: false,
+            opened: false,
+            opened_offline: false,
+            reconnect: JoinSet::new(),
+            queue_refresh: JoinSet::new(),
             toast: None,
             dismissed_notices: HashSet::new(),
             notice_policy: NoticePolicy::default(),
@@ -521,6 +534,7 @@ impl StructuredViewState {
             choice: None,
             auto_presented_elicitation: None,
             last_scroll_max: std::cell::Cell::new(0),
+            prompt_above: Cell::new(None),
             compaction_reminder_percent: None,
             accepted_submits: 0,
             submit_rejected: false,
@@ -532,6 +546,14 @@ impl StructuredViewState {
             show_full_thinking: false,
             transcript_cache: RefCell::new(None),
             tool_diffs: RefCell::default(),
+        }
+    }
+
+    pub fn set_opened(&mut self, opened: bool) {
+        self.opened = opened;
+        match &self.ws {
+            Some(ws) => ws.set_opened(opened),
+            None => self.opened_offline |= opened,
         }
     }
 
@@ -581,6 +603,84 @@ impl StructuredViewState {
     /// (#4001).
     pub fn is_busy(&self) -> bool {
         self.transcript.turn_active || self.in_flight || self.ws.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_native_ready_for_test(&mut self) {
+        self.ws = Some(WsHandle::for_test());
+        self.transcript.native_snapshot_seq = Some(1);
+        self.transcript.connection_ready = true;
+    }
+
+    pub fn native_input_available(&self) -> bool {
+        self.ws.is_some()
+            && self.transcript.native_snapshot_seq.is_some()
+            && self.transcript.connection_ready
+            && self.transcript.connection_unavailable.is_none()
+    }
+
+    pub fn host_prompt_intent(&self) -> Option<uuid::Uuid> {
+        if self.ws.is_some()
+            && self.transcript.native_snapshot_seq.is_some()
+            && self.transcript.connection_unavailable.is_none()
+        {
+            self.transcript.host_prompt_intent
+        } else {
+            None
+        }
+    }
+
+    /// Reply authority is request-specific while Original establishment is pending.
+    /// Transport and a fresh canonical snapshot remain mandatory for both sources.
+    pub fn can_decide(&self, nonce: &str) -> bool {
+        self.ws.is_some()
+            && self.transcript.native_snapshot_seq.is_some()
+            && (self.native_input_available()
+                || self
+                    .transcript
+                    .original_decision_nonces
+                    .iter()
+                    .any(|original| original.0 == nonce))
+    }
+
+    pub fn can_submit_prompt_intent(&self) -> bool {
+        self.ws.is_some()
+            && self.transcript.native_snapshot_seq.is_some()
+            && self.transcript.connection_unavailable.is_none()
+            && (self.transcript.connection_ready || self.transcript.prompt_wake_eligible)
+    }
+
+    pub fn can_accept_choice(&self) -> bool {
+        self.choice
+            .as_ref()
+            .is_none_or(|choice| match &choice.purpose {
+                ChoicePurpose::OpenLink => true,
+                ChoicePurpose::Mode | ChoicePurpose::Toggle => self.native_input_available(),
+                ChoicePurpose::Approval { nonce } => {
+                    self.can_decide(nonce)
+                        && self
+                            .transcript
+                            .pending_approvals
+                            .iter()
+                            .any(|pending| pending.nonce == *nonce)
+                }
+                ChoicePurpose::Elicitation { nonce, .. }
+                | ChoicePurpose::ElicitationUrl { nonce, .. } => {
+                    self.can_decide(nonce)
+                        && self
+                            .transcript
+                            .pending_elicitations
+                            .iter()
+                            .any(|pending| pending.nonce == *nonce)
+                }
+            })
+    }
+
+    /// Drop the socket, its native input authority, and the submit lock.
+    pub fn disconnect_management(&mut self) {
+        self.ws = None;
+        self.in_flight = false;
+        self.transcript.revoke_native_authority();
     }
 
     /// Whether the status line shows the working banner: a turn in progress, or
