@@ -163,3 +163,62 @@ test("phone title Hide wins over a phone overflow Pin queued behind sidebar Unpi
   await expect(hiddenRow).toBeVisible();
   await expect(hiddenRow.getByTestId("sidebar-pinned-mark")).toHaveCount(0);
 });
+
+test("phone Pin yields to an external Unpin before the first post-receipt read", async ({ page }) => {
+  const listPath = "/api/sessions?state=untrashed";
+  const pinPath = "/api/sessions/plan/pin";
+  let plan = { ...SESSIONS[0]!, pinned_at: null as string | null };
+  let revision = 1;
+  const headers = () => ({ "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": String(revision) });
+  const staleStarted = Promise.withResolvers<void>();
+  const releaseStale = Promise.withResolvers<void>();
+  let holdNextRead = false;
+  await page.route(/\/api\/sessions(\?.*)?$/, async (route) => {
+    const response = { headers: headers(), json: { sessions: [plan], workspace_ordering: [] } };
+    if (holdNextRead && route.request().url().endsWith(listPath)) {
+      holdNextRead = false;
+      staleStarted.resolve();
+      await releaseStale.promise;
+    }
+    await route.fulfill(response);
+  });
+  await page.route(
+    (url) => url.pathname === pinPath,
+    async (route) => {
+      expect(route.request().method()).toBe("PATCH");
+      expect(route.request().postDataJSON()).toEqual({ pinned: true });
+      plan = { ...plan, pinned_at: "2026-01-01T00:00:00Z" };
+      revision = 2;
+      await route.fulfill({ headers: headers(), json: plan });
+    },
+  );
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/session/plan");
+  const more = page.locator("header").getByRole("button", { name: "More options", exact: true });
+  await more.click();
+  const pin = page.getByRole("menuitem", { name: "Pin", exact: true });
+  await expect(pin).toBeVisible();
+  holdNextRead = true;
+  try {
+    // The list poll is single-flight. Hold a pre-PATCH snapshot while both writes settle.
+    await staleStarted.promise;
+    await pin.click();
+    await waitForResponseBody(page, pinPath);
+    await more.click();
+    await expect(page.getByRole("menuitem", { name: "Unpin", exact: true })).toBeVisible();
+    plan = { ...plan, pinned_at: null };
+    revision = 3;
+  } finally {
+    releaseStale.resolve();
+  }
+  await page.waitForResponse(
+    (response) => response.url().endsWith(listPath) && response.headers()["aoe-runtime-revision"] === "3",
+  );
+  await expect(pin, "overflow follows the newer Unpin on the server").toBeVisible({ timeout: 5000 });
+  await page.keyboard.press("Escape");
+  await openMobileSidebar(page);
+  const row = page.getByTestId("sidebar-session-row").filter({ hasText: "Plan" });
+  await expect(row).toBeVisible();
+  await expect(row.getByTestId("sidebar-pinned-mark")).toHaveCount(0);
+});

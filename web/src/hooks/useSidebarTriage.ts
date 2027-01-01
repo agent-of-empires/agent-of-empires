@@ -88,7 +88,8 @@ export function createSessionPinActions(): SessionPinActions {
       let next: Map<string, OptimisticTriage> | undefined;
       for (const row of sessions) {
         const intent = pending.get(row.id);
-        if (intent && started > (readAfter.get(intent) ?? Infinity) && intent.pinned === (row.pinned_at != null)) {
+        // The first admitted read after the receipt may already reflect another Client's write.
+        if (intent && started > (readAfter.get(intent) ?? Infinity)) {
           next ??= new Map(pending);
           next.delete(row.id);
         }
