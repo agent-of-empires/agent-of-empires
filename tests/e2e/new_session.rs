@@ -196,10 +196,12 @@ async fn test_quit_creation_waits_for_cancellation_admission_before_exit() {
     let project = h.project_path();
     h.spawn_tui();
     h.wait_for_runtime_ready();
-    let endpoint = agent_of_empires::daemon::local_unix_endpoint(
-        app_dir_in(h.home_path()).join("daemon/api.sock"),
-        None,
-    );
+    // RuntimeConnection compares the endpoint's app directory to the daemon's canonical namespace.
+    let app_dir = app_dir_in(h.home_path())
+        .canonicalize()
+        .expect("canonicalize isolated app directory");
+    let endpoint =
+        agent_of_empires::daemon::local_unix_endpoint(app_dir.join("daemon/api.sock"), None);
     let mut connection = RuntimeConnection::connect(&endpoint, None).await.unwrap();
     h.send_keys("n");
     h.wait_for(" New Session ");
