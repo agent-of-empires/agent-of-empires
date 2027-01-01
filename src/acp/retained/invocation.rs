@@ -78,6 +78,28 @@ impl Invocations {
             .floor_record::<u64>(self.removed, index)?
             .is_none_or(|(position, _)| position != index))
     }
+    pub fn reading_order(&self) -> io::Result<Vec<u64>> {
+        let mut order: Vec<u64> = (0..self.rows.len()).collect();
+        for position in 0..order.len() {
+            let row = self.rows.read(order[position])?;
+            if row.kind != Kind::SessionCleared {
+                continue;
+            }
+            let Some(cut) = row.clear_after_seq else {
+                continue;
+            };
+            let mut start = position;
+            while start > 0 {
+                let previous = self.rows.read(order[start - 1])?;
+                if previous.kind == Kind::SessionCleared || previous.seq <= cut {
+                    break;
+                }
+                start -= 1;
+            }
+            order[start..=position].rotate_right(1);
+        }
+        Ok(order)
+    }
     pub fn completion(&self, start: u64) -> io::Result<Option<super::records::Owned<RowOf<Disk>>>> {
         match self
             .context

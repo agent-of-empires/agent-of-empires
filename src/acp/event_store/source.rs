@@ -135,8 +135,13 @@ impl EventStore {
                     blob.read_at_exact(&mut bytes, usize::try_from(query.offset)?)?;
                     bytes
                 } else {
-                    meta.ends_import =
-                        !meta.invalid && matches_header(&source, &["AcpSessionAssigned"])?;
+                    if !meta.invalid && matches_header(&source, &["AcpSessionAssigned"])? {
+                        if valid_session_assigned(&source)? {
+                            meta.ends_import = true;
+                        } else {
+                            meta.invalid = true;
+                        }
+                    }
                     if !meta.invalid && matches_header(&source, &["AcpConnectionUnavailable"])? {
                         if valid_connection_unavailable(&source)? {
                             meta.connection_unavailable = true;
@@ -170,6 +175,11 @@ struct Page {
 }
 
 #[derive(serde::Deserialize)]
+enum SessionAssignedRecord {
+    AcpSessionAssigned { acp_session_id: String },
+}
+
+#[derive(serde::Deserialize)]
 enum ConnectionUnavailableRecord {
     AcpConnectionUnavailable {
         source: crate::acp::state::AcpConnectionSource,
@@ -189,6 +199,17 @@ impl io::Read for BlobReader<'_, '_> {
         self.offset += count as u64;
         Ok(count)
     }
+}
+
+fn valid_session_assigned(source: &BlobSource<'_, '_>) -> io::Result<bool> {
+    let reader = BlobReader { source, offset: 0 };
+    Ok(
+        serde_json::from_reader::<_, SessionAssignedRecord>(reader).is_ok_and(
+            |SessionAssignedRecord::AcpSessionAssigned { acp_session_id }| {
+                !acp_session_id.is_empty()
+            },
+        ),
+    )
 }
 
 fn valid_connection_unavailable(source: &BlobSource<'_, '_>) -> io::Result<bool> {

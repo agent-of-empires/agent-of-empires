@@ -50,14 +50,16 @@ pub(super) fn document<'a>(
     let backend = Disk::new(Rc::clone(context));
     let mut times = super::render::TurnTimes::new();
     let now = crate::time::Timestamp::now();
+    let order = invocations.reading_order()?;
     let mut index = 0;
-    while index < rows.len() {
+    while index < order.len() {
         check(&current)?;
-        if !invocations.visible(index)? {
+        let row_index = order[index];
+        if !invocations.visible(row_index)? {
             index += 1;
             continue;
         }
-        let row = rows.read(index)?;
+        let row = rows.read(row_index)?;
         if let Some(zone) = message_zone {
             let agent_reply = matches!(row.kind, Kind::Message | Kind::Thinking | Kind::ToolStart);
             if times.show(row.kind, row.unprompted_turn, agent_reply) && !row.imported {
@@ -71,11 +73,12 @@ pub(super) fn document<'a>(
         match row.kind {
             Kind::Message | Kind::Thinking => {
                 let mut end = index + 1;
-                while end < rows.len() {
-                    if !invocations.visible(end)? {
+                while end < order.len() {
+                    let next_index = order[end];
+                    if !invocations.visible(next_index)? {
                         break;
                     }
-                    let next = rows.read(end)?;
+                    let next = rows.read(next_index)?;
                     if next.kind != row.kind || !backend.equal(&row.group_id, next.group_id)? {
                         break;
                     }
@@ -85,10 +88,10 @@ pub(super) fn document<'a>(
                     row.text
                 } else {
                     let mut writer = context.spool.writer();
-                    for position in index..end {
+                    for &row_position in &order[index..end] {
                         context
                             .spool
-                            .copy_to(rows.read(position)?.text, &mut writer)?;
+                            .copy_to(rows.read(row_position)?.text, &mut writer)?;
                     }
                     writer.finish()?
                 };
@@ -170,7 +173,7 @@ pub(super) fn document<'a>(
                 document.blank_lines(1)?;
             }
             Kind::ToolStart => {
-                let completion = invocations.completion(index)?;
+                let completion = invocations.completion(row_index)?;
                 tool(
                     context,
                     &mut document,
