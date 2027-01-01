@@ -8,6 +8,12 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+async fn stop_failed_funnel_step(child: &mut Child) {
+    if let Err(error) = child.kill().await {
+        tracing::warn!(target: "serve.tunnel", %error, "could not stop failed tailscale funnel command");
+    }
+}
+
 /// Manages a public-HTTPS tunnel.
 pub struct TunnelHandle {
     /// None for Tailscale (no child process to supervise).
@@ -317,7 +323,7 @@ impl TunnelHandle {
                     info!(source = "tailscale funnel", "{}", line);
                     if let Some(url) = extract_funnel_activation_url(&line) {
                         if let Some(tx) = activation_tx.lock().ok().and_then(|mut g| g.take()) {
-                            let _ = tx.send(url);
+                            _ = tx.send(url);
                         }
                     }
                 }
@@ -336,7 +342,7 @@ impl TunnelHandle {
             biased;
             maybe_url = &mut activation_rx => {
                 // Tailscale told us exactly how to fix this.
-                let _ = child.kill().await;
+                stop_failed_funnel_step(&mut child).await;
                 let detail = match maybe_url {
                     Ok(url) => format!(
                         "Enable it here (the link is specific to this node):\n  {url}"
@@ -357,13 +363,13 @@ impl TunnelHandle {
             res = tokio::time::timeout(STEP_TIMEOUT, child.wait()) => match res {
                 Ok(Ok(status)) => status,
                 Ok(Err(e)) => {
-                    let _ = child.kill().await;
+                    stop_failed_funnel_step(&mut child).await;
                     let e = anyhow::anyhow!("failed to wait on tailscale funnel: {e}");
                     return Err(guard.fail(e).await);
                 }
                 Err(_) => {
                     // Stop it first, so it can't change the Funnel port while the reset reads it.
-                    let _ = child.kill().await;
+                    stop_failed_funnel_step(&mut child).await;
                     let e = anyhow::anyhow!(
                         "tailscale funnel timed out after {}s; your node may not have \
                          HTTPS certs enabled or Funnel may not be enabled in your tailnet \
@@ -558,17 +564,30 @@ impl TunnelHandle {
         let mut child = child_arc.lock().await;
         if let Some(id) = child.id() {
             tracing::info!(target: "serve.tunnel", pid = id, "sending SIGTERM to cloudflared");
-            let _ = nix::sys::signal::kill(
+            match nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(id as i32),
                 nix::sys::signal::Signal::SIGTERM,
-            );
+            ) {
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                Err(error) => {
+                    tracing::warn!(target: "serve.tunnel", %error, pid = id, "could not signal cloudflared")
+                }
+            }
         }
         match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
-            Ok(_) => tracing::info!(target: "serve.tunnel", "Cloudflare tunnel stopped cleanly"),
-            Err(_) => {
-                tracing::warn!(target: "serve.tunnel", "Cloudflare tunnel did not stop in 5s, killing");
-                let _ = child.kill().await;
+            Ok(Ok(_)) => {
+                tracing::info!(target: "serve.tunnel", "Cloudflare tunnel stopped cleanly");
+                return;
             }
+            Ok(Err(error)) => {
+                tracing::warn!(target: "serve.tunnel", %error, "could not wait for cloudflared; killing")
+            }
+            Err(_) => {
+                tracing::warn!(target: "serve.tunnel", "Cloudflare tunnel did not stop in 5s, killing")
+            }
+        }
+        if let Err(error) = child.kill().await {
+            tracing::warn!(target: "serve.tunnel", %error, "could not kill cloudflared");
         }
     }
 

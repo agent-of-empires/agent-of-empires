@@ -1369,7 +1369,7 @@ mod tests {
                     assert_eq!(committed.acp_load_session_capable, None);
                     assert_eq!(state.instances.read().await.iter().find(|row| row.id == id).unwrap().acp_load_session_capable, Some(capable));
                     listener.abort();
-                    let _ = listener.await;
+                    _ = listener.await;
                     managed.stop_and_forget().await;
                 }
             })
@@ -1452,7 +1452,7 @@ mod tests {
                     assert_eq!(stopped.status, Status::Stopped);
                     let stopped_generation = stopped.lifecycle_generation;
                     listener.abort();
-                    let _ = listener.await;
+                    _ = listener.await;
                     let error = tokio::task::spawn_blocking(move || {
                         let native = NativeSessionStore::open(state, "test", Some(id)).unwrap();
                         row.commit_created_launch(&native, generation, Status::Idle)

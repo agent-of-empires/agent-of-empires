@@ -120,7 +120,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             Some(registered),
         );
         lease.retirement().record_construction_drain(task);
-        let _ = ready.send(());
+        _ = ready.send(());
     }
 
     fn spawn_drain(
@@ -365,7 +365,7 @@ impl PublicationWait {
                     Self::Registry(id) => {
                         #[cfg(any(test, debug_assertions))]
                         if let Some(entered) = DEFERRED_REGISTRY_OBSERVED.lock().unwrap().take() {
-                            let _ = entered.send(());
+                            _ = entered.send(());
                         }
                         return worker_registry::acquire_registry_lock(&id).map(drop);
                     }
@@ -384,7 +384,7 @@ impl PublicationWait {
                     Err(error) if error.is::<worker_registry::RegistryBusy>() => {
                         #[cfg(any(test, debug_assertions))]
                         if let Some(entered) = DEFERRED_REGISTRY_OBSERVED.lock().unwrap().take() {
-                            let _ = entered.send(());
+                            _ = entered.send(());
                         }
                         worker_registry::acquire_registry_lock(&id).map(drop)
                     }
@@ -590,8 +590,8 @@ impl<S: BroadcastSink> Drain<S> {
                 .filter(|observer| observer.matches(&self.session_id, data.event.as_ref()))
                 .and_then(|observer| observer.before_lock.take());
             if let Some((entered, release)) = gate {
-                let _ = entered.send((data.metadata.scope, self.history_scope.clone()));
-                let _ = release.await;
+                _ = entered.send((data.metadata.scope, self.history_scope.clone()));
+                _ = release.await;
             }
         }
         loop {
@@ -1092,8 +1092,8 @@ impl<S: BroadcastSink> Drain<S> {
                             .unwrap()
                             .take();
                         if let Some((entered, release)) = gate {
-                            let _ = entered.send(());
-                            let _ = release.await;
+                            _ = entered.send(());
+                            _ = release.await;
                         }
                     }
                     return;
@@ -1616,7 +1616,7 @@ impl<S: BroadcastSink> Drain<S> {
                     .await
             };
         if let Some(journal) = data.journal_publication.take() {
-            let _ = journal.send(matches!(
+            _ = journal.send(matches!(
                 publication,
                 OwnedPublication::Published { current: true }
             ));
@@ -1842,7 +1842,7 @@ impl<S: BroadcastSink> Drain<S> {
         let Ok(Some(registry)) = worker_registry::try_registry_lock(&self.session_id) else {
             #[cfg(any(test, debug_assertions))]
             if let Some(entered) = DEFERRED_REGISTRY_OBSERVED.lock().unwrap().take() {
-                let _ = entered.send(());
+                _ = entered.send(());
             }
             return Err(());
         };
@@ -1855,7 +1855,7 @@ impl<S: BroadcastSink> Drain<S> {
             Err(_) => {
                 #[cfg(any(test, debug_assertions))]
                 if let Some(entered) = DEFERRED_REGISTRY_OBSERVED.lock().unwrap().take() {
-                    let _ = entered.send(());
+                    _ = entered.send(());
                 }
                 return Err(());
             }
@@ -2246,7 +2246,7 @@ impl<S: BroadcastSink> Drain<S> {
         };
         if !installed {
             // Whatever won owns the runner; release only this channel.
-            let _ = client.shutdown().await;
+            _ = client.shutdown().await;
             return None;
         }
         // The runner settled the lost channel's reverse calls, and the lost
@@ -2265,10 +2265,10 @@ impl<S: BroadcastSink> Drain<S> {
         match recovery {
             Ok((agents, tasks)) => {
                 if !agents.is_empty() {
-                    let _ = client.resume_background_tailing(agents).await;
+                    _ = client.resume_background_tailing(agents).await;
                 }
                 if !tasks.is_empty() {
-                    let _ = client.resume_task_tailing(tasks).await;
+                    _ = client.resume_task_tailing(tasks).await;
                 }
             }
             Err(error) => {
@@ -2355,8 +2355,8 @@ impl<S: BroadcastSink> Drain<S> {
                 ..
             }) = observation
             {
-                let _ = entered.send(());
-                let _ = release.await;
+                _ = entered.send(());
+                _ = release.await;
                 Some(contended)
             } else {
                 None
@@ -2376,7 +2376,7 @@ impl<S: BroadcastSink> Drain<S> {
                 Err(worker_registry::RegistryBusy) => {
                     #[cfg(any(test, debug_assertions))]
                     if let Some(entered) = contended.take() {
-                        let _ = entered.send(());
+                        _ = entered.send(());
                     }
                     if !self.wait_for_registry(lease).await {
                         return (self, None);
@@ -2543,7 +2543,7 @@ impl<S: BroadcastSink> Drain<S> {
                     _ => {
                         #[cfg(any(test, debug_assertions))]
                         if let Some(entered) = DEFERRED_REGISTRY_OBSERVED.lock().unwrap().take() {
-                            let _ = entered.send(());
+                            _ = entered.send(());
                         }
                         None
                     }
@@ -2575,7 +2575,7 @@ impl<S: BroadcastSink> Drain<S> {
             let mut observed = RESPAWN_BACKOFF_OBSERVED.lock().unwrap();
             if observed.as_ref().is_some_and(|(id, _)| id == session_id) {
                 let (_, entered) = observed.take().unwrap();
-                let _ = entered.send(());
+                _ = entered.send(());
             }
         }
         let container = probe.map_or(ContainerState::Present, |(state, _)| state);
@@ -3648,7 +3648,7 @@ async fn kill_wedged_runner(
         .is_some_and(|record| identity.owns_record(&record))
     {
         if let Ok(socket_path) = worker_registry::socket_path_for(session_id) {
-            let _ = std::fs::remove_file(socket_path);
+            _ = std::fs::remove_file(socket_path);
         }
     }
     control.forget(identity);
@@ -3839,8 +3839,8 @@ mod tests {
         let (entered, waiting) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
         sup.test_run_on_writer(move || {
-            let _ = entered.send(());
-            let _ = released.recv();
+            _ = entered.send(());
+            _ = released.recv();
         });
         tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
@@ -3853,7 +3853,7 @@ mod tests {
         let job = super::super::WorkerPublication::new(move || {
             let mut data = AcpEventData::from_history(Event::startup_error("streaming diagnostic"));
             let result = authority.try_publish_owned(&streaming, &mut data, None, None);
-            let _ = published.send(matches!(result, Ok(OwnedPublication::Published { .. })));
+            _ = published.send(matches!(result, Ok(OwnedPublication::Published { .. })));
         });
         assert!(sup.sink.publish_from_worker(job).await.is_none());
         let parking_drain = recovery_test_drain(&sup, "parking");
@@ -4211,7 +4211,7 @@ mod tests {
                 // The command loop pops the carrier without the lifecycle lock.
                 let carrier = lease.carried_prompts().unwrap();
                 *sup.carrier_snapshot_hook.lock().unwrap() = Some(Box::new(move || {
-                    let _ = carrier.begin_front();
+                    _ = carrier.begin_front();
                 }));
             }
             let restart = sup.try_begin_restart_with_reason(id).await.unwrap();
@@ -4773,7 +4773,7 @@ mod tests {
         assert!(sink
             .durable
             .publish_from_worker(super::super::WorkerPublication::new(move || {
-                let _ = entered.send(());
+                _ = entered.send(());
                 writer_released
                     .recv_timeout(Duration::from_secs(10))
                     .expect("release the actual ordered writer");
@@ -4794,7 +4794,7 @@ mod tests {
         *sink.before_replay.lock().unwrap() = Some(Arc::new(move |event| {
             if matches!(event, Event::SessionNotice { key: Some(key), .. } if key == "restart-budget")
             {
-                let _ = reached.send(Reached::Inline);
+                _ = reached.send(Reached::Inline);
                 budget_released
                     .lock()
                     .unwrap()

@@ -1570,7 +1570,7 @@ impl RunnerShared {
                             if let Some(waiting) =
                                 self.test_native_registry_wait.lock().unwrap().take()
                             {
-                                let _ = waiting.send(());
+                                _ = waiting.send(());
                             }
                             // Keep the selected phase and stamps under lifecycle exclusion.
                             drop(
@@ -1790,9 +1790,10 @@ impl RunnerShared {
             match pending.target {
                 NativeReplyTarget::Handshake(tx) => {
                     let (release, released) = tokio::sync::oneshot::channel();
-                    let _ = tx.send(HandshakeResponse { value, release });
-                    // Original handshake publication precedes the next callback.
-                    let _ = released.await;
+                    if tx.send(HandshakeResponse { value, release }).is_ok() {
+                        // Original handshake publication precedes the next callback.
+                        _ = released.await;
+                    }
                 }
                 NativeReplyTarget::Prompt => match parse_prompt_outcome(value) {
                     Ok(outcome) => {
@@ -2960,7 +2961,7 @@ impl RunnerShared {
                                     // revalidation can reacquire it until this raw wait ends.
                                     #[cfg(test)]
                                     if let Some(waiting) = registry_wait.take() {
-                                        let _ = waiting.send(());
+                                        _ = waiting.send(());
                                     }
                                     drop(worker_registry::acquire_registry_lock(
                                         &attempt.session_id,
@@ -3119,7 +3120,7 @@ impl RunnerShared {
                     // contention, then check the same receipt and frozen scope again.
                     #[cfg(test)]
                     if let Some(waiting) = self.test_native_registry_wait.lock().unwrap().take() {
-                        let _ = waiting.send(());
+                        _ = waiting.send(());
                     }
                     let deadline = *registry_deadline.get_or_insert_with(|| {
                         tokio::time::Instant::now() + Duration::from_secs(3)
@@ -3810,7 +3811,7 @@ impl RunnerShared {
                         (&native.callback_original, &cached.postimage)
                     {
                         assert!(original.attempt.same_source(&cached.receipt.attempt));
-                        let _ = original.postimage.set(Arc::clone(postimage));
+                        _ = original.postimage.get_or_init(|| Arc::clone(postimage));
                     }
                 }
                 if let Some(sid) = cached.receipt.session_id() {
@@ -4521,7 +4522,7 @@ mod tests {
                 .unwrap();
                 shared.capture_native_frame(&line)
             });
-            let _ = framed.send(());
+            _ = framed.send(());
             frames
         });
         let progress = observed.recv_timeout(Duration::from_secs(10));

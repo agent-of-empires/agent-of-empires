@@ -1604,7 +1604,7 @@ mod tests {
                                         }
                                     }
                                 });
-                            let _ = scope.bind_external_launch(&id, config);
+                            drop(scope.bind_external_launch(&id, config));
                             let response = crate::server::api::restart_acp(
                                 State(state.clone()),
                                 Path(id.clone()),

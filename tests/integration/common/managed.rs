@@ -279,13 +279,18 @@ impl ManagedClient {
             .any(|row| row.id == self.id));
     }
 
-    /// Preserve the real checkpoint before a deliberate SDK-only shutdown stimulus.
-    pub(crate) async fn prepare_for_sdk_shutdown(&self) -> anyhow::Result<()> {
+    /// Preserve the original checkpoint before a test interrupts its owner.
+    pub(crate) async fn prepare_retirement_checkpoint(&self) -> anyhow::Result<()> {
         let _operation = self.retirement.operation.lock().await;
         anyhow::ensure!(
             self.retirement.prepare().await?.is_some(),
-            "SDK-only shutdown requires its still-owned checkpoint"
+            "retirement requires its still-owned checkpoint"
         );
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_for_sdk_shutdown(&self) -> anyhow::Result<()> {
+        self.prepare_retirement_checkpoint().await?;
         self.lease.cancellation().cancel();
         Ok(())
     }
@@ -344,7 +349,7 @@ impl Future for ManagedTask {
             }
         }
         if result.is_ready() {
-            state.task.take();
+            drop(state.task.take());
         }
         result
     }
@@ -532,7 +537,7 @@ impl ManagedRetirement {
             Ok(prepared)
         })
         .await??;
-        let _ = self.prepared.set(prepared.clone());
+        _ = self.prepared.set(prepared.clone());
         Ok(Some(prepared))
     }
 
@@ -716,7 +721,7 @@ impl InputBindings {
                         inputs.template.clone(),
                         inputs.first.take().unwrap_or_default(),
                     );
-                    state.bound.insert(key, inputs);
+                    _ = state.bound.insert(key, inputs);
                     return Ok(claimed);
                 }
                 if let Some(inputs) = state.bound.get_mut(&key) {
@@ -1193,7 +1198,7 @@ impl ManagedScope {
                 if agent_write.write_all(b"\n").await.is_err() {
                     return;
                 }
-                let _ = sent.send(());
+                _ = sent.send(());
             }
         });
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -1239,7 +1244,7 @@ impl ManagedScope {
                         }
                     }
                 } else {
-                    let _ = reply.send(line);
+                    _ = reply.send(line);
                 }
             }
         });
@@ -1392,11 +1397,11 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         if crate::agents::get_agent(agent_key).is_none() {
             crate::session::config::update_config(|settings| {
-                settings
+                _ = settings
                     .session
                     .custom_agents
                     .insert(agent_key.into(), quote(&wrapper));
-                settings
+                _ = settings
                     .session
                     .agent_acp_cmd
                     .insert(agent_key.into(), quote(&wrapper));
@@ -2122,7 +2127,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             .chain(self.states.iter().cloned())
             .collect::<Vec<_>>();
         for creator in self.creators.drain(..) {
-            let _ = creator.await;
+            _ = creator.await;
         }
         // Capture the actual constructors before cancellation can remove their entries.
         for state in &states {
@@ -2392,7 +2397,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             task.abort();
         }
         for task in &self.helpers {
-            let _ = task.clone().await;
+            _ = task.clone().await;
         }
         if !errors.is_empty() {
             return Err(errors.join("; "));
@@ -2400,8 +2405,8 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         // All actual controller ACKs, original processes and producer tasks settled.
         self.native_launches.lock().unwrap().clear();
         self.leases.lock().unwrap().clear();
-        self.runner_override.lock().unwrap().take();
-        self.options.lock().unwrap().take();
+        drop(self.runner_override.lock().unwrap().take());
+        drop(self.options.lock().unwrap().take());
         *self.inputs.state.lock().unwrap() = InputState::default();
         self.retirements.clear();
         self.directories.lock().unwrap().clear();
@@ -2793,8 +2798,8 @@ mod safety_tests {
 
     impl Drop for Sentinel {
         fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            _ = self.child.kill();
+            _ = self.child.wait();
         }
     }
 
@@ -3155,7 +3160,7 @@ mod safety_tests {
                     std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
                     let (entered, started) = tokio::sync::oneshot::channel();
                     let helper = scope.spawn_helper(async move {
-                        let _ = entered.send(());
+                        _ = entered.send(());
                         if mode == 2 {
                             std::future::pending::<()>().await;
                         }
@@ -3164,9 +3169,9 @@ mod safety_tests {
                     started.await.unwrap();
                     if mode == 2 {
                         helper.abort();
-                        let _ = helper.await;
+                        _ = helper.await;
                     } else if mode == 1 {
-                        let _ = helper.await; // Deliberately ignore the consumed JoinError.
+                        _ = helper.await; // Deliberately ignore the consumed JoinError.
                     } else {
                         tokio::time::timeout(Duration::from_secs(5), async {
                             loop {

@@ -155,7 +155,7 @@ fn render_list(
             let mut rows = Vec::new();
             for profile in snapshot.profiles.iter().filter(|profile| profile.listed) {
                 if !profile_sessions_healthy(profile) {
-                    let _ = writeln!(
+                    _ = writeln!(
                         stderr,
                         "warning: profile '{}': unavailable for this listing",
                         terminal_text(&profile.name)
@@ -184,7 +184,7 @@ fn render_list(
         let mut total = 0usize;
         for profile in snapshot.profiles.iter().filter(|profile| profile.listed) {
             if !profile_sessions_healthy(profile) {
-                let _ = writeln!(
+                _ = writeln!(
                     stderr,
                     "warning: profile '{}': unavailable for this listing",
                     terminal_text(&profile.name)
@@ -536,7 +536,7 @@ fn render_show(
     };
     if let Some(timestamp) = timestamp {
         let timestamp = wire_instant_at(timestamp)?;
-        let _ = writeln!(
+        _ = writeln!(
             output,
             "  State:   {} ({})",
             session.state.as_str(),
@@ -676,7 +676,7 @@ fn render_trash(
                 .as_deref()
                 .expect("validated trashed timestamp"),
         )?;
-        let _ = writeln!(
+        _ = writeln!(
             output,
             "  {}  {}  (trashed {})",
             session.id,
