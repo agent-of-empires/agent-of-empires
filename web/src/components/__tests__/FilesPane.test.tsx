@@ -234,6 +234,20 @@ describe("FilesPane", () => {
     expect(del).not.toHaveBeenCalled();
   });
 
+  it("keeps a folder's actions after a change inside it", async () => {
+    editingOn();
+    vi.spyOn(api, "moveSessionEntry").mockResolvedValue({ ok: true });
+    const onEntryMoved = vi.fn();
+    render(<FilesPane sessionId="s41" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    fireEvent.keyDown(await screen.findByRole("button", { name: "main.rs" }), { key: "F2" });
+    fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "lib.rs" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    await waitFor(() => expect(onEntryMoved).toHaveBeenCalled());
+    fireEvent.keyDown(screen.getByRole("button", { name: "src" }), { key: "F2" });
+    expect(screen.getByRole("textbox", { name: "New name" })).toBeTruthy();
+  });
+
   it("queues a change behind the one before it, and refuses one on what that change moves in or away", async () => {
     editingOn();
     const first = Promise.withResolvers<{ ok: boolean }>();

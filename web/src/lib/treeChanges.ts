@@ -17,10 +17,13 @@ export function overlapping(sessionId: string, paths: readonly string[]): string
 /** When the Daemon answered each of a Session's changes, with the paths it touched. */
 const answered = new Map<string, { paths: readonly string[]; at: number }[]>();
 
-/** When the Daemon answered changes on paths `path` is, lies in, or holds: a listing from before may show what they replaced. */
+/**
+ * When the Daemon answered changes on `path` or a folder holding it: a listing of its folder from before may show what
+ * they moved away or replaced. A change below it leaves its own entry as it was.
+ */
 export function changedAt(sessionId: string, path: string): number[] {
   return (answered.get(sessionId) ?? [])
-    .filter((change) => change.paths.some((other) => isWithin(other, path) || isWithin(path, other)))
+    .filter((change) => change.paths.some((other) => isWithin(other, path)))
     .map((change) => change.at);
 }
 
