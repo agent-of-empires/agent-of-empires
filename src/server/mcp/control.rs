@@ -1004,9 +1004,13 @@ impl McpServer {
                 terminal_refusal(id, SendKeysError::NotFound).await,
             ));
         };
-        let (readiness, pane) = tokio::task::spawn_blocking(move || pane_readiness(&instance))
+        let (readiness, pane, _) = tokio::task::spawn_blocking(move || pane_readiness(&instance))
             .await
-            .unwrap_or((PaneReadiness::Unreadable, None));
+            .unwrap_or((
+                PaneReadiness::Unreadable,
+                None,
+                crate::tmux::InputLine::Unknown,
+            ));
         match readiness {
             PaneReadiness::InputUnreadable => Err(Box::new(tool_error(INPUT_LINE_UNREADABLE, crate::tmux::InputLine::UNREADABLE_MESSAGE))),
             PaneReadiness::Drafted => Err(Box::new(tool_error(
@@ -1138,6 +1142,7 @@ async fn wait_for_input_prompt(
     id: &str,
 ) -> (PaneReadiness, Option<CheckedSendPane>) {
     let deadline = tokio::time::Instant::now() + PROMPT_READY_TIMEOUT;
+    let mut wait = PromptWait::default();
     loop {
         let instance = state
             .instances
@@ -1149,35 +1154,68 @@ async fn wait_for_input_prompt(
         let Some(instance) = instance else {
             return (PaneReadiness::Gone, None);
         };
-        let checked = tokio::task::spawn_blocking(move || pane_readiness(&instance))
-            .await
-            .unwrap_or((PaneReadiness::NotYet, None));
-        let settled = !matches!(
-            checked.0,
-            PaneReadiness::NotYet | PaneReadiness::Unreadable | PaneReadiness::InputUnreadable
-        );
-        if settled || tokio::time::Instant::now() >= deadline {
-            return checked;
+        let (readiness, pane, line) =
+            tokio::task::spawn_blocking(move || pane_readiness(&instance))
+                .await
+                .unwrap_or((PaneReadiness::NotYet, None, crate::tmux::InputLine::Unknown));
+        if let Some(result) = wait.poll(readiness, line, tokio::time::Instant::now() >= deadline) {
+            return (result, pane);
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+/// A prompt rule can match a box whose text cannot be classified. After a failed
+/// capture, only a prompt with an empty input line on that same read is safe.
+#[derive(Default)]
+struct PromptWait {
+    require_empty: bool,
+}
+
+impl PromptWait {
+    fn poll(
+        &mut self,
+        readiness: PaneReadiness,
+        line: crate::tmux::InputLine,
+        expired: bool,
+    ) -> Option<PaneReadiness> {
+        use PaneReadiness::*;
+        match readiness {
+            InputUnreadable => self.require_empty = true,
+            NotYet | Unreadable => {}
+            AtPrompt
+                if self.require_empty && (line != crate::tmux::InputLine::Empty || expired) => {}
+            _ => return Some(readiness),
+        }
+        expired.then_some(if self.require_empty {
+            InputUnreadable
+        } else {
+            readiness
+        })
     }
 }
 
 /// One fresh capture of the agent's pane, decided by its detection manifest, as `aoe session
 /// show` reads it, and the pane it read, so the send types into that one. A stopped session is
 /// `Gone` before any capture, whose failure would read as `Unreadable`.
-fn pane_readiness(instance: &Instance) -> (PaneReadiness, Option<CheckedSendPane>) {
+fn pane_readiness(
+    instance: &Instance,
+) -> (
+    PaneReadiness,
+    Option<CheckedSendPane>,
+    crate::tmux::InputLine,
+) {
     if matches!(
         instance.status,
         Status::Error | Status::Stopped | Status::Deleting
     ) {
-        return (PaneReadiness::Gone, None);
+        return (PaneReadiness::Gone, None, crate::tmux::InputLine::Unknown);
     }
     let Ok(session) = instance.tmux_session() else {
-        return (PaneReadiness::Gone, None);
+        return (PaneReadiness::Gone, None, crate::tmux::InputLine::Unknown);
     };
     if !session.exists() || session.is_pane_dead() {
-        return (PaneReadiness::Gone, None);
+        return (PaneReadiness::Gone, None, crate::tmux::InputLine::Unknown);
     }
     let pane = session
         .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
@@ -1191,12 +1229,24 @@ fn readiness_in(
     instance: &Instance,
     session: &crate::tmux::Session,
     pane: Option<String>,
-) -> (PaneReadiness, Option<CheckedSendPane>) {
+) -> (
+    PaneReadiness,
+    Option<CheckedSendPane>,
+    crate::tmux::InputLine,
+) {
     let Some(pane) = pane else {
-        return (PaneReadiness::Unreadable, None);
+        return (
+            PaneReadiness::Unreadable,
+            None,
+            crate::tmux::InputLine::Unknown,
+        );
     };
     let Ok(receipt) = CheckedSendPane::capture(instance, session, &pane) else {
-        return (PaneReadiness::Unreadable, None);
+        return (
+            PaneReadiness::Unreadable,
+            None,
+            crate::tmux::InputLine::Unknown,
+        );
     };
     let (detected, input_line, screen) =
         instance.detect_pane_and_input_line_now(&instance.source_profile, session, &pane);
@@ -1209,7 +1259,7 @@ fn readiness_in(
     };
     #[cfg(test)]
     crate::tmux::test_helpers::after_input_check(&pane);
-    (readiness, Some(receipt))
+    (readiness, Some(receipt), input_line)
 }
 
 /// Readiness when no detection plan existed for the session, using configured
@@ -1777,7 +1827,7 @@ blocked_markers = ["reached the concurrent session limit"]
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
 
-        let (readiness, checked) = readiness_in(&instance, &session, Some(pane.clone()));
+        let (readiness, checked, _) = readiness_in(&instance, &session, Some(pane.clone()));
         assert_eq!(readiness, PaneReadiness::DeclaredBlock);
         assert_eq!(
             checked.as_ref().map(CheckedSendPane::pane_id),
@@ -1861,7 +1911,7 @@ blocked_markers = ["reached the concurrent session limit"]
             ("looked-up", Some(pane.clone()), PaneReadiness::AtPrompt),
             ("lookup-failed", None, PaneReadiness::Unreadable),
         ] {
-            let (readiness, checked) = readiness_in(&instance, &session, looked_up.clone());
+            let (readiness, checked, _) = readiness_in(&instance, &session, looked_up.clone());
             assert_eq!(readiness, want, "{case}");
             assert_eq!(
                 checked.as_ref().map(CheckedSendPane::pane_id),
@@ -1989,13 +2039,131 @@ blocked_markers = ["reached the concurrent session limit"]
                     }
                 });
             }
-            let (readiness, checked) = readiness_in(&instance, &session, Some(pane.clone()));
+            let (readiness, checked, _) = readiness_in(&instance, &session, Some(pane.clone()));
             assert_eq!(readiness, want, "{case}");
             assert_eq!(
                 checked.as_ref().map(CheckedSendPane::pane_id),
                 Some(pane.as_str()),
                 "{case}"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn create_wait_does_not_accept_an_unknown_prompt_after_a_failed_read() {
+        use crate::tmux::test_helpers::{
+            fail_screen_captures, on_screen_captured, only_pane_id, TmuxTestSession,
+            INPUT_BOX_SCRIPT,
+        };
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let mut instance = Instance::new("mcp-create-unreadable", "/tmp/aoe-mcp-create-unreadable");
+        instance.source_profile = "default".into();
+        instance.tool = "claude".into();
+        instance.runtime = View::Terminal;
+        instance.status = Status::Idle;
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &instance.source_profile,
+            vec![instance.clone()],
+        );
+        let session = instance.tmux_session().unwrap();
+        let mut args: Vec<String> = ["new-session", "-d", "-s", session.name(), "sh", "-c"]
+            .map(str::to_string)
+            .to_vec();
+        // An explicitly coloured cell is neither faint suggestion text nor a confirmed draft.
+        args.push(INPUT_BOX_SCRIPT.replace("❯ ", "❯ \\033[38;5;244mgrey text\\033[0m"));
+        crate::tmux::utils::append_pane_base_index_args(&mut args, session.name());
+        assert!(crate::tmux::tmux_command()
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+        let _cleanup = TmuxTestSession::from_name(session.name());
+        let pane = only_pane_id(session.name());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let capture = loop {
+            let capture = session.try_capture_pane_in(&pane, 0).unwrap();
+            if capture.contains("grey text") {
+                break capture;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the coloured box shows"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        assert_eq!(
+            instance.input_line_of(&capture),
+            crate::tmux::InputLine::Unknown
+        );
+        assert_eq!(pane_readiness(&instance).0, PaneReadiness::AtPrompt);
+
+        // Both attempts in the first poll fail. The next poll captures the ambiguous box.
+        // Type only after that capture: the following poll must see the person's draft.
+        fail_screen_captures(&pane, 2);
+        let target = pane.clone();
+        on_screen_captured(&pane, move || {
+            assert!(crate::tmux::tmux_command()
+                .args(["send-keys", "-t", &target, "-l", "draft"])
+                .status()
+                .unwrap()
+                .success());
+        });
+        let (ready, checked) = wait_for_input_prompt(&state, &instance.id).await;
+        assert_eq!(ready, PaneReadiness::Drafted);
+        assert_eq!(
+            checked.as_ref().map(CheckedSendPane::pane_id),
+            Some(pane.as_str())
+        );
+        let (sent, _, _, code) = McpServer::new(state)
+            .deliver_terminal_prompt(&instance.id, "typed-by-create".into(), ready, checked)
+            .await;
+        assert!(!sent);
+        assert_eq!(code, Some(INPUT_LINE_BUSY));
+        let screen = session.try_capture_pane_in(&pane, 0).unwrap();
+        assert!(screen.contains("draft") && !screen.contains("typed-by-create"));
+    }
+
+    #[test]
+    fn a_failed_input_read_needs_an_empty_prompt_on_a_later_poll() {
+        use crate::tmux::InputLine;
+        use PaneReadiness::*;
+        let unknown = readiness_of(
+            Some((Some(Status::Idle), "live_prompt_box")),
+            InputLine::Unknown,
+            false,
+        );
+        assert_eq!(unknown, AtPrompt);
+        let mut wait = PromptWait::default();
+        assert_eq!(
+            wait.poll(unknown, InputLine::Unknown, false),
+            Some(AtPrompt)
+        );
+        for (next, line, expired, expected) in [
+            (unknown, InputLine::Unknown, true, InputUnreadable),
+            (NotYet, InputLine::Unknown, true, InputUnreadable),
+            (Unreadable, InputLine::Unknown, true, InputUnreadable),
+            (AtPrompt, InputLine::Empty, true, InputUnreadable),
+            (AtPrompt, InputLine::Empty, false, AtPrompt),
+            (Drafted, InputLine::Draft, false, Drafted),
+            (Waiting, InputLine::Draft, false, Waiting),
+            (DeclaredBlock, InputLine::Unknown, false, DeclaredBlock),
+            (Gone, InputLine::Unknown, false, Gone),
+        ] {
+            let mut wait = PromptWait::default();
+            assert_eq!(
+                wait.poll(InputUnreadable, InputLine::Unreadable, false),
+                None
+            );
+            assert_eq!(wait.poll(NotYet, InputLine::Empty, false), None);
+            assert_eq!(wait.poll(unknown, InputLine::Unknown, false), None);
+            assert_eq!(wait.poll(next, line, expired), Some(expected), "{next:?}");
         }
     }
 
