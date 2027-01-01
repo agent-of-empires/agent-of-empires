@@ -4160,6 +4160,28 @@
       "components": ["web/src/components/StopSessionDialog.tsx"]
     },
     {
+      "id": "session.restart",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "src/hooks/useRestartSession.test.tsx",
+        "src/hooks/__tests__/useCommandActions.test.tsx",
+        "src/components/__tests__/SessionRowSiblingTargets.test.tsx",
+        "tests/session-surface-switch.spec.ts"
+      ],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/hooks/useRestartSession.ts",
+        "web/src/hooks/useRespawnSession.ts",
+        "web/src/hooks/useCommandActions.ts",
+        "web/src/components/StopSessionDialog.tsx",
+        "web/src/components/sidebar/sessionActionTargets.ts",
+        "web/src/components/sidebar/SessionActions.tsx",
+        "web/src/components/sidebar/SessionRowMenu.tsx"
+      ],
+      "notes": "Restart, or Start for a stopped or dormant Session, from the row menu, the phone ⋯ menu and the palette. A Running or Waiting Session is confirmed first; a Structured view Session restarts its worker, a Terminal view one its pane."
+    },
+    {
       "id": "storage.quota-crash-regression",
       "kind": "mocked-playwright",
       "risk": "high",
