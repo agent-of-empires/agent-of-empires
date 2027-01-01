@@ -1828,11 +1828,15 @@ pub(crate) async fn ensure_local_daemon(
     allow_start: bool,
 ) -> Result<(crate::daemon::DaemonEndpoint, Option<u32>)> {
     use clap::Parser;
+    let mut transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
     let service_installed = crate::cli::service::service_installed();
     if service_installed {
+        // Release the lifecycle lock so the manager's Daemon can acquire it
+        // and become the verified owner.
+        drop(transaction);
         wait_for_service_daemon().await?;
+        transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
     }
-    let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
     let existing = match daemon_status() {
         DaemonStatus::Verified(pid) => {
             if transaction.try_lifetime()?.is_some() {
@@ -5833,6 +5837,53 @@ mod tests {
             record.as_object_mut().unwrap().remove("has_passphrase");
         }
         record
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn client_waits_for_install_reservation_before_checking_the_service() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir()?;
+        // Installing holds the lifecycle reservation while the record is not yet
+        // visible to a Client that reads it before the lock.
+        let reservation = crate::daemon::lifecycle::Transaction::acquire().await?;
+        let client =
+            tokio::spawn(async { crate::cli::serve::ensure_local_daemon(Some(""), false).await });
+        tokio::task::yield_now().await;
+        let platform = if cfg!(target_os = "macos") {
+            "launchd"
+        } else {
+            "systemd"
+        };
+        let namespace = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        std::fs::write(
+            app.join("service.json"),
+            serde_json::json!({
+                "schema": 1,
+                "platform": platform,
+                "namespace": namespace,
+                "profile": "main",
+                "is_default_profile": true,
+                "name": "aoe.service",
+                "unit_path": "/tmp/aoe.service",
+                "binary": "/tmp/aoe",
+                "supervised": true,
+            })
+            .to_string(),
+        )?;
+        assert!(
+            !client.is_finished(),
+            "the Client must wait for the lock first"
+        );
+        drop(reservation);
+        let error = client.await?.unwrap_err().to_string();
+        assert!(error.contains("login service is installed"), "{error}");
+        Ok(())
     }
 
     #[tokio::test]
