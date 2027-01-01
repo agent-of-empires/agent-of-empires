@@ -2634,13 +2634,34 @@ pub(crate) fn ensure_folder_trust_config_for_active_agent(
         let wanted = desired
             .as_ref()
             .map(|volume| staged_source(Path::new(&volume.host_path)));
+        // A reused container keeps its original binds, regardless of today's create plan.
+        let replaced = desired
+            .as_ref()
+            .zip(wanted.as_ref())
+            .is_some_and(|(volume, wanted)| {
+                crate::containers::container_interface::host_path_for_mounts(
+                    &mounted.bind_mounts,
+                    mounted
+                        .ordinary_mounts
+                        .iter()
+                        .chain(&mounted.opaque_mounts)
+                        .filter_map(|mount| mount.container_path.to_str()),
+                    Path::new(&volume.container_path),
+                    false,
+                )
+                .is_some_and(|source| staged_source(&source) != *wanted)
+            });
+        let keep = if replaced { None } else { wanted.as_ref() };
         for volume in &mounted.bind_mounts {
             let file = staged_source(Path::new(&volume.host_path));
-            if file.starts_with(&stage) && wanted.as_ref() != Some(&file) {
+            if file.starts_with(&stage) && keep != Some(&file) {
                 blank_staged_file(&file).context(
                     "The sandbox's old folder trust could not be cleared. Remove its container, then start the Session again.",
                 )?;
             }
+        }
+        if replaced {
+            return Ok(());
         }
     }
     if let Some(trust) = declared
@@ -2650,24 +2671,6 @@ pub(crate) fn ensure_folder_trust_config_for_active_agent(
         let Some(volume) = desired else {
             return Ok(());
         };
-        // A reused container keeps its original binds, regardless of today's create plan.
-        if mounted.is_some_and(|mounted| {
-            crate::containers::container_interface::host_path_for_mounts(
-                &mounted.bind_mounts,
-                mounted
-                    .ordinary_mounts
-                    .iter()
-                    .chain(&mounted.opaque_mounts)
-                    .filter_map(|mount| mount.container_path.to_str()),
-                Path::new(&volume.container_path),
-                false,
-            )
-            .is_some_and(|source| {
-                staged_source(&source) != staged_source(Path::new(&volume.host_path))
-            })
-        }) {
-            return Ok(());
-        }
         let prepare = || -> Result<()> {
             // Bind-mounted into the container, which can plant a link here, and kept on
             // one inode, which a reused container may still mount.
@@ -7477,6 +7480,63 @@ sandbox = "SANDBOX"
                 .unwrap()
                 .contains("trusted"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn reuse_revokes_same_filename_trust_at_an_obsolete_target() {
+        use std::os::unix::fs::MetadataExt;
+        let _home = IsolatedHome::new();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let project = TempDir::new().unwrap();
+        let explicit = project.path().join("explicit.json");
+        let contents = "{\"user\":true}";
+        fs::write(&explicit, contents).unwrap();
+        let instance = "moved-trust-target";
+        let plugin = DECLARED_SANDBOX_PLUGIN.replace("SANDBOX", "always");
+        let install = |manifest: &str| {
+            crate::session::test_support::install_agent_plugin("acme.declared-sandbox", manifest);
+        };
+        let prepare = |mounts| {
+            ensure_folder_trust_config_for_active_agent(
+                "example-helper",
+                Some("example-helper"),
+                &Default::default(),
+                instance,
+                "/workspace/project",
+                false,
+                mounts,
+            )
+            .unwrap();
+        };
+        install(&plugin);
+        prepare(None);
+        let mut mounted = mounting(instance, &[".example.json"]);
+        let old = PathBuf::from(&mounted.bind_mounts[0].host_path);
+        let inode = fs::metadata(&old).unwrap().ino();
+        assert!(fs::read_to_string(&old).unwrap().contains("trusted"));
+        let unmounted = old.with_file_name("unmounted.json");
+        fs::write(&unmounted, contents).unwrap();
+
+        install(&plugin.replace(
+            "file = \".example.json\"",
+            "file = \".example.json\"\nconfig_dir_env_var = \"EXAMPLE_CONFIG_DIR\"",
+        ));
+        mounted.bind_mounts.push(VolumeMount {
+            host_path: explicit.to_string_lossy().into_owned(),
+            container_path: "/opt/example/.example.json".into(),
+            read_only: true,
+        });
+        prepare(Some(&mounted));
+        assert_eq!(
+            fs::read_to_string(&old).unwrap(),
+            "{}",
+            "obsolete mounted trust was not revoked"
+        );
+        assert_eq!(fs::metadata(&old).unwrap().ino(), inode);
+        assert_eq!(fs::read_to_string(explicit).unwrap(), contents);
+        assert_eq!(fs::read_to_string(unmounted).unwrap(), contents);
     }
 
     #[test]
