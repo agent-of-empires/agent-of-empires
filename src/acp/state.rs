@@ -253,6 +253,12 @@ pub struct SessionUsage {
     pub size: u64,
     #[serde(default)]
     pub cost: Option<UsageCost>,
+    /// Per-session token counts when the adapter reports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<crate::process::usage::TokenCounts>,
+    /// Model the adapter reported with usage, when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4042,6 +4048,8 @@ mod tests {
             used: 12,
             size: 100,
             cost: None,
+            tokens: None,
+            model: None,
         });
         let approval = crate::acp::permissions::build_approval(
             ToolCall {
@@ -5923,6 +5931,8 @@ mod tests {
                         used: 1,
                         size: 2,
                         cost: None,
+                        tokens: None,
+                        model: None,
                     },
                 },
             ]);

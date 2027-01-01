@@ -17,6 +17,7 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe send`↴](#aoe-send)
 * [`aoe suggest`↴](#aoe-suggest)
 * [`aoe status`↴](#aoe-status)
+* [`aoe stats`↴](#aoe-stats)
 * [`aoe killall`↴](#aoe-killall)
 * [`aoe session`↴](#aoe-session)
 * [`aoe session start`↴](#aoe-session-start)
@@ -185,6 +186,7 @@ Use `aoe plugin commands` to list CLI commands from the selected Daemon.
 * `send` — Send a message to a running agent session
 * `suggest` — Suggest a session: it shows under Suggested sessions until started or dismissed
 * `status` — Show session status summary
+* `stats` — Show agent token usage and cost from the Daemon's per-turn history
 * `killall` — Force-stop everything aoe is running: the serve daemon, all agent workers, and all aoe tmux sessions. Destructive and unprompted
 * `session` — Manage session lifecycle (start, stop, attach, etc.)
 * `group` — Manage groups for organizing sessions
@@ -468,6 +470,25 @@ JSON takes precedence over quiet, which takes precedence over verbose.
 
 * `-v`, `--verbose` — Show detailed session list
 * `-q`, `--quiet` — Only output waiting count (for scripts)
+* `--json` — Output as JSON
+
+
+
+## `aoe stats`
+
+Show agent token usage and cost from the Daemon's per-turn history
+
+**Usage:** `aoe stats [OPTIONS]`
+
+###### **Options:**
+
+* `--by <BY>` — Group by day, folder, model or agent
+
+  Default value: `day`
+
+  Possible values: `day`, `folder`, `model`, `agent`
+
+* `--since <SINCE>` — Only count turns on or after this date (YYYY-MM-DD, UTC)
 * `--json` — Output as JSON
 
 

@@ -164,6 +164,52 @@ pub enum TranscriptEntry {
     },
 }
 
+/// Request of `sessions.usage.publish`: one finished turn's token usage and cost
+/// for one of the plugin's sessions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsagePublishRequest {
+    pub session_id: String,
+    /// The plugin's own id for the turn. Publishing the same id twice adds nothing.
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<UsagePublishTokens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<UsagePublishCost>,
+    /// Observation time, epoch milliseconds; defaults to now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsagePublishTokens {
+    #[serde(default)]
+    pub input: Option<u64>,
+    #[serde(default)]
+    pub output: Option<u64>,
+    #[serde(default)]
+    pub cached_read: Option<u64>,
+    #[serde(default)]
+    pub cached_write: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsagePublishCost {
+    pub amount: f64,
+    pub currency: String,
+}
+
+/// Response of `sessions.usage.publish`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsagePublishResponse {
+    /// False when the turn was already recorded, in which case nothing was written.
+    pub recorded: bool,
+}
+
 /// Response of `sessions.transcript.append`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptAppendResponse {

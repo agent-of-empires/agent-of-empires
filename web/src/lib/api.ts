@@ -738,6 +738,26 @@ export type SettingsResponse = SchemaSettings & {
   hooks?: HooksOverride;
 } & { [K in `plugin:${string}`]?: Record<string, unknown> };
 
+export interface UsageCost {
+  amount: number;
+  currency: string;
+}
+
+export interface UsageTokens {
+  input?: number;
+  output?: number;
+  cached_read?: number;
+  cached_write?: number;
+}
+
+export interface AgentUsage {
+  tokens: UsageTokens;
+  cost?: UsageCost;
+  model?: string;
+  as_of: number;
+  source: string;
+}
+
 export interface SystemHealthAgent {
   id: string;
   title: string;
@@ -745,6 +765,7 @@ export interface SystemHealthAgent {
   memory_bytes: number | null;
   procs: number | null;
   sandboxed: boolean;
+  usage?: AgentUsage;
 }
 
 export interface SystemHealth {
@@ -757,6 +778,7 @@ export interface SystemHealth {
   swap_total_bytes: number;
   agent_count: number;
   proc_count: number;
+  cost_totals: UsageCost[];
   agents: SystemHealthAgent[];
 }
 

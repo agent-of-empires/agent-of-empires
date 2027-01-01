@@ -35,6 +35,7 @@ mod search;
 mod transcript_checkpoint;
 pub mod transcript_grouping;
 mod turns;
+pub mod usage;
 mod wakeups;
 
 pub use wakeups::rebuild_waits;
@@ -64,6 +65,7 @@ pub use transcript_checkpoint::TRANSCRIPT_RUNGS_KEPT;
 pub use turns::{
     CompletedTurn, TerminalRepairLimit, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch,
 };
+pub use usage::UsageAttribution;
 
 /// Lifecycle and metadata events that do not count as session activity. All
 /// but `PromptHandoffFailed` are also retention-pinned. `TurnStarted` is bookkeeping that every
@@ -531,6 +533,7 @@ impl EventStore {
             transcript_grouping::clear(&conn)?;
         }
         account_limits::ensure_schema(&conn).context("create account limits table")?;
+        usage::ensure_schema(&conn).context("create usage turns table")?;
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
         transcript_checkpoint::ensure_schema(&conn)
             .context("create transcript checkpoint table")?;

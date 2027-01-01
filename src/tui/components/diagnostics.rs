@@ -18,7 +18,7 @@ const AGENT_TABLE_HEADER_ROWS: u16 = 1;
 /// Display width of the fixed metric block on the agent table, identical on the
 /// header and on each row. The name column takes what is left, so both lines
 /// must derive it the same way or the columns drift apart.
-const AGENT_METRICS_WIDTH: usize = 24;
+const AGENT_METRICS_WIDTH: usize = 37;
 
 pub(crate) fn agent_table_visible_rows(preview_height: u16) -> usize {
     preview_height
@@ -73,9 +73,9 @@ fn agent_name_spans<'a>(agent: &AgentMetric, width: usize, theme: &Theme) -> Vec
     spans
 }
 
-/// The fixed-width CPU / Mem / Procs block of an agent row. A figure the
+/// The fixed-width CPU / Mem / Procs / Cost block of an agent row. A figure the
 /// sampler has no reading for prints "?" rather than a zero, which would read
-/// as a measured idle.
+/// as a measured idle; an unreported cost prints "?", never "$0".
 fn agent_metrics_cell(agent: &AgentMetric) -> String {
     let cpu = agent
         .cpu_fraction
@@ -86,7 +86,12 @@ fn agent_metrics_cell(agent: &AgentMetric) -> String {
     let procs = agent
         .procs
         .map_or_else(|| "?".to_string(), |procs| procs.to_string());
-    format!(" {cpu:>6} {mem:>9} {procs:>6}")
+    let cost = agent
+        .usage
+        .as_ref()
+        .and_then(|u| u.cost.as_ref())
+        .map_or_else(|| "?".to_string(), crate::process::usage::format_cost);
+    format!(" {cpu:>6} {mem:>9} {procs:>6} {cost:>12}")
 }
 
 fn format_agent_title(title: &str, width: usize) -> String {
@@ -328,7 +333,7 @@ pub fn render_system_health(
         Span::styled(
             // "Mem", not "RSS": a sandboxed row reports the container's memory
             // usage, which is not a resident-set sum.
-            format!("{:>7} {:>9} {:>6}", "CPU", "Mem", "Procs"),
+            format!("{:>7} {:>9} {:>6} {:>12}", "CPU", "Mem", "Procs", "Cost"),
             Style::default().fg(theme.hint).bold(),
         ),
     ])];

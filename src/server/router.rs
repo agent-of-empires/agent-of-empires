@@ -440,6 +440,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::sandbox_image_dismiss).layer(read_only.clone()),
         )
         .route("/api/system/health", get(api::system_health))
+        .route("/api/system/usage", get(api::system_usage))
         .route("/api/system/logs", get(api::get_logs))
         // Settings + themes
         .route(

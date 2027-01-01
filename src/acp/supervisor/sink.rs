@@ -1020,6 +1020,50 @@ impl Persister {
         }
     }
 
+    /// Keep the live usage cache current, and record one usage row when a turn ends.
+    fn observe_usage(&self, session_id: &str, seq: u64, event: &Event, at_ms: i64) {
+        use crate::process::usage::{AgentUsage, ReportedUsage};
+        let to_cost = |c: &crate::acp::state::UsageCost| crate::process::usage::UsageCost {
+            amount: c.amount,
+            currency: c.currency.clone(),
+        };
+        match event {
+            Event::UsageUpdated { usage } => {
+                crate::process::usage::record_cached_usage(
+                    session_id,
+                    AgentUsage {
+                        tokens: usage.tokens.unwrap_or_default(),
+                        cost: usage.cost.as_ref().map(to_cost),
+                        model: usage.model.clone(),
+                        as_of: at_ms,
+                        source: "acp".into(),
+                    },
+                );
+            }
+            Event::Stopped { .. } => {
+                let Some(cached) = crate::process::usage::cached_usage(session_id) else {
+                    return;
+                };
+                let reported = ReportedUsage {
+                    tokens: cached.tokens,
+                    cost: cached.cost,
+                    model: cached.model,
+                    source: "acp".into(),
+                    as_of: at_ms,
+                };
+                let attribution =
+                    crate::acp::event_store::UsageAttribution::from_session(session_id);
+                self.event_store.record_acp_usage_turn(
+                    session_id,
+                    &seq.to_string(),
+                    &reported,
+                    &attribution,
+                );
+            }
+            _ => {}
+        }
+    }
+
     /// Start a transcript rung build every interval, without waiting on it:
     /// this thread writes every session's events.
     fn submit_transcript_rung(&self, session_id: &str, seq: u64) {
@@ -1170,6 +1214,17 @@ impl Persister {
             self.event_store
                 .control_cache()
                 .record_start_error(session_id, &data.event);
+        }
+        if persisted
+            && matches!(
+                metadata.scope,
+                EventScope::SessionCurrent | EventScope::OperationCurrent
+            )
+        {
+            let at_ms = recorded_at
+                .map(|at| at.as_millis())
+                .unwrap_or_else(|| crate::time::Timestamp::now().as_millis());
+            self.observe_usage(session_id, seq, &event, at_ms);
         }
         let failure_metadata = EventMetadata::history();
         let mut frame = crate::acp::protocol::AcpBroadcastFrame::from_qualified(

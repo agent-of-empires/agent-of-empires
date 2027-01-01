@@ -2460,6 +2460,8 @@ pub struct SystemHealthAgent {
     pub memory_bytes: Option<u64>,
     pub procs: Option<usize>,
     pub sandboxed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::process::usage::AgentUsage>,
 }
 
 /// Host headroom plus per-agent usage, as the system-health strip reads it.
@@ -2476,6 +2478,8 @@ pub struct SystemHealth {
     pub swap_total_bytes: u64,
     pub agent_count: usize,
     pub proc_count: usize,
+    /// Total spend per currency across the agents; never summed across currencies.
+    pub cost_totals: Vec<crate::process::usage::UsageCost>,
     pub agents: Vec<SystemHealthAgent>,
 }
 
@@ -2504,6 +2508,25 @@ pub async fn system_health(State(state): State<Arc<AppState>>) -> axum::response
     .await
     .unwrap_or_default();
 
+    let mut cost_totals: Vec<crate::process::usage::UsageCost> = Vec::new();
+    let agents: Vec<SystemHealthAgent> = snapshot
+        .agents
+        .into_iter()
+        .map(|a| {
+            if let Some(cost) = a.usage.as_ref().and_then(|u| u.cost.as_ref()) {
+                crate::process::usage::add_cost(&mut cost_totals, cost);
+            }
+            SystemHealthAgent {
+                id: a.id,
+                title: a.title,
+                cpu_fraction: a.cpu_fraction,
+                memory_bytes: a.rss_bytes,
+                procs: a.procs,
+                sandboxed: a.sandboxed,
+                usage: a.usage,
+            }
+        })
+        .collect();
     Json(SystemHealth {
         status: pressure_band(&snapshot.memory).as_str(),
         cpu_fraction: snapshot.system.cpu_fraction,
@@ -2514,20 +2537,69 @@ pub async fn system_health(State(state): State<Arc<AppState>>) -> axum::response
         swap_total_bytes: snapshot.system.swap_total_bytes,
         agent_count: snapshot.counts.agents,
         proc_count: snapshot.counts.procs,
-        agents: snapshot
-            .agents
-            .into_iter()
-            .map(|a| SystemHealthAgent {
-                id: a.id,
-                title: a.title,
-                cpu_fraction: a.cpu_fraction,
-                memory_bytes: a.rss_bytes,
-                procs: a.procs,
-                sandboxed: a.sandboxed,
-            })
-            .collect(),
+        cost_totals,
+        agents,
     })
     .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SystemUsageQuery {
+    /// `day`, `folder`, `model` or `agent`.
+    #[serde(default)]
+    by: Option<String>,
+    /// Only count turns on or after this `YYYY-MM-DD` date (UTC).
+    #[serde(default)]
+    since: Option<String>,
+}
+
+/// `GET /api/system/usage[?by=day|folder|model|agent&since=YYYY-MM-DD]`:
+/// per-turn usage history aggregated by the chosen dimension.
+///
+/// Like the system-health reader, this stays closed in CityHall mode because
+/// it exposes session activity across the host.
+pub async fn system_usage(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<SystemUsageQuery>,
+) -> axum::response::Response {
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    let Some(by) = crate::process::usage::UsageGroupBy::parse(query.by.as_deref().unwrap_or("day"))
+    else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_by",
+            "by must be one of day, folder, model, agent".to_string(),
+        );
+    };
+    let since_ms = match query.since.as_deref() {
+        None => None,
+        Some(raw) => match parse_since_date(raw) {
+            Some(ms) => Some(ms),
+            None => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_since",
+                    "since must be a date like 2026-01-31".to_string(),
+                )
+            }
+        },
+    };
+    let store = Arc::clone(&state.acp_event_store);
+    let stats = tokio::task::spawn_blocking(move || {
+        let turns = store.usage_turns(since_ms.unwrap_or(0));
+        crate::process::usage::aggregate_usage(&turns, by, since_ms)
+    })
+    .await
+    .unwrap_or_else(|_| crate::process::usage::aggregate_usage(&[], by, since_ms));
+    Json(stats).into_response()
+}
+
+/// Parse `YYYY-MM-DD` as midnight UTC in epoch milliseconds.
+fn parse_since_date(raw: &str) -> Option<i64> {
+    let date = crate::time::Timestamp::parse_rfc3339(&format!("{raw}T00:00:00Z")).ok()?;
+    (raw.len() == 10).then(|| date.as_millis())
 }
 
 #[derive(Serialize)]

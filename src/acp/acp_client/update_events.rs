@@ -995,6 +995,11 @@ pub(super) fn map_update_to_events(
             ]
         }
         SessionUpdate::UsageUpdate(u) => {
+            let meta = u
+                .meta
+                .as_ref()
+                .map(crate::process::usage::parse_meta_usage)
+                .unwrap_or_default();
             let usage = SessionUsage {
                 used: u.used,
                 size: u.size,
@@ -1002,6 +1007,8 @@ pub(super) fn map_update_to_events(
                     amount: c.amount,
                     currency: c.currency,
                 }),
+                tokens: meta.tokens,
+                model: meta.model,
             };
             vec![Event::UsageUpdated { usage }]
         }

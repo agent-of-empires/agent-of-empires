@@ -28,6 +28,7 @@ use super::settings::SettingsCommands;
 use super::setup::SetupArgs;
 use super::skill::SkillCommands;
 use super::sounds::SoundsCommands;
+use super::stats::StatsArgs;
 use super::status::StatusArgs;
 use super::suggest::SuggestArgs;
 use super::telemetry::TelemetryCommands;
@@ -147,6 +148,9 @@ pub enum Commands {
     ///
     /// JSON takes precedence over quiet, which takes precedence over verbose.
     Status(StatusArgs),
+
+    /// Show agent token usage and cost from the Daemon's per-turn history
+    Stats(StatsArgs),
 
     /// Force-stop everything aoe is running: the serve daemon, all agent
     /// workers, and all aoe tmux sessions. Destructive and unprompted.
@@ -367,6 +371,7 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
         Commands::Send(_) => "send",
         Commands::Suggest(_) => "suggest",
         Commands::Status(_) => "status",
+        Commands::Stats(_) => "stats",
         Commands::Killall(_) => "killall",
         Commands::Daemon { .. } => "daemon",
         Commands::Stop { .. } => return None,

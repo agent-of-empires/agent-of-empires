@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { ChevronRight } from "lucide-react";
-import type { SystemHealth } from "../lib/api";
+import type { SystemHealth, UsageCost } from "../lib/api";
 import { useSystemHealth } from "../hooks/useSystemHealth";
 import { useSidebarCompact } from "../lib/sidebarCompact";
 import { useOutsideDismiss } from "./useOutsideDismiss";
@@ -13,6 +13,14 @@ const STATUS_COLOR: Record<SystemHealth["status"], string> = {
   warn: "text-status-warning-text",
   critical: "text-status-error",
 };
+
+/** Format an amount with the currency's symbol, matching the TUI; an
+ *  unknown currency keeps its name so units are never mixed. */
+function formatCost(cost: UsageCost | undefined): string {
+  if (!cost) return "?";
+  const symbol = { USD: "$", EUR: "€", GBP: "£", JPY: "¥" }[cost.currency.toUpperCase()];
+  return symbol ? `${symbol}${cost.amount.toFixed(2)}` : `${cost.amount.toFixed(2)} ${cost.currency}`;
+}
 
 function DetailRow({ label, value }: { label: string; value: string }) {
   return (
@@ -131,6 +139,7 @@ export function SystemHealthStrip({
                   <th className="text-right font-medium">CPU</th>
                   <th className="text-right font-medium">Mem</th>
                   <th className="text-right font-medium">Procs</th>
+                  <th className="text-right font-medium">Cost</th>
                 </tr>
               </thead>
               <tbody>
@@ -143,6 +152,7 @@ export function SystemHealthStrip({
                     <td className="text-right">{formatPercent(agent.cpu_fraction)}</td>
                     <td className="text-right">{agent.memory_bytes == null ? "?" : formatBytes(agent.memory_bytes)}</td>
                     <td className="text-right">{agent.procs ?? "?"}</td>
+                    <td className="text-right">{formatCost(agent.usage?.cost)}</td>
                   </tr>
                 ))}
               </tbody>

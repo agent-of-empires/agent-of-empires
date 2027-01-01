@@ -1,0 +1,652 @@
+//! Agent usage and cost reported by ACP adapters and plugins, and the
+//! aggregation `aoe stats` and the system-health surfaces read.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+/// Token counts reported for a session or turn. `None` means the source did
+/// not report that counter; it never stands for zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenCounts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_write: Option<u64>,
+}
+
+impl TokenCounts {
+    pub fn is_empty(&self) -> bool {
+        self.input.is_none()
+            && self.output.is_none()
+            && self.cached_read.is_none()
+            && self.cached_write.is_none()
+    }
+}
+
+/// An amount in one currency. Currencies are never added together; for example
+/// a provider may report "credits" rather than an ISO code.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageCost {
+    pub amount: f64,
+    pub currency: String,
+}
+
+/// The latest usage known for one live session, as the measurement snapshot
+/// and the system-health views read it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentUsage {
+    #[serde(default)]
+    pub tokens: TokenCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<UsageCost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Observation time, epoch milliseconds.
+    pub as_of: i64,
+    /// `acp` or the plugin id that reported it.
+    pub source: String,
+}
+
+/// Cumulative totals last seen for a session, used to turn an adapter's
+/// cumulative reports into per-turn deltas.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageBaseline {
+    #[serde(default)]
+    pub tokens: TokenCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_amount: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_currency: Option<String>,
+}
+
+impl UsageBaseline {
+    pub fn from_reported(reported: &ReportedUsage) -> Self {
+        Self {
+            tokens: reported.tokens,
+            cost_amount: reported.cost.as_ref().map(|c| c.amount),
+            cost_currency: reported.cost.as_ref().map(|c| c.currency.clone()),
+        }
+    }
+}
+
+/// One usage report, either cumulative per session (ACP adapters) or for a
+/// single turn (plugins).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReportedUsage {
+    pub tokens: TokenCounts,
+    pub cost: Option<UsageCost>,
+    pub model: Option<String>,
+    pub source: String,
+    pub as_of: i64,
+}
+
+/// Per-turn figures after subtracting the previous cumulative baseline.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TurnDelta {
+    pub tokens: TokenCounts,
+    /// Positive cost change only; a reset or an unchanged total reports none.
+    pub cost: Option<UsageCost>,
+}
+
+impl TurnDelta {
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty() && self.cost.is_none()
+    }
+}
+
+/// Subtract `previous` from `current`. A counter that fell means the
+/// conversation was cleared or reset: it starts a new baseline at its current
+/// value rather than reporting a negative delta. A changed cost currency is
+/// also a new baseline.
+pub fn delta_from_baseline(previous: &UsageBaseline, current: &ReportedUsage) -> TurnDelta {
+    let delta = |old: Option<u64>, new: Option<u64>| {
+        new.map(|new| match old {
+            Some(old) if new >= old => new - old,
+            // Reset or first report: the new cumulative starts from zero.
+            _ => new,
+        })
+    };
+    let tokens = TokenCounts {
+        input: delta(previous.tokens.input, current.tokens.input),
+        output: delta(previous.tokens.output, current.tokens.output),
+        cached_read: delta(previous.tokens.cached_read, current.tokens.cached_read),
+        cached_write: delta(previous.tokens.cached_write, current.tokens.cached_write),
+    };
+    let cost = match &current.cost {
+        None => None,
+        Some(cur) => {
+            let same_currency = previous.cost_currency.as_deref() == Some(cur.currency.as_str());
+            let delta = match (previous.cost_amount, same_currency) {
+                (Some(old), true) if cur.amount >= old => cur.amount - old,
+                (Some(_), true) => cur.amount,
+                _ => cur.amount,
+            };
+            (delta > 0.0).then(|| UsageCost {
+                amount: delta,
+                currency: cur.currency.clone(),
+            })
+        }
+    };
+    TurnDelta { tokens, cost }
+}
+
+/// Tokens and model parsed from an ACP `usage_update` `_meta` map.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MetaUsage {
+    pub tokens: Option<TokenCounts>,
+    pub model: Option<String>,
+}
+
+/// Read token counts and model tolerantly from `_meta`. Recognizes Codex's
+/// `_meta.quota.model_usage` (keyed by model or a list of entries) and an
+/// `_meta.aoe.usage` object. Unknown keys and shapes are ignored.
+pub fn parse_meta_usage(meta: &serde_json::Map<String, serde_json::Value>) -> MetaUsage {
+    let quota = meta.get("quota").and_then(|q| q.get("model_usage"));
+    if let Some(usage) = quota.and_then(model_usage_from_value) {
+        return usage;
+    }
+    if let Some(usage) = meta
+        .get("aoe")
+        .and_then(|a| a.get("usage"))
+        .and_then(|v| usage_from_object(v, None))
+    {
+        return usage;
+    }
+    MetaUsage::default()
+}
+
+fn model_usage_from_value(value: &serde_json::Value) -> Option<MetaUsage> {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut chosen = None;
+            for (key, entry) in map {
+                let model = entry
+                    .get("model")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_owned)
+                    .or_else(|| (!key.is_empty()).then(|| key.clone()));
+                if let Some(usage) = usage_from_object(entry, model.clone()) {
+                    chosen = Some(usage);
+                } else if let Some(usage) = usage_from_tokens_only(entry) {
+                    chosen = Some(MetaUsage {
+                        tokens: Some(usage),
+                        model,
+                    });
+                }
+            }
+            chosen
+        }
+        serde_json::Value::Array(entries) => entries
+            .iter()
+            .rev()
+            .find_map(|entry| usage_from_object(entry, None)),
+        _ => None,
+    }
+}
+
+fn usage_from_object(value: &serde_json::Value, model: Option<String>) -> Option<MetaUsage> {
+    let tokens = usage_from_tokens_only(value)?;
+    let model = model.or_else(|| string_field(value, &["model", "model_name", "modelId"]));
+    Some(MetaUsage {
+        tokens: Some(tokens),
+        model,
+    })
+}
+
+fn usage_from_tokens_only(value: &serde_json::Value) -> Option<TokenCounts> {
+    let tokens = TokenCounts {
+        input: u64_field(value, &["input_tokens", "inputTokens", "input"]),
+        output: u64_field(value, &["output_tokens", "outputTokens", "output"]),
+        cached_read: u64_field(
+            value,
+            &[
+                "cached_read_tokens",
+                "cachedReadTokens",
+                "cache_read_input_tokens",
+                "cachedInputTokens",
+                "cacheReadTokens",
+            ],
+        ),
+        cached_write: u64_field(
+            value,
+            &[
+                "cached_write_tokens",
+                "cachedWriteTokens",
+                "cache_creation_input_tokens",
+                "cacheWriteTokens",
+            ],
+        ),
+    };
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+/// Read ACP's `Usage` value (`IdleStateUpdate.usage`) into token counts.
+/// Input/output/thought/cache counters use the schema's camelCase names.
+pub fn tokens_from_acp_usage(value: &serde_json::Value) -> Option<TokenCounts> {
+    let tokens = TokenCounts {
+        input: u64_field(value, &["inputTokens", "input_tokens"]),
+        output: u64_field(value, &["outputTokens", "output_tokens"]),
+        cached_read: u64_field(value, &["cachedReadTokens", "cached_read_tokens"]),
+        cached_write: u64_field(value, &["cachedWriteTokens", "cached_write_tokens"]),
+    };
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+fn u64_field(value: &serde_json::Value, names: &[&str]) -> Option<u64> {
+    names
+        .iter()
+        .find_map(|name| value.get(name).and_then(|v| v.as_u64()))
+}
+
+fn string_field(value: &serde_json::Value, names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| value.get(name).and_then(|v| v.as_str()))
+        .map(str::to_owned)
+}
+
+/// Format an amount with the currency's symbol, or as `<amount> <currency>`
+/// when the code has no well-known symbol.
+pub fn format_cost(cost: &UsageCost) -> String {
+    let symbol = match cost.currency.to_ascii_uppercase().as_str() {
+        "USD" => Some("$"),
+        "EUR" => Some("€"),
+        "GBP" => Some("£"),
+        "JPY" => Some("¥"),
+        _ => None,
+    };
+    match symbol {
+        Some(symbol) => format!("{symbol}{:.2}", cost.amount),
+        None => format!("{:.2} {}", cost.amount, cost.currency),
+    }
+}
+
+/// Add `amount` to `currency`'s total in `costs`, keeping one entry per currency.
+pub fn add_cost(costs: &mut Vec<UsageCost>, cost: &UsageCost) {
+    if let Some(existing) = costs
+        .iter_mut()
+        .find(|c| c.currency.eq_ignore_ascii_case(&cost.currency))
+    {
+        existing.amount += cost.amount;
+    } else {
+        costs.push(cost.clone());
+    }
+}
+
+static CACHE: OnceLock<Mutex<HashMap<String, AgentUsage>>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<String, AgentUsage>> {
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Remember the latest usage for a live session.
+pub fn record_cached_usage(session_id: &str, usage: AgentUsage) {
+    cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(session_id.to_owned(), usage);
+}
+
+pub fn cached_usage(session_id: &str) -> Option<AgentUsage> {
+    cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(session_id)
+        .cloned()
+}
+
+pub fn forget_cached_usage(session_id: &str) {
+    cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(session_id);
+}
+
+/// What `aoe stats` and `GET /api/system/usage` group rows by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageGroupBy {
+    Day,
+    Folder,
+    Model,
+    Agent,
+}
+
+impl UsageGroupBy {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "day" => Some(Self::Day),
+            "folder" => Some(Self::Folder),
+            "model" => Some(Self::Model),
+            "agent" => Some(Self::Agent),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Folder => "folder",
+            Self::Model => "model",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// One stored per-turn usage record, as aggregation reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageTurnRecord {
+    pub session_id: String,
+    pub turn_id: String,
+    pub recorded_at_ms: i64,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub project_path: Option<String>,
+    pub tokens: TokenCounts,
+    pub cost: Option<UsageCost>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_read_tokens: u64,
+    pub cached_write_tokens: u64,
+}
+
+impl UsageTotals {
+    fn add(&mut self, tokens: &TokenCounts) {
+        self.input_tokens += tokens.input.unwrap_or(0);
+        self.output_tokens += tokens.output.unwrap_or(0);
+        self.cached_read_tokens += tokens.cached_read.unwrap_or(0);
+        self.cached_write_tokens += tokens.cached_write.unwrap_or(0);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageStatsRow {
+    pub key: String,
+    pub turns: u64,
+    pub tokens: UsageTotals,
+    /// One total per currency; never summed across currencies.
+    pub costs: Vec<UsageCost>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageStats {
+    pub by: UsageGroupBy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    pub rows: Vec<UsageStatsRow>,
+    pub costs: Vec<UsageCost>,
+}
+
+/// Fold usage turns into rows by the selected dimension. Unknown model, agent
+/// and folder keys are grouped under `unknown`.
+pub fn aggregate_usage(
+    turns: &[UsageTurnRecord],
+    by: UsageGroupBy,
+    since_ms: Option<i64>,
+) -> UsageStats {
+    let mut rows: Vec<UsageStatsRow> = Vec::new();
+    let mut totals: Vec<UsageCost> = Vec::new();
+    for turn in turns {
+        if since_ms.is_some_and(|since| turn.recorded_at_ms < since) {
+            continue;
+        }
+        let key = match by {
+            UsageGroupBy::Day => crate::time::Timestamp::from_millis(turn.recorded_at_ms)
+                .map(|at| {
+                    let text = at.to_rfc3339();
+                    text[..10].to_owned()
+                })
+                .unwrap_or_else(|| "unknown".into()),
+            UsageGroupBy::Folder => turn
+                .project_path
+                .clone()
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "unknown".into()),
+            UsageGroupBy::Model => turn
+                .model
+                .clone()
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "unknown".into()),
+            UsageGroupBy::Agent => turn
+                .agent
+                .clone()
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| "unknown".into()),
+        };
+        let row = match rows.iter_mut().find(|r| r.key == key) {
+            Some(row) => row,
+            None => {
+                rows.push(UsageStatsRow {
+                    key,
+                    turns: 0,
+                    tokens: UsageTotals::default(),
+                    costs: Vec::new(),
+                });
+                rows.last_mut().expect("just pushed")
+            }
+        };
+        row.turns += 1;
+        row.tokens.add(&turn.tokens);
+        if let Some(cost) = &turn.cost {
+            add_cost(&mut row.costs, cost);
+            add_cost(&mut totals, cost);
+        }
+    }
+    rows.sort_by(|a, b| a.key.cmp(&b.key));
+    for row in &mut rows {
+        row.costs.sort_by(|a, b| {
+            a.currency
+                .cmp(&b.currency)
+                .then(b.amount.total_cmp(&a.amount))
+        });
+    }
+    totals.sort_by(|a, b| a.currency.cmp(&b.currency));
+    UsageStats {
+        by,
+        since_ms,
+        rows,
+        costs: totals,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_falling_counter_starts_a_new_baseline_not_a_negative_delta() {
+        let previous = UsageBaseline {
+            tokens: TokenCounts {
+                input: Some(100),
+                output: Some(50),
+                cached_read: Some(10),
+                cached_write: None,
+            },
+            cost_amount: Some(0.50),
+            cost_currency: Some("USD".into()),
+        };
+        let current = ReportedUsage {
+            tokens: TokenCounts {
+                input: Some(120),
+                output: Some(70),
+                cached_read: Some(10),
+                cached_write: Some(5),
+            },
+            cost: Some(UsageCost {
+                amount: 0.75,
+                currency: "USD".into(),
+            }),
+            model: None,
+            source: "acp".into(),
+            as_of: 0,
+        };
+        let delta = delta_from_baseline(&previous, &current);
+        assert_eq!(
+            delta.tokens,
+            TokenCounts {
+                input: Some(20),
+                output: Some(20),
+                cached_read: Some(0),
+                cached_write: Some(5),
+            }
+        );
+        assert_eq!(
+            delta.cost,
+            Some(UsageCost {
+                amount: 0.25,
+                currency: "USD".into()
+            })
+        );
+
+        // A cleared conversation reports a smaller cumulative total.
+        let reset = ReportedUsage {
+            tokens: TokenCounts {
+                input: Some(10),
+                ..TokenCounts::default()
+            },
+            cost: Some(UsageCost {
+                amount: 0.10,
+                currency: "USD".into(),
+            }),
+            ..current.clone()
+        };
+        let delta = delta_from_baseline(&previous, &reset);
+        assert_eq!(delta.tokens.input, Some(10));
+        assert_eq!(delta.cost.map(|c| c.amount), Some(0.10));
+
+        // A changed currency is a new baseline too.
+        let other = ReportedUsage {
+            cost: Some(UsageCost {
+                amount: 3.0,
+                currency: "credits".into(),
+            }),
+            ..current
+        };
+        assert_eq!(
+            delta_from_baseline(&previous, &other).cost,
+            Some(UsageCost {
+                amount: 3.0,
+                currency: "credits".into()
+            })
+        );
+    }
+
+    #[test]
+    fn codex_model_usage_and_aoe_usage_meta_are_parsed_tolerantly() {
+        let meta = serde_json::json!({
+            "quota": {
+                "model_usage": {
+                    "gpt-5-codex": {
+                        "inputTokens": 1200,
+                        "outputTokens": 300,
+                        "cachedInputTokens": 400
+                    }
+                }
+            }
+        });
+        let parsed = parse_meta_usage(meta.as_object().unwrap());
+        assert_eq!(
+            parsed.tokens,
+            Some(TokenCounts {
+                input: Some(1200),
+                output: Some(300),
+                cached_read: Some(400),
+                cached_write: None,
+            })
+        );
+        assert_eq!(parsed.model.as_deref(), Some("gpt-5-codex"));
+
+        // Unknown keys are ignored rather than failing the parse.
+        let meta = serde_json::json!({"quota": {"model_usage": {"x": "nope"}}});
+        assert_eq!(
+            parse_meta_usage(meta.as_object().unwrap()),
+            MetaUsage::default()
+        );
+
+        let usage = serde_json::json!({
+            "totalTokens": 1500,
+            "inputTokens": 1000,
+            "outputTokens": 400,
+            "cachedReadTokens": 100,
+            "cachedWriteTokens": 50
+        });
+        assert_eq!(
+            tokens_from_acp_usage(&usage),
+            Some(TokenCounts {
+                input: Some(1000),
+                output: Some(400),
+                cached_read: Some(100),
+                cached_write: Some(50),
+            })
+        );
+    }
+
+    #[test]
+    fn aggregation_keeps_currencies_separate_and_sorts_by_key() {
+        let turn = |at: i64, folder: &str, currency: &str, amount: f64| UsageTurnRecord {
+            session_id: "s".into(),
+            turn_id: at.to_string(),
+            recorded_at_ms: at,
+            agent: Some("claude".into()),
+            model: Some("sonnet".into()),
+            project_path: Some(folder.into()),
+            tokens: TokenCounts {
+                input: Some(10),
+                output: Some(5),
+                cached_read: None,
+                cached_write: None,
+            },
+            cost: Some(UsageCost {
+                amount,
+                currency: currency.into(),
+            }),
+            source: "acp".into(),
+        };
+        let day = 86_400_000;
+        let turns = [
+            turn(0, "/b", "USD", 1.0),
+            turn(day, "/b", "USD", 0.5),
+            turn(day, "/a", "credits", 2.0),
+        ];
+        let stats = aggregate_usage(&turns, UsageGroupBy::Folder, None);
+        assert_eq!(stats.rows.len(), 2);
+        assert_eq!(stats.rows[0].key, "/a");
+        assert_eq!(stats.rows[1].key, "/b");
+        assert_eq!(stats.rows[1].tokens.input_tokens, 20);
+        assert_eq!(stats.rows[1].costs[0].amount, 1.5);
+        assert_eq!(stats.costs.len(), 2);
+
+        let by_day = aggregate_usage(&turns, UsageGroupBy::Day, Some(day));
+        assert_eq!(by_day.rows.len(), 1);
+        assert_eq!(by_day.rows[0].turns, 2);
+    }
+
+    #[test]
+    fn cost_format_uses_symbols_and_named_currencies() {
+        assert_eq!(
+            format_cost(&UsageCost {
+                amount: 1.5,
+                currency: "USD".into()
+            }),
+            "$1.50"
+        );
+        assert_eq!(
+            format_cost(&UsageCost {
+                amount: 2.0,
+                currency: "credits".into()
+            }),
+            "2.00 credits"
+        );
+    }
+}

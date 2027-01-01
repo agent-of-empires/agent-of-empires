@@ -21,6 +21,7 @@ function health(overrides: Partial<SystemHealth> = {}): SystemHealth {
     swap_total_bytes: 0,
     agent_count: 2,
     proc_count: 7,
+    cost_totals: [],
     agents: [],
     ...overrides,
   };
@@ -60,6 +61,44 @@ describe("SystemHealthStrip", () => {
     render(<Strip health={health({ cpu_fraction: null, memory_total_bytes: 0 })} />);
     expect(screen.getByText("CPU ?")).toBeTruthy();
     expect(screen.getByText("Mem ?")).toBeTruthy();
+  });
+
+  it("shows each agent's cost in the drill-down, and ? when none was reported", () => {
+    render(
+      <SystemHealthStrip
+        health={health({
+          agents: [
+            {
+              id: "a",
+              title: "one",
+              cpu_fraction: 0.1,
+              memory_bytes: 1024,
+              procs: 1,
+              sandboxed: false,
+              usage: {
+                tokens: { input: 10 },
+                cost: { amount: 1.5, currency: "USD" },
+                as_of: 1,
+                source: "acp",
+              },
+            },
+            {
+              id: "b",
+              title: "two",
+              cpu_fraction: null,
+              memory_bytes: null,
+              procs: null,
+              sandboxed: false,
+            },
+          ],
+        })}
+        expanded
+        onToggle={() => {}}
+      />,
+    );
+    expect(screen.getByText("$1.50")).toBeTruthy();
+    // The second row has no figures at all, so each unknown cell reads ?.
+    expect(screen.getAllByText("?").length).toBe(4);
   });
 
   it("does not stack requests when a sample outlives the gap", async () => {

@@ -17,6 +17,7 @@ pub const CAP_SESSION_PROMPT: &str = "session.prompt";
 pub const CAP_SESSION_MESSAGE: &str = "session.message";
 pub const CAP_SESSION_TRANSCRIPT_READ: &str = "session.transcript.read";
 pub const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
+pub const CAP_SESSION_USAGE_PUBLISH: &str = "session.usage.publish";
 
 /// What the plugin host needs from whoever owns the sessions.
 pub trait SessionRpc: Send + Sync {
@@ -56,6 +57,7 @@ pub(crate) fn required_capability(method: &str) -> Option<&'static str> {
         "sessions.message.send" => Some(CAP_SESSION_MESSAGE),
         "sessions.last_turn.get" => Some(CAP_SESSION_TRANSCRIPT_READ),
         "sessions.transcript.append" => Some(CAP_SESSION_TRANSCRIPT_PROVIDE),
+        "sessions.usage.publish" => Some(CAP_SESSION_USAGE_PUBLISH),
         _ => None,
     }
 }

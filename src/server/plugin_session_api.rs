@@ -22,6 +22,7 @@ use aoe_plugin_api::session::{
     LastTurnRequest, LastTurnResponse, MessageDisposition, MessageSendRequest, MessageSendResponse,
     ReachCheckRequest, ReachCheckResponse, SessionsCreateRequest, SessionsCreateResponse,
     TranscriptAppendRequest, TranscriptAppendResponse, TranscriptEntry, TurnSendRequest,
+    UsagePublishRequest, UsagePublishResponse,
 };
 
 use super::mcp::reach::reach_for;
@@ -40,7 +41,7 @@ use crate::plugin::protocol::codes;
 use crate::plugin::session_rpc::{
     SessionRpc, CAP_ACP_CAPABILITIES_PROBE, CAP_ACP_CAPABILITIES_READ, CAP_SESSION_CREATE,
     CAP_SESSION_MESSAGE, CAP_SESSION_PROMPT, CAP_SESSION_TRANSCRIPT_PROVIDE,
-    CAP_SESSION_TRANSCRIPT_READ,
+    CAP_SESSION_TRANSCRIPT_READ, CAP_SESSION_USAGE_PUBLISH,
 };
 use crate::server::api::sessions::{send_terminal_message, SendKeysError, SendPane};
 use crate::server::session_service::{
@@ -181,6 +182,13 @@ async fn dispatch(
             ctx.require(CAP_SESSION_TRANSCRIPT_PROVIDE)?;
             sessions_transcript_append(deps, ctx, params).await
         }
+        "sessions.usage.publish" => {
+            ctx.require(CAP_SESSION_USAGE_PUBLISH)?;
+            if plugin_api_version(ctx) < USAGE_PUBLISH_API_VERSION {
+                return Err(DispatchError::method_not_found(method));
+            }
+            sessions_usage_publish(deps, ctx, params).await
+        }
         other => Err(DispatchError::internal(format!(
             "session_api routed unknown method {other:?}"
         ))),
@@ -188,6 +196,9 @@ async fn dispatch(
 }
 
 const REACH_CHECK_API_VERSION: u32 = 75;
+
+/// First API version that accepts `sessions.usage.publish`.
+const USAGE_PUBLISH_API_VERSION: u32 = 76;
 
 const MAX_REACH_TARGETS: usize = 50;
 
@@ -1185,6 +1196,100 @@ async fn sessions_transcript_append(
     );
     serde_json::to_value(result?)
         .map_err(|e| DispatchError::internal(format!("transcript response encode failed: {e}")))
+}
+
+/// Record one finished turn's usage for a session the plugin owns.
+async fn sessions_usage_publish(
+    deps: &Arc<SessionRpcDeps>,
+    ctx: &PluginRpcContext,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    let req: UsagePublishRequest = serde_json::from_value(params.clone()).map_err(|e| {
+        DispatchError::invalid_params(format!("sessions.usage.publish params: {e}"))
+    })?;
+    let result = publish_usage(deps, &ctx.plugin_id, &req).await;
+    deps.policy.audit(
+        &ctx.plugin_id,
+        serde_json::json!({
+            "op": "sessions.usage.publish",
+            "session": req.session_id,
+            "decision": if result.is_ok() { "ok" } else { "denied" },
+            "kind": result.as_ref().err().and_then(|e| {
+                e.data.as_ref().and_then(|d| d.get("kind")).cloned()
+            }),
+        }),
+    );
+    serde_json::to_value(result?)
+        .map_err(|e| DispatchError::internal(format!("usage response encode failed: {e}")))
+}
+
+async fn publish_usage(
+    deps: &Arc<SessionRpcDeps>,
+    plugin_id: &str,
+    req: &UsagePublishRequest,
+) -> Result<UsagePublishResponse, DispatchError> {
+    if req.turn_id.trim().is_empty() || req.turn_id.len() > 256 {
+        return Err(DispatchError::invalid_params(
+            "turn_id must be 1 to 256 bytes".to_string(),
+        ));
+    }
+    let tokens = req
+        .tokens
+        .clone()
+        .map(|t| crate::process::usage::TokenCounts {
+            input: t.input,
+            output: t.output,
+            cached_read: t.cached_read,
+            cached_write: t.cached_write,
+        });
+    let cost = req.cost.as_ref().map(|c| crate::process::usage::UsageCost {
+        amount: c.amount,
+        currency: c.currency.clone(),
+    });
+    if tokens.unwrap_or_default().is_empty() && cost.is_none() {
+        return Err(DispatchError::invalid_params(
+            "publish at least tokens or cost".to_string(),
+        ));
+    }
+    let fence = deps.session_service.instance_lock(&req.session_id).await;
+    let _fence = fence.lock().await;
+    let (agent, project_path, owner) = {
+        let instances = deps.session_service.instances.read().await;
+        let inst = instances
+            .iter()
+            .find(|i| i.id == req.session_id)
+            .ok_or_else(session_not_found)?;
+        (
+            (!inst.tool.is_empty()).then(|| inst.tool.clone()),
+            Some(inst.project_path.clone()),
+            inst.declared_agent()
+                .map(|agent| agent.plugin_id().to_string()),
+        )
+    };
+    if owner.as_deref() != Some(plugin_id) {
+        return Err(DispatchError::with_kind(
+            codes::FORBIDDEN,
+            "plugin_not_declaring",
+            "only the plugin whose agent integration provides this session's agent may publish its usage",
+        ));
+    }
+    let now_ms = crate::time::Timestamp::now().as_millis();
+    let row = crate::process::usage::UsageTurnRecord {
+        session_id: req.session_id.clone(),
+        turn_id: req.turn_id.clone(),
+        recorded_at_ms: req.at.unwrap_or(now_ms),
+        agent,
+        model: req.model.clone(),
+        project_path,
+        tokens: tokens.unwrap_or_default(),
+        cost,
+        source: plugin_id.to_owned(),
+    };
+    let store = Arc::clone(&deps.session_service.acp_event_store);
+    let recorded = tokio::task::spawn_blocking(move || store.record_plugin_usage_turn(&row))
+        .await
+        .map_err(|e| DispatchError::internal(format!("usage publish failed: {e}")))?;
+    Ok(UsagePublishResponse { recorded })
 }
 
 async fn append_transcript(
@@ -4290,6 +4395,98 @@ command = "pane-cli"
             manifest_hash: String::new(),
             granted: true,
         }])
+    }
+
+    /// The plugins these tests act as, at the API version that adds usage publishing.
+    fn usage_registry() -> crate::plugin::TestRegistryGuard {
+        let owner = aoe_plugin_api::PluginManifest::from_toml_str(
+            r#"
+id = "cron"
+name = "Cron"
+version = "1.0.0"
+api_version = 76
+[[agent_integrations]]
+tool = "pane"
+command = "pane-cli"
+"#,
+        )
+        .unwrap();
+        let other = aoe_plugin_api::PluginManifest::from_toml_str(
+            r#"
+id = "other"
+name = "Other"
+version = "1.0.0"
+api_version = 76
+"#,
+        )
+        .unwrap();
+        let loaded = |manifest| crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        crate::plugin::install_test_registry(vec![loaded(owner), loaded(other)])
+    }
+
+    #[tokio::test]
+    async fn usage_publish_needs_its_own_capability() {
+        let _registry = usage_registry();
+        let (deps, _state, _dir) = test_deps(Vec::new());
+        let params = serde_json::json!({
+            "session_id": "pane",
+            "turn_id": "turn-1",
+            "tokens": { "input": 10 }
+        });
+        for caps in [&["session.read", "session.transcript.provide"][..], &[][..]] {
+            let err = dispatch(
+                &deps,
+                &ctx_as("cron", caps),
+                "sessions.usage.publish",
+                &params,
+            )
+            .await
+            .expect_err("only session.usage.publish grants a publish");
+            assert_eq!(err.code, codes::FORBIDDEN);
+            assert_eq!(kind(&err), "capability_missing");
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_publish_records_once_and_refuses_a_plugin_that_does_not_provide_the_agent() {
+        let _registry = usage_registry();
+        let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let ctx = ctx_as("cron", &["session.usage.publish"]);
+        let params = serde_json::json!({
+            "session_id": "pane",
+            "turn_id": "turn-1",
+            "model": "sonnet",
+            "tokens": { "input": 10, "output": 4 },
+            "cost": { "amount": 0.25, "currency": "USD" }
+        });
+        let first = dispatch(&deps, &ctx, "sessions.usage.publish", &params)
+            .await
+            .expect("declaring plugin may publish");
+        assert_eq!(first["recorded"], true);
+        let again = dispatch(&deps, &ctx, "sessions.usage.publish", &params)
+            .await
+            .expect("same turn is idempotent");
+        assert_eq!(again["recorded"], false);
+        let rows = deps.session_service.acp_event_store.usage_turns(0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tokens.input, Some(10));
+        assert_eq!(rows[0].source, "cron");
+        let other = ctx_as("other", &["session.usage.publish"]);
+        let mut second = params.clone();
+        second["turn_id"] = serde_json::json!("turn-2");
+        let err = dispatch(&deps, &other, "sessions.usage.publish", &second)
+            .await
+            .expect_err("only the declaring plugin may publish");
+        assert_eq!(kind(&err), "plugin_not_declaring");
     }
 
     fn append_params(session: &str, turn: &str, entries: serde_json::Value) -> Value {

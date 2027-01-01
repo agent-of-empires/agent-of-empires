@@ -503,6 +503,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `mcp.confirm` | Asking the user of the session that made an MCP tool call to allow or deny something, from inside that call, via `mcp.call.confirm` (`api_version >= 53`, requires `mcp.serve`). The host shows the prompt in that session's transcript with a push notification and returns the answer; it applies nothing itself. See [Asking the user from a tool call](#asking-the-user-from-a-tool-call-api_version--53). Prompted at install like any capability, not high severity: it cannot act by itself, only interrupt you. |
 | `session.transcript.read` | Reading agent text from **any** session via `sessions.last_turn.get`: a structured session's own turns, and the turns a pane session's plugin provides. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
 | `session.transcript.provide` | Recording the turns of a **pane** session's agent through `sessions.transcript.append`, so a Client can read them as cards. A write grant, distinct from `session.transcript.read`, and never implied by it (`api_version >= 47`). See [Providing a pane transcript](#providing-a-pane-transcript). |
+| `session.usage.publish` | Recording per-turn token usage and cost for a session this plugin provides, through `sessions.usage.publish`, so `aoe stats` and the system-health views include it (`api_version >= 76`). A write grant, never implied by another. See [Publishing agent usage](#publishing-agent-usage). |
 | `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
 | `speech.input` | Letting the user dictate into a page, through the user's Speech server (`api_version >= 74`). The page gets the text, never the sound. For ease of use the approval is all it needs: while it is open it can record without asking again or a press. The dashboard draws each recording over the page, with Stop. See [Dictation](#dictation). |
 | `suggestions.read` | Reading suggested-session providers, items, prefs, presets, mappings, links and registered project origins for the served profile, through `suggestions.get`, `suggestions.projects` and `suggestions.prepare` (`api_version >= 75`). See [Suggestions host API](#suggestions-host-api-api_version--75). |
@@ -751,6 +752,7 @@ With `api_version >= 9` a worker can discover ACP capabilities and create host-o
 | `sessions.message.send` | `session.message` | Deliver a short text message to **any** session, like `aoe send`. See [Messaging any session](#messaging-any-session). `api_version >= 15`. |
 | `sessions.last_turn.get` | `session.transcript.read` | Read the text of a session's last completed agent turn. See [Reading the last turn](#reading-the-last-turn). `api_version >= 32`. |
 | `sessions.transcript.append` | `session.transcript.provide` | Record one finished turn of a pane session's agent, so the structured surface of a terminal session shows the same cards a worker's events produce. See [Providing a pane transcript](#providing-a-pane-transcript). `api_version >= 47`. |
+| `sessions.usage.publish` | `session.usage.publish` | Record one finished turn's token usage and cost for a session the plugin provides, so it appears in `aoe stats` and the system-health views. See [Publishing agent usage](#publishing-agent-usage). `api_version >= 76`. |
 | `plugin.storage.get` / `set` / `cas` / `remove` | `runtime.worker` | Plugin-private durable key/value storage (see [Plugin storage](#plugin-storage)). |
 | `suggestions.set` / `error` / `sources` / `checks.set` | `runtime.worker` | Publish suggested sessions (see [Suggested sessions](#suggested-sessions)). `api_version >= 23`. |
 | `projects.list` | `session.read` | Registered projects of the host profile, `{ projects: [{ name, path }] }`. `api_version >= 23`. |
@@ -1079,6 +1081,22 @@ A turn is recorded whole or not at all: one call appends its entries and the tur
 Every error above carries a `kind`. Two other failures do not: params that do not deserialize into a request, including an unknown entry kind or a field the request does not declare, are refused as `invalid_params` before validation runs, and a store or task failure is an internal error. Dispatch on `kind` only after checking `code`, or treat a missing `kind` as a failure worth retrying.
 
 A prompt recorded as a `user` entry is the turn's question only. Sending input to a pane still needs the pane's own path (`sessions.message.send`).
+
+## Publishing agent usage
+
+`sessions.usage.publish` (`api_version >= 76`, `session.usage.publish`) lets the plugin that provides a session's agent record one finished turn's usage and cost. Core stores one row per turn in the same local database the system-health views read, and refreshes the live measurement snapshot. Rows stay on the local host; telemetry is unchanged.
+
+The request is `{ session_id, turn_id, model?, tokens?, cost?, at? }`, with `tokens` holding optional `input`, `output`, `cached_read` and `cached_write` counts and `cost` holding `{ amount, currency }`. `at` is epoch milliseconds and defaults to now. Publish at least one of `tokens` or `cost`. The response is `{ recorded }`: `false` means a turn with the same `session_id` and `turn_id` was already recorded and nothing changed.
+
+Only the plugin whose agent integration provides the session's agent may publish for it; any other holder of the grant is refused with `plugin_not_declaring`. Currencies are kept separate and never summed together.
+
+| `kind` | Meaning |
+|---|---|
+| `session_not_found` | No session has that id. |
+| `plugin_not_declaring` | This plugin does not provide the session's agent. |
+| `capability_missing` | The manifest lacks, or the user has not approved, `session.usage.publish`. |
+
+ACP workers do not call this RPC for their own agent: core records their usage from the adapter's own usage reports. Plugins may use it for pane sessions or to report usage from a plugin-owned adapter.
 
 ## Plugin storage
 
