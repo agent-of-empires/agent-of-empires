@@ -1508,7 +1508,7 @@ describe("host-only Stop while the same Native constructor is pending", () => {
     expect(screen.getByRole("button", { name: "Start fresh" })).toBeTruthy();
   });
 
-  it("offers explicit recovery with a current revision even after the agent stops responding", async () => {
+  it("uses queue-preserving recovery for an unresolved selection after native channel loss", async () => {
     const post = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "" });
     vi.stubGlobal("fetch", post);
     const snapshot = currentControlSnapshot(
@@ -1517,6 +1517,18 @@ describe("host-only Stop while the same Native constructor is pending", () => {
       2,
     );
     snapshot.state.establishment_revision = revision;
+    snapshot.state.recovery = {
+      reason: "channel_unavailable",
+      diagnostic: "The agent channel is unavailable.",
+      evidence: null,
+      runtime: "acp_transport_closed",
+      work_in_progress: false,
+      uncertainty: null,
+      guidance: "Observe the existing transcript.",
+      actions: { attach: true, retry_operation: false, restart_same: false, stop: true, fresh: true },
+      expected: "lost-channel-selection",
+      observe_expected: null,
+    };
     const state = reducer(emptyAcpState(), snapshot);
     const recovery = (canRestart: boolean) => (
       <SessionBanners {...props} state={state} startingAgent={null} acpWorkerState="absent" canRestart={canRestart} />
@@ -1524,6 +1536,7 @@ describe("host-only Stop while the same Native constructor is pending", () => {
     const view = render(recovery(false));
     expect(screen.queryByRole("button", { name: "Start fresh" })).toBeNull();
     view.rerender(recovery(true));
+    expect(screen.queryByTestId("session-recovery-fresh")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Start fresh" }));
     expect(post).not.toHaveBeenCalled();
     await act(async () => fireEvent.click(screen.getByTestId("startup-fresh-confirm")));

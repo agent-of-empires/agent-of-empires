@@ -5187,6 +5187,19 @@ impl SessionService {
                 sweep.samples.insert(id, sample?);
             }
         }
+        if continuing
+            && sweep.probes.is_empty()
+            && rows.iter().any(|row| {
+                sweep
+                    .samples
+                    .get(&row.id)
+                    .is_some_and(|sample| sample.matches_row(row, mutations) && !sample.is_fresh())
+            })
+        {
+            if let Some(state) = self.native_state.get().and_then(std::sync::Weak::upgrade) {
+                state.runtime.request_publish();
+            }
+        }
         Ok(rows
             .iter()
             .filter_map(|row| {

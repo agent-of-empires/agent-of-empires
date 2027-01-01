@@ -2032,7 +2032,7 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
             .into_iter()
             .filter_map(|(id, row)| {
                 let head = store.highest_seq(&id).ok()?;
-                Some((id, BootSeed { row, head }))
+                Some((id, BootSeed::new(row, head)))
             })
             .filter(|(_, seed)| seed.head > 0)
             .collect::<Vec<_>>()
@@ -2113,10 +2113,21 @@ impl BootRow {
 }
 
 /// A deferred boot seed: the row at boot and its log head then.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct BootSeed {
     row: BootRow,
     head: u64,
+    settling: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl BootSeed {
+    fn new(row: BootRow, head: u64) -> Self {
+        Self {
+            row,
+            head,
+            settling: Arc::default(),
+        }
+    }
 }
 
 /// Deferred boot seeds by session id. Never held across an await. Order:
@@ -2163,10 +2174,19 @@ async fn deferred_sessions_past_boot(state: &AppState) -> Vec<String> {
 /// end the listener applies later keeps its Running to Idle edge. A row that
 /// moved since boot, or that a Retry owns, is left alone.
 pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
-    let Some(BootSeed {
-        row: boot_row,
-        head: boot_head,
-    }) = lock_boot_seeds(&state.boot_seeds).get(id).copied()
+    let Some(settling) = lock_boot_seeds(&state.boot_seeds)
+        .get(id)
+        .map(|seed| Arc::clone(&seed.settling))
+    else {
+        return;
+    };
+    // Readers can join the background seed. Only one should qualify ownership:
+    // competing observations can otherwise make each other's try-locks fail.
+    let _settling = settling.lock().await;
+    let Some((boot_row, boot_head)) = lock_boot_seeds(&state.boot_seeds)
+        .get(id)
+        .filter(|seed| Arc::ptr_eq(&seed.settling, &settling))
+        .map(|seed| (seed.row, seed.head))
     else {
         return;
     };
@@ -2197,10 +2217,17 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
         // Orders the commit against every publish, so one projects it and drains its note.
         let _publication = state.publication.write().await;
         let mut instances = state.instances.write().await;
-        if lock_boot_seeds(&state.boot_seeds).remove(id).is_none() {
-            return;
+        {
+            let mut seeds = lock_boot_seeds(&state.boot_seeds);
+            if !seeds
+                .get(id)
+                .is_some_and(|seed| Arc::ptr_eq(&seed.settling, &settling))
+            {
+                return;
+            }
+            seeds.remove(id);
+            state.acp_control_cache.unmark(id);
         }
-        state.acp_control_cache.unmark(id);
         let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
             return;
         };
@@ -5283,7 +5310,7 @@ mod tests {
             state.session_service.fold_control_state(&id).await.unwrap();
             if seed_pending {
                 let row = BootRow::of(&state.instances.read().await[0]);
-                lock_boot_seeds(&state.boot_seeds).insert(id.clone(), BootSeed { row, head: 1 });
+                lock_boot_seeds(&state.boot_seeds).insert(id.clone(), BootSeed::new(row, 1));
                 state.acp_control_cache.mark(&id, 1);
             }
             assert_eq!(state.acp_control_cache.marked_status(&id), None);
@@ -5320,7 +5347,7 @@ mod tests {
                     let head = state.acp_event_store.highest_seq(&id).unwrap();
                     state.instances.write().await[0].status = Status::Idle;
                     let row = BootRow::of(&state.instances.read().await[0]);
-                    lock_boot_seeds(&state.boot_seeds).insert(id.clone(), BootSeed { row, head });
+                    lock_boot_seeds(&state.boot_seeds).insert(id.clone(), BootSeed::new(row, head));
                     take_recorded_launches();
                     state.canonical_metadata.write().await.status_hooks.insert(
                         "test".into(),

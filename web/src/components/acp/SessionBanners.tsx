@@ -69,7 +69,8 @@ export function SessionBanners({
 }) {
   const nativeReady = nativeInputAvailable(state);
   const sandboxLoginRequired = state.startupCause?.kind === "sandbox_login_required";
-  const startupDiagnosticOnly = nativeReady && state.startupCause?.kind !== "auth_required" && !sandboxLoginRequired;
+  const signInRequired = state.startupCause?.kind === "auth_required" || sandboxLoginRequired;
+  const startupDiagnosticOnly = nativeReady && !signInRequired;
   const reason = state.integrationLost;
   const startupError = state.startupError;
   const variant = reason
@@ -89,7 +90,10 @@ export function SessionBanners({
     !state.connectionUnavailable &&
     (!startupError || nativeReady);
   const idle = healthy && !state.turnActive;
-  const recovery = state.recovery ?? state.recoveryNotice;
+  // An unresolved conversation has its own fenced recovery action. Unlike generic
+  // Fresh, it keeps unsent follow-ups queued when replacing a lost native channel.
+  const recoveringSelection = state.establishmentRevision !== null && state.connectionUnavailable?.source === "native";
+  const recovery = recoveringSelection ? null : (state.recovery ?? state.recoveryNotice);
   const errorMessage = state.interactionError?.message ?? (recovery ? null : state.lastError);
   const currentSession = useRef(sessionId);
   useLayoutEffect(() => {
@@ -152,7 +156,7 @@ export function SessionBanners({
       {/* A gone container and an incompatible adapter have their own card, which owns recovery. */}
       {startupError &&
         !startupDiagnosticOnly &&
-        (!recovery || sandboxLoginRequired) &&
+        (!recovery || signInRequired) &&
         state.startupCause?.kind !== "container_missing" &&
         !state.incompatibleAgent && (
           <StartupErrorBanner

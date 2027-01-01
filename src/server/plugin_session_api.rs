@@ -2320,6 +2320,8 @@ mod tests {
                 let _request = live.start_prompt("go").await;
                 let state = &live.state;
                 state.acp_control_cache.forget(&id);
+                // Exercise the deferred boot path, regardless of earlier checkpoint timing.
+                state.acp_event_store.delete_checkpoint(&id);
                 {
                     let mut rows = state.instances.write().await;
                     rows.iter_mut().find(|row| row.id == id).unwrap().status =

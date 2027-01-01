@@ -18971,11 +18971,6 @@ async fn stop_session_if_highest_seq_and_initiator() {
         crate::server::reload::load_all_profiles(&state.file_watch)
             .expect("load profiles")
             .metadata;
-    state
-        .runtime
-        .publish(&state)
-        .await
-        .expect("publish runtime");
     use crate::acp::event_sender::EventMetadata;
     let prompt = crate::acp::state::test_support::prompt("hello");
     state
@@ -18997,6 +18992,12 @@ async fn stop_session_if_highest_seq_and_initiator() {
     state
         .acp_supervisor
         .hydrate_seqs(state.acp_event_store.all_session_seqs().unwrap());
+    // Direct store writes model preexisting history. Seed it before publication warms the fold.
+    state
+        .runtime
+        .publish(&state)
+        .await
+        .expect("publish runtime");
 
     // 1. Both if_turn_seq and if_highest_seq -> 400 invalid_body.
     let resp = stop_session(

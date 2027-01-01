@@ -1823,9 +1823,18 @@ pub(crate) fn batch_pane_metadata_before(
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let mut panes = parse_pane_metadata(&stdout);
+            // Exact agent capture, like legacy tool adoption, needs the server birth that
+            // owned the pane IDs. Ordinary pane status remains usable without that proof.
+            // An unmarked legacy agent can have a title that looks like an auxiliary name.
+            let agent_candidate = |pane: &PaneMetadata| {
+                pane.session_kind
+                    .as_deref()
+                    .is_none_or(|marker| marker == SessionKind::Agent.as_marker())
+            };
             if panes.iter().any(|(name, pane)| {
-                name.starts_with(TOOL_PREFIX)
-                    && (pane.pane_dead || matches!(pane.tool_owner, ToolPaneOwner::Unmarked))
+                agent_candidate(pane)
+                    || (name.starts_with(TOOL_PREFIX)
+                        && (pane.pane_dead || matches!(pane.tool_owner, ToolPaneOwner::Unmarked)))
             }) {
                 if let Ok(server) = ToolSession::server_identity() {
                     let mut command = tmux_query_command_for_socket(&server.socket);
@@ -1850,7 +1859,7 @@ pub(crate) fn batch_pane_metadata_before(
                                 panes = parse_pane_metadata(rows);
                                 let server = std::sync::Arc::new(server);
                                 for (name, pane) in &mut panes {
-                                    if name.starts_with(TOOL_PREFIX) {
+                                    if agent_candidate(pane) || name.starts_with(TOOL_PREFIX) {
                                         pane.server = Some(server.clone());
                                     }
                                 }

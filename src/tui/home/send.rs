@@ -96,13 +96,18 @@ impl HomeView {
         text: String,
         reason: &str,
     ) {
+        use crate::tui::dialogs::{InfoDialog, ScrollMode};
+
+        self.info_dialog = Some(
+            InfoDialog::sized_to_fit(
+                "Operation Retry Not Sent",
+                &format!(
+                    "{reason}\nWhen Retry is available, reopen it to edit and submit explicitly.\n\nUnsent input (read-only copy):\n\n{text}"
+                ),
+            )
+            .with_scroll_mode(ScrollMode::Top),
+        );
         self.operation_retry_drafts.insert(id, text);
-        self.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
-            "Operation Retry Not Sent",
-            &format!(
-                "{reason}\nReopen Retry from the current diagnostic to review your unsent draft."
-            ),
-        ));
     }
 
     pub(in crate::tui) fn operation_retry_expected(&self, id: &str) -> Option<&str> {
