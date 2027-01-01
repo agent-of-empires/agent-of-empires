@@ -903,6 +903,81 @@ pub async fn list_sessions(
     ];
     crate::server::runtime::mutation_response(cursor, (validators, response))
 }
+
+#[derive(serde::Serialize)]
+struct SessionsSummary<'a> {
+    statuses: std::collections::BTreeMap<&'a str, usize>,
+    pending_approvals: usize,
+    last_activity: Option<&'a str>,
+    last_error: Option<&'a str>,
+    incomplete: bool,
+}
+
+fn summarize_live_sessions<'a>(
+    rows: &'a [SessionResponse],
+    health: &crate::daemon::RuntimeHealth,
+) -> SessionsSummary<'a> {
+    let mut statuses = std::collections::BTreeMap::new();
+    let mut pending_approvals = 0;
+    let mut last_activity = None;
+    let mut last_error = None;
+    for row in rows
+        .iter()
+        .filter(|row| row.archived_at.is_none() && row.trashed_at.is_none())
+    {
+        *statuses.entry(row.status.as_str()).or_insert(0) += 1;
+        pending_approvals += row.pending_approvals.len();
+        let accessed = row.last_accessed_at.as_deref().and_then(|text| {
+            crate::time::Timestamp::parse_rfc3339(text)
+                .ok()
+                .map(|at| (at, text))
+        });
+        if let Some((at, text)) = accessed {
+            if last_activity.is_none_or(|(latest, _)| at > latest) {
+                last_activity = Some((at, text));
+            }
+        }
+        if let Some(error) = row.last_error.as_deref() {
+            let at = accessed.map(|(at, _)| at);
+            if last_error.is_none_or(|(latest, _)| at > latest) {
+                last_error = Some((at, error));
+            }
+        }
+    }
+    SessionsSummary {
+        statuses,
+        pending_approvals,
+        last_activity: last_activity.map(|(_, text)| text),
+        last_error: last_error.map(|(_, text)| {
+            let end = text.char_indices().nth(200).map_or(text.len(), |(i, _)| i);
+            &text[..end]
+        }),
+        incomplete: *health != crate::daemon::RuntimeHealth::Healthy,
+    }
+}
+
+#[tracing::instrument(target = "http.api.sessions", skip_all)]
+pub async fn get_sessions_summary(State(state): State<Arc<AppState>>) -> axum::response::Response {
+    let snapshot = match state.runtime.snapshot(&state).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::debug!(target: "server.runtime", %error, "runtime snapshot failed");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    let contents = &snapshot.value.contents;
+    crate::server::runtime::mutation_response(
+        &snapshot.value.cursor,
+        (
+            [(axum::http::header::CACHE_CONTROL, "private, no-cache")],
+            Json(summarize_live_sessions(
+                &contents.sessions,
+                &contents.health,
+            )),
+        ),
+    )
+}
+
 // Workspace id derivation. Mirrors the client logic in `useWorkspaces.ts`:
 // a session with a branch collapses to `${repoPath}::${branch}`; a
 // branchless session gets its own workspace at `${repoPath}::__session__::${id}`.
@@ -1320,6 +1395,77 @@ async fn commit_sidebar_view(
 }
 
 #[cfg(test)]
+mod summary_tests {
+    use super::*;
+    use crate::daemon::RuntimeHealth;
+    use serde_json::json;
+
+    fn row(status: &str, accessed: Option<&str>, error: Option<&str>) -> SessionResponse {
+        serde_json::from_value(json!({
+            "id": status, "status": status, "last_accessed_at": accessed, "last_error": error
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn summary_preserves_empty_nulls_and_runtime_health() {
+        let undated = [row("Running", None, Some("undated"))];
+        for (rows, health, statuses, error) in [
+            (&[][..], RuntimeHealth::Healthy, json!({}), json!(null)),
+            (
+                &undated[..],
+                RuntimeHealth::Degraded {
+                    code: crate::daemon::ReloadFailureCode::Metadata,
+                    profiles: Vec::new(),
+                },
+                json!({"Running": 1}),
+                json!("undated"),
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(summarize_live_sessions(rows, &health)).unwrap(),
+                json!({
+                    "statuses": statuses, "pending_approvals": 0, "last_activity": null,
+                    "last_error": error, "incomplete": health != RuntimeHealth::Healthy
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn summary_counts_approvals_and_selects_activity_and_error_by_instant() {
+        let long_error = "界🙂".repeat(101);
+        let mut rows = [
+            row("Running", Some("2026-12-30T12:00:00+02:00"), Some("older")),
+            row("Waiting", Some("2026-12-30T10:30:00Z"), Some(&long_error)),
+            row("Running", Some("2026-12-30T09:00:00-02:00"), None),
+            row("Idle", None, Some("undated")),
+        ];
+        for (i, row) in rows[..2].iter_mut().enumerate() {
+            row.pending_approvals = (0..=i)
+                .map(|nonce| PendingApproval {
+                    nonce: nonce.to_string(),
+                    tool_name: "edit".into(),
+                    target: "file".into(),
+                    destructive: false,
+                    choice: false,
+                    accepted_decision: None,
+                    retry: false,
+                })
+                .collect();
+        }
+        assert_eq!(
+            serde_json::to_value(summarize_live_sessions(&rows, &RuntimeHealth::Healthy)).unwrap(),
+            json!({
+                "statuses": {"Running": 2, "Waiting": 1, "Idle": 1}, "pending_approvals": 3,
+                "last_activity": "2026-12-30T09:00:00-02:00", "last_error": "界🙂".repeat(100),
+                "incomplete": false
+            })
+        );
+    }
+}
+
+#[cfg(test)]
 mod queue_projection_tests {
     use super::*;
     use crate::acp::dispatch::QueueReason;
@@ -1331,7 +1477,7 @@ mod queue_projection_tests {
             .map(|id| {
                 let mut row = Instance::new(id, project.to_str().unwrap());
                 row.id = id.into();
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 row.status = crate::session::Status::Idle;
                 row.mark_idle_dormant();
                 test_support::seed_applied_acp_selection_for_test(&mut row);
@@ -1620,7 +1766,7 @@ mod context_resume_tests {
     #[test]
     fn context_resume_projects_structured_and_terminal_states() {
         let mut structured = Instance::new("structured", "/tmp/structured");
-        structured.view = crate::session::View::Structured;
+        structured.runtime = crate::session::View::Structured;
         assert_eq!(
             context_resume_for(&structured),
             ContextResumeAvailability::Unavailable {
@@ -1861,7 +2007,7 @@ mod workspace_ordering_tests {
             let project = tempdir().unwrap();
             let mut row = Instance::new("quota metadata", project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = if shelf == "terminal" {
+            row.runtime = if shelf == "terminal" {
                 crate::session::View::Terminal
             } else {
                 crate::session::View::Structured
@@ -2027,8 +2173,8 @@ mod workspace_ordering_tests {
         let project = tempdir().unwrap();
         let mut broken = Instance::new("broken", project.path().to_str().unwrap());
         let mut healthy = Instance::new("healthy", project.path().to_str().unwrap());
-        broken.view = crate::session::View::Structured;
-        healthy.view = crate::session::View::Structured;
+        broken.runtime = crate::session::View::Structured;
+        healthy.runtime = crate::session::View::Structured;
         let state = crate::server::test_support::build_test_app_state(vec![
             broken.clone(),
             healthy.clone(),

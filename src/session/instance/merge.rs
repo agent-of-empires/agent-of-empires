@@ -857,7 +857,7 @@ mod tests {
     fn runtime_reload_keeps_newer_disk_lifecycle_and_runtime_only_state() {
         let floor = |secs| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
         let mut previous = inst();
-        previous.view = View::Structured;
+        previous.runtime = View::Structured;
         previous.lifecycle_generation = 3;
         previous.status = Status::Error;
         previous.idle_entered_at = Some(Timestamp::now());
@@ -875,7 +875,7 @@ mod tests {
         };
 
         let mut reloaded = inst();
-        reloaded.view = View::Structured;
+        reloaded.runtime = View::Structured;
         reloaded.id = previous.id.clone();
         reloaded.lifecycle_generation = 4;
         reloaded.status = Status::Stopped;

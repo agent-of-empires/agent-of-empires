@@ -498,6 +498,8 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/import/launch"),
     ("POST", "/api/sessions/worktree-cleanup/plan"),
     ("POST", "/api/sessions/worktree-cleanup/apply"),
+    ("POST", "/api/acp/prune/plan"),
+    ("POST", "/api/acp/prune/apply"),
     ("PATCH", "/api/sessions/{id}/resume-target"),
     ("POST", "/api/sessions/restart-all"),
     ("PATCH", "/api/sessions/{id}/mcp-access"),
@@ -573,6 +575,12 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/speech/suggestions"),
     ("PATCH", "/api/speech/suggestions"),
     ("POST", "/api/speech/transcriptions"),
+    // Voice configuration stores each user's provider credential.
+    ("PUT", "/api/voice"),
+    ("DELETE", "/api/voice"),
+    ("POST", "/api/voice/sessions"),
+    ("POST", "/api/voice/sessions/{id}/sdp"),
+    ("POST", "/api/voice/sessions/{id}/end"),
     // Skills mutations.
     ("POST", "/api/skills"),
     ("POST", "/api/skills/sync"),
@@ -1375,12 +1383,12 @@ mod tests {
                 row.status = crate::session::Status::Stopped;
             }
             c.group_path = String::new();
-            c.view = crate::session::View::Structured;
+            c.runtime = crate::session::View::Structured;
             if !native_peer {
-                a.view = crate::session::View::Structured;
+                a.runtime = crate::session::View::Structured;
             }
             if structured {
-                b.view = crate::session::View::Structured;
+                b.runtime = crate::session::View::Structured;
             }
             let storage = crate::session::Storage::new_unwatched("default").unwrap();
             storage
@@ -2040,6 +2048,11 @@ mod tests {
         ("POST", "/api/speech/suggestions", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/speech/suggestions", Elevation::NotElevated, "{}"),
         ("POST", "/api/speech/transcriptions", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/voice", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/voice", Elevation::Elevated, "{}"),
+        ("POST", "/api/voice/sessions", Elevation::Elevated, "{}"),
+        ("POST", "/api/voice/sessions/{id}/sdp", Elevation::Elevated, "{}"),
+        ("POST", "/api/voice/sessions/{id}/end", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("POST", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("DELETE", "/api/sandbox/login/{login_id}", Elevation::Elevated, "{}"),
@@ -2060,6 +2073,8 @@ mod tests {
         ("POST", "/api/sessions/import/launch", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/worktree-cleanup/plan", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/worktree-cleanup/apply", Elevation::NotElevated, "{}"),
+        ("POST", "/api/acp/prune/plan", Elevation::NotElevated, "{}"),
+        ("POST", "/api/acp/prune/apply", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/resume-target", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/restart-all", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}", Elevation::NotElevated, "{}"),

@@ -684,8 +684,8 @@ pub(super) async fn status_poll_loop_observed(
             drop(namespace);
             // A status move must be published before the next tick so status hooks see every
             // transition; idle ticks only request a publish.
-            if !changes.is_empty() {
-                if let Err(error) = state.runtime.publish(&state).await {
+            if let Some(since) = changes.iter().map(|change| change.publication_fence).max() {
+                if let Err(error) = state.runtime.publish_after(&state, since).await {
                     tracing::error!(target: "server.status", %error, "terminal snapshot publication failed");
                 }
             }
@@ -771,7 +771,7 @@ mod tests {
         // poller-authoritative (the ACP overlay is), so a disk/detected
         // mismatch must not be persisted as a passive status patch.
         let mut inst = Instance::new("acp-session", "/tmp/test");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = Status::Idle;
 
         let decision = decide_passive_transition(&inst, Status::Starting, false);
@@ -834,7 +834,7 @@ mod tests {
         // read structured session cannot be re-marked seconds after the user
         // read it (the #3162 defect).
         let mut structured = Instance::new("acp-session", "/tmp/test");
-        structured.view = crate::session::View::Structured;
+        structured.runtime = crate::session::View::Structured;
         structured.status = Status::Idle;
         let decision = decide_passive_transition(&structured, Status::Running, true);
         assert!(
