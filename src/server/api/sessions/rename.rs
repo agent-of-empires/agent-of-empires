@@ -345,9 +345,14 @@ impl RecoveredWorktree {
 #[error("Cannot verify the original sandbox runtime. Start the session on its original runtime to refresh the binding, then stop it before renaming")]
 struct RecoveredSandboxUnverified;
 
-const SANDBOX_REMOVED_NOTICE: &str = " The session's sandbox container had already been removed, including files it wrote outside its mounted folders. The next start creates a new container.";
+const SANDBOX_REMOVED_NOTICE: &str = "The session's sandbox container had already been removed, including files it wrote outside its mounted folders. The next start creates a new container";
 
-fn release_recovered_sandbox(row: &Instance, release: bool, remove: bool) -> anyhow::Result<bool> {
+fn release_recovered_sandbox(
+    row: &Instance,
+    release: bool,
+    remove: bool,
+    aside_removed: &mut bool,
+) -> anyhow::Result<bool> {
     use crate::containers::{error::DockerError, DockerContainer};
 
     if !row.is_sandboxed() {
@@ -375,7 +380,7 @@ fn release_recovered_sandbox(row: &Instance, release: bool, remove: bool) -> any
             let (elsewhere, runtime) = pin.resolve();
             anyhow::ensure!(!(ambient_present && elsewhere), RecoveredSandboxUnverified);
             runtime
-                .release_stopped_slot(&container.name, id, release, remove)
+                .release_stopped_slot(&container.name, id, release, remove, aside_removed)
                 .map_err(|error| {
                     tracing::warn!(target: "containers.runtime", session = %row.id, %error, "could not release recovered worktree sandbox");
                     match error.downcast::<DockerError>() {
@@ -944,7 +949,7 @@ async fn edit_session(
         // Before its worker is stopped.
         let removes_container = if recovered.is_some() {
             if moves_workspace && (before.is_structured() || cli_rename) {
-                release_recovered_sandbox(&before, false, remove_container)?;
+                release_recovered_sandbox(&before, false, remove_container, &mut false)?;
             }
             remove_container
         } else {
@@ -1028,6 +1033,8 @@ async fn edit_session(
     let effect_flag = effect_applied.clone();
     let sandbox_removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let removed_flag = sandbox_removed.clone();
+    let sandbox_aside_removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let aside_removed_flag = sandbox_aside_removed.clone();
     let worktree_outcome = Arc::new(std::sync::Mutex::new(None));
     let worktree_outcome_slot = worktree_outcome.clone();
     let old_title = before.title.clone();
@@ -1057,6 +1064,16 @@ async fn edit_session(
                     "could not stop the sandbox container before the worktree move");
             }
         }
+        let release_recovered = || -> anyhow::Result<()> {
+            let mut aside_removed = false;
+            let released =
+                release_recovered_sandbox(before, true, remove_container, &mut aside_removed);
+            aside_removed_flag.store(aside_removed, std::sync::atomic::Ordering::SeqCst);
+            let removed = released?;
+            pin_removed.store(removed, std::sync::atomic::Ordering::SeqCst);
+            removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
         let effect = |candidate: &Instance| -> anyhow::Result<()> {
             if let Some(edit) = &explicit_branch {
                 if let Some(found) = &recovered {
@@ -1068,9 +1085,7 @@ async fn edit_session(
                     .filter(|_| moves_workspace && before.is_sandboxed())
                 {
                     edit.validate()?;
-                    let removed = release_recovered_sandbox(before, true, remove_container)?;
-                    pin_removed.store(removed, std::sync::atomic::Ordering::SeqCst);
-                    removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
+                    release_recovered()?;
                     found.ensure_authority(native.storage(), false)?;
                 }
                 match edit.apply() {
@@ -1118,10 +1133,9 @@ async fn edit_session(
                     FsPath::new(&after.project_path),
                     target_branch,
                 )?;
-                let removed =
-                    moves_workspace && release_recovered_sandbox(before, true, remove_container)?;
-                pin_removed.store(removed, std::sync::atomic::Ordering::SeqCst);
-                removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
+                if moves_workspace {
+                    release_recovered()?;
+                }
                 if before.is_sandboxed() {
                     found.ensure_authority(native.storage(), moves_directory)?;
                 }
@@ -1156,8 +1170,12 @@ async fn edit_session(
                     &mut removal,
                 );
                 pin_removed.store(removal.pin_removed, std::sync::atomic::Ordering::SeqCst);
+                aside_removed_flag.store(
+                    removal.recorded_aside_removed,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
                 removed_flag.store(
-                    removal.container_removed
+                    (removal.container_removed && !removal.recorded_aside_removed)
                         || removal.pin_removed
                         || (removes_container && released.is_ok()),
                     std::sync::atomic::Ordering::SeqCst,
@@ -1291,9 +1309,13 @@ async fn edit_session(
                 &error,
                 partial,
                 typed_worktree_errors,
-                sandbox_removed
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    .then_some(SANDBOX_REMOVED_NOTICE),
+                if sandbox_removed.load(std::sync::atomic::Ordering::SeqCst) {
+                    Some(SANDBOX_REMOVED_NOTICE)
+                } else {
+                    sandbox_aside_removed
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        .then_some(worktree_edit::RECORDED_ASIDE_REMOVED_NOTICE)
+                },
             ));
         }
         Err(error) => {
@@ -1353,7 +1375,10 @@ fn session_edit_error(
     typed_worktree_errors: bool,
     sandbox_notice: Option<&str>,
 ) -> axum::response::Response {
-    let describe = |message: &str| format!("{message}{}", sandbox_notice.unwrap_or_default());
+    let describe = |message: &str| match sandbox_notice {
+        Some(notice) => format!("{message} {notice}."),
+        None => message.to_owned(),
+    };
     if error.is::<BranchOwnershipUnavailable>() {
         return rename_not_applied();
     }

@@ -862,37 +862,46 @@ async fn name_edit_patch_redacts_legacy_and_invalid_bodies_without_losing_status
     })
     .to_string();
     let session_running = Some(ApiErrorCode::SessionRunning);
+    let aside_loss = " A sandbox container that had been set aside was removed, including files it held outside its mounted folders.";
     for (status, code, body, truncated, notice) in [
-        (409, None, legacy.clone(), false, false),
+        (409, None, legacy.clone(), false, ""),
         (
             409,
             Some(ApiErrorCode::ContainerLeaveRequired),
             legacy,
             false,
-            false,
+            "",
         ),
         (
             409,
             session_running,
             format!("{{\"message\":\"{EDIT_PRIVATE_PATH}{EDIT_LOSS}"),
             false,
-            false,
+            "",
         ),
         (
             409,
             session_running,
             with_notice.clone() + &" ".repeat(MAX_ERROR_BODY_BYTES),
             true,
-            false,
+            "",
         ),
         (
             403,
             Some(ApiErrorCode::ReadOnly),
             with_notice.clone(),
             false,
-            false,
+            "",
         ),
-        (500, None, with_notice, false, true),
+        (500, None, with_notice, false, EDIT_LOSS),
+        (
+            409,
+            session_running,
+            serde_json::json!({"message": format!("Refused at {EDIT_PRIVATE_PATH}.{aside_loss}")})
+                .to_string(),
+            false,
+            aside_loss,
+        ),
     ] {
         for worktree_only in [false, true] {
             let body = body.clone();
@@ -919,8 +928,10 @@ async fn name_edit_patch_redacts_legacy_and_invalid_bodies_without_losing_status
             assert_eq!(got_status.as_u16(), status);
             assert_eq!(got_code, code);
             assert_eq!(got_truncated, truncated);
-            assert_eq!(body.is_empty(), !notice);
-            assert_eq!(error.to_string().ends_with(EDIT_LOSS), notice);
+            assert_eq!(body, notice);
+            if !notice.is_empty() {
+                assert!(error.to_string().ends_with(notice));
+            }
             assert!(!format!("{error:?}").contains(EDIT_PRIVATE_PATH));
             server.await.unwrap();
         }

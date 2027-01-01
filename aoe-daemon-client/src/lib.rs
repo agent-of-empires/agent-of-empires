@@ -51,6 +51,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 // An edit can serialize sandbox probes, a stop, removals on two runtimes, and a Git move.
 const WORKTREE_EDIT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SANDBOX_REMOVED_NOTICE: &str = " The session's sandbox container had already been removed, including files it wrote outside its mounted folders. The next start creates a new container.";
+const RECORDED_ASIDE_REMOVED_NOTICE: &str = " A sandbox container that had been set aside was removed, including files it held outside its mounted folders.";
 
 /// A destroy hook may run for minutes per row, so the bulk purge outlives `DEFAULT_TIMEOUT`.
 const EMPTY_TRASH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -191,7 +192,7 @@ fn consent_message(body: &str) -> Option<String> {
 }
 
 fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &str) -> String {
-    if body == SANDBOX_REMOVED_NOTICE {
+    if matches!(body, SANDBOX_REMOVED_NOTICE | RECORDED_ASIDE_REMOVED_NOTICE) {
         let reason = match code {
             Some(ApiErrorCode::SandboxUnreachable) => {
                 "AoE could not reach the runtime with the remaining sandbox container.".into()
@@ -200,7 +201,7 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             _ => daemon_status_message(status, code, ""),
         };
         let punctuation = if reason.ends_with('.') { "" } else { "." };
-        return reason + punctuation + SANDBOX_REMOVED_NOTICE;
+        return reason + punctuation + body;
     }
     if let Some(message) = code.and_then(ApiErrorCode::sandbox_migration_message) {
         return message.into();
@@ -2070,8 +2071,10 @@ impl DaemonClient {
             return (String::new(), false);
         };
         // Never keep the prefix: earlier Daemons can include paths or endpoints there.
-        if message.ends_with(SANDBOX_REMOVED_NOTICE) {
-            return (SANDBOX_REMOVED_NOTICE.into(), false);
+        for notice in [SANDBOX_REMOVED_NOTICE, RECORDED_ASIDE_REMOVED_NOTICE] {
+            if message.ends_with(notice) {
+                return (notice.into(), false);
+            }
         }
         if self.is_unix()
             && !self.authenticated()

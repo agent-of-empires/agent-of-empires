@@ -1836,13 +1836,17 @@ pub struct AttachReplanRefused;
 #[error("the session's worktree could not be moved")]
 pub struct AttachMoveFailed;
 
-/// The attach failed, but the session already lost a container on this runtime.
+/// The attach failed, but a sandbox container was already lost.
 #[derive(Debug, thiserror::Error)]
-#[error(
-    "The sandbox container this session was using on {0} has been removed, with the files the \
-     session wrote outside its mounted folders"
-)]
-pub struct PinnedContainerRemoved(&'static str);
+pub enum PinnedContainerRemoved {
+    #[error(
+        "The sandbox container this session was using on {0} has been removed, with the files the \
+         session wrote outside its mounted folders"
+    )]
+    Container(&'static str),
+    #[error("{}", super::worktree_edit::RECORDED_ASIDE_REMOVED_NOTICE)]
+    Aside,
+}
 
 fn rollback_error(error: anyhow::Error, warnings: Vec<String>, confirm: bool) -> anyhow::Error {
     if !warnings.is_empty() {
@@ -2389,7 +2393,20 @@ fn set_aside_sandbox_container(
             &pin.container_id,
             std::time::Instant::now() + crate::containers::RECORDED_STOP_BUDGET,
         )?;
-        if route.release_stopped_slot(&container.name, &pin.container_id, true, remove)? {
+        let mut aside_removed = false;
+        let released = route.release_stopped_slot(
+            &container.name,
+            &pin.container_id,
+            true,
+            remove,
+            &mut aside_removed,
+        );
+        let released = if aside_removed {
+            released.context(PinnedContainerRemoved::Aside)?
+        } else {
+            released?
+        };
+        if released {
             super::worktree_edit::forget_deleted_pin(storage, session_id, &pin.container_id);
             // Not `place()`: an endpoint can be a path on this host.
             removed_from = Some(route.kind.binary());
@@ -2432,7 +2449,7 @@ fn set_aside_sandbox_container(
         Ok(set_aside)
     })();
     set_aside.map_err(|error| match removed_from {
-        Some(place) => error.context(PinnedContainerRemoved(place)),
+        Some(place) => error.context(PinnedContainerRemoved::Container(place)),
         None => error,
     })
 }

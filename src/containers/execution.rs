@@ -536,14 +536,16 @@ impl RuntimeExecutionSnapshot {
     /// Checks that the recorded container is stopped, and with `release` deletes it: its folder
     /// has moved, so it must not run again. Without `remove`, which only the user's own consent
     /// sets, it is refused instead. `true` when there was one to delete.
+    /// On failure, `aside_removed` records confirmed loss before the refusal, not loss of the pin.
     pub fn release_stopped_slot(
         &self,
         name: &str,
         id: &str,
         release: bool,
         remove: bool,
+        aside_removed: &mut bool,
     ) -> anyhow::Result<bool> {
-        self.check_and_release(name, id, release, remove)
+        self.check_and_release(name, id, release, remove, aside_removed)
             .map_err(
                 |error| match error.downcast::<super::error::DockerError>() {
                     Ok(error) => self.unreachable(error).into(),
@@ -558,6 +560,7 @@ impl RuntimeExecutionSnapshot {
         id: &str,
         release: bool,
         remove: bool,
+        aside_removed: &mut bool,
     ) -> anyhow::Result<bool> {
         use super::error::DockerError;
         let runtime = self.asking();
@@ -607,20 +610,26 @@ impl RuntimeExecutionSnapshot {
         let current = present.then_some(id);
         // A removal is not a question: it gets the full limit.
         let runtime = self.runtime();
-        // The pinned one last: an error then leaves it there, or unknown.
+        // The pinned one last: on an error, any earlier confirmed removal was an aside.
+        let mut removed = false;
         for name in asides.iter().map(String::as_str).chain(current) {
             match runtime
                 .base
                 .remove_with_command(name, false, &mut self.command(&[]))
             {
-                Ok(()) | Err(DockerError::ContainerNotFound(_)) => {}
+                Ok(()) => removed = true,
+                Err(DockerError::ContainerNotFound(_)) => {}
                 // The engine can remove it and the command still fail, as when the answer
                 // is lost.
                 Err(error) if matches!(exists(name), Ok(false)) => {
+                    removed = true;
                     tracing::warn!(target: "containers.runtime", %error, container = %name,
-                        "removed the pinned sandbox container despite an error");
+                        "removed a recorded sandbox container despite an error");
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    *aside_removed |= removed;
+                    return Err(error.into());
+                }
             }
         }
         Ok(present || !asides.is_empty())
@@ -1335,8 +1344,12 @@ esac"#,
         }
         let (mut pin, _) = fake_sandbox_pin(root.path(), "old-c1", 0, "");
         pin.runtime.program = root.path().join("runtime-bin/docker");
-        let released = pin.runtime.release_stopped_slot("c1", "old-c1", true, true);
+        let mut aside_removed = false;
+        let released =
+            pin.runtime
+                .release_stopped_slot("c1", "old-c1", true, true, &mut aside_removed);
         assert!(released.is_err());
+        assert!(!aside_removed);
         assert_eq!(container_file_names(&containers), ["old-c1", "tool-a-c1"]);
     }
 
@@ -1350,9 +1363,13 @@ esac"#,
             "container not found",
         );
         pin.runtime.kind = ContainerRuntimeName::AppleContainer;
-        assert!(!pin
-            .runtime
-            .release_stopped_slot("slot-name", "pinned-id", true, false)?);
+        assert!(!pin.runtime.release_stopped_slot(
+            "slot-name",
+            "pinned-id",
+            true,
+            false,
+            &mut false
+        )?);
         assert_eq!(
             std::fs::read_to_string(calls)?,
             "logs slot-name\nlogs pinned-id\n"
@@ -1387,7 +1404,7 @@ esac"#,
             pin.runtime.program = root.path().join("runtime-bin/docker");
             let released = pin
                 .runtime
-                .release_stopped_slot("slot", "slot", true, remove);
+                .release_stopped_slot("slot", "slot", true, remove, &mut false);
             assert_eq!(
                 released.is_err(),
                 before == after,

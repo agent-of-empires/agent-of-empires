@@ -3913,6 +3913,7 @@ command = "prime-agent"
         assert_eq!(storage.load().unwrap()[0].sandbox_pin, None);
     }
 
+    #[cfg(unix)]
     #[test]
     #[serial]
     fn sandbox_restart_does_not_discard_when_the_pane_teardown_is_refused() {
@@ -3920,26 +3921,40 @@ command = "prime-agent"
         let root = tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
         let _env = isolate_resume_environment(root.path());
-        let (_runtime, calls) =
-            crate::session::test_support::existing_container_runtime(root.path(), "claude", true);
         let mut instance = Instance::new("discard-refused", root.path().to_str().unwrap());
+        let name = DockerContainer::generate_name(&instance.id);
+        let id = "discard-refused-guest-id";
+        let (_runtime, calls, guest) =
+            crate::session::restart::tests::stopped_restart_guest(root.path(), &name, id);
         crate::session::test_support::sandbox_needing_login(root.path(), &mut instance);
+        let sandbox = instance.sandbox_info.as_mut().unwrap();
+        sandbox.container_name = name.clone();
+        sandbox.container_id = Some(id.to_owned());
         let (_pane, observation) = observed_dead_resume_fixture(&instance);
         let target = instance.capture_revival_target().unwrap().unwrap();
         let (peer, pid, birth) = add_live_probe_peer(&observation.identity.pane_id);
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
-        let result =
-            instance.retire_terminal_sandbox(&storage, Some(&target), OldContainer::Discard);
-        assert!(matches!(result, Err(error) if error.is::<LaunchIndeterminateCause>()));
+        match instance.retire_terminal_sandbox(&storage, Some(&target), OldContainer::Discard) {
+            Err(error) => assert_eq!(
+                error.downcast_ref::<LaunchIndeterminateCause>(),
+                Some(&LaunchIndeterminateCause::NonExclusivePane),
+                "{error:#}"
+            ),
+            Ok(_) => panic!("retirement must refuse the split pane"),
+        }
         assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
         assert_eq!(
             crate::tmux::test_helpers::pane_field(&peer, "#{pane_dead}"),
             "0"
         );
-        assert!(!std::fs::read_to_string(calls)
-            .unwrap_or_default()
-            .lines()
-            .any(|line| line.starts_with("rm ")));
+        let calls = std::fs::read_to_string(calls).unwrap();
+        let inspect = format!("container inspect -f {{{{.Id}}}} {name}");
+        assert!(calls.lines().any(|line| line == inspect.as_str()));
+        assert!(!calls.lines().any(|line| line.starts_with("rm ")));
+        assert_eq!(
+            std::fs::read_to_string(guest).unwrap(),
+            format!("{name} {id}\n")
+        );
     }
 
     #[test]
