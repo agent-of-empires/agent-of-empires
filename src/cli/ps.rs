@@ -1,6 +1,8 @@
 //! `aoe ps`: a substrate-agnostic runtime view of in-flight sessions.
 
-use anyhow::Result;
+use std::future::Future;
+
+use anyhow::{Context, Result};
 use clap::Args;
 use serde::Serialize;
 
@@ -294,7 +296,7 @@ fn session_cell(row: &Row) -> String {
 fn render_table(rows: &[Row]) -> String {
     use std::fmt::Write;
     let mut out = String::new();
-    let _ = writeln!(
+    _ = writeln!(
         out,
         "{:<cs$} {:<csub$} {:<cst$} {:<cp$} {:<ca$} AGENT",
         "SESSION",
@@ -308,7 +310,7 @@ fn render_table(rows: &[Row]) -> String {
         cp = COL_PID,
         ca = COL_AGE,
     );
-    let _ = writeln!(
+    _ = writeln!(
         out,
         "{}",
         "-".repeat(COL_SESSION + COL_SUBSTRATE + COL_STATE + COL_PID + COL_AGE + COL_AGENT + 5)
@@ -318,7 +320,7 @@ fn render_table(rows: &[Row]) -> String {
             .pid
             .map(|p| p.to_string())
             .unwrap_or_else(|| "-".to_string());
-        let _ = writeln!(
+        _ = writeln!(
             out,
             "{:<cs$} {:<csub$} {:<cst$} {:<cp$} {:<ca$} {}",
             super::truncate(&session_cell(r), COL_SESSION),
@@ -353,7 +355,7 @@ fn render_build_cell(build_version: &str, stale: bool) -> String {
 fn render_table_acp(rows: &[Row]) -> String {
     use std::fmt::Write;
     let mut out = String::new();
-    let _ = writeln!(
+    _ = writeln!(
         out,
         "{:<cs$} {:<csub$} {:<cst$} {:<cp$} {:<ca$} {:<cag$} {:<cb$} {:<cm$} {:<ccwd$} SOCKET",
         "SESSION",
@@ -375,7 +377,7 @@ fn render_table_acp(rows: &[Row]) -> String {
         cm = COL_MODEL,
         ccwd = COL_CWD,
     );
-    let _ = writeln!(
+    _ = writeln!(
         out,
         "{}",
         "-".repeat(
@@ -401,7 +403,7 @@ fn render_table_acp(rows: &[Row]) -> String {
         let model = e.model.clone().unwrap_or_else(|| "-".to_string());
         let cwd = e.cwd.display().to_string();
         let socket = e.socket.display().to_string();
-        let _ = writeln!(
+        _ = writeln!(
             out,
             "{:<cs$} {:<csub$} {:<cst$} {:<cp$} {:<ca$} {:<cag$} {:<cb$} {:<cm$} {:<ccwd$} {}",
             super::truncate(&session_cell(r), COL_SESSION),
@@ -766,7 +768,7 @@ fn render_detail(row: &Row) -> String {
     let dash = |v: Option<String>| v.unwrap_or_else(|| "-".to_string());
     let mut out = String::new();
     let mut line = |key: &str, value: String| {
-        let _ = writeln!(out, "{key:<14}{value}");
+        _ = writeln!(out, "{key:<14}{value}");
     };
     line("Session:", row.id.clone());
     line("Title:", row.title.clone());
@@ -842,14 +844,14 @@ fn write_out(out: &mut impl std::io::Write, text: &str) -> Result<bool> {
 /// is held across frames so a signal arriving mid-frame is still delivered.
 async fn watch_loop(
     interval: std::time::Duration,
-    shutdown: impl std::future::Future<Output = ()>,
+    shutdown: impl Future<Output = Result<()>>,
     mut frame: impl FnMut() -> Result<bool>,
 ) -> Result<()> {
     tokio::pin!(shutdown);
     while frame()? {
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
-            _ = &mut shutdown => break,
+            result = &mut shutdown => return result,
         }
     }
     Ok(())
@@ -877,7 +879,9 @@ pub async fn run(profile: &str, profile_explicit: bool, args: PsArgs) -> Result<
 
     let tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::signal::ctrl_c()
+            .await
+            .context("Could not listen for Ctrl-C")
     };
     watch_loop(
         std::time::Duration::from_secs(args.interval),

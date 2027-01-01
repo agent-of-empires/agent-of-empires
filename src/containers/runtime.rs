@@ -1199,7 +1199,7 @@ mod tests {
         let (done, finished) = std::sync::mpsc::sync_channel(1);
         let waiting = std::thread::spawn(move || {
             let result = waiter.wait(&tokio_util::sync::CancellationToken::new());
-            let _ = done.send(());
+            done.send(()).expect("report pull completion");
             result
         });
         // Leave the inspector blocked well past its one remaining second, then allow it to
@@ -1217,22 +1217,32 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::parallel]
-    fn digest_lookup_is_skipped_when_the_pull_used_the_deadline() {
+    fn digest_lookup_reports_the_result_only_within_the_pull_deadline() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
-        let (dir, runtime) = digest_runtime(
-            "case \"$1\" in\npull) exit 0;;\nimage) : > \"${0%/*}/inspect-started\"; echo example/expired-digest@sha256:abc;;\n*) exit 1;;\nesac",
-        );
-        let image = "example/expired-digest:latest";
         let timeout = Duration::from_secs(10);
-        runtime
-            .join_pull_with_timeout(image, timeout, pull_clock(timeout))
-            .wait(&tokio_util::sync::CancellationToken::new())
-            .unwrap();
-        assert!(!dir.path().join("inspect-started").exists());
-        assert_eq!(
-            runtime.pull_state(image),
-            image_pull::PullState::Done { digest: None }
-        );
+        for (tag, elapsed, expected) in [
+            ("available", Duration::ZERO, Some("sha256:abc")),
+            ("expired", timeout, None),
+        ] {
+            let (dir, runtime) = digest_runtime(
+                "case \"$1\" in\npull) exit 0;;\nimage) : > \"${0%/*}/inspect-started\"; echo example/deadline-case@sha256:abc;;\n*) exit 1;;\nesac",
+            );
+            let image = format!("example/deadline-case:{tag}");
+            runtime
+                .join_pull_with_timeout(&image, timeout, pull_clock(elapsed))
+                .wait(&tokio_util::sync::CancellationToken::new())
+                .unwrap();
+            assert_eq!(
+                dir.path().join("inspect-started").exists(),
+                expected.is_some()
+            );
+            assert_eq!(
+                runtime.pull_state(&image),
+                image_pull::PullState::Done {
+                    digest: expected.map(str::to_owned),
+                }
+            );
+        }
     }
 
     #[test]

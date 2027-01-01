@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::session::status_change::PublicationFence;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -44,7 +45,9 @@ pub(crate) struct NativeRuntime {
     sandbox_progress: watch::Sender<Vec<crate::daemon::SandboxProgress>>,
     owner_diagnostics: watch::Sender<Arc<Vec<crate::daemon::OwnerLoadDiagnostic>>>,
     purge_namespace: watch::Sender<std::sync::Weak<tokio::sync::OwnedRwLockReadGuard<()>>>,
-    publish_lane: Mutex<()>,
+    /// Most recent successful projection, including unchanged snapshots, and its start fence.
+    publish_lane: Mutex<Option<(PublicationFence, Arc<PublishedSnapshot>)>>,
+    publish_requested: std::sync::Mutex<Option<PublicationFence>>,
     wake: Notify,
     terminal_wake: Notify,
     /// Completed `project_sessions` runs, for tests and benches.
@@ -76,7 +79,7 @@ struct ProjectionInputs {
     pane_prompts: HashMap<String, Option<String>>,
 }
 
-/// Whether a timer tick must project. Wake-driven ticks always do.
+/// Whether a timer tick must project. Wake-driven ticks use their requested fence instead.
 fn should_project_on_tick(
     last: Option<&(ProjectionInputs, Instant)>,
     current: &ProjectionInputs,
@@ -178,7 +181,8 @@ impl NativeRuntime {
             sandbox_progress: watch::channel(Vec::new()).0,
             owner_diagnostics: watch::channel(Arc::new(Vec::new())).0,
             purge_namespace: watch::channel(std::sync::Weak::new()).0,
-            publish_lane: Mutex::new(()),
+            publish_lane: Mutex::new(None),
+            publish_requested: std::sync::Mutex::new(None),
             wake: Notify::new(),
             terminal_wake: Notify::new(),
             projection_runs: std::sync::atomic::AtomicU64::new(0),
@@ -256,9 +260,26 @@ impl NativeRuntime {
         &self,
         state: &Arc<AppState>,
     ) -> anyhow::Result<Arc<PublishedSnapshot>> {
-        let _lane = self.publish_lane.lock().await;
+        self.publish_after(state, PublicationFence::capture()).await
+    }
+
+    /// Reuse only a completed projection that began after the caller's committed change.
+    /// Call after releasing commit guards.
+    pub(crate) async fn publish_after(
+        &self,
+        state: &Arc<AppState>,
+        since: PublicationFence,
+    ) -> anyhow::Result<Arc<PublishedSnapshot>> {
+        let mut lane = self.publish_lane.lock().await;
+        if let Some((started, published)) = &*lane {
+            if *started > since {
+                return Ok(published.clone());
+            }
+        }
+        // Queue controls are part of the projection but must be read outside the publication guard.
+        let started = PublicationFence::capture();
         let queue_controls = super::api::sessions::queue_control_states(state).await;
-        let _publication = state.publication.read().await;
+        let publication = state.publication.read().await;
         let boot_seeded = std::mem::take(
             &mut *self
                 .boot_seeded
@@ -327,6 +348,7 @@ impl NativeRuntime {
                 self.hooks
                     .reconcile(&contents.sessions, &metadata.status_hooks);
                 self.record_projected(inputs);
+                *lane = Some((started, previous.clone()));
                 return Ok(previous.clone());
             }
         }
@@ -407,9 +429,10 @@ impl NativeRuntime {
                 }
             }
         }
+        *lane = Some((started, published.clone()));
         drop(metadata);
-        drop(_publication);
-        drop(_lane);
+        drop(publication);
+        drop(lane);
         for hook in hooks {
             self.work.spawn("status.hook", hook);
         }
@@ -422,8 +445,18 @@ impl NativeRuntime {
         &self,
         state: &Arc<AppState>,
     ) -> anyhow::Result<Arc<PublishedSnapshot>> {
+        self.publish_after_detached(state, PublicationFence::capture())
+            .await
+    }
+
+    /// Retain the caller's fence across queueing and connection cancellation.
+    pub(crate) async fn publish_after_detached(
+        &self,
+        state: &Arc<AppState>,
+        since: PublicationFence,
+    ) -> anyhow::Result<Arc<PublishedSnapshot>> {
         let state = state.clone();
-        let publish = async move { state.runtime.publish(&state).await };
+        let publish = async move { state.runtime.publish_after(&state, since).await };
         self.work
             .run("server.runtime_publish", publish)
             .await
@@ -539,6 +572,17 @@ impl NativeRuntime {
     }
 
     pub(crate) fn request_publish(&self) {
+        self.request_publish_after(PublicationFence::capture());
+    }
+
+    /// Preserve a producer's commit fence, including when its notification arrives late.
+    pub(crate) fn request_publish_after(&self, fence: PublicationFence) {
+        let mut requested = self
+            .publish_requested
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *requested = Some(requested.map_or(fence, |pending| pending.max(fence)));
+        drop(requested);
         self.wake.notify_one();
     }
 
@@ -958,15 +1002,26 @@ pub(crate) async fn publish_loop(state: Arc<AppState>) {
             _ = tokio::time::sleep(period) => false,
             _ = state.runtime.wake.notified() => true,
         };
-        if !woken
-            && !state
+        let since = if woken {
+            let requested = state
+                .runtime
+                .publish_requested
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let Some(since) = requested else { continue };
+            since
+        } else {
+            if !state
                 .runtime
                 .timer_tick_projects(&state, Instant::now())
                 .await
-        {
-            continue;
-        }
-        if let Err(error) = state.runtime.publish(&state).await {
+            {
+                continue;
+            }
+            PublicationFence::capture()
+        };
+        if let Err(error) = state.runtime.publish_after(&state, since).await {
             tracing::error!(target: "server.runtime", %error, "runtime publication failed");
         }
     }
@@ -975,27 +1030,52 @@ pub(crate) async fn publish_loop(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
+
+    type TestSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn start_test_streams(
+        state: &Arc<AppState>,
+        login_id: String,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let router = axum::Router::new()
+            .route(
+                "/status",
+                axum::routing::get(crate::server::session_status_ws::session_status_ws),
+            )
+            .route("/runtime", axum::routing::get(runtime_ws))
+            .layer(Extension(crate::server::auth::AuthenticatedBrowserSession(
+                login_id,
+            )))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (address, server)
+    }
+
+    async fn next_status_frame(socket: &mut TestSocket) -> serde_json::Value {
+        loop {
+            let message = socket.next().await.unwrap().unwrap();
+            if let Ok(text) = message.into_text() {
+                // Ignore pings, but a resync or other text frame must not pass as status.
+                return serde_json::from_str(&text).unwrap();
+            }
+        }
+    }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn a_login_that_ends_closes_a_stream_but_not_the_publication_it_waits_for() {
-        use futures_util::StreamExt;
         let _home = crate::session::test_support::isolate_app_dir();
         let limit = Duration::from_secs(10);
         for path in ["/status", "/runtime"] {
             let state = crate::server::test_support::build_test_app_state(Vec::new());
             let logins = &state.login_manager;
             let id = logins.create_session(&[7; 32], "127.0.0.1", "").await;
-            let login = crate::server::auth::AuthenticatedBrowserSession(id.clone());
-            let status_ws = crate::server::session_status_ws::session_status_ws;
-            let router = axum::Router::new()
-                .route("/status", axum::routing::get(status_ws))
-                .route("/runtime", axum::routing::get(runtime_ws))
-                .layer(Extension(login))
-                .with_state(state.clone());
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move { axum::serve(listener, router).await });
+            let (address, server) = start_test_streams(&state, id.clone()).await;
 
             let mut snapshots = state.runtime.snapshots.subscribe();
             let publication = state.publication.write().await;
@@ -1010,6 +1090,7 @@ mod tests {
                     old: crate::session::Status::Running,
                     new: crate::session::Status::Waiting,
                     at: crate::time::Timestamp::now(),
+                    publication_fence: PublicationFence::capture(),
                     restores_prior: false,
                     boot_seed: false,
                 };
@@ -1030,6 +1111,165 @@ mod tests {
             published.expect(path).unwrap();
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn three_status_sockets_and_a_delayed_wake_share_one_projection() {
+        use crate::session::Status;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let limit = Duration::from_secs(10);
+        let mut row = crate::session::Instance::new("shared", "/repo");
+        row.status = Status::Stopped;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        state.runtime.publish(&state).await.unwrap();
+        let before = state.runtime.projection_runs.load(Ordering::Relaxed);
+        let login_id = state
+            .login_manager
+            .create_session(&[7; 32], "127.0.0.1", "")
+            .await;
+        let (address, server) = start_test_streams(&state, login_id).await;
+        let mut sockets = Vec::new();
+        for _ in 0..3 {
+            let (mut socket, _) =
+                tokio_tungstenite::connect_async(format!("ws://{address}/status"))
+                    .await
+                    .unwrap();
+            let ready = tokio::time::timeout(limit, next_status_frame(&mut socket))
+                .await
+                .unwrap();
+            assert_eq!(ready["kind"], "ready");
+            sockets.push(socket);
+        }
+        let change = {
+            let mut rows = state.instances.write().await;
+            rows[0].status = Status::Waiting;
+            crate::server::push::StatusChange {
+                instance_id: id.clone(),
+                instance_title: "shared".into(),
+                effective_profile: "default".into(),
+                old: Status::Stopped,
+                new: Status::Waiting,
+                at: crate::time::Timestamp::now(),
+                publication_fence: PublicationFence::capture(),
+                restores_prior: false,
+                boot_seed: false,
+            }
+        };
+        let fence = change.publication_fence;
+        let mut publisher = Box::pin(publish_loop(state.clone()));
+        let mut cursor = None;
+        // Replay the same committed move only after all sockets received it once.
+        // A fresh per-connection fence must then re-project, regardless of how the
+        // first three handlers happened to be scheduled.
+        for delivery in [change.clone(), change] {
+            assert_eq!(state.status_tx.send(delivery).unwrap(), 3);
+            state.runtime.request_publish_after(fence);
+            for socket in &mut sockets {
+                let frame = tokio::time::timeout(limit, async {
+                    tokio::select! {
+                        _ = &mut publisher => panic!("publisher stopped before status delivery"),
+                        frame = next_status_frame(socket) => frame,
+                    }
+                })
+                .await
+                .expect("status delivery");
+                assert_eq!(frame["kind"], "status");
+                assert_eq!(frame["id"], id);
+                assert_eq!(frame["status"], "Waiting");
+                let actual = (frame["epoch"].clone(), frame["revision"].clone());
+                assert_eq!(*cursor.get_or_insert_with(|| actual.clone()), actual);
+            }
+        }
+
+        // A listener can wake only after the sockets already projected its move. The publisher
+        // finishes the publication it took before it sees the shutdown.
+        state.runtime.request_publish_after(fence);
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(state.runtime.publish_requested.lock().unwrap().is_none());
+        state.shutdown.cancel();
+        publisher.await;
+
+        let published = state.runtime.snapshot(&state).await.unwrap();
+        let (epoch, revision) = cursor.unwrap();
+        assert_eq!(epoch, published.value.cursor.epoch);
+        assert_eq!(revision, published.value.cursor.revision.to_string());
+        assert_eq!(published.value.contents.sessions[0].status, "Waiting");
+        assert_eq!(
+            state.runtime.projection_runs.load(Ordering::Relaxed) - before,
+            1
+        );
+        drop(sockets);
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_older_queued_request_cannot_hide_a_newer_committed_change() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("shared", "/repo");
+        row.status = crate::session::Status::Stopped;
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let older = PublicationFence::capture();
+        state.runtime.publish(&state).await.unwrap();
+        let publication = state.publication.write().await;
+        state.instances.write().await[0].status = crate::session::Status::Waiting;
+        let newer = PublicationFence::capture();
+        drop(publication);
+        state.runtime.request_publish_after(newer);
+        state.runtime.request_publish_after(older);
+        let mut publisher = Box::pin(publish_loop(state.clone()));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(state.runtime.publish_requested.lock().unwrap().is_none());
+        state.shutdown.cancel();
+        publisher.await;
+        let published = state.runtime.snapshot(&state).await.unwrap();
+        assert_eq!(published.value.contents.sessions[0].status, "Waiting");
+        assert_eq!(state.runtime.projection_runs.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_projection_started_before_a_change_cannot_satisfy_it() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("before", "/repo");
+        row.status = crate::session::Status::Stopped;
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        // The row projection is captured before metadata. ACP can commit under instances alone.
+        let metadata = state.canonical_metadata.write().await;
+        let mut publishing = Box::pin(state.runtime.publish(&state));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _ = &mut publishing => panic!("publication finished while metadata was locked"),
+                _ = async {
+                    while state.runtime.projection_runs.load(Ordering::Relaxed) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .unwrap();
+        let since = {
+            let mut rows = state.instances.write().await;
+            rows[0].status = crate::session::Status::Waiting;
+            PublicationFence::capture()
+        };
+        drop(metadata);
+        let before = publishing.await.unwrap();
+        let after = state.runtime.publish_after(&state, since).await.unwrap();
+        assert_eq!(before.value.contents.sessions[0].status, "Stopped");
+        assert_eq!(
+            after.value.contents.sessions[0].status, "Waiting",
+            "the later status must be reprojected"
+        );
+        assert_eq!(
+            after.value.cursor.revision,
+            before.value.cursor.revision + 1
+        );
+        assert_eq!(state.runtime.projection_runs.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

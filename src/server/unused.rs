@@ -214,7 +214,7 @@ async fn restart_counts(state: &Arc<AppState>, in_use: &HashSet<String>) {
             }
         };
         // A failed write is logged there, and the next look tries again.
-        let _ = super::api::sessions::commit_profile_update(
+        _ = super::api::sessions::commit_profile_update(
             state,
             profile,
             "restart unused count",

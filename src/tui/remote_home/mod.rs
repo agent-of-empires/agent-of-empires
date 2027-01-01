@@ -138,10 +138,12 @@ pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
     // KeyEvent (#2362). Best-effort like `TerminalGuard::enter`; the
     // `AOE_DAEMON_URL` flow never enters via `TerminalGuard`.
     #[cfg(unix)]
-    let _ = execute!(
-        stdout,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
-    );
+    {
+        _ = execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+        );
+    }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let mut event_stream = EventStream::new();
@@ -152,7 +154,9 @@ pub async fn run_standalone(endpoint: DaemonEndpoint) -> Result<()> {
     let result = run(&mut terminal, &mut event_stream, &theme, endpoint).await;
 
     #[cfg(unix)]
-    let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    {
+        _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    }
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),

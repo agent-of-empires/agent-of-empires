@@ -2546,6 +2546,13 @@ impl SessionConfig {
     /// Log warnings for misconfigured custom agent entries.
     /// Called after config load to surface TOML editing mistakes.
     pub fn warn_custom_agent_issues(&self) {
+        self.warn_custom_agent_issues_for_fallback();
+        self.warn_missing_reset_alias();
+    }
+
+    /// The fallback inventory is useful, but a missing alias is not established
+    /// until the selected profile has actually been resolved.
+    pub(crate) fn warn_custom_agent_issues_for_fallback(&self) {
         for (name, command) in &self.custom_agents {
             if name.is_empty() {
                 tracing::warn!(target: "session.store", "custom_agents: entry with empty name will be ignored");
@@ -2599,19 +2606,6 @@ impl SessionConfig {
                 );
             }
         }
-        for (name, native) in &self.agent_execution_as {
-            if name.is_empty()
-                || native != "claude"
-                || !self.runs_own_acp_cmd(name)
-                || self.clear_alias_profile(name).is_some()
-            {
-                continue;
-            }
-            tracing::warn!(target: "session.store",
-                "agent_clear_alias: '{}' runs Claude Code with its own ACP command without a valid reset alias; forwarding /clear can leave AoE with the old conversation ID. Set the [session.agent_clear_alias] entry for {:?} to \"/clear\" if the adapter resets with /clear",
-                name, name
-            );
-        }
         for (name, command) in &self.agent_acp_cmd {
             if name.is_empty() {
                 tracing::warn!(target: "session.store", "agent_acp_cmd: entry with empty agent name will be ignored");
@@ -2658,6 +2652,22 @@ impl SessionConfig {
                     name, dir
                 );
             }
+        }
+    }
+
+    fn warn_missing_reset_alias(&self) {
+        for (name, native) in &self.agent_execution_as {
+            if name.is_empty()
+                || native != "claude"
+                || !self.runs_own_acp_cmd(name)
+                || self.clear_alias_profile(name).is_some()
+            {
+                continue;
+            }
+            tracing::warn!(target: "session.store",
+                "agent_clear_alias: '{}' runs Claude Code with its own ACP command without a valid reset alias; forwarding /clear can leave AoE with the old conversation ID. Set the [session.agent_clear_alias] entry for {:?} to \"/clear\" if the adapter resets with /clear",
+                name, name
+            );
         }
     }
 }
@@ -4909,7 +4919,7 @@ impl Config {
             return Vec::new();
         };
         let mut ignored = Vec::new();
-        let _ = serde_ignored::deserialize::<_, _, Config>(toml::Value::Table(table), |path| {
+        _ = serde_ignored::deserialize::<_, _, Config>(toml::Value::Table(table), |path| {
             ignored.push(path.to_string());
         });
         ignored
@@ -5220,7 +5230,9 @@ const BOOTSTRAP_PROFILE: &str = "main";
 /// `profiles/` has no entries, this creates `main`. It is idempotent: calling
 /// it when `main` already exists just returns the name.
 fn ensure_bootstrap_profile() -> String {
-    let _ = super::get_profile_dir(BOOTSTRAP_PROFILE);
+    if let Err(error) = super::get_profile_dir(BOOTSTRAP_PROFILE) {
+        tracing::warn!(target: "session.profile", profile = BOOTSTRAP_PROFILE, %error, "could not bootstrap the default profile");
+    }
     BOOTSTRAP_PROFILE.to_string()
 }
 

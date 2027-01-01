@@ -21,7 +21,7 @@ struct TmuxSessionGuard {
 
 impl Drop for TmuxSessionGuard {
     fn drop(&mut self) {
-        let _ = Command::new("tmux")
+        _ = Command::new("tmux")
             .arg("-S")
             .arg(&self.socket)
             .args(["kill-session", "-t", &self.name])

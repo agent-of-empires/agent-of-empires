@@ -68,15 +68,27 @@ fn deliver_to_live_pane(
         let input = if markers.is_empty() {
             inst.input_line_in(tmux, pane, &crate::tmux::TmuxCommandDeadline::new())
         } else {
-            let capture = tmux.try_capture_pane_in(pane, 0).map_err(failed)?;
+            let capture = tmux.try_capture_pane_in(pane, 0).map_err(|error| {
+                if inst.has_input_line_rule() {
+                    crate::tmux::InputLine::UNREADABLE_MESSAGE.to_string()
+                } else {
+                    failed(error)
+                }
+            })?;
             let screen = crate::tmux::utils::strip_ansi(&capture);
             if TerminalPromptBlocker::declared(&markers, &screen).is_some() {
                 return Err(AGENT_BLOCKED.to_string());
             }
             inst.input_line_of(&capture)
         };
-        if input == crate::tmux::InputLine::Draft {
-            return Err(crate::tmux::InputLine::BUSY_MESSAGE.to_string());
+        match input {
+            crate::tmux::InputLine::Draft => {
+                return Err(crate::tmux::InputLine::BUSY_MESSAGE.to_string())
+            }
+            crate::tmux::InputLine::Unreadable => {
+                return Err(crate::tmux::InputLine::UNREADABLE_MESSAGE.to_string())
+            }
+            _ => {}
         }
     }
     #[cfg(test)]

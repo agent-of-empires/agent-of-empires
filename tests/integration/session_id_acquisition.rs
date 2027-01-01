@@ -14,7 +14,7 @@ struct TmuxCleanup<'a>(&'a str);
 
 impl Drop for TmuxCleanup<'_> {
     fn drop(&mut self) {
-        let _ = Command::new("tmux")
+        _ = Command::new("tmux")
             .arg("-S")
             .arg(tmux_socket())
             .args(["kill-session", "-t", self.0])
@@ -26,7 +26,7 @@ struct DaemonCleanup<'a>(&'a std::path::Path);
 
 impl Drop for DaemonCleanup<'_> {
     fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_aoe"))
+        _ = Command::new(env!("CARGO_BIN_EXE_aoe"))
             .args(["serve", "--stop"])
             .env("HOME", self.0)
             .env("XDG_CONFIG_HOME", self.0.join(".config"))
@@ -210,7 +210,7 @@ fn start_with_size_opts_relaunches_a_dead_pane() {
         })
         .expect("seed storage");
 
-    let _ = inst
+    _ = inst
         .start_with_size_opts(None, false)
         .expect("first start must launch");
     let session = tmux::Session::from_name(&session_name);
@@ -501,7 +501,7 @@ fn extract_session_id_refuses_a_different_agents_publisher() {
         assert!(child.wait().unwrap().success(), "{case}");
         let sidecar = base.join(&id).join("session_id");
         let written = std::fs::read_to_string(&sidecar).ok();
-        let _ = std::fs::remove_dir_all(base.join(&id));
+        _ = std::fs::remove_dir_all(base.join(&id));
         assert_eq!(
             written.as_deref(),
             writes.then_some(sid),
@@ -566,7 +566,7 @@ fn extract_session_id_refuses_a_nested_agent_under_a_renamed_launch() {
         }
         assert!(command.status().unwrap().success(), "{case}");
         let written = std::fs::read_to_string(base.join(&id).join("session_id")).ok();
-        let _ = std::fs::remove_dir_all(base.join(&id));
+        _ = std::fs::remove_dir_all(base.join(&id));
         assert_eq!(written.as_deref(), writes.then_some(sid), "{case}");
     }
 }

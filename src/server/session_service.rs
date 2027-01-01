@@ -319,7 +319,7 @@ fn prompt_receipt_key(id: &str) -> String {
     let digest = Sha256::digest(id);
     let mut key = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        let _ = write!(key, "{byte:02x}");
+        write!(key, "{byte:02x}").expect("formatting into a String is infallible");
     }
     key
 }
@@ -2782,7 +2782,7 @@ impl SessionService {
                             receipt: Some(PromptReceipt::Delivered),
                         },
                     );
-                let _ = self.flush_prompt_outcome(id).await;
+                _ = self.flush_prompt_outcome(id).await;
             }
             return Ok(Some(seq));
         }
@@ -2807,8 +2807,8 @@ impl SessionService {
                         .expect("prompt send gate poisoned")
                         .take();
                     if let Some((arrived, released)) = gate {
-                        let _ = arrived.send(());
-                        let _ = released.await;
+                        _ = arrived.send(());
+                        _ = released.await;
                     }
                 }
                 let receiver_ready = match epoch {
@@ -2945,10 +2945,10 @@ impl SessionService {
                         {
                             let gate = service.receipt_save_gate.lock().unwrap().take();
                             if let Some(gate) = gate {
-                                let _ = gate.await;
+                                _ = gate.await;
                             }
                         }
-                        let _ = service.flush_prompt_outcome(&id).await;
+                        _ = service.flush_prompt_outcome(&id).await;
                         drop(handoff);
                         drop(submission);
                     });
@@ -3054,7 +3054,9 @@ impl SessionService {
             let _submission = submission;
             service.with_default_instructions(&id, "", false).await
         });
-        let _ = consumed.await;
+        if let Err(error) = consumed.await {
+            tracing::error!(target: "task.panic", %error, "default instructions claim task failed");
+        }
     }
 
     /// Whether `id` has a claim write pending; if so, re-sets the consumed flag
@@ -3387,7 +3389,7 @@ impl SessionService {
         let Some(submission) = self.prompt_submission_for_session(id).await else {
             return;
         };
-        let _ = self
+        _ = self
             .drain_pending_initial_turn_with_submission(id, &submission, None)
             .await;
     }
@@ -4078,7 +4080,10 @@ impl SessionService {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the prompt identity, payload, sender, and supersession policy are inputs to one queue commit"
+    )]
     /// Commit the queue row before acknowledging it to the caller.
     pub(crate) async fn enqueue_prompt_durably(
         self: &Arc<Self>,
@@ -4584,7 +4589,7 @@ impl SessionService {
             .collect();
         for id in ids {
             if let Some(_submission) = self.try_prompt_submission(&id).await {
-                let _ = self.flush_prompt_outcome(&id).await;
+                _ = self.flush_prompt_outcome(&id).await;
             } else if self.admits_turn(&SessionCaller::User, &id).await.is_err() {
                 self.pending_prompt_outcomes
                     .lock()
@@ -5143,7 +5148,7 @@ impl SessionService {
         let Some(submission) = self.prompt_submission_for_session(id).await else {
             return;
         };
-        let _ = self
+        _ = self
             .drain_queued_prompts_with_submission(id, &submission, None)
             .await;
     }
@@ -5318,7 +5323,7 @@ impl SessionService {
                 "queued prompts have neither text nor attachment bytes (buffered bytes expired?); \
                  retiring them so the queue behind them can drain"
             );
-            let _ = self.clear_prompt_ids(id, &sent_ids).await;
+            _ = self.clear_prompt_ids(id, &sent_ids).await;
             return true;
         }
 
@@ -5533,7 +5538,7 @@ impl SessionService {
     pub(crate) async fn prompt_submission(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         #[cfg(test)]
         if let Some(tap) = self.submission_claims.get() {
-            let _ = tap.send(id.to_string());
+            _ = tap.send(id.to_string());
         }
         self.prompt_gate(id).await.lock_owned().await
     }
@@ -6123,7 +6128,7 @@ impl SessionService {
         let Some(tx) = sender else { return };
         let (ack, released) = tokio::sync::oneshot::channel();
         if tx.send((id.to_string(), ack)).is_ok() {
-            let _ = released.await;
+            _ = released.await;
         }
     }
 
@@ -6197,6 +6202,8 @@ pub(crate) enum TerminalPromptBlocker {
     OmpUnreadable,
     /// A person's unsent text is in the input box.
     InputLineBusy,
+    /// The rule-backed input box could not be read.
+    InputLineUnreadable,
     /// The agent drew a dialog of its own over the input box; the declaration's
     /// `blocked_markers` name it.
     DeclaredBlock,
@@ -6250,6 +6257,7 @@ impl TerminalPromptBlocker {
             Self::AgentWaiting => ApiErrorCode::AgentWaiting,
             Self::OmpUnreadable => ApiErrorCode::AgentWaiting,
             Self::InputLineBusy => ApiErrorCode::InputLineBusy,
+            Self::InputLineUnreadable => ApiErrorCode::InputLineUnreadable,
             Self::DeclaredBlock => ApiErrorCode::AgentBlocked,
             Self::PaneUnreadable => ApiErrorCode::AgentBlocked,
         }
@@ -6286,6 +6294,7 @@ impl std::fmt::Display for TerminalPromptBlocker {
                 "The agent's input box holds text someone typed and has not sent, so the prompt \
                  was not typed. Send it yourself once the box is clear.",
             ),
+            Self::InputLineUnreadable => f.write_str(crate::tmux::InputLine::UNREADABLE_MESSAGE),
             Self::DeclaredBlock => f.write_str(
                 "The agent is showing a dialog of its own, so the prompt was not typed. Answer it \
                  in the terminal and send the task yourself once the input box is back.",
@@ -6308,7 +6317,20 @@ fn pane_accepts_automatic_input(
     tmux: &crate::tmux::Session,
     pane: &str,
 ) -> anyhow::Result<bool> {
-    let capture = tmux.try_capture_pane_in(pane, 0)?;
+    let capture = tmux.try_capture_pane_in(pane, 0);
+    #[cfg(test)]
+    let capture = if crate::tmux::test_helpers::screen_capture_fails(pane) {
+        Err(anyhow::anyhow!("final pane capture failed in test"))
+    } else {
+        capture
+    };
+    let capture = capture.map_err(|error| {
+        if instance.has_input_line_rule() {
+            anyhow::Error::from(TerminalPromptBlocker::InputLineUnreadable)
+        } else {
+            error
+        }
+    })?;
     #[cfg(test)]
     crate::tmux::test_helpers::after_screen_captured(pane);
     let screen = crate::tmux::utils::strip_ansi(&capture);
@@ -6462,6 +6484,9 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
             crate::tmux::InputLineWait::Cleared => {}
             crate::tmux::InputLineWait::Busy => {
                 return Err(TerminalPromptBlocker::InputLineBusy.into())
+            }
+            crate::tmux::InputLineWait::InputUnreadable => {
+                return Err(TerminalPromptBlocker::InputLineUnreadable.into())
             }
             crate::tmux::InputLineWait::Blocked(blocker) => return Err(blocker.into()),
             crate::tmux::InputLineWait::Unreadable => {
@@ -6897,7 +6922,7 @@ fn spec_payload_hash(spec: &StructuredSessionSpec) -> String {
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        let _ = write!(out, "{byte:02x}");
+        write!(out, "{byte:02x}").expect("formatting into a String is infallible");
     }
     out
 }
@@ -9746,8 +9771,9 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
 
     /// A draft blocks until a read of an empty box completes within the budget. An unreadable
     /// pane after a draft, a box cleared once the budget is spent, or an empty read that
-    /// completes after it, still refuses. A first read that is empty or can't tell, or an agent
-    /// with no input-line rule, passes without waiting.
+    /// completes after it, still refuses. A rule-backed capture failure refuses unless a later
+    /// readable empty box clears; a successful but unclassified read or an agent without a rule
+    /// still passes on the first read.
     #[test]
     #[serial_test::serial]
     fn a_seen_draft_blocks_until_a_clear_read_within_the_budget() {
@@ -9775,10 +9801,10 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
         struct ResumeOnDrop(nix::unistd::Pid);
         impl Drop for ResumeOnDrop {
             fn drop(&mut self) {
-                let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
+                _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
             }
         }
-        use crate::tmux::InputLineWait::{Busy, Cleared, Unreadable};
+        use crate::tmux::InputLineWait::{Busy, Cleared, InputUnreadable};
         for (name, tool, budget_ms, then, dialog_checks, want) in [
             (
                 "capture-fails-after-draft",
@@ -9794,7 +9820,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                 3_000,
                 Then::KillOnDraft,
                 true,
-                Unreadable,
+                Busy,
             ),
             (
                 "cleared-after-deadline",
@@ -9822,12 +9848,20 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
             ),
             ("no-rule", "opencode", 3_000, Then::Leave, false, Cleared),
             (
+                "no-rule-unreadable-pane",
+                "opencode",
+                0,
+                Then::KillFirst,
+                false,
+                Cleared,
+            ),
+            (
                 "unknown-first",
                 "claude",
                 3_000,
                 Then::KillFirst,
                 false,
-                Cleared,
+                InputUnreadable,
             ),
             (
                 "initial-empty",
@@ -9843,7 +9877,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                 0,
                 Then::KillFirst,
                 false,
-                Cleared,
+                InputUnreadable,
             ),
             (
                 "initial-unknown-with-checks",
@@ -9851,7 +9885,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                 0,
                 Then::KillFirst,
                 true,
-                Unreadable,
+                InputUnreadable,
             ),
             // A zero budget still reads once, so a draft refuses rather than reading as unknown.
             ("zero-budget-draft", "claude", 0, Then::Leave, false, Busy),
@@ -9938,8 +9972,19 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                 }
             }
             // A first read loads the detection manifest; the budget measures only the wait.
-            let _ =
+            let initial =
                 inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
+            if matches!(then, Then::KillFirst) {
+                assert_eq!(
+                    initial,
+                    if tool == "claude" {
+                        crate::tmux::InputLine::Unreadable
+                    } else {
+                        crate::tmux::InputLine::Unknown
+                    },
+                    "{name}: direct read"
+                );
+            }
             let blocked = dialog_checks.then_some(|_: &str| None::<()>);
             let got = inst.wait_for_input_line_unless(
                 &session,
@@ -10064,6 +10109,66 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
         let screen = crate::tmux::utils::strip_ansi(&pane_text(&pane));
         assert!(screen.contains("❯ half typed"), "{screen}");
         assert!(!screen.contains("initial-turn"), "{screen}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn an_initial_prompt_with_an_unreadable_final_capture_names_its_code() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-final-read", "term-final-read", "initial-turn");
+        inst.tool = "claude".into();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &inst.source_profile,
+            vec![inst.clone()],
+        );
+        let pane = start_terminal_pane(&inst, INPUT_BOX_SCRIPT, false);
+        wait_for_pane(&pane, |screen| screen.contains("for shortcuts"));
+        let pane_id = crate::tmux::test_helpers::only_pane_id(pane.name());
+        let tmux = crate::tmux::Session::from_name(pane.name());
+        assert_eq!(
+            inst.input_line_of(&tmux.try_capture_pane_in(&pane_id, 0).unwrap()),
+            crate::tmux::InputLine::Empty
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+        let service = state.session_service.clone();
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        // Only the final capture fails: the wait has already read a real empty box.
+        let target = pane_id.clone();
+        crate::tmux::test_helpers::on_input_captured(&pane_id, move || {
+            crate::tmux::test_helpers::fail_screen_captures(&target, 1);
+        });
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-final-read",
+                std::time::Duration::from_secs(3),
+            )
+            .await;
+        let turn = pending_turn(&service, "sess-final-read").await.unwrap();
+        assert_eq!(turn.error_code.as_deref(), Some("input_line_unreadable"));
+        assert_eq!(turn.text, "initial-turn");
+        let stored = crate::session::Storage::new_unwatched(&inst.source_profile)
+            .unwrap()
+            .load_instances_complete()
+            .unwrap();
+        let stored_turn = stored[0].pending_initial_turn.as_ref().unwrap();
+        assert_eq!(
+            stored_turn.error_code.as_deref(),
+            Some("input_line_unreadable")
+        );
+        assert!(!pane_text(&pane).contains("initial-turn"));
+
+        let mut no_rule = inst.clone();
+        no_rule.tool = "no-input-line-rule".into();
+        assert!(!no_rule.has_input_line_rule());
+        crate::tmux::test_helpers::fail_screen_captures(&pane_id, 1);
+        let error = pane_accepts_automatic_input(&no_rule, &tmux, &pane_id).unwrap_err();
+        assert!(error.downcast_ref::<TerminalPromptBlocker>().is_none());
+        assert!(!pane_text(&pane).contains("initial-turn"));
     }
 
     /// Capture and send address the pane that was checked. When it is gone, a
@@ -10429,7 +10534,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                 let screen = crate::tmux::Session::from_name(&session_name)
                     .capture_pane(20)
                     .expect("capture pane");
-                let _ = seen.send((started.elapsed(), screen));
+                _ = seen.send((started.elapsed(), screen));
             },
         );
 
@@ -11135,7 +11240,7 @@ ready_markers = ["ask anything"]
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         sender.abort();
-        let _ = sender.await;
+        _ = sender.await;
 
         assert!(
             state.profile_namespace.try_write().is_err(),

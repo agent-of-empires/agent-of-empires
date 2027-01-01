@@ -1016,7 +1016,7 @@ pub(crate) async fn ensure_native_container_terminal(
 
 /// Send a close frame on a socket we're about to drop before the main loop.
 pub(crate) async fn close_early(socket: &mut WebSocket, code: u16, reason: &'static str) {
-    let _ = socket
+    _ = socket
         .send(Message::Close(Some(CloseFrame {
             code,
             reason: reason.into(),
@@ -1431,14 +1431,14 @@ mod tests {
                     == Some(&self.birth)
                 {
                     if let Ok(tree) = crate::process::CapturedProcessTree::capture(self.pid) {
-                        let _ = tree.settle(std::time::Duration::ZERO);
+                        _ = tree.settle(std::time::Duration::ZERO);
                     }
                 }
                 for tree in [self.root.take(), self.descendant.take()]
                     .into_iter()
                     .flatten()
                 {
-                    let _ = tree.settle(std::time::Duration::ZERO);
+                    _ = tree.settle(std::time::Duration::ZERO);
                 }
             }
         }

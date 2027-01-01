@@ -134,7 +134,7 @@ If a plugin launches the agent without declaring `resume`, AoE refuses to pin a 
 
 This records an assertion about the intended native target, separately from any observed conversation. The pin is sticky. If the execution context changes, restore it or explicitly rebind the intended conversation before retrying. Legacy IDs and IDs from old unqualified publishers remain unknown after migration; current configuration does not relabel them.
 
-When a launch requests resume, AoE preserves an unknown stored ID and attempts it only when native execution resolves. A qualified capture can establish its binding. If the native resume probe fails, AoE preserves the ID, records a durable failure marker, and returns `resume_failed` without starting fresh in that call. The probe watches a host resume for about 2 seconds. A sandboxed resume of an agent whose detection can read idle from the screen, by a manifest rule other than its hook or title, is watched for up to 10 seconds, until the screen reads idle, because the agent starts inside the container after `docker exec` does. Other sandboxed agents get the host's probe.
+When a launch requests resume, AoE preserves an unknown stored ID and attempts it only when native execution resolves. A qualified capture can establish its binding. If the native resume probe fails, AoE preserves the ID and binding, records a durable failure marker, and returns `resume_failed` without starting fresh in that call. Pane exit does not prove that native history was missing or never loaded. A provider error while the agent is still running is not a failed resume probe. The probe watches a host resume for about 2 seconds. A sandboxed resume of an agent whose detection can read idle from the screen, by a manifest rule other than its hook or title, is watched for up to 10 seconds, until the screen reads idle, because the agent starts inside the container after `docker exec` does. Other sandboxed agents get the host's probe.
 
 `launch_indeterminate` means AoE could not confirm that the agent is ready. This can happen when tmux cannot confirm which pane belongs to the launch or the pane still shows a shell at the readiness deadline. AoE preserves the existing runtime and conversation and does not send input or start fresh. Inspect the pane and restore tmux access before retrying. An explicit Stop remains available for an owned session.
 
@@ -147,17 +147,18 @@ If ownership remains unproven, verify the original execution independently befor
 
 A sandboxed resume that still has no idle-screen evidence at its deadline remains indeterminate even if the pane is alive. If the agent window is split or linked to another session, revival cannot safely replace it. Use Stop, then Start if you intend to stop the session and its panes.
 
-Same-ID observations, including binding qualification and OMP launch confirmation, preserve the durable failure marker. Capturing a different ID clears it; an explicit `set-session-id` assertion or a successful launch can also clear it.
+Same-ID observations, including a Terminal handoff launch receipt and pane adoption,
+do not clear the durable failure marker. AoE clears it after the resume probe confirms
+the exact owned launch, after a qualified `set-session-id` assertion, or when it
+captures a different ID.
 
-On the next orchestrated restart or send-driven revival under `Default`, a resume-capable conversation with that marker starts fresh instead of repeating the probe. This applies to both restart policies, including when `auto_resume_on_restart = false`. The fresh launch abandons the AoE association with the old conversation, not its native transcript. CLI restart reports the fresh result; sends may then reach the new conversation.
+With a retained failure marker, `Default` start or restart, automatic recovery, and send-driven revival refuse with `managed_resume_refused` and cause `previous_probe_failed`. AoE does not invoke the native agent again, choose fresh, or send the blocked input elsewhere. Attach only observes or attaches to an existing runtime; it does not replace it.
 
-AoE reports this fresh result only after the new association, or the cleared association for an agent that publishes its own ID later, is durably committed. A publication failure refuses the launch instead of reporting fresh success with the old association still stored.
+To retry the original conversation, restore its original configuration and store, then run `aoe session set-session-id <session> <native-id>`. Use `--store` with the exact store or transcript where required. This qualified assertion clears the failure marker. Sandboxed Pi and OMP do not support rebinding a transcript this way; Start does not bypass the marker for them.
 
-To retry the original conversation through the restart cascade, first restore its original configuration and store, then run `aoe session set-session-id <session> <native-id>`, using `--store` with the exact store or transcript where required. That assertion clears the failure marker. An intentional configured-fresh restart remains available; use the empty-ID command below for a one-shot fresh conversation.
+With `auto_resume_on_restart = false`, a manual start or restart can start fresh under `Default`. Automatic recovery can refuse with `automatic_resume_disabled` instead of starting fresh, and send-driven revival does not substitute fresh for the failed target. To choose a separate one-shot fresh launch, use the empty-ID command below.
 
-`aoe session start` reuses a ready Terminal pane without relaunching it. AoE runs the resume probe when it attempts native resume and also checks some fresh launches pinned to an ID. An ordinary fresh launch does not run the resume probe. Under `Default`, Start normally skips an ID that already failed the probe. It reports the previous ID when AoE replaces that association; it does not infer a new conversation from a custom command. To retry the original conversation, stop any ready pane, restore its execution context, and assert its ID with `set-session-id` as described above before running Start.
-
-Sandboxed Pi and OMP cannot rebind the transcript this way. When automatic resume is enabled, restore the original sandbox and run Start with no ready pane. Start attempts the stored ID even with an earlier failure marker, but only if native preflight validates the target. Restart and send-driven revival keep their existing policy. With `auto_resume_on_restart = false`, Start follows the configured fresh-launch policy.
+`aoe session start` uses the daemon's recovery decision and reuses a ready Terminal pane without relaunching it. AoE probes a native resume and checks some fresh launches pinned to an ID. An ordinary fresh launch does not run the resume probe.
 
 For host Terminal launches, the Daemon resolves allowed environment passthrough values, including variables referenced by profile entries. Exporting a variable only in the calling shell does not supply it to an already-running Daemon. Configure the variable where the Daemon runs, then restart it through its launcher or service manager.
 
@@ -185,7 +186,9 @@ switch pending and do not resume the conversation elsewhere.
 
 An explicit pin or fork that migration left unqualified resumes against the store current configuration resolves. Agents that resolve their store or transcript before that check still refuse, for the reasons listed in [Supported managed contexts](#supported-managed-contexts). An armed pin is the exception to the rule above: no capture qualifies the binding it names.
 
-An agent that publishes its own conversation spends the pin at launch; its recorded binding remains unqualified until a capture qualifies it. A spent pin follows the `Default` failed-probe policy above. An agent without such a publisher keeps its persistent `Use` pin armed, including after a failed probe; that pin remains retryable without another assertion. Each retry still validates the resolved execution context and any qualified binding. A dispatched fork is spent whether or not it resumes, with two exceptions: a fork whose agent mints the child stays pending until that child is captured, and a Claude fork keeps its parent until the child is written. In both, a later start forks the parent again. With `auto_resume_on_restart = false`, starting or restarting the Claude fork starts fresh instead, but opening it in the web dashboard or sending to it while it is stopped still forks the parent. The setting doesn't affect a fork waiting for its child to be captured. `set-session-id` is the only way to assert a store without launching:
+An agent that publishes its own conversation spends the pin at launch; its recorded binding remains unqualified until a capture qualifies it. After a failed probe, a spent pin needs a new qualified assertion. An agent without such a publisher keeps its persistent `Use` pin armed. A manual start or restart can retry that exact target without another assertion only when the pin is qualified and still matches the resolved execution context. Automatic recovery and send-driven revival do not retry failed pins.
+
+A fork is not a persistent retry pin. AoE spends the fork intent at dispatch, but can retain a pending parent association while waiting to capture an agent-minted child or verify a Claude child transcript. A retained failed probe still blocks default and automatic retry. `set-session-id` is the only way to assert a store without launching:
 
 For an agent that declares a transcript layout (Claude Code among the bundled agents), `--store` selects its configuration directory:
 
@@ -212,7 +215,7 @@ To start fresh once, including for sandboxed terminal sessions:
 aoe session set-session-id <session-name-or-id> ""
 ```
 
-This records fresh intent without launching. Start or restart separately to replace the current AoE conversation association. The command neither deletes nor recovers the original transcript; the recorded observed ID can remain visible until that launch.
+This records fresh intent without launching or replaying a blocked message. Start or restart separately to replace the current AoE conversation association. AoE reports success only after it durably records the new association or clears the old one for an agent that publishes its ID later. This does not delete or recover the original transcript.
 
 Automatic capture then takes over where supported. The abandoned conversation stays excluded only in its recorded agent, store, and filesystem namespace. Legacy exclusions without a known namespace remain ID-wide.
 

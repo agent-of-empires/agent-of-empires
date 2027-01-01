@@ -795,17 +795,11 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     println!("✓ Started session: {title}");
     if let TerminalStartOutcome::AssociationReplaced {
         prior_session_id,
-        after_failed_resume,
         resume_command,
     } = receipt.outcome
     {
-        let reason = if after_failed_resume {
-            " after a failed resume"
-        } else {
-            ""
-        };
         println!(
-            "AoE replaced its association with conversation {}{reason}. The original transcript was not deleted.",
+            "AoE replaced its association with conversation {}. The original transcript was not deleted.",
             super::terminal_text(&prior_session_id),
         );
         if let Some(command) = resume_command {
@@ -1275,7 +1269,9 @@ pub(super) async fn restart_through_daemon(
 
 async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     use crate::acp::client::HttpClient;
-    use crate::daemon::{RestartAllBody, RestartAllCaller, RestartAllTargetOutcome};
+    use crate::daemon::{
+        ManagedResumeCause, RestartAllBody, RestartAllCaller, RestartAllTargetOutcome,
+    };
 
     let invalid_caller = || {
         anyhow::anyhow!(
@@ -1382,24 +1378,7 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     for target in outcome.targets {
         let title = super::terminal_text(&target.title);
         match target.outcome {
-            Restarted {
-                prior_session_id,
-                resume_command,
-                ..
-            } => {
-                println!("  · {title}");
-                if let Some(sid) = prior_session_id {
-                    let sid = super::terminal_text(&sid);
-                    let history = match resume_command {
-                        Some(command) => format!(
-                            "reopen the old conversation in the agent with `{}`",
-                            super::terminal_text(&command)
-                        ),
-                        None => "the old conversation remains in the agent's history".to_owned(),
-                    };
-                    println!("  · {title}: started fresh after a prior resume failed for sid {sid}; {history}");
-                }
-            }
+            Restarted { .. } => println!("  · {title}"),
             Skipped => println!("⏭ {title}: skipped; session changed before restart"),
             Failed {
                 code,
@@ -1413,6 +1392,18 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
                     println!("✗ {title}: resume failed{session}; preserved for explicit retry");
                 } else if code == "lifecycle_locked" {
                     println!("✗ {title}: session lifecycle is busy; nothing was restarted");
+                } else if let Some(cause) = [
+                    ManagedResumeCause::PreviousProbeFailed,
+                    ManagedResumeCause::PreviousProbeFailedInSandboxTranscript,
+                    ManagedResumeCause::AutomaticResumeDisabled,
+                ]
+                .into_iter()
+                .find(|cause| cause.as_str() == code)
+                {
+                    println!("✗ {title}:");
+                    for line in cause.message().lines() {
+                        println!("  {line}");
+                    }
                 } else {
                     println!(
                         "✗ {title}: restart failed ({}); check the Daemon logs",
@@ -1463,7 +1454,7 @@ async fn restart_current_session(profile: &str, identifier: &str) -> Result<()> 
         })
     });
     let terminal = row.view == crate::daemon::View::Terminal;
-    let receipt = daemon
+    daemon
         .restart_session(
             &row.id,
             &RestartSessionBody {
@@ -1482,21 +1473,7 @@ async fn restart_current_session(profile: &str, identifier: &str) -> Result<()> 
             }
         })?;
     let title = super::terminal_text(&row.title);
-    if let Some(sid) = receipt.outcome.prior_session_id {
-        let sid = super::terminal_text(&sid);
-        let history = match receipt.outcome.resume_command {
-            Some(command) => format!(
-                "reopen the old conversation in the agent with `{}`",
-                super::terminal_text(&command)
-            ),
-            None => "the old conversation remains in the agent's history".to_owned(),
-        };
-        println!(
-            "Restarted session: {title} (started fresh after a prior resume failed for sid {sid}; {history})"
-        );
-    } else {
-        println!("✓ Restarted session: {title}");
-    }
+    println!("✓ Restarted session: {title}");
     Ok(())
 }
 
