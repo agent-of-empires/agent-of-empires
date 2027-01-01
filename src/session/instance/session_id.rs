@@ -1853,6 +1853,16 @@ mod tests {
 
                 agent.oneshot_flag = Some("--draft");
                 for (template, args, selector) in [
+                    (
+                        "--format markdown {}",
+                        "markdown --pick external",
+                        Some("--pick"),
+                    ),
+                    (
+                        "--format=markdown {}",
+                        "--format=markdown --pick external",
+                        Some("--pick"),
+                    ),
                     ("--context={}", "--context --pick external", Some("--pick")),
                     (
                         "--context={}",

@@ -1268,6 +1268,9 @@ impl AgentDef<'_> {
             if turns.optional_value_options.contains(&option) {
                 return has_operand;
             }
+            if turns.switches.contains(&option) {
+                return false;
+            }
         }
         let resume_operand = self
             .session_support
@@ -1290,19 +1293,19 @@ impl AgentDef<'_> {
             || self.instruction_value_option() == Some(option)
     }
 
-    /// The `instruction_flag` option whose value is a separate word: the one before the
-    /// argument holding `{}`, unless that argument is itself an option (`--context={}`).
+    /// The unbound option immediately before the instruction value, if it is separate.
     fn instruction_value_option(&self) -> Option<&str> {
         let (before, _) = self.instruction_flag?.split_once("{}")?;
         let (head, argument) = before.rsplit_once(' ')?;
         if argument.starts_with('-') {
             return None;
         }
-        head.rsplit(' ').next()
+        head.rsplit(' ').next().filter(|option| {
+            option.starts_with('-') && !matches!(*option, "-" | "--") && !option.contains('=')
+        })
     }
 
-    /// Each word of a command (program first) that is not an option's value, with the word
-    /// after it.
+    /// Each non-value word of a command (program first), with its consumed separate value.
     pub(crate) fn option_words<'w>(
         &'w self,
         words: &'w [String],
@@ -1318,7 +1321,7 @@ impl AgentDef<'_> {
                 }
                 let next = words.get(index + 1).map(String::as_str);
                 is_value = self.takes_value(word, next);
-                Some((word.as_str(), next))
+                Some((word.as_str(), next.filter(|_| is_value)))
             })
     }
 
