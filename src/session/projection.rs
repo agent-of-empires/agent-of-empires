@@ -48,6 +48,9 @@ pub fn project_recovery(
     let exited = matches!(observation.runtime, RuntimeEvidence::PaneExited { .. });
     let failed_probe = row.resume_probe_failed_sid.is_some()
         && row.resume_probe_failed_sid == row.agent_session_id;
+    // Status hooks can be undecided while a Terminal still has a live pane.
+    let unknown_without_live_terminal = row.status == Status::Unknown
+        && (row.is_structured() || row.agent_pane.state != super::PanePresence::Alive);
     let reason = if diagnostic.is_some()
         && (observation.operation_failed
             || evidence
@@ -62,7 +65,7 @@ pub fn project_recovery(
         RuntimeExited
     } else if (diagnostic.is_some() || row.status == Status::Error) && !observation.same_qualified {
         IdentityUnattested
-    } else if diagnostic.is_some() || row.status == Status::Unknown {
+    } else if diagnostic.is_some() || unknown_without_live_terminal {
         ObservationUnknown
     } else {
         return None;
@@ -527,6 +530,27 @@ mod recovery_tests {
         );
         assert_ne!(unqualified.diagnostic, wrapper.diagnostic);
         assert_eq!(wrapper.actions, unqualified.actions);
+    }
+
+    #[test]
+    fn ambiguous_status_alone_does_not_replace_a_live_terminal_with_recovery() {
+        let mut row = Instance::new("live terminal", "/tmp/project");
+        row.status = Status::Unknown;
+        row.agent_pane.state = PanePresence::Alive;
+        assert!(SessionProjection::new(&row, "test").recovery.is_none());
+
+        row.last_error.set("operation failed");
+        assert!(SessionProjection::new(&row, "test").recovery.is_some());
+
+        row.last_error.clear();
+        row.agent_pane.state = PanePresence::Absent;
+        assert_eq!(
+            SessionProjection::new(&row, "test")
+                .recovery
+                .unwrap()
+                .reason,
+            SessionRecoveryReason::ObservationUnknown
+        );
     }
 
     #[test]
