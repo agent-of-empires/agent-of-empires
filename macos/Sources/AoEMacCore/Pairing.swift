@@ -102,7 +102,7 @@ public struct PairingClient: Sendable {
     public init(
         binary: URL,
         runner: CommandRunning = SystemCommandRunner(),
-        environment: [String: String] = ChildEnvironment.value(
+        environment: [String: String] = ChildEnvironment.localValue(
             current: ProcessInfo.processInfo.environment
         )
     ) {

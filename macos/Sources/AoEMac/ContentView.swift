@@ -183,7 +183,7 @@ struct ContentView: View {
                         Text(code.code)
                             .font(.system(size: 28, weight: .bold, design: .monospaced))
                             .textSelection(.enabled)
-                        Text("Scan this with the iPhone app. The code expires in \(code.expiresInSecs) seconds.")
+                        Text("Scan this with the iPhone app. Scan within \(code.expiresInSecs) seconds of creating the code.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                         Text(code.link)
@@ -223,6 +223,20 @@ struct ContentView: View {
             case .allowed:
                 Text("Allowed. Waiting for the iPhone to finish signing in...")
                     .font(.callout)
+            case .checking(let code):
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Checking \(code.code)...")
+                        .foregroundStyle(.secondary)
+                }
+            case .unavailable(_, let message):
+                Text(message)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button("Check again") { model.recheckPairing() }
+                    Button("Dismiss") { model.dismissPairing() }
+                }
             case .signedIn:
                 Text("The iPhone is signed in.")
                     .foregroundStyle(.green)

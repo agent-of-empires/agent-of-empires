@@ -362,15 +362,20 @@ public final class AppModel: ObservableObject {
             switch result {
             case .failure(let error):
                 // The Daemon decides approval; a status error must not
-                // replace a decision or approval that is still in flight.
-                switch pairing {
-                case .deciding(let current) where current.id == code.id,
-                     .allowed(let current) where current.id == code.id:
+                // replace a decision that is still in flight.
+                if case .deciding(let current) = pairing, current.id == code.id {
                     continue
-                default:
-                    break
                 }
                 pairTask = nil
+                if case .allowed(let current) = pairing, current.id == code.id {
+                    // The Daemon may have stopped after Allow. Keep the code
+                    // so the screen can offer a recheck or dismissal.
+                    pairing = .unavailable(
+                        code,
+                        "Could not check whether the iPhone signed in. Start the Daemon, then try again."
+                    )
+                    return
+                }
                 pairing = .failed(error.localizedDescription)
                 return
             case .success(let state):
@@ -445,14 +450,64 @@ public final class AppModel: ObservableObject {
     }
 
     public func recheckPairing() {
-        guard let controller, case .unconfirmed(let code, _) = pairing,
-              activePairCode?.id == code.id
-        else { return }
+        guard let controller else { return }
         let generation = pairGeneration
         let client = PairingClient(binary: controller.binary)
-        pairing = .deciding(code)
-        Task { @MainActor [weak self] in
-            await self?.reconcile(client: client, code: code, failureMessage: nil, generation: generation)
+        switch pairing {
+        case .unconfirmed(let code, _) where activePairCode?.id == code.id:
+            pairing = .deciding(code)
+            Task { @MainActor [weak self] in
+                await self?.reconcile(client: client, code: code, failureMessage: nil, generation: generation)
+            }
+        case .unavailable(let code, _) where activePairCode?.id == code.id:
+            pairTask?.cancel()
+            pairTask = nil
+            pairing = .checking(code)
+            Task { @MainActor [weak self] in
+                await self?.recheckAllowed(client: client, code: code, generation: generation)
+            }
+        default:
+            return
+        }
+    }
+
+    /// Rechecks a code that was allowed while the Daemon may have stopped.
+    private func recheckAllowed(
+        client: PairingClient,
+        code: PairCode,
+        generation: Int
+    ) async {
+        let outcome = await Task.detached(priority: .utility) { () -> Result<DeviceCodeState, Error> in
+            do {
+                return .success(try client.status(id: code.id))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        guard generation == pairGeneration else { return }
+        switch outcome {
+        case .failure:
+            pairing = .unavailable(
+                code,
+                "Could not check whether the iPhone signed in. Start the Daemon, then try again."
+            )
+        case .success(let state):
+            switch state {
+            case .allowed, .open, .claimed:
+                pairing = .allowed(code)
+                pairTask = Task { @MainActor [weak self] in
+                    await self?.pollPairing(client: client, code: code, generation: generation)
+                }
+            case .signedIn:
+                activePairCode = nil
+                pairing = .signedIn
+            case .ended:
+                activePairCode = nil
+                pairing = .ended("That code ended. Get a new code.")
+            case .tooManyGuesses:
+                activePairCode = nil
+                pairing = .ended("Too many wrong codes ended that code.")
+            }
         }
     }
 
@@ -508,7 +563,13 @@ public final class AppModel: ObservableObject {
     }
 
     public func dismissPairing() {
-        if activePairCode != nil {
+        if case .unavailable = pairing {
+            pairTask?.cancel()
+            pairTask = nil
+            pairGeneration += 1
+            activePairCode = nil
+            pairing = .idle
+        } else if activePairCode != nil {
             closePairing()
         } else {
             pairTask?.cancel()
@@ -533,7 +594,7 @@ public final class AppModel: ObservableObject {
         // An approved or unresolved login is not a cancelled one; only a
         // confirmed unapproved code can be closed here.
         switch pairing {
-        case .deciding, .allowed, .signedIn, .unconfirmed:
+        case .deciding, .allowed, .checking, .unavailable, .signedIn, .unconfirmed:
             return
         default:
             break
