@@ -170,9 +170,9 @@ jobs:
         run: |
           mkdir -p target/ci-web-dist
           printf '<!doctype html><title>aoe clippy placeholder</title>\n' > target/ci-web-dist/index.html
-          AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo clippy -p agent-of-empires -p aoe-core -p aoe-daemon-client -p aoe-featured-pins --all-features --all-targets -- -D warnings
+          AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo clippy --workspace --all-features --all-targets -- -D warnings
           # `test = false` keeps e2e out of --all-targets.
-          AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo clippy -p agent-of-empires -p aoe-core -p aoe-daemon-client -p aoe-featured-pins --all-features --test e2e -- -D warnings
+          AOE_WEB_DIST="$PWD/target/ci-web-dist" cargo clippy -p agent-of-empires --all-features --test e2e -- -D warnings
       - name: file_watch consolidation guard
         run: |
           set -euo pipefail

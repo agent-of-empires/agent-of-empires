@@ -17,7 +17,7 @@ struct ReleaseHook(PathBuf);
 
 impl Drop for ReleaseHook {
     fn drop(&mut self) {
-        let _ = std::fs::write(&self.0, []);
+        _ = std::fs::write(&self.0, []);
     }
 }
 

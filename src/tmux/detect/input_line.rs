@@ -15,6 +15,8 @@ pub enum InputLine {
     Draft,
     /// No input box was found, or its text cannot be told apart: callers type as before.
     Unknown,
+    /// A declared input-line rule could not read the pane.
+    Unreadable,
 }
 
 /// What waiting for the input line to clear ended as.
@@ -28,9 +30,15 @@ pub enum InputLineWait<B> {
     Blocked(B),
     /// The pane could not be read, so a caller looking for a blocker saw nothing at all.
     Unreadable,
+    /// A declared input-line rule could not establish an empty input box.
+    InputUnreadable,
 }
 
 impl InputLine {
+    pub const UNREADABLE_MESSAGE: &'static str =
+        "The agent's input box could not be read, so nothing was typed. \
+         Retry once the input box can be read.";
+
     pub const BUSY_MESSAGE: &'static str =
         "The agent's input box holds text someone typed and has not sent, so nothing was typed. \
          Send or clear it in the terminal, then retry.";

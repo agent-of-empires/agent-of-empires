@@ -147,7 +147,7 @@ async fn new_session_receives_expanded_and_unresolved_mcp_auth_headers() {
             client.ready().await;
 
             let body = read_record(&record_path).await;
-            let _ = client.shutdown().await;
+            _ = client.shutdown().await;
             let servers: serde_json::Value =
                 serde_json::from_str(&body).expect("mcp servers are JSON");
             let servers = servers.as_array().expect("mcp servers are an array");

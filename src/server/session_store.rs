@@ -407,6 +407,13 @@ impl NativeSessionStore {
                 }
             }
         }
+        // Only a group move preserves the current execution. A replacement
+        // or an account swap must never inherit an earlier launch's receipt.
+        let moved = if profile.merge_complete_post || profile.account_swap {
+            &[][..]
+        } else {
+            changes
+        };
         let rejected = std::cell::Cell::new(false);
         let committed = transition
             .move_instances_with_effect_snapshot(
@@ -429,7 +436,7 @@ impl NativeSessionStore {
         #[cfg(test)]
         before_adoption_for_test();
         self.runtime
-            .block_on(super::reload::adopt_committed_profiles(
+            .block_on(super::reload::adopt_committed_profiles_with_moves(
                 &self.state,
                 [
                     (
@@ -444,6 +451,7 @@ impl NativeSessionStore {
                     ),
                 ],
                 |_| None,
+                moved,
                 &reload,
                 &publication,
             ))
@@ -1355,7 +1363,7 @@ mod tests {
                     assert_eq!(committed.acp_load_session_capable, None);
                     assert_eq!(state.instances.read().await.iter().find(|row| row.id == id).unwrap().acp_load_session_capable, Some(capable));
                     listener.abort();
-                    let _ = listener.await;
+                    _ = listener.await;
                     managed.stop_and_forget().await;
                 }
             })
@@ -1438,7 +1446,7 @@ mod tests {
                     assert_eq!(stopped.status, Status::Stopped);
                     let stopped_generation = stopped.lifecycle_generation;
                     listener.abort();
-                    let _ = listener.await;
+                    _ = listener.await;
                     let error = tokio::task::spawn_blocking(move || {
                         let native = NativeSessionStore::open(state, "test", Some(id)).unwrap();
                         row.commit_created_launch(&native, generation, Status::Idle)

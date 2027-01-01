@@ -1182,7 +1182,7 @@ impl ConversationCarry {
     /// nothing. The launch falls back to a fresh conversation the same way it
     /// does for any sid whose transcript is missing.
     pub fn run(&self) {
-        let _ = self.execute().map_err(|error| {
+        if let Err(error) = self.execute() {
             tracing::warn!(
                 target: "session.store",
                 source = %self.source_root.display(),
@@ -1190,7 +1190,7 @@ impl ConversationCarry {
                 error = %format_args!("{error:#}"),
                 "could not carry the conversation to the new account; the agent starts fresh there"
             );
-        });
+        }
     }
 }
 
@@ -2104,7 +2104,7 @@ fn publish_newer(
         Ok(false) if replace.is_some() => Ok(target.regular_exists(relative)),
         Ok(false) => Ok(false),
         Err(error) => {
-            let _ = target.remove_file(&staging);
+            _ = target.remove_file(&staging);
             Err(error)
         }
     }
@@ -2455,7 +2455,7 @@ esac
         plant(&source);
         let before = entries(&source);
         for name in ["run", "rm", "broken", "stuck", "locked"] {
-            let _ = std::fs::remove_file(bin.join(name));
+            crate::session::test_support::remove_fixture_file_if_present(bin.join(name));
         }
         if !fault.is_empty() {
             std::fs::write(bin.join(fault), "").unwrap();

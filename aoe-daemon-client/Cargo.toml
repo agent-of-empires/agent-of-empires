@@ -7,6 +7,9 @@ publish = false
 license = "MIT AND Apache-2.0"
 description = "Wire types and HTTP client for the Agent of Empires Daemon"
 
+[lints]
+workspace = true
+
 [dependencies]
 percent-encoding = "2"
 reqwest = { version = "0.13", features = ["json", "query", "stream"], default-features = false }
