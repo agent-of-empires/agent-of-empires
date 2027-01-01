@@ -192,7 +192,7 @@ final class OnboardingTests: XCTestCase {
             installed.action,
             .openAgentSignIn(
                 agent: "Acme",
-                command: "PATH='/opt/agents/auth' '/opt/agents/auth/acme-auth' login"
+                command: "PATH='/opt/agents/auth' '/opt/agents/auth/acme-auth' 'login'"
             )
         )
 
@@ -213,7 +213,7 @@ final class OnboardingTests: XCTestCase {
         XCTAssertEqual(missing.status, .unknown)
         XCTAssertEqual(
             missing.action,
-            .openAgentSignIn(agent: "Acme", command: "'acme-auth' login")
+            .openAgentSignIn(agent: "Acme", command: "'acme-auth' 'login'")
         )
     }
 
@@ -305,11 +305,11 @@ final class OnboardingTests: XCTestCase {
         // The route warning comes without a tailnet URL and in local mode.
         let status = DaemonStatus(
             running: true,
-            known: true,
             mode: "local",
             warnings: [
                 "Tailscale Serve no longer routes to this dashboard. It is reachable from this machine only. Restart Remote Access to publish the tailnet link again."
-            ]
+            ],
+            known: true
         )
         let item = makeProbe(files: [cli], runner: runner)
             .inspect(daemonStatus: status)
