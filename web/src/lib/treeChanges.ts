@@ -14,22 +14,37 @@ export function overlapping(sessionId: string, paths: readonly string[]): string
   return null;
 }
 
+/** When the Daemon answered each of a Session's changes, with the paths it touched. */
+const answered = new Map<string, { paths: readonly string[]; at: number }[]>();
+
+/** When the Daemon answered changes on paths `path` is, lies in, or holds: a listing from before may show what they replaced. */
+export function changedAt(sessionId: string, path: string): number[] {
+  return (answered.get(sessionId) ?? [])
+    .filter((change) => change.paths.some((other) => isWithin(other, path) || isWithin(path, other)))
+    .map((change) => change.at);
+}
+
 /**
- * Runs a Session's tree changes in turn, each from its request to its last callback, so App follows the open file
- * in the Daemon's order. One unanswered past the write deadline calls `overdue` and lets the next go, and still
- * lands when answered: it is not aborted, as the Daemon may still be doing it. Order still holds because a change
- * overlapping one not yet settled is refused (see `overlapping`).
+ * Runs a Session's tree changes in turn, each from its request to the end of `apply`, so App follows the open file
+ * in the Daemon's order. A request unanswered past the write deadline calls `overdue` and lets the next change go,
+ * and still lands when answered: it is not aborted, as the Daemon may still be doing it. Order still holds because a
+ * change overlapping one not yet settled is refused (see `overlapping`).
  */
-export function oneAtATime<T>(
+export function oneAtATime<R>(
   sessionId: string,
   paths: readonly string[],
-  change: () => Promise<T>,
+  request: () => Promise<R>,
+  apply: (result: R) => Promise<void> | void,
   overdue?: () => void,
-): Promise<T> {
+): Promise<void> {
   const mine = running.get(sessionId) ?? new Set();
   running.set(sessionId, mine.add(paths));
   const before = lastChange.get(sessionId) ?? Promise.resolve();
-  const run = before.then(change);
+  const answer = before.then(request);
+  const run = answer.then((result) => {
+    answered.set(sessionId, [...(answered.get(sessionId) ?? []), { paths, at: Date.now() }]);
+    return apply(result);
+  });
   void run
     .catch(() => {})
     .then(() => {
@@ -39,15 +54,13 @@ export function oneAtATime<T>(
   // Overdue from when it is sent, not from when it was queued.
   const turn = before.then(async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = await Promise.race([
-      run.then(
-        () => false,
-        () => false,
-      ),
-      new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(true), WRITE_RECEIPT_DEADLINE_MS))),
-    ]);
+    const deadline = new Promise<"late">(
+      (resolve) => (timer = setTimeout(() => resolve("late"), WRITE_RECEIPT_DEADLINE_MS)),
+    );
+    const settled = () => "settled" as const;
+    if ((await Promise.race([answer.then(settled, settled), deadline])) === "late") overdue?.();
+    await Promise.race([run.then(settled, settled), deadline]);
     clearTimeout(timer);
-    if (late) overdue?.();
   });
   lastChange.set(sessionId, turn);
   void turn.then(() => lastChange.get(sessionId) === turn && lastChange.delete(sessionId));

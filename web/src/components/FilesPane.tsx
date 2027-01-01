@@ -14,6 +14,7 @@ import {
   deleteSessionEntry,
   moveSessionEntry,
   probeSessionDir,
+  WRITE_RECEIPT_DEADLINE_MS,
   sessionRawFileUrl,
 } from "../lib/api";
 import { useWebSettings } from "../hooks/useWebSettings";
@@ -225,12 +226,20 @@ function ProjectTree({
   const settleEdits = async (path: string, consent: FileEditsConsent) => {
     // A save sent meanwhile settles first: its result decides whether anything is left unsaved. Saving after
     // agreeing to discard is a change of mind, so a refused save is asked about even with its text unchanged.
-    const saves = await Promise.all(savesWithin(sessionId, path));
-    const question = saves.some((save) => !save.ok)
-      ? `A save in ${path} did not go through. Discard its unsaved changes?`
-      : fileEditsWithin(sessionId, path, consent) !== false
-        ? `Discard unsaved file changes made in ${path} meanwhile?`
-        : null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const saves = await Promise.race([
+      Promise.all(savesWithin(sessionId, path)),
+      // One the Daemon never answers must not hold the tree change, or its paths, for good.
+      new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), WRITE_RECEIPT_DEADLINE_MS))),
+    ]);
+    clearTimeout(timer);
+    const question = !saves
+      ? `A save in ${path} has not been answered. Discard its unsaved changes?`
+      : saves.some((save) => !save.ok)
+        ? `A save in ${path} did not go through. Discard its unsaved changes?`
+        : fileEditsWithin(sessionId, path, consent) !== false
+          ? `Discard unsaved file changes made in ${path} meanwhile?`
+          : null;
     if (question && !window.confirm(question)) return false;
     discardFileEditsWithin(sessionId, path);
     return true;
@@ -256,8 +265,8 @@ function ProjectTree({
     return oneAtATime(
       sessionId,
       [from, to],
-      async () => {
-        const result = await moveSessionEntry(sessionId, from, to);
+      () => moveSessionEntry(sessionId, from, to),
+      async (result) => {
         if (!result.ok) {
           // A lost response may hide a move that happened.
           refresh();
@@ -293,8 +302,8 @@ function ProjectTree({
     return oneAtATime(
       sessionId,
       [path],
-      async () => {
-        const result = await createSessionEntry(sessionId, path, edit.kind);
+      () => createSessionEntry(sessionId, path, edit.kind),
+      (result) => {
         load(parentOf(path));
         // Its folder may be one the tree never listed, so only the index shows it to the filter.
         if (result.ok) reloadIndexes();
@@ -320,8 +329,8 @@ function ProjectTree({
     return oneAtATime(
       sessionId,
       [row.path],
-      async () => {
-        const result = await deleteSessionEntry(sessionId, row.path, row.kind);
+      () => deleteSessionEntry(sessionId, row.path, row.kind),
+      async (result) => {
         if (!result.ok) {
           // A folder may be partly removed before the failure.
           refresh();

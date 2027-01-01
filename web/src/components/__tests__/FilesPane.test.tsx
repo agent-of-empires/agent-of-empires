@@ -293,7 +293,8 @@ describe("FilesPane", () => {
       // As the editor does with a refusal: the draft stays, with no save attached.
       setFileDraft(key, { ...getFileDraft(key)!, pendingSave: null });
     }
-    moved.resolve({ ok: true });
+    // The move's answer is taken in while the save still runs.
+    await act(async () => moved.resolve({ ok: true }));
     saved.resolve(result);
     if (!question) await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", "moved"));
     else await waitFor(() => expect(window.confirm).toHaveBeenLastCalledWith(expect.stringContaining(question)));
@@ -301,6 +302,31 @@ describe("FilesPane", () => {
     expect(onEntryMoved).toHaveBeenCalledTimes(question ? 0 : 1);
     if (question) expect(getFileDraft(key)?.text).toBe("unsaved");
     setFileDraft(key, null);
+  });
+
+  it("asks about a save pressed during a move once it is overdue, instead of waiting on it", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    editingOn();
+    const moved = Promise.withResolvers<{ ok: boolean }>();
+    const move = vi.spyOn(api, "moveSessionEntry").mockReturnValueOnce(moved.promise);
+    const onEntryMoved = vi.fn();
+    render(<FilesPane sessionId="s40" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
+    vi.spyOn(window, "confirm").mockReturnValueOnce(true).mockReturnValue(false);
+    const key = draft("s40", ".env");
+    fireEvent.keyDown(await screen.findByRole("button", { name: ".env" }), { key: "F2" });
+    fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "moved" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    await waitFor(() => expect(move).toHaveBeenCalled());
+    startFileSave(key, getFileDraft(key)!, new Promise(() => {}));
+    await act(async () => moved.resolve({ ok: true }));
+    await act(async () => vi.advanceTimersByTime(api.WRITE_RECEIPT_DEADLINE_MS));
+    await waitFor(() =>
+      expect(window.confirm).toHaveBeenLastCalledWith(expect.stringContaining("has not been answered")),
+    );
+    expect(onEntryMoved).not.toHaveBeenCalled();
+    expect(getFileDraft(key)?.text).toBe("unsaved");
+    setFileDraft(key, null);
+    vi.useRealTimers();
   });
 
   it("creates in the folder a typed path names, and asks before a change loses unsaved edits", async () => {
