@@ -141,6 +141,8 @@ export type Action =
   | { kind: "dismiss_primer" }
   /** `retriedError` marks a Retry from the startup error banner, which replaces the banner with the startup line. */
   | { kind: "restart_started"; epoch: number; retriedError?: string }
+  | { kind: "retry_stopped"; epoch: number; cancelled?: true }
+  | { kind: "retry_pending_restore"; epoch: number; retriedError: string }
   | {
       kind: "restart_failed";
       epoch: number;
@@ -349,6 +351,25 @@ function labelFailedHandoffs(state: AcpState, received: FailedHandoff[]): AcpSta
   if (unseen.length > 0) state = { ...state, failedHandoffs: state.failedHandoffs.concat(unseen) };
   const activity = state.failedHandoffs.reduce(labelFailedHandoff, state.activity);
   return activity === state.activity ? state : settleLabels(pruneOptimisticRows({ ...state, activity }));
+}
+
+/** Only the HTTP cancellation of this Retry, never an AgentStartupError or another refusal. */
+export function cancelledRetry(state: AcpState): boolean {
+  return (
+    !state.restartInFlight &&
+    state.retriedError !== null &&
+    state.startupError !== null &&
+    state.startupRefusalCode === "spawn_cancelled"
+  );
+}
+
+/** A polled Stop cannot retire a live or pending Native constructor. */
+export function canRetireRetry(state: AcpState): boolean {
+  return (
+    !nativeInputAvailable(state) &&
+    state.connectionUnavailable === null &&
+    !(state.promptWakeEligible && state.establishmentRevision !== null)
+  );
 }
 
 export function reducer(state: AcpState, action: Action): AcpState {
@@ -672,6 +693,41 @@ export function reducer(state: AcpState, action: Action): AcpState {
           retriedError: action.retriedError,
         }),
       };
+    case "retry_stopped":
+      if (action.epoch !== state.restartEpoch || state.retriedError === null || !canRetireRetry(state)) return state;
+      if (action.cancelled ? !cancelledRetry(state) : !state.restartInFlight) return state;
+      return {
+        ...state,
+        ...(action.cancelled && {
+          startupError: null,
+          startupCause: null,
+          startupRefusalCode: undefined,
+          restartFailedStart: false,
+        }),
+        workerStopped: true,
+        workerRestarting: false,
+        restartInFlight: false,
+        restartEpoch: state.restartEpoch + 1,
+        restartFailure: null,
+        retriedError: null,
+      };
+    case "retry_pending_restore":
+      if (
+        state.restartEpoch !== action.epoch ||
+        state.restartInFlight ||
+        state.retriedError !== null ||
+        state.startupError !== null ||
+        state.workerStopped ||
+        state.nativeSnapshotSeq === null ||
+        nativeInputAvailable(state) ||
+        state.connectionUnavailable !== null ||
+        !state.promptWakeEligible ||
+        state.establishmentRevision === null
+      )
+        return state;
+      // A newer fenced current receipt proves our local retirement was premature.
+      // Keep the bumped epoch: acknowledgements from the retired Retry stay stale.
+      return { ...state, restartInFlight: true, retriedError: action.retriedError };
     case "restart_failed":
       // Only a startup error that ended this restart can claim its late failure.
       if (action.epoch !== state.restartEpoch)

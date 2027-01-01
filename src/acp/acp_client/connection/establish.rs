@@ -242,7 +242,7 @@ pub(super) async fn establish(
                     .await;
             }
             if let Some(tx) = ctx.ready_tx.lock().await.take() {
-                let _ = tx.send(Err(AcpError::IncompatibleAgent(Box::new(error))));
+                _ = tx.send(Err(AcpError::IncompatibleAgent(Box::new(error))));
             }
             return Ok(None);
         }
@@ -268,7 +268,7 @@ pub(super) async fn establish(
             .unwrap()
             .take();
         if let Some((entered, release)) = gate {
-            let _ = entered.send(());
+            _ = entered.send(());
             if release.await.is_err() {
                 return Ok(None);
             }
@@ -298,7 +298,7 @@ pub(super) async fn establish(
                 Ok(())
             }
         };
-        let _ = tx.send(readiness);
+        _ = tx.send(readiness);
     }
     if matches!(&ctx.mode, ConnectMode::Fresh) {
         let _guard = shared.ingress.fence.write().await;
@@ -429,7 +429,7 @@ fn spawn_resume_idle_watchdog(shared: Arc<Shared>, connection: &ConnectionTo<Age
     let interval = resume_idle_check_interval();
     let adopted_turn = shared.terminal_claim.current_turn();
     let state = shared.connection_state.clone();
-    let _ = state.admit(|| connection.spawn(async move {
+    _ = state.admit(|| connection.spawn(async move {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {}
@@ -447,7 +447,7 @@ fn spawn_resume_idle_watchdog(shared: Arc<Shared>, connection: &ConnectionTo<Age
                 let Ok(permit) = shared.event_tx.reserve().await else {
                     return Ok(());
                 };
-                let _ = shared.connection_state.admit(|| shared.terminal_claim.claim_and_publish(
+                _ = shared.connection_state.admit(|| shared.terminal_claim.claim_and_publish(
                     adopted_turn,
                     || {
                         !shared.prompt_sent_since_attach.load(Ordering::Relaxed)
@@ -600,8 +600,8 @@ impl Session {
                 .take();
             if let Some((entered, release)) = gate {
                 let writer = self.shared.ingress.fence.write().await;
-                let _ = entered.send(());
-                let _ = release.await;
+                _ = entered.send(());
+                _ = release.await;
                 // Activation takes this same writer; only the test application pause owns it here.
                 drop(writer);
             }
@@ -649,7 +649,7 @@ impl Session {
                 self.default_mode.as_deref(),
                 self.channels.mode_config_option_id.as_ref(),
             ) {
-                let _ = apply_config_default(
+                _ = apply_config_default(
                     &self.connection,
                     &self.shared.connection_state,
                     &self.shared.event_tx,
@@ -771,8 +771,8 @@ impl Session {
                     .take();
                 #[cfg(any(test, debug_assertions))]
                 if let Some((entered, release)) = gate {
-                    let _ = entered.send(());
-                    let _ = release.await;
+                    _ = entered.send(());
+                    _ = release.await;
                 }
                 let ready = control.native_session_ready()
                     && control.projection.applied().is_some()
@@ -883,7 +883,7 @@ impl Session {
         } else {
             self.shared.event_tx.clone()
         };
-        let _ = sender.send(event).await;
+        _ = sender.send(event).await;
     }
 
     /// Effort is a pin carried across respawns, which resume via load or fork,

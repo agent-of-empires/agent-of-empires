@@ -156,7 +156,7 @@ impl Drop for Withdraw {
                 restore_running(&state, &session).await;
                 publish(&state).await;
                 if let Some(notified) = notified {
-                    let _ = notified.await;
+                    _ = notified.await;
                 }
                 if idle {
                     crate::server::acp_ws::trigger_access_request_clear_push(&state, &session, id)

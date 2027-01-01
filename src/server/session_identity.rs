@@ -175,6 +175,12 @@ pub(super) async fn drain_session_id_updates_in_state(state: &Arc<AppState>) {
                     apply_drained_lifecycle_if_unchanged(dst, src, identity_baseline);
                 }
             }
+            if !lifecycle_advanced.is_empty() {
+                crate::server::acp_events::prune_superseded_resumed_retries(
+                    &state.retry_starting,
+                    &guard,
+                );
+            }
             state.runtime.bump_projection();
         }
         Ok(_) => {}
@@ -237,7 +243,7 @@ mod migrated_tui_identity_tests {
         }
 
         fn create_named(name: String) -> Self {
-            let _ = crate::tmux::tmux_command()
+            _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &name])
                 .output();
             let status = crate::tmux::tmux_command()
@@ -255,7 +261,7 @@ mod migrated_tui_identity_tests {
 
     impl Drop for TmuxSession {
         fn drop(&mut self) {
-            let _ = crate::tmux::tmux_command()
+            _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &self.0])
                 .output();
             crate::tmux::refresh_session_cache();

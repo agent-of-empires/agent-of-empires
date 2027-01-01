@@ -99,6 +99,9 @@ pub type SeqMap = std::sync::Mutex<HashMap<String, Arc<SeqCounter>>>;
 #[derive(Debug)]
 pub struct SeqCounter {
     retired: std::sync::atomic::AtomicBool,
+    // Serialize Retry failures with the two kinds of neutral history. Never
+    // acquired by the writer or while holding the sequence or owner lock.
+    retry_history: std::sync::Mutex<()>,
     next: std::sync::Mutex<u64>,
     last: std::sync::atomic::AtomicU64,
     life: u64,
@@ -115,6 +118,7 @@ impl Default for SeqCounter {
 impl SeqCounter {
     fn starting_at(seq: u64) -> Self {
         Self {
+            retry_history: Default::default(),
             next: std::sync::Mutex::new(seq),
             retired: Default::default(),
             last: std::sync::atomic::AtomicU64::new(seq),
@@ -128,6 +132,12 @@ impl SeqCounter {
             *current = seq.saturating_sub(1);
             self.last.store(*current, Ordering::Release);
         }
+    }
+
+    /// Allocate on this exact history, never a replacement with the same id.
+    fn allocate_if_live(&self) -> Option<u64> {
+        let mut next = lock_recover(&self.next);
+        (!self.retired.load(Ordering::Acquire)).then(|| self.allocate(&mut next))
     }
 
     /// Allocates the next seq; the caller holds `next` (`last` is that guard).
@@ -1290,7 +1300,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let mut lifecycle = lock_recover(&self.lifecycle);
         if lifecycle.phase(session_id) == WorkerPhase::Resuming {
             // Retain the cancelled producer until its runner and scope settle.
-            let _ = lifecycle.begin_stop(session_id, "user_stopped", false);
+            _ = lifecycle.begin_stop(session_id, "user_stopped", false);
             drop(lifecycle);
             self.worker_notify.notify_waiters();
             return Err(SupervisorError::TeardownPending(session_id.into()));
@@ -1451,6 +1461,10 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     pub fn current_lease(&self, session_id: &str) -> Option<Lease> {
         lock_recover(&self.lifecycle).current_lease(session_id)
+    }
+
+    pub fn refusal_slot_epoch(&self, session_id: &str) -> u64 {
+        lock_recover(&self.lifecycle).slot_epoch(session_id)
     }
 
     /// The exact pending launch may hold queue entries, not deliver Native input.
@@ -1812,7 +1826,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                     // A stop that closed the restart's carrier owns these turns' Stopped
                     // through its Publish upgrade of the Handoff debt; dropping is right.
-                    let _ = carry_to.try_extend(moved);
+                    _ = carry_to.try_extend(moved);
                 }
                 current
                     .filter(|_| cancelled && !was_cancelled)

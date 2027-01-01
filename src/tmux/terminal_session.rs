@@ -329,7 +329,7 @@ impl PairedTerminal {
             // The pane unlinking the file acknowledges it; tmux `-d` can return first.
             if !file.wait_until_consumed(std::time::Duration::from_secs(5)) {
                 refresh_session_cache();
-                let _ = self.kill();
+                _ = self.kill();
                 bail!(
                     "{} did not consume its protected launch script",
                     self.kind.label()

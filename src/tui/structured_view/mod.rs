@@ -107,10 +107,12 @@ pub async fn run_standalone(session_id: &str) -> anyhow::Result<()> {
     // Push the kitty enhancement stack so `Shift+Enter` arrives as
     // `KeyEvent { Enter, SHIFT }` in the composer (#2362). Best-effort.
     #[cfg(unix)]
-    let _ = execute!(
-        stdout,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
-    );
+    {
+        _ = execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+        );
+    }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let mut event_stream = EventStream::new();
@@ -121,7 +123,9 @@ pub async fn run_standalone(session_id: &str) -> anyhow::Result<()> {
     let result = run(&mut terminal, &mut event_stream, &theme, session_id).await;
 
     #[cfg(unix)]
-    let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    {
+        _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    }
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -264,7 +268,7 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
                     Vec::new()
                 }
             };
-            let _ = session_info_tx
+            _ = session_info_tx
                 .send(ViewSideInfo {
                     session,
                     compaction_reminder,
@@ -2560,7 +2564,7 @@ async fn load_newest_turn(state: &mut StructuredViewState) -> Option<String> {
             }
         }
     };
-    let _ = tokio::time::timeout(Duration::from_secs(2), older).await;
+    _ = tokio::time::timeout(Duration::from_secs(2), older).await;
     error
 }
 
@@ -3014,7 +3018,7 @@ mod tests {
         ));
         fixture.view.choice = None;
         fixture.view.selected_approval = Some("unrelated".into());
-        let _ = native_footer(&fixture.view);
+        _ = native_footer(&fixture.view);
         assert!(fixture.view.mouse_targets.borrow().buttons.is_empty());
         fixture
             .act(Intent::ResolveApproval(ApprovalDecisionWire::Allow))
@@ -3027,7 +3031,7 @@ mod tests {
         );
 
         fixture.view.selected_approval = Some("original-plan".into());
-        let _ = native_footer(&fixture.view);
+        _ = native_footer(&fixture.view);
         assert!(!fixture.view.mouse_targets.borrow().buttons.is_empty());
         fixture
             .act(Intent::ResolveApproval(ApprovalDecisionWire::Allow))
@@ -3039,7 +3043,7 @@ mod tests {
         fixture.act(Intent::ChoicePick(1)).await;
         assert_eq!(fixture.view.choice.as_ref().unwrap().selected, 0);
         assert!(!fixture.view.can_accept_choice());
-        let _ = native_footer(&fixture.view);
+        _ = native_footer(&fixture.view);
         assert!(fixture.view.mouse_targets.borrow().picker.is_none());
         fixture.snapshot(1, original_pending_snapshot(), None).await;
         fixture.act(Intent::ChoiceAccept).await;
@@ -3492,7 +3496,9 @@ mod tests {
             let result =
                 handle_terminal_event(&mut state, CrosstermEvent::Key(key), &mut deadline).await;
             server.abort();
-            let _ = server.await;
+            if let Err(error) = server.await {
+                assert!(error.is_cancelled(), "fixture server failed: {error}");
+            }
 
             assert!(!result.unwrap());
             if supports_scope {
@@ -4663,10 +4669,14 @@ mod tests {
                 async move {
                     ws.on_upgrade(move |mut socket| async move {
                         for frame in [hello, snapshot] {
-                            let _ = socket.send(Message::Text(frame.to_string().into())).await;
+                            socket
+                                .send(Message::Text(frame.to_string().into()))
+                                .await
+                                .expect("send reconnect fixture frame");
                         }
                         while let Some(Ok(Message::Text(text))) = socket.recv().await {
-                            let _ = heard_tx.send(text.contains("true"));
+                            // The test may stop listening before the socket closes.
+                            _ = heard_tx.send(text.contains("true"));
                         }
                     })
                 }

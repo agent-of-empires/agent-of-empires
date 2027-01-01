@@ -31,6 +31,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 type SharedWrite = Arc<Mutex<tokio::io::DuplexStream>>;
 
+async fn stop_fake_agent(agent: ManagedTask) {
+    agent.abort();
+    if let Err(error) = agent.await {
+        assert!(error.is_cancelled(), "fake agent task failed: {error}");
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ConnectMode {
     Fresh,
@@ -212,13 +219,13 @@ async fn cancel_under_flood(scope: &mut ManagedScope) -> Pin<Box<dyn Future<Outp
             cancelled.load(Ordering::SeqCst),
             "session/cancel must reach the agent while notifications are queued: {stopped:?}"
         );
-        let _ = flood.await;
+        flood.await.expect("notification flood completes");
         event_rx
             .shutdown()
             .await
             .expect("settle actual fairness runner");
-        agent.abort();
-        let _ = tokio::join!(agent, connection);
+        let ((), connection) = tokio::join!(stop_fake_agent(agent), connection);
+        connection.expect("SDK connection task exits cleanly");
     })
 }
 
@@ -335,8 +342,8 @@ async fn auth_events(
         .shutdown()
         .await
         .expect("settle actual auth runner");
-    agent.abort();
-    let _ = tokio::join!(agent, connection);
+    let ((), connection) = tokio::join!(stop_fake_agent(agent), connection);
+    connection.expect("SDK connection task exits cleanly");
     seen
 }
 
@@ -503,7 +510,8 @@ async fn spawn_fake_connection_raw_as(
                     continue;
                 }
                 None => {
-                    let _ = response_tx.send(msg);
+                    // A case can drop its response receiver before the agent exits.
+                    drop(response_tx.send(msg));
                     continue;
                 }
                 _ => continue,
@@ -750,8 +758,7 @@ tokio::time::timeout(Duration::from_secs(10), fake.connection)
     .await
     .unwrap()
     .unwrap();
-fake.agent.abort();
-let _ = fake.agent.await; })).await;
+stop_fake_agent(fake.agent).await; })).await;
 }
 
 /// A claimed `turn_error` outweighs the raw error kind only in its owned turn.
@@ -922,8 +929,7 @@ for (stop_reason, resets_at, overage, parks) in [
         .await
         .unwrap()
         .unwrap();
-    fake.agent.abort();
-    let _ = fake.agent.await;
+    stop_fake_agent(fake.agent).await;
 } })).await;
 }
 
@@ -1074,8 +1080,7 @@ async fn transport_and_protocol_failure_remain_fatal_across_turn_ownership() {
         .unwrap()
         .contains("privateTokenMarker"));
     fake.event_rx.shutdown().await.expect("retire exact EOF case owner");
-    fake.agent.abort();
-    let _ = fake.agent.await;
+    stop_fake_agent(fake.agent).await;
 } })).await;
 }
 
@@ -1136,9 +1141,8 @@ assert!(!events.iter().any(|event| matches!(
 let public = serde_json::to_string(&events).unwrap();
 assert!(!public.contains("privateTokenMarker") && !public.contains("must-not-leak"));
 fake.event_rx.shutdown().await.expect("retire exact case owner");
-let _ = fake.connection.await;
-fake.agent.abort();
-let _ = fake.agent.await; })).await;
+fake.connection.await.expect("SDK connection task exits cleanly");
+stop_fake_agent(fake.agent).await; })).await;
 }
 
 #[tokio::test]
@@ -1312,9 +1316,8 @@ for kind in ["permission", "elicitation"] {
     assert_native_prompt_succeeded(scope, &fake);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     fake.event_rx.stop_and_forget().await;
-    let _ = fake.connection.await;
-    fake.agent.abort();
-    let _ = fake.agent.await;
+    fake.connection.await.expect("SDK connection task exits cleanly");
+    stop_fake_agent(fake.agent).await;
 } })).await;
 }
 
@@ -1381,9 +1384,8 @@ assert!(
 );
 assert_eq!(calls.load(Ordering::SeqCst), 2);
 fake.event_rx.shutdown().await.expect("retire exact case owner");
-let _ = fake.connection.await;
-fake.agent.abort();
-let _ = fake.agent.await; })).await;
+fake.connection.await.expect("SDK connection task exits cleanly");
+stop_fake_agent(fake.agent).await; })).await;
 }
 
 fn pending_interaction_line(kind: &str, session_id: &str) -> String {
@@ -1735,9 +1737,8 @@ async fn parked_callback_refuses_clear_until_a_new_explicit_reset() {
                 .eq(["s-pending-reset", "s-pending-reset-reset-1"]));
         }
         fake.event_rx.stop_and_forget().await;
-        let _ = fake.connection.await;
-        fake.agent.abort();
-        let _ = fake.agent.await;
+        fake.connection.await.expect("SDK connection task exits cleanly");
+        stop_fake_agent(fake.agent).await;
     }
 
     })).await;
@@ -1798,8 +1799,7 @@ async fn transport_eof_cancels_unanswered_callbacks_after_intervening_progress()
         }
         drop(pending);
         fake.event_rx.shutdown().await.expect("retire exact EOF case owner");
-        fake.agent.abort();
-        let _ = fake.agent.await;
+        stop_fake_agent(fake.agent).await;
     }
 
     })).await;
@@ -2129,7 +2129,7 @@ async fn default_mode_reaches_the_live_mode_option_only_when_configured() {
                     default_mode,
                     Some(MODE_OPTIONS),
                     move |_| {
-                        let _ = prompted_tx.send(());
+                        prompted_tx.send(()).expect("mode test awaits the prompt");
                         Vec::new()
                     },
                 )
@@ -2161,8 +2161,7 @@ async fn default_mode_reaches_the_live_mode_option_only_when_configured() {
                 if let Some(want) = want_mode {
                     assert_eq!(last_mode.as_deref(), Some(want), "{default_mode:?}");
                 }
-                fake.agent.abort();
-                let _ = fake.agent.await;
+                stop_fake_agent(fake.agent).await;
             }
         })
     })
@@ -2276,8 +2275,7 @@ async fn adapter_started_idle_compaction_ends_without_a_prompt() {
         event,
         Event::SessionContextReset { .. } | Event::CancelRequested { .. }
     )));
-    fake.agent.abort();
-    let _ = fake.agent.await;
+    stop_fake_agent(fake.agent).await;
 
     })).await;
 }
@@ -2329,7 +2327,11 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
                             )).await;
                         }
                     }
-                    Some("session/prompt") => { let _ = prompted.send(msg["id"].clone()); }
+                    Some("session/prompt") => {
+                        prompted
+                            .send(msg["id"].clone())
+                            .expect("child cancel test awaits the root prompt");
+                    }
                     Some("session/cancel") => cancels
                         .lock()
                         .unwrap()
@@ -2392,8 +2394,8 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
     assert_eq!(*cancels.lock().unwrap(), ["c-yes", "root"]);
 
     event_rx.stop_and_forget().await;
-    agent.abort();
-    let _ = tokio::join!(agent, connection);
+    let ((), connection) = tokio::join!(stop_fake_agent(agent), connection);
+    connection.expect("SDK connection task exits cleanly");
 
     })).await;
 }
@@ -2459,8 +2461,8 @@ async fn child_approval_wait_does_not_stall_other_sessions() {
     assert_eq!(response["result"]["outcome"]["optionId"], "allow");
 
     event_rx.stop_and_forget().await;
-    agent.abort();
-    let _ = tokio::join!(agent, connection);
+    let ((), connection) = tokio::join!(stop_fake_agent(agent), connection);
+    connection.expect("SDK connection task exits cleanly");
 
     })).await;
 }
@@ -2646,8 +2648,7 @@ async fn assert_live_idle_quota_park(captured: bool) {
             assert_eq!(store.rate_limited_turn_prompt(&id).unwrap(), Known(None));
             assert_eq!(fake.received.lock().await.iter().filter(|request| request["method"] == "session/prompt").count(), 1);
             fake.event_rx.shutdown().await.expect("retire the exact owner");
-            fake.agent.abort();
-            let _ = fake.agent.await;
+            stop_fake_agent(fake.agent).await;
         })
     })
     .await;
@@ -2749,8 +2750,7 @@ async fn rate_limit_hints_do_not_override_an_owned_autonomous_terminal() {
             );
             assert!(matches!(store.rate_limit_park(&fake.event_rx.id).unwrap(), Known(Some(_))));
             fake.event_rx.shutdown().await.expect("retire the exact owner");
-            fake.agent.abort();
-            let _ = fake.agent.await;
+            stop_fake_agent(fake.agent).await;
         })
     })
     .await;
@@ -2862,8 +2862,7 @@ async fn closing_the_transport_after_a_hello_loses_the_integration() {
                         .any(|row| matches!(row.event.as_ref(), Event::AgentStartupError { .. })),
                     "{sid}"
                 );
-                fake.agent.abort();
-                let _ = fake.agent.await;
+                stop_fake_agent(fake.agent).await;
             }
         })
     })

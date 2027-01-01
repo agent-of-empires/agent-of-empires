@@ -1037,7 +1037,7 @@ pub(super) async fn run_connection_task<W, R>(
     let shared = Arc::new(shared);
     #[cfg(any(test, debug_assertions))]
     if let Some(observer) = tracking_observer {
-        let _ = observer.send(super::test_helpers::TrackingObservation {
+        _ = observer.send(super::test_helpers::TrackingObservation {
             tasks: Arc::clone(&shared.bg_tasks),
             agents: Arc::clone(&shared.between_prompt.bg_agents),
         });
@@ -1195,7 +1195,7 @@ pub(super) async fn run_connection_task<W, R>(
                                 }
                             }.or_else(|| shared.connection_state.test_update.lock().unwrap().take());
                             if let Some((entered, release)) = gate {
-                                let _ = entered.send(());
+                                _ = entered.send(());
                                 tokio::select! {
                                     biased;
                                     _ = shared.connection_state.wait_callback_end() => return Ok(()),
@@ -1507,7 +1507,7 @@ pub(super) async fn run_connection_task<W, R>(
                 }
                 if let Some(observation) = foreground_state.loss() {
                     if let Some(tx) = foreground_ready.lock().await.take() {
-                        let _ = tx.send(foreground_shared.unavailable_ready(observation));
+                        _ = tx.send(foreground_shared.unavailable_ready(observation));
                     }
                     // Earlier responses and buffered markers get their
                     // ordered boundary before the failed establish unwinds.
@@ -1543,7 +1543,7 @@ pub(super) async fn run_connection_task<W, R>(
             // from a retained transport loss. Let its compatibility verdict win.
             if !connection_state.pending_managed_initialize() {
                 if let Some(tx) = ready_tx.lock().await.take() {
-                    let _ = tx.send(shared.unavailable_ready(observation));
+                    _ = tx.send(shared.unavailable_ready(observation));
                 }
             }
             // Install owned-unavailable state even if foreground event/replay
@@ -1566,7 +1566,7 @@ pub(super) async fn run_connection_task<W, R>(
                 && (!reattaching || connection_state.usable.load(Ordering::Acquire))
                 && shared.carried_prompts.clear()
             {
-                let _ = shared
+                _ = shared
                     .event_tx
                     .send(Event::Stopped {
                         reason: "user_stopped".into(),
@@ -1672,7 +1672,7 @@ async fn report_connection_error(
     if let Some(observation) = shared.connection_state.loss() {
         shared.connection_state.mark_ordered_loss();
         if let Some(tx) = ready_tx.lock().await.take() {
-            let _ = tx.send(shared.unavailable_ready(observation));
+            _ = tx.send(shared.unavailable_ready(observation));
         }
         shared.finish_unavailable_ingress().await;
         shared.publish_connection_unavailable().await;
@@ -1696,22 +1696,22 @@ async fn report_connection_error(
             }
             None => AcpError::Spawn(format!("Agent connection failed: {public_message}")),
         };
-        let _ = tx.send(Err(err));
+        _ = tx.send(Err(err));
     } else if let Some(info) = rate_limit {
         info!(
             target: "acp.protocol",
             session = %label,
             "connection task ended with rate_limit; emitting RateLimit + Stopped"
         );
-        let _ = event_tx.send(Event::RateLimit { info }).await;
-        let _ = event_tx
+        _ = event_tx.send(Event::RateLimit { info }).await;
+        _ = event_tx
             .send(Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
             })
             .await;
     } else {
-        let _ = event_tx
+        _ = event_tx
             .send(Event::AgentStartupError {
                 message: format!("Agent connection failed: {public_message}"),
                 cause: needs_auth.then_some(StartupCause::AuthRequired),

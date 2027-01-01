@@ -233,7 +233,7 @@ async fn show_pick(state: &Arc<AppState>, id: &str, config_id: &str, value: &str
             continue;
         };
         let flushing = Arc::clone(supervisor);
-        let _ = tokio::task::spawn_blocking(move || flushing.flush_events()).await;
+        _ = tokio::task::spawn_blocking(move || flushing.flush_events()).await;
         let Ok(fold) = state.session_service.fold_control_state(id).await else {
             return false;
         };
