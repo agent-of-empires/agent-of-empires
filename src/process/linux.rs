@@ -218,7 +218,12 @@ pub mod service {
                     &["--user", "show", "--property=LoadState", "--value", name],
                 )?;
                 let absent = state.success && state.stdout.trim() == "not-found";
-                if !absent {
+                // LoadState=not-found alone is not proof the job is inactive: an
+                // active unit whose definition file has been deleted still runs
+                // until the manager forgets it. If the unit is still active, the
+                // removal record must be kept so the caller can retry; otherwise
+                // the file is truly gone and we can proceed.
+                if !absent || self.is_active(name)? {
                     bail!(
                         "systemctl --user disable --now {name} failed: {}",
                         failure_detail(&output)

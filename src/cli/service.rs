@@ -320,9 +320,13 @@ fn uninstall_with(
         ResolvedService::Managed(identity) => identity,
     };
 
-    // Keep the file and record until the manager confirms the job is gone,
-    // so a failed removal can be retried.
-    backend.stop_and_disable(&identity.name)?;
+    // Only stop the manager job when the recorded definition file still
+    // exists, so we never stop a manual job that merely shares the recorded
+    // name. When the definition is already gone, there is nothing to retry
+    // against and we only clean up the record.
+    if identity.file_exists {
+        backend.stop_and_disable(&identity.name)?;
+    }
     if !matches!(
         classify_unit(backend, &identity.unit_path)?,
         UnitEntry::Absent
@@ -976,13 +980,35 @@ mod tests {
             DaemonStatus::Absent,
         )
         .unwrap();
-        // The default profile is now "work"; the service must still be the
-        // nondefault one installed earlier.
-        let status = status_with(&backend, &paths, "work", "work").unwrap();
+        // Resolving for the recorded profile must find it even though the
+        // default profile changed away from "main". The record is matched by
+        // its own profile selector, never deleted because the default changed.
+        let status = status_with(&backend, &paths, "work", "main").unwrap();
         assert_eq!(status.name, "fake-release-work");
         assert!(status.installed);
         uninstall_with(&backend, &paths, "work", "work", &uninstall_args()).unwrap();
         assert_eq!(backend.stops.borrow().as_slice(), ["fake-release-work"]);
+    }
+
+    #[test]
+    fn mismatched_profile_resolution_returns_none_before_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        install_with(
+            &backend,
+            &paths,
+            "work",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        // Asking for a different profile must not fall through to filename
+        // discovery and claim the other profile's service.
+        let status = status_with(&backend, &paths, "main", "main").unwrap();
+        assert!(!status.installed);
+        assert!(backend.stops.borrow().is_empty());
     }
 
     #[test]
