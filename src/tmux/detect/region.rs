@@ -65,6 +65,8 @@ const RECENT_LINES: usize = 30;
 pub(super) struct InputBox {
     pub(super) prompt: regex::Regex,
     pub(super) chrome: Vec<regex::Regex>,
+    pub(super) status_suffix: Option<regex::Regex>,
+    pub(super) status_footer: Option<regex::Regex>,
 }
 
 /// A landmark line (a turn divider, an input box rule, a banner) that regions
@@ -370,13 +372,96 @@ impl<'a> Screen<'a> {
             .or_else(|| self.recent.iter().rposition(|line| is_prompt(line)))
     }
 
-    fn compute_above_input_box(&self, input_box: &InputBox) -> Option<String> {
-        let box_top = self.prompt_line(input_box).unwrap_or(self.recent.len());
-        self.recent[..box_top]
+    // A submitted prompt in scrollback is not evidence that a wrapped status is current.
+    // Only box furniture may follow, plus draft rows aligned after the prompt and space inside a bordered box.
+    fn current_status_prompt(&self, row: usize, input_box: &InputBox) -> bool {
+        if self.recent[row].starts_with(char::is_whitespace) {
+            return false;
+        }
+        let below = &self.recent[row + 1..];
+        let boxed = row > 0 && line_is_horizontal_rule(self.recent[row - 1].trim_end());
+        let draft_end = if boxed {
+            below
+                .iter()
+                .position(|line| line_is_horizontal_rule(line.trim_end()))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if below[..draft_end]
             .iter()
-            .rev()
-            .find(|l| !line_is_input_box_chrome(l, input_box))
-            .map(|l| (*l).to_string())
+            .any(|line| !line.starts_with("  "))
+        {
+            return false;
+        }
+        let tail = &below[draft_end..];
+        if tail
+            .iter()
+            .all(|line| line_is_input_box_chrome(line, input_box))
+        {
+            return true;
+        }
+        let Some((bottom, footer)) = tail.split_first() else {
+            return false;
+        };
+        boxed
+            && line_is_horizontal_rule(bottom.trim_end())
+            && !self.blank_before[row + draft_end + 2..].contains(&true)
+            && input_box
+                .status_footer
+                .as_ref()
+                .is_some_and(|pattern| pattern.is_match(&footer.join("\n")))
+    }
+
+    fn compute_above_input_box(&self, input_box: &InputBox) -> Option<String> {
+        let prompt = self.prompt_line(input_box);
+        let box_top = prompt.unwrap_or(self.recent.len());
+        let index = self.recent[..box_top]
+            .iter()
+            .rposition(|line| !line_is_input_box_chrome(line, input_box))?;
+        let last = self.recent[index];
+        let Some(suffix) = input_box
+            .status_suffix
+            .as_ref()
+            .filter(|_| prompt.is_some_and(|row| self.current_status_prompt(row, input_box)))
+        else {
+            return Some(last.to_string());
+        };
+        // Only a recognized suffix can cross adjacent rows; a blank or chrome
+        // ends the search. Do not widen the slot into the transcript.
+        for start in (index.saturating_sub(3)..=index).rev() {
+            if start < index
+                && (self.blank_before[start + 1]
+                    || line_is_input_box_chrome(self.recent[start], input_box))
+            {
+                break;
+            }
+            let joined = self.recent[start..=index].join(" ");
+            let compact: String = joined
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            let Some(found) = suffix.find(&compact).filter(|found| !found.is_empty()) else {
+                continue;
+            };
+            if found.start() == 0 {
+                if let Some(previous) = start.checked_sub(1).filter(|_| !self.blank_before[start]) {
+                    let line = self.recent[previous];
+                    if !line_is_input_box_chrome(line, input_box) {
+                        return Some(line.to_string());
+                    }
+                }
+            } else if start < index {
+                let prefix_chars = compact[..found.start()].chars().count();
+                let (end, _) = joined
+                    .char_indices()
+                    .filter(|(_, c)| !c.is_ascii_whitespace())
+                    .nth(prefix_chars)?;
+                return Some(joined[..end].trim_end().to_string());
+            }
+            break;
+        }
+        Some(last.to_string())
     }
 
     fn compute_prompt_box_body(&self, input_box: &InputBox) -> Option<String> {
