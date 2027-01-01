@@ -1579,6 +1579,8 @@ impl SessionService {
                 row.is_idle_dormant(),
             )
         };
+        let observation_deadline =
+            tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT;
         // Refusal order comes from the canonical row, even when no resume is needed.
         let (
             native,
@@ -1708,13 +1710,30 @@ impl SessionService {
                 if needs_resume || !creating {
                     return PromptTouch::Establishment(refusal);
                 }
-                match current_native
-                    .as_mut()
-                    .map(|current| current.initial_prompt_attempt(&expected, native.storage()))
-                {
-                    Some(Ok(Some(attempt))) => Some(attempt),
-                    Some(Err(refusal)) => return PromptTouch::Establishment(refusal),
-                    _ => return PromptTouch::Establishment(refusal),
+                let Some(current) = current_native.as_mut() else {
+                    return PromptTouch::Establishment(refusal);
+                };
+                loop {
+                    match current.initial_prompt_attempt(&expected, native.storage()) {
+                        Ok(Some(attempt)) => break Some(attempt),
+                        Ok(None) => return PromptTouch::Establishment(refusal),
+                        Err(error) => match error.downcast::<NativeObservationWait>() {
+                            Ok(wait) => {
+                                if !wait.settle_before(observation_deadline).await {
+                                    return PromptTouch::Establishment(
+                                        EstablishmentRefusal::Unconfirmed,
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                return PromptTouch::Establishment(
+                                    *error
+                                        .downcast_ref::<EstablishmentRefusal>()
+                                        .unwrap_or(&refusal),
+                                );
+                            }
+                        },
+                    }
                 }
             } else {
                 None
@@ -1778,8 +1797,6 @@ impl SessionService {
                 initial_prompt,
             )
         };
-        let observation_deadline =
-            tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT;
         // Runtime-owned wake retains exclusion if its HTTP/plugin caller disappears.
         let _exclusion = (namespace, guard);
         let mut resume_reservation = resume_reservation;
@@ -1861,10 +1878,26 @@ impl SessionService {
                     );
                 }
                 let unavailable = if let Some(current) = current_native.as_mut() {
-                    let selected = current.scope.choice.as_ref().is_some_and(|choice| choice.matches(row));
-                    if current.scope.context != crate::acp::state::NativeEventContext::capture(row, native.storage())?
-                        || !current.refresh(&worker_id, selected).unwrap_or(false)
-                    {
+                    let selected = current
+                        .scope
+                        .choice
+                        .as_ref()
+                        .is_some_and(|choice| choice.matches(row));
+                    let same_context = current.scope.context
+                        == crate::acp::state::NativeEventContext::capture(row, native.storage())?;
+                    let active = if same_context {
+                        match current.refresh(&worker_id, selected) {
+                            Ok(active) => active,
+                            Err(wait) if initial_prompt.is_some() => return Err(wait.into()),
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !active {
+                        if initial_prompt.is_some() {
+                            anyhow::bail!(EstablishmentRefusal::Superseded);
+                        }
                         refused = Some(PromptTouch::WorkerNotReady);
                         anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
                     }

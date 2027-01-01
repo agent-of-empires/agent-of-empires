@@ -1725,6 +1725,10 @@ async fn local_cancel_escalates_after_registry_contention_clears() {
         Box::pin(async move {
             let mut runner = Runner::new(scope).await;
             runner.start("local turn with an ignored cancel").await;
+            let actual = runner.actual();
+            // The Stop is published before drain EOF. Retain the exact sender so
+            // automatic respawn cannot replace the lease before cleanup captures it.
+            let queue = actual.test_event_queue().upgrade().unwrap();
             let start = runner.events.len();
             runner.cancel().await;
             runner
@@ -1748,6 +1752,7 @@ async fn local_cancel_escalates_after_registry_contention_clears() {
             drop(registry);
 
             runner.stopped_since(start, "agent_unresponsive").await;
+            bounded(actual.observe_sdk_task()).await.unwrap();
             assert_eq!(
                 runner
                     .native
@@ -1757,7 +1762,37 @@ async fn local_cancel_escalates_after_registry_contention_clears() {
                     .count(),
                 1
             );
-            runner.shutdown().await;
+
+            let lease = runner.client.lease.clone();
+            let supervisor = &scope.state.acp_supervisor;
+            bounded(async {
+                let shutdown = runner.shutdown();
+                tokio::pin!(shutdown);
+                tokio::select! {
+                    () = &mut shutdown => {}
+                    () = async {
+                        loop {
+                            {
+                                let lifecycle = supervisor.lifecycle.lock().unwrap();
+                                assert_eq!(lifecycle.current_lease(lease.session_id()).as_ref(), Some(&lease));
+                                if lifecycle.phase(lease.session_id())
+                                    == crate::acp::runner_lifecycle::WorkerPhase::Stopping
+                                {
+                                    break;
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    } => {
+                        // Retirement now owns the original lease. Let it join
+                        // the drain and commit the binding ACK normally.
+                        drop(queue);
+                        shutdown.await;
+                    }
+                }
+            })
+            .await;
+            assert!(supervisor.current_lease(lease.session_id()).is_none());
         })
     })
     .await;
