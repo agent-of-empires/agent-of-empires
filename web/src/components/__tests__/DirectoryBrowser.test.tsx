@@ -62,6 +62,22 @@ describe("DirectoryBrowser", () => {
     expect(browseFilesystem).toHaveBeenCalledExactlyOnceWith("/", 100, undefined, false);
   });
 
+  it("retries the startup root listing when Home is unavailable", async () => {
+    getHomePath.mockResolvedValue(null);
+    browseFilesystem
+      .mockResolvedValueOnce({ entries: [], has_more: false, ok: false })
+      .mockResolvedValueOnce(response([dir("folder", "/folder")]));
+    render(<DirectoryBrowser onSelect={vi.fn()} />);
+
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(browseFilesystem).toHaveBeenCalledExactlyOnceWith("/", 100, undefined, false);
+    await act(async () => fireEvent.click(retry));
+
+    expect(browseFilesystem).toHaveBeenNthCalledWith(2, "/", 100, undefined, false);
+    expect(getHomePath).toHaveBeenCalledOnce();
+    expect(screen.getByRole("option", { name: "folder" })).toBeTruthy();
+  });
+
   it.each(["initial", "saved"])("keeps Home Retry after a stale %s browse settles", async (source) => {
     const startupPath = "/home/user/previous";
     const startup = Promise.withResolvers<BrowseResult>();

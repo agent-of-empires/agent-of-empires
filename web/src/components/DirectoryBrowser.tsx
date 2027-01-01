@@ -54,6 +54,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
         clearFilterDebounce();
         setFilter("");
       }
+      let retryTarget = target;
       try {
         const path = typeof target === "string" ? target : await target;
         if (seq !== loadSeq.current) return false;
@@ -61,6 +62,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
           setError("Couldn't find your home folder. Press Retry to try again.");
           return false;
         }
+        retryTarget = path;
         const resp = await browseFilesystem(path, limit, options.filter, options.showHidden ?? showHidden);
         if (seq !== loadSeq.current) return false;
         if (!resp.ok) {
@@ -72,7 +74,6 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
         setHasMore(resp.has_more);
         setEntryLimit(limit);
         listedPath.current = path;
-        requestedTarget.current = path;
         setCurrentPath(path);
         return true;
       } catch {
@@ -81,7 +82,11 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
         }
         return false;
       } finally {
-        if (seq === loadSeq.current) setLoading(false);
+        if (seq === loadSeq.current) {
+          // Keep the lookup for option changes until the listing settles.
+          requestedTarget.current = retryTarget;
+          setLoading(false);
+        }
       }
     },
     [clearFilterDebounce, showHidden],
