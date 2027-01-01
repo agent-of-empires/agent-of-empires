@@ -13979,37 +13979,20 @@ async fn create_refuses_a_structured_session_without_its_adapter() {
     }
 }
 
-/// Recreate goes through the restart: the container is removed under the launch reservation,
-/// then the relaunch, tmux or the structured Worker's respawn, creates a new one from the local
+/// Recreate goes through the restart: the relaunch, tmux or the structured Worker's respawn,
+/// removes the container under the launch reservation, then creates a new one from the local
 /// image. Only a sandboxed, free, writable session gets that far.
 #[tokio::test]
 #[serial_test::serial]
 async fn recreate_container_removes_the_container_before_the_agent_restarts() -> anyhow::Result<()>
 {
-    use std::os::unix::fs::PermissionsExt;
     let _home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|state| {
         state.has_acknowledged_agent_hooks = true;
     })?;
     let bin = tempfile::tempdir()?;
-    let calls = bin.path().join("runtime-calls");
-    // Removal succeeds, the image is local and a container reads as gone, so a relaunch stops
-    // at creating the new container.
-    for binary in ["docker", "podman", "container"] {
-        let script = bin.path().join(binary);
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 if [ \"$1\" = rm ]; then exit 0; fi\n\
-                 case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
-                 echo 'permission denied' >&2\nexit 1\n",
-                calls.display()
-            ),
-        )?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let _path = crate::session::test_support::path_prepended(bin.path());
+    let (_runtime, calls) =
+        crate::session::test_support::removable_container_runtime(bin.path(), "claude");
     let project = tempfile::tempdir()?;
 
     // (case, structured, sandboxed, read_only, busy, refusal); no refusal means recreated.
@@ -15205,7 +15188,6 @@ async fn cli_refused_parent_leaves_no_worktree_branch_or_session() {
 #[serial_test::serial]
 async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
 ) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|state| {
         state.has_acknowledged_agent_hooks = true;
@@ -15224,22 +15206,8 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
     std::fs::create_dir_all(&root)?;
     std::fs::write(root.join(".credentials.json"), "{}")?;
     let bin = tempfile::tempdir()?;
-    let calls = bin.path().join("runtime-calls");
-    for binary in ["docker", "podman", "container"] {
-        let script = bin.path().join(binary);
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 if [ \"$1\" = rm ]; then exit 0; fi\n\
-                 case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
-                 echo 'permission denied' >&2\nexit 1\n",
-                calls.display()
-            ),
-        )?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let _path = crate::session::test_support::path_prepended(bin.path());
+    let (_runtime, calls) =
+        crate::session::test_support::removable_container_runtime(bin.path(), "claude");
     let project = tempfile::tempdir()?;
     let message = crate::session::test_support::login_required("claude").to_string();
 
@@ -15360,6 +15328,210 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
                     assert!(removed, "{case}: no removal:\n{log}");
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// A launch the settings rule out tells every client so, with a code and what became of the
+/// session.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_launch_the_settings_refuse_names_the_cause() -> anyhow::Result<()> {
+    use tower::ServiceExt as _;
+
+    let home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|app| app.has_acknowledged_agent_hooks = true)?;
+    let bin = tempfile::tempdir()?;
+    let (_runtime, calls) =
+        crate::session::test_support::removable_container_runtime(bin.path(), "claude");
+    let project = tempfile::tempdir()?;
+    // The message names the real folder; macOS reaches `/tmp` through a link.
+    std::fs::create_dir(home.path().join("shared"))?;
+    let shared = home.path().join("shared").canonicalize()?;
+    let shared = shared.display().to_string();
+    std::fs::create_dir(project.path().join(".agent-of-empires"))?;
+    let config = project.path().join(".agent-of-empires/config.toml");
+    let file = format!(
+        "AoE could not read the project settings in `{}`. Fix that file, then",
+        config.display()
+    );
+    let root = format!(
+        "Claude Code cannot use the folder `{shared}` in this session, because the session keeps \
+         Antigravity CLI's files there. Give Claude Code its own folder in \
+         `session.agent_config_dir`, then"
+    );
+    let cost = " Changing that setting moves every sandbox session that uses it, and each leaves \
+                its earlier conversation behind. AoE keeps the old files. To avoid this, leave \
+                the setting as it is and start a new session for Claude Code.";
+    let login = "is too large for AoE to read, and there is no usable shared login. \
+                 Delete that file, then";
+    let unchanged = "The session was not restarted, and nothing changed. ";
+    let not_started = "The session was not started. ";
+    for (structured, action, cause, outcome, reason, next) in [
+        (true, "restart", "file", unchanged, &*file, "restart"),
+        (true, "restart", "root", unchanged, &*root, "restart"),
+        (true, "restart", "login", unchanged, login, "restart"),
+        (true, "spawn", "root", not_started, &*root, "start"),
+        (false, "restart", "file", unchanged, &*file, "restart"),
+        (false, "restart", "root", unchanged, &*root, "restart"),
+        (false, "switch", "file", unchanged, &*file, "switch"),
+        (false, "restart", "hook login", unchanged, login, "restart"),
+        (false, "restart all", "file", "", "", ""),
+        (false, "start", "file", not_started, &*file, "start"),
+        (false, "ensure", "root", not_started, &*root, "start"),
+    ] {
+        let case = format!("structured={structured} {action} {cause}");
+        let mut row = Instance::new("refused", project.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.tool = "claude".into();
+        row.status = if structured && action == "restart" {
+            Status::Running
+        } else {
+            Status::Stopped
+        };
+        row.sandbox_store_generation = 2;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "ubuntu:latest", "container_name": "refused",
+        }))?);
+        if structured {
+            row.runtime = crate::session::View::Structured;
+            row.agent_name = Some("claude".into());
+            row.acp_session_id = Some("retained-native-conversation".into());
+        }
+        std::fs::write(&config, if cause == "file" { "[session" } else { "" })?;
+        crate::session::config::update_config(|config| {
+            config.session.agent_config_dir.clear();
+            let hook = (cause == "hook login").then(|| "echo FOO=bar".to_owned());
+            config.host_hooks.before_start = hook.into_iter().collect();
+            for tool in ["claude", "antigravity"].iter().filter(|_| cause == "root") {
+                let dirs = &mut config.session.agent_config_dir;
+                dirs.insert(tool.to_string(), shared.clone());
+            }
+        })?;
+        if cause == "root" {
+            let prior = &mut row.prior_tool_session_ids;
+            prior.insert("antigravity".into(), Default::default());
+        }
+        if cause.ends_with("login") {
+            let store = home.path().join(".claude/sandbox-v2").join(&row.id);
+            std::fs::create_dir_all(&store)?;
+            std::fs::write(store.join(".credentials.json"), "x".repeat((1 << 20) + 1))?;
+        }
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state_with_policy(
+            vec![row.clone()],
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let worker_commands = if structured && action == "restart" {
+            Some(
+                state
+                    .acp_supervisor
+                    .test_insert_worker_cmd_recording(&row.id)
+                    .await,
+            )
+        } else {
+            None
+        };
+        let snapshot = state.runtime.snapshot(&state).await?;
+        let mut headers = HeaderMap::new();
+        let epoch = snapshot.value.cursor.epoch.parse()?;
+        headers.insert(crate::daemon::RUNTIME_EPOCH_HEADER, epoch);
+
+        let profile = Some("default".to_owned());
+        let (app, id) = (State(state.clone()), Path(row.id.clone()));
+        let body = match (action, structured) {
+            ("restart", true) => serde_json::json!({"discard_sandbox_container": true}),
+            ("restart all", _) => serde_json::json!({"profile": profile, "parallel": 1}),
+            ("restart" | "start", false) => {
+                serde_json::json!({"expected_terminal_profile": profile})
+            }
+            _ => serde_json::json!({}),
+        };
+        let response = match action {
+            "restart" => {
+                let mut request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{}/restart", row.id))
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ));
+                request.headers_mut().unwrap().extend(headers);
+                crate::server::test_support::build_router_for_test(state.clone())
+                    .oneshot(request.body(axum::body::Body::from(body.to_string()))?)
+                    .await?
+            }
+            "switch" => {
+                let body = serde_json::from_value(serde_json::json!({"tool": "codex"}))?;
+                restart_session(app, id, headers, Ok(Some(Json(body)))).await
+            }
+            "restart all" => {
+                let body = serde_json::from_value(body)?;
+                restart_all::restart_all_sessions(app, None, headers, Ok(Json(body))).await
+            }
+            "start" => {
+                let body = serde_json::from_value(body)?;
+                start_session(app, id, headers, None, Ok(Some(Json(body))))
+                    .await
+                    .into_response()
+            }
+            "ensure" => ensure_session(app, id, Ok(None)).await.into_response(),
+            _ => {
+                let body = serde_json::from_value(body)?;
+                crate::server::api::spawn_acp(app, id, Ok(Json(body)))
+                    .await
+                    .into_response()
+            }
+        };
+
+        let code = response.headers().get(crate::daemon::ERROR_CODE_HEADER);
+        let code = code.map(|code| code.to_str().unwrap().to_owned());
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let refused = "launch_settings_refused";
+        if action == "restart all" {
+            let outcome = &body["targets"][0]["outcome"];
+            assert!(outcome.to_string().contains(refused), "{case}: {body}");
+            continue;
+        }
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+        assert_eq!(code.as_deref(), Some(refused), "{case}");
+        assert_eq!(body["error"], refused, "{case}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.starts_with(outcome), "{case}: {message}");
+        let cost = if cause == "root" { cost } else { "" };
+        let next = match next {
+            "switch" => "switch again".to_owned(),
+            next => format!("{next} the session"),
+        };
+        let end = format!("{reason} {next}.{cost}");
+        assert!(message.ends_with(&end), "{case}: {message}");
+        if let Some(commands) = worker_commands {
+            assert!(state.acp_supervisor.is_running(&row.id).await, "{case}");
+            assert!(commands.lock().unwrap().is_empty(), "{case}");
+            let stored = crate::server::test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(stored[0].status, Status::Running, "{case}");
+            assert_eq!(
+                stored[0].lifecycle_generation, row.lifecycle_generation,
+                "{case}"
+            );
+            assert_eq!(stored[0].acp_establishment, row.acp_establishment, "{case}");
+        }
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(!log.contains("rm "), "{case}: {log}");
+        if matches!(action, "start" | "ensure") {
+            let rows = state.instances.read().await;
+            assert_eq!(rows[0].status, Status::Error, "{case}");
+            assert_eq!(rows[0].last_error.as_deref(), Some(message), "{case}");
         }
     }
     Ok(())
@@ -17748,6 +17920,19 @@ async fn check_sleeping_pooled_session_wakes_on_free_account() {
         })
         .await;
     }
+}
+
+/// A preferred account whose settings refuse the launch does not keep the session from
+/// starting on its own; another lifecycle operation does.
+#[test]
+fn a_refused_preferred_account_falls_back_to_the_current_one() {
+    use crate::daemon::ApiErrorCode;
+    let code = ApiErrorCode::LaunchSettingsRefused;
+    let refused = crate::server::api::api_error_with_code_header(code, "refused");
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(!lifecycle::preferred_move_settled(&refused));
+    let moved_on = StatusCode::CONFLICT.into_response();
+    assert!(lifecycle::preferred_move_settled(&moved_on));
 }
 
 /// A plain restart's move to the first free account, refused by that account for a rate limit,

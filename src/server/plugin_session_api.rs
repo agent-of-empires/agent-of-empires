@@ -1876,7 +1876,12 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
                 Some(login) if kind == crate::session::SandboxLoginRequired::CODE => {
                     format!("{login}; terminal sessions have no queue, retry after the login")
                 }
-                Some(message) if launch_indeterminate => message.to_owned(),
+                Some(message)
+                    if launch_indeterminate
+                        || kind == crate::daemon::ApiErrorCode::LaunchSettingsRefused.as_str() =>
+                {
+                    message.to_owned()
+                }
                 _ => "Terminal preparation failed".to_string(),
             };
             let mut error = DispatchError::with_kind(code, kind, message);

@@ -371,6 +371,18 @@ pub(crate) fn api_error_with_code_header(
     response
 }
 
+/// The refusal of a launch its settings rule out. A restart that may have stopped the agent
+/// first is a failed start, so no Client reads it as "nothing changed".
+pub(crate) fn launch_settings_refused_response(
+    refused: &crate::session::LaunchSettingsRefused,
+) -> axum::response::Response {
+    let code = match refused.outcome {
+        crate::session::RefusedLaunch::NotRestarted => crate::daemon::ApiErrorCode::StartFailed,
+        _ => crate::daemon::ApiErrorCode::LaunchSettingsRefused,
+    };
+    api_error_with_code_header(code, refused.to_string())
+}
+
 /// The code header with a plain-text body, for an endpoint whose existing
 /// clients show the body as it is.
 pub(crate) fn text_error_with_code_header(

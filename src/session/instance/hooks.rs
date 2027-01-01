@@ -413,6 +413,8 @@ impl Instance {
         launch_generation: Option<u64>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<()> {
+        // A come-up outside this launch must not hand it a plan.
+        self.planned_launch = None;
         if self.tool == "omp" && !self.has_command_override() {
             reject_omp_secret_args(&crate::session::config::quote_model_value_in_args(
                 &self.extra_args,
@@ -514,8 +516,12 @@ impl Instance {
     }
 
     /// A workspace directory holds no repo config, so a workspace reads it from the
-    /// launch repo's checkout, which stays first as projects are added.
+    /// launch repo's checkout, which stays first as projects are added. Every check before
+    /// a launch reads it here too, so none refuses for settings the launch does not read.
     pub fn repo_config_path(&self) -> &Path {
+        if let Some(path) = &self.moves_to {
+            return path;
+        }
         let launch_repo = self.workspace_info.as_ref().and_then(|w| w.repos.first());
         Path::new(launch_repo.map_or(&self.project_path, |repo| &repo.worktree_path))
     }
@@ -1947,6 +1953,7 @@ mod tests {
         let root = temp.path().join(".claude").join("sandbox-v2");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".credentials.json"), "{}").unwrap();
+        let project = tempfile::tempdir().unwrap();
         let counter = temp.path().join("hook-runs");
         if let Some(tail) = hook_tail {
             let hook = format!(
@@ -1963,7 +1970,7 @@ mod tests {
             crate::session::test_support::remove_fixture_file_if_present(&counter);
             let profile = format!("sandbox-login-gate-{label}");
             let storage = crate::session::storage::Storage::new_unwatched(&profile).unwrap();
-            let mut instance = Instance::new(label, temp.path().to_str().unwrap());
+            let mut instance = Instance::new(label, project.path().to_str().unwrap());
             instance.source_profile = profile.clone();
             instance.sandbox_info = Some(SandboxInfo {
                 provider: None,
@@ -1987,7 +1994,7 @@ mod tests {
             let session = instance.tmux_session().unwrap();
             if label != "start" {
                 session
-                    .create(temp.path().to_str().unwrap(), Some("sleep 30"), &profile)
+                    .create(project.path().to_str().unwrap(), Some("sleep 30"), &profile)
                     .unwrap();
             }
 
@@ -2015,10 +2022,12 @@ mod tests {
                 label != "start",
                 "{label}: a refused restart keeps the old pane, a refused start makes none"
             );
-            assert_eq!(
-                std::fs::read_to_string(&calls).unwrap_or_default(),
-                "",
-                "{label}: the gate runs before any runtime call"
+            let probes = std::fs::read_to_string(&calls).unwrap_or_default();
+            assert!(
+                probes
+                    .lines()
+                    .all(|call| call.starts_with("container inspect -f {{.State.Running}} ")),
+                "{label}: runtime mutated before login: {probes}"
             );
             if hook_tail.is_some() {
                 let runs = std::fs::read_to_string(&counter)

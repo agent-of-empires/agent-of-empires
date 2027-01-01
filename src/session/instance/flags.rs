@@ -2,6 +2,7 @@
 //! and the idle bookkeeping they read.
 
 use super::*;
+use crate::containers::error::DockerError;
 
 /// Mutually-exclusive lifecycle bucket a session belongs to, computed by
 /// `Instance::effective_bucket()`. Precedence is `Trashed > Archived >
@@ -131,6 +132,184 @@ pub struct SandboxLoginUnsupported;
 impl SandboxLoginUnsupported {
     /// Stable machine-readable code for API error bodies.
     pub const CODE: &'static str = "sandbox_login_unsupported";
+}
+
+/// What became of the Session whose launch its settings refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusedLaunch {
+    NotStarted,
+    /// Refused before the restart touched anything.
+    NothingChanged,
+    /// The same for a restart onto another agent, which a plain restart would not retry.
+    NothingSwitched,
+    /// Refused after the restart may have stopped the agent.
+    NotRestarted,
+}
+
+/// A launch its settings rule out, in words for the user. The raw cause stays below it in the
+/// error chain and is logged where the refusal is made.
+#[derive(Debug, Clone)]
+pub struct LaunchSettingsRefused {
+    pub outcome: RefusedLaunch,
+    problem: String,
+    fix: String,
+    /// What the fix costs.
+    cost: Option<String>,
+}
+
+impl LaunchSettingsRefused {
+    /// `None` when the cause of `error` is not a setting AoE can name.
+    fn known(error: &anyhow::Error) -> Option<Self> {
+        use crate::session::config::repo_config::RepoConfigUnusable;
+        let (problem, fix, cost) = match error.downcast_ref::<RepoConfigUnusable>() {
+            Some(config) => (
+                format!(
+                    "AoE could not read the project settings in `{}`.",
+                    config.path.display()
+                ),
+                "Fix that file".to_owned(),
+                None,
+            ),
+            None => crate::session::config::container_config::refused_seeds(error)?,
+        };
+        Some(Self {
+            outcome: RefusedLaunch::NotStarted,
+            problem,
+            fix,
+            cost,
+        })
+    }
+
+    /// Give `error` its typed refusal when a setting AoE can name caused it.
+    pub(super) fn name(session: &str, error: anyhow::Error) -> anyhow::Error {
+        if error.is::<Self>() {
+            return error;
+        }
+        match Self::known(&error) {
+            Some(refusal) => refusal.over(session, error),
+            None => error,
+        }
+    }
+
+    /// Give a settings-only failure its typed refusal, even when its cause is not recognized.
+    pub fn of_check(session: &str, error: anyhow::Error) -> anyhow::Error {
+        let error = Self::name(session, error);
+        if error.is::<Self>()
+            || error.is::<crate::session::NativeStoreUnavailable>()
+            || error.is::<crate::session::LifecycleReservationError>()
+            || error.is::<crate::migrations::SandboxMigrationError>()
+        {
+            return error;
+        }
+        let runtime = || crate::containers::get_container_runtime().display_name();
+        let (problem, fix) = if let Some(SandboxConfigUnreadable { path, .. }) =
+            error.downcast_ref()
+        {
+            (
+                format!("AoE could not open `{}`.", path.display()),
+                "Fix its permissions",
+            )
+        } else if let Some(WorkspaceMountedElsewhere { project, mounted }) = error.downcast_ref() {
+            (
+                format!(
+                    "The sandbox mounts `{}` in place of the project `{}`.",
+                    mounted.display(),
+                    project.display()
+                ),
+                "Correct `extra_volumes`",
+            )
+        } else {
+            match error.downcast_ref::<DockerError>() {
+                Some(DockerError::NotInstalled) => {
+                    (format!("AoE could not find {}.", runtime()), "Install it")
+                }
+                Some(DockerError::DaemonNotRunning) => {
+                    (format!("{} is not running.", runtime()), "Start it")
+                }
+                Some(DockerError::PermissionDenied) => (
+                    format!("AoE is not allowed to use {}.", runtime()),
+                    "Give it access",
+                ),
+                _ => (
+                    "AoE could not use its settings.".to_owned(),
+                    "Check the AoE log for the cause",
+                ),
+            }
+        };
+        let refusal = Self {
+            outcome: RefusedLaunch::NotStarted,
+            problem,
+            fix: fix.to_owned(),
+            cost: None,
+        };
+        refusal.over(session, error)
+    }
+
+    fn over(self, session: &str, error: anyhow::Error) -> anyhow::Error {
+        // A parse error quotes the file, which can hold secrets.
+        let cause: Vec<_> = error
+            .chain()
+            .take_while(|cause| !cause.is::<toml::de::Error>())
+            .map(ToString::to_string)
+            .collect();
+        tracing::warn!(target: "session.lifecycle", %session, cause = %cause.join(": "),
+            "launch refused by its settings");
+        error.context(self)
+    }
+
+    /// Say what a restart became, when `error` is this refusal.
+    pub fn of_restart(mut error: anyhow::Error, outcome: RefusedLaunch) -> anyhow::Error {
+        if let Some(refusal) = error.downcast_mut::<Self>() {
+            refusal.outcome = outcome;
+        }
+        error
+    }
+
+    /// The refusal for another action than a launch: `outcome` is a sentence, `next` what to do
+    /// once the settings are fixed.
+    pub fn explain(&self, outcome: &str, next: &str) -> String {
+        let cost = self.cost.iter().map(|cost| format!(" {cost}"));
+        let cost = cost.collect::<String>();
+        format!(
+            "{outcome} {} {}, then {next}.{cost}",
+            self.problem, self.fix
+        )
+    }
+}
+
+impl std::fmt::Display for LaunchSettingsRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (outcome, next) = match self.outcome {
+            RefusedLaunch::NotStarted => ("The session was not started.", "start the session"),
+            RefusedLaunch::NothingChanged => (
+                "The session was not restarted, and nothing changed.",
+                "restart the session",
+            ),
+            RefusedLaunch::NothingSwitched => (
+                "The session was not restarted, and nothing changed.",
+                "switch again",
+            ),
+            RefusedLaunch::NotRestarted => {
+                ("The session was not restarted.", "restart the session")
+            }
+        };
+        f.write_str(&self.explain(outcome, next))
+    }
+}
+
+impl std::error::Error for LaunchSettingsRefused {}
+
+/// ACP opens the project directory, and the sandbox would mount another one there.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the workspace {} is mounted from {} instead (check `extra_volumes`); correct it first, \
+     since recreating the container with the same mount fails the same way",
+    .project.display(),
+    .mounted.display()
+)]
+pub struct WorkspaceMountedElsewhere {
+    pub project: std::path::PathBuf,
+    pub mounted: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

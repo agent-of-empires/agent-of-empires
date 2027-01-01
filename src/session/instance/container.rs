@@ -27,9 +27,11 @@
 //!   consuming it, and forwards that fresh resolution rather than an older row cache.
 //! - A come-up that has to mint again gates again, with the admission's agent and request
 //!   environment kept on the row ([`LaunchAdmission`]), before any destructive step.
-//! - A restart resolves the hook first, before the title and lifecycle locks and before it
-//!   stops or discards anything, wanting [`RESTART_RESOLUTION_MARGIN`] of life left. Under the
-//!   locks it re-checks strictly and runs no hook.
+//! - A relaunch that stops a running agent is decided before the stop
+//!   ([`Instance::preflight_relaunch`]), which refuses only what the launch would certainly
+//!   refuse and runs no hook. When its answer waits for the hook, a caller that can release
+//!   its locks runs it ([`Instance::resolve_due_before_start`]) and asks again; any other
+//!   leaves the answer to the launch. Both want [`RESTART_RESOLUTION_MARGIN`] of life left.
 //! - The secret lives in memory only. Deleting, trashing or archiving the session, or
 //!   removing the hook, scrubs the slot ([`forget_before_start_resolution`]), and a
 //!   resolver that finds the tombstone drops its result. Copies the launch makes are dropped
@@ -37,6 +39,7 @@
 //! - Hook errors are [`BeforeStartHookError`]: fixed words, never the command or output.
 
 use super::*;
+use crate::containers::error::DockerError;
 use crate::session::sandbox_login::LaunchAuth;
 use crate::session::{SessionStore, Storage};
 
@@ -83,6 +86,21 @@ fn identity_publisher_mount_matches(
     config: &crate::containers::ContainerConfig,
 ) -> Result<bool> {
     Ok(container.mount_fingerprint_matches(config)? == Some(true))
+}
+
+/// The strict relaunch check must not create even a credential lock file.
+enum SharedCredentialRead {
+    Inspect,
+    CreateLock,
+}
+
+impl SharedCredentialRead {
+    fn read(self, path: &Path) -> Result<Option<String>> {
+        match self {
+            Self::Inspect => container_config::inspect_shared_credential(path),
+            Self::CreateLock => container_config::read_shared_credential(path),
+        }
+    }
 }
 
 /// How long a resolved `host_hooks.before_start` environment stays good for the next
@@ -398,16 +416,18 @@ impl Instance {
         &self,
         store: &dyn SessionStore,
         container: &DockerContainer,
+        planned: &container_config::LaunchDeclaration,
     ) -> Result<bool> {
         if container.is_running()? {
             return Ok(false);
         }
         store
-            .migrate_sandbox_store(&self.id, container.runtime())
+            .migrate_sandbox_store(&self.id, container.runtime(), Some(planned))
             .map_err(|error| {
                 if error.is::<crate::session::NativeStoreUnavailable>()
                     || error.is::<LifecycleReservationError>()
                     || error.is::<crate::migrations::SandboxMigrationError>()
+                    || error.is::<container_config::SharedConfigDir>()
                 {
                     error
                 } else {
@@ -457,8 +477,8 @@ impl Instance {
         &mut self,
         container: &containers::DockerContainer,
         config: &crate::containers::ContainerConfig,
-        command: &str,
         session_config: &crate::session::config::SessionConfig,
+        declaration: &container_config::LaunchDeclaration,
     ) -> Result<()> {
         self.identity_publisher_launched = self.identity_publisher_launched_from(
             config.identity_publisher_installed,
@@ -475,8 +495,7 @@ impl Instance {
         }
         self.reconcile_container_workdir(container);
         container_config::ensure_folder_trust_config_for_active_agent(
-            &self.tool,
-            Some(command),
+            container_config::ContainerAgentSelection::for_launch(declaration),
             session_config,
             &self.id,
             &self.container_workdir(),
@@ -513,6 +532,27 @@ impl Instance {
     }
 
     fn ensure_container_guarded(
+        &mut self,
+        store: &dyn SessionStore,
+        cancel: &tokio_util::sync::CancellationToken,
+        launch_generation: Option<u64>,
+        run_hook: impl BeforeStartHook,
+        acp_workspace_guard: bool,
+    ) -> Result<(containers::DockerContainer, bool)> {
+        let outer = self.launch_plan.clone();
+        let result = self.ensure_planned_container(
+            store,
+            cancel,
+            launch_generation,
+            run_hook,
+            acp_workspace_guard,
+        );
+        self.launch_plan = outer;
+        self.replace_sandbox_container = false;
+        result.map_err(|error| super::LaunchSettingsRefused::name(&self.id, error))
+    }
+
+    fn ensure_planned_container(
         &mut self,
         store: &dyn SessionStore,
         cancel: &tokio_util::sync::CancellationToken,
@@ -555,16 +595,86 @@ impl Instance {
             self.ensure_before_start_env(true, &launch_config, &mut run_hook)?;
             self.before_start_minted_for_launch = true;
         }
+        // Pulls only a missing image, aborting when the start is cancelled. A create
+        // that asks for the latest image force-pulls earlier, before its hooks.
+        let ensure_image = || -> Result<String> {
+            checkpoint()?;
+            let runtime =
+                containers::ContainerRuntime::from(global_config.sandbox.container_runtime);
+            let automatic = launch_config.sandbox().picks_automatic_image(&image);
+            let used = runtime.ensure_image(&image, automatic, cancel)?;
+            checkpoint()?;
+            Ok(used)
+        };
+        // Decide what moves on the disk row. A failed reload still permits reuse.
+        let present = container.exists()?;
+        let reloaded = if present {
+            self.try_reconcile_from_store(store)
+        } else {
+            Ok(true)
+        };
+        // One registry snapshot for the whole come-up: the store move below
+        // seeds a first copy from it, and the launch runs the plan it gives.
+        let plan = super::LaunchPlan::for_instance(self)?;
+        let _pin = crate::plugin::pin_registry(plan.registry.clone());
+        let mut ready_image = None;
+        // Whether this launch passed the checks below, and nothing is left to keep
+        // by refusing again.
+        let mut admitted = false;
         // Migration takes the transition lock exclusively, before the shared guard below.
         if self.sandbox_store_move_pending() {
-            // The move may reap a stopped container, so refuse a conflicting mount first.
-            if acp_workspace_guard && container.exists()? && !container.is_running()? {
-                self.ensure_planned_mount_is_project(&launch_config)?;
+            let running = present && container.is_running()?;
+            let wrong_tool = present && self.must_replace(&container)?;
+            let mut moves = !running || wrong_tool;
+            let replaces = present || self.retires_sandbox_store()?;
+            if replaces && moves {
+                reloaded.context("cannot confirm the session before moving its sandbox store")?;
+                if self.terminal_destination_preflight && running {
+                    return Err(DestinationContainerDeferred.into());
+                }
+                if acp_workspace_guard {
+                    self.ensure_planned_mount_is_project(&launch_config)?;
+                }
+                self.check_config_dirs(&plan.declaration, profile_config)?;
+                // A switch to a tool without a store yet has nothing to move, so its
+                // container stays until the replacement is ready.
+                moves = !wrong_tool || self.store_must_move(&plan.declaration)?;
             }
-            if self.move_sandbox_store_in(store, &container)? {
+            if replaces && moves {
+                // The move removes the container and retires the store: whatever can
+                // refuse without the moved store does so first.
+                self.ensure_before_start_env(true, &launch_config, &mut run_hook)?;
+                self.before_start_minted_for_launch =
+                    !profile_config.host_hooks.before_start.is_empty();
+                self.ensure_planned_agent(&plan)?;
+                self.check_container_config(&launch_config, &plan.declaration)?;
+                admitted = true;
+                ready_image = Some(ensure_image()?);
+                crate::migrations::ensure_sandbox_store_can_move(
+                    &self.id,
+                    store,
+                    container.runtime(),
+                    plan.declaration.tool(),
+                    None,
+                )?;
+                // Also refuses a superseded launch.
+                let _launch_locks = launch_generation
+                    .map(|generation| {
+                        self.reacquire_launch_locks_after_hooks(store, generation, Ok(()))
+                    })
+                    .transpose()?;
+                self.ensure_planned_agent(&plan)?;
+                checkpoint()?;
+                // Only stopped: the move removes it once nothing defers the move.
+                if container.is_running()? && self.must_replace(&container)? {
+                    container.stop()?;
+                }
+            }
+            if moves && self.move_sandbox_store_in(store, &container, &plan.declaration)? {
                 self.reconcile_from_store(store)?;
             }
         }
+        let mut plan = plan;
         let mut launch_locks = launch_generation
             .map(|generation| self.reacquire_launch_locks_after_hooks(store, generation, Ok(())))
             .transpose()?;
@@ -574,16 +684,20 @@ impl Instance {
         // Decide on the disk row and a resolved profile: a stale in-memory copy
         // or a defaulted config would remove a valid container. A failed reload
         // still permits reuse, never removal.
+        let mut wrong_tool = false;
+        let mut reuse_reload_error = None;
         if container.exists()? {
+            admitted = false;
             let reloaded = self.try_reconcile_from_store(store);
-            if container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false) {
+            wrong_tool = self.must_replace(&container)?;
+            if wrong_tool {
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
                 )?;
                 tracing::info!(
                     target: "containers.runtime",
                     session = %self.id,
-                    "removing sandbox container built for another tool; it will be recreated"
+                    "sandbox container was built for another tool or launch; it will be recreated"
                 );
                 if self.terminal_destination_preflight && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
@@ -591,8 +705,6 @@ impl Instance {
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
-                checkpoint()?;
-                container.remove(true)?;
             } else if let Err(error) = reloaded {
                 tracing::warn!(
                     target: "session.store",
@@ -600,13 +712,40 @@ impl Instance {
                     error = %format_args!("{error:#}"),
                     "failed to reload disk state before reusing the sandbox container; using in-memory value"
                 );
+                reuse_reload_error = Some(error);
             }
         }
-        // After every reload above, which may have replaced the tool.
-        let command = self.get_tool_command().into_owned();
+        // A reload above may have replaced the tool; it is planned from the
+        // same snapshot. Every step below runs this one value; a later reload
+        // applies to the next launch.
+        if !plan.plans(self) {
+            plan = super::LaunchPlan::for_instance(self)?;
+            admitted = false;
+        }
+        self.planned_launch = Some(plan.clone());
+        self.launch_plan = Some(plan.clone());
+        let planned = plan;
+        let declaration = planned.declaration.clone();
+        let selection = container_config::ContainerAgentSelection::for_launch(&declaration);
+        let command = selection.command.unwrap_or_default();
+        let credential_stores = container_config::sandbox_content_roots(
+            selection.tool,
+            selection.command,
+            &profile_config.session,
+            &dirs::home_dir().context("cannot resolve the home directory for the sandbox store")?,
+            &self.id,
+        )?;
+        // Before admission, which may already add an agent's files to the store.
+        if !admitted {
+            self.check_config_dirs(&declaration, profile_config)?;
+        }
         // Fence native content around runtime effects, not reentrant hooks.
-        let mut content_admission =
-            Some(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(self)?);
+        let mut content_admission = Some(
+            crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance_with(
+                self,
+                Some(&declaration),
+            )?,
+        );
         // Every lock is given up around the hook and taken back once the slot is free, after
         // the caller's own locks (which `run_hook` restores first): launch locks, content
         // admission, transition lock.
@@ -646,10 +785,12 @@ impl Instance {
                 if *failed {
                     return Ok(());
                 }
+                instance.ensure_planned_agent(&planned)?;
                 checkpoint()?;
                 **admission = Some(
-                    crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(
+                    crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance_with(
                         instance,
+                        Some(&declaration),
                     )?,
                 );
                 **transition = instance.container_transition_lock()?;
@@ -657,7 +798,7 @@ impl Instance {
             },
         );
 
-        if container.is_running()? {
+        if !wrong_tool && container.is_running()? {
             if acp_workspace_guard {
                 self.ensure_container_mounts_project(&container)?;
             }
@@ -678,7 +819,7 @@ impl Instance {
                 return Ok((container, false));
             }
             // Still rotating the copy in its store.
-            if self.predates_shared_credential(&container, &command, &profile_config.session)? {
+            if self.predates_shared_credential(&container, command, &profile_config.session)? {
                 anyhow::bail!(
                     "running sandbox {} predates the shared credential file; stop it, then relaunch to rebuild it",
                     self.id
@@ -687,19 +828,24 @@ impl Instance {
             // Not a come-up: the credential file stays with the containers'
             // own rotation, and is only seeded when it holds none.
             let fold = container_config::CredentialFold::SeedOnly;
-            container_config::refresh_agent_configs_for_instance(
+            container_config::refresh_agent_configs_with(
                 profile_config,
                 &self.id,
-                &self.tool,
-                Some(command.as_str()),
+                selection,
                 fold,
                 (
                     global_config.skills.auto_propagate,
                     Path::new(&self.container_workdir()),
                 ),
             );
-            let config = self.build_container_config_with(&launch_config, fold)?;
-            self.finish_container_reuse(&container, &config, &command, &profile_config.session)?;
+            let config =
+                self.build_container_config_with(&launch_config, fold, Some(&declaration))?;
+            self.finish_container_reuse(
+                &container,
+                &config,
+                &profile_config.session,
+                &declaration,
+            )?;
             return Ok((container, false));
         }
 
@@ -710,82 +856,88 @@ impl Instance {
             );
         }
 
-        let mut recreate = false;
+        // The image of a container removed below, which goes only once no check of
+        // its replacement is left to refuse.
+        let mut replacement_image = None;
         if container.exists()? {
-            if container.sandbox_store_generation_matches()? == Some(false) {
-                if acp_workspace_guard {
-                    self.ensure_planned_mount_is_project(&launch_config)?;
-                }
-                checkpoint()?;
-                container.remove(false)?;
-            } else {
-                // Restart of a stopped container is a come-up: refresh so a
-                // short-lived token is re-minted.
-                self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
-                container_config::refresh_agent_configs_for_instance(
+            let obsolete =
+                wrong_tool || container.sandbox_store_generation_matches()? == Some(false);
+            // Restart of a stopped container is a come-up: refresh so a
+            // short-lived token is re-minted.
+            self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+            if !obsolete {
+                container_config::refresh_agent_configs_with(
                     profile_config,
                     &self.id,
-                    &self.tool,
-                    Some(command.as_str()),
+                    selection,
                     container_config::CredentialFold::Freshest,
                     (
                         global_config.skills.auto_propagate,
                         Path::new(&self.container_workdir()),
                     ),
                 );
-                let config = self.build_container_config(&launch_config)?;
-                // Built before its agent shared a credential file, so it
-                // mounts only the store, whose copy the come-up no longer
-                // refreshes.
-                recreate = container.shared_credential_mounts_match(&config)? == Some(false);
-                if recreate {
-                    if acp_workspace_guard {
-                        self.ensure_config_mounts_project(&config)?;
-                    }
-                    checkpoint()?;
-                    container.remove(false)?;
-                } else {
-                    if acp_workspace_guard {
-                        self.ensure_container_mounts_project(&container)?;
-                    }
-                    container_config::place_shadowed_credential_mountpoints(&config);
-                    checkpoint()?;
-                    // Revoke before the start: its mounts are the old ones, and a
-                    // failed revocation must stop the reuse before anything runs.
-                    // The workdir comes from `docker inspect`, which needs no running
-                    // container.
-                    self.reconcile_container_workdir(&container);
-                    container_config::ensure_folder_trust_config_for_active_agent(
-                        &self.tool,
-                        Some(command.as_str()),
-                        &profile_config.session,
-                        &self.id,
-                        &self.container_workdir(),
-                        self.is_yolo_mode(),
-                    )?;
-                    container.start()?;
-                    self.finish_container_reuse(
-                        &container,
-                        &config,
-                        &command,
-                        &profile_config.session,
-                    )?;
-                    return Ok((container, false));
+            }
+            let config = self.build_container_config_with(
+                &launch_config,
+                container_config::CredentialFold::Freshest,
+                Some(&declaration),
+            )?;
+            // Built before its agent shared a credential file, so it
+            // mounts only the store, whose copy the come-up no longer
+            // refreshes.
+            if obsolete || container.shared_credential_mounts_match(&config)? == Some(false) {
+                if let Some(error) = reuse_reload_error {
+                    return Err(error.context(
+                        "cannot confirm the session before removing its sandbox container",
+                    ));
                 }
+                if acp_workspace_guard {
+                    self.ensure_config_mounts_project(&config)?;
+                }
+                replacement_image = Some(ready_image.take().map_or_else(ensure_image, Ok)?);
+                admitted = true;
+                self.copy_pending_fork(replacement_image.as_deref().unwrap_or(&image))?;
+                // Read again: the hook ran unlocked, and only a container this
+                // launch must replace may be running here.
+                let force = wrong_tool && self.must_replace(&container)?;
+                checkpoint()?;
+                container.remove(force)?;
+            } else {
+                if acp_workspace_guard {
+                    self.ensure_container_mounts_project(&container)?;
+                }
+                container_config::place_shadowed_credential_mountpoints(
+                    &config,
+                    &credential_stores,
+                );
+                checkpoint()?;
+                // Revoke before the start: its mounts are the old ones, and a
+                // failed revocation must stop the reuse before anything runs.
+                // The workdir comes from `docker inspect`, which needs no running
+                // container.
+                self.reconcile_container_workdir(&container);
+                container_config::ensure_folder_trust_config_for_active_agent(
+                    selection,
+                    &profile_config.session,
+                    &self.id,
+                    &self.container_workdir(),
+                    self.is_yolo_mode(),
+                )?;
+                container.start()?;
+                self.finish_container_reuse(
+                    &container,
+                    &config,
+                    &profile_config.session,
+                    &declaration,
+                )?;
+                return Ok((container, false));
             }
         }
 
-        // Pulls only a missing image, aborting when the start is cancelled. A create
-        // that asks for the latest image force-pulls earlier, before its hooks.
-        checkpoint()?;
-        let used_image =
-            containers::ContainerRuntime::from(global_config.sandbox.container_runtime)
-                .ensure_image(
-                    &image,
-                    launch_config.sandbox().picks_automatic_image(&image),
-                    cancel,
-                )?;
-        checkpoint()?;
+        let recreate = replacement_image.is_some();
+        let used_image = replacement_image
+            .or(ready_image)
+            .map_or_else(ensure_image, Ok)?;
         // The automatic image may have fallen back to its minor tag; record
         // what the container actually runs.
         let container = if used_image == image {
@@ -803,7 +955,7 @@ impl Instance {
 
         // Mint before building the container config so the docker-run env also
         // carries the values (leak-safe via the inherit path in run_create).
-        // A container just removed for its credential mount was minted above.
+        // A container just removed was minted for above.
         if !recreate {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
         }
@@ -814,12 +966,23 @@ impl Instance {
         }
         // No earlier container is left to mount a trust record this launch cannot clear.
         container_config::discard_staged_declared_trust(
-            &self.tool,
-            Some(command.as_str()),
+            selection,
             &profile_config.session,
             &self.id,
         );
-        let mut config = self.build_container_config(&launch_config)?;
+        // Built again for a replacement: its store can have changed since the check.
+        let mut config = self
+            .container_config_pass(
+                &launch_config,
+                container_config::CredentialFold::Freshest,
+                Some(&declaration),
+                if admitted {
+                    container_config::ConfigPass::Admitted
+                } else {
+                    container_config::ConfigPass::Build
+                },
+            )?
+            .context("the sandbox config was only checked")?;
         // The profile `spawn_prepared_launch` gives `scope_prefix_for`, so the
         // container lands in its session's slice.
         config.cgroup_parent =
@@ -838,7 +1001,7 @@ impl Instance {
         );
         checkpoint()?;
         container.remove_stranded_named_ignore_volumes(&self.id, &stranded);
-        container_config::place_shadowed_credential_mountpoints(&config);
+        container_config::place_shadowed_credential_mountpoints(&config, &credential_stores);
         checkpoint()?;
         // Held across create so the inode cannot be freed and reused meanwhile.
         let root_before = Self::open_workspace_root(&config);
@@ -994,7 +1157,14 @@ impl Instance {
         repo_session: Option<&crate::session::config::SessionConfig>,
     ) -> Result<(), SandboxLoginRequired> {
         let hook_env = self.trusted_before_start_env(config, std::time::Duration::ZERO);
-        match self.sandbox_login_gate_with(config, repo_session, None, &[], hook_env) {
+        match self.sandbox_login_gate_with(
+            config,
+            repo_session,
+            None,
+            &[],
+            hook_env,
+            SharedCredentialRead::CreateLock,
+        ) {
             Some((container_config::LoginGate::LoginRequired, target)) => {
                 Err(self.login_required(&target))
             }
@@ -1008,7 +1178,7 @@ impl Instance {
     pub(crate) fn test_launch_config(&self) -> crate::session::LaunchConfig {
         crate::session::storage::local_launch_configuration(
             &self.effective_profile(),
-            Path::new(&self.project_path),
+            self.repo_config_path(),
         )
     }
 
@@ -1041,7 +1211,8 @@ impl Instance {
 
     #[cfg(test)]
     pub(crate) fn test_launchable_strict(&self) -> anyhow::Result<()> {
-        self.ensure_sandbox_launchable_strict(&self.test_store())
+        let config = self.admission_config(&self.test_store())?;
+        self.ensure_sandbox_launchable_strict(&config)
     }
 
     #[cfg(test)]
@@ -1071,6 +1242,15 @@ impl Instance {
         }
     }
 
+    fn admission_config(
+        &self,
+        store: &dyn SessionStore,
+    ) -> anyhow::Result<crate::session::LaunchConfig> {
+        store
+            .launch_configuration(self.repo_config_path())
+            .map_err(|error| super::LaunchSettingsRefused::of_check(&self.id, error))
+    }
+
     /// The whole admission of a sandbox launch (see the module doc): the hold decision of
     /// `Self::ensure_sandbox_login_for` and the refusal of a login the runtime cannot
     /// perform ([`SandboxLoginUnsupported`]). The error downcasts to one of the two, or is a
@@ -1083,37 +1263,34 @@ impl Instance {
         request_env: &[(String, String)],
         run_hook: &mut impl BeforeStartHook,
     ) -> anyhow::Result<()> {
-        let config = store.launch_configuration(Path::new(&self.project_path))?;
+        let config = self.admission_config(store)?;
         self.launch_admission = Some(LaunchAdmission {
             agent: launch_agent.map(str::to_string),
             request_env: request_env.to_vec(),
         });
         let gate = self.resolve_before_start_if_refused(
-            Some(store),
             &config,
             launch_agent,
             request_env,
-            std::time::Duration::ZERO,
+            |this| this.try_reconcile_from_store(store),
             run_hook,
         )?;
         self.admission_result(gate)
     }
 
     /// The gate decision for this launch, resolving the `before_start` environment first when
-    /// the cheap decision refuses and a configured hook has no resolution with `margin` of
-    /// life left (see the module doc). The row is reconciled from `reconcile_from` first, so
-    /// the hook sees the row the launch will run (`None` when the row already is that row, as
-    /// a restart's with its settings applied), and the decision is taken on the environment
-    /// just resolved.
+    /// the cheap decision refuses and a configured hook has no fresh resolution (see the module
+    /// doc). The row is reconciled from `store` first, so the hook sees the row the launch will
+    /// run, and the decision is taken on the environment just resolved.
     fn resolve_before_start_if_refused(
         &mut self,
-        reconcile_from: Option<&dyn SessionStore>,
         config: &crate::session::LaunchConfig,
         launch_agent: Option<&str>,
         request_env: &[(String, String)],
-        margin: std::time::Duration,
+        reconcile: impl FnOnce(&mut Self) -> Result<bool>,
         run_hook: &mut impl BeforeStartHook,
     ) -> anyhow::Result<Option<(container_config::LoginGate, container_config::LoginTarget)>> {
+        let margin = std::time::Duration::ZERO;
         let refused = |gate: &Option<(container_config::LoginGate, _)>| {
             matches!(
                 gate,
@@ -1130,13 +1307,12 @@ impl Instance {
             launch_agent,
             request_env,
             self.trusted_before_start_env(config, margin),
+            SharedCredentialRead::CreateLock,
         );
         if refused(&gate) && self.before_start_hook_pending(config, margin) {
             // The hook's environment is built from the reconciled row, and the reconciled
             // row may decide differently before any hook is needed.
-            if let Some(Err(error)) =
-                reconcile_from.map(|store| self.try_reconcile_from_store(store))
-            {
+            if let Err(error) = reconcile(self) {
                 tracing::warn!(
                     target: "session.store",
                     session = %self.id,
@@ -1150,11 +1326,18 @@ impl Instance {
                 launch_agent,
                 request_env,
                 self.trusted_before_start_env(config, margin),
+                SharedCredentialRead::CreateLock,
             );
             if refused(&gate) && self.before_start_hook_pending(config, margin) {
                 let resolved = self.resolve_before_start_in_slot(config, margin, run_hook)?;
-                gate =
-                    self.sandbox_login_gate_with(config, None, launch_agent, request_env, resolved);
+                gate = self.sandbox_login_gate_with(
+                    config,
+                    None,
+                    launch_agent,
+                    request_env,
+                    resolved,
+                    SharedCredentialRead::CreateLock,
+                );
             }
         }
         Ok(gate)
@@ -1163,40 +1346,107 @@ impl Instance {
     /// The admission's decision on what the session holds right now, running no hook and
     /// deferring nothing: a launch the cheap decision refuses is refused, whether its hook
     /// was never resolved, its resolution expired, would expire within a restart's safety
-    /// margin, or a concurrent come-up consumed it. A restart re-checks with this under the
-    /// lifecycle locks, immediately before it stops or discards anything (hooks may call
-    /// `aoe` on the session, so none runs there).
-    pub fn ensure_sandbox_launchable_strict(&self, store: &dyn SessionStore) -> anyhow::Result<()> {
-        let config = store.launch_configuration(Path::new(&self.project_path))?;
+    /// margin, or a concurrent come-up consumed it. [`Self::preflight_relaunch`] tells those
+    /// apart.
+    fn ensure_sandbox_launchable_strict(
+        &self,
+        config: &crate::session::LaunchConfig,
+    ) -> anyhow::Result<()> {
         let gate = self.sandbox_login_gate_with(
-            &config,
+            config,
             None,
             None,
             &[],
-            self.trusted_before_start_env(&config, RESTART_RESOLUTION_MARGIN),
+            self.trusted_before_start_env(config, RESTART_RESOLUTION_MARGIN),
+            SharedCredentialRead::Inspect,
         );
         self.admission_result(gate)
     }
 
-    /// The restart's early resolution, before any lock is taken: like the admission, but a
-    /// resolution that would expire within the restart's safety margin counts as unresolved.
-    /// `reconcile` reloads the row from `store` first; a caller that has applied the restart's
-    /// settings to a row it reconciled itself passes `false`, so the reload cannot undo them.
-    pub fn resolve_before_start_for_restart(
+    /// Refuse what the launch after a stop would certainly refuse, while the agent it stops
+    /// still runs. `replaces` says its container goes too. `Ok(true)`: a `before_start` hook
+    /// decides the rest and has not run; none runs here, so locks may be held.
+    pub fn preflight_relaunch(&self, store: &dyn SessionStore, replaces: bool) -> Result<bool> {
+        if !self.is_sandboxed() {
+            return self.ensure_launch_resolves(store, false).map(|()| false);
+        }
+        let config = self.admission_config(store)?;
+        let replaces = replaces
+            || self.is_structured()
+                && self
+                    .sandbox_info
+                    .as_ref()
+                    .is_some_and(|sandbox| sandbox.provider != self.agent_provider);
+        let hook_due = self.before_start_hook_pending(&config, RESTART_RESOLUTION_MARGIN);
+        let login = self.ensure_sandbox_launchable_strict(&config);
+        let observed = self.container_must_come_up(&config);
+        let comes_up = replaces || matches!(observed, Ok(true));
+        self.ensure_launch_resolves(store, comes_up)?;
+        observed
+            .map_err(anyhow::Error::from)
+            .and_then(|_| self.check_workspace_mount(store, replaces))
+            .and_then(|()| match comes_up {
+                true => self.check_store_can_move(store, &config),
+                false => Ok(()),
+            })
+            .map_err(|error| super::LaunchSettingsRefused::of_check(&self.id, error))?;
+        // A later login cannot repair an incompatible runtime, mount or store.
+        match login {
+            Err(error) if !hook_due => Err(error),
+            Err(_) if self.moves_to.is_none() => Ok(true),
+            _ => Ok((comes_up || self.checks_reused_container_home()) && hook_due),
+        }
+    }
+
+    /// Refuse a workspace mount an ACP launch would refuse. Any other error is left to it.
+    fn check_workspace_mount(&self, store: &dyn SessionStore, replaces: bool) -> Result<()> {
+        // An attachment changes the mounts.
+        if !self.is_structured() || self.moves_to.is_some() {
+            return Ok(());
+        }
+        match self.ensure_workspace_mount_is_project(store, replaces) {
+            Err(error) if error.is::<super::WorkspaceMountedElsewhere>() => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the next launch creates or starts the container rather than attaching to it.
+    /// `Err` only for a runtime no launch can use; a probe that fails otherwise is left to the
+    /// launch.
+    fn container_must_come_up(
+        &self,
+        config: &crate::session::LaunchConfig,
+    ) -> Result<bool, DockerError> {
+        let Some(sandbox) = &self.sandbox_info else {
+            return Ok(false);
+        };
+        let container = DockerContainer::new(
+            &self.id,
+            &sandbox.image,
+            config.global.sandbox.container_runtime.into(),
+        );
+        match container.is_running() {
+            Ok(true) => Ok(self.must_replace(&container).unwrap_or(false)),
+            Ok(false) => Ok(true),
+            Err(
+                error @ (DockerError::NotInstalled
+                | DockerError::DaemonNotRunning
+                | DockerError::PermissionDenied),
+            ) => Err(error),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Run the hook [`Self::preflight_relaunch`] waits for, once per session: the launch that
+    /// follows consumes the result. `run_hook` gives up the locks its caller holds.
+    pub fn resolve_due_before_start(
         &mut self,
         store: &dyn SessionStore,
-        reconcile: bool,
-    ) -> anyhow::Result<()> {
-        let config = store.launch_configuration(Path::new(&self.project_path))?;
-        self.resolve_before_start_if_refused(
-            reconcile.then_some(store),
-            &config,
-            None,
-            &[],
-            RESTART_RESOLUTION_MARGIN,
-            &mut Self::mint_before_start_env,
-        )
-        .map(|_| ())
+        run_hook: &mut impl BeforeStartHook,
+    ) -> Result<()> {
+        let config = self.admission_config(store)?;
+        self.resolve_before_start_in_slot(&config, RESTART_RESOLUTION_MARGIN, run_hook)
+            .map(|_| ())
     }
 
     /// The refusal a gate decision stands for, as the admission reports it.
@@ -1275,6 +1525,10 @@ impl Instance {
         let commands = &config.profile.host_hooks.before_start;
         if self.sandbox_info.is_none() || commands.is_empty() {
             return false;
+        }
+        if self.moves_to.is_some() {
+            // It runs for the project as the attachment leaves it.
+            return true;
         }
         let fingerprint = self.hook_fingerprint(config);
         let slot = resolution_slot(&self.id);
@@ -1438,11 +1692,12 @@ impl Instance {
             launch_agent,
             request_env,
             self.trusted_before_start_env(&config, std::time::Duration::ZERO),
+            SharedCredentialRead::CreateLock,
         )
     }
 
-    /// [`Self::sandbox_login_gate`] on an explicit `before_start` environment: the one a
-    /// come-up has just minted, which is not resolved in any slot.
+    /// The gate with an explicit `before_start` environment and credential read mode.
+    /// A come-up can pass the environment it just minted, even without a slot resolution.
     fn sandbox_login_gate_with(
         &self,
         config: &crate::session::LaunchConfig,
@@ -1450,6 +1705,7 @@ impl Instance {
         launch_agent: Option<&str>,
         request_env: &[(String, String)],
         hook_env: Vec<(String, String)>,
+        credential_read: SharedCredentialRead,
     ) -> Option<(container_config::LoginGate, container_config::LoginTarget)> {
         if !self.is_sandboxed() {
             return None;
@@ -1487,11 +1743,12 @@ impl Instance {
                 request_env,
                 hook_env,
             ),
-            || {
-                container_config::read_shared_credential(&target.credential).unwrap_or_else(|e| {
-                tracing::warn!(target: "session.profile", session = %self.id, "Failed to read the shared credential: {e:#}");
-                None
-            })
+            || match credential_read.read(&target.credential) {
+                Ok(content) => content,
+                Err(error) => {
+                    tracing::warn!(target: "session.profile", session = %self.id, "Failed to read the shared credential: {error:#}");
+                    None
+                }
             },
         );
         Some((gate, target))
@@ -1536,7 +1793,7 @@ impl Instance {
                     resolved =
                         crate::session::config::repo_config::resolve_config_with_repo_or_warn(
                             profile,
-                            std::path::Path::new(&self.project_path),
+                            self.repo_config_path(),
                         )
                         .session;
                     &resolved
@@ -1636,7 +1893,7 @@ impl Instance {
         &self,
         config: &crate::session::LaunchConfig,
     ) -> Result<crate::containers::ContainerConfig> {
-        self.build_container_config_with(config, container_config::CredentialFold::Freshest)
+        self.build_container_config_with(config, container_config::CredentialFold::Freshest, None)
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -1651,13 +1908,36 @@ impl Instance {
     }
 
     /// [`Self::build_container_config`] with `fold` deciding what the build
-    /// may put in the credential file the agent's sandboxes share.
+    /// may put in the credential file the agent's sandboxes share, mounting
+    /// from the launch's `declaration` when it has resolved one.
     fn build_container_config_with(
         &self,
         config: &crate::session::LaunchConfig,
         fold: container_config::CredentialFold,
+        declaration: Option<&container_config::LaunchDeclaration>,
     ) -> Result<crate::containers::ContainerConfig> {
-        self.ensure_container_hook_mount_source();
+        self.container_config_pass(
+            config,
+            fold,
+            declaration,
+            container_config::ConfigPass::Build,
+        )?
+        .context("the sandbox config was only checked")
+    }
+
+    fn container_config_pass(
+        &self,
+        config: &crate::session::LaunchConfig,
+        fold: container_config::CredentialFold,
+        declaration: Option<&container_config::LaunchDeclaration>,
+        pass: container_config::ConfigPass<'_>,
+    ) -> Result<Option<crate::containers::ContainerConfig>> {
+        if !matches!(
+            pass,
+            container_config::ConfigPass::Check { .. } | container_config::ConfigPass::CheckMounts
+        ) {
+            self.ensure_container_hook_mount_source();
+        }
 
         let sandbox = self
             .sandbox_info
@@ -1674,21 +1954,46 @@ impl Instance {
             None
         };
 
+        // The route the login gate judged this launch on, with the hook environment the
+        // container is built with.
+        let admission = self.launch_admission.as_ref();
+        let auth = self.launch_auth(
+            config,
+            &self.effective_profile(),
+            None,
+            admission.and_then(|admission| admission.agent.as_deref()),
+            admission.map_or(&[], |admission| &admission.request_env),
+            sandbox.before_start_env.clone(),
+        );
+        let command;
+        let selection = match declaration {
+            Some(declaration) => container_config::ContainerAgentSelection::for_launch(declaration),
+            None => {
+                command = self.get_tool_command();
+                container_config::ContainerAgentSelection::new(&self.tool, Some(&command))
+            }
+        };
+        if pass != container_config::ConfigPass::Admitted {
+            crate::migrations::v033_isolate_sandbox_content::check_launched_agent(
+                self,
+                selection,
+                &config.profile,
+            )?;
+        }
         container_config::build_container_config(
             &self.project_path,
             sandbox,
-            container_config::ContainerAgentSelection::new(
-                &self.tool,
-                Some(&self.get_tool_command()),
-            )
-            .with_selected_agent(selected_agent.as_deref())
-            .with_credential_fold(fold),
+            selection
+                .with_selected_agent(selected_agent.as_deref())
+                .with_credential_fold(fold)
+                .with_launch_auth(&auth),
             container_config::SandboxYolo {
                 enabled: self.is_yolo_mode(),
             },
             &self.id,
             self.workspace_info.as_ref(),
             config,
+            pass,
         )
     }
 
@@ -1757,6 +2062,220 @@ impl Instance {
         Ok(Self::workspace_mount_source(&volumes, &working_dir))
     }
 
+    /// A reload must not split a launch's plan.
+    fn ensure_planned_agent(&self, plan: &super::LaunchPlan) -> Result<()> {
+        anyhow::ensure!(
+            plan.plans(self),
+            "session {} changed its agent during launch; relaunch it",
+            self.id
+        );
+        Ok(())
+    }
+
+    /// Whether admission waits for a store move, rather than filling the store
+    /// `declaration` launches with.
+    fn store_must_move(&self, declaration: &container_config::LaunchDeclaration) -> Result<bool> {
+        use crate::migrations::{v033_isolate_sandbox_content, SandboxMigrationError};
+        match v033_isolate_sandbox_content::admit_fresh_instance_with(self, Some(declaration)) {
+            Ok(_) => Ok(false),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<SandboxMigrationError>(),
+                    Some(SandboxMigrationError::Deferred)
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Copy the conversation this launch forks while a refusal still keeps the container it
+    /// replaces. `image` is one the runtime has. A launch that may drop the fork leaves the
+    /// copy to `prepare_acp_context`, which decides that.
+    fn copy_pending_fork(&self, image: &str) -> Result<()> {
+        use crate::session::conversation_carry::{copy_fork_conversation, ForkCopyRefusal};
+        let (Some(parent), Some(source)) = (&self.fork_pending, &self.fork_source_store) else {
+            return Ok(());
+        };
+        let resets = &self.sandbox_content_resets;
+        if !self.is_structured()
+            || self.launches_fresh
+            || resets.iter().any(|reset| reset.tool == self.tool)
+        {
+            return Ok(());
+        }
+        let mut child = self.clone();
+        if let Some(sandbox) = child.sandbox_info.as_mut() {
+            sandbox.image = image.to_owned();
+        }
+        copy_fork_conversation(source, &child, parent).map_err(|error| {
+            tracing::warn!(target: "session.store", session = %self.id,
+                error = %format_args!("{error:#}"), "could not copy the forked conversation");
+            match error.downcast::<ForkCopyRefusal>() {
+                Ok(refusal) => refusal.into(),
+                Err(error) => error,
+            }
+        })
+    }
+
+    /// Whether `container` cannot serve this launch even while it runs.
+    fn must_replace(&self, container: &DockerContainer) -> Result<bool> {
+        Ok(self.replace_sandbox_container
+            || container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false))
+    }
+
+    /// Have the next come-up replace a container built for another provider, whose
+    /// mounts and environment it carries. The stored provider changes only with the
+    /// container, so a refused launch leaves both.
+    pub fn replace_container_of_another_provider(&mut self) {
+        if let Some(sandbox) = self.sandbox_info.as_mut() {
+            if sandbox.provider != self.agent_provider {
+                sandbox.provider.clone_from(&self.agent_provider);
+                self.replace_sandbox_container = true;
+            }
+        }
+    }
+
+    /// Whether a pending move retires a store this session already has.
+    fn retires_sandbox_store(&self) -> Result<bool> {
+        Ok(
+            self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION
+                || crate::migrations::v033_isolate_sandbox_content::instance_roots(self)?
+                    .iter()
+                    .any(|root| root.path.exists()),
+        )
+    }
+
+    /// Refuse what this launch's settings would refuse later. `comes_up` says it creates or
+    /// starts its container. Check hook-dependent settings after the hook resolves.
+    /// Its error is a [`LaunchSettingsRefused`](super::LaunchSettingsRefused).
+    pub fn ensure_launch_resolves(&self, store: &dyn SessionStore, comes_up: bool) -> Result<()> {
+        self.check_launch_settings(store, comes_up)
+            .map_err(|error| super::LaunchSettingsRefused::of_check(&self.id, error))
+    }
+
+    // Modern running sandboxes rebuild the launch config on Structured attachment.
+    // Legacy stores return before the build, and Terminal reuse is not this guard's concern.
+    fn checks_reused_container_home(&self) -> bool {
+        self.is_structured()
+            && self.sandbox_store_generation >= container_config::CURRENT_SANDBOX_STORE_GENERATION
+    }
+
+    fn check_launch_settings(&self, store: &dyn SessionStore, comes_up: bool) -> Result<()> {
+        let (sandboxed, structured) = (self.is_sandboxed(), self.is_structured());
+        if structured && !sandboxed {
+            return Ok(());
+        }
+        let plan = super::LaunchPlan::for_instance(self)?;
+        // A Terminal launch reads the project config for these again.
+        if !structured && (sandboxed || crate::agents::get_agent(&self.tool).is_none()) {
+            crate::session::config::repo_config::resolve_config_with_repo(
+                &self.effective_profile(),
+                self.repo_config_path(),
+            )?;
+        }
+        if !sandboxed {
+            return Ok(());
+        }
+        let config = store.launch_configuration(self.repo_config_path())?;
+        let margin = RESTART_RESOLUTION_MARGIN;
+        if !comes_up {
+            self.check_config_dirs(&plan.declaration, &config.profile)?;
+            if let Some(sandbox) = self.sandbox_info.as_ref().filter(|_| {
+                self.checks_reused_container_home()
+                    && !self.before_start_hook_pending(&config, margin)
+            }) {
+                let mut sandbox = sandbox.clone();
+                sandbox.before_start_env = self.trusted_before_start_env(&config, margin);
+                // Do not run the come-up credential-copy check on a running container.
+                let environment =
+                    crate::session::environment::collect_environment(config.sandbox(), &sandbox);
+                container_config::validate_container_home(
+                    &environment,
+                    container_config::CONTAINER_HOME,
+                )?;
+            }
+            return Ok(());
+        }
+        if self.before_start_hook_pending(&config, margin) {
+            self.check_config_dirs(&plan.declaration, &config.profile)?;
+            return self
+                .container_config_pass(
+                    &config,
+                    container_config::CredentialFold::Freshest,
+                    Some(&plan.declaration),
+                    container_config::ConfigPass::CheckMounts,
+                )
+                .map(|_| ());
+        }
+        // The come-up's environment, which can supply another login route.
+        let mut launched = self.clone();
+        if let Some(sandbox) = launched.sandbox_info.as_mut() {
+            sandbox.before_start_env = self.trusted_before_start_env(&config, margin);
+        }
+        launched.check_container_config(&config, &plan.declaration)
+    }
+
+    /// Refuse a come-up whose store move would be deferred, planned from this row as the
+    /// launch will save it.
+    fn check_store_can_move(
+        &self,
+        store: &dyn SessionStore,
+        config: &crate::session::LaunchConfig,
+    ) -> Result<()> {
+        if !self.sandbox_store_move_pending() {
+            return Ok(());
+        }
+        crate::migrations::ensure_sandbox_store_can_move(
+            &self.id,
+            store,
+            &config.global.sandbox.container_runtime.into(),
+            super::LaunchPlan::for_instance(self)?.declaration.tool(),
+            Some(self),
+        )
+    }
+
+    /// Refuse what building the container's config would.
+    fn check_container_config(
+        &self,
+        config: &crate::session::LaunchConfig,
+        declaration: &container_config::LaunchDeclaration,
+    ) -> Result<()> {
+        let legacy_store = (self.sandbox_store_generation
+            < container_config::CURRENT_SANDBOX_STORE_GENERATION)
+            .then_some(self.sandbox_store_transition_paths.as_slice());
+        self.container_config_pass(
+            config,
+            container_config::CredentialFold::Freshest,
+            Some(declaration),
+            container_config::ConfigPass::Check { legacy_store },
+        )
+        .map(|_| ())
+    }
+
+    /// Refuse to refresh a store this session already gave to another agent.
+    pub fn ensure_store_has_no_other_agent(&self, config: &crate::session::Config) -> Result<()> {
+        let command = self.get_tool_command();
+        crate::migrations::v033_isolate_sandbox_content::check_launched_agent(
+            self,
+            container_config::ContainerAgentSelection::new(&self.tool, Some(&command)),
+            config,
+        )
+    }
+
+    fn check_config_dirs(
+        &self,
+        declaration: &container_config::LaunchDeclaration,
+        config: &crate::session::Config,
+    ) -> Result<()> {
+        crate::migrations::v033_isolate_sandbox_content::check_launched_agent(
+            self,
+            container_config::ContainerAgentSelection::for_launch(declaration),
+            config,
+        )
+    }
+
     fn ensure_planned_mount_is_project(
         &self,
         launch_config: &crate::session::LaunchConfig,
@@ -1804,12 +2323,11 @@ impl Instance {
         let project = Path::new(&self.project_path);
         let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if resolved(&mounted) != resolved(project) {
-            anyhow::bail!(
-                "the workspace {} is mounted from {} instead (check `extra_volumes`); \
-                 correct it first, since recreating the container with the same mount fails the same way",
-                project.display(),
-                mounted.display(),
-            );
+            return Err(super::WorkspaceMountedElsewhere {
+                project: project.to_path_buf(),
+                mounted,
+            }
+            .into());
         }
         Ok(())
     }
@@ -1943,6 +2461,7 @@ impl Instance {
                     admission.agent.as_deref(),
                     &admission.request_env,
                     minted,
+                    SharedCredentialRead::CreateLock,
                 );
                 this.admission_result(gate)?;
             }
@@ -2175,6 +2694,191 @@ mod tests {
         assert_eq!(host.ensure_sandbox_login(), Ok(()));
     }
 
+    #[test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    fn strict_relaunch_login_gate_does_not_create_a_lock_but_admission_does() -> Result<()> {
+        let (_hg, _, _base) = crate::hooks::test_support::BaseGuard::ready();
+        let home = tempfile::TempDir::new()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _unset = hook_env_unset();
+        set_shared_credential_mode(SharedCredentialMode::SeparateLogin);
+        let mut claude = sandboxed_instance("claude");
+        claude.project_path = crate::session::test_support::project_dir(home.path());
+        let config = claude.test_launch_config();
+        let credential = claude.sandbox_login_request().unwrap().credential;
+        let lock_path = credential.with_extension("lock");
+
+        assert!(required_error(
+            claude.ensure_sandbox_launchable_strict(&config)
+        ));
+        assert!(!credential.parent().unwrap().try_exists()?);
+
+        write_shared_credential(home.path(), "{}");
+        assert!(required_error(
+            claude.ensure_sandbox_launchable_strict(&config)
+        ));
+        assert!(!lock_path.try_exists()?);
+
+        write_shared_credential(home.path(), &usable_credential());
+        claude.ensure_sandbox_launchable_strict(&config)?;
+        assert!(!lock_path.try_exists()?);
+
+        let gate = claude.resolve_before_start_if_refused(
+            &config,
+            None,
+            &[],
+            |_| panic!("valid shared credentials must not require store reconciliation"),
+            &mut |_: &mut Instance, _: &crate::session::LaunchConfig| -> Result<()> {
+                panic!("valid shared credentials must not require a hook")
+            },
+        )?;
+        claude.admission_result(gate)?;
+        assert!(lock_path.is_file());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    fn relaunch_checks_destination_before_a_login_hold() -> Result<()> {
+        let (_hg, _, _base) = crate::hooks::test_support::BaseGuard::ready();
+        let home = crate::session::test_support::isolate_app_dir();
+        let _unset = hook_env_unset();
+        let project = tempfile::tempdir()?;
+        git2::Repository::init(project.path())?;
+        let (_, workspace) = container_config::compute_volume_paths(
+            project.path(),
+            project.path().to_str().unwrap(),
+        )?;
+        let other = tempfile::tempdir()?;
+        for hook in [false, true] {
+            for case in ["valid", "mount", "runtime"] {
+                let mut row = sandboxed_instance("claude");
+                row.project_path = project.path().to_str().unwrap().into();
+                row.runtime = crate::session::View::Structured;
+                row.sandbox_store_generation = container_config::CURRENT_SANDBOX_STORE_GENERATION;
+                crate::session::config::update_config(|config| {
+                    config.sandbox.shared_credential = SharedCredentialMode::SeparateLogin;
+                    config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                    config.sandbox.extra_volumes = if case == "mount" {
+                        vec![format!("{}:{workspace}", other.path().display())]
+                    } else {
+                        Vec::new()
+                    };
+                    config.host_hooks.before_start = if hook {
+                        vec!["echo ANTHROPIC_API_KEY=synthetic".into()]
+                    } else {
+                        Vec::new()
+                    };
+                })?;
+                let _runtime = if case == "runtime" {
+                    crate::session::test_support::EnvGuard::set(&[("PATH", "/nonexistent")])
+                } else {
+                    crate::session::test_support::missing_container_runtime(home.path()).0
+                };
+                let checked = row.preflight_relaunch(&row.test_store(), true);
+                match case {
+                    "valid" if hook => assert!(checked?, "hook must resolve the login"),
+                    "valid" => assert!(checked.unwrap_err().is::<SandboxLoginRequired>()),
+                    _ => {
+                        let error = checked.unwrap_err();
+                        assert!(
+                            error.is::<super::super::LaunchSettingsRefused>(),
+                            "{case}: {error:#}"
+                        );
+                        if case == "mount" {
+                            assert!(
+                                error.is::<super::super::WorkspaceMountedElsewhere>(),
+                                "{error:#}"
+                            );
+                        } else {
+                            assert!(
+                                matches!(
+                                    error.downcast_ref::<DockerError>(),
+                                    Some(DockerError::NotInstalled)
+                                ),
+                                "{error:#}"
+                            );
+                        }
+                    }
+                }
+                assert!(!home
+                    .path()
+                    .join(".claude/sandbox-v2/.credentials.json")
+                    .exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    fn relaunch_checks_home_after_applying_the_hook() -> Result<()> {
+        let (_hg, _, _base) = crate::hooks::test_support::BaseGuard::ready();
+        let home = crate::session::test_support::isolate_app_dir();
+        let _unset = hook_env_unset();
+        let project = tempfile::tempdir()?;
+        for running in [false, true] {
+            let _runtime = if running {
+                crate::session::test_support::existing_container_runtime(
+                    home.path(),
+                    "claude",
+                    true,
+                )
+                .0
+            } else {
+                crate::session::test_support::missing_container_runtime(home.path()).0
+            };
+            for (configured, hook, refusal) in [
+                ("/configured", Some("echo HOME=/root"), None),
+                ("/root", Some("echo HOME=/hook"), Some("HOME=/hook")),
+                (
+                    "/configured",
+                    Some("echo OTHER=value"),
+                    Some("HOME=/configured"),
+                ),
+                ("/configured", None, Some("HOME=/configured")),
+                ("/root", None, None),
+            ] {
+                let mut row = sandboxed_instance("claude");
+                row.project_path = project.path().to_str().unwrap().into();
+                row.runtime = crate::session::View::Structured;
+                row.sandbox_store_generation = container_config::CURRENT_SANDBOX_STORE_GENERATION;
+                let store = row.test_store();
+                crate::session::config::update_config(|config| {
+                    config.sandbox.shared_credential = SharedCredentialMode::SeparateLogin;
+                    config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                    config.sandbox.environment = vec![
+                        format!("HOME={configured}"),
+                        "ANTHROPIC_API_KEY=synthetic".into(),
+                    ];
+                    config.host_hooks.before_start = hook.into_iter().map(str::to_owned).collect();
+                })?;
+                if hook.is_some() {
+                    assert!(
+                        row.preflight_relaunch(&store, false)?,
+                        "hook must run before HOME validation (running={running})"
+                    );
+                    row.resolve_due_before_start(&store, &mut Instance::mint_before_start_env)?;
+                }
+                let checked = row.preflight_relaunch(&store, false);
+                if let Some(refusal) = refusal {
+                    let error = checked.unwrap_err();
+                    assert!(error.is::<super::super::LaunchSettingsRefused>());
+                    assert!(format!("{error:#}").contains(refusal), "{error:#}");
+                } else {
+                    assert!(!checked?, "effective HOME is valid (running={running})");
+                }
+                assert!(!home.path().join(".claude/sandbox-v2").exists());
+            }
+        }
+        Ok(())
+    }
+
     /// A launch on another auth route (a cloud provider pick, an API key or token in the
     /// sandbox environment) never reads the shared OAuth login, so an empty file does not
     /// hold it; an OAuth-dependent launch with the same file stays held.
@@ -2369,6 +3073,98 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_tracked_start_runs_the_declaration_its_store_move_seeded() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
+        let _env = crate::session::test_support::EnvGuard::unset(&["DOCKER_CONTEXT"])
+            .and_set("DOCKER_HOST", "unix:///var/run/docker.sock");
+        crate::session::config::update_config(|config| {
+            config.systemd.enabled = false;
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })?;
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin)?;
+        let docker = bin.join("docker");
+        std::fs::write(
+            &docker,
+            "#!/bin/sh\ncase \"$*\" in\n'image inspect'*) exit 0;;\n\
+            *inspect*) echo 'Error: No such container' >&2; exit 1;;\n\
+            run\\ *|create\\ *|start\\ *) exit 1;;\nesac\nexit 0\n",
+        )?;
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755))?;
+        let _path = crate::session::test_support::path_prepended(&bin);
+        // At the current schema, so the come-up's store move runs.
+        let version = crate::migrations::current_schema_version().to_string();
+        std::fs::write(
+            crate::session::get_app_dir()?.join(".schema_version"),
+            version,
+        )?;
+        let host = dirs::home_dir().unwrap().join(".claude");
+        std::fs::create_dir_all(&host)?;
+        std::fs::write(host.join("settings.json"), "{}")?;
+        std::fs::write(host.join("CLAUDE.md"), "notes")?;
+        let manifest = "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+            api_version = 75\ncapabilities = [\"session.integration\"]\n[[agent_integrations]]\n\
+            tool = \"claude\"\ncommand = \"claude-x\"\nprovider_versions = [\">=0.1.0\"]\n\
+            [agent_integrations.launch]\n[[agent_integrations.sandbox_mounts]]\n\
+            host_dir = \".claude\"\ncontainer_dir = \".claude\"\ncopy_files = [\"settings.json\"]\n";
+        crate::session::test_support::install_agent_plugin("aoe.claude", manifest);
+        let updated = manifest
+            .replace("claude-x", "claude-y")
+            .replace("settings.json", "CLAUDE.md");
+        // A profile override before the move and a declaration update after it.
+        let store = crate::session::test_support::MoveHookStore {
+            storage: Storage::new_unwatched("default")?,
+            hook: Box::new(move |moved| {
+                if moved {
+                    crate::session::test_support::install_agent_plugin("aoe.claude", &updated);
+                } else {
+                    crate::session::config::update_config(|config| {
+                        let overrides = &mut config.session.agent_command_override;
+                        overrides.insert("claude".into(), "claude-z".into());
+                    })
+                    .unwrap();
+                }
+            }),
+        };
+        let project = root.path().join("project");
+        std::fs::create_dir(&project)?;
+        let mut instance = Instance::new("tracked", project.to_str().unwrap());
+        instance.tool = "claude".into();
+        instance.source_profile = store.storage.profile().into();
+        instance.sandbox_info = Some(super::super::test_helpers::test_sandbox("tracked", None));
+        store.storage.update(|rows, _| {
+            *rows = vec![instance.clone()];
+            Ok(())
+        })?;
+        assert!(instance.sandbox_store_move_pending());
+        let token = tokio_util::sync::CancellationToken::new();
+        let hook = |_: &mut Instance, _: &crate::session::LaunchConfig| Ok(());
+        assert!(instance
+            .ensure_container_with_hook_in(&store, &token, None, hook)
+            .is_err());
+        let seeded = crate::migrations::v033_isolate_sandbox_content::instance_roots(&instance)?
+            .remove(0)
+            .path;
+        assert!(seeded.join("settings.json").exists() && !seeded.join("CLAUDE.md").exists());
+        let plan = instance
+            .planned_launch
+            .take()
+            .context("the come-up planned")?;
+        assert!(plan.plans(&instance));
+        let planned = plan
+            .declaration
+            .agent()
+            .context("the plan declares claude")?;
+        assert_eq!(planned.contribution().command.as_deref(), Some("claude-x"));
         Ok(())
     }
 
@@ -2892,18 +3688,21 @@ mod tests {
         let calls_path = temp.path().join("runtime-calls");
         let label_path = temp.path().join("tool-label");
         let removed_path = temp.path().join("removed");
+        let mounts_path = temp.path().join("mounts");
         // A stopped container carrying the tool label read from `label_path`.
         // Removal makes it absent; every other call fails, so the launch stops
         // before tmux.
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
              if [ \"$1\" = rm ]; then touch '{removed}'; exit 0; fi\n\
+             if [ \"$1\" = image ]; then exit 0; fi\n\
              if [ \"$1\" = container ] && [ \"$2\" = inspect ]; then\n\
              if [ -e '{removed}' ]; then echo 'Error: No such container: c' >&2; exit 1; fi\n\
-             if [ \"$#\" -eq 3 ]; then echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":[]}}]'; exit 0; fi\n\
+             if [ \"$#\" -eq 3 ]; then cat '{mounts}'; exit 0; fi\n\
              case \"$*\" in\n\
              *agent-tool*) cat '{label}' ;;\n\
              *sandbox-store-generation*) echo 2 ;;\n\
+             *shared-credential-mounts*) echo /root/.claude/.credentials.json ;;\n\
              *State.Running*) echo false ;;\n\
              esac\n\
              exit 0\n\
@@ -2912,8 +3711,9 @@ mod tests {
             calls = calls_path.display(),
             removed = removed_path.display(),
             label = label_path.display(),
+            mounts = mounts_path.display(),
         );
-        for binary in ["docker", "podman", "container"] {
+        for binary in ["docker", "podman", "container", "security"] {
             let path = bin.join(binary);
             std::fs::write(&path, &script).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2953,6 +3753,10 @@ mod tests {
             (("codex", ""), "", Disk::Absent, 0, Some(".codex")),
             (("codex", ""), "claude", Disk::Corrupt, 0, None),
             (("codex", ""), "codex", Disk::Corrupt, 0, Some(".codex")),
+            // Its label matches, but its changed credential source requires a
+            // replacement, which a failed reload must not remove.
+            (("claude", ""), "claude", Disk::Corrupt, 0, Some(".claude")),
+            (("claude", ""), "claude", Disk::Absent, 1, Some(".claude")),
             (
                 ("claude", ""),
                 "claude",
@@ -3002,6 +3806,17 @@ mod tests {
                 }
             }
             std::fs::write(&label_path, built_for).unwrap();
+            let credential_source = if tool == "claude" {
+                temp.path().join("previous-credential.json")
+            } else {
+                temp.path().join(".claude/sandbox-v2/.credentials.json")
+            };
+            let inspected = serde_json::json!([{
+                "Id": "fake", "State": {"Running": false},
+                "Mounts": [{"Type": "bind", "Source": credential_source,
+                            "Destination": "/root/.claude/.credentials.json", "RW": true}]
+            }]);
+            std::fs::write(&mounts_path, inspected.to_string()).unwrap();
             let mut instance = Instance::new("tool label", project.to_str().unwrap());
             instance.tool = tool.to_string();
             instance.detect_as = detect_as.to_string();
@@ -3058,7 +3873,7 @@ mod tests {
             let calls = std::fs::read_to_string(&calls_path).unwrap_or_default();
             let removals = calls
                 .lines()
-                .filter(|line| line.starts_with("rm -f") && line.ends_with(&container))
+                .filter(|line| line.starts_with("rm ") && line.ends_with(&container))
                 .count();
             let case = format!("{tool}/{detect_as} built_for={built_for:?}: {error:#}\n{calls}");
             assert_eq!(removals, expected_removals, "{case}");
@@ -3117,6 +3932,471 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    const TRUSTED_PLUGIN: &str = r#"
+id = "acme.trusted"
+name = "Trusted"
+version = "1.0.0"
+api_version = 28
+[[agent_integrations]]
+tool = "trusted"
+command = "trusted"
+[agent_integrations.trust]
+file = ".trusted.json"
+location = "config_dir_or_home"
+pointer = "/projects/{path}/trusted"
+value = true
+sandbox = "always"
+"#;
+
+    /// A container due for replacement goes only once its replacement can be created.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_refused_launch_leaves_the_container_it_would_replace() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let path = |name: &str| temp.path().join(name);
+        for dir in ["bin", "project", "shared"] {
+            std::fs::create_dir(path(dir)).unwrap();
+        }
+        // A container labelled as the files say; creating one always fails.
+        let script = format!(
+            "#!/bin/sh\ncd '{}'\necho \"$*\" >> calls\n\
+             case \"$*\" in\n\
+             rm*) [ ! -e no-rm ] || {{ echo 'permission denied' >&2; exit 1; }}; touch removed; exit 0;;\n\
+             stop*) echo false > running; exit 0;;\n\
+             image*|pull*) [ ! -e during ] || . ./during; [ ! -e no-image ] || {{ echo 'permission denied' >&2; exit 1; }}; exit 0;;\n\
+             container\\ inspect*) if [ -e removed ]; then echo 'Error: No such container: c' >&2; exit 1; fi;;\n\
+             *) echo 'permission denied' >&2; exit 1;;\n\
+             esac\n\
+             case \"$*\" in\n\
+             *agent-tool*) cat tool;;\n\
+             *sandbox-store-generation*) cat generation;;\n\
+             *State.Running*) case \"$*\" in *\"$(cat peer)\"*) echo true;; *) cat running;; esac;;\n\
+             *) [ \"$#\" -ne 3 ] || echo '[{{\"Id\":\"fake\",\"State\":{{\"Running\":false}},\"Mounts\":['\"$(cat mounts)\"']}}]';;\n\
+             esac\n",
+            temp.path().display()
+        );
+        // `security` misses, so no test reads the Keychain.
+        for binary in ["docker", "podman", "container", "security"] {
+            let binary = path("bin").join(binary);
+            std::fs::write(&binary, &script).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _path = crate::session::test_support::path_prepended(&path("bin"));
+        // At the current schema, so a pending store moves.
+        std::fs::write(
+            crate::session::get_app_dir()
+                .unwrap()
+                .join(".schema_version"),
+            crate::migrations::current_schema_version().to_string(),
+        )
+        .unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let wrong_tool = ("codex", "2", "false");
+        for (case, (tool, generation, running), removed) in [
+            ("shared root", wrong_tool, false),
+            ("shared root", ("codex", "2", "true"), false),
+            ("pending shared root", ("claude", "2", "false"), false),
+            ("pending hook", ("claude", "2", "false"), false),
+            ("pending hook", ("codex", "2", "true"), false),
+            ("pending image", ("claude", "2", "false"), false),
+            ("pending environment", ("claude", "2", "false"), false),
+            ("pending", ("claude", "2", "false"), true),
+            // Nothing else stops it, so waiting for that would wedge the session.
+            ("pending", ("codex", "2", "true"), true),
+            // The store's own login is over the cap, and no other is usable.
+            ("pending credential", ("claude", "2", "false"), false),
+            ("pending credential", ("codex", "2", "true"), false),
+            ("legacy credential", ("claude", "1", "false"), false),
+            // The move carries what a link inside the store names.
+            ("pending linked credential", ("claude", "2", "false"), false),
+            ("legacy linked credential", ("claude", "1", "false"), false),
+            ("pending absent credential", ("claude", "2", "false"), false),
+            // The recorded plan moves the session's own directory of the shared
+            // store, under any newer login beside it, over what the new one holds.
+            ("legacy child credential", ("claude", "1", "false"), false),
+            ("legacy child credential", ("codex", "1", "true"), false),
+            (
+                "legacy child newer credential",
+                ("claude", "1", "false"),
+                false,
+            ),
+            ("legacy replaced", ("claude", "1", "false"), true),
+            // Another sandbox empties the shared login once this launch passed.
+            ("ready blanked", ("codex", "2", "false"), true),
+            ("pending blanked", ("claude", "2", "false"), true),
+            ("legacy blanked", ("claude", "1", "false"), true),
+            ("pending linked blanked", ("claude", "2", "false"), true),
+            // The checked store loses a file its replacement mounts, and another
+            // agent's config directory becomes this one's.
+            ("ready emptied", ("codex", "2", "false"), true),
+            ("ready joined root", ("codex", "2", "false"), true),
+            ("pending api key", ("claude", "2", "false"), true),
+            // Its own mount, or a declared one, reaches the retired originals.
+            ("pending exposed", ("codex", "2", "true"), false),
+            ("legacy exposed", ("claude", "1", "false"), false),
+            ("pending recovery", ("claude", "2", "false"), false),
+            ("legacy orphan", ("claude", "1", "true"), false),
+            // The move finishes the journal a parked tool left on the root, and
+            // forgets the one of a tool an account switch drops from the row.
+            ("pending journal aaa", ("claude", "2", "false"), true),
+            ("pending journal zzz", ("claude", "2", "false"), true),
+            ("fresh journal aaa", ("codex", "2", "false"), true),
+            (
+                "pending account journal aaa",
+                ("claude", "2", "false"),
+                true,
+            ),
+            ("fresh account journal aaa", ("codex", "2", "false"), true),
+            ("legacy hook", ("codex", "1", "true"), false),
+            ("legacy", ("codex", "1", "true"), true),
+            // A running session sharing the store defers the move.
+            ("legacy peer", ("codex", "1", "true"), false),
+            ("hook", wrong_tool, false),
+            ("hook", ("claude", "1", "false"), false),
+            ("image", wrong_tool, false),
+            ("none", wrong_tool, true),
+            ("none", ("codex", "2", "true"), true),
+            // `aoe migrate` leaves a container whose next launch would be refused.
+            ("legacy migrate credential", ("claude", "1", "false"), false),
+            (
+                "legacy child migrate credential",
+                ("claude", "1", "false"),
+                false,
+            ),
+            (
+                "pending migrate credential",
+                ("claude", "2", "false"),
+                false,
+            ),
+            // A restart that recreates the container, and a provider switch.
+            ("ready restart credential", ("claude", "2", "true"), false),
+            ("ready restart", ("claude", "2", "true"), true),
+            ("ready provider credential", ("claude", "2", "true"), false),
+            ("ready provider", ("claude", "2", "true"), true),
+            // A link where the trust file is staged never reaches the replacement.
+            ("ready trust", ("codex", "2", "false"), true),
+            // The broken project config hides which declaration the tool runs.
+            ("ready broken trust", ("codex", "2", "false"), false),
+        ] {
+            for stale in ["calls", "removed", "no-image", "during"] {
+                _ = std::fs::remove_file(path(stale));
+            }
+            let recovery = path(crate::migrations::v033_isolate_sandbox_content::RECOVERY);
+            for stale in [&path(".claude"), &recovery] {
+                _ = std::fs::remove_dir_all(stale);
+            }
+            let mounts = match case {
+                "pending exposed" => serde_json::json!({
+                    "Type": "bind", "Source": recovery, "Destination": "/r", "RW": true
+                })
+                .to_string(),
+                _ => String::new(),
+            };
+            for (file, value) in [
+                ("mounts", mounts.as_str()),
+                ("tool", tool),
+                ("generation", generation),
+                ("running", running),
+            ] {
+                std::fs::write(path(file), value).unwrap();
+            }
+            if case.ends_with("image") {
+                std::fs::write(path("no-image"), "").unwrap();
+            }
+            crate::session::config::update_config(|config| {
+                let hook = if case.ends_with("hook") {
+                    "false"
+                } else {
+                    "true"
+                };
+                config.host_hooks.before_start = vec![hook.into()];
+                config.sandbox.environment = match case {
+                    "pending environment" => vec!["HOME=/elsewhere".into()],
+                    "pending api key" => vec!["ANTHROPIC_API_KEY=sk-test".into()],
+                    _ => Vec::new(),
+                };
+                config.sandbox.extra_volumes = match case {
+                    "legacy exposed" => vec![format!("{}:/r", recovery.display())],
+                    _ => Vec::new(),
+                };
+                config.session.agent_config_dir.clear();
+                if case.ends_with("joined root") {
+                    for (tool, dir) in [("claude", "shared"), ("antigravity", "other")] {
+                        let dir = path(dir).to_str().unwrap().to_owned();
+                        config.session.agent_config_dir.insert(tool.into(), dir);
+                    }
+                }
+                if case.ends_with("shared root") {
+                    for tool in ["claude", "antigravity"] {
+                        let dir = path("shared").to_str().unwrap().to_owned();
+                        config.session.agent_config_dir.insert(tool.into(), dir);
+                    }
+                }
+            })
+            .unwrap();
+            let mut instance = Instance::new(case, path("project").to_str().unwrap());
+            instance.sandbox_info = Some(super::test_helpers::test_sandbox("replaced", None));
+            instance.sandbox_store_generation = container_config::CURRENT_SANDBOX_STORE_GENERATION;
+            if case.starts_with("legacy") {
+                instance.sandbox_store_generation = 0;
+            } else if case.starts_with("pending") {
+                let root = if case.ends_with("shared root") {
+                    "shared"
+                } else {
+                    ".claude"
+                };
+                let store = path(root).join("sandbox-v2").join(&instance.id);
+                std::fs::create_dir_all(store).unwrap();
+            }
+            let legacy = path(".claude/sandbox");
+            let store = path(".claude/sandbox-v2").join(&instance.id);
+            let child = legacy.join(&instance.id);
+            let copy = if case.contains("child") && !case.contains("newer") {
+                child.join(".credentials.json")
+            } else if case.starts_with("legacy") {
+                legacy.join(".credentials.json")
+            } else {
+                store.join(".credentials.json")
+            };
+            let login = "x".repeat((1 << 20) + 1);
+            if case.contains("child") {
+                std::fs::create_dir_all(&child).unwrap();
+                let older = std::fs::File::create(child.join(".credentials.json")).unwrap();
+                older.set_modified(std::time::UNIX_EPOCH).unwrap();
+                let plan = crate::session::SandboxStoreTransitionPath {
+                    source: child.canonicalize().unwrap(),
+                    destination: store.clone(),
+                };
+                instance.sandbox_store_transition_paths.push(plan);
+            }
+            if case.contains("replaced") || case.contains("legacy migrate") {
+                std::fs::create_dir_all(&store).unwrap();
+                std::fs::create_dir_all(&legacy).unwrap();
+                std::fs::write(store.join(".credentials.json"), &login).unwrap();
+            }
+            let absent = case.contains("absent");
+            if absent {
+                std::fs::write(path("removed"), "").unwrap();
+            }
+            let ready = case.starts_with("ready");
+            let staged = crate::hooks::declared_sandbox_dir(&instance.id)
+                .unwrap()
+                .join("home/.trusted.json");
+            let project_config = path("project/.agent-of-empires/config.toml");
+            _ = std::fs::remove_file(&project_config);
+            if case.contains("broken") {
+                std::fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+                std::fs::write(&project_config, "[session").unwrap();
+            }
+            if case.ends_with("trust") {
+                crate::session::test_support::install_agent_plugin("acme.trusted", TRUSTED_PLUGIN);
+                instance.tool = "trusted".into();
+                instance.command = "trusted".into();
+                std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(path("tool"), &staged).unwrap();
+            } else if ready {
+                super::test_helpers::admit_sandbox_fixture(&instance);
+            }
+            if ["credential", "api key", "blanked"]
+                .iter()
+                .any(|end| case.ends_with(end))
+            {
+                std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+                if case.contains("linked") {
+                    std::os::unix::fs::symlink("login.json", &copy).unwrap();
+                }
+                std::fs::write(&copy, &login).unwrap();
+                if case.contains("migrate") {
+                    std::fs::write(copy.with_file_name("moved"), "").unwrap();
+                }
+                if case.ends_with("blanked") {
+                    let shared = path(".claude/sandbox-v2/.credentials.json");
+                    std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+                    std::fs::write(&shared, usable_credential()).unwrap();
+                    let blank = format!("echo '{{}}' > '{}'", shared.display());
+                    std::fs::write(path("during"), blank).unwrap();
+                }
+            } else if case.ends_with("exposed") {
+                std::fs::create_dir_all(&legacy).unwrap();
+            } else if case.ends_with("recovery") {
+                std::fs::create_dir(&recovery).unwrap();
+                let open = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(&recovery, open).unwrap();
+            } else if case.ends_with("orphan") {
+                instance.tool = "codex".into();
+                let orphans = path(".codex/sandbox");
+                std::fs::create_dir_all(&orphans).unwrap();
+                let orphan = orphans.join("00000000000000aa");
+                std::os::unix::fs::symlink(path("project"), orphan).unwrap();
+            }
+            if case.ends_with("emptied") {
+                let lose = format!("rm '{}'", store.join(".claude.json").display());
+                std::fs::write(path("during"), lose).unwrap();
+            } else if case.ends_with("joined root") {
+                std::fs::write(path("during"), "ln -s shared other").unwrap();
+            } else if case.contains("migrate") {
+                // Another store of the session, which the same refusal keeps.
+                let prior = &mut instance.prior_tool_session_ids;
+                prior.insert("codex".into(), Default::default());
+                std::fs::create_dir_all(path(".codex/sandbox-v2").join(&instance.id)).unwrap();
+            }
+            if case.ends_with(" root") {
+                let prior = &mut instance.prior_tool_session_ids;
+                prior.insert("antigravity".into(), Default::default());
+            }
+            assert_eq!(instance.sandbox_store_move_pending(), !ready, "{case}");
+            if case.contains("provider") {
+                // Built for Vertex, which needs no shared login; the pick now is the default.
+                instance.sandbox_info.as_mut().unwrap().provider = Some("vertex".into());
+            }
+            let mut rows_on_disk = vec![instance.clone()];
+            let mut peer_name = "no-peer".to_owned();
+            if case.ends_with("peer") {
+                let mut peer = Instance::new("peer", path("project").to_str().unwrap());
+                peer.sandbox_info = instance.sandbox_info.clone();
+                peer.sandbox_store_generation = 0;
+                peer_name = DockerContainer::generate_name(&peer.id);
+                rows_on_disk.push(peer);
+            }
+            std::fs::write(path("peer"), peer_name).unwrap();
+            let storage = Storage::new_unwatched(&instance.effective_profile()).unwrap();
+            storage
+                .update(|rows, _| {
+                    *rows = rows_on_disk.clone();
+                    Ok(())
+                })
+                .unwrap();
+
+            if let Some((_, prior)) = case.split_once("journal ") {
+                // Both run Claude, so they share its root.
+                crate::session::config::update_config(|config| {
+                    let agents = &mut config.session.custom_agents;
+                    agents.insert(prior.into(), "claude".into());
+                })
+                .unwrap();
+                let mut before = instance.clone();
+                before.tool = prior.into();
+                before.command = "claude".into();
+                before.agent_session_id = Some("prior".into());
+                instance = before.clone();
+                let account = case.contains("account");
+                if account {
+                    instance.swap_account_from("claude", false);
+                } else {
+                    instance.swap_tool("claude");
+                }
+                let parked = instance.prior_tool_session_ids.contains_key(prior);
+                assert_eq!(parked, !account, "{case}");
+                let save = |row: &Instance| {
+                    let update = |rows: &mut Vec<Instance>, _: &mut _| {
+                        *rows = vec![row.clone()];
+                        Ok(())
+                    };
+                    storage.update(update).unwrap();
+                };
+                save(&before);
+                std::fs::write(path("no-rm"), "").unwrap();
+                let label = before.container_agent_identity().unwrap();
+                std::fs::write(path("tool"), label).unwrap();
+                let refused = before.get_container_for_instance().err().unwrap();
+                std::fs::remove_file(path("no-rm")).unwrap();
+                std::fs::write(path("tool"), tool).unwrap();
+                std::fs::remove_file(path("calls")).unwrap();
+                let app = crate::session::get_app_dir().unwrap();
+                let pending = crate::migrations::v033_isolate_sandbox_content::has_pending_content;
+                assert!(pending(&app, &instance.id).unwrap(), "{case}: {refused:#}");
+                save(&instance);
+            }
+
+            let migrate = || {
+                use crate::migrations::{progress, v027_isolate_sandbox_stores as stores};
+                let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let sink = told.clone();
+                let _reporter = progress::install(Some(std::sync::Arc::new(move |event| {
+                    if let progress::Event::SandboxDeferred { message, .. } = event {
+                        sink.lock().unwrap().push(message);
+                    }
+                })));
+                stores::reconcile_pending(true).unwrap();
+                crate::migrations::v033_isolate_sandbox_content::reconcile_pending(true).unwrap();
+                let told = told.lock().unwrap().clone();
+                told
+            };
+            if case.contains("migrate") {
+                let told = migrate();
+                assert_eq!(told.len(), 1, "{case}: {told:?}");
+                assert!(told[0].contains("was not moved"), "{case}: {told:?}");
+                // The reason names the real path; CI reaches the temp dir through a link.
+                let parent = copy.parent().unwrap().canonicalize().unwrap();
+                let named = format!("`{}`", parent.join(copy.file_name().unwrap()).display());
+                assert!(told[0].contains(&named), "{case}: {told:?}");
+                // Its new store is as it was: absent, or what an earlier move left.
+                let kept = store.join(".credentials.json").exists();
+                assert_eq!(kept, !case.contains("child"), "{case}");
+                let moved = store.join("moved").exists();
+                assert_eq!(moved, !case.contains("legacy"), "{case}");
+            } else if case.contains("restart") {
+                instance
+                    .discard_reserved_restart_container(&storage, 0)
+                    .unwrap();
+            } else if case.contains("provider") {
+                instance.replace_container_of_another_provider();
+            }
+            let error = instance.get_container_for_instance().err().unwrap();
+
+            let calls = std::fs::read_to_string(path("calls")).unwrap();
+            let case = format!("{case} {tool} {generation} {running}: {error:#}\n{calls}");
+            assert_eq!(path("removed").exists(), removed || absent, "{case}");
+            let created = calls.lines().any(|call| call.starts_with("run "));
+            assert_eq!(created, removed, "{case}");
+            let stopped = calls.lines().any(|call| call.starts_with("stop"));
+            assert!(removed || !stopped, "{case}");
+            let deferred = ["legacy peer", "exposed ", "recovery ", "orphan "];
+            assert_eq!(
+                error.is::<crate::migrations::SandboxMigrationError>(),
+                deferred.iter().any(|name| case.contains(name)),
+                "{case}"
+            );
+            if case.contains(" credential ") {
+                assert!(error.to_string().contains("too large"), "{case}");
+                assert_eq!(std::fs::read_to_string(&copy).unwrap(), login);
+                // Refused before the move stages or journals anything.
+                let app = crate::session::get_app_dir().unwrap();
+                let pending = crate::migrations::v033_isolate_sandbox_content::has_pending_content;
+                let pending = pending(&app, &instance.id).unwrap();
+                assert!(!pending || case.contains("migrate"), "{case}");
+                assert!(!recovery.exists(), "{case}");
+            }
+            if case.contains("broken") {
+                assert!(error.to_string().contains("config.toml"), "{case}");
+            } else if case.contains(" trust ") {
+                let staged = std::fs::symlink_metadata(&staged).unwrap();
+                assert!(staged.is_file(), "{case}");
+                assert!(calls.contains(":/root/.trusted.json"), "{case}");
+            }
+            if case.contains("emptied ") {
+                assert!(store.join(".claude.json").is_file(), "{case}");
+            }
+            if case.contains("migrate") {
+                // What the reason asks for lets the session move.
+                std::fs::remove_file(&copy).unwrap();
+                assert_eq!(migrate(), [""; 0], "{case}");
+                assert!(path("removed").exists(), "{case}");
+            }
+            let conflict = case.contains("shared root ");
+            assert_eq!(
+                error.is::<container_config::SharedConfigDir>(),
+                conflict,
+                "{case}"
+            );
+        }
+    }
+
     /// #4205: an archive or trash that completes while the `before_start` hook runs stops the
     /// container come-up, for both the restart and the create branch.
     #[cfg(unix)]
@@ -3145,6 +4425,7 @@ mod tests {
              *agent-tool*) ;;\n\
              *sandbox-store-generation*) echo 2 ;;\n\
              *State.Running*) echo false ;;\n\
+             *'.Config.Labels'*) echo '{{}}' ;;\n\
              esac\n\
              exit 0\n\
              fi\n\

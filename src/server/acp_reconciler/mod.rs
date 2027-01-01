@@ -1238,13 +1238,13 @@ fn logged_in_ids(state: &Arc<AppState>, rows: Vec<(String, Option<Instance>)>) -
         crate::session::LaunchConfig,
         crate::session::config::SessionConfig,
     )>;
-    let mut resolved: HashMap<(String, String), Resolved> = HashMap::new();
+    let mut resolved: HashMap<(String, std::path::PathBuf), Resolved> = HashMap::new();
     rows.into_iter()
         .filter(|(_, row)| {
             row.as_ref().is_none_or(|i| {
                 // A store that cannot be read keeps the session held.
                 let config = resolved
-                    .entry((i.source_profile.clone(), i.project_path.clone()))
+                    .entry((i.source_profile.clone(), i.repo_config_path().to_path_buf()))
                     .or_insert_with(|| {
                         crate::server::session_store::NativeSessionStore::open(
                             state.clone(),
@@ -1253,7 +1253,7 @@ fn logged_in_ids(state: &Arc<AppState>, rows: Vec<(String, Option<Instance>)>) -
                         )
                         .and_then(|native| {
                             use crate::session::SessionStore;
-                            let project = std::path::Path::new(&i.project_path);
+                            let project = i.repo_config_path();
                             let launch = (&native as &dyn SessionStore).launch_configuration(project)?;
                             let session =
                                 crate::session::config::repo_config::resolve_config_with_repo_or_warn(

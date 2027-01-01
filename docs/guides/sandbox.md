@@ -226,9 +226,65 @@ instead of being copied. Claude's plugin `.in_use` markers, which only track
 host processes, are skipped too. The container mounts the
 store at the agent's usual config path, so credentials, hooks and conversation
 history belong to one session and `aoe` can resume the right conversation.
+Each start refreshes the agent's declared config files from the host: the
+store's copy is replaced with the host file's current content, with home paths
+rewritten where the agent declares it, so an edit made to that copy inside the
+sandbox lasts until the next start. A file the agent declares as preserved
+(Claude's `settings.json`) is kept once the store has it. A host file reached
+through a symlink is read and rewritten like any other. A file that is not
+JSON, is over 1 MiB, or is the credential file is copied unchanged. A copy
+keeps the host file's mode, and AoE never writes the host file.
 Publication is certified only after that declared projection has been staged,
 synced and atomically installed. The resulting physical-root certificate binds
 the store to its instance; an unproven store is never treated as disposable.
+
+Several agents can use one config directory, because each session has its own
+store in it. Inside one session, a store holds the files of one agent. When
+`session.agent_config_dir` points two agents at the same directory and a session
+that ran one of them in a sandbox is switched to the other, AoE refuses to start,
+restart or switch it before it stops or removes anything. The message names both
+agents and the directory. Two names for one agent, such as `claude` and a custom
+agent that runs Claude, can share a store. A custom agent that is later set to run
+a different agent is refused in the same way.
+
+Either switch the session back, or start a new session for the other agent, which
+needs no setting. You can also give that agent its own directory in
+`session.agent_config_dir`, but the entry is not only for this session: every
+sandbox session that uses it moves to the new directory the next time its stopped
+container starts, and leaves its earlier conversation behind. The old stores are
+kept. An entry belongs to one agent name, so a custom agent has its own, and a
+profile can set its own too. Host sessions also use the entry, except that a Claude
+conversation stays in the directory it recorded. A refused session keeps its files:
+AoE does not move, refresh or delete its store, and `aoe migrate` leaves it pending.
+
+v1.31.0 let two agents run in one store. An agent that AoE recorded setting up in
+that store can go on using it. The other one is refused if it has no such record;
+giving it its own directory does not affect the first agent. If both have one, both
+go on sharing the store.
+
+When several agents were set to one directory, a v1.31.0 record names all of them and
+not the one that ran. It still counts for one agent in two cases:
+
+- AoE still has a terminal conversation recorded for that agent in the store.
+- v1.31.0 moved an existing session to its own store, and saved with it a command that
+  runs the agent directly, such as `claude --model opus`, or a built-in agent without a
+  custom command. This covers only the agent the session was set to at that time.
+
+The name of the agent is not enough, because `session.agent_detect_as` could have had it
+run another one. A saved command that is a wrapper, sets variables first or uses shell
+syntax does not tell either. A session that v1.31.0 created has no saved command, so there
+only a recorded conversation counts. In all other cases AoE refuses that store to every
+agent without a record of its own, even if its settings never changed. Start a new
+session, or give the agent its own directory as above. The old files are kept. A record
+that names a single agent always counts, so agents that each use their own directory, as
+they do by default, are not affected.
+
+An agent that already has a conversation in the session cannot find it after its
+directory changes. In Structured view it starts a new conversation. In a terminal,
+the first start can fail to resume the old one. For Claude, start the session
+again to get a new conversation. If AoE instead refuses to start because it cannot
+verify the old conversation, clear it with
+`aoe session set-session-id <session> ""` and restart.
 
 A session keeps the store it was given for as long as AoE can still prove it
 wrote that store. When it cannot, each of its content roots is moved intact
@@ -282,8 +338,11 @@ When the shared file holds no credential, the next start or refresh seeds it fro
 
 Claude Code empties both tokens after failed authentication, making the shared file eligible for seeding again (in `host_seed` mode). Simultaneous refreshes can still conflict: the losing container may empty the shared file and lose the winner's new token.
 
-To seed from a new host login, stop every Claude sandbox, delete only `sandbox-v2/.credentials.json`, and start one. Older containers are recreated when stopped; a running one must be stopped before relaunch. `/logout` in any sandbox revokes all sandboxes' tokens but cannot remove the mounted file; log in again to replace the revoked credential.
+To seed from a new host login, stop every Claude sandbox, delete only `sandbox-v2/.credentials.json`, and start one. Older containers are recreated when stopped; a running one must be stopped before relaunch. A stopped container is also recreated when an `extra_volumes` change puts another file over the credential. `/logout` in any sandbox revokes all sandboxes' tokens but cannot remove the mounted file; log in again to replace the revoked credential.
 
+AoE reads at most 1 MiB of the shared file, the host `.credentials.json` and the Keychain entry. A host file or Keychain entry over that cap is never seeded. A shared file over the cap, or one AoE cannot read, is kept as it is: AoE neither seeds nor merges into it. With `separate_login` a launch then waits with "sandbox login required" and `aoe sandbox login` refuses the file. To start over, stop every Claude sandbox, delete `sandbox-v2/.credentials.json`, then start one (`host_seed`) or log in again (`separate_login`).
+
+A session's own copy from an earlier layout (`sandbox-v2/<instance-id>/.credentials.json`) over the cap is never folded in. With `host_seed`, while the shared file holds no usable credential and the session's launch authenticates with it (no variable such as `ANTHROPIC_API_KEY` selects another route), that session refuses to start with an error that names the copy and the cap. The same holds for a copy AoE cannot read, and when the shared file is itself over the cap or unreadable: the error then names both files. A copy that does hold a usable login is also protected: when the shared file holds none and AoE cannot add that login to it (the shared file is over the cap, unreadable or not writable, or the merged file would be over the cap), the session refuses to start. Then stop the other sandboxes, delete only the shared file, and start the session to seed it from the copy. AoE leaves both files as they are either way, and a launch that authenticates another way still starts. For a copy AoE cannot read, make it readable if its permissions are the cause, or delete it (and an unusable shared file) to seed from the host login, or delete an unusable shared file, switch to `separate_login` and run `aoe sandbox login`. A refused start, restart or recreate keeps the existing container. When a stopped session has yet to move to its private store and could be refused this way, `aoe migrate` leaves it and its container unchanged, whichever way it authenticates, and names what to delete; its next start decides.
 
 #### Separate sandbox login
 
@@ -294,7 +353,7 @@ Log in once with [`aoe sandbox login`](../cli/reference.md#aoe-sandbox-login), b
 - The file belongs to a profile and tool. A session of profile `work` running tool `T` waits for `aoe sandbox login -p work --tool T`; a session with its own command for the tool waits for `aoe sandbox login --tool T --command <command>`. The "sandbox login required" message prints the exact command.
 - Without `--tool`, the login is for the profile's default tool when it has a sandbox login, else the only agent that has one. `--check` reports whether a login is needed, and `--force` logs in again.
 - A launch that needs the login stops with "sandbox login required". A Structured view session then starts by itself after the login, and prompts and messages sent to it meanwhile are kept. A terminal session does not: nothing is queued, so start it again or resend the message after the login.
-- A launch that does not use the shared credential is not held: an API key in the sandbox environment or in the request that spawns the session, a Bedrock or Vertex provider, or a key a `host_hooks.before_start` hook produces. Such a hook runs only when the launch would otherwise be refused, is cut off after 120 seconds, and must not call back into the daemon about its own session (the call would wait for the hook it came from). If it fails, the launch reports that error instead.
+- A launch that does not use the shared credential is not held: an API key in the sandbox environment or in the request that spawns the session, a Bedrock or Vertex provider, or a key a `host_hooks.before_start` hook produces. For this check, such a hook runs only when the launch would otherwise be refused, or before a restart or switch stops the agent for a launch that has to create or start the container, is cut off after 120 seconds, and must not call back into the daemon about its own session (the call would wait for the hook it came from). If it fails, the launch reports that error instead.
 - A credential that fails to authenticate is emptied for all sandboxes and is not seeded again; log in again. `/logout` in a sandbox ends the sandbox login for all of them.
 - The shared file is writable from every sandbox of that agent, so any sandbox can replace the login for all of them. Share one file only between sandboxes that trust each other.
 - Apple Container cannot run the login helper, so `separate_login` is refused there at once, and `aoe sandbox login` says so.

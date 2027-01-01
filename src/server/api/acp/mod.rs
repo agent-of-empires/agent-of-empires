@@ -405,6 +405,69 @@ async fn launch_store_for(
     .map_err(|error| launch_error_response("session launch preflight", &error))
 }
 
+/// Refuse a change that stops the running agent for a launch that cannot follow, before it
+/// stops anything. `launched` is the row as that launch would read it. A caller whose locks
+/// must stay passes `None` for `current`: no hook runs, and `true` comes back when one decides
+/// the rest.
+async fn refuse_unlaunchable(
+    state: &Arc<AppState>,
+    current: Option<&crate::session::Instance>,
+    launched: crate::session::Instance,
+    mut exclusion: Option<crate::server::acp_sandbox::LaunchExclusion>,
+    outcome: &str,
+    next: &str,
+) -> Result<(Option<crate::server::acp_sandbox::LaunchExclusion>, bool), Response> {
+    let state = state.clone();
+    let current = current.cloned();
+    let checked = tokio::task::spawn_blocking(move || {
+        let store = crate::server::session_store::NativeSessionStore::open(
+            state,
+            &launched.source_profile,
+            Some(launched.id.clone()),
+        )?;
+        let hook_due = match current {
+            Some(mut current) => {
+                crate::server::acp_sandbox::admit_relaunch(
+                    &store,
+                    &mut current,
+                    &launched,
+                    exclusion.as_mut(),
+                )?;
+                false
+            }
+            None => match launched.preflight_relaunch(&store, false) {
+                // The launch is held and starts after the login.
+                Err(error) if error.is::<crate::session::SandboxLoginRequired>() => false,
+                checked => checked?,
+            },
+        };
+        Ok((exclusion, hook_due))
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
+    checked.map_err(|error: anyhow::Error| {
+        match error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
+            Some(refused) => crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::LaunchSettingsRefused,
+                refused.explain(outcome, next),
+            ),
+            None => launch_error_response("launch admission", &error),
+        }
+    })
+}
+
+/// The refusal of a launch whose agent was already stopped for it. `outcome` says what changed,
+/// `next` what retries it.
+fn stopped_launch_error_response(error: &anyhow::Error, outcome: &str, next: &str) -> Response {
+    match error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
+        Some(refused) => crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::StartFailed,
+            refused.explain(outcome, next),
+        ),
+        None => launch_error_response("sandbox container ensure", error),
+    }
+}
+
 fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         return crate::server::api::start_blocked_response(*blocked);
@@ -421,6 +484,19 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if let Some(hook) = error.downcast_ref::<crate::session::BeforeStartHookError>() {
         // The hook's own failure, in fixed words; a switch queues nothing.
         return crate::server::api::before_start_hook_failed_response(hook);
+    }
+    if let Some(refused) = error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
+        return crate::server::api::launch_settings_refused_response(refused);
+    }
+    if error.is::<crate::session::conversation_carry::ForkCopyRefusal>() {
+        let text = crate::server::acp_sandbox::launch_error_text(error);
+        return (StatusCode::INTERNAL_SERVER_ERROR, text).into_response();
+    }
+    if let Some(failure) = error.downcast_ref::<crate::migrations::SandboxMigrationError>() {
+        tracing::warn!(target: "http.api.acp", error = %format_args!("{error:#}"), "{context}");
+        let code = failure.api_code();
+        let message = code.sandbox_migration_message().unwrap_or_default();
+        return crate::server::api::api_error_with_code_header(code, message);
     }
     if error.is::<crate::session::SessionGone>() {
         return session_not_found();

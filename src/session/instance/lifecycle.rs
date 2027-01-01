@@ -1010,6 +1010,13 @@ impl Instance {
                     Some(_) => format!("{message}\nScope retirement remains unproven."),
                     None => message.into(),
                 }
+            } else if let Some(refusal) =
+                error.downcast_ref::<crate::session::LaunchSettingsRefused>()
+            {
+                match scope_failure {
+                    Some(_) => format!("{refusal}\nScope retirement remains unproven."),
+                    None => refusal.to_string(),
+                }
             } else {
                 match scope_failure {
                     Some(scope) => {

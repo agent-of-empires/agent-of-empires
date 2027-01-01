@@ -181,8 +181,8 @@ pub(super) fn with_config_lock<T>(
     with_config_lock_policy(path, lock_extension, SymlinkPolicy::Follow, f)
 }
 
-/// Holds an exclusive `flock` on `<path>.<lock_extension>` while `f` runs, so
-/// concurrent installers cannot interleave a stale read with a write. Under
+/// Creates the lock file if needed and holds an exclusive `flock` while `f` runs,
+/// so concurrent installers cannot interleave a stale read with a write. Under
 /// `Never` the lock file is opened `O_NOFOLLOW`, so a planted link fails the write.
 pub(crate) fn with_config_lock_policy<T>(
     path: &Path,
@@ -190,8 +190,36 @@ pub(crate) fn with_config_lock_policy<T>(
     policy: SymlinkPolicy,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    with_config_lock_inner(path, lock_extension, policy, LockOpen::Create, |_| f())
+}
+
+/// Runs `f(true)` under the same exclusive lock as [`with_config_lock_policy`],
+/// or `f(false)` without a lock if opening it returns `NotFound`. Never creates
+/// the parent directory or the lock file. Other errors prevent `f` from running.
+pub(crate) fn with_existing_config_lock_policy<T>(
+    path: &Path,
+    lock_extension: &str,
+    policy: SymlinkPolicy,
+    f: impl FnOnce(bool) -> Result<T>,
+) -> Result<T> {
+    with_config_lock_inner(path, lock_extension, policy, LockOpen::Existing, f)
+}
+
+enum LockOpen {
+    Create,
+    Existing,
+}
+
+fn with_config_lock_inner<T>(
+    path: &Path,
+    lock_extension: &str,
+    policy: SymlinkPolicy,
+    open: LockOpen,
+    f: impl FnOnce(bool) -> Result<T>,
+) -> Result<T> {
     use std::os::unix::fs::OpenOptionsExt;
-    if let Some(parent) = path.parent() {
+    let create = matches!(open, LockOpen::Create);
+    if let Some(parent) = path.parent().filter(|_| create) {
         std::fs::create_dir_all(parent)?;
     }
     let lock_path = path.with_extension(lock_extension);
@@ -199,21 +227,26 @@ pub(crate) fn with_config_lock_policy<T>(
     options
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
         .mode(0o600);
     if policy == SymlinkPolicy::Never {
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let lock_file = options
-        .open(&lock_path)
-        .with_context(|| format!("Failed to open config lock {}", lock_path.display()))?;
+    let lock_file = match options.open(&lock_path) {
+        Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+            return f(false);
+        }
+        result => {
+            result.with_context(|| format!("Failed to open config lock {}", lock_path.display()))?
+        }
+    };
 
     lock_file
         .lock_exclusive()
         .with_context(|| format!("Failed to lock config {}", path.display()))?;
 
-    let result = f();
+    let result = f(true);
     let unlock_result = fs2::FileExt::unlock(&lock_file);
     match (result, unlock_result) {
         (Ok(value), Ok(())) => Ok(value),
@@ -227,6 +260,64 @@ pub(crate) fn with_config_lock_policy<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_config_lock_does_not_create_the_parent_or_lock_file() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("absent");
+        let path = dir.join("config.json");
+        let lock_path = path.with_extension("lock");
+        let inspect = || with_existing_config_lock_policy(&path, "lock", SymlinkPolicy::Never, Ok);
+
+        assert!(!inspect()?);
+        assert!(!dir.try_exists()?);
+
+        std::fs::create_dir(&dir)?;
+        assert!(!inspect()?);
+        assert!(!lock_path.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_config_lock_holds_the_exclusive_flock_during_the_callback() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("config.json");
+        let lock_path = path.with_extension("lock");
+        with_config_lock_policy(&path, "lock", SymlinkPolicy::Never, || Ok(()))?;
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+
+        with_existing_config_lock_policy(&path, "lock", SymlinkPolicy::Never, |locked| {
+            assert!(locked);
+            // Even another shared lock must contend, proving the callback's lock is exclusive.
+            let error = fs2::FileExt::try_lock_shared(&probe).unwrap_err();
+            assert_eq!(error.kind(), fs2::lock_contended_error().kind());
+            Ok(())
+        })?;
+        fs2::FileExt::try_lock_exclusive(&probe)?;
+        Ok(())
+    }
+
+    #[test]
+    fn existing_config_lock_rejects_a_symlink_under_no_follow_policy() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("config.json");
+        let target = tmp.path().join("absent");
+        std::os::unix::fs::symlink(&target, path.with_extension("lock"))?;
+
+        let result: Result<()> =
+            with_existing_config_lock_policy(&path, "lock", SymlinkPolicy::Never, |_| {
+                panic!("a lock symlink must not run the callback");
+            });
+        assert_ne!(
+            result.unwrap_err().downcast::<std::io::Error>()?.kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(!target.try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn sandbox_installers_do_not_write_through_a_planted_link() {

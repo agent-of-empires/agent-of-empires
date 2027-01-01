@@ -144,7 +144,7 @@ fn sandbox_login_a_dead_thread_does_not_leave_the_dialog_stuck() {
 #[test]
 #[serial]
 fn sandbox_login_a_quit_after_closing_the_dialog_still_waits_for_the_removal() {
-    use crate::session::sandbox_login::claude::LOGIN;
+    use crate::session::sandbox_login::claude::fixtures::login;
     use crate::session::sandbox_login::helper::{HelperTimeouts, LoginHelper};
     use crate::session::sandbox_login::test_fake::Fake;
 
@@ -164,7 +164,7 @@ fn sandbox_login_a_quit_after_closing_the_dialog_still_waits_for_the_removal() {
     let mut env = create_test_env_with_sessions(1);
     env.view.sandbox_login_dialog = Some(SandboxLoginDialog::new());
     let poller = SandboxLoginPoller::spawn_with(async move {
-        LoginHelper::start_with(&LOGIN, argv, shared, cleanup, HelperTimeouts::default()).await
+        LoginHelper::start_with(login(), argv, shared, cleanup, HelperTimeouts::default()).await
     });
     assert!(matches!(poller.recv_for_test(), LoginEvent::Started { .. }));
     env.view.sandbox_login_poller = Some(poller);

@@ -2812,6 +2812,121 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
 }
 
 #[test]
+fn credential_declarations_are_pointers_under_one_subtree_from_api_76() {
+    let fields = [
+        ("mount", "\".agent\""),
+        ("file", "\"auth.json\""),
+        ("expires_at_pointer", "\"/oauth/expires\""),
+        ("expires_at_unit", "\"s\""),
+        ("required_nonblank_any", "[\"/oauth/token\"]"),
+        ("merge_pointer", "\"/oauth\""),
+        ("max_days", "400"),
+    ];
+    let body = |key: &str, value: &str| {
+        let credential: String = fields
+            .iter()
+            .map(|(k, v)| format!("{k} = {}\n", if *k == key { value } else { v }))
+            .collect();
+        let argv = if key == "argv" {
+            value
+        } else {
+            "[\"session-agent\", \"login\"]"
+        };
+        format!(
+            "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
+             [[agent_integrations.sandbox_mounts]]\nhost_dir = \".agent\"\ncontainer_dir = \".agent\"\n\
+             rewrite_home_paths = {{ files = [\"plugins/a.json\"], keys = [\"installPath\"] }}\n\
+             [agent_integrations.credential]\n{credential}\
+             [agent_integrations.credential.login]\nargv = {argv}\n\
+             home_seed = \"claude_onboarding\"\noutput_parser = \"claude\"\n"
+        )
+    };
+    let valid = body("", "");
+    assert!(parse(76, &valid).agent_integrations[0].credential.is_some());
+    let credential_only = valid.replace(
+        "rewrite_home_paths = { files = [\"plugins/a.json\"], keys = [\"installPath\"] }\n",
+        "",
+    );
+    let rewrite_only = valid
+        .split("[agent_integrations.credential]")
+        .next()
+        .unwrap();
+    for declaration in [valid.as_str(), credential_only.as_str(), rewrite_only] {
+        parse(76, declaration);
+        for old in [73, 74, 75] {
+            assert!(invalid(old, declaration)
+                .iter()
+                .any(|m| m.contains("rewrite_home_paths require api_version >= 76")));
+        }
+    }
+    for (key, value, want) in [
+        (
+            "expires_at_pointer",
+            "\"/oauth/~2\"",
+            "expires_at_pointer must be",
+        ),
+        (
+            "expires_at_pointer",
+            "\"/oauthX/expires\"",
+            "expires_at_pointer must be",
+        ),
+        (
+            "required_nonblank_any",
+            "[\"/other/token\"]",
+            "required_nonblank_any must",
+        ),
+        ("merge_pointer", "\"\"", "merge_pointer must be"),
+        ("max_days", "0", "max_days must be"),
+        ("max_days", "401", "max_days must be"),
+        ("file", "\"a/auth.json\"", "file must be a plain"),
+        ("file", "\"..\"", "file must be a plain"),
+        ("mount", "\".other\"", "mount must equal a sandbox_mounts"),
+        (
+            "argv",
+            "[\"sh\", \"-c\", \"x\"]",
+            "argv[0] must be the integration's command",
+        ),
+    ] {
+        let errors = invalid(76, &body(key, value));
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{key}={value}: {errors:?}"
+        );
+    }
+    let rejected = format!("{credential_only}rejected_output = [\"bad code\"]\n");
+    assert_eq!(
+        parse(76, &rejected).agent_integrations[0]
+            .credential
+            .as_ref()
+            .unwrap()
+            .login
+            .as_ref()
+            .unwrap()
+            .rejected_output,
+        ["bad code"]
+    );
+    assert!(invalid(75, &rejected)
+        .iter()
+        .any(|e| e.contains("rewrite_home_paths require api_version >= 76")));
+    for bad in [
+        "[\"  \"]".to_string(),
+        r#"["bad\tcode"]"#.to_string(),
+        format!("[\"{}\"]", "x".repeat(129)),
+        format!("[{}]", ["\"no\""; 9].join(",")),
+    ] {
+        let errors = invalid(76, &format!("{valid}rejected_output = {bad}\n"));
+        assert!(
+            errors.iter().any(|e| e.contains("rejected_output must")),
+            "{bad}: {errors:?}"
+        );
+    }
+    let rewrites_credential = valid.replace("plugins/a.json", "auth.json");
+    assert!(invalid(76, &rewrites_credential)
+        .iter()
+        .any(|e| e.contains("not the credential file")));
+}
+
+#[test]
 fn either_generation_yolo_requires_api_76_and_flat_arms() {
     let body = "[[agent_integrations]]\ntool = \"opencode\"\ncommand = \"opencode\"\n\
                 [agent_integrations.launch]\noneshot_flag = \"run\"\n\

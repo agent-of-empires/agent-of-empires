@@ -256,12 +256,12 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sessions/s-1/acp/switch-agent",
     () => api.switchAcpAgent("s-1", "codex", "opus-4.7"),
-    { body: { target: "codex", model: "opus-4.7" } },
+    { body: { target: "codex", model: "opus-4.7" }, respond: json(switched) },
   ],
   [
     "POST /api/sessions/s-1/acp/switch-agent",
     () => api.switchAcpAgent("s-1", "claude", null, "manual"),
-    { body: { target: "claude", reason: "manual" } },
+    { body: { target: "claude", reason: "manual" }, respond: json(switched) },
   ],
   [
     "POST /api/sessions/s-1/acp/enable",
@@ -1417,6 +1417,15 @@ describe("ensureTerminal", () => {
     });
   });
 });
+it.each([
+  ["switchAcpAgent", () => api.switchAcpAgent("s1", "codex")],
+  ["acpEnable", () => api.acpEnable("s1")],
+])("%s throws the reason the server gives for a refusal", async (_name, call) => {
+  const message = "Nothing changed. Fix that file, then try again.";
+  fetchSpy.mockResolvedValueOnce(json({ error: "launch_settings_refused", message }, 409));
+  await expect(call()).rejects.toThrow(message);
+});
+
 describe("acpDisable", () => {
   it("sends the expected plan alone when the server picks the conversation", async () => {
     fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));

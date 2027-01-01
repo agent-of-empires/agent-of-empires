@@ -239,6 +239,8 @@ impl DockerContainer {
         self.runtime.inspect_container(&self.name)
     }
 
+    /// Whether this container carries the shared credential mounts `config`
+    /// asks for, from the same sources. The label only names the destinations.
     pub fn shared_credential_mounts_match(&self, config: &ContainerConfig) -> Result<Option<bool>> {
         self.runtime
             .shared_credential_mounts_match(&self.name, config)

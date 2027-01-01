@@ -93,8 +93,9 @@ mod types;
 
 pub use accessors::{resolved_agent_for, UNBOUND_STORE_HINT};
 pub use flags::{
-    sandbox_login_command, SandboxConfigUnreadable, SandboxLoginRequired, SandboxLoginUnsupported,
-    SessionBucket, StartBlocked,
+    sandbox_login_command, LaunchSettingsRefused, RefusedLaunch, SandboxConfigUnreadable,
+    SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, StartBlocked,
+    WorkspaceMountedElsewhere,
 };
 pub use lifecycle::lifecycle_in_progress_reason;
 pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservationError};
@@ -688,6 +689,42 @@ pub struct ScheduledPrompt {
 pub struct LaunchDeclaration {
     pub plugin: String,
     pub command: String,
+}
+
+/// The tool, stored command and declaration one launch resolved, so each step of
+/// that launch reads them instead of the plugin registry.
+#[derive(Clone)]
+pub(crate) struct LaunchPlan {
+    stored_command: String,
+    declaration: container_config::LaunchDeclaration,
+    /// The registry the declaration was read from. The wrapper identity and
+    /// host takeover lookups read it too, without the declaration's override
+    /// suppression.
+    registry: std::sync::Arc<crate::plugin::PluginRegistry>,
+}
+
+impl LaunchPlan {
+    fn for_instance(instance: &Instance) -> Result<Self> {
+        let registry = instance.launch_registry();
+        Ok(Self {
+            stored_command: instance.command.clone(),
+            declaration: container_config::LaunchDeclaration::for_instance(instance, &registry)?,
+            registry,
+        })
+    }
+
+    /// Whether `instance` still runs the tool and stored command this plan resolved.
+    fn plans(&self, instance: &Instance) -> bool {
+        self.declaration.tool() == instance.tool && self.stored_command == instance.command
+    }
+}
+
+impl std::fmt::Debug for LaunchPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchPlan")
+            .field("stored_command", &self.stored_command)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1359,12 +1396,29 @@ pub struct Instance {
     /// destructive steps of this launch: the come-up itself does not mint again.
     #[serde(skip)]
     before_start_minted_for_launch: bool,
+    /// The main checkout whose project settings the relaunch reads, on the copy of a row a
+    /// project attachment checks before it removes the container.
+    #[serde(skip)]
+    pub moves_to: Option<PathBuf>,
+    /// The next come-up replaces the container it finds, running or not, once its
+    /// replacement can be created.
+    #[serde(skip)]
+    replace_sandbox_container: bool,
+    /// The plan the sandbox come-up resolved, for the launch that prepares next.
+    #[serde(skip)]
+    planned_launch: Option<LaunchPlan>,
+    /// The plan of the launch step now running; declaration lookups answer from it.
+    #[serde(skip)]
+    launch_plan: Option<LaunchPlan>,
     /// The row is the Terminal destination a switch is preparing ahead of retirement: a reload
     /// from the store re-applies the pending agent rebind, so the container is the
     /// destination tool's. A running container built for another tool is the live runner's:
     /// it is left for retirement ([`container::DestinationContainerDeferred`]).
     #[serde(skip)]
     pub terminal_destination_preflight: bool,
+    /// This launch starts a fresh conversation, so it does not use a pending fork.
+    #[serde(skip)]
+    pub launches_fresh: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_started_at: Option<std::time::SystemTime>,

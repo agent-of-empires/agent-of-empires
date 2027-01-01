@@ -4,7 +4,7 @@
 use super::*;
 use crate::daemon::{ApiErrorCode, StopTerminalBody, StopTerminalOutcome};
 use crate::server::unused::{still_unused, ArchivedBy};
-use crate::session::ResumeAttemptPolicy;
+use crate::session::{LaunchSettingsRefused, RefusedLaunch, ResumeAttemptPolicy};
 
 /// Retry only a retirement capture that has not acquired registry authority.
 /// Attempts must drop native and store exclusion on contention, before waiting.
@@ -1804,6 +1804,11 @@ pub(crate) fn lifecycle_rejection(
     if let Some(hook) = error.downcast_ref::<crate::session::BeforeStartHookError>() {
         return Some(crate::server::api::before_start_hook_failed_response(hook));
     }
+    if let Some(refused) = error.downcast_ref::<crate::session::LaunchSettingsRefused>() {
+        return Some(crate::server::api::launch_settings_refused_response(
+            refused,
+        ));
+    }
     // A row a peer purged between the memory check and this write: the caller
     // is talking to a session that no longer exists, not to a busy one.
     if error.is::<crate::session::SessionGone>() {
@@ -3375,6 +3380,7 @@ pub async fn start_session(
                     RestartOrigin::Explicit,
                     None,
                     None,
+                    false,
                 ))
                 .await;
             }
@@ -3462,6 +3468,7 @@ pub(super) async fn explicit_restart(
         RestartOrigin::Explicit,
         swap.as_ref().map(|(_, claim)| claim.clone()),
         None,
+        false,
     ))
     .await;
     if response.status().is_success() || response.extensions().get::<RestartCaptureBusy>().is_some()
@@ -3760,14 +3767,20 @@ pub async fn restart_session(
 #[derive(Clone, Copy)]
 struct RestartCaptureBusy;
 
-/// Do not retry the operation on the current account after capture used its deadline.
-fn preferred_move_settled(response: &axum::response::Response) -> bool {
+/// Whether a preferred-account move answered for the operation: it succeeded, another lifecycle
+/// operation moved the session on first, or retirement capture used its deadline. Anything else
+/// falls back to the current account.
+pub(super) fn preferred_move_settled(response: &axum::response::Response) -> bool {
     if response.extensions().get::<RestartCaptureBusy>().is_some() {
         return true;
     }
-    let refused =
-        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false)
-            == Some(crate::daemon::ApiErrorCode::AccountSwapUnavailable);
+    let refused = matches!(
+        crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+        Some(
+            crate::daemon::ApiErrorCode::AccountSwapUnavailable
+                | crate::daemon::ApiErrorCode::LaunchSettingsRefused
+        )
+    );
     response.status().is_success() || (response.status() == StatusCode::CONFLICT && !refused)
 }
 
@@ -3866,6 +3879,14 @@ pub(super) fn account_targets(row: &Instance) -> Vec<String> {
 /// own tool while its `agent_name` still launches another account.
 fn changes_account(row: &Instance, tool: &str) -> bool {
     row.tool != tool || crate::session::conversation_carry::launched_account(row).is_some()
+}
+
+/// What a restart of `row` refused before any effect became.
+fn refused_unchanged(row: &Instance, body: &crate::daemon::RestartSessionBody) -> RefusedLaunch {
+    match body.tool.as_deref() {
+        Some(tool) if changes_account(row, tool) => RefusedLaunch::NothingSwitched,
+        _ => RefusedLaunch::NothingChanged,
+    }
 }
 
 /// Why a restart that demands an account swap (`require_account_carry`) is malformed: the
@@ -4171,6 +4192,17 @@ fn restore_undelivered_arguments(
     }
 }
 
+fn restart_replaces_container(
+    body: &crate::daemon::RestartSessionBody,
+    instance: &Instance,
+) -> bool {
+    body.discard_sandbox_container
+        || body
+            .tool
+            .as_ref()
+            .is_some_and(|tool| *tool != instance.tool)
+}
+
 fn admit_restart(
     row: &mut Instance,
     body: &crate::daemon::RestartSessionBody,
@@ -4461,105 +4493,117 @@ fn launch_rejection(
     Some(response)
 }
 
-/// The sandbox login admission of a restart, before it takes any lock or stops or discards
-/// anything: a refusal leaves the running agent and its container as they are. It resolves a
-/// `before_start` hook the cheap decision cannot see, here and not under the locks (a hook may
-/// call `aoe` on this session), and the strict re-checks under the locks then find the result.
-/// `None` admits the restart, or leaves a refusal it cannot decide (a store that will not
-/// open) to the restart's own steps.
-async fn admit_restart_sandbox_login(
-    state: &Arc<AppState>,
-    id: &str,
-    body: &crate::daemon::RestartSessionBody,
-    batch_generation: Option<u64>,
-    resume_policy: ResumeAttemptPolicy,
-) -> Option<axum::response::Response> {
-    let mut row = state
+/// A restart's locked checks passed up to a hook that may call back into AoE.
+#[derive(Debug, thiserror::Error)]
+#[error("the restart waits for its before_start hook")]
+struct RestartHookDue;
+
+/// Resolve the destination's hook without locks, then repeat admission under locks.
+async fn restart_after_hook(
+    state: Arc<AppState>,
+    id: String,
+    restart: Arc<crate::daemon::RestartSessionBody>,
+    expected_generation: Option<u64>,
+    restart_origin: RestartOrigin,
+    failover_claim: Option<Arc<FailoverClaim>>,
+) -> axum::response::Response {
+    let row = state
         .instances
         .read()
         .await
         .iter()
-        .find(|row| row.id == id && row.is_sandboxed())
-        .cloned()?;
-    // A restart a cheaper check refuses never runs the hook: those checks answer first.
-    if row.ensure_startable().is_err()
-        || matches!(row.status, Status::Creating | Status::Deleting)
-        || (state.cityhall_mode && !row.is_structured())
-        || *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy
-    {
-        return None;
-    }
-    let target = body
-        .profile
-        .as_deref()
-        .filter(|target| *target != row.source_profile)
-        .map(str::to_owned);
-    if let Some(target) = &target {
-        if !state
-            .canonical_metadata
-            .read()
-            .await
-            .profiles
-            .iter()
-            .any(|profile| profile.name == *target)
-        {
-            return None;
-        }
-    }
-    let (tool, command) = (body.tool.clone(), body.command_override.clone());
-    let expected_profile = body.expected_terminal_profile.clone();
-    let native_state = state.clone();
-    let checked = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        use crate::session::SessionStore;
+        .find(|row| row.id == id)
+        .cloned();
+    let Some(mut row) = row else {
+        return crate::server::api::session_not_found();
+    };
+    let (native_state, body) = (state.clone(), restart.clone());
+    let report_terminal = body.expected_terminal_profile.is_some();
+    let unchanged = refused_unchanged(&row, &body);
+    let resolved = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let _timeout = body.bound_hooks.then(|| {
+            crate::session::recovery::HookTimeoutScope::new(
+                crate::session::recovery::recovery_hook_timeout(),
+            )
+        });
         let id = row.id.clone();
         let open = |profile: &str| {
-            let store = crate::server::session_store::NativeSessionStore::open(
+            crate::server::session_store::NativeSessionStore::open(
                 native_state.clone(),
                 profile,
                 Some(id.clone()),
-            )?;
-            store.configuration(Some(profile))?;
-            anyhow::Ok(store)
+            )
         };
-        // The persisted row first, then the restart's settings over it: a reload after them
-        // would undo them, and the hook and the gate decide on the launch the restart makes.
+        // The persisted row first: a reload after the restart's settings would undo them.
         let source = open(&row.source_profile)?;
-        if let Err(error) = row.reconcile_from_store(&source) {
-            return match error.downcast_ref::<crate::session::LifecycleReservationError>() {
-                // The row is gone: the restart itself answers.
-                Some(crate::session::LifecycleReservationError::Superseded) => Ok(()),
-                _ => Err(error),
-            };
-        }
-        check_terminal_launch_target(&row, &row.source_profile, expected_profile.as_deref())?;
-        check_restart_batch_admission(&row, batch_generation)?;
+        row.reconcile_from_store(&source)?;
+        let target = body
+            .profile
+            .as_deref()
+            .filter(|target| *target != row.source_profile);
         apply_restart_settings(
             &mut row,
-            target.as_deref(),
-            tool.as_deref(),
-            command.as_deref(),
+            target,
+            body.tool.as_deref(),
+            body.command_override.as_deref(),
         );
         if !row.is_structured() {
-            row.check_resume_attempt(resume_policy)?;
+            let policy = if matches!(restart_origin, RestartOrigin::StartupRecovery) {
+                ResumeAttemptPolicy::Automatic
+            } else {
+                ResumeAttemptPolicy::HonorAutoResumeSetting
+            };
+            row.check_resume_attempt(policy)?;
         }
-        let launch_store = match &target {
-            Some(target) => open(target)?,
-            None => source,
-        };
-        row.resolve_before_start_for_restart(&launch_store, false)?;
-        row.ensure_sandbox_launchable_strict(&launch_store)
+        let launch_store = target.map_or(Ok(source), open)?;
+        row.resolve_due_before_start(&launch_store, &mut Instance::mint_before_start_env)
     })
     .await;
-    match checked {
-        Ok(Ok(())) => None,
-        Ok(Err(error)) => {
-            if batch_generation.is_some() && error.is::<LifecycleTargetError>() {
-                return lifecycle_rejection(state, &error);
-            }
-            launch_rejection(state, &error, body.expected_terminal_profile.is_some())
-        }
-        Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    if let Err(error) = resolved.unwrap_or_else(|error| Err(error.into())) {
+        let error = LaunchSettingsRefused::of_restart(error, unchanged);
+        return launch_rejection(&state, &error, report_terminal).unwrap_or_else(|| {
+            tracing::warn!(target: "http.api.sessions", session = %id, %error, "restart hook not run");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        });
     }
+    Box::pin(prepare_agent_session_inner(
+        state,
+        id,
+        Ok(None),
+        None,
+        AgentPreparation::Restart,
+        Some(restart),
+        expected_generation,
+        restart_origin,
+        failover_claim,
+        None,
+        true,
+    ))
+    .await
+}
+
+/// The last check of a restart before it stops the agent. `probe` is the row it launches.
+fn preflight_restart(
+    probe: &Instance,
+    store: &dyn crate::session::SessionStore,
+    body: &crate::daemon::RestartSessionBody,
+    outgoing: &Instance,
+    hook_resolved: bool,
+) -> anyhow::Result<()> {
+    let hook_due = probe
+        .preflight_relaunch(store, restart_replaces_container(body, outgoing))
+        .map_err(|error| {
+            LaunchSettingsRefused::of_restart(error, refused_unchanged(outgoing, body))
+        })?;
+    if hook_due {
+        // A consumed or superseded result does not authorize retirement.
+        anyhow::ensure!(
+            !hook_resolved,
+            crate::session::LifecycleReservationError::Superseded
+        );
+        return Err(RestartHookDue.into());
+    }
+    Ok(())
 }
 
 /// A prepared attempt is tied to its original launch route and settings.
@@ -4572,6 +4616,10 @@ fn keeps_prepared_restart_route(body: &crate::daemon::RestartSessionBody) -> boo
         && !body.require_account_carry
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "restart admission checks the destination against the original lifecycle and hook state"
+)]
 fn check_structured_restart_reservation(
     state: &Arc<AppState>,
     native: &crate::server::session_store::NativeSessionStore,
@@ -4580,6 +4628,7 @@ fn check_structured_restart_reservation(
     body: &crate::daemon::RestartSessionBody,
     restart_origin: RestartOrigin,
     resuming: bool,
+    hook_resolved: bool,
 ) -> anyhow::Result<()> {
     use crate::session::SessionStore;
     let mut probe = native
@@ -4660,50 +4709,46 @@ fn check_structured_restart_reservation(
     if parks_conversation {
         swapped_structured_selection_needs_new(&probe)?;
     }
-    if probe.is_sandboxed() {
-        // Strictly, under the locks, before the caller stops the worker; the target
-        // profile's store when the restart moves the session.
-        let target_native = body
-            .profile
-            .as_deref()
-            .filter(|target| *target != instance.source_profile)
-            .map(|target| {
-                crate::server::session_store::NativeSessionStore::open(
-                    state.clone(),
-                    target,
-                    Some(instance.id.clone()),
-                )
-            })
-            .transpose()?;
-        let mut gated = probe.clone();
-        if let Some(target) = &target_native {
-            gated.source_profile = target.storage().profile().to_owned();
-        }
-        gated.ensure_sandbox_launchable_strict(
-            target_native
-                .as_ref()
-                .map_or(native as &dyn SessionStore, |target| target),
-        )?;
-    }
-    if let Some(target) = body
+    let target_native = body
         .profile
         .as_deref()
         .filter(|target| *target != instance.source_profile)
-    {
-        let target_native = crate::server::session_store::NativeSessionStore::open(
-            state.clone(),
-            target,
-            Some(instance.id.clone()),
-        )?;
-        (&target_native as &dyn SessionStore).launch_configuration(instance.repo_config_path())?;
-        let rows = target_native.load()?;
+        .map(|target| {
+            crate::server::session_store::NativeSessionStore::open(
+                state.clone(),
+                target,
+                Some(instance.id.clone()),
+            )
+        })
+        .transpose()?;
+    let store = target_native
+        .as_ref()
+        .map_or(native as &dyn SessionStore, |target| target);
+    store
+        .launch_configuration(instance.repo_config_path())
+        .map_err(|error| {
+            LaunchSettingsRefused::of_restart(
+                LaunchSettingsRefused::of_check(&instance.id, error),
+                refused_unchanged(instance, body),
+            )
+        })?;
+    if let Some(target) = &target_native {
+        let rows = target.load()?;
         if rows.iter().any(|row| row.id == instance.id)
             || is_duplicate_session(rows.iter(), &probe.title, &probe.project_path, None)
         {
             return Err(duplicate_session_error(&probe.title));
         }
-    } else {
-        (native as &dyn SessionStore).launch_configuration(instance.repo_config_path())?;
+        probe.source_profile = target.storage().profile().to_owned();
+    }
+    // Under the locks, before the caller stops the worker.
+    match preflight_restart(&probe, store, body, instance, hook_resolved) {
+        // No agent runs to be kept: the launch refuses, and the session shows why.
+        Err(error)
+            if error.is::<crate::migrations::SandboxMigrationError>()
+                && !restart_replaces_container(body, instance)
+                && !state.acp_supervisor.has_unstopped_worker(&instance.id) => {}
+        checked => checked?,
     }
     Ok(())
 }
@@ -4715,6 +4760,7 @@ fn reserve_structured_restart(
     body: &crate::daemon::RestartSessionBody,
     restart_origin: RestartOrigin,
     pending: Option<PendingResume>,
+    hook_resolved: bool,
 ) -> anyhow::Result<(
     crate::server::session_store::NativeSessionStore,
     Instance,
@@ -4747,6 +4793,7 @@ fn reserve_structured_restart(
                 body,
                 restart_origin,
                 pending.is_some(),
+                hook_resolved,
             )?;
             let target = state.acp_supervisor.capture_retirement(&instance.id)?;
             let registry = pending
@@ -5273,6 +5320,7 @@ async fn finish_structured_restart(
             .await
         }
         Err(error) => {
+            let error = LaunchSettingsRefused::of_restart(error, RefusedLaunch::NotRestarted);
             if let Some(response) = lifecycle_rejection(state, &error) {
                 return keep_carry_failure(state, id, &error, response).await;
             }
@@ -5381,6 +5429,7 @@ pub(super) async fn prepare_agent_session(
         RestartOrigin::Explicit,
         None,
         None,
+        false,
     ))
     .await
 }
@@ -5401,6 +5450,7 @@ pub(super) async fn prepare_agent_session_for_send(
         RestartOrigin::Explicit,
         None,
         Some(admission),
+        false,
     ))
     .await
 }
@@ -5500,6 +5550,7 @@ pub(super) async fn failover_account_swap_with(
         },
         Some(claim.clone()),
         None,
+        false,
     ))
     .await;
     after_restart.await;
@@ -5710,6 +5761,7 @@ pub(crate) async fn recovery_restart(
         RestartOrigin::StartupRecovery,
         None,
         None,
+        false,
     ))
     .await
 }
@@ -5864,6 +5916,7 @@ pub(super) async fn start_imported_session(
         RestartOrigin::Explicit,
         None,
         None,
+        false,
     ))
     .await
 }
@@ -5895,6 +5948,7 @@ async fn prepare_agent_session_inner(
     restart_origin: RestartOrigin,
     failover_claim: Option<Arc<FailoverClaim>>,
     send_admission: Option<Arc<super::send::SendAdmission>>,
+    hook_resolved: bool,
 ) -> axum::response::Response {
     if preparation == AgentPreparation::Ensure && state.cityhall_mode {
         return crate::server::api::cityhall_response();
@@ -5959,7 +6013,6 @@ async fn prepare_agent_session_inner(
             return lifecycle_rejection(&state, &error.into())
                 .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
         }
-        // Before the sandbox login admission, which can run the `before_start` hook.
         // A shelved row keeps its own refusal (#4116), decided further down.
         if let Some(message) = row
             .as_ref()
@@ -5970,11 +6023,6 @@ async fn prepare_agent_session_inner(
                 crate::daemon::ApiErrorCode::HostOnlyAgentInSandbox,
                 format!("{message} Nothing changed."),
             );
-        }
-        if let Some(response) =
-            admit_restart_sandbox_login(&state, &id, body, batch_generation, resume_policy).await
-        {
-            return response;
         }
     }
     #[cfg(test)]
@@ -6198,10 +6246,13 @@ async fn prepare_agent_session_inner(
         };
     }
     let structured = instance.is_structured();
-    if structured && restart.is_some() && resume_reservation.is_none() {
+    if let Some(restart) = restart
+        .clone()
+        .filter(|_| structured && resume_reservation.is_none())
+    {
         let worker_state = state.clone();
         let candidate = instance.clone();
-        let restart_body = restart.clone().expect("restart body");
+        let restart_body = restart.clone();
         #[cfg(test)]
         launch_hook_gate::pause(&id, launch_hook_gate::Stage::BeforeReservation).await;
         let reserved = tokio::task::spawn_blocking(move || {
@@ -6212,6 +6263,7 @@ async fn prepare_agent_session_inner(
                 &restart_body,
                 restart_origin,
                 pending_resume,
+                hook_resolved,
             )
         })
         .await;
@@ -6226,7 +6278,23 @@ async fn prepare_agent_session_inner(
                 return structured_lifecycle_error(&state, &error);
             }
             Ok(Err(error)) => {
-                return lifecycle_rejection(&state, &error)
+                drop((guard, submission, namespace));
+                if error.is::<RestartHookDue>() {
+                    return restart_after_hook(
+                        state,
+                        id,
+                        restart,
+                        expected_generation,
+                        restart_origin,
+                        failover_claim,
+                    )
+                    .await;
+                }
+                if let Some(response) = lifecycle_rejection(&state, &error) {
+                    return response;
+                }
+                return sandbox_migration_response(&state, &id, &error)
+                    .await
                     .unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -6535,18 +6603,6 @@ async fn prepare_agent_session_inner(
                     }
                 }
             }
-            if probe.is_sandboxed() && !instance.is_structured() {
-                // Strictly, on what the session holds under these locks (the hook was resolved
-                // before them), and before anything below stops the agent or discards its
-                // container. A structured session was checked before its worker was stopped.
-                probe.ensure_sandbox_launchable_strict(
-                    target_native
-                        .as_ref()
-                        .map_or(&native as &dyn crate::session::SessionStore, |target| {
-                            target
-                        }),
-                )?;
-            }
             if let Some(target_native) = &target_native {
                 let rows = target_native.storage().load()?;
                 if rows.iter().any(|row| row.id == outgoing.id)
@@ -6554,6 +6610,16 @@ async fn prepare_agent_session_inner(
                 {
                     return Err(duplicate_session_error(&probe.title));
                 }
+            }
+            // A structured session was checked before its worker was stopped.
+            if !instance.is_structured() {
+                let store = target_native
+                    .as_ref()
+                    .map_or(&native as &dyn crate::session::SessionStore, |target| {
+                        target
+                    });
+                probe.check_resume_attempt(resume_policy)?;
+                preflight_restart(&probe, store, body, &instance, hook_resolved)?;
             }
             // Capture using the outgoing tool/profile, before the atomic edit parks its SID.
             if !outgoing.is_structured() {
@@ -6846,13 +6912,9 @@ async fn prepare_agent_session_inner(
         // Everything from here to the pane runs after the row recorded the replaced arguments,
         // so a failure must put them back: nothing delivered that prompt and a retry of the
         // same restart still owes it.
-        let discard_sandbox_container = worker_restart.as_ref().is_some_and(|body| {
-            body.discard_sandbox_container
-                || body
-                    .tool
-                    .as_ref()
-                    .is_some_and(|tool| *tool != instance.tool)
-        });
+        let discard_sandbox_container = worker_restart
+            .as_ref()
+            .is_some_and(|body| restart_replaces_container(body, &instance));
         if discard_sandbox_container && started.is_structured() {
             if let Err(error) =
                 started.discard_reserved_restart_container(store, reservation_generation)
@@ -6894,6 +6956,13 @@ async fn prepare_agent_session_inner(
                     }
                 }
                 restore_replaced_arguments(&mut started, reservation_generation, store);
+                // The row is not adopted after a failed preparation, so its reason goes alone.
+                if let Some(refused) = error.downcast_ref::<LaunchSettingsRefused>() {
+                    if let Err(error) = native.adopt_last_error(&started, refused.to_string()) {
+                        tracing::warn!(target: "http.api.sessions", session = %started.id, %error,
+                            "refused launch reason not published");
+                    }
+                }
                 return Err(error);
             }
         };
@@ -6911,6 +6980,18 @@ async fn prepare_agent_session_inner(
         )))
     })
     .await;
+    if matches!(&result, Ok(Err(error)) if error.is::<RestartHookDue>()) {
+        let restart = restart.expect("restart body");
+        return restart_after_hook(
+            state,
+            id,
+            restart,
+            expected_generation,
+            restart_origin,
+            failover_claim,
+        )
+        .await;
+    }
     #[cfg(test)]
     launch_hook_gate::pause(&id, launch_hook_gate::Stage::BeforeHooks).await;
     let reason = restart_reason(restart_origin, restart.as_deref());
@@ -7224,6 +7305,16 @@ async fn prepare_agent_session_inner(
         Ok(Err(error)) => Err(error),
         Err(error) => Err(error.into()),
     };
+    let outcome = outcome.map_err(|error| match error.downcast_ref() {
+        // A restart's own check refuses before it changes anything, and says so.
+        Some(LaunchSettingsRefused {
+            outcome: RefusedLaunch::NotStarted,
+            ..
+        }) if preparation == AgentPreparation::Restart => {
+            LaunchSettingsRefused::of_restart(error, RefusedLaunch::NotRestarted)
+        }
+        _ => error,
+    });
     let migration_failure = outcome
         .as_ref()
         .err()
@@ -7829,6 +7920,7 @@ mod durable_stop_tests {
                 &crate::daemon::RestartSessionBody::default(),
                 RestartOrigin::Explicit,
                 None,
+                false,
             )
         });
         tokio::select! {
@@ -8411,6 +8503,45 @@ mod durable_stop_tests {
         .await;
     }
 
+    /// The move is planned from the row the restart will save, and a kept container that is not
+    /// running moves its store too.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_deferred_store_move_keeps_the_agent_the_restart_would_stop() -> anyhow::Result<()> {
+        for change in ["none", "tool", "profile"] {
+            let fixture = MigrationFixture::new("deferred")?;
+            let mut row = fixture.row.clone();
+            row.runtime = crate::session::View::Structured;
+            row.acp_session_id = Some("retained-native-conversation".into());
+            row.status = Status::Running;
+            crate::session::create_profile("other")?;
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![row.clone()],
+            );
+            crate::server::test_support::seed_instances_on_disk_for_test("other", vec![]);
+            let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            state.acp_supervisor.test_insert_worker(&row.id).await;
+            let body = crate::daemon::RestartSessionBody {
+                tool: (change == "tool").then(|| "claude".into()),
+                profile: (change == "profile").then(|| "other".into()),
+                ..Default::default()
+            };
+            let (app, id) = (State(state.clone()), Path(row.id.clone()));
+            let response = restart_session(app, id, HeaderMap::new(), Ok(Some(Json(body)))).await;
+            let code = crate::daemon::ApiErrorCode::SandboxMigrationDeferred;
+            assert_eq!(response.status(), code.status(), "{change}");
+            let sent = &response.headers()[crate::daemon::ERROR_CODE_HEADER];
+            assert_eq!(sent, code.as_str(), "{change}");
+            assert!(state.acp_supervisor.is_running(&row.id).await, "{change}");
+            let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+            assert_eq!(stored.tool, row.tool, "{change}");
+            assert_eq!(stored.status, Status::Running, "{change}");
+        }
+        Ok(())
+    }
+
     async fn live_runner(row: &Instance) -> (tokio::process::Child, WorkerRecord) {
         let child = tokio::process::Command::new("sleep")
             .arg("60")
@@ -8528,6 +8659,7 @@ mod durable_stop_tests {
                 &crate::daemon::RestartSessionBody::default(),
                 RestartOrigin::Explicit,
                 None,
+                false,
             )
         })
         .await

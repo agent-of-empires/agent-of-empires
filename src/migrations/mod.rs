@@ -498,13 +498,37 @@ pub fn migrate_sandbox_store_for_with(
     reporter: Option<progress::Reporter>,
     store: &dyn crate::session::SessionStore,
     runtime: &crate::containers::ContainerRuntime,
+    planned: Option<&crate::session::config::container_config::LaunchDeclaration>,
 ) -> Result<()> {
     if get_current_version() < 27 {
         return Ok(());
     }
     let _installed = progress::install(reporter);
     v027_isolate_sandbox_stores::migrate_instance(id, store, runtime)?;
-    v033_isolate_sandbox_content::migrate_instance(id, runtime)
+    v033_isolate_sandbox_content::migrate_instance(id, runtime, planned)
+}
+
+/// Refuse with [`SandboxMigrationError::Deferred`] when
+/// [`migrate_sandbox_store_for_with`] would leave the store of a launch of `tool`
+/// pending even with the session's own container stopped. `launched` is the row that launch
+/// will save, when it is not stored yet; its structured runner is then stopped too.
+pub(crate) fn ensure_sandbox_store_can_move(
+    id: &str,
+    store: &dyn crate::session::SessionStore,
+    runtime: &crate::containers::ContainerRuntime,
+    tool: &str,
+    launched: Option<&crate::session::Instance>,
+) -> Result<()> {
+    let deferral = match v027_isolate_sandbox_stores::launch_deferral(id, store, runtime, launched)?
+    {
+        Some(message) => Some(message),
+        None => v033_isolate_sandbox_content::launch_deferral(id, tool, launched)
+            .context(SandboxMigrationError::Failed)?,
+    };
+    match deferral {
+        Some(message) => Err(anyhow::Error::new(SandboxMigrationError::Deferred).context(message)),
+        None => Ok(()),
+    }
 }
 
 /// A live daemon or concurrent migration blocks the schema write. Callers

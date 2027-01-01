@@ -97,30 +97,12 @@ mod tests {
     #[serial_test::serial]
     fn tool_swap_restart_removes_container_only_after_owning_launch_reservation() {
         use crate::session::{LifecycleOperation, LifecycleReservation, SandboxInfo};
-        use std::os::unix::fs::PermissionsExt;
 
         let temp = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let bin = temp.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let calls = temp.path().join("runtime-calls");
-        // Record every runtime call; only removal succeeds, so an owned
-        // relaunch stops at container creation instead of reaching tmux.
-        for binary in ["docker", "podman", "container"] {
-            let script = bin.join(binary);
-            std::fs::write(
-                &script,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                     if [ \"$1\" = rm ]; then exit 0; fi\n\
-                     echo 'permission denied' >&2\nexit 1\n",
-                    calls.display()
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let _path = crate::session::test_support::path_prepended(&bin);
+        // Its container is of the session's own tool, so only the discard removes it.
+        let (_runtime, calls) =
+            crate::session::test_support::removable_container_runtime(temp.path(), "codex");
 
         let profile = "restart-discard-reservation";
         let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
