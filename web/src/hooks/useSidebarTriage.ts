@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { sessionReadWatermark, type SessionReadSubscribe } from "./useSessions";
 
 import {
@@ -35,11 +35,101 @@ function reportFailure(result: TriageResult, message: string): void {
   if (!result.ok && !result.skipped) reportError(message);
 }
 
-export function useSidebarTriage(workspaces: readonly Workspace[], subscribeToReads?: SessionReadSubscribe) {
+export interface SessionPinActions {
+  getSnapshot(): ReadonlyMap<string, OptimisticTriage>;
+  subscribe(listener: () => void): () => void;
+  confirmRead(sessions: readonly SessionResponse[], started: number): void;
+  pin(id: string, pinned: boolean): Promise<{ ok: boolean; skipped: boolean }>;
+  hide(id: string, hidden: boolean): Promise<SessionResponse | null>;
+}
+
+/** One owner per dashboard, independent of which action menu is mounted. */
+export function createSessionPinActions(): SessionPinActions {
+  let pending = new Map<string, OptimisticTriage>();
+  // The PATCH receipt arms confirmation without changing the rendered pin snapshot.
+  const readAfter = new WeakMap<OptimisticTriage, number>();
+  const listeners = new Set<() => void>();
+  const writes = new Map<string, Promise<SessionResponse | null>>();
+
+  function publish(next: Map<string, OptimisticTriage>) {
+    pending = next;
+    for (const listener of listeners) listener();
+  }
+
+  function clear(id: string, intent: OptimisticTriage | undefined) {
+    if (!intent || pending.get(id) !== intent) return;
+    const next = new Map(pending);
+    next.delete(id);
+    publish(next);
+  }
+
+  // Pin clears Hide and Hide clears Pin. Send both in intent order per Session.
+  async function write(id: string, send: () => Promise<SessionResponse | null>) {
+    const previous = writes.get(id);
+    const writing = previous ? previous.then(send) : send();
+    writes.set(id, writing);
+    try {
+      return await writing;
+    } finally {
+      if (writes.get(id) === writing) writes.delete(id);
+    }
+  }
+
+  return {
+    getSnapshot: () => pending,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    confirmRead(sessions: readonly SessionResponse[], started) {
+      if (pending.size === 0) return;
+      let next: Map<string, OptimisticTriage> | undefined;
+      for (const row of sessions) {
+        const intent = pending.get(row.id);
+        if (intent && started > (readAfter.get(intent) ?? Infinity) && intent.pinned === (row.pinned_at != null)) {
+          next ??= new Map(pending);
+          next.delete(row.id);
+        }
+      }
+      if (next) publish(next);
+    },
+    async pin(id: string, pinned: boolean) {
+      reportFeatureUse("pin_toggle");
+      const intent = withOverride(undefined, { sessionId: id, pinned });
+      publish(new Map(pending).set(id, intent));
+      const row = await write(id, () => setSessionPin(id, pinned));
+      const superseded = pending.get(id) !== intent;
+      if (row) readAfter.set(intent, sessionReadWatermark());
+      else clear(id, intent);
+      return { ok: row !== null, skipped: superseded };
+    },
+    async hide(id: string, hidden: boolean) {
+      const pinBefore = pending.get(id);
+      const row = await write(id, () => setSessionHidden(id, hidden));
+      if (row && hidden) clear(id, pinBefore);
+      return row;
+    },
+  };
+}
+
+export function useSidebarTriage(
+  workspaces: readonly Workspace[],
+  subscribeToReads?: SessionReadSubscribe,
+  sharedPins?: SessionPinActions,
+) {
+  const [localPins] = useState(() => sharedPins ?? createSessionPinActions());
+  const pins = sharedPins ?? localPins;
+  const pendingPins = useSyncExternalStore(pins.subscribe, pins.getSnapshot);
   const [overlay, setOverlay] = useState<Map<string, OptimisticTriage>>(() => new Map());
-  const reconcileRead = useCallback((sessions: readonly SessionResponse[], started: number) => {
-    setOverlay((prev) => reconcileSessionRead(prev, sessions, started));
-  }, []);
+  const reconcileRead = useCallback(
+    (sessions: readonly SessionResponse[], started: number) => {
+      setOverlay((prev) => reconcileSessionRead(prev, sessions));
+      if (!sharedPins) pins.confirmRead(sessions, started);
+    },
+    [pins, sharedPins],
+  );
   useEffect(() => {
     if (!subscribeToReads) return;
     const unsubscribe = subscribeToReads(reconcileRead);
@@ -62,8 +152,8 @@ export function useSidebarTriage(workspaces: readonly Workspace[], subscribeToRe
   }, []);
 
   const optimisticFor = useCallback(
-    (workspace: Workspace): RowOptimistic => optimisticForRow(overlay, workspace),
-    [overlay],
+    (workspace: Workspace): RowOptimistic => optimisticForRow(overlay, workspace, pendingPins),
+    [overlay, pendingPins],
   );
 
   const triage = useCallback(
@@ -85,47 +175,13 @@ export function useSidebarTriage(workspaces: readonly Workspace[], subscribeToRe
     [setOverride],
   );
 
-  // Pin actions per Session, so a Hide can tell whether one came after it.
-  const pinActions = useRef(new Map<string, number>());
-  const pinVisibilityWrites = useRef(new Map<string, Promise<SessionResponse | null>>());
-  // Pin clears Hide and Hide clears Pin, so both writes use the same per-Session queue.
-  const writePinOrVisibility = useCallback(async (id: string, send: () => Promise<SessionResponse | null>) => {
-    const queue = pinVisibilityWrites.current;
-    const previous = queue.get(id);
-    const writing = previous ? previous.then(send) : send();
-    queue.set(id, writing);
-    try {
-      return await writing;
-    } finally {
-      if (queue.get(id) === writing) queue.delete(id);
-    }
-  }, []);
-
   const pin = useCallback(
     async (ws: Workspace, pinned: boolean): Promise<TriageResult> => {
       const id = ws.sessions[0]?.id;
       if (!id) return { workspaceId: ws.id, ok: false, skipped: true };
-      reportFeatureUse("pin_toggle");
-      const action = (pinActions.current.get(id) ?? 0) + 1;
-      pinActions.current.set(id, action);
-      const pinWrite = { readAfter: Infinity };
-      setOverride(ws.id, id, { pinned, pinWrite });
-      const row = await writePinOrVisibility(id, () => setSessionPin(id, pinned));
-      const key = optimisticKey(ws.id, id);
-      const readAfter = sessionReadWatermark();
-      setOverlay((prev) => {
-        const held = prev.get(key);
-        if (held?.pinWrite !== pinWrite) return prev;
-        const next = new Map(prev);
-        next.set(
-          key,
-          withOverride(held, row ? { pinWrite: subscribeToReads ? { readAfter } : undefined } : { pinned: null }),
-        );
-        return next;
-      });
-      return { workspaceId: ws.id, ok: row !== null, skipped: pinActions.current.get(id) !== action };
+      return { workspaceId: ws.id, ...(await pins.pin(id, pinned)) };
     },
-    [setOverride, subscribeToReads, writePinOrVisibility],
+    [pins],
   );
 
   const archive = useCallback(
@@ -173,18 +229,11 @@ export function useSidebarTriage(workspaces: readonly Workspace[], subscribeToRe
         return;
       }
       const hidden = s.hidden_at == null;
-      const pinsBefore = pinActions.current.get(s.id);
-      void writePinOrVisibility(s.id, () => setSessionHidden(s.id, hidden)).then((row) => {
+      void pins.hide(s.id, hidden).then((row) => {
         if (row == null) reportError(hidden ? "Failed to hide session" : "Failed to unhide session");
-        // Hide clears the pin on the Daemon, so no poll would confirm a pin still pending here.
-        else if (hidden && pinActions.current.get(s.id) === pinsBefore)
-          setOverlay(
-            (prev) =>
-              new Map([...prev].map(([k, o]) => [k, o.sessionId === s.id ? withOverride(o, { pinned: null }) : o])),
-          );
       });
     },
-    [groupHiddenToggle, writePinOrVisibility],
+    [groupHiddenToggle, pins],
   );
 
   const reclaimOwnership = useCallback((sessionId: string) => {

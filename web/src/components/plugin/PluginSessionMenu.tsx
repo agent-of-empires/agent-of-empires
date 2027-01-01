@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BUTTON_GHOST, BUTTON_PRIMARY, INPUT } from "../../lib/surfaces";
 import { createPortal } from "react-dom";
-import { useSidebarTriage } from "../../hooks/useSidebarTriage";
+import { useSidebarTriage, type SessionPinActions } from "../../hooks/useSidebarTriage";
 import type { SessionReadSubscribe } from "../../hooks/useSessions";
 import { renameSession, type RuntimeCursor } from "../../lib/api";
 import type { PageMenuItem } from "../../lib/pluginBridge";
@@ -43,6 +43,7 @@ type TriageHandlers =
 interface Props extends Omit<RowObservation, "onSessionMutation"> {
   observedById: Record<string, RuntimeCursor>;
   onSessionRead: SessionReadSubscribe;
+  sessionPins?: SessionPinActions;
   request: SessionMenuRequest;
   workspaces: readonly Workspace[];
   readOnly: boolean;
@@ -64,9 +65,18 @@ export function PluginSessionMenu(props: Props) {
   return <ScopedMenu key={props.request.sessionId} {...props} />;
 }
 
-function ScopedMenu({ request, workspaces, readOnly, handlers, observedById, runtimeEpoch, onSessionRead }: Props) {
+function ScopedMenu({
+  request,
+  workspaces,
+  readOnly,
+  handlers,
+  observedById,
+  runtimeEpoch,
+  onSessionRead,
+  sessionPins,
+}: Props) {
   const scoped = useMemo(() => scopeTo(workspaces, request.sessionId), [workspaces, request.sessionId]);
-  const triage = useSidebarTriage(scoped, onSessionRead);
+  const triage = useSidebarTriage(scoped, onSessionRead, sessionPins);
   const [workspace] = scoped;
   if (!workspace) return <Unknown key={request.key} onClose={request.onClose} />;
   return (

@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { SessionResponse, Workspace } from "../lib/types";
 import type * as ApiModule from "../lib/api";
-import { useSidebarTriage } from "./useSidebarTriage";
+import { createSessionPinActions, useSidebarTriage } from "./useSidebarTriage";
 import {
   fetchSessions,
   fetchTrashedSessions,
@@ -298,18 +298,22 @@ describe("useSidebarTriage pending actions", () => {
     ["drops a pending pin once Hide, which unpins, succeeds", accepted, false, null],
     ["keeps a pending pin when Hide fails", null, false, true],
     ["keeps a pin made while Hide was in flight", accepted, true, true],
-  ])("%s", async (_name, row, pinAgain, expected) => {
+  ])("%s across menu unmount", async (_name, row, pinAgain, expected) => {
     vi.mocked(setSessionPin).mockResolvedValue(accepted);
-    let answerHide!: (row: SessionResponse | null) => void;
-    vi.mocked(setSessionHidden).mockReturnValue(new Promise((resolve) => (answerHide = resolve)));
-    const { result } = renderHook(() => useSidebarTriage(slices));
+    const hide = Promise.withResolvers<SessionResponse | null>();
+    vi.mocked(setSessionHidden).mockReturnValue(hide.promise);
+    const pins = createSessionPinActions();
+    const sidebar = renderHook(() => useSidebarTriage(slices, undefined, pins));
+    const menu = renderHook(() => useSidebarTriage(slices, undefined, pins));
 
-    await act(async () => result.current.pinToggle(archivedSlice, true));
-    await act(async () => result.current.hideToggle(archivedSlice.sessions[0]!));
-    if (pinAgain) await act(async () => result.current.pinToggle(archivedSlice, true));
-    await act(async () => answerHide(row));
+    await act(async () => sidebar.result.current.pinToggle(archivedSlice, true));
+    await act(async () => menu.result.current.hideToggle(archivedSlice.sessions[0]!));
+    expect(setSessionHidden).toHaveBeenCalledWith("a", true);
+    menu.unmount();
+    if (pinAgain) await act(async () => sidebar.result.current.pinToggle(archivedSlice, true));
+    await act(async () => hide.resolve(row));
 
-    expect(result.current.optimisticFor(archivedSlice).pinned).toBe(expected);
+    expect(sidebar.result.current.optimisticFor(archivedSlice).pinned).toBe(expected);
   });
 
   it.each([

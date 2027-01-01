@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentProps,
   type ReactNode,
 } from "react";
@@ -44,6 +45,7 @@ import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
+import { createSessionPinActions } from "./hooks/useSidebarTriage";
 import { useNeedsYouCount, usePhoneNeedsYou } from "./hooks/useNeedsYouCount";
 import { useStatusSounds } from "./hooks/useStatusSounds";
 import { closeModals, shownModals } from "./hooks/useFocusTrap";
@@ -156,7 +158,6 @@ import {
   deleteProject,
   setSessionUnread,
   killTerminal,
-  setSessionPin,
   setSessionArchive,
   setSessionSnooze,
   trashSession,
@@ -646,8 +647,6 @@ const noop = (): void => {};
 
 // "snooze" opens the picker, counted when a duration is picked; trash and restore are core.
 const SESSION_STATE_FEATURE: Partial<Record<SessionStateAction, FeatureUse>> = {
-  pin: "pin_toggle",
-  unpin: "pin_toggle",
   archive: "archive_toggle",
   unarchive: "archive_toggle",
   unsnooze: "snooze_toggle",
@@ -776,6 +775,8 @@ function AppContent({
     retry: retrySessions,
     applyPushedStatus,
   } = useSessions();
+  const [sessionPins] = useState(createSessionPinActions);
+  useEffect(() => onSessionRead(sessionPins.confirmRead), [onSessionRead, sessionPins]);
   const aboutWatch = useAboutWatch();
   const workspaces = useWorkspaces(sessions);
   // Creates whose outcome the wizard never learned keep reconciling here, past its unmount. A focus window cannot
@@ -2820,9 +2821,12 @@ function AppContent({
         await handleRestoreSession([id]);
         return;
       }
-      const run: Record<Exclude<SessionStateAction, "snooze" | "untrash">, () => Promise<SessionResponse | null>> = {
-        pin: () => setSessionPin(id, true),
-        unpin: () => setSessionPin(id, false),
+      if (action === "pin" || action === "unpin") {
+        const result = await sessionPins.pin(id, action === "pin");
+        if (!result.ok && !result.skipped) reportError(`Failed to ${action} session`);
+        return;
+      }
+      const run: Record<typeof action, () => Promise<SessionResponse | null>> = {
         archive: () => setSessionArchive(id, true),
         unarchive: () => setSessionArchive(id, false),
         unsnooze: () => setSessionSnooze(id, null),
@@ -2834,7 +2838,7 @@ function AppContent({
       if (result) applySession(result);
       else reportError(`Failed to ${action} session`);
     },
-    [applySession, handleRestoreSession],
+    [applySession, handleRestoreSession, sessionPins],
   );
 
   // A phone keeps the Session's other views in the header's ⋯, as Claude's app does: the agent fills the screen,
@@ -2866,6 +2870,7 @@ function AppContent({
       request={request}
       workspaces={workspaces}
       onSessionRead={onSessionRead}
+      sessionPins={sessionPins}
       readOnly={caps.readOnly}
       observedById={observedById}
       runtimeEpoch={runtimeEpoch}
@@ -2881,6 +2886,9 @@ function AppContent({
     />
   );
   const cycleTap = useCycleModeTap(refreshSessions, activeSession?.id, activeSession?.agent_mode);
+  const phonePin = useSyncExternalStore(sessionPins.subscribe, () =>
+    singlePane && activeSession ? sessionPins.getSnapshot().get(activeSession.id)?.pinned : undefined,
+  );
   const phoneSessionItems = useMemo<ComponentProps<typeof TopBar>["sessionItems"]>(() => {
     if (!singlePane || !activeSession) return undefined;
     const s = activeSession;
@@ -2933,7 +2941,7 @@ function AppContent({
       }
     }
     items.push(
-      s.pinned_at != null
+      (phonePin ?? s.pinned_at != null)
         ? { label: "Unpin", icon: PinOff, onClick: () => void handleSessionStateAction(s.id, "unpin") }
         : { label: "Pin", icon: Pin, onClick: () => void handleSessionStateAction(s.id, "pin") },
       s.snoozed_until != null
@@ -2963,6 +2971,7 @@ function AppContent({
     caps.canUseTerminal,
     rightPanelView,
     cycleTap,
+    phonePin,
     handleSessionStateAction,
     handleStopSession,
     deviceSurface.canChoose,
@@ -3894,6 +3903,7 @@ function AppContent({
                     runtimeEpoch={runtimeEpoch}
                     onSessionMutation={applySessionMutation}
                     onSessionRead={onSessionRead}
+                    sessionPins={sessionPins}
                     groupBy={sidebar.groupBy}
                     sort={sidebar.sort}
                     onGroupByChange={sidebar.selectGroupBy}

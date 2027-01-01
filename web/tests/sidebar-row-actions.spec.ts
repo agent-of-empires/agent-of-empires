@@ -1,8 +1,9 @@
 // The open Session's actions sit on its sidebar row (#6425): a ⋯ shown on hover, on the row's focus and always on the
 // open row, opening the row's right-click menu.
 
-import { test, expect, observeFor } from "./helpers/mockedTest";
+import { test, expect, observeFor, publishedRequests, waitForResponseBody } from "./helpers/mockedTest";
 import { sessionResponse } from "./helpers/sessions";
+import { openMobileSidebar } from "./helpers/sidebar";
 
 const SESSIONS = [
   sessionResponse({ id: "plan", title: "Plan", project_path: "/repo/shop", status: "Idle" }),
@@ -55,4 +56,110 @@ test("a row's ⋯ shows on hover and on the open row, opens its menu, and keeps 
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
   await expect(row("Plan")).toBeFocused();
+});
+
+test("phone title Hide wins over a phone overflow Pin queued behind sidebar Unpin", async ({ page }) => {
+  const mark = "2026-01-01T00:00:00Z";
+  let plan = { ...SESSIONS[0]!, pinned_at: mark as string | null, hidden_at: null as string | null, hidden: false };
+  let revision = 1;
+  const headers = () => ({ "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": String(revision) });
+  const listPath = "/api/sessions?state=untrashed";
+  const pinPath = "/api/sessions/plan/pin";
+  const hiddenPath = "/api/sessions/plan/hidden";
+  const unpinStarted = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const replies: string[] = [];
+
+  await page.route(/\/api\/sessions(\?.*)?$/, (route) =>
+    route.fulfill({ headers: headers(), json: { sessions: [plan, SESSIONS[1]], workspace_ordering: [] } }),
+  );
+  await page.route(
+    (url) => url.pathname === pinPath,
+    async (route) => {
+      const request = route.request();
+      expect(request.method()).toBe("PATCH");
+      const body = request.postDataJSON() as { pinned: boolean };
+      expect(body).toEqual({ pinned: expect.any(Boolean) });
+      const { pinned } = body;
+      // Unpin commits before its reply, so a list read can expose Pin even on the old phone overflow.
+      // If that overflow sends Pin early, delay its commit so it can still overtake the later Hide.
+      if (pinned) await release.promise;
+      plan = { ...plan, pinned_at: pinned ? mark : null, ...(pinned && { hidden_at: null, hidden: false }) };
+      revision += 1;
+      const response = { headers: headers(), json: plan };
+      if (!pinned) {
+        unpinStarted.resolve();
+        await release.promise;
+      }
+      await route.fulfill(response);
+      replies.push(pinned ? "pin" : "unpin");
+    },
+  );
+  await page.route(
+    (url) => url.pathname === hiddenPath,
+    async (route) => {
+      expect(route.request().method()).toBe("PATCH");
+      expect(route.request().postDataJSON()).toEqual({ hidden: true });
+      plan = { ...plan, hidden_at: mark, hidden: true, pinned_at: null };
+      revision += 1;
+      await route.fulfill({ headers: headers(), json: plan });
+      replies.push("hide");
+    },
+  );
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/session/plan");
+  await page.getByRole("button", { name: "Actions for Plan", exact: true }).click();
+  const pin = page.getByTestId("sidebar-context-menu-pin");
+  await expect(pin).toHaveAttribute("aria-pressed", "true");
+  try {
+    await pin.click();
+    await unpinStarted.promise;
+    await expect(pin).toHaveAttribute("aria-pressed", "false");
+    await page.keyboard.press("Escape");
+    await page.waitForResponse(
+      (response) => response.url().endsWith(listPath) && response.headers()["aoe-runtime-revision"] === "2",
+    );
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    const more = page.locator("header").getByRole("button", { name: "More options", exact: true });
+    await more.click();
+    await page.getByRole("menuitem", { name: "Pin", exact: true }).click();
+    await expect(more).toHaveAttribute("aria-expanded", "false");
+
+    await page.getByTestId("session-title-pill").click();
+    const backdrop = page.getByTestId("plugin-session-menu-backdrop");
+    await expect(backdrop).toHaveAttribute("data-armed", "true");
+    await page.getByTestId("sidebar-context-menu-more").click();
+    await page.getByTestId("sidebar-context-menu-hide").click();
+    await expect(backdrop).toHaveCount(0);
+    // An uncoordinated title menu sends Hide right away. Let that request finish before releasing Pin;
+    // a coordinated menu queues Hide, so waiting for it here would deadlock.
+    if ((await publishedRequests(page, hiddenPath, "PATCH")).length > 0) {
+      await waitForResponseBody(page, hiddenPath);
+    }
+  } finally {
+    release.resolve();
+  }
+
+  await expect.poll(() => [...replies].sort()).toEqual(["hide", "pin", "unpin"]);
+  const poll = await page.waitForRequest((request) => request.method() === "GET" && request.url().endsWith(listPath));
+  const response = (await poll.response())!;
+  expect(response.headers()["aoe-runtime-revision"]).toBe(String(revision));
+  const snapshot = (await response.json()) as { sessions: (typeof plan)[] };
+  expect
+    .soft(
+      snapshot.sessions.find((session) => session.id === "plan"),
+      "server row after the writes drain",
+    )
+    .toMatchObject({ hidden: true, hidden_at: mark, pinned_at: null });
+
+  await openMobileSidebar(page);
+  await page.getByTestId("sidebar-hidden-toggle").click();
+  const hiddenRow = page
+    .getByTestId("sidebar-hidden-section")
+    .getByTestId("sidebar-session-row")
+    .filter({ hasText: "Plan" });
+  await expect(hiddenRow).toBeVisible();
+  await expect(hiddenRow.getByTestId("sidebar-pinned-mark")).toHaveCount(0);
 });
