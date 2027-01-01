@@ -11,17 +11,14 @@ import { useRestartSession } from "./useRestartSession";
 const info = vi.fn();
 const error = vi.fn();
 
-const reply = (status: number, body = "") => ({
-  ok: status < 300,
-  status,
-  headers: new Headers(),
-  text: async () => body,
-  json: async () => JSON.parse(body),
-});
+const reply = (status: number, body = "") => new Response(body, { status });
 
 beforeEach(() => {
   toastBus.handler = { info, error, push: vi.fn(), openLink: vi.fn(), action: vi.fn(), infoAction: vi.fn() };
-  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply(200)));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockImplementation(async () => reply(200)),
+  );
 });
 
 afterEach(() => {
@@ -33,9 +30,11 @@ afterEach(() => {
 
 function setup(over: Partial<SessionResponse>) {
   const session = makeSession({ id: "s1", view: "structured", ...over });
-  const { result } = renderHook(() => useRestartSession(() => [session]));
+  const { result, rerender } = renderHook((sessions: SessionResponse[]) => useRestartSession(sessions), {
+    initialProps: [session],
+  });
   const run = (step: (hook: typeof result.current) => void) => act(async () => step(result.current));
-  return { session, result, run };
+  return { session, result, rerender, run };
 }
 
 describe("useRestartSession", () => {
@@ -66,8 +65,19 @@ describe("useRestartSession", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["moved to another view", { view: "terminal" }, ["/api/sessions/s1/restart"]],
+    ["gone to sleep", { dormant: true }, []],
+  ] as const)("confirms against a Session that has %s since it asked", async (_, change, requests) => {
+    const { session, rerender, run } = setup({ status: "Running" });
+    await run((hook) => hook.request("s1"));
+    rerender([{ ...session, ...change }]);
+    await run((hook) => hook.confirm());
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(requests);
+  });
+
   const json = (code: string, message?: string) => JSON.stringify({ error: code, message });
-  const noRawCode = expect.stringMatching(/^[^_]+$/);
+  const unconfirmed = "Could not confirm the agent restarted. Check the session before trying again.";
 
   it.each([
     ["structured", json("session_archived", "Unarchive it first."), "Unarchive it first."],
@@ -82,11 +92,12 @@ describe("useRestartSession", () => {
       "We could not confirm which conversation to open.",
       "We could not confirm which conversation to open.",
     ],
-    ["structured", "purge_unknown: internal details", noRawCode],
+    ["structured", "purge_unknown: internal details", unconfirmed],
+    ["structured", 'session "s1" was stopped again; resume refused', unconfirmed],
     ["terminal", json("lifecycle_busy", "The session is starting."), "The session is starting."],
-    ["terminal", json("restart_failed"), noRawCode],
+    ["terminal", json("restart_failed"), unconfirmed],
   ] as const)("reports a %s view refusal %s in plain words", async (view, body, notice) => {
-    vi.mocked(fetch).mockResolvedValue(reply(409, body) as Response);
+    vi.mocked(fetch).mockResolvedValue(reply(409, body));
     const { run } = setup({ view });
     await run((hook) => hook.request("s1"));
 
@@ -102,7 +113,7 @@ describe("useRestartSession", () => {
     await run((hook) => hook.request("s1"));
     expect(fetch).toHaveBeenCalledTimes(1);
 
-    await act(async () => response.resolve(reply(200) as Response));
+    await act(async () => response.resolve(reply(200)));
     await run((hook) => hook.request("s1"));
     expect(fetch).toHaveBeenCalledTimes(2);
   });

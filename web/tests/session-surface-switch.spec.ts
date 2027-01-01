@@ -75,6 +75,10 @@ test.describe("phone header menu", () => {
     await openStructuredSession(page, mock);
     await expect(page.getByTestId("session-title-status")).toContainText("Working");
 
+    await page.getByTestId("session-title-pill").click();
+    await expect(page.getByTestId("sidebar-context-menu-restart")).toBeVisible();
+    await page.keyboard.press("Escape");
+
     await page.locator("header").getByRole("button", { name: "More options" }).click();
     await page.getByRole("menu").getByRole("menuitem", { name: "Restart" }).click();
 
@@ -83,6 +87,28 @@ test.describe("phone header menu", () => {
     expect(restarts).toEqual([]);
     await dialog.getByRole("button", { name: "Restart" }).click();
     await expect.poll(() => restarts).toEqual(["POST"]);
+  });
+
+  test("a dormant Session gets Start, in the title menu too", async ({ page }) => {
+    const mock = await mockAcpSession(page, { title: "asleep", sessionFields: { status: "Idle", dormant: true } });
+    const starts: string[] = [];
+    await page.route(`**/api/sessions/${mock.sessionId}/start`, (r) => {
+      starts.push(r.request().method());
+      return r.fulfill({ status: 409, json: { error: "lifecycle_busy", message: "The session is busy." } });
+    });
+    await openStructuredSession(page, mock);
+
+    await page.getByTestId("session-title-pill").click();
+    await expect(page.getByTestId("sidebar-context-menu-start")).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    await page.locator("header").getByRole("button", { name: "More options" }).click();
+    const menu = page.getByRole("menu");
+    await expect(menu.getByRole("menuitem", { name: "Restart" })).toHaveCount(0);
+    await menu.getByRole("menuitem", { name: "Start" }).click();
+    await expect.poll(() => starts).toEqual(["POST"]);
+    await expect(page.getByTestId("error-line")).toContainText("The session is busy.");
+    await expect(page.getByTestId("session-title-status")).not.toContainText("Error");
   });
 });
 

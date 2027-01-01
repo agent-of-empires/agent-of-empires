@@ -1,26 +1,30 @@
 import { useCallback, useRef, useState } from "react";
+import { sessionActionEligible } from "../components/sidebar/sessionActionTargets";
 import { restartSession } from "../lib/api";
 import { reportError, reportInfo } from "../lib/toastBus";
 import type { SessionResponse } from "../lib/types";
-import { restartAgentWorker } from "./useRespawnSession";
+import { useLatestReader } from "./useLatestRef";
+import { restartAgentWorker, unconfirmedRestart } from "./useRespawnSession";
 
-export function useRestartSession(readSessions: () => SessionResponse[]): {
+export function useRestartSession(sessions: SessionResponse[]): {
   request: (id: string) => void;
   pending: SessionResponse | null;
-  confirm: () => void;
+  confirm: () => Promise<void>;
   cancel: () => void;
 } {
-  const [pending, setPending] = useState<SessionResponse | null>(null);
+  const readSessions = useLatestReader(sessions);
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const pending = sessions.find((s) => s.id === pendingId && sessionActionEligible("restart", s)) ?? null;
   const inFlight = useRef(new Set<string>());
 
   const send = useCallback(async ({ id, title, view }: SessionResponse) => {
     if (inFlight.current.has(id)) return;
     inFlight.current.add(id);
-    reportInfo(`Restarting ${title.trim() || "this Session"}…`);
+    reportInfo(`Restarting ${title}…`);
     const result = view === "structured" ? await restartAgentWorker(id) : await restartSession(id);
     inFlight.current.delete(id);
     if (!result.ok) {
-      reportError(result.message ?? "Could not confirm the restart. Check the Session before trying again.");
+      reportError(result.message ?? unconfirmedRestart);
     }
   }, []);
 
@@ -28,18 +32,18 @@ export function useRestartSession(readSessions: () => SessionResponse[]): {
     (id: string) => {
       const session = readSessions().find((s) => s.id === id);
       if (!session || inFlight.current.has(id)) return;
-      if (session.status === "Running" || session.status === "Waiting") setPending(session);
+      if (session.status === "Running" || session.status === "Waiting") setPendingId(id);
       else void send(session);
     },
     [readSessions, send],
   );
 
-  const confirm = useCallback(() => {
-    setPending(null);
-    if (pending) void send(pending);
+  const confirm = useCallback(async () => {
+    setPendingId(null);
+    if (pending) await send(pending);
   }, [pending, send]);
 
-  const cancel = useCallback(() => setPending(null), []);
+  const cancel = useCallback(() => setPendingId(null), []);
 
   return { request, pending, confirm, cancel };
 }

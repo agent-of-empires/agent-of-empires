@@ -1,4 +1,4 @@
-import { useCallback, useRef, type ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { CancelButton, ConfirmButton, Dialog } from "./Dialog";
 import { useBusyAction, useConfirmKeys, useDialogFocus } from "./dialogHooks";
 
@@ -24,20 +24,7 @@ export function StopSessionDialog({ sessionTitle, onConfirm, onCancel }: Props) 
   );
 }
 
-export function RestartSessionDialog({
-  sessionTitle,
-  waiting,
-  queued,
-  onConfirm,
-  onCancel,
-}: {
-  sessionTitle: string;
-  waiting: boolean;
-  queued: boolean;
-  onConfirm: () => void;
-  onCancel: () => void;
-}) {
-  const confirm = useCallback(async () => onConfirm(), [onConfirm]);
+export function RestartSessionDialog({ sessionTitle, waiting, onConfirm, onCancel }: Props & { waiting: boolean }) {
   return (
     <SessionConfirmDialog
       id="restart-session-dialog"
@@ -45,12 +32,11 @@ export function RestartSessionDialog({
       confirmLabel="Restart"
       busyLabel="Restarting..."
       answersEscape
-      onConfirm={confirm}
+      onConfirm={onConfirm}
       onCancel={onCancel}
     >
-      <span className="font-mono text-text-primary">{sessionTitle.trim() || "This Session"}</span>{" "}
+      <span className="font-mono text-text-primary">{sessionTitle}</span>{" "}
       {waiting ? "is waiting for your answer." : "is working."} Restarting stops its current turn.
-      {queued && " Queued messages are sent once the agent is ready."}
     </SessionConfirmDialog>
   );
 }

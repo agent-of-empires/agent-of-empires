@@ -16,7 +16,7 @@ function failureDetail(body: string): { message: string; code?: string } {
   return { message: body };
 }
 
-const unconfirmedRestart = "Could not confirm the agent restarted. Check the session before trying again.";
+export const unconfirmedRestart = "Could not confirm the agent restarted. Check the session before trying again.";
 
 function recoveryFailure(message: string, code?: string, conflictCode?: string): string {
   // Header codes also work when the Daemon's human-readable detail changes.
@@ -65,8 +65,8 @@ export async function restartAgentWorker(id: string): Promise<{ ok: boolean; mes
     const body = await res.text().catch(() => "");
     const { message } = failureDetail(body);
     if (res.status === 409 && message.startsWith("restart_in_progress")) return { ok: true };
-    const isReason = message !== body || (res.status === 409 && body !== "" && !/^[a-z]+(_[a-z]+)+(:|$)/.test(body));
-    return { ok: false, message: isReason ? message : recoveryFailure(body) };
+    const isSentence = /^[A-Z][^]*\.$/.test(body);
+    return { ok: false, message: message !== body || isSentence ? message : recoveryFailure(body) };
   } catch {
     return { ok: false, message: unconfirmedRestart };
   }

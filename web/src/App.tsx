@@ -2082,7 +2082,7 @@ function AppContent({
     pending: pendingRestart,
     confirm: confirmRestart,
     cancel: cancelRestart,
-  } = useRestartSession(readSessions);
+  } = useRestartSession(sessions);
   const handleRestartSession = canRestartAgent ? requestRestart : undefined;
 
   const handleConfirmSwitchView = useCallback(async () => {
@@ -2115,18 +2115,19 @@ function AppContent({
 
   const handleStartSession = useCallback(
     async (sessionId: string) => {
+      const dormant = readSessions().find((s) => s.id === sessionId)?.dormant;
       // Optimistic Starting; the status poller reconciles to the real state.
-      setSessionStatus(sessionId, "Starting");
+      if (!dormant) setSessionStatus(sessionId, "Starting");
       const result = await startSession(sessionId);
       if (!result.ok) {
         // A refused start (archived or trashed) left the session as it was.
-        setSessionStatus(sessionId, result.refused ? "Stopped" : "Error");
+        if (!dormant) setSessionStatus(sessionId, result.refused ? "Stopped" : "Error");
         toastBus.handler?.error(result.message ?? "Failed to start session");
         return;
       }
       toastBus.handler?.info(result.session.message ?? "Session started");
     },
-    [setSessionStatus],
+    [setSessionStatus, readSessions],
   );
 
   const handleCreateSession = useCallback(
@@ -4195,7 +4196,6 @@ function AppContent({
                 <RestartSessionDialog
                   sessionTitle={pendingRestart.title}
                   waiting={pendingRestart.status === "Waiting"}
-                  queued={(pendingRestart.queued_count ?? 0) > 0}
                   onConfirm={confirmRestart}
                   onCancel={cancelRestart}
                 />
