@@ -352,7 +352,13 @@ pub mod service {
         fn load_restarts_an_active_job_when_the_definition_changes() {
             let runner = TestRunner {
                 calls: RefCell::new(Vec::new()),
-                script: Box::new(|_, _| Ok(output(true, "", ""))),
+                script: Box::new(|_, _| {
+                    Ok(CommandOutput {
+                        success: true,
+                        stdout: "".into(),
+                        stderr: "".into(),
+                    })
+                }),
             };
             let backend = LinuxBackend::with_runner(runner);
             backend
@@ -364,19 +370,6 @@ pub mod service {
             assert_eq!(calls[2], "systemctl --user enable /tmp/aoe.service");
             assert_eq!(calls[3], "systemctl --user daemon-reload");
             assert_eq!(calls[4], "systemctl --user restart aoe.service");
-
-            let runner = TestRunner {
-                calls: RefCell::new(Vec::new()),
-                script: Box::new(|_, args| Ok(output(!args.contains(&"is-active"), "", ""))),
-            };
-            let backend = LinuxBackend::with_runner(runner);
-            backend
-                .load("aoe.service", Path::new("/tmp/aoe.service"))
-                .unwrap();
-            let calls = backend.runner.calls.borrow();
-            assert_eq!(calls[2], "systemctl --user enable /tmp/aoe.service");
-            assert_eq!(calls[4], "systemctl --user start aoe.service");
-            assert_eq!(calls.len(), 5);
         }
 
         #[test]

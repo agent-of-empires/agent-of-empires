@@ -18,19 +18,22 @@ public struct DaemonStatus: Equatable, Sendable {
     public var mode: String?
     public var urls: [DaemonURL]
     public var logPath: String?
+    public var warnings: [String]
 
     public init(
         running: Bool,
         pid: Int? = nil,
         mode: String? = nil,
         urls: [DaemonURL] = [],
-        logPath: String? = nil
+        logPath: String? = nil,
+        warnings: [String] = []
     ) {
         self.running = running
         self.pid = pid
         self.mode = mode
         self.urls = urls
         self.logPath = logPath
+        self.warnings = warnings
     }
 
     public static let stopped = DaemonStatus(running: false)
@@ -62,6 +65,8 @@ public enum DaemonStatusParser {
                 }
             } else if let value = value(after: "Log:", in: line), !value.isEmpty {
                 status.logPath = value
+            } else if let warning = warning(from: line) {
+                status.warnings.append(warning)
             } else if line.hasPrefix(" ") || line.hasPrefix("\t") {
                 let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
                 guard parts.count == 2 else { continue }
@@ -83,6 +88,19 @@ public enum DaemonStatusParser {
     private static func value(after key: String, in line: String) -> String? {
         guard line.hasPrefix(key) else { return nil }
         return line.dropFirst(key.count).trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Returns a warning string from a status line like "Serve: ..." or "Funnel: ..."
+    /// or nil if the line does not contain a recognized warning.
+    private static func warning(from line: String) -> String? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("Serve: ") {
+            return String(trimmed.dropFirst(7))
+        }
+        if trimmed.hasPrefix("Funnel: ") {
+            return String(trimmed.dropFirst(8))
+        }
+        return nil
     }
 }
 

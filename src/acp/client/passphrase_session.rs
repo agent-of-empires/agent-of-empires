@@ -757,6 +757,7 @@ pub mod test_daemon {
                 cli_session_import_per_target: false,
                 cli_set_session_id: false,
                 cli_worktree_cleanup_guarded: false,
+                cli_acp_prune: false,
                 epoch: "epoch".into(),
                 namespace: "ns".into(),
                 tmux_socket: None,

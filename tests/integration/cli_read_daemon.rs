@@ -1099,6 +1099,67 @@ fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {
 
 #[test]
 #[parallel]
+fn acp_prune_asks_first_and_deletes_only_with_yes() {
+    use agent_of_empires::acp::{event_store::EventStore, state::Event};
+    use agent_of_empires::migrations::progress::format_bytes;
+
+    let fixture = Fixture::new();
+    let db = fixture.app.join("acp_events.db");
+    let event = |len| Event::AgentMessageChunk {
+        text: "x".repeat(len),
+        message_id: None,
+    };
+    let mut log = vec![event(10_000); 200];
+    log.extend(vec![event(1_500); 999]);
+    log.push(Event::ThinkingStarted);
+    // No Session row, so the Daemon adds nothing to this log.
+    EventStore::open(&db, 0, Default::default())
+        .unwrap()
+        .test_record_all("old", &log);
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute_batch(
+        "UPDATE acp_events SET created_at = 1500000000000; PRAGMA wal_checkpoint(TRUNCATE)",
+    )
+    .unwrap();
+    let kept = || -> (i64, i64) {
+        let query = "SELECT MIN(seq), COUNT(*) FROM acp_events WHERE session_id = 'old'";
+        sql.query_row(query, [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+    };
+    let size = || {
+        let wal = db.with_file_name("acp_events.db-wal");
+        let bytes = |path: &std::path::Path| path.metadata().map_or(0, |meta| meta.len());
+        format_bytes(bytes(&db) + bytes(&wal))
+    };
+    let future = fixture.run(&["acp", "prune", "--before", "9999-01-01", "--yes"]);
+    assert!(!future.status.success(), "{future:?}");
+    fixture.assert_not_started();
+
+    let start = fixture.run(&["serve", "--core-only"]);
+    assert!(start.status.success(), "{start:?}");
+    let prune = ["--no-autostart", "acp", "prune", "--before", "2020-01-01"];
+
+    let asked = fixture.run(&prune);
+    let out = String::from_utf8_lossy(&asked.stdout);
+    assert!(!asked.status.success(), "{asked:?}");
+    for part in ["200 events", "1 session", &size()] {
+        assert!(out.contains(part), "no {part:?} in {asked:?}");
+    }
+    assert!(String::from_utf8_lossy(&asked.stderr).contains("--yes"));
+    assert_eq!(kept(), (1, 1_200));
+
+    let before = size();
+    let done = fixture.run(&[prune.as_slice(), &["--yes"]].concat());
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(kept(), (201, 1_000));
+    let out = String::from_utf8_lossy(&done.stdout);
+    let after = size();
+    assert_ne!(before, after);
+    assert!(out.contains(&before) && out.contains(&after), "{out}");
+}
+
+#[test]
+#[parallel]
 fn hide_commands_change_the_named_session_or_group() {
     let fixture = Fixture::new();
     let profile = fixture.app.join("profiles/main");
