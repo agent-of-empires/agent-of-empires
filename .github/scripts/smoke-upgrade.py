@@ -135,7 +135,8 @@ def check_version(binary, expected, env):
 
 
 def snapshot(binary, env):
-    rows = json.loads(run(binary, "list", "--json", env=env))
+    # A replacement Daemon would hide a failure in the one we started.
+    rows = json.loads(run(binary, "list", "--json", env=dict(env, AOE_NO_AUTOSTART="1")))
     return [(row["id"], row["title"], row["path"]) for row in rows]
 
 
