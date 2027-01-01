@@ -541,6 +541,9 @@ index 45cf141..c376d89 100644
   const summary = " 1 file changed, 1 insertion(+), 1 deletion(-)";
   const commit =
     "commit b972787\nAuthor: A <a@example.org>\nDate:   Thu Dec 31 17:08:54 2026 +0100\n\n    Edit message";
+  const mail =
+    "From c66f9f7d4a7537e461961f41a9ce19c0d66884ed Mon Sep 17 00:00:00 2001\nSubject: [PATCH] Edit message\n\n";
+  const example = "~~~sh\n$ git status\n";
   const preambles = [
     ["full stat", `${stat}\n${summary}`],
     ["dirstat", "  50.0% web/src/components/acp/\n  50.0% web/src/lib/"],
@@ -562,17 +565,10 @@ ${stat}
 ${summary}
 `,
     ],
-    [
-      "format-patch with a fenced commit message",
-      "From c66f9f7d4a7537e461961f41a9ce19c0d66884ed Mon Sep 17 00:00:00 2001\n" +
-        "Subject: [PATCH] Edit message\n\n```\n$ git blame message.txt\n```\n\n---\n" +
-        `${stat}\n${summary}\n`,
-    ],
-    [
-      "format-patch with an unclosed commit-message fence",
-      "From c66f9f7d4a7537e461961f41a9ce19c0d66884ed Mon Sep 17 00:00:00 2001\n" +
-        `Subject: [PATCH] Edit message\n\n~~~sh\n$ git status\n---\n${stat}\n${summary}\n`,
-    ],
+    ["format-patch with a fenced commit message", `${mail}${example}~~~\n\n---\n${stat}\n${summary}\n`],
+    ["format-patch with an unclosed commit-message fence", `${mail}${example}---\n${stat}\n${summary}\n`],
+    ["format-patch --no-stat with an unclosed fence", `${mail}${example}`],
+    ["format-patch with an earlier separator", `${mail}Notes\n---\n${example}---\n${stat}\n${summary}\n`],
     ["patch-with-raw", ":100644 100644 45cf141 c376d89 M\tmessage.txt\n"],
   ];
 

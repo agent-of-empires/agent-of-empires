@@ -113,11 +113,9 @@ const rawSource = (value: unknown): string | null =>
   RAW_JSON.isRawJSON?.(value) ? (value as { rawJSON: string }).rawJSON : null;
 
 function hasUnfencedPatch(text: string): boolean {
-  // Only standalone format-patch mail has a message separate from the patch.
-  if (/^From (?:[\da-f]{40}|[\da-f]{64}) Mon Sep 17 00:00:00 2001\r?\n/.test(text)) {
-    const separator = text.search(/^---\r?$/m);
-    if (separator >= 0) text = text.slice(separator + 3);
-  }
+  // In standalone format-patch mail, the Git header starts the patch regardless of message fences or diffstat.
+  const mail = /^From (?:[\da-f]{40}|[\da-f]{64}) Mon Sep 17 00:00:00 2001\r?\n/;
+  if (mail.test(text) && /^diff --git /m.test(text)) return true;
 
   // Git indents commit messages four spaces. Markdown fences allow at most three.
   const markers = /^(?: {0,3}(`{3,}|~{3,})([^\r\n]*)|diff --(?:git|cc|combined) |--- [^\n]*\n\+\+\+ |@@ -\d)/gm;
