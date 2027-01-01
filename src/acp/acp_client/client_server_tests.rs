@@ -3611,7 +3611,7 @@ mod test_helpers {
                     "lifecycle-release", "registry-release", "publication-replaced",
                     "lock-revoked", "presend-remove", "presend-revoke",
                     "postdelivery-registry-release", "postdelivery-registry-revoke",
-                    "postdelivery-publication-replaced",
+                    "postdelivery-publication-replaced", "postdelivery-map-remove",
                 ] {
                     let _diag = crate::test_diag::on_panic("managed Original URL callback", || {
                         format!("case: {case}")
@@ -3762,6 +3762,15 @@ mod test_helpers {
                                     responders.lock().await.get_mut(&nonce).unwrap().publication = Some(replacement);
                                     resume.send(()).unwrap();
                                     tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap()
+                                } else if case == "postdelivery-map-remove" {
+                                    let mut pending = responders.lock().await;
+                                    resume.send(()).unwrap();
+                                    assert!(futures_util::poll!(delivery.as_mut()).is_pending());
+                                    drop(pending.remove(&nonce).unwrap());
+                                    let std::task::Poll::Ready(result) = futures_util::poll!(delivery.as_mut()) else {
+                                        panic!("removal must cancel settlement before the responder map is unlocked");
+                                    };
+                                    result
                                 } else {
                                     let registry = crate::process::worker_registry::try_registry_lock(&client.id)
                                         .unwrap().expect("HTTP delivery must not hold Native registry custody");
@@ -3788,10 +3797,10 @@ mod test_helpers {
                                 }).await.unwrap();
                                 result
                             };
-                            if matches!(case, "postdelivery-registry-revoke" | "postdelivery-publication-replaced") {
+                            if matches!(case, "postdelivery-registry-revoke" | "postdelivery-publication-replaced" | "postdelivery-map-remove") {
                                 assert!(matches!(result, Err(AcpError::UnknownNonce)), "{case}: {result:?}");
-                                assert!(responders.lock().await.contains_key(&nonce),
-                                    "{case}: cancellation must not commit an Open decision");
+                                assert_eq!(responders.lock().await.contains_key(&nonce), case != "postdelivery-map-remove",
+                                    "{case}: only explicit removal may consume the responder");
                             } else {
                                 result.unwrap();
                                 let reply = tokio::time::timeout(Duration::from_secs(10), peer.reply()).await.unwrap();
