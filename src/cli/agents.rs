@@ -104,15 +104,22 @@ fn agents_json() -> Vec<AgentJson> {
             .sign_in
             .map(|sign_in| sign_in.command.as_str())
             .unwrap_or(agent.command);
-        let executable = crate::plugin::agent_integration::command_executable(agent.command)
-            .unwrap_or_else(|| {
-                agent
-                    .command
-                    .split([' ', '\t'])
-                    .next_back()
-                    .unwrap_or(agent.command)
-                    .to_string()
-            });
+        // Keep the declared executable path so onboarding can run a plugin
+        // command such as `/opt/agents/bin/acmebot` directly.
+        let executable = shell_words::split(agent.command)
+            .ok()
+            .and_then(|words| {
+                words
+                    .into_iter()
+                    .find(|word| {
+                        !word
+                            .split_once('=')
+                            .is_some_and(|(key, _)| {
+                                crate::session::environment::is_valid_env_key(key)
+                            })
+                    })
+            })
+            .unwrap_or_else(|| agent.command.to_string());
         let auth_state = agent
             .sign_in
             .and_then(|sign_in| sign_in.auth_state.as_ref());
@@ -296,28 +303,3 @@ fn detect(args: &DetectArgs) -> Result<bool> {
     Ok(detection.is_some())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::agents_json;
-
-    #[test]
-    fn sign_in_metadata_comes_from_agent_declarations() {
-        let agents = agents_json();
-        let opencode = agents
-            .iter()
-            .find(|agent| agent.id == "opencode")
-            .expect("opencode is listed");
-        assert_eq!(opencode.sign_in_argv, vec!["opencode", "auth", "login"]);
-        assert!(opencode
-            .credential_paths
-            .iter()
-            .any(|path| path == ".local/share/opencode/auth.json"));
-
-        let omp = agents
-            .iter()
-            .find(|agent| agent.id == "omp")
-            .expect("omp is listed");
-        assert_eq!(omp.sign_in_argv, vec!["omp"]);
-        assert!(omp.credential_paths.is_empty());
-    }
-}

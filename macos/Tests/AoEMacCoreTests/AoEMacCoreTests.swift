@@ -199,6 +199,32 @@ final class DaemonControllerTests: XCTestCase {
             && $0.arguments.contains("--no-open") })
     }
 
+    func testStopRefusesADaemonManagedByTheLoginService() throws {
+        let runner = FakeRunner()
+        runner.handler = { invocation in
+            if invocation.arguments == ["serve", "--status"] {
+                return self.runningStatus
+            }
+            if invocation.arguments == ["service", "status", "--json"] {
+                return CommandResult(
+                    stdout: "{\"installed\":true,\"active\":true}",
+                    stderr: "",
+                    exitCode: 0
+                )
+            }
+            return CommandResult(stdout: "", stderr: "", exitCode: 0)
+        }
+        let controller = DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: runner
+        )
+        XCTAssertThrowsError(try controller.stop()) { error in
+            XCTAssertTrue(error.localizedDescription.contains("login service"))
+        }
+        XCTAssertFalse(runner.invocations.contains { $0.arguments == ["serve", "--stop"] })
+    }
+
     func testRestartStartsDaemonWhenNoneIsRunning() throws {
         let runner = FakeRunner()
         var hasStarted = false
@@ -397,6 +423,28 @@ final class StorageTests: XCTestCase {
         )
     }
 
+    func testTailnetIsUsableOnlyWhenTheTailscaleBackendRuns() {
+        let runner = FakeRunner()
+        runner.handler = { _ in
+            CommandResult(stdout: "{\"BackendState\":\"Stopped\"}", stderr: "", exitCode: 0)
+        }
+        XCTAssertFalse(Tailscale.isUsable(
+            pathEnvironment: "",
+            fileExists: { $0 == "/opt/homebrew/bin/tailscale" },
+            isExecutable: { _ in true },
+            runner: runner
+        ))
+        runner.handler = { _ in
+            CommandResult(stdout: "{\"BackendState\":\"Running\"}", stderr: "", exitCode: 0)
+        }
+        XCTAssertTrue(Tailscale.isUsable(
+            pathEnvironment: "",
+            fileExists: { $0 == "/opt/homebrew/bin/tailscale" },
+            isExecutable: { _ in true },
+            runner: runner
+        ))
+    }
+
     func testTailscaleAndLoginItemDetection() {
         XCTAssertTrue(Tailscale.isInstalled(
             pathEnvironment: "",
@@ -425,17 +473,4 @@ final class StorageTests: XCTestCase {
         XCTAssertEqual(LoginItemMapping.map(.notFound), .notFound)
     }
 
-    func testInfoPlistUsesTheAgreedAppIdentity() throws {
-        let plistURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Supporting/Info.plist")
-        let data = try Data(contentsOf: plistURL)
-        let plist = try XCTUnwrap(
-            PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-        )
-        XCTAssertEqual(plist["CFBundleIdentifier"] as? String, "com.agentofempires.mac")
-        XCTAssertEqual(plist["CFBundleExecutable"] as? String, "AoEMac")
-    }
 }

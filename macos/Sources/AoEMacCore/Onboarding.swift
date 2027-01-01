@@ -249,6 +249,18 @@ public struct OnboardingProbe: @unchecked Sendable {
         locate("brew")
     }
 
+    /// The app's own `aoe` binary, with the same precedence AppModel uses:
+    /// bundled first, then installed copies.
+    private func aoeBinary() -> URL? {
+        BinaryLocator.locate(
+            bundleURL: bundleURL,
+            homeDirectory: homeDirectory,
+            pathEnvironment: pathEnvironment,
+            fileExists: fileExists,
+            isExecutable: isExecutable
+        ) ?? locate("aoe")
+    }
+
     private func tmuxItem() -> OnboardingItem {
         let title = "tmux"
         if let path = locate("tmux") {
@@ -348,7 +360,7 @@ public struct OnboardingProbe: @unchecked Sendable {
     }
 
     private func loadDeclaredAgents() -> [AgentCandidate]? {
-        guard let aoe = locate("aoe") else { return nil }
+        guard let aoe = aoeBinary() else { return nil }
         do {
             let result = try runner.run(
                 executable: aoe,
@@ -388,7 +400,11 @@ public struct OnboardingProbe: @unchecked Sendable {
         var prefix: [String] = []
         var remaining = signInWords(candidate)
         while let first = remaining.first {
-            let parts = first.split(separator: "=", maxSplits: 1)
+            let parts = first.split(
+                separator: "=",
+                maxSplits: 1,
+                omittingEmptySubsequences: false
+            )
             guard parts.count == 2 else { break }
             let key = String(parts[0])
             guard !key.isEmpty,
@@ -513,6 +529,18 @@ public struct OnboardingProbe: @unchecked Sendable {
             let remoteMode = (daemonStatus.mode ?? "").contains("tailnet")
                 || (daemonStatus.mode ?? "").contains("funnel")
             if let url = tailnetURL ?? (remoteMode ? daemonStatus.phoneURL : nil) {
+                if let routeWarning = daemonStatus.warnings.first(where: {
+                    $0.contains("no longer routes to this dashboard")
+                }) {
+                    return OnboardingItem(
+                        id: "tailscale",
+                        title: title,
+                        detail: "\(connected) \(routeWarning) Press Restart to publish it again.",
+                        status: .needsSetup,
+                        actionTitle: "Check again",
+                        action: .retry
+                    )
+                }
                 return OnboardingItem(
                     id: "tailscale",
                     title: title,
@@ -520,17 +548,13 @@ public struct OnboardingProbe: @unchecked Sendable {
                     status: .ready
                 )
             }
-            let aoe = locate("aoe")?.path ?? "aoe"
             return OnboardingItem(
                 id: "tailscale",
                 title: title,
-                detail: "\(connected) The Daemon is serving \(daemonStatus.mode ?? "local") mode, so your phone cannot reach it yet.",
+                detail: "\(connected) The Daemon is serving \(daemonStatus.mode ?? "local") mode, so your phone cannot reach it yet. Press Stop, then Start, to run it in tailnet mode.",
                 status: .needsSetup,
-                actionTitle: "Start in tailnet mode",
-                action: .openAgentSignIn(
-                    agent: "Daemon",
-                    command: "\(shellQuote(aoe)) serve --tailnet"
-                )
+                actionTitle: "Check again",
+                action: .retry
             )
         }
         if !daemonStatus.known {
@@ -543,17 +567,13 @@ public struct OnboardingProbe: @unchecked Sendable {
                 action: .retry
             )
         }
-        let aoe = locate("aoe")?.path ?? "aoe"
         return OnboardingItem(
             id: "tailscale",
             title: title,
-            detail: "\(connected) Start the Daemon in tailnet mode so your phone can reach this Mac.",
+            detail: "\(connected) Press Start to run the Daemon in tailnet mode so your phone can reach this Mac.",
             status: .needsSetup,
-            actionTitle: "Start in tailnet mode",
-            action: .openAgentSignIn(
-                agent: "Daemon",
-                command: "\(shellQuote(aoe)) serve --tailnet"
-            )
+            actionTitle: "Check again",
+            action: .retry
         )
     }
 
