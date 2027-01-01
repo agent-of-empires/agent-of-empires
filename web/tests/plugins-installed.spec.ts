@@ -49,7 +49,9 @@ async function openInstalled(page: Page, plugins: unknown[]) {
   await mockStaticApis(page);
   await mockSettingsApis(page);
   await page.route("**/api/plugins", (route) => route.fulfill({ json: { plugins, load_errors: [] } }));
-  await page.route("**/api/plugins/updates", (route) => route.fulfill({ json: { updates: [UPDATE] } }));
+  await page.route("**/api/plugins/updates", (route) =>
+    route.fulfill({ json: { updates: [{ ...UPDATE, checked_at: new Date().toISOString() }], saved: false } }),
+  );
   await page.goto("/settings/plugins");
 }
 
@@ -85,7 +87,12 @@ test("an update is offered in its row and counted, after a check that says when 
   await expect(yours).not.toContainText("Update check failed");
 
   await page.route("**/api/plugins/updates", (route) =>
-    route.fulfill({ json: { updates: [{ ...UPDATE, installation_id: reinstalled.installation_id }], saved: false } }),
+    route.fulfill({
+      json: {
+        updates: [{ ...UPDATE, installation_id: reinstalled.installation_id, checked_at: new Date().toISOString() }],
+        saved: false,
+      },
+    }),
   );
   await page.getByRole("button", { name: "Check for updates" }).click();
   await expect(yours.getByRole("button", { name: "Update to 0.5.0" })).toBeVisible();

@@ -1395,8 +1395,7 @@ impl PluginManagerDialog {
                     && self.matches_installation(status)
                     && !self.updates.contains_key(&status.id)
             });
-        // Only successful checks date verdict evidence. A failed check may have
-        // been saved without replacing an older shared verdict.
+        // Only successful checks date verdicts. A saved failure may leave no shared verdict.
         let prefer_unsaved = |known: &UpdateStatus, shared: &UpdateStatus| match (
             known.checked_at,
             shared.checked_at,
@@ -1409,7 +1408,7 @@ impl PluginManagerDialog {
                 || self
                     .updates
                     .get(&id)
-                    .map_or(!saved, |shared| prefer_unsaved(&known, shared))
+                    .is_none_or(|shared| prefer_unsaved(&known, shared))
             {
                 self.unsaved_updates.insert(id.clone());
                 self.updates.insert(id, known);
@@ -3302,6 +3301,53 @@ mod cached_updates_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn saved_failure_with_empty_shared_cache_keeps_unsaved_verdict() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        let known = UpdateStatus {
+            checked_at: Some(
+                crate::time::Timestamp::parse_rfc3339("2026-12-30T12:00:00Z").unwrap(),
+            ),
+            ..known_update()
+        };
+        dialog.installations.insert(
+            known.id.clone(),
+            (known.source.clone(), known.installation_id.clone().unwrap()),
+        );
+        dialog.finish_update_check(CheckedUpdates {
+            statuses: vec![known.clone()],
+            saved: false,
+            shared: Some(Ok(Vec::new())),
+        });
+        dialog.finish_update_check(CheckedUpdates {
+            statuses: vec![UpdateStatus {
+                checked_at: known
+                    .checked_at
+                    .map(|at| at + crate::time::Duration::hours(1)),
+                available: None,
+                needs_update: false,
+                error: Some("offline".into()),
+                ..known.clone()
+            }],
+            saved: true,
+            shared: Some(Ok(Vec::new())),
+        });
+
+        let retained = &dialog.updates[&known.id];
+        assert!(retained.needs_update);
+        assert_eq!(retained.available, known.available);
+        assert_eq!(retained.checked_at, known.checked_at);
+        assert_eq!(retained.error.as_deref(), Some("offline"));
+        assert!(dialog.unsaved_updates.contains(&known.id));
+        assert_eq!(dialog.check_errors.len(), 1);
+        assert!(dialog.check_errors[0].contains("Update check failed"));
+        assert_eq!(
+            dialog.info.as_deref(),
+            Some("1 update(s) available, 1 check error(s).")
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { useState } from "react";
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 
@@ -479,11 +479,9 @@ describe("updates", () => {
       current: "abc1234",
       available: "def5678",
     };
-    api.fetchCachedPluginUpdates.mockResolvedValue({
-      updates: [{ ...update, needs_update: true, error: null }],
-      pending: [],
-      checked_at: new Date().toISOString(),
-    });
+    api.fetchCachedPluginUpdates.mockResolvedValue(
+      cache([{ ...update, needs_update: true, error: null, checked_at: new Date().toISOString() }]),
+    );
     renderWith();
     expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to def5678");
     const yours = screen.getByTestId("plugins-yours");
@@ -492,6 +490,57 @@ describe("updates", () => {
     expect(within(builtIn).getByTestId("plugin-aoe.status").textContent).not.toContain(STATUS.version);
     expect(screen.getByText("Checked just now")).toBeTruthy();
     expect(api.fetchPluginUpdates).not.toHaveBeenCalled();
+  });
+
+  it("updates or clears the check time as checked rows are removed while the cache refresh is pending", async () => {
+    const other = { ...EXAMPLE, id: "other.plugin", source: "gh:example/other", installation_id: "other-install-1" };
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-01T12:00:00Z"));
+    onTestFinished(() => void clock.mockRestore());
+    const older = verdict(EXAMPLE, { checked_at: "2026-12-01T09:30:00Z" });
+    const newer = verdict(other, { available: null, needs_update: false, checked_at: "2026-12-01T11:30:00Z" });
+    api.fetchCachedPluginUpdates.mockResolvedValue(cache([newer, older], older.checked_at));
+    const props = {
+      pluginId: null,
+      onOpenPlugin: vi.fn(),
+      onClosePlugin: vi.fn(),
+      onPluginsChanged: vi.fn(),
+    };
+    const pluginList = {
+      data: list([EXAMPLE, other]),
+      setData: vi.fn(),
+      error: null,
+      setError: vi.fn(),
+      reload: vi.fn(),
+    };
+    const { rerender } = render(<PluginsSettings {...props} list={pluginList} />);
+    await screen.findByText("Checked 2h ago");
+
+    const pending = Promise.withResolvers<CachedPluginUpdates>();
+    api.fetchCachedPluginUpdates.mockReturnValue(pending.promise);
+    rerender(<PluginsSettings {...props} list={{ ...pluginList, data: list([other]) }} />);
+    expect(api.fetchCachedPluginUpdates).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId(`plugin-${EXAMPLE.id}`)).toBeNull();
+    expect(screen.getByText("Checked 30 min ago")).toBeTruthy();
+    expect(screen.queryByText("Checked 2h ago")).toBeNull();
+
+    rerender(<PluginsSettings {...props} list={{ ...pluginList, data: list([STATUS]) }} />);
+    expect(api.fetchCachedPluginUpdates).toHaveBeenCalledTimes(3);
+    expect(screen.queryByTestId(`plugin-${other.id}`)).toBeNull();
+    expect(screen.queryByText(/^Checked /)).toBeNull();
+    await act(async () => pending.resolve(cache([], older.checked_at)));
+    expect(screen.queryByText(/^Checked /)).toBeNull();
+  });
+
+  it.each([
+    ["a bare failure", { error: "offline", checked_at: "2026-12-01T01:00:00Z" }],
+    ["an invalid timestamp", { error: null, checked_at: "not a timestamp" }],
+    ["a missing timestamp", { error: null, checked_at: null }],
+  ] as const)("does not show a check time from %s or the cache aggregate", async (_, status) => {
+    const update = verdict(EXAMPLE, { needs_update: false, available: null, ...status });
+    api.fetchCachedPluginUpdates.mockResolvedValue(cache([update], "2026-12-01T01:00:00Z"));
+    const { result } = renderHook(() => usePluginUpdates([EXAMPLE], vi.fn(), vi.fn(), api.fetchPlugins));
+    await waitFor(() => expect(result.current.updates[EXAMPLE.id]).toEqual(update));
+    expect(result.current.checkedAt).toBeNull();
   });
 
   it("drops cached badges after a refusal even when revisiting a manually checked list", async () => {
@@ -535,6 +584,7 @@ describe("updates", () => {
       available: "2",
       needs_update: true,
       error: null,
+      checked_at: new Date().toISOString(),
     };
     api.fetchCachedPluginUpdates.mockResolvedValue({ updates: [update], pending: [], checked_at: null });
     const pluginList = {
@@ -553,6 +603,7 @@ describe("updates", () => {
     };
     const { rerender } = render(<PluginsSettings {...props} />);
     expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to 2");
+    expect(screen.getByText("Checked just now")).toBeTruthy();
 
     const cached = Promise.withResolvers<null>();
     api.fetchCachedPluginUpdates.mockReturnValue(cached.promise);
@@ -560,6 +611,7 @@ describe("updates", () => {
     rerender(<PluginsSettings {...props} list={{ ...pluginList, data: list([reinstalled]) }} />);
     expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
     expect(screen.getByTestId("plugins-yours").textContent).not.toContain("1 update available");
+    expect(screen.queryByText(/^Checked /)).toBeNull();
     await act(async () => cached.resolve(null));
 
     api.fetchPluginUpdates.mockResolvedValue({
@@ -768,27 +820,26 @@ describe("updates", () => {
     expect(changed).toHaveBeenCalledTimes(1);
   });
 
-  it.each([true, false])("a failed check keeps the known badge and says it failed (saved: %s)", async (saved) => {
-    const base = {
-      id: "example.plugin",
-      source: "gh:example/plugin",
-      installation_id: EXAMPLE.installation_id,
-      current: "abc1234",
-    };
-    api.fetchCachedPluginUpdates.mockResolvedValue({
-      updates: [{ ...base, available: "def5678", needs_update: true, error: null }],
-      pending: [],
-      checked_at: new Date().toISOString(),
-    });
+  it.each([true, false])("a failed check keeps the known badge and its old check time (saved: %s)", async (saved) => {
+    const checked_at = "2026-12-01T09:30:00Z";
+    const attempt = "2026-12-01T12:00:00Z";
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(attempt));
+    onTestFinished(() => void clock.mockRestore());
+    const known = verdict(EXAMPLE, { available: "def5678", checked_at });
+    api.fetchCachedPluginUpdates.mockResolvedValue(cache([known], checked_at));
     api.fetchPluginUpdates.mockResolvedValue({
       kind: "ok",
       saved,
-      updates: [{ ...base, available: null, needs_update: false, error: "offline" }],
+      updates: [verdict(EXAMPLE, { available: null, needs_update: false, error: "offline", checked_at: attempt })],
     });
     renderWith();
+    await screen.findByText("Checked 2h ago");
     await click("plugins-check-updates");
-    expect(await screen.findByText("Update check failed: offline")).toBeTruthy();
-    expect(screen.getByTestId("plugin-update-example.plugin").textContent).toBe("Update to def5678");
+    const row = within(await screen.findByTestId("plugin-example.plugin"));
+    expect(await row.findByText("Update check failed: offline")).toBeTruthy();
+    expect(row.getByTestId("plugin-update-example.plugin").textContent).toBe("Update to def5678");
+    expect(screen.getByText("Checked 2h ago")).toBeTruthy();
+    expect(screen.queryByText("Checked just now")).toBeNull();
   });
 
   it.each(["cached", "manual"])("surfaces an unbound %s error without attaching it to a known badge", async (kind) => {
@@ -854,6 +905,7 @@ describe("updates", () => {
       installation_id: EXAMPLE.installation_id,
       needs_update: true,
       available: "3",
+      checked_at: new Date().toISOString(),
     };
     const verdicts = [
       { ...update, id: unapproved.id },
@@ -1103,7 +1155,7 @@ describe("updates", () => {
     renderWith();
     await screen.findByTestId("plugin-example.plugin");
     await waitFor(() => expect(api.fetchCachedPluginUpdates).toHaveBeenCalledTimes(1));
-    const current = { ...update, needs_update: false, available: null };
+    const current = { ...update, needs_update: false, available: null, checked_at: new Date().toISOString() };
     api.fetchPluginUpdates.mockResolvedValue({ kind: "ok", saved: false, updates: [current] });
     await click("plugins-check-updates");
     await screen.findByText("Checked just now");

@@ -107,7 +107,14 @@ const announceChange = (origin: object) =>
 const installedKeyOf = (plugins: PluginView[] | undefined) =>
   plugins && JSON.stringify(plugins.map((p) => [p.id, p.source, p.installation_id]));
 
-type UpdateCheck = { at: number | null; updates: Record<string, PluginUpdateStatus> };
+// A later failure can annotate a successful verdict without becoming evidence itself.
+type UpdateVerdict = { status: PluginUpdateStatus; succeeded: boolean };
+type UpdateVerdicts = Record<string, UpdateVerdict>;
+
+const verdictOf = (status: PluginUpdateStatus): UpdateVerdict => ({ status, succeeded: !status.error });
+
+const verdictFor = (plugin: PluginView, verdict: UpdateVerdict | undefined) =>
+  updateFor(plugin, verdict?.status) ? verdict : undefined;
 
 // The Daemon sends UTC timestamps with optional fractional seconds. Pad to preserve sub-millisecond order.
 const evidenceOf = (status: PluginUpdateStatus) =>
@@ -137,13 +144,12 @@ export function usePluginUpdates(
   startJob: (job: PluginJobRef) => void,
   reloadPlugins: PluginList["reload"],
 ) {
-  const [lastCheck, setLastCheck] = useState<UpdateCheck | null>(null);
-  const latestCheck = useRef<UpdateCheck | null>(null);
-  const publishCheck = useCallback((next: UpdateCheck | null) => {
-    latestCheck.current = next;
-    setLastCheck(next);
+  const [verdicts, setVerdicts] = useState<UpdateVerdicts>({});
+  const latestVerdicts = useRef(verdicts);
+  const publishVerdicts = useCallback((next: UpdateVerdicts) => {
+    latestVerdicts.current = next;
+    setVerdicts(next);
   }, []);
-  const updates = lastCheck?.updates ?? {};
   const [checking, setChecking] = useState(false);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [review, setReview] = useState<UpdateReview | null>(null);
@@ -179,7 +185,7 @@ export function usePluginUpdates(
       refreshedMismatch.current = null;
       refreshedOmission.current = null;
       reconciling.current = false;
-      publishCheck(null);
+      publishVerdicts({});
     };
     mounted.current = true;
     const offDown = onServerDownChange((down) => {
@@ -195,7 +201,7 @@ export function usePluginUpdates(
       offDown();
       offChanged();
     };
-  }, [publishCheck]);
+  }, [publishVerdicts]);
 
   useEffect(() => {
     const refresh = (event?: Event) => {
@@ -219,23 +225,22 @@ export function usePluginUpdates(
   const omittedUnsaved = (cache: CachedPluginUpdates | null, rows: PluginView[]) =>
     cache != null &&
     rows.some((p) => {
-      const status = updateFor(p, latestCheck.current?.updates[p.id]);
+      const status = updateFor(p, latestVerdicts.current[p.id]?.status);
       return unsaved.current.has(p.id) && status != null && omittedBy(status, cache);
     });
 
   /** Shared and local verdicts are comparable only for the same installation. An absent shared status cannot
    *  contradict an unsaved one, and an older one cannot replace it, even without a shared baseline. */
   const observeShared = (res: CachedPluginUpdates | null, rows: PluginView[], keepOmitted = true) => {
-    const before = latestCheck.current?.updates ?? {};
+    const before = latestVerdicts.current;
     const next = updatesFor(res?.updates ?? [], rows);
-    const merged: Record<string, PluginUpdateStatus> = {};
-    let changed = false;
+    const merged: UpdateVerdicts = {};
     for (const id of unsaved.current) {
-      if (before[id] && !rows.some((p) => p.id === id && updateFor(p, before[id]))) unsaved.current.delete(id);
+      if (before[id] && !rows.some((p) => p.id === id && verdictFor(p, before[id]))) unsaved.current.delete(id);
     }
     for (const plugin of rows) {
       const { id } = plugin;
-      const prior = updateFor(plugin, before[id]);
+      const prior = verdictFor(plugin, before[id]);
       const local = unsaved.current.has(id);
       const status = next[id];
       if (!status) {
@@ -245,22 +250,21 @@ export function usePluginUpdates(
         }
         if (!unsaved.current.has(id)) delete applied.current[id];
       } else {
-        const order = compareEvidence(status, prior);
+        const order = compareEvidence(status, prior?.status);
         const accept =
           order === null
             ? (!prior && !local) || JSON.stringify(applied.current[id]) !== JSON.stringify(status)
             : order > 0;
         applied.current[id] = status;
         if (accept) {
-          merged[id] = status;
+          merged[id] = verdictOf(status);
           unsaved.current.delete(id);
         } else if (prior) {
           merged[id] = prior;
         }
       }
-      changed ||= before[id] !== merged[id];
     }
-    return { updates: merged, changed };
+    return merged;
   };
 
   const mismatchOf = (statuses: PluginUpdateStatus[], rows: PluginView[]) => {
@@ -318,10 +322,7 @@ export function usePluginUpdates(
         announced.current = installedKey;
         announceChange(manualChecks);
       }
-      const { updates, changed } = observeShared(res, rows, verified);
-      const last = latestCheck.current;
-      const at = res?.checked_at ? Date.parse(res.checked_at) : null;
-      publishCheck(!res && Object.keys(updates).length === 0 ? null : { at: last && !changed ? last.at : at, updates });
+      publishVerdicts(observeShared(res, rows, verified));
     })();
     return () => {
       cancelled = true;
@@ -332,11 +333,11 @@ export function usePluginUpdates(
 
   const clearBadge = (id: string) => {
     unsaved.current.add(id);
-    const last = latestCheck.current;
-    if (!last?.updates[id]) return;
-    const next = { ...last, updates: { ...last.updates } };
-    delete next.updates[id];
-    publishCheck(next);
+    const last = latestVerdicts.current;
+    if (!last[id]) return;
+    const next = { ...last };
+    delete next[id];
+    publishVerdicts(next);
   };
 
   /** `plugins` is the list the check ran against. */
@@ -410,8 +411,13 @@ export function usePluginUpdates(
       const sharedUpdates = updatesFor(shared?.updates ?? [], rows);
       const authoritative = res.saved && shared != null;
       const known = baseline
-        ? observeShared(baseline, rows, verified).updates
-        : updatesFor(Object.values(latestCheck.current?.updates ?? {}), rows);
+        ? observeShared(baseline, rows, verified)
+        : Object.fromEntries(
+            rows.flatMap((p) => {
+              const verdict = verdictFor(p, latestVerdicts.current[p.id]);
+              return verdict ? [[p.id, verdict] as const] : [];
+            }),
+          );
       errors.push(...unboundErrors(res.updates, rows), ...unboundErrors(shared?.updates ?? [], rows));
       if (
         mismatchOf(res.updates, rows) ||
@@ -422,7 +428,9 @@ export function usePluginUpdates(
       }
       outdatedShared.current = shared ? null : mismatchOf(baseline?.updates ?? [], rows);
       // A saved check's cache holds its answers or newer ones.
-      const merged = authoritative ? { ...sharedUpdates } : { ...fresh };
+      const merged: UpdateVerdicts = Object.fromEntries(
+        Object.entries(authoritative ? sharedUpdates : fresh).map(([id, status]) => [id, verdictOf(status)]),
+      );
       for (const u of Object.values(fresh)) {
         const { id } = u;
         if (!verified && omittedBy(u, baseline)) {
@@ -431,17 +439,18 @@ export function usePluginUpdates(
           delete merged[id];
           continue;
         }
-        const verdict = u.error ? (known[id] ?? (authoritative ? sharedUpdates[id] : undefined)) : undefined;
+        const prior = known[id];
+        const verdict = u.error ? (prior ?? (authoritative ? merged[id] : undefined)) : undefined;
         if (u.error && authoritative && !verdict) errors.push(`${id}: ${u.error}`);
         if (verdict) {
           // Report the failure without assigning its time to the last verdict that actually answered.
-          merged[id] = { ...verdict, error: u.error };
+          merged[id] = { ...verdict, status: { ...verdict.status, error: u.error } };
         } else if (!authoritative) {
           if (u.error) {
             // With no verdict to keep, a failure is no evidence against a later cached one.
-            merged[id] = u.checked_at ? { ...u, checked_at: null } : u;
-          } else if (known[id] && compareEvidence(u, known[id]) === -1) {
-            merged[id] = known[id];
+            if (u.checked_at) merged[id] = verdictOf({ ...u, checked_at: null });
+          } else if (prior && compareEvidence(u, prior.status) === -1) {
+            merged[id] = prior;
             continue;
           }
         }
@@ -450,7 +459,7 @@ export function usePluginUpdates(
       }
       if (errors.length) setError([...new Set(errors)].join(" "));
       manualChecks.current += 1;
-      publishCheck({ at: Date.now(), updates: merged });
+      publishVerdicts(merged);
       announceChange(manualChecks);
     } finally {
       reconciling.current = false;
@@ -532,9 +541,21 @@ export function usePluginUpdates(
       setReview(null);
     });
 
+  const updates: Record<string, PluginUpdateStatus> = {};
+  let checkedAt: number | null = null;
+  for (const plugin of plugins ?? []) {
+    const verdict = verdictFor(plugin, verdicts[plugin.id]);
+    if (!verdict) continue;
+    const { status, succeeded } = verdict;
+    updates[plugin.id] = status;
+    if (!succeeded || !status.checked_at) continue;
+    const at = Date.parse(status.checked_at);
+    if (Number.isFinite(at) && (checkedAt === null || at < checkedAt)) checkedAt = at;
+  }
+
   return {
     updates,
-    checkedAt: lastCheck?.at ?? null,
+    checkedAt,
     checking,
     updatingId,
     review,
