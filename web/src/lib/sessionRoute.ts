@@ -2,6 +2,7 @@
 // tree (toasts, plugin links). App listens on both and calls its router's
 // `navigate`.
 
+import { clearFileDrafts } from "./fileEditGuard";
 import { focusSessionOfUrl } from "./focusMode";
 import { isIOS, isNativeApp } from "./platform";
 
@@ -43,7 +44,10 @@ function mayUnload(): boolean {
   if (!isNativeApp() && !isIOS()) return true;
   const leaving = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(leaving);
-  return !leaving.defaultPrevented || window.confirm("Discard unsaved changes?");
+  if (!leaving.defaultPrevented) return true;
+  if (!window.confirm("Discard unsaved changes?")) return false;
+  clearFileDrafts();
+  return true;
 }
 
 /** Loads `path` as a new document in place of the current history entry. Unlike a router navigation, this updates

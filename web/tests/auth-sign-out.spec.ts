@@ -37,6 +37,18 @@ test("topbar overflow menu signs the user out and clears the persisted ACP cache
   const storedAcpKeys = () =>
     page.evaluate((keys) => keys.filter((key) => localStorage.getItem(key) !== null), acpKeys);
 
+  const draftKey = "aoe:file-draft:v1:sign-out-session /repo/notes.txt";
+  await page.evaluate((key) => {
+    sessionStorage.setItem(
+      key,
+      JSON.stringify({
+        original: { content: "original", version: "v1", is_binary: false, truncated: false },
+        text: "unsaved edit",
+      }),
+    );
+    sessionStorage.setItem("unrelated-tab-storage", "keep");
+  }, draftKey);
+
   await page.evaluate(() => fetch("/api/boom").then(() => {}));
   await expect(page.getByTestId("error-line")).toBeVisible();
 
@@ -46,6 +58,8 @@ test("topbar overflow menu signs the user out and clears the persisted ACP cache
 
   await expect(page.locator("input#passphrase")).toBeVisible();
   expect(await storedAcpKeys()).toEqual([]);
+  expect(await page.evaluate((key) => sessionStorage.getItem(key), draftKey)).toBeNull();
+  expect(await page.evaluate(() => sessionStorage.getItem("unrelated-tab-storage"))).toBe("keep");
 
   await page.locator("input#passphrase").fill("secret");
   await page.keyboard.press("Enter");

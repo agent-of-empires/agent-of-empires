@@ -6,6 +6,7 @@ import * as api from "../../../lib/api";
 import * as clipboard from "../../../lib/clipboard";
 import {
   FileEditorPaneContext,
+  clearFileDrafts,
   confirmFileEditNavigation,
   confirmFileEditPanes,
   confirmFileEditRemoval,
@@ -38,6 +39,39 @@ function setup() {
 }
 
 describe("TextFileEditor", () => {
+  it.each([true, false])("ignores an old save result after draft cleanup: %s", async (ok) => {
+    let complete!: (value: { ok: boolean; status: number; error: undefined }) => void;
+
+    vi.spyOn(api, "saveSessionFile").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          complete = resolve;
+        }),
+    );
+
+    const { editor, onSaved, onCancel } = setup();
+    const key = fileDraftKey("s1", "notes.txt");
+
+    fireEvent.change(editor, { target: { value: "old edit" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
+
+    act(() => clearFileDrafts());
+
+    setFileDraft(key, {
+      original,
+      text: "new edit",
+      pendingSave: null,
+    });
+
+    await act(async () => {
+      complete({ ok, status: ok ? 204 : 409, error: undefined });
+    });
+
+    expect(getFileDraft(key)?.text).toBe("new edit");
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(onCancel).toHaveBeenCalledOnce();
+  });
+
   it("sends the opened version and preserves CRLF and the final newline", async () => {
     const save = vi.spyOn(api, "saveSessionFile").mockResolvedValue({ ok: true, status: 204, error: undefined });
     const { editor, onSaved } = setup();

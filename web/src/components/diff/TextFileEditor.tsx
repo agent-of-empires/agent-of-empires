@@ -21,6 +21,7 @@ interface Props {
   sessionId: string;
   filePath: string;
   original: SessionFileResponse;
+  initialVersionChanged?: boolean;
   onBack?(): void;
   onCancel(): void;
   onSaved(): void;
@@ -28,13 +29,21 @@ interface Props {
 
 const button = BUTTON_SECONDARY_SM;
 
-export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel, onSaved }: Props) {
+export function TextFileEditor({
+  sessionId,
+  filePath,
+  original,
+  initialVersionChanged = false,
+  onBack,
+  onCancel,
+  onSaved,
+}: Props) {
   const normalized = original.content.replace(/\r\n|\r/g, "\n");
   const key = fileDraftKey(sessionId, filePath);
   const [draft, setDraft] = useState(() => getFileDraft(key)?.text ?? normalized);
   const [pendingSave, setPendingSave] = useState(() => getFileDraft(key)?.pendingSave ?? null);
   const saving = pendingSave !== null;
-  const [changed, setChanged] = useState(false);
+  const [changed, setChanged] = useState(initialVersionChanged);
   const [checkFailed, setCheckFailed] = useState(false);
   const [editDisabledReason, setEditDisabledReason] = useState(original.edit_disabled_reason ?? null);
   const [error, setError] = useState<string | null>(null);
@@ -85,7 +94,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
     if (!pendingSave) return;
     let cancelled = false;
     void pendingSave.promise.then((result) => {
-      if (cancelled) return;
+      if (cancelled || getFileDraft(key)?.pendingSave !== pendingSave) return;
       if (result.ok) {
         setFileDraft(key, null);
         latest.current.onSaved();
