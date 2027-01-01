@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   __resetDraftPersistFailureNotifications,
+  agentComposeDrafts,
   clearDraft,
   clearSentAttachments,
   clearSentDraft,
@@ -13,6 +14,7 @@ import {
   getScheduleAttempt,
   hasDraft,
   hasDraftAttachments,
+  hasDraftText,
   loadDraft,
   saveOwnDraft,
   saveScheduleAttempt,
@@ -148,6 +150,57 @@ describe("text drafts", () => {
     expect(getScheduleAttempt("s-1")).toEqual(attempt);
     clearSessionDraft("s-1");
     expect(getScheduleAttempt("s-1")).toBeUndefined();
+  });
+
+  it("keeps a write storage refuses for this page, and never reports it as saved", () => {
+    setDraft("r", "old");
+    loadDraft("r");
+    const full = () =>
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new DOMException("full", "QuotaExceededError");
+      });
+    let refuse = full();
+    expect(setDraft("r", "typed"), "refused").toBe(false);
+    expect(loadDraft("r"), "what a view opens with").toBe("typed");
+    expect(hasDraftText("r"), "the Draft button").toBe(true);
+    expect(saveOwnDraft("r", "typed"), "so leaving the page asks first").toBe(false);
+    expect(agentComposeDrafts("r").read()).toEqual({ text: "typed", stored: false });
+    refuse.mockRestore();
+    expect(saveOwnDraft("r", "typed"), "after a reopen, the write is tried again").toBe(true);
+    expect(agentComposeDrafts("r").read()).toEqual({ text: "typed", stored: true });
+
+    refuse = full();
+    expect(setDraft("r", "more"), "refused again").toBe(false);
+    loadDraft("r");
+    clearSentDraft("r");
+    expect(getDraft("r"), "Send clears what this tab stored").toBe("");
+
+    expect(setDraft("r", "mine"), "refused once more").toBe(false);
+    refuse.mockRestore();
+    localStorage.setItem("acp:draft:r", "theirs");
+    loadDraft("r");
+    expect(saveOwnDraft("r", "mine"), "a view's save of the same text").toBe(false);
+    expect(getDraft("r"), "another tab's later draft stays").toBe("theirs");
+    clearSentDraft("r");
+    expect(getDraft("r"), "and stays after a Send").toBe("theirs");
+  });
+
+  it("reports dictation that yielded to another tab as kept only here, and a discard's Undo brings it back only here", () => {
+    const drafts = agentComposeDrafts("y");
+    setDraft("y", "old");
+    drafts.read();
+    localStorage.setItem("acp:draft:y", "theirs");
+    expect(drafts.saveLate("old words", "old"), "dictation yields").toBe(false);
+    expect(drafts.read(), "reopened").toEqual({ text: "old words", stored: false });
+    const undos: (() => void)[] = [];
+    const discard = () => drafts.discard("old words", (undo) => void undos.push(undo));
+    discard();
+    undos[0]!();
+    expect([loadDraft("y"), getDraft("y")], "Undo").toEqual(["old words", "theirs"]);
+    discard();
+    localStorage.setItem("acp:draft:y", "theirs again");
+    undos[1]!();
+    expect(loadDraft("y"), "another write since").toBe("theirs again");
   });
 
   it("keeps dictated text across what another tab does to its own draft, until it is sent", () => {

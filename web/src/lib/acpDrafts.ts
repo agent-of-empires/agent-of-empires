@@ -18,6 +18,7 @@ import {
 } from "./attachmentStore";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 import { toastBus } from "./toastBus";
+import type { ComposeDrafts } from "./composeDrafts";
 
 const DRAFT_KEY_PREFIX = "acp:draft:";
 // Keep the unresolved save with this browser's draft across navigation and reload.
@@ -124,33 +125,42 @@ export function getDraft(sessionId: string): string {
 // The text this tab last loaded or stored for each Session. Storage is shared by every tab, so `saveOwnDraft` uses it
 // to tell another tab's newer draft from one this tab wrote.
 const synced = new Map<string, string>();
-// Dictated text that yielded to another tab's newer draft, kept for this page's life until this tab sends or edits it.
+// Text this tab keeps over storage for this page's life, until this tab stores, sends or edits it: dictation that
+// yielded to another tab's newer draft, or a write storage refused.
 const yielded = new Map<string, string>();
+// The Sessions whose kept text is a write storage refused, so it is not reported as saved.
+const refused = new Set<string>();
 
 /** Whether storage took the write. */
 export function setDraft(sessionId: string, text: string): boolean {
+  invalidateDiscard(sessionId);
   // A refused removal isn't "storage full", so only a refused write toasts.
   const ok = text.length === 0 || safeSetItem(draftKey(sessionId), text);
   const stored = text.length === 0 ? safeRemoveItem(draftKey(sessionId)) : ok;
   if (!ok) {
     // Surface one toast per session so the user knows unsent text is at risk.
     notifyDraftPersistFailure(sessionId);
+    yielded.set(sessionId, text);
+    refused.add(sessionId);
   } else {
     clearDraftPersistFailure(sessionId);
   }
   if (stored) {
     synced.set(sessionId, text);
     yielded.delete(sessionId);
+    refused.delete(sessionId);
   }
   notify(sessionId);
   return stored;
 }
 
-/** The draft to open with, as this tab's starting point for `saveOwnDraft`: dictated text that yielded to another
- *  tab's draft, else the stored one. */
+/** The draft to open with: dictated text that yielded to another tab's draft, a write storage refused, else the
+ *  stored one. After a refusal this tab's starting point for `saveOwnDraft` stays the text it last stored, so a later
+ *  save retries the write. */
 export function loadDraft(sessionId: string): string {
+  invalidateDiscard(sessionId);
   const text = yielded.get(sessionId) ?? getDraft(sessionId);
-  synced.set(sessionId, text);
+  if (!refused.has(sessionId)) synced.set(sessionId, text);
   return text;
 }
 
@@ -160,8 +170,11 @@ export function loadDraft(sessionId: string): string {
 export function saveOwnDraft(sessionId: string, text: string, late = false): boolean {
   const own = synced.get(sessionId);
   const stored = getDraft(sessionId);
-  if (stored !== (own ?? "") && (late || own === text)) {
-    if (!late) return true;
+  // The refused text, unchanged, is no edit: once another tab stored a draft, it stays in this page.
+  const unchangedRefusal = refused.has(sessionId) && yielded.get(sessionId) === text;
+  if (stored !== (own ?? "") && (late || own === text || unchangedRefusal)) {
+    if (!late) return !refused.has(sessionId);
+    refused.delete(sessionId);
     if (text) yielded.set(sessionId, text);
     else yielded.delete(sessionId);
     notify(sessionId);
@@ -173,7 +186,9 @@ export function saveOwnDraft(sessionId: string, text: string, late = false): boo
 /** Clears the draft just sent: in storage only while storage still holds what this tab last loaded or stored, so a
  *  newer draft another tab stored stays. */
 export function clearSentDraft(sessionId: string): void {
+  invalidateDiscard(sessionId);
   yielded.delete(sessionId);
+  refused.delete(sessionId);
   const own = synced.get(sessionId);
   if (own === undefined || getDraft(sessionId) === own) return void setDraft(sessionId, "");
   // Not this tab's to clear: the empty box then saves nothing over it.
@@ -500,7 +515,16 @@ export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>, cutoff 
   } catch {
     // localStorage blocked; the sweep is best-effort.
   }
-  if (toRemove.length > 0) notify(null);
+  // Kept text has no stored key, and a gone Session's discard Undo must not write its draft back.
+  let kept = false;
+  for (const sid of new Set([...yielded.keys(), ...discards.keys()])) {
+    if (activeSessionIds.has(sid)) continue;
+    kept = yielded.delete(sid) || kept;
+    refused.delete(sid);
+    invalidateDiscard(sid);
+    discards.delete(sid);
+  }
+  if (toRemove.length > 0 || kept) notify(null);
   void sweepOrphanAttachmentRecords(activeSessionIds, cutoff);
   void deleteLegacyDatabase().catch(() => {});
 }
@@ -519,6 +543,11 @@ async function sweepOrphanAttachmentRecords(activeSessionIds: ReadonlySet<string
   } catch {
     // IndexedDB unavailable; the sweep is best-effort.
   }
+}
+
+/** Whether there is draft text: what Compose can show and send, which leaves staged files out. */
+export function hasDraftText(sessionId: string): boolean {
+  return !!getDraft(sessionId) || yielded.has(sessionId);
 }
 
 export function hasDraft(sessionId: string): boolean {
@@ -566,4 +595,60 @@ export function useHasDraftForSessions(sessionIds: readonly string[]): boolean {
     },
     () => false,
   );
+}
+
+// A fresh token on every write and opening of a Session's draft, from either view, so a discard's Undo can tell it
+// is stale.
+const discards = new Map<string, { at: object; dismiss?: () => void }>();
+
+function invalidateDiscard(sessionId: string): void {
+  const last = discards.get(sessionId);
+  discards.set(sessionId, { at: {} });
+  last?.dismiss?.();
+}
+
+/** The agent terminal's Compose draft: the Session's text draft, shared with the Structured view. */
+export function agentComposeDrafts(sessionId: string): ComposeDrafts {
+  const only = new Set([sessionId]);
+  const save = (text: string, late: boolean) => {
+    invalidateDiscard(sessionId);
+    return saveOwnDraft(sessionId, text, late);
+  };
+  // Text kept only in this page, refused or yielded to another tab, is not saved.
+  const stored = () => !yielded.has(sessionId);
+  return {
+    read: () => ({ text: loadDraft(sessionId), stored: stored() }),
+    save: (text) => save(text, false),
+    saveLate: (text) => save(text, true) && stored(),
+    clearSent: () => clearSentDraft(sessionId),
+    markOpened: () => invalidateDiscard(sessionId),
+    discard: (text, offerUndo) => {
+      const pageOnly = yielded.get(sessionId) === text;
+      const wasRefused = refused.has(sessionId);
+      if (!pageOnly && getDraft(sessionId) !== text) return;
+      clearSentDraft(sessionId);
+      const at = discards.get(sessionId)?.at ?? {};
+      // Another tab's stored draft stays: the Undo of text kept only here puts it back only here.
+      const storedThen = getDraft(sessionId);
+      const dismiss = offerUndo(() => {
+        if (discards.get(sessionId)?.at !== at) return;
+        if (!pageOnly) return void (!hasDraftText(sessionId) && setDraft(sessionId, text));
+        if (getDraft(sessionId) !== storedThen || yielded.has(sessionId)) return;
+        yielded.set(sessionId, text);
+        if (wasRefused) refused.add(sessionId);
+        notify(sessionId);
+      });
+      discards.set(sessionId, { at, dismiss });
+    },
+    subscribe: (cb) => subscribeDrafts(cb, only),
+    has: () => hasDraftText(sessionId),
+  };
+}
+
+/** Puts a Compose draft from before Compose shared this draft into it, after any text already there, so neither is
+ *  lost. Whether storage holds both. */
+export function adoptComposeDraft(sessionId: string, text: string): boolean {
+  const current = getDraft(sessionId);
+  if (!text.trim() || current === text || current.endsWith(`\n\n${text}`)) return true;
+  return safeSetItem(draftKey(sessionId), current ? `${current}\n\n${text}` : text);
 }

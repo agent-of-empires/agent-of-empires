@@ -8,9 +8,10 @@ import {
   getComposeDraft,
   setComposeDraft,
   setComposeDraftIfHeld,
+  shellComposeDrafts,
   sweepOrphanComposeDrafts,
-  useComposeDraftSaved,
 } from "../terminalComposeDrafts";
+import { useComposeDraftSaved } from "../composeDrafts";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -34,19 +35,19 @@ const refuseWrites = () =>
 
 describe("terminalComposeDrafts", () => {
   it("keeps a draft exactly as typed, per Session terminal, and drops one that is only whitespace", () => {
-    const a = composeDraftKey("a", "agent", 0);
+    const a = composeDraftKey("a", "paired", 0);
     setComposeDraft(a, "line one\nline two  ");
     expect(getComposeDraft(a)).toBe("line one\nline two  ");
-    expect(getComposeDraft(composeDraftKey("b", "agent", 0)), "another Session").toBe("");
-    expect(getComposeDraft(composeDraftKey("a", "paired", 0)), "another terminal").toBe("");
+    expect(getComposeDraft(composeDraftKey("b", "paired", 0)), "another Session").toBe("");
+    expect(getComposeDraft(composeDraftKey("a", "paired", 1)), "another terminal").toBe("");
     setComposeDraft(a, "  \n");
     expect(getComposeDraft(a)).toBe("");
   });
 
   it("clears a draft on this page when storage refuses both the empty record and the removal", () => {
-    const key = composeDraftKey("a", "agent", 0);
+    const key = composeDraftKey("a", "paired", 0);
     setComposeDraft(key, "sent already");
-    const { result } = renderHook(() => useComposeDraftSaved(key));
+    const { result } = renderHook(() => useComposeDraftSaved(shellComposeDrafts(key)));
     for (const method of ["setItem", "removeItem"] as const)
       vi.spyOn(Storage.prototype, method).mockImplementation(() => {
         throw new DOMException("denied", "SecurityError");
@@ -63,8 +64,8 @@ describe("terminalComposeDrafts", () => {
     const refused = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("full", "QuotaExceededError");
     });
-    const [kept, swept] = [composeDraftKey("live", "agent", 0), composeDraftKey("gone", "agent", 0)];
-    const { result } = renderHook(() => useComposeDraftSaved(kept));
+    const [kept, swept] = [composeDraftKey("live", "paired", 0), composeDraftKey("gone", "paired", 0)];
+    const { result } = renderHook(() => useComposeDraftSaved(shellComposeDrafts(kept)));
     act(() => expect(setComposeDraft(kept, "unstored"), "not stored").toBe(false));
     setComposeDraft(swept, "unstored too");
     expect(getComposeDraft(kept)).toBe("unstored");
@@ -83,7 +84,7 @@ describe("terminalComposeDrafts", () => {
   });
 
   it("lets another tab's saved draft replace one storage refused here, so a stale sheet can't clear it", () => {
-    const key = composeDraftKey("a", "agent", 0);
+    const key = composeDraftKey("a", "paired", 0);
     const refused = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("full", "QuotaExceededError");
     });
@@ -97,7 +98,7 @@ describe("terminalComposeDrafts", () => {
   });
 
   it("Undo brings back a dictated copy kept over another tab's draft, which stays stored", () => {
-    const key = composeDraftKey("u", "agent", 0);
+    const key = composeDraftKey("u", "paired", 0);
     setComposeDraft(key, "mine");
     deliver(otherTabWrites(key, "theirs"));
     expect(setComposeDraftIfHeld(key, "mine words", "mine")).toBe(false);
@@ -109,7 +110,7 @@ describe("terminalComposeDrafts", () => {
   });
 
   it("keeps a draft storage refused here when two of the other tab's earlier writes are announced after it", () => {
-    const key = composeDraftKey("a", "agent", 0);
+    const key = composeDraftKey("a", "paired", 0);
     const early = [otherTabWrites(key, "first"), otherTabWrites(key, "second")];
     refuseWrites();
     expect(setComposeDraft(key, "a newer draft too long to store"), "kept in memory only").toBe(false);
@@ -123,14 +124,14 @@ describe("terminalComposeDrafts", () => {
     { case: "saves another draft first", held: "old", later: [["elsewhere", "b"], ["new"], ["old"]] },
     { case: "writes after this tab stored another draft", held: "old", mine: true, later: [["new"], ["old"]] },
   ])("drops a draft storage refused here once another tab $case", ({ held, later, mine }) => {
-    const key = composeDraftKey("a", "agent", 0);
+    const key = composeDraftKey("a", "paired", 0);
     if (held !== null) deliver(otherTabWrites(key, held));
     const refused = refuseWrites();
     expect(setComposeDraft(key, "a draft too long to store"), "kept in memory only").toBe(false);
     refused.mockRestore();
-    if (mine) expect(setComposeDraft(composeDraftKey("c", "agent", 0), "mine"), "stored").toBe(true);
+    if (mine) expect(setComposeDraft(composeDraftKey("c", "paired", 0), "mine"), "stored").toBe(true);
     const events = later.map(([value, session]) =>
-      otherTabWrites(session ? composeDraftKey(session, "agent", 0) : key, value as string | null),
+      otherTabWrites(session ? composeDraftKey(session, "paired", 0) : key, value as string | null),
     );
     deliver(...events);
     const last = later.findLast(([, session]) => !session)![0];
@@ -144,8 +145,8 @@ describe("terminalComposeDrafts", () => {
     ["keeps a draft already under the new key, and drops the old one", "newer", false, ["newer", null]],
     ["leaves a draft storage refuses to copy for the next load", null, true, ["", "typed in v1.28.0"]],
   ] as const)("%s", async (_, stored, refused, want) => {
-    const key = composeDraftKey("a", "agent", 0);
-    const old = "terminal:compose-draft:a:agent:0";
+    const key = composeDraftKey("a", "paired", 0);
+    const old = "terminal:compose-draft:a:paired:0";
     window.localStorage.setItem(old, "typed in v1.28.0");
     if (stored) setComposeDraft(key, stored);
     if (refused) refuseWrites();
@@ -157,11 +158,11 @@ describe("terminalComposeDrafts", () => {
 
   it("sweeps only the drafts of Sessions that are gone, keeping every live and trashed one", () => {
     const keys = {
-      live: composeDraftKey("live", "agent", 0),
+      live: composeDraftKey("live", "paired", 0),
       livePaired: composeDraftKey("live", "paired", 1),
-      trashed: composeDraftKey("trashed", "agent", 0),
-      colon: composeDraftKey("id:with:colons", "agent", 0),
-      gone: composeDraftKey("gone", "agent", 0),
+      trashed: composeDraftKey("trashed", "paired", 0),
+      colon: composeDraftKey("id:with:colons", "paired", 0),
+      gone: composeDraftKey("gone", "paired", 0),
     };
     for (const key of Object.values(keys)) setComposeDraft(key, "text");
     window.localStorage.setItem("acp:draft:gone", "not ours");
@@ -181,5 +182,32 @@ describe("terminalComposeDrafts", () => {
       gone: "",
     });
     expect(window.localStorage.getItem("acp:draft:gone"), "another feature's key").toBe("not ours");
+  });
+});
+
+describe("an agent terminal's draft from before Compose shared the Session's draft", () => {
+  const OLD = "terminal:compose-draft-v2:s:agent:0";
+  it.each([
+    ["moves into an empty Session draft", null, "compose", "compose", false],
+    ["leaves a Session draft that is the same", "same", "same", "same", false],
+    ["joins a different one, Structured first", "structured", "compose", "structured\n\ncompose", false],
+    [
+      "leaves a draft an earlier load already joined",
+      "structured\n\ncompose",
+      "compose",
+      "structured\n\ncompose",
+      false,
+    ],
+    ["stays for the next load when storage refuses the copy", "structured", "compose", "structured", true],
+  ])("%s", async (_name, structured, compose, after, refuse) => {
+    if (structured !== null) window.localStorage.setItem("acp:draft:s", structured);
+    window.localStorage.setItem(OLD, `id\u001f${compose}`);
+    window.localStorage.setItem("terminal:compose-draft-v2:s:paired:0", "id\u001fshell");
+    if (refuse) refuseWrites();
+    vi.resetModules();
+    await import("../terminalComposeDrafts");
+    expect(window.localStorage.getItem("acp:draft:s")).toBe(after);
+    expect(window.localStorage.getItem(OLD) !== null, "old key").toBe(refuse);
+    expect(storedText("terminal:compose-draft-v2:s:paired:0"), "a paired shell's").toBe("shell");
   });
 });

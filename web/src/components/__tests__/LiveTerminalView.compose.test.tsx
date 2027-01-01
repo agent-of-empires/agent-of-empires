@@ -92,6 +92,10 @@ describe("LiveTerminalView compose", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Compose" }));
     fireEvent.input(message(), { target: { value: "for A" } });
     minimize();
+    expect(
+      window.localStorage.getItem("acp:draft:draft-a"),
+      "the Session's draft, shared with the Structured view",
+    ).toBe("for A");
 
     rerender(view("draft-b"));
     fireEvent.click(await screen.findByRole("button", { name: "Compose" }));

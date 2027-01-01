@@ -1,7 +1,9 @@
-// Compose drafts, one per Session terminal, in localStorage: per-browser view state, so a draft survives a Session
-// switch or a reload on this device. `useOrphanSweep` removes a deleted Session's drafts.
+// Paired shells' Compose drafts, one per shell, in localStorage: per-browser view state, so a draft survives a Session
+// switch or a reload on this device. The agent terminal's Compose uses the Session's text draft in `acpDrafts`.
+// `useOrphanSweep` removes a deleted Session's drafts.
 
-import { useSyncExternalStore } from "react";
+import { adoptComposeDraft } from "./acpDrafts";
+import type { ComposeDrafts } from "./composeDrafts";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 
 const PREFIX = "terminal:compose-draft-v2:";
@@ -67,14 +69,16 @@ function storedDraft(key: string): string {
   return stored === null ? "" : stored.slice(stored.indexOf(SEP) + 1);
 }
 
-// A draft already stored under PREFIX wins, so one typed in a v1.28.0 tab beside a newer one can be lost. A copy storage
-// refuses leaves the old key for the next load.
+// A draft already stored under PREFIX wins, so one typed in a v1.28.0 tab beside a newer one can be lost. An agent
+// terminal's draft then joins the Session's text draft. A copy storage refuses leaves the old key for the next load.
 function moveOldDrafts(): void {
   const old: string[] = [];
+  const agent: string[] = [];
   try {
     for (let i = 0; i < window.localStorage.length; i++) {
       const key = window.localStorage.key(i);
       if (key?.startsWith(OLD_PREFIX)) old.push(key);
+      else if (key?.startsWith(PREFIX) && surfaceOf(key) === "agent") agent.push(key);
     }
   } catch {
     return;
@@ -84,7 +88,9 @@ function moveOldDrafts(): void {
     const text = safeGetItem(from);
     if (text?.trim() && !storedDraft(key) && !safeSetItem(key, record(text))) continue;
     safeRemoveItem(from);
+    if (surfaceOf(key) === "agent") agent.push(key);
   }
+  for (const key of agent) if (adoptComposeDraft(sessionOf(key), storedDraft(key))) safeRemoveItem(key);
 }
 if (typeof window !== "undefined") moveOldDrafts();
 
@@ -167,12 +173,25 @@ export function discardComposeDraft(
   if (dismiss) undoDismissers.set(key, dismiss);
 }
 
-/** Whether `key` holds a draft, following writes from this tab and others. */
-export function useComposeDraftSaved(key: string): boolean {
-  return useSyncExternalStore(subscribe, () => getComposeDraft(key) !== "");
+/** A paired shell's Compose draft. */
+export function shellComposeDrafts(key: string): ComposeDrafts {
+  return {
+    read: () => readComposeDraft(key),
+    save: (text) => setComposeDraft(key, text),
+    saveLate: (text, shown) => setComposeDraftIfHeld(key, text, shown),
+    clearSent: (text) => void clearComposeDraftIfHeld(key, text),
+    discard: (text, offerUndo) => discardComposeDraft(key, text, offerUndo),
+    markOpened: () => markComposeDraftOpened(key),
+    subscribe,
+    has: () => getComposeDraft(key) !== "",
+  };
 }
 
 // `<session_id>:<surface>:<index>`, read from the right in case an id holds a colon.
+function surfaceOf(key: string): string | undefined {
+  return key.split(":").at(-2);
+}
+
 function sessionOf(key: string): string {
   return key
     .slice((key.startsWith(PREFIX) ? PREFIX : OLD_PREFIX).length)

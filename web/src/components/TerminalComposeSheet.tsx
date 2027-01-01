@@ -5,14 +5,7 @@ import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { BEFORE_GOING } from "../lib/phoneApp";
 import { PANE_BACKDROP, SHEET, SHEET_HANDLE } from "../lib/surfaces";
-import {
-  clearComposeDraftIfHeld,
-  discardComposeDraft,
-  markComposeDraftOpened,
-  readComposeDraft,
-  setComposeDraft,
-  setComposeDraftIfHeld,
-} from "../lib/terminalComposeDrafts";
+import type { ComposeDrafts } from "../lib/composeDrafts";
 import { toastBus } from "../lib/toastBus";
 import { SendButton } from "./SendButton";
 import { DictationControls, DictationNotices } from "./Dictation";
@@ -29,8 +22,8 @@ interface Props {
   secretPrompt: boolean;
   /** False while its terminal is hidden but kept mounted: a dictation under way ends there too. */
   active?: boolean;
-  /** The Session terminal's draft, from `composeDraftKey`. */
-  draftKey: string;
+  /** Where this terminal's draft is kept. */
+  drafts: ComposeDrafts;
   /** The Session's title, as its header shows it. */
   title: string;
   /** Soft keyboard height above the home-indicator inset, which the sheet adds since its parent drops it. */
@@ -50,7 +43,7 @@ interface Props {
  * the bin discards it with Undo. It is uncontrolled so a React re-render never rewrites text iOS dictation is still inserting.
  */
 export function TerminalComposeSheet({
-  draftKey,
+  drafts,
   title,
   bottomInset,
   readOnly,
@@ -63,7 +56,7 @@ export function TerminalComposeSheet({
 }: Props) {
   const textRef = useRef<HTMLTextAreaElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const [opened] = useState(() => readComposeDraft(draftKey));
+  const [opened] = useState(() => drafts.read());
   const [empty, setEmpty] = useState(!opened.text);
   // False once storage refuses the draft; it is then kept only until a reload.
   const [stored, setStored] = useState(opened.stored);
@@ -86,7 +79,7 @@ export function TerminalComposeSheet({
 
   // The text the sheet last took. An edit dictation took back is still in the textarea, never in the draft.
   const shown = useRef(opened.text);
-  const changed = (value: string, kept = setComposeDraft(draftKey, value)) => {
+  const changed = (value: string, kept = drafts.save(value)) => {
     shown.current = value;
     setStored(kept);
     setEmpty(!value.trim());
@@ -106,7 +99,7 @@ export function TerminalComposeSheet({
         ta.value = text;
         ta.setSelectionRange(caret, caret);
         // Dictation writes late: a newer draft another tab stored meanwhile stays stored.
-        changed(text, setComposeDraftIfHeld(draftKey, text, shown.current));
+        changed(text, drafts.saveLate(text, shown.current));
         ta.scrollTop = ta.scrollHeight;
       },
     },
@@ -147,7 +140,7 @@ export function TerminalComposeSheet({
   };
   const swipe = useSwipeToClose(dialogRef, dismiss);
 
-  useEffect(() => markComposeDraftOpened(draftKey), [draftKey]);
+  useEffect(() => drafts.markOpened(), [drafts]);
 
   // With the opener's flushSync this runs inside the tap, so iOS raises the keyboard.
   useLayoutEffect(() => {
@@ -167,14 +160,14 @@ export function TerminalComposeSheet({
       return;
     }
     dictation.sent(text);
-    clearComposeDraftIfHeld(draftKey, text);
+    drafts.clearSent(text);
     // A tapped Send drops the keyboard; the hardware chord keeps typing in the terminal.
     if (!keepTyping) textRef.current?.blur();
     onClose(keepTyping);
   };
 
   const discard = () => {
-    discardComposeDraft(draftKey, textRef.current?.value ?? "", (undo) =>
+    drafts.discard(textRef.current?.value ?? "", (undo) =>
       toastBus.handler?.infoAction("Draft discarded", "Undo", undo),
     );
     dismiss();

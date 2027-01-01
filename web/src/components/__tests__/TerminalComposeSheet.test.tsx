@@ -7,7 +7,9 @@ import { closeModals } from "../../hooks/useFocusTrap";
 import { usePhoneAppLinks } from "../../lib/phoneApp";
 import { startRecorder, type Recorder } from "../../lib/speechRecorder";
 import type { SpeechText } from "../../lib/api";
-import { composeDraftKey, getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
+import { composeDraftKey, getComposeDraft, setComposeDraft, shellComposeDrafts } from "../../lib/terminalComposeDrafts";
+import type { ComposeDrafts } from "../../lib/composeDrafts";
+import { agentComposeDrafts, clearSentDraft, getDraft, loadDraft, setDraft } from "../../lib/acpDrafts";
 
 vi.mock("../../lib/speechRecorder");
 // jsdom draws nothing and complains about it.
@@ -23,7 +25,8 @@ afterEach(() => {
 const MINIMIZE = "Minimize. Your draft is kept";
 
 /** A second sheet with `labelled` false stands for another tab, so `screen` queries find the first. */
-function renderSheet(draftKey: string, delivered = true, labelled = true) {
+function renderSheet(draft: string | ComposeDrafts, delivered = true, labelled = true) {
+  const drafts = typeof draft === "string" ? shellComposeDrafts(draft) : draft;
   const onSubmit = vi.fn<(text: string) => boolean>(() => delivered);
   const onClose = vi.fn<(refocusTerminal: boolean) => void>();
   const sheet = (secretPrompt: boolean, active = true) => (
@@ -31,7 +34,7 @@ function renderSheet(draftKey: string, delivered = true, labelled = true) {
       active={active}
       readOnly={false}
       secretPrompt={secretPrompt}
-      draftKey={draftKey}
+      drafts={drafts}
       title="api"
       bottomInset={0}
       onSubmit={onSubmit}
@@ -104,6 +107,44 @@ describe("TerminalComposeSheet", () => {
     expect(renderSheet("keep-a").text.value).toBe("half written");
     cleanup();
     expect(renderSheet("keep-b").text.value).toBe("");
+  });
+
+  it("the agent terminal's Compose shares the Structured view's draft, and a paired shell keeps its own", () => {
+    let undo: (() => boolean | void) | undefined;
+    const infoAction = vi.fn((_message: string, _label: string, onAction: () => boolean | void) => {
+      undo = onAction;
+      return () => {};
+    });
+    toastBus.handler = { infoAction } as unknown as ToastApi;
+    setDraft("s1", "typed in Structured");
+    const agent = agentComposeDrafts("s1");
+    const sheet = renderSheet(agent);
+    expect(sheet.text.value).toBe("typed in Structured");
+    sheet.type("typed in Structured, then Compose");
+    expect(loadDraft("s1"), "what the Structured view opens with").toBe("typed in Structured, then Compose");
+    sheet.unmount();
+    expect(renderSheet(composeDraftKey("s1", "paired", 0)).text.value, "a paired shell").toBe("");
+    cleanup();
+
+    renderSheet(agent);
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+    expect(getDraft("s1"), "discarded").toBe("");
+    undo!();
+    expect(getDraft("s1"), "Undo").toBe("typed in Structured, then Compose");
+    cleanup();
+    renderSheet(agent);
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+    cleanup();
+    // The Structured view types and sends meanwhile.
+    setDraft("s1", "sent from Structured");
+    clearSentDraft("s1");
+    undo!();
+    expect(getDraft("s1"), "an Undo after a Structured write").toBe("");
+    setDraft("s1", "typed in Structured, then Compose");
+
+    renderSheet(agent);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(getDraft("s1"), "sent").toBe("");
   });
 
   it("discards the draft from the bin, and Undo brings back the exact text with the caret at the end", () => {

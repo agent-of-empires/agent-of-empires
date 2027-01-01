@@ -86,6 +86,7 @@ import { ErrorAnnouncer, ErrorCount } from "../ErrorBar";
 import { SandboxImageProvider } from "../SandboxImageProvider";
 import { useAboutWatch } from "../../hooks/useAboutWatch";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
+import { shellComposeDrafts } from "../../lib/terminalComposeDrafts";
 import { setAuthLockout, setServerDown } from "../../lib/connectionState";
 import { addError, clearErrors, dismissSessionErrors, setErrorsOpen, setErrorsSession } from "../../lib/errorLog";
 
@@ -314,7 +315,7 @@ describe("BannerStack", () => {
     render(
       <TerminalComposeSheet
         readOnly={false}
-        draftKey="compose"
+        drafts={shellComposeDrafts("compose")}
         title="api"
         bottomInset={0}
         onSubmit={() => true}
