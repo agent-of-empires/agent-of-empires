@@ -19,6 +19,7 @@ public final class AppModel: ObservableObject {
     private var monitoringWindows = 0
     private var didAutoStart = false
     private var refreshing = false
+    private var actionGeneration = 0
 
     public init(
         controller: DaemonController? = nil,
@@ -83,6 +84,7 @@ public final class AppModel: ObservableObject {
     public func refresh() {
         guard let controller, !busy, !refreshing else { return }
         refreshing = true
+        let generation = actionGeneration
         Task.detached(priority: .utility) { [weak self] in
             let result: Result<(DaemonStatus, String?), Error>
             do {
@@ -93,6 +95,8 @@ public final class AppModel: ObservableObject {
             await MainActor.run {
                 guard let self else { return }
                 self.refreshing = false
+                // A lifecycle action started after this poll; its result is newer.
+                guard generation == self.actionGeneration else { return }
                 switch result {
                 case .success(let (status, version)):
                     self.status = status
@@ -154,6 +158,7 @@ public final class AppModel: ObservableObject {
     private func perform(_ action: @escaping @Sendable (DaemonController) throws -> (DaemonStatus, String?)) {
         guard let controller, !busy else { return }
         busy = true
+        actionGeneration += 1
         message = nil
         Task.detached(priority: .userInitiated) { [weak self] in
             let result: Result<(DaemonStatus, String?), Error>
