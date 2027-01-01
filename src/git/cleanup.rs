@@ -464,27 +464,26 @@ pub enum SandboxCleanup {
     Blocked(String),
 }
 
-/// Empties only AoE's own worktrees in a Workspace. What else is at its root stays, as without a
-/// sandbox. `None` if nothing is left to empty.
+/// In a Workspace only AoE's own worktrees go. What else is at its root stays, as without a
+/// sandbox. `None` if nothing is left to delete.
 fn preclean_command(instance: &Instance) -> Option<Vec<String>> {
-    let mut folders = vec![".".to_string()];
-    if let Some(workspace) = &instance.workspace_info {
-        let managed = workspace.repos.iter().filter(|repo| repo.managed_by_aoe);
-        folders = managed
-            .map(|repo| Path::new(&repo.worktree_path))
-            .filter(|path| path.exists())
-            .filter_map(|path| path.strip_prefix(&instance.project_path).ok())
-            .map(|path| format!("./{}", path.display()))
-            .collect();
-    }
-    // Without a folder, `find` would empty the current one.
+    let Some(workspace) = &instance.workspace_info else {
+        let command = ["find", ".", "-mindepth", "1", "-delete"];
+        return Some(command.map(String::from).to_vec());
+    };
+    let managed = workspace.repos.iter().filter(|repo| repo.managed_by_aoe);
+    let folders: Vec<String> = managed
+        .map(|repo| Path::new(&repo.worktree_path))
+        .filter(|path| path.try_exists().unwrap_or(true))
+        .filter_map(|path| path.strip_prefix(&instance.project_path).ok())
+        .map(|path| format!("./{}", path.display()))
+        .collect();
+    // Without a folder, `find` would take the current one.
     if folders.is_empty() {
         return None;
     }
-    let mut command = vec!["find".to_string()];
-    command.append(&mut folders);
-    command.extend(["-mindepth", "1", "-delete"].map(String::from));
-    Some(command)
+    let command = ["find".to_string()].into_iter().chain(folders);
+    Some(command.chain(["-delete".to_string()]).collect())
 }
 
 pub fn cleanup_sandbox_worktree(instance: &Instance) -> SandboxCleanup {
@@ -789,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn the_preclean_empties_only_the_managed_worktrees_of_a_workspace() {
+    fn the_preclean_deletes_only_the_managed_worktrees_of_a_workspace() {
         let root = tempfile::TempDir::new().unwrap();
         let at = |path: &str| root.path().join(path);
         let files = ["api/a", "user/b", "final/q3", ".aoe-attachments/1/q3"];
@@ -816,7 +815,7 @@ mod tests {
             let left = files.map(|file| at(file).exists());
             assert_eq!(left, [false, in_workspace, in_workspace, in_workspace]);
         }
-        std::fs::remove_dir(at("api")).unwrap();
+        assert!(!at("api").exists());
         assert!(preclean_command(&instance).is_none());
     }
 
