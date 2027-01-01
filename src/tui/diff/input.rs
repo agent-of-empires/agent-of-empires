@@ -319,6 +319,19 @@ mod tests {
     }
 
     #[test]
+    fn newer_clipboard_result_cancels_superseded_path_copy_status() {
+        let mut view = make_diff_view_no_warning();
+        view.success_message = Some("src/old.rs: Copy queued".into());
+        view.pending_path_copy = Some((7, "src/old.rs".into()));
+        assert!(view.cancel_superseded_path_copy(8));
+        assert!(view.pending_path_copy.is_none());
+        assert_eq!(
+            view.success_message.as_deref(),
+            Some("src/old.rs: Copy superseded by a newer request")
+        );
+    }
+
+    #[test]
     fn unrelated_clipboard_result_does_not_replace_diff_copy_status() {
         let mut view = make_diff_view_no_warning();
         view.success_message = Some("src/old.rs: Copy queued".into());

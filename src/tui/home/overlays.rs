@@ -474,6 +474,7 @@ impl HomeView {
             if view.finish_path_copy(ticket, &message) {
                 return;
             }
+            view.cancel_superseded_path_copy(ticket);
         }
         self.flash_status(message);
     }

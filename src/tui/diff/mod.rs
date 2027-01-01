@@ -415,6 +415,14 @@ impl DiffView {
         true
     }
 
+    pub(in crate::tui) fn cancel_superseded_path_copy(&mut self, ticket: u64) -> bool {
+        let Some((_, path)) = self.pending_path_copy.take_if(|pending| pending.0 < ticket) else {
+            return false;
+        };
+        self.success_message = Some(format!("{path}: Copy superseded by a newer request"));
+        true
+    }
+
     /// Starts reading the selected file on a worker if it isn't cached. Only
     /// one read runs at a time, so passing over files doesn't pile up threads.
     pub(crate) fn load_selected(&mut self) {
