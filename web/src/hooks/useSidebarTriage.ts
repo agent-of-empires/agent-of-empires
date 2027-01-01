@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { SessionReadSubscribe } from "./useSessions";
+import { sessionReadWatermark, type SessionReadSubscribe } from "./useSessions";
 
 import {
   reclaimSessionOwnership,
@@ -37,8 +37,8 @@ function reportFailure(result: TriageResult, message: string): void {
 
 export function useSidebarTriage(workspaces: readonly Workspace[], subscribeToReads?: SessionReadSubscribe) {
   const [overlay, setOverlay] = useState<Map<string, OptimisticTriage>>(() => new Map());
-  const reconcileRead = useCallback((sessions: readonly SessionResponse[]) => {
-    setOverlay((prev) => reconcileSessionRead(prev, sessions));
+  const reconcileRead = useCallback((sessions: readonly SessionResponse[], started: number) => {
+    setOverlay((prev) => reconcileSessionRead(prev, sessions, started));
   }, []);
   useEffect(() => {
     if (!subscribeToReads) return;
@@ -87,14 +87,39 @@ export function useSidebarTriage(workspaces: readonly Workspace[], subscribeToRe
 
   // Pin actions per Session, so a Hide can tell whether one came after it.
   const pinActions = useRef(new Map<string, number>());
+  const pinWrites = useRef(new Map<string, Promise<SessionResponse | null>>());
 
   const pin = useCallback(
-    (ws: Workspace, pinned: boolean) =>
-      triage("pin_toggle", ws, { pinned }, { pinned: null }, (id) => {
-        pinActions.current.set(id, (pinActions.current.get(id) ?? 0) + 1);
-        return setSessionPin(id, pinned);
-      }),
-    [triage],
+    async (ws: Workspace, pinned: boolean): Promise<TriageResult> => {
+      const id = ws.sessions[0]?.id;
+      if (!id) return { workspaceId: ws.id, ok: false, skipped: true };
+      reportFeatureUse("pin_toggle");
+      const action = (pinActions.current.get(id) ?? 0) + 1;
+      pinActions.current.set(id, action);
+      const pinWrite = { readAfter: Infinity };
+      setOverride(ws.id, id, { pinned, pinWrite });
+      // A newer intent renders immediately, but the Daemon must receive the writes in order.
+      const previous = pinWrites.current.get(id);
+      const send = () => setSessionPin(id, pinned);
+      const writing = previous ? previous.then(send) : send();
+      pinWrites.current.set(id, writing);
+      const row = await writing;
+      if (pinWrites.current.get(id) === writing) pinWrites.current.delete(id);
+      const key = optimisticKey(ws.id, id);
+      const readAfter = sessionReadWatermark();
+      setOverlay((prev) => {
+        const held = prev.get(key);
+        if (held?.pinWrite !== pinWrite) return prev;
+        const next = new Map(prev);
+        next.set(
+          key,
+          withOverride(held, row ? { pinWrite: subscribeToReads ? { readAfter } : undefined } : { pinned: null }),
+        );
+        return next;
+      });
+      return { workspaceId: ws.id, ok: row !== null, skipped: pinActions.current.get(id) !== action };
+    },
+    [setOverride, subscribeToReads],
   );
 
   const archive = useCallback(

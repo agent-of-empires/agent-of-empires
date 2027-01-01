@@ -63,7 +63,13 @@ export interface SharedRead {
 }
 
 /** Admitted live-list reads, including those that do not change the rendered snapshot. */
-export type SessionReadSubscribe = (listener: (sessions: readonly SessionResponse[]) => void) => () => void;
+export type SessionReadSubscribe = (
+  listener: (sessions: readonly SessionResponse[], started: number) => void,
+) => () => void;
+
+// A response's arrival says nothing about when its snapshot was requested.
+let sessionReadSequence = 0;
+export const sessionReadWatermark = () => sessionReadSequence;
 
 interface SessionState {
   sessions: SessionResponse[];
@@ -216,19 +222,22 @@ export function useSessions() {
     if (!receipt || !floor || floor.epoch === receipt.epoch || abandonedEpochs.current.has(receipt.epoch)) return;
     abandonedEpochs.current.add(floor.epoch);
   }, []);
-  const sessionReadListeners = useRef(new Set<(sessions: readonly SessionResponse[]) => void>());
+  const sessionReadListeners = useRef(new Set<Parameters<SessionReadSubscribe>[0]>());
   const onSessionRead = useCallback<SessionReadSubscribe>((listener) => {
     sessionReadListeners.current.add(listener);
     return () => void sessionReadListeners.current.delete(listener);
   }, []);
-  const notifySessionRead = useCallback((sessions: readonly SessionResponse[], cursor: RuntimeCursor) => {
-    if (sessionReadListeners.current.size === 0) return;
-    const observed = sessions.filter((row) => {
-      const seen = seenRef.current.get(row.id);
-      return !seen || seen.epoch !== cursor.epoch || seen.revision <= cursor.revision;
-    });
-    for (const listener of sessionReadListeners.current) listener(observed);
-  }, []);
+  const notifySessionRead = useCallback(
+    (sessions: readonly SessionResponse[], cursor: RuntimeCursor, started: number) => {
+      if (sessionReadListeners.current.size === 0) return;
+      const observed = sessions.filter((row) => {
+        const seen = seenRef.current.get(row.id);
+        return !seen || seen.epoch !== cursor.epoch || seen.revision <= cursor.revision;
+      });
+      for (const listener of sessionReadListeners.current) listener(observed, started);
+    },
+    [],
+  );
 
   const sharedReadListeners = useRef(new Set<(read: SharedRead) => void>());
   /** Calls `listener` with each read's shared values, as installed; returns the unsubscribe. */
@@ -327,7 +336,7 @@ export function useSessions() {
   );
 
   const applyResult = useCallback(
-    (data: SessionsEnvelope | null, authRejected = false) => {
+    (data: SessionsEnvelope | null, started: number, authRejected = false) => {
       setLoaded(true);
       if (data !== null) {
         setError(false);
@@ -431,7 +440,7 @@ export function useSessions() {
           setSidebarView((prev) => (sameView(prev, view) ? prev : view));
         }
         for (const listener of sharedReadListeners.current) listener(read);
-        notifySessionRead(sessions, cursor);
+        notifySessionRead(sessions, cursor, started);
       } else {
         setError(true);
         if (!authRejected) {
@@ -553,13 +562,14 @@ export function useSessions() {
       }
     };
     const readList = async (poll: boolean) => {
+      const started = ++sessionReadSequence;
       lastReadStartedAt = Date.now();
       const request = new AbortController();
       controller = request;
       deadline = setTimeout(() => {
         request.abort();
         reportError("poll deadline", { level: "info", target: "sessions.lifecycle" });
-        applyResult(null, wasAuthRejected(request.signal));
+        applyResult(null, started, wasAuthRejected(request.signal));
         scheduleNext();
       }, POLL_DEADLINE_MS);
       let data = await fetchSessions(request.signal);
@@ -573,7 +583,7 @@ export function useSessions() {
       }
       if (controller !== request) return;
       clearTimeout(deadline);
-      applyResult(data, wasAuthRejected(request.signal));
+      applyResult(data, started, wasAuthRejected(request.signal));
       if (poll) void syncTrash();
       scheduleNext();
     };

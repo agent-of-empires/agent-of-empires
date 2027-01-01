@@ -62,7 +62,7 @@ describe("useSessions polling", () => {
     await settle(GAP);
     expect(read).not.toHaveBeenCalled();
     await settle(GAP);
-    expect(read).toHaveBeenCalledWith(original);
+    expect(read).toHaveBeenCalledWith(original, expect.any(Number));
     expect(result.current.sessions).toBe(original);
     off();
     await settle(GAP);

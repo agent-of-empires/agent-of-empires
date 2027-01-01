@@ -14,6 +14,8 @@ export function makeOptimisticSnoozedUntil(minutes: number): string {
 /** Optimistic triage override for one row. `null` falls through to the server value; for `snoozedUntil`, `undefined` falls through and `null` means unsnoozed. */
 export interface OptimisticTriage {
   pinned: boolean | null;
+  /** Identity of the pin write and the last read already started when it settled. */
+  pinWrite?: { readAfter: number };
   archived: boolean | null;
   /** The session every override here was issued for; only the rows that show it render the entry. */
   sessionId: string | null;
@@ -125,8 +127,10 @@ function reconcileOverride(
   serverArchived: boolean,
   serverSnoozedUntil: string | null,
   serverUnread: boolean,
+  readStarted = 0,
 ): OptimisticTriage | null {
-  const pinned = fieldCaughtUp(override.pinned, serverPinned) ? null : override.pinned;
+  const canConfirmPin = !override.pinWrite || readStarted > override.pinWrite.readAfter;
+  const pinned = canConfirmPin && fieldCaughtUp(override.pinned, serverPinned) ? null : override.pinned;
   const archived = fieldCaughtUp(override.archived, serverArchived) ? null : override.archived;
   const snoozedUntil = snoozeCaughtUp(override.snoozedUntil, serverSnoozedUntil) ? undefined : override.snoozedUntil;
   const unread = fieldCaughtUp(override.unread, serverUnread) ? null : override.unread;
@@ -138,13 +142,14 @@ function reconcileOverride(
     unread === override.unread
   )
     return override;
-  return { pinned, archived, sessionId: override.sessionId, snoozedUntil, unread };
+  return withOverride(override, { pinned, archived, snoozedUntil, unread });
 }
 
 /** A read can confirm an override even when it leaves the rendered snapshot unchanged. */
 export function reconcileSessionRead(
   map: Map<string, OptimisticTriage>,
   sessions: readonly SessionResponse[],
+  started: number,
 ): Map<string, OptimisticTriage> {
   if (map.size === 0) return map;
   const byId = new Map(sessions.map((s) => [s.id, s]));
@@ -158,6 +163,7 @@ export function reconcileSessionRead(
       row.archived_at != null,
       row.snoozed_until ?? null,
       row.unread === true,
+      started,
     );
     if (reconciled === override) continue;
     next ??= new Map(map);
@@ -212,8 +218,11 @@ export function reconcileOptimistic(
 }
 
 export function withOverride(prev: OptimisticTriage | undefined, patch: Partial<OptimisticTriage>): OptimisticTriage {
+  const pinned = patch.pinned !== undefined ? patch.pinned : (prev?.pinned ?? null);
+  const pinWrite = "pinWrite" in patch ? patch.pinWrite : prev?.pinWrite;
   return {
-    pinned: patch.pinned !== undefined ? patch.pinned : (prev?.pinned ?? null),
+    pinned,
+    ...(pinned !== null && pinWrite && { pinWrite }),
     archived: patch.archived !== undefined ? patch.archived : (prev?.archived ?? null),
     sessionId: patch.sessionId !== undefined ? patch.sessionId : (prev?.sessionId ?? null),
     snoozedUntil: "snoozedUntil" in patch ? patch.snoozedUntil : (prev?.snoozedUntil ?? undefined),

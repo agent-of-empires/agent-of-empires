@@ -156,6 +156,66 @@ describe("useSidebarTriage pending actions", () => {
     expect(effectivePinnedOf(triage.optimisticFor(workspace), workspace.sessions[0]!.pinned_at != null)).toBe(true);
   });
 
+  it.each([false, true])("keeps an unpin when an older GET lands after PATCH settles: %s", async (afterPatch) => {
+    const row = { id: "a", pinned_at: null } as SessionResponse;
+    const pinned = { ...row, pinned_at: "2026-12-31T12:00:00Z" };
+    const read = { sessions: [row], workspace_ordering: [], cursor: { epoch: "e", revision: 1n } };
+    const stale = Promise.withResolvers<typeof read>();
+    const unpin = Promise.withResolvers<SessionResponse>();
+    vi.mocked(fetchSessions).mockReset().mockResolvedValueOnce(read).mockReturnValueOnce(stale.promise);
+    vi.mocked(setSessionPin).mockReset().mockResolvedValueOnce(pinned).mockReturnValueOnce(unpin.promise);
+    const { result } = renderHook(() => {
+      const polled = useSessions();
+      const workspaces = useMemo(() => [{ ...archivedSlice, sessions: polled.sessions }], [polled.sessions]);
+      return { polled, workspace: workspaces[0]!, triage: useSidebarTriage(workspaces, polled.onSessionRead) };
+    });
+    await act(async () => {});
+    const override = () => result.current.triage.optimisticFor(result.current.workspace).pinned;
+    const toggle = async (value: boolean) =>
+      act(async () => result.current.triage.pinToggle(result.current.workspace, value));
+    const observe = async (revision: bigint, session: SessionResponse) => {
+      vi.mocked(fetchSessions).mockResolvedValueOnce({
+        ...read,
+        cursor: { epoch: "e", revision },
+        sessions: [session],
+      });
+      await act(async () => result.current.polled.refresh());
+    };
+    await act(async () => result.current.polled.refresh());
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    await toggle(true);
+    await toggle(false);
+    expect(setSessionPin).toHaveBeenNthCalledWith(2, "a", false);
+    if (afterPatch) await act(async () => unpin.resolve(row));
+    await act(async () => stale.resolve(read));
+    if (!afterPatch) {
+      await observe(2n, pinned);
+      expect(result.current.workspace.sessions[0]?.pinned_at).toBe(pinned.pinned_at);
+      expect(effectivePinnedOf(result.current.triage.optimisticFor(result.current.workspace), true)).toBe(false);
+      await act(async () => unpin.resolve(row));
+    }
+    expect(override()).toBe(false);
+    await observe(3n, row);
+    expect(override()).toBeNull();
+    await observe(4n, pinned);
+    expect(effectivePinnedOf(result.current.triage.optimisticFor(result.current.workspace), true)).toBe(true);
+  });
+
+  it("orders pin writes and does not roll back a newer unpin when the older pin fails", async () => {
+    const pin = Promise.withResolvers<SessionResponse | null>();
+    const unpin = Promise.withResolvers<SessionResponse>();
+    vi.mocked(setSessionPin).mockReset().mockReturnValueOnce(pin.promise).mockReturnValueOnce(unpin.promise);
+    const { result } = renderHook(() => useSidebarTriage(slices));
+    await act(async () => result.current.pinToggle(archivedSlice, true));
+    await act(async () => result.current.pinToggle(archivedSlice, false));
+    expect(result.current.optimisticFor(archivedSlice).pinned).toBe(false);
+    expect(setSessionPin).toHaveBeenCalledTimes(1);
+    await act(async () => pin.resolve(null));
+    expect(setSessionPin).toHaveBeenNthCalledWith(2, "a", false);
+    expect(result.current.optimisticFor(archivedSlice).pinned).toBe(false);
+    await act(async () => unpin.resolve(accepted));
+  });
+
   it("reverts a failed action without clearing the other session's pending action", async () => {
     vi.mocked(setSessionArchive).mockResolvedValue(null);
     const { result } = renderHook(() => useSidebarTriage(slices));
