@@ -47,6 +47,27 @@ function recoveryFailure(message: string, code?: string): string {
   return unconfirmedRestart;
 }
 
+function postAcp(sessionId: string, action: "restart" | "spawn", body = "{}"): Promise<Response> {
+  return fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+  });
+}
+
+export async function restartAgentWorker(id: string): Promise<{ ok: boolean; message?: string }> {
+  try {
+    const res = await postAcp(id, "restart");
+    if (res.ok) return { ok: true };
+    const body = await res.text().catch(() => "");
+    const { message } = failureDetail(body);
+    if (res.status === 409 && message.startsWith("restart_in_progress")) return { ok: true };
+    return { ok: false, message: message === body ? recoveryFailure(body) : message };
+  } catch {
+    return { ok: false, message: unconfirmedRestart };
+  }
+}
+
 interface RespawnSnapshot {
   resetKey: string | null;
   incident: number;
@@ -96,11 +117,11 @@ export function useRespawnSession(
       );
     settle("retrying", null);
     try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${restart ? "restart" : "spawn"}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: recovery ? JSON.stringify({ recovery }) : "{}",
-      });
+      const res = await postAcp(
+        sessionId,
+        restart ? "restart" : "spawn",
+        recovery ? JSON.stringify({ recovery }) : undefined,
+      );
       if (res.ok) {
         settle("ok", null);
         return true;
