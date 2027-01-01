@@ -67,9 +67,35 @@ interface StopReceipt {
   profile: string;
 }
 
+// Retry can still be waiting for this exact request after the dashboard starts a later one.
+// Only the request and its observers own this signal; there is no per-session attempt history.
+function stopRequest(sessionId: string, id: number) {
+  let reply: "refused" | "received" | undefined;
+  const subscribers = new Set<() => void>();
+  return {
+    sessionId,
+    id,
+    isRefused: () => reply === "refused",
+    subscribe(notify: () => void) {
+      subscribers.add(notify);
+      return () => {
+        subscribers.delete(notify);
+      };
+    },
+    finish(result: "refused" | "received") {
+      if (reply !== undefined) return;
+      reply = result;
+      if (result === "refused") for (const notify of subscribers) notify();
+    },
+  };
+}
+
+export type StopRequest = ReturnType<typeof stopRequest>;
+
 /** A locally initiated Stop, not itself proof until a current full-row receipt confirms it. */
 export interface SessionStopAttempt {
   id: number;
+  request?: Pick<StopRequest, "isRefused" | "subscribe">;
   runtimeEpoch: string | null;
   confirmed: boolean;
   /** A successful Stop awaiting a covering full row. */
@@ -849,22 +875,26 @@ export function useSessions() {
   );
 
   const beginStopAttempt = useCallback((id: string) => {
-    const attempt = ++nextStopAttempt.current;
+    const request = stopRequest(id, ++nextStopAttempt.current);
     setState((prev) => ({
       ...prev,
       stopAttemptsById: {
         ...prev.stopAttemptsById,
-        [id]: { id: attempt, runtimeEpoch: prev.epoch, confirmed: false },
+        [id]: { id: request.id, request, runtimeEpoch: prev.epoch, confirmed: false },
       },
     }));
-    return attempt;
+    return request;
   }, []);
 
   // A definite refusal settles this attempt without proving a Stop. A lost response cannot.
-  const refuseStopAttempt = useCallback((id: string, attempt: number) => {
+  const refuseStopAttempt = useCallback((id: string, request: StopRequest) => {
+    if (request.sessionId !== id) return;
+    request.finish("refused");
+    // A provisional receipt fenced by a push can still be refused in the current slot.
+    // The signal never retroactively changes a received reply in another episode.
     setState((prev) => {
       const pending = prev.stopAttemptsById[id];
-      if (pending?.id !== attempt || pending.confirmed || pending.settled) return prev;
+      if (pending?.request !== request || pending.confirmed || pending.settled) return prev;
       return {
         ...prev,
         stopAttemptsById: {
@@ -876,8 +906,12 @@ export function useSessions() {
   }, []);
 
   const completeStopAttempt = useCallback(
-    (id: string, attempt: number, mutation: SessionMutation | null) => {
-      if (!mutation || mutation.session.id !== id || mutation.cursor.revision === 0n) return;
+    (id: string, request: StopRequest, mutation: SessionMutation | null) => {
+      if (request.sessionId !== id || !mutation || mutation.session.id !== id || mutation.cursor.revision === 0n)
+        return;
+      request.finish("received");
+      if (request.isRefused()) return;
+      const attempt = request.id;
       applySessionMutation(mutation, attempt);
       setState((prev) => {
         const pending = prev.stopAttemptsById[id];

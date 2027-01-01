@@ -10,7 +10,7 @@ import { useReducer } from "react";
 import { reducer, type Action } from "../../../hooks/acpSession/reducer";
 import { currentControlSnapshot } from "../../../../tests/helpers/acpControlSnapshot";
 import { useRetryStop } from "../../../hooks/acpSession/useRetryStop";
-import { useSessions } from "../../../hooks/useSessions";
+import { useSessions, type StopRequest } from "../../../hooks/useSessions";
 import * as api from "../../../lib/api";
 import type { SessionResponse } from "../../../lib/types";
 
@@ -285,7 +285,7 @@ describe("StructuredView Retry recovery", () => {
     await act(async () => vi.advanceTimersByTimeAsync(5000));
 
     // The local Stop request paints the sidebar immediately. Its pending/refused HTTP response does not end Retry.
-    let refusedAttempt = 0;
+    let refusedAttempt!: StopRequest;
     act(() => {
       refusedAttempt = dashboard.beginStopAttempt("s1");
       dashboard.setSessionStatus("s1", "Stopped");
@@ -296,27 +296,28 @@ describe("StructuredView Retry recovery", () => {
     expect(elapsed()).toBe("0:05");
     await act(async () => vi.advanceTimersByTimeAsync(2000));
     // An older refusal must not clear the newer request or manufacture a confirmation.
-    let newerAttempt = 0;
+    let newerAttempt!: StopRequest;
     act(() => {
       newerAttempt = dashboard.beginStopAttempt("s1");
       dashboard.refuseStopAttempt("s1", refusedAttempt);
     });
-    expect(newerAttempt).toBeGreaterThan(refusedAttempt);
+    expect(newerAttempt.id).toBeGreaterThan(refusedAttempt.id);
     expect(dashboard.stopAttemptsById.s1).toEqual({
-      id: newerAttempt,
+      id: newerAttempt.id,
+      request: newerAttempt,
       runtimeEpoch: "boot",
       confirmed: false,
     });
     // An unknown outcome is not a refusal, even for the matching current attempt.
     act(() => dashboard.completeStopAttempt("s1", newerAttempt, null));
-    expect(dashboard.stopAttemptsById.s1?.id).toBe(newerAttempt);
+    expect(dashboard.stopAttemptsById.s1?.id).toBe(newerAttempt.id);
     expect(dashboard.stopAttemptsById.s1?.confirmed).toBe(false);
     act(() => {
       dashboard.refuseStopAttempt("s1", newerAttempt);
       dashboard.setSessionStatus("s1", "Error");
     });
     expect(dashboard.stopAttemptsById.s1).toEqual({
-      id: newerAttempt,
+      id: newerAttempt.id,
       runtimeEpoch: "boot",
       confirmed: false,
       settled: { kind: "refused" },
@@ -391,7 +392,7 @@ describe("StructuredView Retry recovery", () => {
     }
     const view = render(<Owner show={false} />);
     await act(async () => {});
-    let attempt = 0;
+    let attempt!: StopRequest;
     act(() => {
       attempt = dashboard.beginStopAttempt("s1");
       dashboard.applyPushedStatus("s1", "Running", { epoch: "boot", revision: 4n });
@@ -431,6 +432,12 @@ describe("StructuredView Retry recovery", () => {
     "refused-after-pin",
     "refused-without-running",
     "refused-between-rows",
+    "overlap-refused",
+    "overlap-unknown",
+    "overlap-third",
+    "overlap-pin",
+    "overlap-wrong-session",
+    "overlap-epoch",
   ] as const)(
     "uses an ordered retry transition only after the exact older Stop is accounted for: %s",
     async (order) => {
@@ -500,7 +507,7 @@ describe("StructuredView Retry recovery", () => {
       }
       const view = render(<Owner show={false} />);
       await act(async () => {});
-      let attempt = 0;
+      let attempt!: StopRequest;
       act(() => {
         attempt = dashboard.beginStopAttempt("s1");
       });
@@ -534,10 +541,11 @@ describe("StructuredView Retry recovery", () => {
         expect(dashboard.stoppedById.s1).toBeUndefined();
         expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
       }
-      if (order === "newer-refusal") {
+      if (order === "newer-refusal" || order.startsWith("overlap-")) {
         act(() => {
           const newer = dashboard.beginStopAttempt("s1");
           dashboard.refuseStopAttempt("s1", newer);
+          if (order === "overlap-third") dashboard.beginStopAttempt("s1");
         });
       }
       if (order === "unknown-then-newer") {
@@ -550,7 +558,27 @@ describe("StructuredView Retry recovery", () => {
         act(() => dashboard.beginStopAttempt("s1"));
       }
       await accept(stopped, 6n);
-      if (order.startsWith("refused-")) {
+      if (order.startsWith("overlap-")) {
+        const current = dashboard.stopAttemptsById.s1;
+        expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+        if (order === "overlap-pin") act(() => dashboard.applySession({ ...stopped, title: "Pinned" }));
+        if (order === "overlap-epoch") {
+          envelope = { ...envelope, cursor: { epoch: "next", revision: 1n } };
+          await act(async () => dashboard.refresh());
+          expect(dashboard.stopAttemptsById.s1).toBeUndefined();
+        }
+        if (order === "overlap-unknown") act(() => dashboard.completeStopAttempt("s1", attempt, null));
+        else act(() => dashboard.refuseStopAttempt(order === "overlap-wrong-session" ? "s2" : "s1", attempt));
+        if (order === "overlap-epoch") {
+          expect(dashboard.stopAttemptsById.s1).toBeUndefined();
+          envelope = { ...envelope, cursor: { epoch: "next", revision: 2n } };
+          await act(async () => dashboard.refresh());
+        } else {
+          expect(dashboard.stopAttemptsById.s1).toBe(current);
+          if (order === "overlap-pin") expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+          await accept(stopped, 6n);
+        }
+      } else if (order.startsWith("refused-")) {
         if (order !== "refused-between-rows") {
           expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
           if (order === "refused-after-pin") act(() => dashboard.applySession({ ...stopped, title: "Pinned" }));
@@ -583,6 +611,9 @@ describe("StructuredView Retry recovery", () => {
         "refused-after-rows",
         "refused-after-pin",
         "refused-between-rows",
+        "overlap-refused",
+        "overlap-third",
+        "overlap-pin",
       ].includes(order);
       if (attributable) {
         expect(screen.queryByTestId("startup-wait-line")).toBeNull();

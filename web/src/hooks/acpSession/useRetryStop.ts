@@ -1,4 +1,4 @@
-import { useState, type Dispatch } from "react";
+import { useState, useSyncExternalStore, type Dispatch } from "react";
 import type { AcpState, EstablishmentRevision } from "../../lib/acpTypes";
 import type { RuntimeCursor } from "../../lib/api";
 import { cancelledRetry, canRetireRetry, type Action } from "./reducer";
@@ -12,6 +12,7 @@ interface RetryEpisode {
   stopAttemptId: number;
   cancelledBy?: number;
   priorPendingStopId?: number;
+  priorRequest?: SessionStopAttempt["request"];
   priorStoppedSeen?: boolean;
   priorNonStoppedSeen?: boolean;
   priorNonStoppedRow?: { cursor: RuntimeCursor; generation: number };
@@ -27,6 +28,9 @@ interface RetryEpisode {
   };
 }
 
+const noRefusal = () => false;
+const noSubscription = () => () => {};
+
 /** A stale Stopped row predating a Retry is not the replacement stopping. */
 export function useRetryStop(
   sessionId: string | null,
@@ -39,6 +43,11 @@ export function useRetryStop(
   sessionCursor?: RuntimeCursor,
 ) {
   const [observed, setObserved] = useState<RetryEpisode | null>(null);
+  const priorRefused = useSyncExternalStore(
+    observed?.priorRequest?.subscribe ?? noSubscription,
+    observed?.priorRequest?.isRefused ?? noRefusal,
+    noRefusal,
+  );
   const retrying = sessionId !== null && state.restartInFlight && state.retriedError !== null;
   const sameSession = observed !== null && observed.sessionId === sessionId;
   // The generation only attests a Stop when the corresponding full server row is accepted.
@@ -183,6 +192,7 @@ export function useRetryStop(
       nonStoppedSeen: sessionStopped === false && !pendingStop,
       stopAttemptId: stopAttempt?.id ?? 0,
       priorPendingStopId: pendingStop ? stopAttempt?.id : undefined,
+      priorRequest: pendingStop ? stopAttempt?.request : undefined,
       priorNonStoppedSeen: pendingStop && sessionStopped === false,
       priorNonStoppedRow: pendingStop ? nonStoppedRow : undefined,
       pendingRevision: currentPendingRevision,
@@ -235,11 +245,15 @@ export function useRetryStop(
       stopAttempt !== undefined &&
       stopAttempt.id === observed.priorPendingStopId &&
       stopAttempt.runtimeEpoch === runtimeEpoch;
-    const settlement = (samePrior ? stopAttempt?.settled : undefined) ?? observed.priorSettlement;
+    const settlement =
+      (samePrior ? stopAttempt?.settled : undefined) ??
+      observed.priorSettlement ??
+      (priorRefused ? { kind: "refused" as const } : undefined);
     const releasePrior = (nonStoppedSeen: boolean) =>
       setObserved({
         ...observed,
         priorPendingStopId: undefined,
+        priorRequest: undefined,
         priorStoppedSeen: undefined,
         priorNonStoppedSeen: undefined,
         priorNonStoppedRow: undefined,

@@ -3,7 +3,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
-import { useSessions } from "./useSessions";
+import { useSessions, type StopRequest } from "./useSessions";
 import * as api from "../lib/api";
 import { onDaemonChanged, setServerDown } from "../lib/connectionState";
 import { restoreSessions } from "../lib/trashActions";
@@ -105,8 +105,8 @@ describe("useSessions / pushed status", () => {
     const starting = { ...row("a", "Stopped"), acp_worker_state: "resuming" as const };
     const stopped = { ...row("a", "Stopped"), acp_worker_state: "absent" as const };
     await act(async () => resolvers[0]!(envelope([starting], 1n)));
-    let first = 0;
-    let second = 0;
+    let first!: StopRequest;
+    let second!: StopRequest;
     act(() => {
       first = result.current.beginStopAttempt("a");
       second = result.current.beginStopAttempt("a");
@@ -116,7 +116,7 @@ describe("useSessions / pushed status", () => {
     act(() => result.current.completeStopAttempt("a", second, null));
     expect(result.current.stopAttemptsById.a?.confirmed).toBe(false);
     act(() => result.current.completeStopAttempt("a", second, { session: stopped, cursor: cursor(3n) }));
-    expect(result.current.stopAttemptsById.a).toEqual({ id: second, runtimeEpoch: "boot", confirmed: true });
+    expect(result.current.stopAttemptsById.a).toEqual({ id: second.id, runtimeEpoch: "boot", confirmed: true });
     expect(result.current.stoppedById.a).toBe(true);
     act(() => result.current.refresh());
     await act(async () => resolvers[1]!(envelope([starting], 1n, "new-boot")));
@@ -137,7 +137,7 @@ describe("useSessions / pushed status", () => {
     };
     const stopped = { ...starting, acp_worker_state: "absent" as const, lifecycle_generation: 2 };
     await act(async () => resolvers[0]!(envelope([starting], 1n)));
-    let attempt = 0;
+    let attempt!: StopRequest;
     act(() => {
       attempt = result.current.beginStopAttempt("a");
       result.current.refresh();
@@ -157,7 +157,7 @@ describe("useSessions / pushed status", () => {
       }),
     );
     expect(result.current.stopAttemptsById.a).toMatchObject({
-      id: attempt,
+      id: attempt.id,
       confirmed: false,
       settled: { kind: "superseded", receipt: { generation: 3, cursor: cursor(5n) } },
     });
@@ -184,7 +184,7 @@ describe("useSessions / pushed status", () => {
     };
     const stopped = { ...starting, acp_worker_state: "absent" as const, lifecycle_generation: 2 };
     await act(async () => resolvers[0]!(envelope([starting], 1n)));
-    let attempt = 0;
+    let attempt!: StopRequest;
     act(() => {
       attempt = result.current.beginStopAttempt("a");
       result.current.applyPushedStatus("a", "Stopped", cursor(4n));
@@ -215,14 +215,14 @@ describe("useSessions / pushed status", () => {
     act(() => result.current.refresh());
     await act(async () => resolvers[2]!(envelope([covering], 5n, change === "epoch" ? "new-boot" : "boot")));
     if (change === "same") {
-      expect(result.current.stopAttemptsById.a).toEqual({ id: attempt, runtimeEpoch: "boot", confirmed: true });
+      expect(result.current.stopAttemptsById.a).toEqual({ id: attempt.id, runtimeEpoch: "boot", confirmed: true });
       act(() => result.current.completeStopAttempt("a", attempt, { session: stopped, cursor: cursor(2n) }));
       expect(result.current.stopAttemptsById.a?.confirmed).toBe(true);
     } else {
       expect(result.current.stopAttemptsById.a?.confirmed).not.toBe(true);
       if (["generation", "identity", "profile", "running"].includes(change)) {
         expect(result.current.stopAttemptsById.a).toMatchObject({
-          id: attempt,
+          id: attempt.id,
           confirmed: false,
           settled: { kind: "superseded", receipt: { generation: 2, cursor: cursor(2n) } },
         });
@@ -234,13 +234,13 @@ describe("useSessions / pushed status", () => {
         expect(result.current.stopAttemptsById.a).toBeUndefined();
       } else if (change === "refused") {
         expect(result.current.stopAttemptsById.a).toEqual({
-          id: attempt,
+          id: attempt.id,
           runtimeEpoch: "boot",
           confirmed: false,
           settled: { kind: "refused" },
         });
       }
-      if (change === "newer-attempt") expect(result.current.stopAttemptsById.a!.id).toBeGreaterThan(attempt);
+      if (change === "newer-attempt") expect(result.current.stopAttemptsById.a!.id).toBeGreaterThan(attempt.id);
       if (change === "running" || change === "unknown") {
         act(() => result.current.refresh());
         await act(async () => resolvers[3]!(envelope([stopped], 6n)));
@@ -262,7 +262,7 @@ describe("useSessions / pushed status", () => {
         profile: "default",
       };
       await act(async () => resolvers[0]!(envelope([{ ...stopped, lifecycle_generation: 1 }], 1n)));
-      let attempt = 0;
+      let attempt!: StopRequest;
       act(() => {
         attempt = result.current.beginStopAttempt("a");
         result.current.refresh();
@@ -287,7 +287,7 @@ describe("useSessions / pushed status", () => {
         expect(result.current.stopAttemptsById.a?.confirmed).toBe(true);
       } else {
         expect(result.current.stopAttemptsById.a).toMatchObject({
-          id: attempt,
+          id: attempt.id,
           confirmed: false,
           settled: { kind: "superseded", receipt: { generation: 2, cursor: cursor(3n) } },
         });
@@ -314,7 +314,7 @@ describe("useSessions / pushed status", () => {
       };
       const covering = order === "same-stop" ? stopped : running;
       await act(async () => resolvers[0]!(envelope([{ ...stopped, lifecycle_generation: 1 }], 1n)));
-      let attempt = 0;
+      let attempt!: StopRequest;
       act(() => {
         attempt = result.current.beginStopAttempt("a");
         result.current.refresh();
@@ -332,7 +332,7 @@ describe("useSessions / pushed status", () => {
       expect(result.current.observedById.a).toBeUndefined();
       expect(result.current.sessions[0]?.title).toBe("Pinned");
       expect(result.current.stoppedById.a).toBeUndefined();
-      let newer = 0;
+      let newer!: StopRequest;
       if (order === "newer-refusal") {
         act(() => {
           newer = result.current.beginStopAttempt("a");
@@ -346,7 +346,7 @@ describe("useSessions / pushed status", () => {
       expect(result.current.stopAttemptsById.a?.confirmed).toBe(false);
       if (order === "newer-refusal") {
         expect(result.current.stopAttemptsById.a).toEqual({
-          id: newer,
+          id: newer.id,
           runtimeEpoch: "boot",
           confirmed: false,
           settled: { kind: "refused" },
@@ -389,7 +389,7 @@ describe("useSessions / pushed status", () => {
       lifecycle_generation: 4,
     };
     await act(async () => resolvers[0]!(envelope([running], 4n)));
-    let attempt = 0;
+    let attempt!: StopRequest;
     act(() => {
       attempt = result.current.beginStopAttempt("a");
     });
@@ -424,8 +424,8 @@ describe("useSessions / pushed status", () => {
         lifecycle_generation: 4,
       };
       await act(async () => resolvers[0]!(envelope([running], 3n)));
-      let first = 0;
-      let second = 0;
+      let first!: StopRequest;
+      let second!: StopRequest;
       act(() => {
         first = result.current.beginStopAttempt("a");
         result.current.refresh();
