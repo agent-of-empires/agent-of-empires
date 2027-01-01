@@ -128,7 +128,14 @@ impl HomeView {
 
     /// The Session title, without exposing an internal id when the row is gone.
     pub(super) fn send_title(&self, session_id: &str) -> String {
-        self.runtime_error_title(session_id)
+        self.get_instance(session_id)
+            .map(|instance| instance.title.clone())
+            .or_else(|| {
+                self.session_feed
+                    .applied_session(session_id)
+                    .map(|row| row.title.clone())
+            })
+            .unwrap_or_else(|| "the Session".to_owned())
     }
 
     /// Shows why a send was refused before or at delivery, keeping its text for the dialog that
