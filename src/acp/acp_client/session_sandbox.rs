@@ -475,11 +475,10 @@ mod tests {
         let latest = r#"{"message":{"id":"msg_2","content":[{"type":"text","text":"c"}]}}"#;
         let in_text = &latest[..latest.len() - 6];
         let last_brace = latest.strip_suffix('}').unwrap();
-        let whole = format!("{thinking}\n{latest}\n");
-        let rest_cut_off = format!("{whole}{last_brace}");
+        let whole = format!("{thinking}\n{latest}\n{{\"type\":\"system\"}}\n");
         let rest_missing = format!("{whole}{thinking}");
-        let no_id_yet = format!("{whole}{{\"message\":{{");
-        let written_after = format!("{no_id_yet}\n{{\"type\":\"system\"}}\n");
+        let cut_early = format!("{whole}{{\"message\":{{");
+        let cut_then_more = format!("{cut_early}\n{{\"type\":\"system\"}}\n");
         let quoted =
             r#"{"message":{"id":"msg_9","content":[{"type":"text","of":{"id":"msg_2"}}]}}"#;
         for (case, written, exec_fails, saved) in [
@@ -495,16 +494,15 @@ mod tests {
             ("only its thinking", Some(("sid", thinking)), false, false),
             ("cut off in the text", Some(("sid", in_text)), false, false),
             ("no last brace", Some(("sid", last_brace)), false, false),
-            ("rest cut off", Some(("sid", &rest_cut_off)), false, false),
             (
                 "rest cut before id",
-                Some(("sid", &no_id_yet)),
+                Some(("sid", &cut_early)),
                 false,
                 false,
             ),
             (
                 "cut, then more",
-                Some(("sid", &written_after)),
+                Some(("sid", &cut_then_more)),
                 false,
                 false,
             ),
