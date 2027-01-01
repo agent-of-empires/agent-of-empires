@@ -1,6 +1,7 @@
 //! Bringing a worker up: admission, spawn, attach, and the launch environment.
 
 use crate::acp::mcp_stamp::{Fingerprint, McpStamp};
+use std::borrow::Cow;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,7 +13,9 @@ use super::agents::{
     launch_keys, log_wrapper_substitution, prepare_agent_command, resolve_agent_spec,
     wrapper_substitution_for,
 };
-use super::publish::collect_resumable_background_agent_launches;
+use super::publish::{
+    collect_resumable_background_agent_launches, publish_claimed_startup, RetryStartupLaunch,
+};
 use super::{
     lock_recover, BroadcastSink, PendingContextReset, RestartRequestGuard, ResumeKind,
     ResumeReservation, SpawnRequest, Supervisor, SupervisorError, WorkerHandle, WorkerKind,
@@ -25,6 +28,7 @@ use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
 use crate::acp::runner_lifecycle::{
     AdmitError, InstallError, Lease, LifecycleTable, ProcessControl, RunnerIdentity,
 };
+use crate::acp::startup_claim::{RetryStartupPublication, RetryStartupReport};
 use crate::acp::state::{AcpSessionId, Event, StartupErrorDetail, PROXY_DEGRADED_NOTICE_KEY};
 use crate::process::worker_registry;
 use crate::session::config::repo_config::resolve_config_with_repo_or_warn;
@@ -1145,9 +1149,28 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Spawn body, run under the reservation from `begin_resume`.
     pub fn spawn_inner(
         &self,
-        mut req: SpawnRequest,
+        req: SpawnRequest,
         reservation: ResumeReservation,
     ) -> futures_util::future::BoxFuture<'_, Result<(), SupervisorError>> {
+        self.spawn_inner_report(req, reservation, None)
+    }
+
+    /// Report a failed launch against the resumed Stop's Retry claim.
+    pub fn spawn_inner_with_retry<'a>(
+        &'a self,
+        req: SpawnRequest,
+        reservation: ResumeReservation,
+        report: &'a mut RetryStartupReport,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), SupervisorError>> {
+        self.spawn_inner_report(req, reservation, Some(report))
+    }
+
+    fn spawn_inner_report<'a>(
+        &'a self,
+        mut req: SpawnRequest,
+        reservation: ResumeReservation,
+        retry_report: Option<&'a mut RetryStartupReport>,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), SupervisorError>> {
         Box::pin(async move {
             let lease = reservation.lease().clone();
             let producer = lease.producer_id();
@@ -1176,6 +1199,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                             reservation.scheduled_wake,
                             error,
                             incompatible_command,
+                            retry_report,
                         )
                         .await;
                 }
@@ -1238,6 +1262,10 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Keep host diagnostics on the admitted row, without conferring native readiness.
     /// A true receipt means the report is durable; an append failure leaves the launch error intact.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "reporting uses the original launch authority and diagnostic"
+    )]
     async fn report_failed_spawn(
         &self,
         lease: &Lease,
@@ -1246,7 +1274,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         scheduled_wake: bool,
         error: &SupervisorError,
         incompatible_command: Option<String>,
+        retry_report: Option<&mut RetryStartupReport>,
     ) -> Result<bool, SupervisorError> {
+        let final_failure = if retry_report.is_some() {
+            error.is_final_resumed_retry_failure()
+        } else {
+            error.is_final_startup_failure()
+        };
         let (detail, outcome) = match error {
             SupervisorError::Acp(AcpError::RateLimited(info)) => {
                 if lease.defers_rate_limit_rejection() {
@@ -1262,7 +1296,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     },
                 )
             }
-            error if error.is_final_startup_failure() => {
+            error if final_failure => {
                 let (detail, message) = match error {
                     SupervisorError::Acp(AcpError::IncompatibleAgent(error)) => (
                         Some(Event::IncompatibleAgent {
@@ -1295,10 +1329,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         let next_seqs = Arc::clone(&self.next_seqs);
         let incompatible_binaries = Arc::clone(&self.incompatible_binaries);
         let cancellation = lease.cancellation().clone();
-        let persisted = with_durable_row(
+        let retry_report =
+            retry_report.filter(|_| matches!(outcome, Event::AgentStartupError { .. }));
+        let claim = retry_report.as_ref().map(|report| report.claim.clone());
+        let claimed = claim.is_some();
+        let unpublished = move || {
+            if claimed {
+                RetryStartupPublication::Rejected
+            } else {
+                RetryStartupPublication::NotReported
+            }
+        };
+        let (persisted, publication) = with_durable_row(
             admission,
             id.to_owned(),
-            DurableRowAdmission::Report(&cancellation),
+            DurableRowAdmission::Report {
+                cancellation: &cancellation,
+                release_before_publish: claimed,
+            },
             move || {
                 let id = lease.session_id();
                 let owns_report = |table: &LifecycleTable| {
@@ -1309,11 +1357,44 @@ impl<S: BroadcastSink> Supervisor<S> {
                 {
                     let table = lock_recover(&lifecycle);
                     if !owns_report(&table) {
-                        return Ok(None);
+                        return Ok((None, unpublished()));
                     }
                     if let Some(command) = incompatible_command {
                         lock_recover(&incompatible_binaries).insert(id.to_owned(), command);
                     }
+                }
+                if let Some(claim) = claim {
+                    let pending = || owns_report(&lock_recover(&lifecycle));
+                    let receipt = publish_claimed_startup(
+                        sink.as_ref(),
+                        &next_seqs,
+                        id,
+                        &claim,
+                        Cow::Borrowed(&outcome),
+                        detail,
+                        Some(RetryStartupLaunch {
+                            cancellation: lease.cancellation(),
+                            pending: &pending,
+                        }),
+                    );
+                    return Ok(match receipt {
+                        Some((seq, true)) => (
+                            Some(true),
+                            RetryStartupPublication::Stored {
+                                seq,
+                                event: Box::new(outcome),
+                            },
+                        ),
+                        Some((seq, false)) => {
+                            (Some(false), RetryStartupPublication::NotStored { seq })
+                        }
+                        // A history refusal is not a new launch error. An actual cancellation
+                        // still takes precedence, just as it does before the first append.
+                        None => (
+                            pending().then_some(false),
+                            RetryStartupPublication::Rejected,
+                        ),
+                    });
                 }
                 let append = |event| {
                     sink.queue_persisted(
@@ -1332,7 +1413,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                             // No receipt could mean the writer stopped after committing. Only
                             // retry a confirmed failed append, still under the row guard.
                             if !owns_report(&lock_recover(&lifecycle)) {
-                                return Ok(None);
+                                return Ok((None, RetryStartupPublication::NotReported));
                             }
                             append(outcome)
                         }
@@ -1341,15 +1422,21 @@ impl<S: BroadcastSink> Supervisor<S> {
                 } else {
                     append(outcome)
                 };
-                Ok(Some(detail_stored && matches!(receipt, Some((_, true)))))
+                Ok((
+                    Some(detail_stored && matches!(receipt, Some((_, true)))),
+                    RetryStartupPublication::NotReported,
+                ))
             },
         )
         .await
         .unwrap_or_else(|refusal| {
             warn!(target: "acp.supervisor", session = %id, %refusal, %error,
                 "startup failure not reported");
-            None
+            (None, unpublished())
         });
+        if let Some(report) = retry_report {
+            report.publication = publication;
+        }
         let Some(persisted) = persisted else {
             return Err(SupervisorError::spawn_cancelled(id));
         };
@@ -4177,7 +4264,10 @@ enum DurableRowAdmission<'a> {
     DeferredLaunch,
     AfterHandshake(&'a CancellationToken),
     /// The failed handshake may already have blocked or released the establishment.
-    Report(&'a CancellationToken),
+    Report {
+        cancellation: &'a CancellationToken,
+        release_before_publish: bool,
+    },
 }
 
 async fn with_durable_row<T: Send + 'static>(
@@ -4186,11 +4276,25 @@ async fn with_durable_row<T: Send + 'static>(
     mode: DurableRowAdmission<'_>,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
+    let release_before_publish = matches!(
+        mode,
+        DurableRowAdmission::Report {
+            release_before_publish: true,
+            ..
+        }
+    );
     let Some(mut admission) = admission else {
+        // In-memory launches have no row guard, but a claimed writer wait still blocks.
+        if release_before_publish {
+            return tokio::task::spawn_blocking(operation)
+                .await
+                .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?
+                .map_err(SupervisorError::Acp);
+        }
         return operation().map_err(SupervisorError::Acp);
     };
     let nonblocking = matches!(mode, DurableRowAdmission::DeferredLaunch);
-    let reporting = matches!(mode, DurableRowAdmission::Report(_));
+    let reporting = matches!(mode, DurableRowAdmission::Report { .. });
     let attaching = matches!(mode, DurableRowAdmission::Attach);
     let namespace = match (admission.namespace.take(), mode) {
         (None, _) => None,
@@ -4201,7 +4305,11 @@ async fn with_durable_row<T: Send + 'static>(
         ),
         (
             Some(namespace),
-            DurableRowAdmission::Report(cancel) | DurableRowAdmission::AfterHandshake(cancel),
+            DurableRowAdmission::Report {
+                cancellation: cancel,
+                ..
+            }
+            | DurableRowAdmission::AfterHandshake(cancel),
         ) => {
             // A purge can hold a read guard while waiting for this constructor. A queued
             // namespace writer would otherwise prevent a second read from making progress.
@@ -4216,9 +4324,8 @@ async fn with_durable_row<T: Send + 'static>(
         }
     };
     tokio::task::spawn_blocking(move || {
-        let _namespace = namespace;
         let storage = admission.store.storage();
-        let (_lock, rows) = if nonblocking {
+        let (lock, rows) = if nonblocking {
             let lock = storage
                 .try_acquire_instance_lifecycle_lock(&session_id)
                 .map_err(|error| admission_error(error, &session_id))?
@@ -4230,21 +4337,26 @@ async fn with_durable_row<T: Send + 'static>(
                 .ok_or(SupervisorError::RegistryBusy)?;
             (lock, rows)
         } else {
-            let locked = storage
-                .acquire_instance_lifecycle_lock(&session_id)
-                .and_then(|lock| {
+            let locked = match storage.acquire_instance_lifecycle_lock(&session_id) {
+                Err(error) if release_before_publish => {
+                    // A claimed report must at least reach the original bound store read.
+                    return Err(admission_error(error, &session_id));
+                }
+                lock => lock.and_then(|lock| {
                     let rows = if reporting {
                         admission.store.load_for_startup_report()?
                     } else {
                         admission.store.load()?
                     };
                     Ok((lock, rows))
-                });
+                }),
+            };
             match locked {
                 Ok(locked) => locked,
                 Err(error) => {
                     let refusal = admission_error(error, &session_id);
-                    // An unreadable store decides nothing, so a report rests on the lease alone.
+                    // An unreadable store decides nothing, but a typed row refusal (such as
+                    // superseded, gone or blocked) is authoritative. Never re-open elsewhere.
                     if reporting
                         && matches!(
                             refusal,
@@ -4253,6 +4365,9 @@ async fn with_durable_row<T: Send + 'static>(
                     {
                         warn!(target: "acp.supervisor", session = %session_id, %refusal,
                             "reporting a launch failure without its stored row");
+                        if release_before_publish {
+                            drop(namespace);
+                        }
                         return operation().map_err(SupervisorError::Acp);
                     }
                     return Err(refusal);
@@ -4315,6 +4430,12 @@ async fn with_durable_row<T: Send + 'static>(
                     return Err(SupervisorError::Acp(AcpError::Spawn(
                         "structured session launch is not finalized".into(),
                     )));
+                }
+                if release_before_publish {
+                    // The claim fences delivery now. A profile move must be able to advance
+                    // that claim even while this diagnostic is parked in the writer queue.
+                    drop(lock);
+                    drop(namespace);
                 }
                 operation().map_err(SupervisorError::Acp)
             }
@@ -6796,6 +6917,7 @@ time.sleep(60)
             "codex",
             false,
             &failure,
+            None,
             None,
         );
         tokio::pin!(report);

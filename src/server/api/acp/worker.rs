@@ -494,15 +494,12 @@ async fn spawn_acp_inner(
     // The request owns its admitted selection; the MCP hint no longer applies.
     crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
     drop(exclusion);
-    if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        if let Some(starting) = starting {
-            starting.fail(&e);
-        }
+    let launch = match starting {
+        Some(starting) => Box::pin(starting.launch(request, reservation)).await,
+        None => state.acp_supervisor.spawn_inner(request, reservation).await,
+    };
+    if let Err(e) = launch {
         return supervisor_error_response("spawn failed", &e);
-    }
-    // The worker is installed, so its own frames move the row whatever happens to this request.
-    if let Some(starting) = starting {
-        starting.disarm();
     }
     #[cfg(test)]
     crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!("{id}#launched")).await;
@@ -1162,12 +1159,13 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     // The request owns its admitted selection; the MCP hint no longer applies.
     crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
     drop(exclusion);
-    match state.acp_supervisor.spawn_inner(request, reservation).await {
+    let launch = match starting {
+        Some(starting) => Box::pin(starting.launch(request, reservation)).await,
+        None => state.acp_supervisor.spawn_inner(request, reservation).await,
+    };
+    match launch {
         Ok(()) => {
             abandon.armed = false;
-            if let Some(starting) = starting {
-                starting.disarm();
-            }
             // Stop can commit after installation, before Restart checks cancellation.
             #[cfg(test)]
             crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
@@ -1214,9 +1212,6 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         }
         Err(SupervisorError::PurgeInProgress(_)) => restart_purge_conflict(),
         Err(e) => {
-            if let Some(starting) = starting {
-                starting.fail(&e);
-            }
             if restart.is_cancelled() {
                 return cancelled(installed_turn).await;
             }
@@ -1575,7 +1570,9 @@ async fn retire_restart_worker(
             Ok(()) => {
                 let mut attempt = None;
                 let store: &dyn crate::session::SessionStore = &native;
-                store.update(|rows, _| {
+                // Arming the selection changes metadata, not lifecycle status. Replaying
+                // the stored Idle here would drop a still-owned Starting before takeover.
+                store.commit_metadata(&mut |rows, _| {
                     let row = rows
                         .iter_mut()
                         .find(|row| row.id == prepare_id)
