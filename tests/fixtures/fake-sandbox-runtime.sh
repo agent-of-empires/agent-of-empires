@@ -34,6 +34,20 @@ list_env() {
     done
     printf ']'
 }
+# Explicit local store selection must address this fixture's store, not just the same names.
+case "$0:${1-}" in
+    */podman:--remote=false)
+        shift
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --root) [ "$2" = "$root/resources" ] || exit 64; shift 2 ;;
+                --runroot) [ "$2" = "$root/runroot" ] || exit 64; shift 2 ;;
+                --storage-driver) [ "$2" = overlay ] || exit 64; shift 2 ;;
+                --storage-opt) shift 2 ;;
+                *) break ;;
+            esac
+        done ;;
+esac
 printf '%s\n' "$*" >> "$root/calls"
 case "$0:$1" in
     */container:system) exit 0 ;;
@@ -206,6 +220,12 @@ case "$1" in
                 '{{.Config.WorkingDir}}') cat "$resource/workdir" ;;
                 *sandbox-store-generation*) cat "$resource/generation" ;;
                 *agent-tool*) cat "$resource/agent" ;;
+                '{{.Id}}|{{json (index .Config.Labels "com.agent-of-empires.switch")}}')
+                    if [ -e "$resource/switch" ]; then
+                        printf '%s|"%s"\n' "$id" "$(cat "$resource/switch")"
+                    else
+                        printf '%s|null\n' "$id"
+                    fi ;;
                 *empires.switch*) cat "$resource/switch" 2>/dev/null || true ;;
                 *mount-fingerprint*) cat "$resource/fingerprint" ;;
                 *shared-credential-mounts*) cat "$resource/shared" 2>/dev/null || true ;;

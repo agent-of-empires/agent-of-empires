@@ -4,9 +4,11 @@ mod render;
 use std::collections::{HashMap, VecDeque};
 use std::io::Stdout;
 
-use crate::acp::client::HttpClient;
-use crate::daemon::DaemonEndpoint;
-use crate::daemon::{DaemonClientError, LeftContainerSurface, SessionResponse};
+use crate::acp::client::{HttpClient, HttpError};
+use crate::daemon::{
+    DaemonClientError, DaemonEndpoint, LeftContainerAcknowledgement, LeftContainerSurface,
+    SessionResponse,
+};
 use crate::plugin::ui_state::UiSnapshot;
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::dialogs::{DialogResult, InfoDialog};
@@ -17,6 +19,7 @@ use crossterm::event::{Event as CrosstermEvent, EventStream, KeyCode, KeyEvent, 
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use tokio::task::JoinSet;
 
 #[derive(Debug, Clone)]
 pub struct RemoteSession {
@@ -53,6 +56,12 @@ enum KeyAction {
     Quit,
     Refresh,
     Open(String),
+}
+
+struct LeftContainerReceipt {
+    id: String,
+    count: u64,
+    result: Result<LeftContainerAcknowledgement, HttpError>,
 }
 
 impl RemoteHomeState {
@@ -241,34 +250,61 @@ impl RemoteHomeState {
         None
     }
 
-    /// Called only after Terminal::draw flushes the frame. Once visible, the dialog
-    /// owns input until dismissed, even if the Daemon refuses a stale observation.
-    /// Returns true if the status footer needs repainting.
-    async fn acknowledge_presented_left_container(&mut self, id: String, count: u64) -> bool {
+    /// Called only after Terminal::draw flushes the frame. Record what was shown before
+    /// dispatching, so neither a refresh nor an unanswered write can repeat this occurrence.
+    fn acknowledge_presented_left_container(
+        &mut self,
+        id: String,
+        count: u64,
+        receipts: &mut JoinSet<LeftContainerReceipt>,
+    ) {
         let shown = self
             .left_containers_presented
             .entry(id.clone())
             .or_default();
         *shown = (*shown).max(count);
-        let result = async {
-            let client = self.client.daemon_client().await?;
-            client
-                .acknowledge_left_container(&id, LeftContainerSurface::Tui, count)
-                .await
-                .map_err(crate::acp::client::HttpError::Daemon)
-        }
-        .await;
+        // Use this picker's endpoint and credentials, not local Daemon discovery.
+        let client = self.client.clone();
+        receipts.spawn(async move {
+            let result = async {
+                let client = client.daemon_client().await?;
+                client
+                    .acknowledge_left_container(&id, LeftContainerSurface::Tui, count)
+                    .await
+                    .map_err(HttpError::Daemon)
+            }
+            .await;
+            LeftContainerReceipt { id, count, result }
+        });
+    }
+
+    /// Only update receipt bookkeeping and, on failure, the footer. The current
+    /// dialog owns input until dismissed, regardless of which receipt just finished.
+    fn apply_left_container_receipt(&mut self, receipt: LeftContainerReceipt) -> bool {
+        let LeftContainerReceipt { id, count, result } = receipt;
         match result {
             Ok(saved) => {
                 let acknowledged = self.left_containers.entry(id).or_default();
                 *acknowledged = (*acknowledged).max(saved.count);
                 false
             }
-            Err(crate::acp::client::HttpError::Daemon(DaemonClientError::Status {
-                status,
-                ..
-            })) if status == reqwest::StatusCode::NOT_FOUND => false,
+            Err(HttpError::Daemon(DaemonClientError::Status { status, .. }))
+                if status == reqwest::StatusCode::NOT_FOUND =>
+            {
+                false
+            }
             Err(error) => {
+                if self
+                    .left_containers_presented
+                    .get(&id)
+                    .is_some_and(|shown| *shown > count)
+                    || self
+                        .left_containers
+                        .get(&id)
+                        .is_some_and(|saved| *saved >= count)
+                {
+                    return false;
+                }
                 self.status_text = Some(format!(
                     "{} session(s) · Sandbox notice acknowledgement was not saved: {error}",
                     self.sessions.len()
@@ -354,24 +390,42 @@ async fn run(
     endpoint: DaemonEndpoint,
 ) -> Result<()> {
     let mut state = RemoteHomeState::new(endpoint)?;
+    let mut receipts = JoinSet::new();
     refresh(&mut state).await;
-    draw(terminal, theme, &mut state).await?;
+    draw(terminal, theme, &mut state, &mut receipts)?;
     #[cfg(debug_assertions)]
     crate::tui::app::e2e_render_ack(true)?;
 
-    while let Some(evt) = event_stream.next().await {
-        let Ok(evt) = evt else { return Ok(()) };
+    loop {
+        let event = tokio::select! {
+            event = event_stream.next() => event,
+            Some(receipt) = receipts.join_next() => {
+                match receipt {
+                    Ok(receipt) => {
+                        if state.apply_left_container_receipt(receipt) {
+                            // Repaint without promoting a queued modal or changing input ownership.
+                            terminal.draw(|f| render::render(f, f.area(), theme, &mut state))?;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "tui.remote_home", %error, "sandbox notice acknowledgement task failed");
+                    }
+                }
+                continue;
+            }
+        };
+        let Some(Ok(evt)) = event else { return Ok(()) };
         let key = match evt {
             CrosstermEvent::Key(key) => key,
             CrosstermEvent::Resize(_, _) => {
-                draw(terminal, theme, &mut state).await?;
+                draw(terminal, theme, &mut state, &mut receipts)?;
                 continue;
             }
             _ => continue,
         };
         #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
-            draw(terminal, theme, &mut state).await?;
+            draw(terminal, theme, &mut state, &mut receipts)?;
             crate::tui::app::e2e_render_ack(false)?;
             continue;
         }
@@ -402,15 +456,15 @@ async fn run(
             }
             KeyAction::None => {}
         }
-        draw(terminal, theme, &mut state).await?;
+        draw(terminal, theme, &mut state, &mut receipts)?;
     }
-    Ok(())
 }
 
-async fn draw<B: ratatui::backend::Backend>(
+fn draw<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     theme: &Theme,
     state: &mut RemoteHomeState,
+    receipts: &mut JoinSet<LeftContainerReceipt>,
 ) -> std::result::Result<(), B::Error> {
     let mut presented = None;
     terminal.draw(|frame| {
@@ -419,9 +473,7 @@ async fn draw<B: ratatui::backend::Backend>(
         render::render(frame, area, theme, state);
     })?;
     if let Some((id, count)) = presented {
-        if state.acknowledge_presented_left_container(id, count).await {
-            terminal.draw(|frame| render::render(frame, frame.area(), theme, state))?;
-        }
+        state.acknowledge_presented_left_container(id, count, receipts);
     }
     Ok(())
 }
@@ -487,7 +539,7 @@ async fn refresh(state: &mut RemoteHomeState) {
         client
             .left_container_acknowledgements(LeftContainerSurface::Tui)
             .await
-            .map_err(crate::acp::client::HttpError::Daemon)
+            .map_err(HttpError::Daemon)
     }
     .await;
     match acknowledgements {
@@ -579,9 +631,8 @@ mod tests {
         apply_session_result(&mut state, Ok(rows));
         state.apply_acknowledgements(HashMap::new());
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
-        draw(&mut terminal, &Theme::default(), &mut state)
-            .await
-            .unwrap();
+        let mut receipts = JoinSet::new();
+        draw(&mut terminal, &Theme::default(), &mut state, &mut receipts).unwrap();
         let text: String = terminal
             .backend()
             .buffer()
@@ -615,19 +666,25 @@ mod tests {
             KeyAction::Open("alpha".into())
         );
 
+        let first = receipts.join_next().await.unwrap().unwrap();
         let mut next = row;
         next.left_container_count = 2;
         let mut rows = sessions_from_snapshot(vec![next]);
         rows.push(session("beta"));
         apply_session_result(&mut state, Ok(rows));
-        draw(&mut terminal, &Theme::default(), &mut state)
-            .await
-            .unwrap();
+        draw(&mut terminal, &Theme::default(), &mut state, &mut receipts).unwrap();
         assert!(
             state.info_dialog.is_some(),
             "identical text at a new count must reappear"
         );
+        let second = receipts.join_next().await.unwrap().unwrap();
+        assert_eq!(second.result.as_ref().unwrap().count, 2);
+        assert_eq!(first.result.as_ref().unwrap().count, 1);
+        // Apply the older reply last, while the newer notice still owns input.
+        assert!(!state.apply_left_container_receipt(second));
+        assert!(!state.apply_left_container_receipt(first));
         assert_eq!(state.left_containers["alpha"], 2);
+        assert_eq!(state.left_containers_presented["alpha"], 2);
         assert_eq!(
             state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             KeyAction::None
@@ -674,10 +731,15 @@ mod tests {
             apply_session_result(&mut state, Ok(vec![warning]));
             state.apply_acknowledgements([("stale".into(), 1)].into());
             let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
-            draw(&mut terminal, &Theme::default(), &mut state)
-                .await
-                .unwrap();
+            let mut receipts = JoinSet::new();
+            draw(&mut terminal, &Theme::default(), &mut state, &mut receipts).unwrap();
             assert!(state.left_container_queue.is_empty());
+            assert_eq!(state.left_containers["stale"], 1);
+            let receipt = receipts.join_next().await.unwrap().unwrap();
+            assert_eq!(
+                state.apply_left_container_receipt(receipt),
+                status == StatusCode::INTERNAL_SERVER_ERROR
+            );
             assert_eq!(
                 state.left_containers["stale"],
                 if status == StatusCode::OK { 3 } else { 1 }

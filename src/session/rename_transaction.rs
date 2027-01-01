@@ -3,8 +3,8 @@
 use std::fmt::Display;
 
 use crate::session::worktree_edit::{
-    edit_worktree_workdir, release_sandbox_container, ReleasedContainer, WorktreeEditError,
-    WorktreeEditOutcome, WorktreeEditRequest,
+    edit_worktree_workdir, release_sandbox_container, ReleasedContainer, SandboxReleaseRemoval,
+    WorktreeEditError, WorktreeEditOutcome, WorktreeEditRequest,
 };
 use crate::session::{duplicate_session_error, is_duplicate_session, Instance};
 
@@ -93,7 +93,7 @@ pub fn ensure_container_released(
     change: WorktreeChange,
     worktree: &std::path::Path,
     remove: bool,
-    pin_removed: &mut bool,
+    removal: &mut SandboxReleaseRemoval,
 ) -> Result<ReleasedContainer, RenameRefusal> {
     release_sandbox_container(
         session_id,
@@ -101,7 +101,7 @@ pub fn ensure_container_released(
         pin,
         worktree,
         remove,
-        pin_removed,
+        removal,
     )
 }
 

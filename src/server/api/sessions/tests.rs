@@ -10118,6 +10118,117 @@ async fn explicit_rename_releases_stale_sandbox_before_adopting_checkout() -> an
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn recovered_branch_rename_reports_removed_sandbox_when_git_is_unconfirmed(
+) -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_files_runtime, fake_sandbox_pin, isolate_app_dir, missing_container_runtime,
+        path_prepended,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _home = isolate_app_dir();
+    crate::session::config::update_config(|c| {
+        c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let (root, mut row, moved, original_mount) = moved_worktree_fixture()?;
+    let (_, recorded) = container_files_runtime(&root.path().join("recorded-engine"), ":");
+    let (_ambient, _) = missing_container_runtime(root.path());
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 0, "");
+    pin.runtime.program = root.path().join("recorded-engine/runtime-bin/docker");
+    let guest = recorded.join(&name);
+    std::fs::write(&guest, "false")?;
+    let (dev, ino) = crate::process::metadata_identity(&original_mount);
+    row.sandbox_pin = Some(pin);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "container_id": name, "image": "fixture",
+        "container_name": name, "workspace_root_identity": { "dev": dev, "ino": ino }
+    }))?);
+    let original = row.project_path.clone();
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let real_git = which::which("git")?;
+    let git_bin = root.path().join("git-bin");
+    std::fs::create_dir(&git_bin)?;
+    let shim = git_bin.join("git");
+    // Let Git rename the branch, then detach only the recovered checkout's HEAD so the rename
+    // cannot verify that checkout. Do not disturb the earlier Git and recovery probes.
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+matches_rename() {
+    while [ "$1" = -c ]; do shift 2; done
+    [ "$#" -eq 4 ] && [ "$1" = branch ] && [ "$2" = -m ] && [ "$3" = recorded ] && [ "$4" = new ]
+}
+if [ "$(pwd -P)" = "$AOE_TEST_RENAME_ROOT/repo/.git" ] && matches_rename "$@"; then
+    "$AOE_TEST_REAL_GIT" "$@" || exit $?
+    checkout="$AOE_TEST_RENAME_ROOT/moved"
+    oid=$("$AOE_TEST_REAL_GIT" -C "$checkout" rev-parse HEAD) || exit $?
+    exec "$AOE_TEST_REAL_GIT" -C "$checkout" update-ref --no-deref HEAD "$oid"
+fi
+exec "$AOE_TEST_REAL_GIT" "$@"
+"#,
+    )?;
+    std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755))?;
+    let _git = path_prepended(&git_bin)
+        .and_set("AOE_TEST_REAL_GIT", real_git)
+        .and_set("AOE_TEST_RENAME_ROOT", root.path().canonicalize()?);
+
+    let response = rename_session(
+        State(state),
+        Path(id),
+        cli_rename_test_headers(),
+        Ok(Json(RenameSessionBody {
+            title: None,
+            group: None,
+            profile: None,
+            rename_branch: false,
+            cli: Some(crate::daemon::CliRenameOptions {
+                expected_profile: "default".into(),
+                branch: Some("new".into()),
+            }),
+            remove_container: true,
+            leave_container: false,
+        })),
+    )
+    .await
+    .into_response();
+    let response = assert_response_status(
+        response,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "unconfirmed Git branch rename",
+    )
+    .await;
+    let checkout = git2::Repository::open(&moved)?;
+    assert!(checkout.head_detached()?);
+    assert!(checkout.find_reference("refs/heads/new").is_ok());
+    assert!(!guest.exists());
+    let persisted = &storage.load()?[0];
+    assert_eq!(persisted.project_path, original);
+    assert_eq!(persisted.worktree_info.as_ref().unwrap().branch, "recorded");
+    assert!(persisted.sandbox_pin.is_none());
+    assert!(!response
+        .headers()
+        .contains_key(crate::daemon::ERROR_CODE_HEADER));
+    let body = start_response_json(response).await;
+    assert_eq!(body["error"], "persist_failed", "{body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        message.contains("Git branch rename outcome could not be verified"),
+        "{body}"
+    );
+    assert!(
+        message.contains("outside its mounted folders") && !message.contains('/'),
+        "{body}"
+    );
+    Ok(())
+}
+
 /// A rename or an attach costs the session its container on every runtime. It keeps both and
 /// says so with one code, and goes on once the request agrees to lose the container. A move to
 /// the trash and back keeps the container and the folder without asking.
@@ -10282,6 +10393,194 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
             writable(0o755)?;
         }
         writable(0o755)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn both_name_edits_report_the_first_removal_when_the_second_engine_refuses(
+) -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_file_names, container_files_runtime, fake_sandbox_pin,
+    };
+
+    for tied in [true, false] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(tied);
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })?;
+        let root = tempfile::tempdir()?;
+        let (checkout, mut row) = explicit_branch_fixture(root.path())?;
+        let original = row.project_path.clone();
+        let (_, recorded) = container_files_runtime(&root.path().join("recorded"), ":");
+        let (_path, configured) = container_files_runtime(root.path(), "exit 1");
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 0, "");
+        pin.runtime.program = root.path().join("recorded/runtime-bin/docker");
+        row.sandbox_pin = Some(pin);
+        row.status = Status::Stopped;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": name,
+        }))?);
+        std::fs::write(recorded.join(&name), "false")?;
+        std::fs::write(configured.join(&name), "false")?;
+        let id = row.id.clone();
+        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let response = if tied {
+            rename_session(
+                State(state),
+                Path(id),
+                Default::default(),
+                Ok(Json(RenameSessionBody {
+                    title: Some("Next".into()),
+                    group: None,
+                    profile: None,
+                    rename_branch: false,
+                    cli: None,
+                    remove_container: true,
+                    leave_container: false,
+                })),
+            )
+            .await
+            .into_response()
+        } else {
+            set_worktree_name(
+                State(state),
+                Path(id),
+                Ok(Json(SetWorktreeNameBody {
+                    name: "next".into(),
+                    rename_branch: false,
+                    expected_profile: None,
+                    remove_container: true,
+                    leave_container: false,
+                })),
+            )
+            .await
+            .into_response()
+        };
+
+        let response =
+            assert_response_status(response, StatusCode::CONFLICT, "second removal refused").await;
+        assert_eq!(
+            response
+                .headers()
+                .get(crate::daemon::ERROR_CODE_HEADER)
+                .and_then(|code| code.to_str().ok()),
+            Some("session_running")
+        );
+        let body = start_response_json(response).await;
+        assert_eq!(body["error"], "session_running", "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains("outside its mounted folders") && !message.contains('/'),
+            "{body}"
+        );
+        assert!(container_file_names(&recorded).is_empty());
+        assert_eq!(container_file_names(&configured), [name.as_str()]);
+        let row = &storage.load()?[0];
+        assert_eq!(row.project_path, original);
+        assert!(row.sandbox_pin.is_none());
+        assert_eq!(checkout.head()?.shorthand()?, "old");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn both_name_edits_report_primary_removal_when_retired_cleanup_fails() -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_file_names, container_files_runtime, isolate_app_dir, TieWorkdirToNameGuard,
+    };
+
+    for tied in [true, false] {
+        let _home = isolate_app_dir();
+        let _tie = TieWorkdirToNameGuard::set(tied);
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })?;
+        let root = tempfile::tempdir()?;
+        let (checkout, mut row) = explicit_branch_fixture(root.path())?;
+        let original = row.project_path.clone();
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        let retired = format!("moved-{name}");
+        let (_runtime, configured) = container_files_runtime(
+            root.path(),
+            &format!(
+                r#"if [ "$target" = '{retired}' ]; then
+                printf '%s' "$target" > ../retired-removal-attempt
+                printf 'Could not remove %s/%s\n' "$PWD" "$target" >&2
+                exit 1
+            fi"#
+            ),
+        );
+        std::fs::write(configured.join(&name), "false")?;
+        std::fs::write(configured.join(&retired), "false")?;
+        row.status = Status::Stopped;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": name,
+        }))?);
+        let id = row.id.clone();
+        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let response = if tied {
+            rename_session(
+                State(state),
+                Path(id),
+                Default::default(),
+                Ok(Json(RenameSessionBody {
+                    title: Some("Next".into()),
+                    group: None,
+                    profile: None,
+                    rename_branch: false,
+                    cli: None,
+                    remove_container: true,
+                    leave_container: false,
+                })),
+            )
+            .await
+            .into_response()
+        } else {
+            set_worktree_name(
+                State(state),
+                Path(id),
+                Ok(Json(SetWorktreeNameBody {
+                    name: "next".into(),
+                    rename_branch: false,
+                    expected_profile: None,
+                    remove_container: true,
+                    leave_container: false,
+                })),
+            )
+            .await
+            .into_response()
+        };
+
+        let response =
+            assert_response_status(response, StatusCode::CONFLICT, "retired cleanup refused").await;
+        assert_eq!(
+            response
+                .headers()
+                .get(crate::daemon::ERROR_CODE_HEADER)
+                .and_then(|code| code.to_str().ok()),
+            Some("session_running")
+        );
+        let body = start_response_json(response).await;
+        assert_eq!(body["error"], "session_running", "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("outside its mounted folders"), "{body}");
+        assert!(!message.contains('/'), "{body}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("retired-removal-attempt"))?,
+            retired
+        );
+        assert_eq!(container_file_names(&configured), [retired.as_str()]);
+        assert_eq!(storage.load()?[0].project_path, original);
+        assert_eq!(checkout.head()?.shorthand()?, "old");
     }
     Ok(())
 }
@@ -13959,6 +14258,58 @@ async fn create_refuses_a_structured_session_without_its_adapter() {
     }
 }
 
+/// One stopped guest with a normal name and a distinct ID. Recreate can remove it, but not
+/// launch its replacement, so tests can observe the removal boundary directly.
+fn install_recreate_discard_fixture(
+    bin: &std::path::Path,
+) -> anyhow::Result<crate::session::test_support::EnvGuard> {
+    use std::os::unix::fs::PermissionsExt;
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let calls = bin.join("runtime-calls");
+    let slot = bin.join("usual-name");
+    let script = bin.join("docker");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{calls}'
+for target do :; done
+case "$1:$2" in
+    ps:*) if [ -f '{slot}' ]; then cat '{slot}'; fi; exit 0;;
+    image:inspect|inspect:--format|stop:*) exit 0;;
+    rm:*)
+        [ "$target" = recreate-old-id ] || exit 64
+        rm '{slot}'
+        exit;;
+    container:inspect)
+        if [ -f '{slot}' ] && {{ [ "$target" = recreate-old-id ] || [ "$target" = "$(cat '{slot}')" ]; }}; then
+            case "${{4-}}" in
+                '{{{{.Id}}}}') echo recreate-old-id;;
+                *'com.agent-of-empires.switch'*) echo 'recreate-old-id|null';;
+                '{{{{.State.Running}}}}') echo false;;
+                '') echo '[{{"Id":"recreate-old-id","State":{{"Running":false}},"Mounts":[]}}]';;
+                *) exit 64;;
+            esac
+            exit
+        fi
+        echo 'Error: No such container' >&2
+        exit 1;;
+esac
+echo 'permission denied' >&2
+exit 1
+"#,
+            calls = calls.display(),
+            slot = slot.display(),
+        ),
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    Ok(crate::session::test_support::path_prepended(bin)
+        .and_set("DOCKER_HOST", "fake://recreate")
+        .and_unset(&["DOCKER_CONTEXT"]))
+}
+
 /// Recreate goes through the restart: the container is removed under the launch reservation,
 /// then the relaunch, tmux or the structured Worker's respawn, creates a new one from the local
 /// image. Only a sandboxed, free, writable session gets that far.
@@ -13966,30 +14317,14 @@ async fn create_refuses_a_structured_session_without_its_adapter() {
 #[serial_test::serial]
 async fn recreate_container_removes_the_container_before_the_agent_restarts() -> anyhow::Result<()>
 {
-    use std::os::unix::fs::PermissionsExt;
     let _home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|state| {
         state.has_acknowledged_agent_hooks = true;
     })?;
     let bin = tempfile::tempdir()?;
+    let _runtime = install_recreate_discard_fixture(bin.path())?;
     let calls = bin.path().join("runtime-calls");
-    // Removal succeeds, the image is local and a container reads as gone, so a relaunch stops
-    // at creating the new container.
-    for binary in ["docker", "podman", "container"] {
-        let script = bin.path().join(binary);
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 case \"$1\" in rm|ps) exit 0;; esac\n\
-                 case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
-                 echo 'permission denied' >&2\nexit 1\n",
-                calls.display()
-            ),
-        )?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let _path = crate::session::test_support::path_prepended(bin.path());
+    let slot = bin.path().join("usual-name");
     let project = tempfile::tempdir()?;
 
     // (case, structured, sandboxed, read_only, busy, refusal); no refusal means recreated.
@@ -14049,6 +14384,7 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
         }
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let container = crate::containers::DockerContainer::from_session_id(&row.id).name;
+        std::fs::write(&slot, &container)?;
         let state = crate::server::test_support::build_test_app_state_impl(
             vec![row.clone()],
             Vec::new(),
@@ -14067,7 +14403,7 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
         let log = std::fs::read_to_string(&calls).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
         let removals: Vec<usize> = (0..lines.len())
-            .filter(|&i| lines[i].starts_with("rm ") && lines[i].ends_with(&container))
+            .filter(|&i| lines[i].starts_with("rm "))
             .collect();
         let created = lines
             .iter()
@@ -14081,6 +14417,8 @@ async fn recreate_container_removes_the_container_before_the_agent_restarts() ->
                 // The fake runtime fails the create, so the relaunch itself fails.
                 assert!(!code.is_success(), "{case}: {code} {body}");
                 assert_eq!(removals.len(), 1, "{case}: {log}");
+                assert!(lines[removals[0]].ends_with(" recreate-old-id"), "{log}");
+                assert!(!slot.exists(), "{case}: {log}");
                 assert!(
                     created.is_some_and(|at| at > removals[0]),
                     "{case}: no container was created after the removal:\n{log}"
@@ -15219,6 +15557,101 @@ async fn recreate_renamed_structured_returned_guest_requires_exact_manual_recove
     Ok(())
 }
 
+/// The public Structured path must carry its pre-retirement selection through shutdown.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+#[serial_test::serial(hook_base)]
+async fn recreate_custody_refuses_route_or_name_drift_after_retirement() -> anyhow::Result<()> {
+    use crate::server::acp_sandbox::test_support::{
+        construction_runtime, seed_running_resource, ConstructionHookCleanup,
+    };
+    use crate::session::test_support::EnvGuard;
+    use lifecycle::launch_hook_gate::{arm, Stage};
+
+    for change_route in [false, true] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        returned_guest_configuration(crate::session::ContainerRuntimeName::Docker)?;
+        let (original, _path) = construction_runtime();
+        let _route = EnvGuard::set(&[
+            ("DOCKER_HOST", "fake://before-retirement"),
+            ("DOCKER_CONTEXT", ""),
+        ]);
+        let (mut row, active) = returned_guest_instance(original.path(), true, false, false)?;
+        let _hooks = ConstructionHookCleanup(row.id.clone());
+        crate::session::test_support::admit_sandbox_store(&row);
+        row.left_sandbox_pins.clear();
+        row.sandbox_pin = Some(active.clone());
+        let sandbox = row.sandbox_info.as_mut().unwrap();
+        sandbox.container_id = Some(active.container_id.clone());
+        let name = sandbox.container_name.clone();
+        let original_guest = original.path().join("resources").join(&active.container_id);
+        let state = returned_guest_state(&row).await;
+        let (entered, release) = arm(&row.id, Stage::AfterTeardown);
+        let id = row.id.clone();
+        let mut recreate = Box::pin(recreate_container(State(state), Path(id)));
+        tokio::select! {
+            reached = tokio::time::timeout(std::time::Duration::from_secs(10), entered) => reached??,
+            response = &mut recreate => anyhow::bail!("Recreate answered before retirement gate: {}", response.status()),
+        }
+
+        let replacement = if change_route {
+            let (other, path) = construction_runtime();
+            // Change the client and endpoint together. The same displayed ID on the new
+            // route must not be used as evidence that the retired target still owns the slot.
+            Some((
+                other,
+                path.and_set("DOCKER_HOST", "fake://after-retirement"),
+            ))
+        } else {
+            std::fs::write(original_guest.join("name"), "not-a-session-slot")?;
+            None
+        };
+        let replacement_root = replacement
+            .as_ref()
+            .map_or(original.path(), |(root, _)| root.path());
+        let replacement_id = if change_route {
+            active.container_id.as_str()
+        } else {
+            "new-occupant"
+        };
+        seed_running_resource(replacement_root, replacement_id, &name);
+        let occupant = replacement_root.join("resources").join(replacement_id);
+        std::fs::write(occupant.join("outside-mount.txt"), "different guest")?;
+        release
+            .send(())
+            .expect("Recreate still waits at the retirement boundary");
+        let response = recreate.await;
+        assert!(!response.status().is_success());
+        let body = axum::body::to_bytes(response.into_body(), 16_384).await?;
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("runtime route or container identity changed"),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(original_guest.join("outside-mount.txt"))?,
+            "files to recover"
+        );
+        assert_eq!(
+            std::fs::read_to_string(occupant.join("outside-mount.txt"))?,
+            "different guest"
+        );
+        for root in [original.path(), replacement_root] {
+            let calls = std::fs::read_to_string(root.join("calls")).unwrap_or_default();
+            assert!(
+                !calls
+                    .lines()
+                    .any(|line| line.starts_with("rm ") || line.starts_with("run ")),
+                "{calls}"
+            );
+        }
+        let stored = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert_eq!(stored.sandbox_pin, Some(active));
+    }
+    Ok(())
+}
+
 /// With a left container set aside next to the session's, Recreate container refuses before it
 /// reserves the launch, so nothing of a running session is stopped or removed.
 #[cfg(unix)]
@@ -15230,10 +15663,10 @@ async fn recreate_next_to_a_set_aside_container_stops_nothing() -> anyhow::Resul
         config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
     })?;
     let root = tempfile::tempdir()?;
-    let (path, containers) =
+    let (_path, containers) =
         crate::session::test_support::container_files_runtime(root.path(), ":");
-    // Listing and ID inspection work, but the fake cannot resolve a Docker context.
-    let _path = path.and_unset(&["DOCKER_HOST", "DOCKER_CONTEXT"]);
+    let _route = crate::session::test_support::EnvGuard::set(&[("DOCKER_HOST", "fake://parked")])
+        .and_unset(&["DOCKER_CONTEXT"]);
     for structured in [false, true] {
         let mut row = Instance::new("two", root.path().to_str().unwrap());
         row.source_profile = "default".into();
@@ -15395,10 +15828,18 @@ async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Res
         assert_eq!(state.as_deref(), left, "{case}: the container");
         if protects_left {
             assert_eq!(stored.left_sandbox_pins, row.left_sandbox_pins, "{case}");
-            // This fake answers a label with the running state; the real guest is this agent's.
+            // Recreate checks the returned guest's actual mount inventory as well as its ID.
             let docker = root.path().join("runtime-bin/docker");
-            let script = std::fs::read_to_string(&docker)?
-                .replace("case \"$*\" in ", "case \"$*\" in *Config.Labels*) ;; ");
+            let script = std::fs::read_to_string(&docker)?.replace(
+                "case \"$*\" in ",
+                r#"case "$*" in
+                'container inspect '"$target")
+                    running=$(cat "$target") || exit 1
+                    printf '[{"Id":"%s","State":{"Running":%s},"Mounts":[]}]\n' "$target" "$running";;
+                *'{{json .Config.Labels}}'*) echo null;;
+                *Config.Labels*) ;;
+                "#,
+            );
             std::fs::write(&docker, script)?;
             let saved = stored.clone();
             tokio::task::spawn_blocking(move || {
@@ -16508,7 +16949,6 @@ async fn cli_refused_parent_leaves_no_worktree_branch_or_session() {
 #[serial_test::serial]
 async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
 ) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|state| {
         state.has_acknowledged_agent_hooks = true;
@@ -16527,22 +16967,9 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
     std::fs::create_dir_all(&root)?;
     std::fs::write(root.join(".credentials.json"), "{}")?;
     let bin = tempfile::tempdir()?;
+    let _runtime = install_recreate_discard_fixture(bin.path())?;
     let calls = bin.path().join("runtime-calls");
-    for binary in ["docker", "podman", "container"] {
-        let script = bin.path().join(binary);
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 case \"$1\" in rm|ps) exit 0;; esac\n\
-                 case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
-                 echo 'permission denied' >&2\nexit 1\n",
-                calls.display()
-            ),
-        )?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let _path = crate::session::test_support::path_prepended(bin.path());
+    let slot = bin.path().join("usual-name");
     let project = tempfile::tempdir()?;
     let message = crate::session::test_support::login_required("claude").to_string();
 
@@ -16590,6 +17017,10 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
                 container_workdir: None,
                 workspace_root_identity: None,
             });
+            std::fs::write(
+                &slot,
+                crate::containers::DockerContainer::generate_name(&row.id),
+            )?;
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",
                 vec![row.clone()],
@@ -16644,7 +17075,10 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
                     } else {
                         assert_eq!(body["message"], "the before_start hook failed", "{case}");
                     }
-                    assert!(!removed, "{case}: the container was discarded:\n{log}");
+                    assert!(
+                        !removed && slot.exists(),
+                        "{case}: the container was discarded:\n{log}"
+                    );
                     let stored = crate::session::Storage::open_unwatched("default")?.load()?;
                     assert_eq!(stored[0].status, Status::Stopped, "{case}");
                     assert!(
@@ -16657,7 +17091,7 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
                     // only after the old container was removed.
                     assert!(!status.is_success(), "{case}: {status} {body}");
                     assert_ne!(body["error"], "sandbox_login_required", "{case}");
-                    assert!(removed, "{case}: no removal:\n{log}");
+                    assert!(removed && !slot.exists(), "{case}: no removal:\n{log}");
                 }
             }
         }

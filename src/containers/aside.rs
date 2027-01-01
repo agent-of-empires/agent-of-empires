@@ -6,7 +6,53 @@
 
 use super::container_interface::RECREATE;
 use super::error::{sanitize_stderr, DockerError, Result};
-use super::{ContainerConfig, ContainerRuntime, DockerContainer, Teardown};
+use super::{
+    ContainerConfig, ContainerRuntime, DockerContainer, RuntimeExecutionSnapshot, Teardown,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContainerSlots {
+    pub usual: Option<String>,
+    pub asides: Vec<(String, String)>,
+}
+
+impl ContainerSlots {
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.usual
+            .iter()
+            .chain(self.asides.iter().map(|(_, id)| id))
+            .map(String::as_str)
+    }
+}
+
+/// A transient guard for a resolved client path, including a symlink or binary replaced
+/// between observations. Commands still use the original invocation path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlotExecutable {
+    path: std::path::PathBuf,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    file: (u64, u64),
+}
+
+impl SlotExecutable {
+    pub(crate) fn read(route: &RuntimeExecutionSnapshot) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        let path = route.program.canonicalize()?;
+        let metadata = path.metadata()?;
+        Ok(Self {
+            path,
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            file: (metadata.dev(), metadata.ino()),
+        })
+    }
+
+    pub(crate) fn matches(&self, route: &RuntimeExecutionSnapshot) -> bool {
+        Self::read(route).ok().as_ref() == Some(self)
+    }
+}
 
 pub(crate) enum Aside {
     /// Replaced by a launch. Without a new container, the next launch takes it back.
@@ -152,7 +198,7 @@ impl DockerContainer {
     }
 
     /// The ID of the container under the usual name, and the name and ID of each one set aside.
-    pub(crate) fn every_container(&self) -> Result<(Option<String>, Vec<(String, String)>)> {
+    pub(crate) fn every_container(&self) -> Result<ContainerSlots> {
         let id = |name: &str| match self.runtime.inspect_container_id(name) {
             Ok(id) => Ok(Some(id)),
             Err(DockerError::ContainerNotFound(_)) => Ok(None),
@@ -164,7 +210,10 @@ impl DockerContainer {
                 asides.push((name, id));
             }
         }
-        Ok((id(&self.name)?, asides))
+        Ok(ContainerSlots {
+            usual: id(&self.name)?,
+            asides,
+        })
     }
 
     /// Whether the session has a container under any of its names.
@@ -279,10 +328,15 @@ impl DockerContainer {
 
     /// Sets the stopped container aside for a change to the session's folders, after which it
     /// must not run again. `false` when there is none, also because `remove` asked to delete it.
-    /// The runtime refuses to delete one that came up meanwhile.
-    pub(crate) fn set_aside_for_new_mounts(&mut self, remove: bool) -> Result<bool> {
+    /// The runtime refuses to delete one that came up meanwhile. Records successful removal
+    /// even when a later cleanup fails.
+    pub(crate) fn set_aside_for_new_mounts(
+        &mut self,
+        remove: bool,
+        removed: &mut bool,
+    ) -> Result<bool> {
         if remove {
-            return match self.remove_every_name(false) {
+            return match self.remove_every_name_recording(false, removed) {
                 Teardown::Failed(error) => Err(error),
                 Teardown::Removed | Teardown::AlreadyGone => Ok(false),
             };
@@ -557,16 +611,18 @@ impl DockerContainer {
         if !self.aside {
             return;
         }
-        let running = self.is_running();
-        if !matches!(running, Ok(true)) {
-            tracing::warn!(target: "containers.runtime", name = %self.name, ?running,
-                "keeping the replaced container: the new one is not seen running");
-            return;
+        if self.keep.is_empty() || !self.runtime.supports_rename() {
+            let running = self.is_running();
+            if !matches!(running, Ok(true)) {
+                tracing::warn!(target: "containers.runtime", name = %self.name, ?running,
+                    "keeping the replaced container: the new one is not seen running");
+                return;
+            }
         }
-        match self.remove_asides(true, &self.keep) {
+        match self.remove_asides(true, &self.keep, &mut false) {
             // A kept one may still hold the volumes.
-            Ok((_, true)) => {}
-            Ok((_, false)) => self.reclaim_stranded_volumes(),
+            Ok(true) => {}
+            Ok(false) => self.reclaim_stranded_volumes(),
             Err(error) => tracing::warn!(target: "containers.runtime", name = %self.name, %error,
                 "could not remove the replaced container; the next launch tries again"),
         }
@@ -586,37 +642,68 @@ impl DockerContainer {
             return Ok(());
         }
         if session_gone {
-            return self.remove_asides(true, &[]).map(|_| ());
+            return self.remove_asides(true, &[], &mut false).map(|_| ());
         }
         self.restore_aside()
     }
 
-    /// Whether one was removed, and whether one in `keep` stayed.
-    fn remove_asides(&self, force: bool, keep: &[String]) -> Result<(bool, bool)> {
-        let (mut removed, mut kept) = (false, false);
-        for aside in self.asides()? {
-            if !keep.is_empty() && keep.contains(&self.runtime.inspect_container_id(&aside)?) {
-                kept = true;
-                continue;
+    /// Record removals even on error. On success, report whether any kept guest remains.
+    fn remove_asides(&self, force: bool, keep: &[String], removed: &mut bool) -> Result<bool> {
+        if !keep.is_empty() && self.runtime.supports_rename() {
+            // Settlement must not check one ID for protection and then remove whatever
+            // holds its name. Pin the route for both the check and the removal as well.
+            let (route, _) = RuntimeExecutionSnapshot::capture(&self.runtime)
+                .and_then(RuntimeExecutionSnapshot::for_slot_mutation)
+                .map_err(|error| DockerError::InspectFailed(error.to_string()))?;
+            let executable = SlotExecutable::read(&route)?;
+            let slots = route.container_slots(&self.name)?;
+            let Some(running) = slots.usual else {
+                return Ok(true); // No replacement ready; do not reclaim volumes either.
+            };
+            if !route.is_running(&running)? {
+                return Ok(true);
             }
+            let mut kept = false;
+            for (_, id) in slots.asides {
+                if keep.contains(&id) {
+                    kept = true;
+                    continue;
+                }
+                if !executable.matches(&route) {
+                    return Err(DockerError::InspectFailed(
+                        "sandbox runtime client changed during settlement".into(),
+                    ));
+                }
+                *removed |= route.remove_slot(&id, force)?;
+            }
+            return Ok(kept);
+        }
+        for aside in self.asides()? {
             match self.runtime.remove(&aside, force) {
-                Ok(()) => removed = true,
+                Ok(()) => *removed = true,
                 Err(DockerError::ContainerNotFound(_)) => {}
                 Err(error) => return Err(error),
             }
         }
-        Ok((removed, kept))
+        Ok(false)
     }
 
     /// Removes the container and any it replaced.
     pub(super) fn remove_every_name(&self, force: bool) -> Teardown {
-        let removed = super::classify_removal(self.remove(force));
-        if matches!(removed, Teardown::Failed(_)) {
-            return removed;
-        }
-        match self.remove_asides(force, &[]) {
-            Ok((true, _)) => Teardown::Removed,
-            Ok((false, _)) => removed,
+        self.remove_every_name_recording(force, &mut false)
+    }
+
+    fn remove_every_name_recording(&self, force: bool, removed: &mut bool) -> Teardown {
+        let mut removed_here = match super::classify_removal(self.remove(force)) {
+            Teardown::Removed => true,
+            Teardown::AlreadyGone => false,
+            failure @ Teardown::Failed(_) => return failure,
+        };
+        let cleanup = self.remove_asides(force, &[], &mut removed_here);
+        *removed |= removed_here;
+        match cleanup {
+            Ok(_) if removed_here => Teardown::Removed,
+            Ok(_) => Teardown::AlreadyGone,
             Err(error) => Teardown::Failed(error),
         }
     }

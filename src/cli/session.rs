@@ -2130,8 +2130,9 @@ fn rename_mutation_error(error: DaemonClientError, left: bool) -> anyhow::Error 
         } => anyhow::anyhow!("Daemon changed before the rename. Reconnect before sending changes."),
         DaemonClientError::Status {
             code: Some(ApiErrorCode::OutcomeUnconfirmed),
+            body,
             ..
-        } => anyhow::anyhow!(RENAME_UNCONFIRMED),
+        } if body.is_empty() => anyhow::anyhow!(RENAME_UNCONFIRMED),
         DaemonClientError::Status { status, code, .. }
             if *code == Some(ApiErrorCode::RenameNotApplied)
                 || (status.is_client_error() && *status != StatusCode::REQUEST_TIMEOUT) =>

@@ -16,7 +16,8 @@ use crate::session::rename_transaction::{
     rekey_warning, RenameRefusal, WorktreeChange,
 };
 use crate::session::worktree_edit::{
-    self, BranchRenameRefused, BranchRenameUnconfirmed, ExplicitBranchEdit, WorktreeEditError,
+    self, BranchRenameRefused, BranchRenameUnconfirmed, ExplicitBranchEdit, SandboxReleaseRemoval,
+    WorktreeEditError,
 };
 use crate::session::worktree_reconcile::{inspect_worktree_path, WorktreePathResolution};
 use crate::session::SessionStore;
@@ -344,8 +345,7 @@ impl RecoveredWorktree {
 #[error("Cannot verify the original sandbox runtime. Start the session on its original runtime to refresh the binding, then stop it before renaming")]
 struct RecoveredSandboxUnverified;
 
-const SANDBOX_REMOVED_NOTICE: &str =
-    " The session's sandbox container had already been removed; the next start creates a new one.";
+const SANDBOX_REMOVED_NOTICE: &str = " The session's sandbox container had already been removed, including files it wrote outside its mounted folders. The next start creates a new container.";
 
 fn release_recovered_sandbox(row: &Instance, release: bool, remove: bool) -> anyhow::Result<bool> {
     use crate::containers::{error::DockerError, DockerContainer};
@@ -1142,7 +1142,7 @@ async fn edit_session(
                     },
                 )
             } else {
-                let mut pin_gone = false;
+                let mut removal = SandboxReleaseRemoval::default();
                 let released = ensure_container_released(
                     &before.id,
                     before.is_sandboxed(),
@@ -1153,11 +1153,13 @@ async fn edit_session(
                     },
                     current_path,
                     removes_container,
-                    &mut pin_gone,
+                    &mut removal,
                 );
-                pin_removed.store(pin_gone, std::sync::atomic::Ordering::SeqCst);
+                pin_removed.store(removal.pin_removed, std::sync::atomic::Ordering::SeqCst);
                 removed_flag.store(
-                    pin_gone || (removes_container && released.is_ok()),
+                    removal.container_removed
+                        || removal.pin_removed
+                        || (removes_container && released.is_ok()),
                     std::sync::atomic::Ordering::SeqCst,
                 );
                 let released = released?;
@@ -1359,7 +1361,7 @@ fn session_edit_error(
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "persist_failed",
-            "The Git branch rename outcome could not be verified; inspect the worktree before retrying",
+            describe("The Git branch rename outcome could not be verified; inspect the worktree before retrying."),
         );
     }
     if partial {
@@ -1424,6 +1426,23 @@ fn session_edit_error(
             RenameRefusal::ContainerLeaveRequired(_) => ApiErrorCode::ContainerLeaveRequired,
             RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
         };
+        // A refused edit may still have removed the container on the first endpoint.
+        // Do not send an endpoint diagnostic along with that public notice.
+        if sandbox_notice.is_some() {
+            let reason = match refusal {
+                RenameRefusal::ContainerRemovalRequired(_) => {
+                    "The sandbox container that still holds the worktree must be removed before its folder can move. Removal deletes files written outside the mounted folders."
+                }
+                RenameRefusal::ContainerLeaveRequired(_) => {
+                    "The runtime with the remaining sandbox container did not answer. Its files outside mounted folders stay in that container, and its processes may still change the checkout."
+                }
+                RenameRefusal::SandboxUnreachable(_) => {
+                    "AoE could not reach the runtime with the remaining sandbox container."
+                }
+                _ => return api_error_with_code_header(code, describe(&refusal.to_string())),
+            };
+            return api_error_with_code_header(code, describe(reason));
+        }
         // Clients read the message only under a code they know.
         let carries_message = matches!(
             code,
@@ -1439,10 +1458,10 @@ fn session_edit_error(
     }
     if let Some(error) = error.downcast_ref::<WorktreeEditError>() {
         let (status, message) = worktree_edit_error_response(error);
+        let message = describe(&message);
         if matches!(error, WorktreeEditError::ContainerHolds(_)) {
             return api_error_with_code_header(ApiErrorCode::ContainerRemovalRequired, message);
         }
-        let message = describe(&message);
         if !typed_worktree_errors {
             return api_error(status, "worktree_edit_failed", message);
         }

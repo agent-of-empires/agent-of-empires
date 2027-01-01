@@ -2104,14 +2104,19 @@ mod tests {
                 .unwrap()
                 .container_name
                 .clone();
-            seed_running_resource(runtime.path(), "old", name);
+            let guest_id = if binary == "container" {
+                name.as_str()
+            } else {
+                "old"
+            };
+            seed_running_resource(runtime.path(), guest_id, name);
             if left {
                 let (mut pin, _) =
                     crate::session::test_support::fake_sandbox_pin(runtime.path(), "old", 0, "");
                 pin.runtime.endpoint = "fake://a".into();
                 instance.left_sandbox_pins = vec![pin];
             }
-            let old = runtime.path().join("resources/old");
+            let old = runtime.path().join("resources").join(guest_id);
             let own = instance.container_agent_identity().unwrap();
             let built_for = if label == "own" { &own } else { label };
             std::fs::write(old.join("agent"), built_for).unwrap();
@@ -2554,6 +2559,9 @@ mod tests {
             let app = crate::session::get_app_dir().unwrap();
             crate::tmux::tool_retirement::initialize(&app).unwrap();
             let (runtime, _path) = construction_runtime();
+            let _route =
+                crate::session::test_support::EnvGuard::set(&[("DOCKER_HOST", "fake://switch")])
+                    .and_unset(&["DOCKER_CONTEXT"]);
             let project = runtime.path().join("project");
             std::fs::create_dir(&project).unwrap();
             let mut instance = construction_instance(&project);
@@ -2674,6 +2682,11 @@ mod tests {
             let publish = move || publish_built_sandbox(&store, &built, &container, created);
             tokio::task::spawn_blocking(publish).await.unwrap().unwrap();
             assert_eq!(recorded(), "built-original");
+            let persisted = support::load_instances_from_disk_for_test("default").remove(0);
+            assert_eq!(
+                persisted.sandbox_pin.unwrap().container_id,
+                "built-original"
+            );
             let shared = "/root/.claude/.credentials.json";
             std::fs::write(resource("built-original").join("shared"), shared).unwrap();
             std::fs::write(runtime.path().join("next-id"), "built-target").unwrap();
@@ -3012,8 +3025,27 @@ mod tests {
                 if end.ends_with("stop") {
                     let query = Query(Default::default());
                     let stop = crate::server::api::shutdown_acp(State(state), Path(id), query);
-                    let status = axum::response::IntoResponse::into_response(stop.await).status();
-                    assert!(status.is_success(), "{case}: {status}");
+                    let response = axum::response::IntoResponse::into_response(stop.await);
+                    if recorded.is_some() {
+                        // The switch's label authorizes stopping the replacement, not claiming
+                        // that the older, unpinned container was reached.
+                        assert_eq!(
+                            response.status(),
+                            axum::http::StatusCode::CONFLICT,
+                            "{case}"
+                        );
+                        let body = axum::body::to_bytes(response.into_body(), 4096)
+                            .await
+                            .unwrap();
+                        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["error"], "teardown_pending", "{case}");
+                    } else {
+                        assert!(
+                            response.status().is_success(),
+                            "{case}: {}",
+                            response.status()
+                        );
+                    }
                     let running = std::fs::read_to_string(built.join("running")).unwrap();
                     assert_eq!(running, "false", "{case}");
                 }

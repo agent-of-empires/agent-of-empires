@@ -22,11 +22,13 @@ fn reply(
     response.body(Full::new(body.into())).unwrap()
 }
 
-fn serve_stream<S, H, F>(stream: S, handler: H) -> JoinHandle<()>
+fn serve_stream<S, H, F, B>(stream: S, handler: H) -> JoinHandle<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: FnOnce(Request<Incoming>) -> F + Send + 'static,
-    F: Future<Output = TestResponse> + Send + 'static,
+    F: Future<Output = Response<B>> + Send + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let handler = std::sync::Mutex::new(Some(handler));
     tokio::spawn(async move {
@@ -46,10 +48,12 @@ where
     })
 }
 
-async fn serve_tcp<H, F>(handler: H) -> (String, JoinHandle<()>)
+async fn serve_tcp<H, F, B>(handler: H) -> (String, JoinHandle<()>)
 where
     H: FnOnce(Request<Incoming>) -> F + Send + 'static,
-    F: Future<Output = TestResponse> + Send + 'static,
+    F: Future<Output = Response<B>> + Send + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -79,10 +83,12 @@ pub(crate) fn unix_client(
 }
 
 #[cfg(unix)]
-async fn serve_unix<H, F>(path: &std::path::Path, handler: H) -> JoinHandle<()>
+async fn serve_unix<H, F, B>(path: &std::path::Path, handler: H) -> JoinHandle<()>
 where
     H: FnOnce(Request<Incoming>) -> F + Send + 'static,
-    F: Future<Output = TestResponse> + Send + 'static,
+    F: Future<Output = Response<B>> + Send + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let listener = tokio::net::UnixListener::bind(path).unwrap();
     tokio::spawn(async move {
@@ -694,6 +700,287 @@ async fn unauthorized_maps_by_status_without_body_or_token() {
     );
     let captured = next_request(rx).await;
     assert_eq!(captured.path, "/api/sessions/sess-1/stop");
+}
+
+const EDIT_PRIVATE_PATH: &str = "/private/daemon/sandbox.sock";
+const EDIT_LOSS: &str = " The session's sandbox container had already been removed, including files it wrote outside its mounted folders. The next start creates a new container.";
+
+async fn name_edit_patch_error(client: &DaemonClient, worktree_only: bool) -> DaemonClientError {
+    if worktree_only {
+        client
+            .set_worktree_name(
+                "sess-1",
+                &SetWorktreeNameBody {
+                    name: "renamed".into(),
+                    rename_branch: false,
+                    expected_profile: Some("work".into()),
+                    remove_container: true,
+                    leave_container: false,
+                },
+                "epoch-1",
+            )
+            .await
+            .unwrap_err()
+    } else {
+        client
+            .rename_session(
+                "sess-1",
+                &RenameSessionBody {
+                    title: Some("renamed".into()),
+                    group: None,
+                    profile: None,
+                    rename_branch: false,
+                    cli: Some(CliRenameOptions {
+                        expected_profile: "work".into(),
+                        branch: None,
+                    }),
+                    remove_container: true,
+                    leave_container: false,
+                },
+                "epoch-1",
+            )
+            .await
+            .unwrap_err()
+    }
+}
+
+async fn check_name_edit_patch(request: Request<Incoming>, worktree_only: bool, unix: bool) {
+    assert_eq!(request.method(), reqwest::Method::PATCH);
+    assert_eq!(
+        request.uri().path(),
+        if worktree_only {
+            "/api/sessions/sess-1/worktree-name"
+        } else {
+            "/api/sessions/sess-1"
+        }
+    );
+    assert_eq!(request.headers()[RUNTIME_EPOCH_HEADER], "epoch-1");
+    assert_eq!(
+        request
+            .headers()
+            .get(AUTHORIZATION)
+            .map(HeaderValue::as_bytes),
+        (!unix).then_some(b"Bearer test-token".as_slice()),
+    );
+    let body = request.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["remove_container"], true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn name_edit_patch_keeps_slow_typed_loss_notice_without_paths() {
+    use futures_util::{stream, StreamExt};
+    use hyper::body::Frame;
+    use tokio::sync::oneshot;
+
+    for (worktree_only, unix) in [(false, false), (true, false), (false, true), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let (arrived, observed) = oneshot::channel();
+        let (release_headers, headers_released) = oneshot::channel();
+        let (started_body, observed_body) = oneshot::channel();
+        let (release_body, body_released) = oneshot::channel();
+        let handler = move |request| async move {
+            check_name_edit_patch(request, worktree_only, unix).await;
+            arrived.send(()).unwrap();
+            headers_released.await.unwrap();
+            let code = ApiErrorCode::SessionRunning;
+            let json = Bytes::from(
+                serde_json::json!({
+                    "error": code.as_str(),
+                    "message": format!("Refused at {EDIT_PRIVATE_PATH}.{EDIT_LOSS}"),
+                })
+                .to_string(),
+            );
+            let first = stream::iter([Ok::<_, Infallible>(Frame::data(json.slice(..1)))]);
+            let rest = stream::once(async move {
+                started_body.send(()).unwrap();
+                body_released.await.unwrap();
+                Ok(Frame::data(json.slice(1..)))
+            });
+            Response::builder()
+                .status(code.status())
+                .header(ERROR_CODE_HEADER, code.as_str())
+                .body(http_body_util::StreamBody::new(first.chain(rest)))
+                .unwrap()
+        };
+        let (client, server) = if unix {
+            let socket = root.path().join("api.sock");
+            (
+                unix_client(&socket).unwrap(),
+                serve_unix(&socket, handler).await,
+            )
+        } else {
+            let (base, server) = serve_tcp(handler).await;
+            (
+                DaemonClient::new(&base, Some("test-token")).unwrap(),
+                server,
+            )
+        };
+        let pending =
+            tokio::spawn(async move { name_edit_patch_error(&client, worktree_only).await });
+        for (observed, release) in [(observed, release_headers), (observed_body, release_body)] {
+            tokio::time::timeout(Duration::from_secs(10), observed)
+                .await
+                .expect("fixture did not reach the next response phase")
+                .unwrap();
+            tokio::time::pause();
+            tokio::time::advance(DEFAULT_TIMEOUT + Duration::from_secs(1)).await;
+            tokio::time::resume();
+            let _ = release.send(());
+        }
+        let error = pending.await.unwrap();
+        assert!(
+            matches!(
+                error,
+                DaemonClientError::Status {
+                    status: StatusCode::CONFLICT,
+                    code: Some(ApiErrorCode::SessionRunning),
+                    truncated: false,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("Stop the session"), "{message}");
+        assert!(message.ends_with(EDIT_LOSS), "{message}");
+        assert!(!format!("{error:?}").contains(EDIT_PRIVATE_PATH));
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn name_edit_patch_redacts_legacy_and_invalid_bodies_without_losing_status() {
+    let with_notice = serde_json::json!({
+        "message": format!("Could not apply the edit at {EDIT_PRIVATE_PATH}.{EDIT_LOSS}"),
+    })
+    .to_string();
+    let legacy = serde_json::json!({
+        "error": "container_leave_required",
+        "message": EDIT_PRIVATE_PATH,
+    })
+    .to_string();
+    let session_running = Some(ApiErrorCode::SessionRunning);
+    for (status, code, body, truncated, notice) in [
+        (409, None, legacy.clone(), false, false),
+        (
+            409,
+            Some(ApiErrorCode::ContainerLeaveRequired),
+            legacy,
+            false,
+            false,
+        ),
+        (
+            409,
+            session_running,
+            format!("{{\"message\":\"{EDIT_PRIVATE_PATH}{EDIT_LOSS}"),
+            false,
+            false,
+        ),
+        (
+            409,
+            session_running,
+            with_notice.clone() + &" ".repeat(MAX_ERROR_BODY_BYTES),
+            true,
+            false,
+        ),
+        (
+            403,
+            Some(ApiErrorCode::ReadOnly),
+            with_notice.clone(),
+            false,
+            false,
+        ),
+        (500, None, with_notice, false, true),
+    ] {
+        for worktree_only in [false, true] {
+            let body = body.clone();
+            let (base, server) = serve_tcp(move |request| async move {
+                check_name_edit_patch(request, worktree_only, false).await;
+                reply(
+                    status,
+                    code.into_iter().flat_map(ApiErrorCode::header),
+                    body,
+                )
+            })
+            .await;
+            let client = DaemonClient::new(&base, Some("test-token")).unwrap();
+            let error = name_edit_patch_error(&client, worktree_only).await;
+            let DaemonClientError::Status {
+                status: got_status,
+                code: got_code,
+                ref body,
+                truncated: got_truncated,
+            } = error
+            else {
+                panic!("expected a status error, got {error:?}");
+            };
+            assert_eq!(got_status.as_u16(), status);
+            assert_eq!(got_code, code);
+            assert_eq!(got_truncated, truncated);
+            assert_eq!(body.is_empty(), !notice);
+            assert_eq!(error.to_string().ends_with(EDIT_LOSS), notice);
+            assert!(!format!("{error:?}").contains(EDIT_PRIVATE_PATH));
+            server.await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn name_edit_patch_loss_exception_does_not_apply_to_other_requests() {
+    let (base, server) = serve_tcp(|request| async move {
+        assert_eq!(request.uri().path(), "/api/sessions/sess-1/stop");
+        assert_eq!(request.headers()[AUTHORIZATION], "Bearer test-token");
+        reply(
+            409,
+            ApiErrorCode::SessionRunning.header(),
+            serde_json::json!({"message": format!("Refused at {EDIT_PRIVATE_PATH}.{EDIT_LOSS}")})
+                .to_string(),
+        )
+    })
+    .await;
+    let client = DaemonClient::new(&base, Some("test-token")).unwrap();
+    let error = client
+        .mutate_session("sess-1", &SessionMutation::Stop, "epoch-1")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, DaemonClientError::Status {
+            status: StatusCode::CONFLICT,
+            code: Some(ApiErrorCode::SessionRunning),
+            body,
+            ..
+        } if body.is_empty()),
+        "{error:?}"
+    );
+    assert!(!error.to_string().contains(EDIT_LOSS));
+    server.await.unwrap();
+}
+
+#[test]
+fn name_edit_patch_blank_consent_uses_consequence_fallback() {
+    for (code, consequence) in [
+        (ApiErrorCode::ContainerRemovalRequired, "deletes the files"),
+        (
+            ApiErrorCode::ContainerLeaveRequired,
+            "stays behind with the files",
+        ),
+    ] {
+        let fallback = daemon_status_message(StatusCode::CONFLICT, Some(code), "");
+        assert!(fallback.contains(consequence), "{fallback}");
+        for message in ["", " \t \n", "\u{1b}"] {
+            let body = serde_json::json!({"message": message}).to_string();
+            assert_eq!(
+                daemon_status_message(StatusCode::CONFLICT, Some(code), &body),
+                fallback
+            );
+        }
+        if code == ApiErrorCode::ContainerLeaveRequired {
+            assert!(fallback.contains("next start creates a new container"));
+            assert!(fallback.contains("keep changing the session's folder"));
+        }
+    }
 }
 
 #[test]

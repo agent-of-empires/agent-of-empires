@@ -2069,11 +2069,15 @@ async fn finish_structured_user_stop(
                     }) else {
                         return;
                     };
-                    if let Err(error) = release_structured_stop(native, id.clone(), generation, worker_only).await {
-                    tracing::warn!(target: "http.api.sessions", session = %id, %error, "settled Worker stop could not release its reservation");
-                } else {
-                    clear_structured_stop_revival(&pending, &id, generation).await;
-                }
+                    match release_structured_stop(native, id.clone(), generation, worker_only).await {
+                        Ok(sandbox_error) => {
+                            clear_structured_stop_revival(&pending, &id, generation).await;
+                            if let Some(error) = sandbox_error {
+                                tracing::warn!(target: "containers.runtime", session = %id, %error, "settled Worker stop could not confirm sandbox stop");
+                            }
+                        }
+                        Err(error) => tracing::warn!(target: "http.api.sessions", session = %id, %error, "settled Worker stop could not release its reservation"),
+                    }
             });
             return Err(crate::server::api::api_error_with_code_header(
                 ApiErrorCode::AcpWorkerRetirementPending,
@@ -2085,8 +2089,16 @@ async fn finish_structured_user_stop(
     }
     let released = release_structured_stop(native, id.to_owned(), generation, worker_only).await;
     publication.map_err(|error| structured_lifecycle_error(state, error))?;
-    released.map_err(|error| structured_lifecycle_error(state, error))?;
+    let sandbox_error = released.map_err(|error| structured_lifecycle_error(state, error))?;
     clear_structured_stop_revival(state, id, generation).await;
+    if let Some(error) = sandbox_error {
+        tracing::warn!(target: "containers.runtime", session = %id, %error, "sandbox stop after structured stop failed");
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "teardown_pending",
+            "AoE could not confirm the sandbox container stopped. Check its runtime and retry Stop.",
+        ));
+    }
     Ok(())
 }
 
@@ -2095,26 +2107,31 @@ async fn release_structured_stop(
     id: String,
     generation: u64,
     worker_only: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<anyhow::Error>> {
     use crate::session::SessionStore;
     tokio::task::spawn_blocking(move || {
         let lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
         native.storage().verify_bound_profile()?;
         let rows = native.storage().load()?;
-        if let Some(row) = rows.iter().find(|row| row.id == id && row.lifecycle_generation == generation) {
-            crate::hooks::cleanup_hook_status_dir(&id);
-            if !worker_only {
-                if let Err(error) = crate::session::worktree_edit::stop_pinned_sandbox_container(row) {
-                    tracing::warn!(target: "containers.runtime", session = %id, %error, "sandbox container stop after structured stop failed");
+        let sandbox_error = rows
+            .iter()
+            .find(|row| row.id == id && row.lifecycle_generation == generation)
+            .and_then(|row| {
+                crate::hooks::cleanup_hook_status_dir(&id);
+                if worker_only {
+                    None
+                } else {
+                    crate::session::worktree_edit::stop_pinned_sandbox_container(row).err()
                 }
-            }
-        }
+            });
+        // Keep the durable Stop, but release this attempt so the caller can retry.
         native.release_lifecycle_reservation(
             &id,
             crate::session::LifecycleRelease::Reservation(LifecycleOperation::Stop),
             generation,
             Some(lifecycle),
-        )
+        )?;
+        Ok(sandbox_error)
     })
     .await?
 }
@@ -2175,6 +2192,7 @@ pub(crate) async fn stop_structured_with_commit(
 /// A stop the restart reservation consumes, so any refusal before it keeps the stop.
 struct PendingResume {
     observed_stop: Option<crate::process::worker_registry::StopIntent>,
+    recreate: Option<crate::session::OldContainer>,
 }
 
 /// Explicit resume consumes only the stop observed before original retirement.
@@ -2210,7 +2228,8 @@ impl ResumeRefused {
                 "teardown_pending",
                 "The original structured worker is still stopping",
             ),
-            Self::Failed(error) => structured_lifecycle_error(state, error),
+            Self::Failed(error) => crate::server::api::container_kept_response(&error)
+                .unwrap_or_else(|| structured_lifecycle_error(state, error)),
         }
     }
 }
@@ -2231,7 +2250,7 @@ async fn begin_structured_resume(
     let probe_id = expected.id.clone();
     let probe_restart = restart.clone();
     let expected_generation = expected.lifecycle_generation;
-    let (native, observed_stop) = tokio::task::spawn_blocking(move || {
+    let (native, observed_stop, recreate) = tokio::task::spawn_blocking(move || {
         let native = crate::server::session_store::NativeSessionStore::open(
             probe_state,
             &probe_profile,
@@ -2264,8 +2283,13 @@ async fn begin_structured_resume(
             row.lifecycle_generation == expected_generation,
             crate::session::LifecycleReservationError::Superseded
         );
+        let recreate = probe_restart
+            .as_ref()
+            .filter(|body| body.discard_sandbox_container)
+            .map(|_| row.prepare_recreate_container())
+            .transpose()?;
         let observed_stop = worker_registry::stop_intent(&probe_id)?;
-        Ok::<_, anyhow::Error>((native, observed_stop))
+        Ok::<_, anyhow::Error>((native, observed_stop, recreate))
     })
     .await
     .map_err(anyhow::Error::from)
@@ -2287,7 +2311,13 @@ async fn begin_structured_resume(
     #[cfg(test)]
     launch_hook_gate::pause(&expected.id, launch_hook_gate::Stage::AfterResumeRetirement).await;
     if restart.is_some() {
-        return Ok((expected, Some(PendingResume { observed_stop })));
+        return Ok((
+            expected,
+            Some(PendingResume {
+                observed_stop,
+                recreate,
+            }),
+        ));
     }
     tokio::task::spawn_blocking(move || {
         let _title = crate::session::acquire_session_title_lock(&expected.id)?;
@@ -4025,7 +4055,11 @@ fn reserve_structured_restart(
     body: &crate::daemon::RestartSessionBody,
     restart_origin: RestartOrigin,
     pending: Option<PendingResume>,
-) -> anyhow::Result<(crate::server::session_store::NativeSessionStore, Instance)> {
+) -> anyhow::Result<(
+    crate::server::session_store::NativeSessionStore,
+    Instance,
+    Option<crate::session::OldContainer>,
+)> {
     use crate::session::SessionStore;
     let native = crate::server::session_store::NativeSessionStore::open(
         state.clone(),
@@ -4083,6 +4117,7 @@ fn reserve_structured_restart(
         body.command_override.as_deref(),
     );
     admit_restart(&mut probe, body, account_swap, launched, false)?;
+    let mut recreate = None;
     if probe.is_sandboxed() {
         // Strictly, under the locks, before the caller stops the worker; the target
         // profile's store when the restart moves the session.
@@ -4111,7 +4146,18 @@ fn reserve_structured_restart(
             gated.ensure_agent_can_change()?;
         }
         if body.discard_sandbox_container {
-            gated.ensure_recreate_container_custody()?;
+            recreate = Some(
+                match pending
+                    .as_ref()
+                    .and_then(|pending| pending.recreate.as_ref())
+                {
+                    Some(before) => {
+                        gated.recheck_recreate_container(before)?;
+                        before.clone()
+                    }
+                    None => gated.prepare_recreate_container()?,
+                },
+            );
         }
     }
     if let Some(target) = body
@@ -4172,7 +4218,7 @@ fn reserve_structured_restart(
         row.status = Status::Starting;
         Ok(row.clone())
     })?;
-    Ok((native, reserved))
+    Ok((native, reserved, recreate))
 }
 
 struct StructuredRestartLaunch {
@@ -5293,6 +5339,7 @@ async fn prepare_agent_session_inner(
             };
     }
     let structured = instance.is_structured();
+    let mut recreate = None;
     if structured && restart.is_some() {
         let worker_state = state.clone();
         let candidate = instance.clone();
@@ -5310,7 +5357,7 @@ async fn prepare_agent_session_inner(
             )
         })
         .await;
-        let (native, reserved) = match reserved {
+        let (native, reserved, observed_recreate) = match reserved {
             Ok(Ok(reserved)) => reserved,
             Ok(Err(error)) => {
                 return launch_rejection(&state, &error, false)
@@ -5324,6 +5371,7 @@ async fn prepare_agent_session_inner(
                 std::sync::atomic::Ordering::Release,
             );
         }
+        recreate = observed_recreate;
         let deadline = std::time::Duration::from_secs(5);
         let stopped = if crate::server::api::acp::rate_limit_resume_probe(&state, &id)
             .await
@@ -5450,6 +5498,13 @@ async fn prepare_agent_session_inner(
             None
         };
         if let Some(body) = &worker_restart {
+            anyhow::ensure!(
+                !outgoing.is_structured()
+                    || !outgoing.is_sandboxed()
+                    || !body.discard_sandbox_container
+                    || recreate.is_some(),
+                crate::session::LifecycleReservationError::Superseded,
+            );
             account_swap_precondition(&outgoing, body)
                 .map_err(LifecycleTargetError::AccountSwapRefused)?;
             // The launch runs under the target profile.
@@ -5591,7 +5646,7 @@ async fn prepare_agent_session_inner(
                     probe.ensure_agent_can_change()?;
                 }
                 if body.discard_sandbox_container {
-                    probe.ensure_recreate_container_custody()?;
+                    recreate = Some(probe.prepare_recreate_container()?);
                 }
             }
             if let Some(target_native) = &target_native {
@@ -5870,7 +5925,7 @@ async fn prepare_agent_session_inner(
         // same restart still owes it.
         use crate::session::OldContainer;
         let old_container = match worker_restart.as_ref() {
-            Some(body) if body.discard_sandbox_container => OldContainer::Discard,
+            Some(body) if body.discard_sandbox_container => recreate.unwrap_or(OldContainer::Keep),
             Some(body) if switches_agent(&instance, body) => OldContainer::Replace {
                 built_for: instance.container_agent_identity().ok(),
             },
@@ -7249,6 +7304,103 @@ mod durable_stop_tests {
                 },
                 "superseded={superseded}, kill={kill:?}"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn structured_stop_retries_a_legacy_podman_pin_only_after_id_verification() {
+        use crate::session::test_support::{fake_sandbox_pin, isolate_app_dir, write_script};
+
+        let _home = isolate_app_dir();
+        let runtime = tempfile::tempdir().unwrap();
+        let (mut pin, calls) = fake_sandbox_pin(runtime.path(), "pinned-id", 0, "");
+        pin.runtime.kind = crate::session::ContainerRuntimeName::Podman;
+        pin.runtime.endpoint = "local://podman".into();
+        let observed = runtime.path().join("observed");
+        let denied = runtime.path().join("denied");
+        let stopped = runtime.path().join("stopped");
+        write_script(
+            &pin.runtime.program,
+            &format!(
+                r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+  '--remote=false container inspect -f {{{{.ID}}}} pinned-id')
+    cat '{}' || {{ echo 'container not found' >&2; exit 1; }} ;;
+  '--remote=false inspect --format '*pinned-id) ;;
+  '--remote=false stop -t 5 pinned-id') test ! -f '{}' && : > '{}' ;;
+  *) exit 64 ;;
+esac"#,
+                calls.display(),
+                observed.display(),
+                denied.display(),
+                stopped.display()
+            ),
+        );
+        let mut row = Instance::new("legacy sandbox", runtime.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.status = Status::Running;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fake", "container_name": "legacy", "container_id": "pinned-id",
+        })).unwrap());
+        row.sandbox_pin = Some(pin);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        for (observed_id, stop_fails, via_delete) in [
+            (None, false, true),
+            (Some("other-id"), false, false),
+            (Some("pinned-id"), true, true),
+            (Some("pinned-id"), false, false),
+        ] {
+            std::fs::write(&calls, "").unwrap();
+            if let Some(id) = observed_id {
+                std::fs::write(&observed, id).unwrap();
+            }
+            if stop_fails {
+                std::fs::write(&denied, "").unwrap();
+            } else if denied.exists() {
+                std::fs::remove_file(&denied).unwrap();
+            }
+            let (at, id) = (State(state.clone()), Path(row.id.clone()));
+            let response = if via_delete {
+                crate::server::api::shutdown_acp(at, id, axum::extract::Query(Default::default()))
+                    .await
+                    .into_response()
+            } else {
+                stop_session(at, id, axum::body::Bytes::new())
+                    .await
+                    .into_response()
+            };
+            let target_verified = observed_id == Some("pinned-id");
+            if target_verified && !stop_fails {
+                assert!(response.status().is_success());
+            } else {
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"], "teardown_pending");
+                assert!(body["message"].as_str().unwrap().contains("retry Stop"));
+            }
+            let log = std::fs::read_to_string(&calls).unwrap();
+            assert_eq!(
+                log.lines().next(),
+                Some("--remote=false container inspect -f {{.ID}} pinned-id")
+            );
+            assert_eq!(
+                log.lines().filter(|line| line.contains(" stop ")).count(),
+                usize::from(target_verified)
+            );
+            assert_eq!(stopped.exists(), target_verified && !stop_fails);
+            let retained =
+                crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+            assert_eq!(retained.sandbox_pin, row.sandbox_pin);
+            assert_eq!(retained.status, Status::Stopped);
+            assert!(retained.is_idle_dormant() && retained.lifecycle_reservation.is_none());
         }
     }
 

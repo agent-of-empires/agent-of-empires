@@ -1836,7 +1836,7 @@ pub struct AttachReplanRefused;
 #[error("the session's worktree could not be moved")]
 pub struct AttachMoveFailed;
 
-/// The attach failed, but the container the session recorded on this runtime is already gone.
+/// The attach failed, but the session already lost a container on this runtime.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "The sandbox container this session was using on {0} has been removed, with the files the \
@@ -2380,7 +2380,7 @@ fn set_aside_sandbox_container(
     let mut container = crate::containers::DockerContainer::from_session_id(session_id);
     // First, so a failure there leaves nothing to put back here.
     let elsewhere = super::worktree_edit::pinned_elsewhere(instance.sandbox_pin.as_ref());
-    // Where the recorded container was deleted from, for a failure after that.
+    // Which runtime deleted a container, for a failure after that.
     let mut removed_from = None;
     if let Some(pin) = &elsewhere {
         let route = &pin.runtime;
@@ -2399,7 +2399,11 @@ fn set_aside_sandbox_container(
         if container.is_running()? {
             container.stop()?;
         }
-        let set_aside = container.set_aside_for_new_mounts(remove);
+        let mut removed = false;
+        let set_aside = container.set_aside_for_new_mounts(remove, &mut removed);
+        if removed {
+            removed_from.get_or_insert(container.runtime().display_name());
+        }
         if let (true, None, Some(pin)) = (remove, &elsewhere, &instance.sandbox_pin) {
             if set_aside.is_ok()
                 || super::worktree_edit::confirmed_gone(&container, &pin.container_id)
@@ -2644,6 +2648,43 @@ mod tests {
         assert!(container_file_names(&pinned).is_empty());
         assert_eq!(container_file_names(&containers), [name.as_str()]);
         assert_eq!(storage.load().unwrap()[0].sandbox_pin, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn failed_retired_cleanup_preserves_configured_container_loss_for_attach() -> anyhow::Result<()>
+    {
+        use crate::session::test_support::{container_file_names, container_files_runtime};
+        let _app = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })?;
+        let root = tempfile::tempdir()?;
+        let mut row = Instance::new("Attach", root.path().to_str().unwrap());
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        let retired = format!("moved-{name}");
+        let (_runtime, containers) = container_files_runtime(
+            root.path(),
+            &format!(
+                r#"if [ "$target" = '{retired}' ]; then printf 'Could not remove %s/%s\n' "$PWD" "$target" >&2; exit 1; fi"#
+            ),
+        );
+        std::fs::write(containers.join(&name), "false")?;
+        std::fs::write(containers.join(&retired), "false")?;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": name,
+        }))?);
+        let storage = crate::session::Storage::new_unwatched("default")?;
+
+        let error = set_aside_sandbox_container(&storage, &row, true).unwrap_err();
+        let notice = error
+            .downcast_ref::<PinnedContainerRemoved>()
+            .expect("confirmed loss");
+        assert!(notice.to_string().contains("outside its mounted folders"));
+        assert!(!notice.to_string().contains('/'));
+        assert_eq!(container_file_names(&containers), [retired.as_str()]);
+        Ok(())
     }
 
     fn workspace_instance() -> Instance {
