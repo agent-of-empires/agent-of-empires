@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { SessionResponse, Workspace } from "../lib/types";
@@ -73,10 +73,14 @@ describe("useSidebarTriage pending actions", () => {
       cursor: { epoch: "e", revision: 2n },
     });
     vi.mocked(setSessionPin).mockResolvedValue(accepted);
+    const pins = createSessionPinActions();
     const { result } = renderHook(() => {
       const polled = useSessions();
+      const { onTrashRead, onSessionRead } = polled;
+      useEffect(() => onTrashRead(pins.confirmRead), [onTrashRead]);
+      useEffect(() => onSessionRead(pins.confirmRead), [onSessionRead]);
       const workspaces = useMemo(() => [{ ...archivedSlice, sessions: polled.sessions }], [polled.sessions]);
-      return { polled, workspace: workspaces[0]!, triage: useSidebarTriage(workspaces, polled.onSessionRead) };
+      return { polled, workspace: workspaces[0]!, triage: useSidebarTriage(workspaces, polled.onSessionRead, pins) };
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
@@ -113,6 +117,79 @@ describe("useSidebarTriage pending actions", () => {
       ),
     ).toBe(true);
   });
+
+  it.each([false, true])(
+    "reconciles a completed Pin only on a post-receipt Trash GET (settle early: %s)",
+    async (settleEarly) => {
+      const row = { id: "a", pinned_at: null, trashed_at: "2026-01-01T00:00:00Z" } as SessionResponse;
+      const pinned = { ...row, pinned_at: "2026-02-01T00:00:00Z" };
+      const live = { sessions: [], workspace_ordering: [], cursor: { epoch: "e", revision: 10n } };
+      const held = Promise.withResolvers<ApiModule.SessionsEnvelope>();
+      const patch = Promise.withResolvers<SessionResponse>();
+      vi.mocked(fetchSessions).mockReset().mockResolvedValue(live);
+      vi.mocked(fetchTrashedSessions)
+        .mockReset()
+        .mockResolvedValueOnce({ ...live, sessions: [row] })
+        .mockReturnValueOnce(held.promise);
+      vi.mocked(setSessionPin).mockReturnValueOnce(patch.promise);
+      const pins = createSessionPinActions();
+      const { result } = renderHook(() => useSessions());
+      const unsubscribe = result.current.onTrashRead?.(pins.confirmRead);
+      onTestFinished(() => unsubscribe?.());
+      await act(async () => {});
+      await act(async () => result.current.loadTrash());
+      expect(result.current.sessions[0]).toBe(row);
+      await act(async () => {
+        void pins.pin(row.id, true);
+      });
+      await act(async () => result.current.refresh());
+      expect(fetchTrashedSessions).toHaveBeenCalledTimes(2);
+      if (settleEarly) await act(async () => patch.resolve(pinned));
+      const externalUnpin = { ...row, title: "Changed in another Client" };
+      await act(async () =>
+        held.resolve({ ...live, sessions: [externalUnpin], cursor: { epoch: "e", revision: 11n } }),
+      );
+      expect(result.current.sessions[0]).toBe(externalUnpin);
+      expect(pins.getSnapshot().get(row.id)?.pinned).toBe(true);
+      if (!settleEarly) await act(async () => patch.resolve(pinned));
+      const before = result.current.sessions;
+      const intent = pins.getSnapshot();
+      for (const cursor of [
+        { epoch: "old", revision: 99n },
+        { epoch: "e", revision: 10n },
+        { epoch: "e", revision: 11n },
+      ]) {
+        vi.mocked(fetchTrashedSessions).mockResolvedValueOnce({ ...live, sessions: [pinned], cursor });
+        await act(async () => result.current.refresh());
+        expect(result.current.sessions).toBe(before);
+        expect(pins.getSnapshot()).toBe(intent);
+      }
+      // Supersede an admitted Trash row before React commits it.
+      const superseded = Promise.withResolvers<ApiModule.SessionsEnvelope>();
+      vi.mocked(fetchTrashedSessions).mockReturnValueOnce(superseded.promise);
+      await act(async () => result.current.refresh());
+      await act(async () => {
+        superseded.resolve({ ...live, sessions: [row], cursor: { epoch: "e", revision: 12n } });
+        await superseded.promise;
+        result.current.applySessionMutation({ session: pinned, cursor: { epoch: "e", revision: 13n } });
+      });
+      expect(result.current.sessions[0]?.pinned_at).toBe(pinned.pinned_at);
+      expect(pins.getSnapshot()).toBe(intent);
+      // A floor-only receipt does not attest the row. A Trash read at that exact revision must still land.
+      act(() => result.current.applySession(pinned));
+      expect(result.current.observedById[row.id]).toBeUndefined();
+      vi.mocked(fetchSessions).mockResolvedValue({ ...live, cursor: { epoch: "e", revision: 100n } });
+      vi.mocked(fetchTrashedSessions).mockResolvedValueOnce({
+        ...live,
+        sessions: [row],
+        cursor: { epoch: "e", revision: 13n },
+      });
+      await act(async () => result.current.refresh());
+      expect(result.current.sessions[0]).toBe(row);
+      expect(pins.getSnapshot().get(row.id), "admitted post-receipt Trash read retires Pin").toBeUndefined();
+      expect(result.current.observedById[row.id]?.revision).toBe(13n);
+    },
+  );
 
   it.each([false, true])("reconciles an unpin on an unchanged read (transport retry: %s)", async (retry) => {
     vi.useFakeTimers();

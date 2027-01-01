@@ -752,6 +752,7 @@ function AppContent({
     changeSidebarView,
     onSharedRead,
     onSessionRead,
+    onTrashRead,
     error,
     loaded: sessionsLoaded,
     trashedCount,
@@ -777,6 +778,7 @@ function AppContent({
   } = useSessions();
   const [sessionPins] = useState(createSessionPinActions);
   useEffect(() => onSessionRead(sessionPins.confirmRead), [onSessionRead, sessionPins]);
+  useEffect(() => onTrashRead(sessionPins.confirmRead), [onTrashRead, sessionPins]);
   const aboutWatch = useAboutWatch();
   const workspaces = useWorkspaces(sessions);
   // Creates whose outcome the wizard never learned keep reconciling here, past its unmount. A focus window cannot

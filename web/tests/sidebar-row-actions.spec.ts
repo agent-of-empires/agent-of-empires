@@ -222,3 +222,73 @@ test("phone Pin yields to an external Unpin before the first post-receipt read",
   await expect(row).toBeVisible();
   await expect(row.getByTestId("sidebar-pinned-mark")).toHaveCount(0);
 });
+
+test("phone overflow Pin yields to an external Unpin on the first newer Trash read", async ({ page }) => {
+  const trashPath = "/api/sessions?state=trashed";
+  const pinPath = "/api/sessions/plan/pin";
+  let plan = {
+    ...SESSIONS[0]!,
+    status: "Stopped",
+    trashed_at: "2026-01-01T00:00:00Z",
+    pinned_at: null as string | null,
+  };
+  let revision = 1;
+  const headers = () => ({ "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": String(revision) });
+  const list = (sessions: (typeof plan)[]) => ({
+    headers: headers(),
+    json: { sessions, workspace_ordering: [], trashed_count: 1 },
+  });
+  const staleStarted = Promise.withResolvers<void>();
+  const releaseStale = Promise.withResolvers<void>();
+  let holdNextRead = false;
+
+  await page.route(/\/api\/sessions\?state=untrashed$/, (route) => route.fulfill(list([])));
+  await page.route(/\/api\/sessions\?state=trashed$/, async (route) => {
+    const response = list([plan]);
+    if (holdNextRead) {
+      holdNextRead = false;
+      staleStarted.resolve();
+      await releaseStale.promise;
+    }
+    await route.fulfill(response);
+  });
+  await page.route(
+    (url) => url.pathname === pinPath,
+    async (route) => {
+      expect(route.request().method()).toBe("PATCH");
+      expect(route.request().postDataJSON()).toEqual({ pinned: true });
+      plan = { ...plan, pinned_at: "2026-01-02T00:00:00Z" };
+      revision = 2;
+      await route.fulfill({ headers: headers(), json: plan });
+    },
+  );
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/session/plan");
+  const title = page.getByTestId("session-title-pill");
+  await expect(title).toContainText("Plan");
+  const more = page.locator("header").getByRole("button", { name: "More options", exact: true });
+  const pin = page.getByRole("menuitem", { name: "Pin", exact: true });
+  await more.click();
+  await expect(pin).toBeVisible();
+  holdNextRead = true;
+  try {
+    // Trash reads are single-flight. Park an unpinned snapshot so no read can see revision 2.
+    await staleStarted.promise;
+    await pin.click();
+    await waitForResponseBody(page, pinPath);
+    await more.click();
+    await expect(page.getByRole("menuitem", { name: "Unpin", exact: true })).toBeVisible();
+    plan = { ...plan, pinned_at: null, title: "Plan in Trash" };
+    revision = 3;
+  } finally {
+    releaseStale.resolve();
+  }
+
+  await page.waitForResponse(
+    (response) => response.url().endsWith(trashPath) && response.headers()["aoe-runtime-revision"] === "3",
+  );
+  // The title change proves the newer Trash row reached the Session detail.
+  await expect(title).toContainText("Plan in Trash");
+  await expect(pin, "overflow follows the external Unpin from Trash").toBeVisible();
+});

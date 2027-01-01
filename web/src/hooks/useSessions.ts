@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { SessionResponse } from "../lib/types";
 import { useIdleDecayWindowMs } from "../lib/idleDecay";
 import { formatSnoozeRemainingShort } from "../lib/session";
@@ -176,8 +176,16 @@ function coverStopReceipt(
 // A floor by itself is not evidence that a session action has reached the displayed row.
 type RowCursor = RuntimeCursor & { floorOnly?: true };
 
+interface TrashRead {
+  started: number;
+  cursor: RuntimeCursor;
+  rows: readonly SessionResponse[];
+  previous?: TrashRead;
+}
+
 interface SessionState {
   sessions: SessionResponse[];
+  trashRead?: TrashRead;
   observedById: Record<string, RowCursor>;
   /** Last accepted full server row, separate from optimistic/pushed sidebar status. */
   stoppedById: Record<string, boolean | undefined>;
@@ -369,6 +377,29 @@ export function useSessions() {
     },
     [],
   );
+
+  const trashReadListeners = useRef(new Set<Parameters<SessionReadSubscribe>[0]>());
+  const onTrashRead = useCallback<SessionReadSubscribe>((listener) => {
+    trashReadListeners.current.add(listener);
+    return () => void trashReadListeners.current.delete(listener);
+  }, []);
+  const deliveredTrashRead = useRef(0);
+  useLayoutEffect(() => {
+    const latest = state.trashRead;
+    if (!latest || latest.started <= deliveredTrashRead.current) return;
+    const delivered = deliveredTrashRead.current;
+    deliveredTrashRead.current = latest.started;
+    const installedRows = new Set(state.sessions);
+    for (let read: TrashRead | undefined = latest; read && read.started > delivered; read = read.previous) {
+      const { cursor, rows, started } = read;
+      if (state.epoch !== cursor.epoch || abandonedEpochs.current.has(cursor.epoch)) continue;
+      // Only observations that still back a Trash row can attest its Pin value.
+      const installed = rows.filter((row) => installedRows.has(row) && state.observedById[row.id] === cursor);
+      if (installed.length) {
+        for (const listener of trashReadListeners.current) listener(installed, started);
+      }
+    }
+  }, [state.epoch, state.observedById, state.sessions, state.trashRead]);
 
   const sharedReadListeners = useRef(new Set<(read: SharedRead) => void>());
   /** Calls `listener` with each read's shared values, as installed; returns the unsubscribe. */
@@ -566,6 +597,7 @@ export function useSessions() {
             }
           }
           return reuseState(prev, {
+            ...prev,
             sessions: next,
             observedById,
             stoppedById,
@@ -618,6 +650,7 @@ export function useSessions() {
     if (trashInFlightRef.current) return trashInFlightRef.current;
     const run = (async () => {
       try {
+        const started = ++sessionReadSequence;
         const data = await fetchTrashedSessions(AbortSignal.timeout(POLL_DEADLINE_MS));
         if (!data) {
           setTrashError(true);
@@ -630,6 +663,8 @@ export function useSessions() {
         // never land. Its rows are fenced one by one below instead.
         if (!floor || floor.epoch !== cursor.epoch || abandonedEpochs.current.has(cursor.epoch)) return;
         const pushed = pushedRef.current;
+        const observe = trashReadListeners.current.size > 0;
+        const delivered = deliveredTrashRead.current;
         setState((prev) => {
           const live = prev.sessions.filter((s) => s.trashed_at == null);
           const present = new Set(live.map((s) => s.id));
@@ -659,6 +694,7 @@ export function useSessions() {
             const seen = seenRef.current.get(id);
             return !previous.has(id) && seen?.epoch === cursor.epoch && seen.revision > cursor.revision;
           };
+          let admitted: SessionResponse[] | undefined;
           const trashed = data.sessions
             .filter((s) => !present.has(s.id) && !stale(s.id))
             .map((s) => {
@@ -674,9 +710,26 @@ export function useSessions() {
               observedById[s.id] = cursor;
               stoppedById[s.id] = stoppedObservation(s, cursor, pushed.get(s.id));
               noteSeen(s.id, cursor);
-              return withPushedStatus(s, cursor, pushed.get(s.id));
+              const row = withPushedStatus(s, cursor, pushed.get(s.id));
+              if (observe) (admitted ??= []).push(row);
+              return row;
             });
-          return reuseState(prev, { ...prev, sessions: [...live, ...trashed, ...kept], observedById, stoppedById });
+          // Record admissions in the state transition, not by notifying inside a replayable updater.
+          const trashRead: TrashRead | undefined = admitted
+            ? {
+                started,
+                cursor,
+                rows: admitted,
+                previous: prev.trashRead && prev.trashRead.started > delivered ? prev.trashRead : undefined,
+              }
+            : prev.trashRead;
+          return reuseState(prev, {
+            ...prev,
+            sessions: [...live, ...trashed, ...kept],
+            observedById,
+            stoppedById,
+            trashRead,
+          });
         });
         // The list keeps pushes for rows it does not carry while the trash is wanted; this read now covers them.
         const covered = new Set(data.sessions.map((s) => s.id));
@@ -1109,6 +1162,7 @@ export function useSessions() {
     changeSidebarView,
     onSharedRead,
     onSessionRead,
+    onTrashRead,
     error,
     loaded,
     trashedCount,
