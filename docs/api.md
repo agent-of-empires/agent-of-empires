@@ -2267,6 +2267,11 @@ generation, even when `expected_generation` is omitted.
 
 Admitted stop work survives HTTP cancellation; its committed native fence survives daemon reconstruction. Automatic reconciliation does not resume a committed stop. A later explicit spawn, start, restart, backend/provider switch or accepted prompt proves original retirement before consuming only its observed stop generation and token; a newer stop wins. A `no_revive` prompt cannot clear the stop.
 
+A cancelled structured worker start on `POST /api/sessions/{id}/acp/spawn` or
+`POST /api/sessions/{id}/acp/restart` returns `409` with `AoE-Error-Code: spawn_cancelled`.
+If another restart is already in progress, the code is `restart_in_progress` instead.
+Use the status and header, not the diagnostic text, to distinguish these refusals.
+
 A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /api/sessions/{id}/acp/prompt` without `no_revive` or a queued prompt id) starts it. If a newer stop wins that start, the answer is `409` with header `aoe-error-code: resume_failed` and a `stop_fenced: ...` body. The prompt is not queued, so do not retry it automatically. Prompts from other origins stay queued behind the stop until an explicit start.
 
 A prompt whose worker does not come up, or is lost, answers `503` with header `aoe-error-code: worker_not_ready` and a body that starts with `worker_not_ready`. The prompt may already be recorded. A transcript row proves only that, not that the agent received it. A resend counts as a new prompt and can be recorded twice; keep the same `prompt_id` so the transcript shows one row. If the worker limit prevents the start, the body starts with `worker_capacity_full` and the header is missing.
