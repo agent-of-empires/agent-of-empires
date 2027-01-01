@@ -24,15 +24,26 @@ done
 exit 0
 "#;
 
-/// Claude writes a reply's metadata and thinking on earlier lines with the same id.
-fn is_saved_reply(record: &[u8], reply_id: &str) -> bool {
-    serde_json::from_slice::<serde_json::Value>(record).is_ok_and(|record| {
-        let message = &record["message"];
-        message["id"] == reply_id
-            && message["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "text"))
-    })
+/// Claude saves a reply block by block, each on its own line with the same id, and always
+/// has more to come after a thinking block.
+fn has_whole_reply(records: &[u8], reply_id: &str) -> bool {
+    let records: Result<Vec<serde_json::Value>, _> = records
+        .split(|byte| *byte == b'\n')
+        .filter(|record| !record.is_empty())
+        .map(serde_json::from_slice)
+        .collect();
+    let Ok(records) = records else {
+        return false;
+    };
+    let blocks: Vec<_> = records
+        .iter()
+        .map(|record| &record["message"])
+        .filter(|message| message["id"] == reply_id)
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter_map(|block| block["type"].as_str())
+        .collect();
+    blocks.contains(&"text") && !blocks.ends_with(&["thinking"])
 }
 
 /// Sandbox handles a connection task needs to route ACP fs/* and
@@ -121,11 +132,9 @@ impl SessionSandbox {
                 String::from_utf8_lossy(&output.stderr).trim()
             );
             anyhow::ensure!(
-                output
-                    .stdout
-                    .split(|byte| *byte == b'\n')
-                    .any(|record| is_saved_reply(record, reply_id)),
-                "latest reply not in a saved transcript"
+                has_whole_reply(&output.stdout, reply_id),
+                "latest reply not in a saved transcript: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
             );
             Ok(())
         };
