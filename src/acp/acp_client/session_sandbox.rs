@@ -478,6 +478,8 @@ mod tests {
         let whole = format!("{thinking}\n{latest}\n");
         let rest_cut_off = format!("{whole}{last_brace}");
         let rest_missing = format!("{whole}{thinking}");
+        let no_id_yet = format!("{whole}{{\"message\":{{");
+        let written_after = format!("{no_id_yet}\n{{\"type\":\"system\"}}\n");
         let quoted =
             r#"{"message":{"id":"msg_9","content":[{"type":"text","of":{"id":"msg_2"}}]}}"#;
         for (case, written, exec_fails, saved) in [
@@ -494,6 +496,18 @@ mod tests {
             ("cut off in the text", Some(("sid", in_text)), false, false),
             ("no last brace", Some(("sid", last_brace)), false, false),
             ("rest cut off", Some(("sid", &rest_cut_off)), false, false),
+            (
+                "rest cut before id",
+                Some(("sid", &no_id_yet)),
+                false,
+                false,
+            ),
+            (
+                "cut, then more",
+                Some(("sid", &written_after)),
+                false,
+                false,
+            ),
             ("rest missing", Some(("sid", &rest_missing)), false, false),
             ("another reply", Some(("sid", quoted)), false, false),
             ("saved", Some(("sid", &whole)), false, true),
