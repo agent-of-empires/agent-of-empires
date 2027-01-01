@@ -1405,6 +1405,41 @@ fn agent_profile_help_needs_api_74_and_is_bounded() {
 }
 
 #[test]
+fn agent_profile_auth_state_needs_api_76() {
+    let with = |auth: &str| {
+        PROFILE.replace(
+            "todos = true\n",
+            &format!(
+                "todos = true\nsign_in = {{ command = \"example login\", api_key_env = \"EXAMPLE_KEY\", auth_state = {auth} }}\n"
+            ),
+        )
+    };
+    let ok = with(
+        "{ credential_files = [\".example/auth.json\"], keychain_service = \"example.auth\" }",
+    );
+    let profile = parse(76, &ok).agent_integrations[0]
+        .profile
+        .clone()
+        .unwrap();
+    let state = profile.sign_in.unwrap().auth_state.unwrap();
+    assert_eq!(state.credential_files, [".example/auth.json"]);
+    assert_eq!(state.keychain_service.as_deref(), Some("example.auth"));
+    let errors = invalid(75, &ok);
+    let want = "sign_in.auth_state requires api_version >= 76";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    for (bad, want) in [
+        (
+            "{ credential_files = [\"/abs/path\"] }",
+            "auth_state.credential_files",
+        ),
+        ("{ keychain_service = \"\" }", "auth_state.keychain_service"),
+    ] {
+        let errors = invalid(76, &with(bad));
+        assert!(errors.iter().any(|e| e.contains(want)), "{bad}: {errors:?}");
+    }
+}
+
+#[test]
 fn agent_profile_startup_banner_needs_api_75_and_is_bounded() {
     let with = |banner: &str| {
         PROFILE.replace(

@@ -29,6 +29,7 @@ final class FakeRunner: CommandRunning, @unchecked Sendable {
     }
 
     private(set) var invocations: [Invocation] = []
+    private(set) var deadlines: [TimeInterval] = []
     var handler: (Invocation) throws -> CommandResult = { _ in
         CommandResult(stdout: "", stderr: "", exitCode: 0)
     }
@@ -54,6 +55,22 @@ final class FakeRunner: CommandRunning, @unchecked Sendable {
                 .write(to: URL(fileURLWithPath: arguments[index + 1]))
         }
         return result
+    }
+
+    func run(
+        executable: URL,
+        arguments: [String],
+        stdin: String?,
+        environment: [String: String]?,
+        deadline: TimeInterval
+    ) throws -> CommandResult {
+        deadlines.append(deadline)
+        return try run(
+            executable: executable,
+            arguments: arguments,
+            stdin: stdin,
+            environment: environment
+        )
     }
 }
 
@@ -473,6 +490,42 @@ final class StorageTests: XCTestCase {
             isExecutable: { _ in true },
             runner: runner
         ))
+    }
+
+    func testTailscaleProbePassesADeadlineAndTimeoutIsUnusable() {
+        let runner = FakeRunner()
+        runner.handler = { _ in
+            CommandResult(stdout: "{\"BackendState\":\"Running\"}", stderr: "", exitCode: 0)
+        }
+        XCTAssertTrue(Tailscale.isUsable(
+            pathEnvironment: "",
+            fileExists: { $0 == "/opt/homebrew/bin/tailscale" },
+            isExecutable: { _ in true },
+            runner: runner
+        ))
+        XCTAssertEqual(runner.deadlines, [Tailscale.probeDeadline])
+
+        runner.handler = { _ in throw CommandTimeoutError(seconds: Tailscale.probeDeadline) }
+        XCTAssertFalse(Tailscale.isUsable(
+            pathEnvironment: "",
+            fileExists: { $0 == "/opt/homebrew/bin/tailscale" },
+            isExecutable: { _ in true },
+            runner: runner
+        ))
+    }
+
+    func testSystemRunnerStopsACommandAtItsDeadline() {
+        let start = Date()
+        XCTAssertThrowsError(try SystemCommandRunner().run(
+            executable: URL(fileURLWithPath: "/bin/sleep"),
+            arguments: ["10"],
+            stdin: nil,
+            environment: nil,
+            deadline: 0.2
+        )) { error in
+            XCTAssertEqual(error as? CommandTimeoutError, CommandTimeoutError(seconds: 0.2))
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
     }
 
     func testTailscaleAndLoginItemDetection() {

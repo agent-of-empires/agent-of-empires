@@ -1,5 +1,6 @@
 //! `aoe pair` command implementation: one-time codes that add a device.
 
+use std::ffi::OsStr;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -59,6 +60,7 @@ pub struct IdArgs {
 
 #[tracing::instrument(target = "cli.pair", skip_all)]
 pub async fn run(command: PairCommand) -> Result<()> {
+    refuse_remote_daemon(std::env::var_os("AOE_DAEMON_URL").as_deref())?;
     let client = local_client()?;
     match command {
         PairCommand::Create(args) => create(&client, args).await,
@@ -66,6 +68,17 @@ pub async fn run(command: PairCommand) -> Result<()> {
         PairCommand::Allow(args) => allow(&client, args).await,
         PairCommand::Close(args) => close(&client, args).await,
     }
+}
+
+/// Pairing mints and approves device codes for the local Daemon only. An
+/// explicit remote selection (`--daemon-url` or `AOE_DAEMON_URL`) must fail
+/// before any request is sent to a different Daemon.
+fn refuse_remote_daemon(env_url: Option<&OsStr>) -> Result<()> {
+    anyhow::ensure!(
+        env_url.is_none_or(super::runtime_read::env_url_is_unset),
+        "Pairing works only with the local Daemon on this Mac. Remove --daemon-url and AOE_DAEMON_URL, then try again."
+    );
+    Ok(())
 }
 
 fn local_client() -> Result<HttpClient> {
@@ -300,6 +313,14 @@ mod tests {
         assert!(text.contains("aoe pair status abc"));
         assert!(text.contains("aoe pair allow abc"));
         assert!(text.contains("aoe pair close abc"));
+    }
+
+    #[test]
+    fn remote_daemon_selection_is_refused_before_pairing() {
+        let error = refuse_remote_daemon(Some(OsStr::new("https://remote.example"))).unwrap_err();
+        assert!(error.to_string().contains("local Daemon"), "{error}");
+        refuse_remote_daemon(Some(OsStr::new("  "))).unwrap();
+        refuse_remote_daemon(None).unwrap();
     }
 
     #[test]

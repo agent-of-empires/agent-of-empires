@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct CommandResult: Equatable, Sendable {
@@ -12,6 +13,19 @@ public struct CommandResult: Equatable, Sendable {
     }
 }
 
+/// The command did not finish before its deadline and was stopped.
+public struct CommandTimeoutError: Error, Equatable, Sendable, LocalizedError {
+    public let seconds: TimeInterval
+
+    public init(seconds: TimeInterval) {
+        self.seconds = seconds
+    }
+
+    public var errorDescription: String? {
+        "The command did not finish in time."
+    }
+}
+
 /// Runs the `aoe` executable. Tests pass a fake so no Daemon starts.
 public protocol CommandRunning: Sendable {
     func run(
@@ -20,6 +34,32 @@ public protocol CommandRunning: Sendable {
         stdin: String?,
         environment: [String: String]?
     ) throws -> CommandResult
+    /// Runs the command and stops it after `deadline` seconds.
+    func run(
+        executable: URL,
+        arguments: [String],
+        stdin: String?,
+        environment: [String: String]?,
+        deadline: TimeInterval
+    ) throws -> CommandResult
+}
+
+public extension CommandRunning {
+    /// Fakes that do not model a stall ignore the deadline.
+    func run(
+        executable: URL,
+        arguments: [String],
+        stdin: String?,
+        environment: [String: String]?,
+        deadline: TimeInterval
+    ) throws -> CommandResult {
+        try run(
+            executable: executable,
+            arguments: arguments,
+            stdin: stdin,
+            environment: environment
+        )
+    }
 }
 
 public struct SystemCommandRunner: CommandRunning {
@@ -30,6 +70,38 @@ public struct SystemCommandRunner: CommandRunning {
         arguments: [String],
         stdin: String?,
         environment: [String: String]?
+    ) throws -> CommandResult {
+        try execute(
+            executable: executable,
+            arguments: arguments,
+            stdin: stdin,
+            environment: environment,
+            deadline: nil
+        )
+    }
+
+    public func run(
+        executable: URL,
+        arguments: [String],
+        stdin: String?,
+        environment: [String: String]?,
+        deadline: TimeInterval
+    ) throws -> CommandResult {
+        try execute(
+            executable: executable,
+            arguments: arguments,
+            stdin: stdin,
+            environment: environment,
+            deadline: deadline
+        )
+    }
+
+    private func execute(
+        executable: URL,
+        arguments: [String],
+        stdin: String?,
+        environment: [String: String]?,
+        deadline: TimeInterval?
     ) throws -> CommandResult {
         let process = Process()
         process.executableURL = executable
@@ -70,11 +142,28 @@ public struct SystemCommandRunner: CommandRunning {
             errData = errRead.readDataToEndOfFile()
             drainGroup.leave()
         }
-
         if let stdin, let inPipe, let data = stdin.data(using: .utf8) {
             inPipe.fileHandleForWriting.write(data)
         }
         try? inPipe?.fileHandleForWriting.close()
+        if let deadline {
+            let limit = Date().addingTimeInterval(deadline)
+            while process.isRunning && Date() < limit {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if process.isRunning {
+                process.terminate()
+                let grace = Date().addingTimeInterval(0.5)
+                while process.isRunning && Date() < grace {
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
+                drainGroup.wait()
+                throw CommandTimeoutError(seconds: deadline)
+            }
+        }
         process.waitUntilExit()
         drainGroup.wait()
         return CommandResult(

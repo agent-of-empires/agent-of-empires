@@ -19,6 +19,8 @@ import {
 } from "react";
 
 import { type PromptSendOutcome, useAcpSession } from "../../hooks/useAcpSession";
+import type { SessionStopAttempt } from "../../hooks/useSessions";
+import type { RuntimeCursor } from "../../lib/api";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   attachmentWritesSettled,
@@ -57,6 +59,11 @@ interface Props {
   sessionId: string;
   /** Parks the queue drain while the reconciler resumes the worker. */
   acpWorkerState?: "absent" | "resuming" | "running" | "stopping";
+  sessionStopped?: boolean;
+  sessionGeneration?: number;
+  sessionCursor?: RuntimeCursor;
+  sessionRuntimeEpoch?: string | null;
+  sessionStopAttempt?: SessionStopAttempt;
   /** Snoozed sessions auto-wake on send; archived ones refuse it. */
   archivedAt?: string | null;
   snoozedUntil?: string | null;
@@ -201,13 +208,29 @@ function usePendingAttachments(sessionId: string) {
 export function AcpRuntime({
   sessionId,
   acpWorkerState = "running",
+  sessionStopped,
+  sessionGeneration,
+  sessionCursor,
+  sessionRuntimeEpoch,
+  sessionStopAttempt,
   archivedAt = null,
   snoozedUntil = null,
   queuedCount,
   showClearedTurns = false,
   children,
 }: Props) {
-  const acp = useAcpSession(sessionId, acpWorkerState, archivedAt, snoozedUntil, queuedCount);
+  const acp = useAcpSession(
+    sessionId,
+    acpWorkerState,
+    archivedAt,
+    snoozedUntil,
+    queuedCount,
+    sessionStopped,
+    sessionRuntimeEpoch,
+    sessionStopAttempt,
+    sessionGeneration,
+    sessionCursor,
+  );
   const agentProfile = useAgentProfile();
   const { pendingAttachments, setPendingAttachments, clearSentAttachments, pendingAttachmentsRef, hydratedRef } =
     usePendingAttachments(sessionId);

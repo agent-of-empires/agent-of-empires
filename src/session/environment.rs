@@ -513,7 +513,7 @@ pub(crate) fn drop_shadowed_host_entries(
 /// first, then ASCII alphanumerics or `_`. Shared by the host-env resolver and
 /// the `before_start` stdout parser so both reject the same malformed keys
 /// before they reach `Command::envs`.
-pub(crate) fn is_valid_env_key(key: &str) -> bool {
+pub fn is_valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
     match chars.next() {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
