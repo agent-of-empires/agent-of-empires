@@ -163,6 +163,7 @@ impl HomeView {
         };
         let refusal = refusal.as_str();
         if self.defer_runtime_dialogs
+            || !self.runtime_dialog_surface_available()
             || self.runtime_dialog_input_blocked()
             || !self.deferred_refusal_dialog.is_empty()
             || self.confirm_dialog.is_some()
@@ -294,8 +295,12 @@ impl HomeView {
     }
 
     pub(super) fn promote_deferred_refusal(&mut self) -> bool {
-        // Do not cover another visible modal: its mouse or keyboard handler may own input.
-        if self.runtime_dialog_input_blocked() || self.has_non_live_send_overlay() {
+        // A takeover hides Home. Do not install an unseen modal, or cover another
+        // visible modal whose mouse or keyboard handler may own input.
+        if !self.runtime_dialog_surface_available()
+            || self.runtime_dialog_input_blocked()
+            || self.has_non_live_send_overlay()
+        {
             return false;
         }
         if !self.deferred_refusal_dialog.is_empty() {

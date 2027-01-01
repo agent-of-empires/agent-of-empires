@@ -949,10 +949,18 @@ fn a_refused_send_keeps_its_text() {
                     assert!(env.view.take_native_attachment().is_none(), "{case}");
                 }
                 Refused::DisconnectedWhilePreparing => {
+                    use crate::tui::session_feed::SidebarSource;
                     env.view.set_sidebar_source(
-                        crate::tui::session_feed::SidebarSource::Disconnected,
+                        SidebarSource::Disconnected,
                         Some("connect ECONNREFUSED"),
                     );
+                    assert!(env.view.info_dialog.is_none(), "{case}: Home is hidden");
+                    assert!(!env.view.deferred_refusal_dialog.is_empty());
+                    env.view.set_sidebar_source(SidebarSource::Connecting, None);
+                    let snapshot =
+                        super::session_feed_tests::daemon_snapshot(&env.view, &id, "Idle");
+                    env.view.session_feed.publish_for_test(snapshot);
+                    env.view.apply_session_feed();
                 }
                 Refused::TrashedWhilePreparing => {
                     env.view.mutate_instance(&id, trashed);
@@ -1351,6 +1359,71 @@ fn assert_reopens_with_hello(
     assert!(
         matches!(&resent, Some(Action::SendMessage(session, message)) if session == id && message == "hello"),
         "{case}: {resent:?}"
+    );
+}
+
+#[test]
+#[serial]
+fn native_send_refusal_waits_for_home_after_offline_reconnect() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    use crate::tui::session_feed::{SessionFeedResult, SidebarSource};
+
+    let (mut env, _native, ids) = a_pending_send(1, "hello");
+    let id = &ids[0];
+    assert_eq!(env.view.sidebar_source, SidebarSource::Daemon);
+    assert!(env.view.pending_native_attachment.is_some());
+    let draft_key = (id.clone(), LiveSendTarget::Agent);
+    let reason = "was not sent: aoe cannot type into the agent right now.";
+
+    // A refresh, not a key dispatch, loses the Daemon while native preparation
+    // is still in flight. Home cannot draw the refusal under the takeover.
+    env.view
+        .session_feed
+        .publish_for_test(SessionFeedResult::Unavailable("fixture offline".into()));
+    env.view.apply_session_feed();
+    assert_eq!(env.view.sidebar_source, SidebarSource::Disconnected);
+    assert!(env.view.pending_native_attachment.is_none());
+    assert!(env.view.info_dialog.is_none());
+    assert!(env
+        .view
+        .deferred_refusal_dialog
+        .iter()
+        .any(|(owner, target, text)| owner == id
+            && target == &LiveSendTarget::Agent
+            && text.contains(reason)));
+    assert_eq!(
+        env.view.send_drafts.get(&draft_key).map(String::as_str),
+        Some("hello")
+    );
+    assert!(!render_home_to_string(&mut env.view, 120, 40).contains("Send Failed"));
+
+    // The reconnect gate used by r. Keep the fixture command transport alive
+    // rather than spawning a daemon; the healthy snapshot arrives with Enter.
+    env.view.set_sidebar_source(SidebarSource::Connecting, None);
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, id, "Idle");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed_before_input();
+    assert_eq!(env.view.sidebar_source, SidebarSource::Daemon);
+    assert!(env.view.info_dialog.is_none(), "no unseen input target");
+    let action = env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(!matches!(action, Some(Action::SendMessage(..))));
+    assert!(env.view.info_dialog.is_none(), "wait for the draw pass");
+    assert!(env.view.send_message_dialog.is_none());
+    assert_eq!(
+        env.view.send_drafts.get(&draft_key).map(String::as_str),
+        Some("hello")
+    );
+
+    env.view.apply_session_feed();
+    let screen = render_home_to_string(&mut env.view, 120, 40);
+    assert!(screen.contains("Send Failed"), "{screen}");
+    assert!(screen.contains("was not sent"), "{screen}");
+    assert_reopens_with_hello(
+        &mut env,
+        id,
+        "offline reconnect",
+        crate::tui::home::send::NATIVE_UNAVAILABLE,
+        false,
     );
 }
 
