@@ -319,12 +319,10 @@ fn install_with_reserved(
         println!("Not started (--no-start). Run `aoe service install` again or start it with your service manager.");
         return Ok(());
     }
-    if let Err(error) = backend.load(&name, &unit_path, args.adopt) {
-        // Keep the definition and supervision for a retry or uninstall: the
-        // manager may already start the service at login, and a concurrent
-        // retry may now own the same identity.
-        return Err(error);
-    }
+    // Keep the definition and supervision for a retry or uninstall: the
+    // manager may already start the service at login, and a concurrent retry
+    // may now own the same identity.
+    backend.load(&name, &unit_path, args.adopt)?;
     println!("Started the aoe daemon as a login service. Check it with `aoe service status`.");
     Ok(())
 }
