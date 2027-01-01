@@ -1024,37 +1024,6 @@ impl<S: BroadcastSink> Supervisor<S> {
             && self.is_current_launch(session_id, epoch).await
     }
 
-    /// [`Self::worker_agent_key`] for each of `session_ids` that has one, under one workers lock,
-    /// reading registry records off the runtime.
-    pub async fn worker_agent_keys(
-        &self,
-        session_ids: Vec<String>,
-    ) -> std::collections::HashMap<String, String> {
-        let mut keys = std::collections::HashMap::new();
-        let mut unresolved = Vec::new();
-        {
-            let workers = self.workers.lock().await;
-            for id in session_ids {
-                match workers.get(&id).map(|handle| &handle.kind) {
-                    Some(WorkerKind::Runner { spawn_config }) => {
-                        keys.insert(id, spawn_config.agent_key.clone());
-                    }
-                    _ => unresolved.push(id),
-                }
-            }
-        }
-        let recorded = tokio::task::spawn_blocking(move || {
-            unresolved
-                .into_iter()
-                .filter_map(|id| live_record_agent(&id).map(|record| (id, record.agent_key)))
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_default();
-        keys.extend(recorded);
-        keys
-    }
-
     pub(super) fn cancel_orphaned_requests(&self, session_id: &str) {
         cancel_orphaned_requests_on(&*self.sink, &self.next_seqs, session_id);
     }

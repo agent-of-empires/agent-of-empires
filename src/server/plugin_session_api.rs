@@ -257,10 +257,13 @@ async fn capabilities_get(profile: &str) -> Result<Value, DispatchError> {
         }
     }
     ids.sort();
+    let names: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let names = registry.distinct_display_names(&names, session);
 
     let agents = ids
         .into_iter()
-        .map(|id| {
+        .zip(names)
+        .map(|(id, display_name)| {
             let entry = catalog.agents.get(&id);
             let (catalog_status, catalog_updated_at) = match entry {
                 Some(e) => (CatalogStatus::Discovered, Some(e.updated_at.clone())),
@@ -313,9 +316,7 @@ async fn capabilities_get(profile: &str) -> Result<Value, DispatchError> {
                 .unwrap_or_default();
             thinking.sort_by(|a, b| a.id.cmp(&b.id));
             AcpAgentCapability {
-                // The registry has no display metadata; the id doubles as
-                // the display name until it grows one.
-                display_name: id.clone(),
+                display_name,
                 id,
                 catalog_status,
                 catalog_updated_at,
@@ -2240,6 +2241,52 @@ mod tests {
             .await
             .expect_err("session.prompt must not grant sessions.create");
         assert_eq!(err.code, codes::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_plugin_acp_agent_is_listed_by_its_declared_name() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let proxy = crate::plugin::plugins_dir().unwrap().join("acme.zeta/bin");
+        std::fs::create_dir_all(&proxy).unwrap();
+        crate::session::test_support::write_stub_adapter(&proxy, "proxy");
+        crate::session::test_support::install_agent_plugin(
+            "acme.zeta",
+            r#"id = "acme.zeta"
+name = "Zeta"
+version = "1.0.0"
+api_version = 37
+capabilities = ["acp.agent.provide"]
+[[agent_integrations]]
+tool = "zeta"
+command = "zeta"
+[agent_integrations.acp]
+id = "zeta-acp"
+display_name = "Zeta Agent"
+failure_policy = "refuse"
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 2
+primitive_schema_version = 4
+"#,
+        );
+        let (_deps, state, _dir) = test_deps(Vec::new());
+
+        let listed = capabilities_get("test").await.unwrap();
+        let listed: AcpCapabilitiesResponse = serde_json::from_value(listed).unwrap();
+        let zeta = listed.agents.iter().find(|a| a.id == "zeta-acp").unwrap();
+        assert_eq!(zeta.display_name, "Zeta Agent");
+
+        let agents = crate::server::api::list_agents(
+            axum::extract::State(state),
+            axum::extract::Query(Default::default()),
+        )
+        .await;
+        let Ok(axum::Json(agents)) = agents else {
+            panic!("the agents list must resolve");
+        };
+        assert!(agents.iter().any(|a| a.name == "zeta" && a.acp_capable));
     }
 
     #[tokio::test]

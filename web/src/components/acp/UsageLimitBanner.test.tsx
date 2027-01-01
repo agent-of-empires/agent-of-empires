@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 
 import type { AgentInfo } from "../../lib/types";
 import { setAgentNames } from "../../lib/agentDisplayName";
+import { SessionAgentNameContext } from "../../lib/sessionAgentName";
 import { clearPendingSwitchAccount, requestSwitchAccount } from "../../lib/switchAccountTrigger";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
 import { CLAUDE_PROFILE, CODEX_PROFILE } from "../../lib/__tests__/agentProfileFixtures";
@@ -20,7 +21,14 @@ vi.mock("../../lib/api", () => ({
 }));
 vi.mock("../../lib/toastBus", () => ({ reportError: vi.fn() }));
 
-import { fetchAccountTargets, fetchAgents, switchSessionAccount } from "../../lib/api";
+import {
+  fetchAccountTargets,
+  fetchAgents,
+  fetchAcpAgents,
+  fetchContextPrimer,
+  switchAcpAgent,
+  switchSessionAccount,
+} from "../../lib/api";
 import { reportError } from "../../lib/toastBus";
 
 const NOW = new Date("2026-10-22T10:00:00Z");
@@ -40,6 +48,17 @@ afterEach(() => {
 beforeEach(() => {
   setAgentNames([agent("claude"), agent("codex")]);
   vi.mocked(fetchAgents).mockResolvedValue([agent("claude"), agent("codex")]);
+  vi.mocked(fetchAcpAgents).mockResolvedValue([
+    {
+      name: "claude",
+      current: true,
+      switch_ready: true,
+      display_name: "Claude Code",
+      description: "",
+      command: "claude",
+    },
+    { name: "codex", current: false, switch_ready: true, display_name: "Codex", description: "", command: "codex" },
+  ]);
   vi.mocked(fetchAccountTargets).mockResolvedValue([]);
 });
 
@@ -168,6 +187,26 @@ const agent = (name: string, overrides: Partial<AgentInfo> = {}): AgentInfo => (
   ...overrides,
 });
 
+it("names the Session's agent as the session row does, over the /api/agents name", () => {
+  render(
+    <MemoryRouter>
+      <SessionAgentNameContext.Provider value={{ agent: "claude", name: "My Claude" }}>
+        <UsageLimitBanner
+          agent="claude"
+          rateLimit={{ status: "limited", resets_at: null, kind: "usage" }}
+          autoResume
+          retriesExhausted={false}
+          resumeState="idle"
+          resumeError={null}
+          onResume={vi.fn()}
+          settingsHref={null}
+        />
+      </SessionAgentNameContext.Provider>
+    </MemoryRouter>,
+  );
+  expect(screen.getByTestId("usage-limit-banner").textContent).toContain("My Claude usage limit reached");
+});
+
 describe("UsageLimitSection", () => {
   const LIMITED = { status: "limited", resets_at: null, kind: "usage" };
   function mountSection(onPrefill = vi.fn(), failoverTo?: string) {
@@ -194,6 +233,71 @@ describe("UsageLimitSection", () => {
     const failover = (target: string | null) => view.rerender(section("claude", LIMITED, target));
     return { onPrefill, switched, limit, failover };
   }
+
+  it.each([
+    ["custom B without a row", "my-b", [], "Claude Code"],
+    ["sole same-ID replacement", "claude", [], "Replacement Claude"],
+    [
+      "canonical alias with renamed B",
+      "zeta",
+      [
+        {
+          name: "zeta-acp",
+          aliases: ["zeta"],
+          current: true,
+          display_name: "Renamed B",
+          description: "",
+          command: "z",
+        },
+      ],
+      "Claude Code",
+    ],
+  ])("offers stored A as the only alternate while %s runs", async (_case, worker, rows, targetName) => {
+    vi.mocked(fetchAgents).mockResolvedValue([agent("claude")]);
+    vi.mocked(fetchAcpAgents).mockResolvedValue([
+      { name: "claude", current: false, switch_ready: true, display_name: targetName, description: "", command: "a" },
+      ...rows,
+    ]);
+    vi.mocked(switchAcpAgent).mockResolvedValue({
+      session_id: "s-1",
+      agent: "claude",
+      before_seq: 1,
+      switch_seq: 2,
+      status: "switched",
+    });
+    vi.mocked(fetchContextPrimer).mockResolvedValue(null);
+    const onPrefill = vi.fn();
+    render(
+      <MemoryRouter>
+        <SessionAgentNameContext.Provider
+          value={{ agent: "claude", worker: worker === "claude" ? undefined : worker, name: "Launched B" }}
+        >
+          <UsageLimitSection
+            sessionId="s-1"
+            currentTool="claude"
+            authStatus={null}
+            agent="claude"
+            rateLimit={LIMITED}
+            autoResume
+            retriesExhausted={false}
+            settingsHref={null}
+            onPrefill={onPrefill}
+          />
+        </SessionAgentNameContext.Provider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("usage-limit-banner").textContent).toContain("Launched B usage limit reached");
+    fireEvent.click(await screen.findByRole("button", { name: "Switch Agent" }));
+    const confirm = await screen.findByRole("button", { name: `Continue in ${targetName}` });
+    expect(screen.getByText(/Launched B reached its usage limit/)).toBeTruthy();
+    expect((screen.getByDisplayValue("claude") as HTMLInputElement).disabled).toBe(false);
+    if (rows.length) expect((screen.getByDisplayValue("zeta-acp") as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(onPrefill).toHaveBeenCalledOnce());
+    expect(onPrefill.mock.calls[0]?.[0]).toContain(
+      `[CONTEXT HANDOFF: ${worker} was rate-limited; continuing with claude.]`,
+    );
+  });
 
   it("offers Try again for a later limit after an earlier retry succeeded", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, text: async () => "" }));

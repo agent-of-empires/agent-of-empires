@@ -243,6 +243,9 @@ pub(super) fn session_response_from_instance_with_plan(
                 .unwrap_or(inst.tool.as_str());
             (!resolved.is_empty()).then(|| resolved.to_string())
         },
+        // Needs the session config, so the list overlay sets it.
+        acp_agent_display_name: None,
+        acp_worker_agent: None,
         acp_provider: inst.agent_provider.clone(),
         // Same rules as the create guard, so the web "Fork" action and server
         // acceptance cannot drift. list_sessions overlays custom agents.

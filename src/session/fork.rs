@@ -863,7 +863,10 @@ mod tests {
     #[test]
     fn a_sandboxed_fork_needs_the_bundled_adapter_or_the_users_wrapper() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("proxy"), "").unwrap();
+        let proxy = dir.path().join("proxy");
+        std::fs::write(&proxy, "").unwrap();
+        std::fs::set_permissions(&proxy, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
         let registry = |tool: &str, extra: &str| {
             let namespace = if tool == "claude" { "aoe" } else { "acme" };
             let manifest = format!(

@@ -45,7 +45,8 @@ pub async fn rename_session(
             "An epoch is required for CLI rename.",
         );
     }
-    match edit_session(&state, &id, SessionEdit::Rename(body)).await {
+    // Boxed: held inline, this future overflows a 2 MiB thread in a debug build.
+    match Box::pin(edit_session(&state, &id, SessionEdit::Rename(body))).await {
         Ok(result) => {
             let response = crate::server::runtime::session_mutation_response(
                 &state,

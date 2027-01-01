@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { fetchAcpAgents, fetchContextPrimer, switchAcpAgent, type AcpAgentInfo } from "../../lib/api";
-import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { currentEntryFor, entryFor } from "../../lib/acpAgentTargets";
+import { useOwnAgentName, useRunningAgent, useSessionAgentNames } from "../../lib/sessionAgentName";
 import { reportError } from "../../lib/toastBus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
 import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
@@ -51,7 +52,9 @@ export function SwitchAgentModal({
 }: Props) {
   const [agents, setAgents] = useState<AcpAgentInfo[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
-  const agentName = useAgentDisplayNames();
+  const agentName = useSessionAgentNames();
+  const ownName = useOwnAgentName();
+  const runningAgent = useRunningAgent();
   const [loading, setLoading] = useState(false);
   const handoff = useSyncExternalStore(
     subscribeHandoffs,
@@ -80,13 +83,22 @@ export function SwitchAgentModal({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    fetchAcpAgents()
+    fetchAcpAgents(sessionId)
       .then((list) => {
         if (cancelled) return;
         // The current agent stays listed but disabled; picks come from the others.
-        const offered = eligible ? list.filter((a) => a.name === currentAgent || eligible.includes(a.name)) : list;
+        const current = currentEntryFor(list, currentAgent);
+        const offered =
+          rateLimited || eligible
+            ? list.filter(
+                (a) =>
+                  a === current ||
+                  ((!rateLimited || a.switch_ready === true) &&
+                    (!eligible || eligible.some((id) => entryFor(list, id) === a))),
+              )
+            : list;
         setAgents(offered);
-        setSelected(offered.find((a) => a.name !== currentAgent)?.name ?? null);
+        setSelected(offered.find((a) => a !== current)?.name ?? null);
       })
       .catch((e) => {
         if (cancelled) return;
@@ -99,7 +111,7 @@ export function SwitchAgentModal({
     return () => {
       cancelled = true;
     };
-  }, [open, currentAgent, rateLimited, depKey, eligible]);
+  }, [open, sessionId, currentAgent, rateLimited, depKey, eligible]);
 
   // No dismissal mid-switch, so a half-done handoff can finish.
   useLayoutEffect(() => {
@@ -123,10 +135,28 @@ export function SwitchAgentModal({
 
   if (!open) return null;
 
+  const currentEntry = currentEntryFor(agents, currentAgent);
+  const running = runningAgent(currentAgent);
+  const nameOf = (id: string) => ownName(id) ?? entryFor(agents, id)?.display_name ?? agentName(id);
+  // Aliases share a name, so their ids tell the choices apart. A declared name can spell a
+  // suffixed label, so repeat until none is shared; each label takes its id once.
+  const plain = new Map(agents.map((a) => [a.name, a.display_name ?? agentName(a.name)]));
+  const labels = new Map(plain);
+  for (let changed = true; changed;) {
+    changed = false;
+    const all = [...labels.values()];
+    for (const [id, label] of labels) {
+      if (label === plain.get(id) && all.indexOf(label) !== all.lastIndexOf(label)) {
+        labels.set(id, `${label} (${id})`);
+        changed = true;
+      }
+    }
+  }
+
   const handleConfirm = async () => {
     if (!selected || inFlightHandoffs.has(sessionId)) return;
     const sessionName = sessionTitle || sessionId;
-    const targetName = agentName(selected);
+    const targetName = labels.get(selected) ?? nameOf(selected);
     inFlightHandoffs.set(sessionId, "switching");
     publishHandoffs();
     setError(null);
@@ -149,7 +179,7 @@ export function SwitchAgentModal({
       const recap = primer?.primer?.trim() ?? "";
       const unprocessed = primer?.unprocessed_prompt?.trim() ?? "";
       const prefill = buildHandoffPrefill({
-        from: currentAgent ?? "previous agent",
+        from: running ?? "previous agent",
         to: selected,
         recap,
         unprocessed,
@@ -169,9 +199,9 @@ export function SwitchAgentModal({
     }
   };
 
-  const currentName = agentName(currentAgent);
+  const currentName = agentName(running);
   const title = rateLimited ? "Continue in another Agent" : "Switch agent?";
-  const hasAlternatives = agents.some((a) => a.name !== currentAgent);
+  const hasAlternatives = agents.some((a) => a !== currentEntry);
 
   return (
     <Dialog
@@ -193,7 +223,7 @@ export function SwitchAgentModal({
               ? "Loading recap..."
               : switching
                 ? "Switching..."
-                : `${rateLimited ? "Continue in" : "Switch to"} ${selected ? agentName(selected) : ""}`}
+                : `${rateLimited ? "Continue in" : "Switch to"} ${selected ? labels.get(selected) : ""}`}
           </ConfirmButton>
         </>
       }
@@ -206,8 +236,9 @@ export function SwitchAgentModal({
           </>
         ) : (
           <>
-            Hand this session off from {currentAgent ?? "the current agent"} to a different installed Agent, keeping the
-            transcript. We will pre-fill the composer with a recap of the recent turns for you to review before sending.
+            Hand this session off from {running ? currentName : "the current agent"} to a different installed Agent,
+            keeping the transcript. We will pre-fill the composer with a recap of the recent turns for you to review
+            before sending.
           </>
         )}
       </p>
@@ -222,7 +253,7 @@ export function SwitchAgentModal({
         <>
           <ul className="mt-4 max-h-64 space-y-1.5 overflow-y-auto">
             {agents.map((a) => {
-              const isCurrent = a.name === currentAgent;
+              const isCurrent = a === currentEntry;
               return (
                 <li key={a.name}>
                   <label
@@ -243,7 +274,7 @@ export function SwitchAgentModal({
                     />
                     <span className="flex-1">
                       <span className="block text-[15px] md:text-sm">
-                        {agentName(a.name)}
+                        {labels.get(a.name)}
                         {isCurrent && (
                           <span className="ml-2 text-xs md:text-meta text-text-muted">
                             {rateLimited ? "current · limit reached" : "(current)"}
@@ -258,7 +289,7 @@ export function SwitchAgentModal({
                           </span>
                         )}
                       </span>
-                      {a.description !== agentName(a.name) && (
+                      {a.description !== nameOf(a.name) && (
                         <span className="block text-meta text-text-secondary">{a.description}</span>
                       )}
                     </span>

@@ -1,7 +1,8 @@
-// A Session paused by the Agent's usage limit: switching its account from the banner.
+// Recovery actions for a Session paused by the Agent's usage limit.
 
-import type { Locator } from "@playwright/test";
-import { test, expect } from "./helpers/mockedTest";
+import type { Locator, Page } from "@playwright/test";
+import type { AcpAgentInfo } from "../src/lib/api";
+import { test, expect, waitForResponseBody } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
 
 const agent = (name: string) => ({
@@ -28,6 +29,15 @@ test("a limited Session switches account in the background and reports a refusal
     },
   });
   await page.route("**/api/agents", (r) => r.fulfill({ json: [agent("claude")] }));
+  await page.route(
+    (url) => url.pathname === "/api/acp/agents" && url.searchParams.get("session_id") === mock.sessionId,
+    (r) =>
+      r.request().method() === "GET"
+        ? r.fulfill({
+            json: [{ name: "claude", display_name: "Claude Code", current: true, description: "", command: "claude" }],
+          })
+        : r.fallback(),
+  );
   await page.route("**/api/sessions/*/account-targets", (r) => r.fulfill({ json: { targets: ["claude-b"] } }));
   const restarts: unknown[] = [];
   let release!: () => void;
@@ -66,10 +76,93 @@ test("a limited Session switches account in the background and reports a refusal
   expect(restarts).toEqual([{ tool: "claude-b", require_account_carry: true }]);
 });
 
+async function openLimitedSessionWithTargets(page: Page, title: string, targets: AcpAgentInfo[], status = () => 200) {
+  const mock = await mockAcpSession(page, {
+    agent: "claude",
+    title,
+    rateLimitAutoResume: false,
+    reducedState: { rate_limit: { status: "limited", resets_at: null, kind: "usage" } },
+  });
+  await page.route("**/api/agents", (r) => r.fulfill({ json: [agent("claude"), agent("codex")] }));
+  await page.route(
+    (url) => url.pathname === "/api/acp/agents" && url.searchParams.get("session_id") === mock.sessionId,
+    (r) => (r.request().method() === "GET" ? r.fulfill({ status: status(), json: targets }) : r.fallback()),
+  );
+  await openStructuredSession(page, mock);
+  const banner = page.getByTestId("usage-limit-banner");
+  await expect(banner).toBeVisible();
+  return banner.getByRole("button", { name: "Switch Agent", exact: true });
+}
+
+test("the usage-limit banner hides Switch Agent when only the current Agent is ready", async ({ page }) => {
+  const switchAgent = await openLimitedSessionWithTargets(page, "story-switch-no-ready-alternative", [
+    {
+      name: "claude",
+      display_name: "Claude Code",
+      current: true,
+      switch_ready: true,
+      description: "",
+      command: "claude",
+    },
+    { name: "codex", display_name: "Codex", current: false, switch_ready: false, description: "", command: "codex" },
+  ]);
+  // Wait through the target response's browser-side body consumption before asserting absence.
+  await waitForResponseBody(page, "/api/acp/agents");
+  await expect(switchAgent).toHaveCount(0);
+});
+
+test("the usage-limit banner distinguishes a failed target list from an empty list after reload", async ({ page }) => {
+  let status = 500;
+  const switchAgent = await openLimitedSessionWithTargets(page, "story-switch-list-failure", [], () => status);
+  const banner = page.getByTestId("usage-limit-banner");
+  const recovery = banner.getByText(
+    "Couldn't list the other Agents, so Switch Agent isn't offered. Reload to try again.",
+  );
+  await expect(recovery).toBeVisible();
+  await expect(switchAgent).toHaveCount(0);
+  await expect(banner.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
+
+  status = 200;
+  await page.reload();
+  await expect(banner).toBeVisible();
+  await waitForResponseBody(page, "/api/acp/agents");
+  await expect(recovery).toHaveCount(0);
+  await expect(switchAgent).toHaveCount(0);
+});
+
+test("the usage-limit banner offers a sole ready same-ID Agent replacement", async ({ page }) => {
+  const switchAgent = await openLimitedSessionWithTargets(page, "story-switch-same-id-replacement", [
+    {
+      name: "claude",
+      display_name: "Replacement Claude",
+      current: false,
+      switch_ready: true,
+      description: "",
+      command: "claude-replacement",
+    },
+  ]);
+  await switchAgent.click();
+  const dialog = page.getByTestId("switch-agent-modal");
+  const replacement = dialog.getByRole("radio", { name: "Replacement Claude", exact: true });
+  await expect(replacement).toBeVisible();
+  await expect(replacement).toBeEnabled();
+  await expect(replacement).toBeChecked();
+  await expect(dialog.getByRole("button", { name: "Continue in Replacement Claude" })).toBeEnabled();
+});
+
 test("a wide window keeps 12px between a notice and the message box, and none for a dialog", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   const mock = await mockAcpSession(page, { agent: "claude", title: "story-notice-gap" });
   await page.route("**/api/agents", (r) => r.fulfill({ json: [agent("claude")] }));
+  await page.route(
+    (url) => url.pathname === "/api/acp/agents" && url.searchParams.get("session_id") === mock.sessionId,
+    (r) =>
+      r.request().method() === "GET"
+        ? r.fulfill({
+            json: [{ name: "claude", display_name: "Claude Code", current: true, description: "", command: "claude" }],
+          })
+        : r.fallback(),
+  );
   await page.route("**/api/sessions/*/account-targets", (r) => r.fulfill({ json: { targets: ["claude-b"] } }));
   await openStructuredSession(page, mock);
   await waitForComposerConnected(page);

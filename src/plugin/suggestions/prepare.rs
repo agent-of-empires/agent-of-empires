@@ -213,7 +213,9 @@ pub fn attach_presets(
             .find(|(p, c, _)| p == provider_id && c == criterion)
             .map(|(_, _, preset)| preset)
     };
-    let base = default_preset(&resolve_config_or_warn(profile));
+    let config = resolve_config_or_warn(profile);
+    let base = default_preset(&config);
+    let acp_registry = std::cell::OnceCell::new();
     for provider in snapshot["providers"].as_array_mut().into_iter().flatten() {
         let provider_id = provider["id"].as_str().unwrap_or_default().to_string();
         for source in provider["sources"].as_array_mut().into_iter().flatten() {
@@ -225,7 +227,7 @@ pub fn attach_presets(
             source["preset"] = json!(own.unwrap_or(&base));
         }
     }
-    let mut by_project: HashMap<String, Preset> = HashMap::new();
+    let mut by_project = HashMap::new();
     let required = crate::session::config::sandbox_required();
     for item in snapshot["items"].as_array_mut().into_iter().flatten() {
         let project = item["resolved_project"].clone();
@@ -233,19 +235,28 @@ pub fn attach_presets(
             item["provider_id"].as_str().unwrap_or_default(),
             item["criterion"].as_str().unwrap_or_default(),
         );
-        let effective = match (own, project["path"].as_str()) {
-            (Some(own), _) => own.clone(),
-            (None, Some(path)) => by_project
-                .entry(path.to_string())
-                .or_insert_with(|| {
-                    let project = registered.iter().find(|p| p.path == path);
-                    default_preset(&project_config(profile, project))
-                })
-                .clone(),
-            (None, None) => base.clone(),
+        // The config of the session Start creates: its project's, else the profile's.
+        let item_config = match project["path"].as_str() {
+            Some(path) => &*by_project.entry(path.to_string()).or_insert_with(|| {
+                let project = registered.iter().find(|p| p.path == path);
+                project_config(profile, project)
+            }),
+            None => &config,
         };
+        let effective = own.cloned().unwrap_or_else(|| default_preset(item_config));
         let mut start = json!({
             "agent": effective.agent,
+            "agent_display_name": match effective.view {
+                // As the row of the session it starts is named.
+                PresetView::Structured => acp_registry
+                    .get_or_init(crate::acp::AgentRegistry::with_defaults)
+                    .display_name(&effective.agent, &item_config.session)
+                    .to_string(),
+                PresetView::Terminal => {
+                    crate::acp::agent_registry::tool_label(&item_config.session, &effective.agent)
+                        .unwrap_or_else(|| effective.agent.clone())
+                }
+            },
             "view": effective.view,
             "worktree": effective.worktree,
             "sandbox": effective.sandbox || required,
@@ -464,6 +475,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn the_list_start_and_the_wizard_agree_on_the_project_agent() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = crate::session::test_support::isolate_app_dir();
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
@@ -489,6 +501,7 @@ mod tests {
 
         let start = &snapshot["items"][0]["start"];
         assert_eq!(start["agent"], json!("codex"));
+        assert_eq!(start["agent_display_name"], json!("Codex"));
         assert_eq!(
             prepare("default", &published, None, None).unwrap()["tool"],
             start["agent"]
@@ -497,6 +510,28 @@ mod tests {
             start["view"], "structured",
             "the project's ACP-capable agent picks the view"
         );
+
+        // A plugin's ACP name is the structured one only.
+        crate::session::test_support::install_zeta_acp_plugin("");
+        let field = |name: &str| snapshot["items"][0][name].as_str().unwrap().to_string();
+        let (provider, criterion) = (field("provider_id"), field("criterion"));
+        for (view, shown) in [
+            (PresetView::Structured, "Zeta"),
+            (PresetView::Terminal, "zeta"),
+        ] {
+            let preset = Preset {
+                agent: "zeta".into(),
+                view,
+                worktree: false,
+                sandbox: false,
+                yolo: false,
+                prompt: None,
+            };
+            let stored = [(provider.clone(), criterion.clone(), preset)];
+            attach_presets("default", &stored, &registered, &mut snapshot);
+            let start = &snapshot["items"][0]["start"];
+            assert_eq!(start["agent_display_name"], json!(shown), "{view:?}");
+        }
     }
 
     #[test]

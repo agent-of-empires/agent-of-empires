@@ -5481,7 +5481,7 @@ primitive_schema_version = 3
 "#;
         let dir = super::super::plugins_dir().unwrap().join(ID);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(dir.join("bin/proxy"), "").unwrap();
+        crate::session::test_support::write_stub_adapter(&dir.join("bin"), "proxy");
         std::fs::write(dir.join("aoe-plugin.toml"), source).unwrap();
         persist_install(
             "local",

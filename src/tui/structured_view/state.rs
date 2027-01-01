@@ -95,6 +95,14 @@ pub struct StructuredViewState {
     /// Workspace file list for the `@`-mention picker, fetched once per
     /// session on the first `@` and cached for its lifetime.
     pub file_index: FileIndex,
+    /// The daemon's display names by agent id.
+    pub agent_names: HashMap<String, String>,
+    pub(super) running_presentation: Option<crate::acp::agent_profiles::Presentation>,
+    /// Where later reads of the session row are sent; `None` reads none.
+    pub(super) session_info_tx: Option<tokio::sync::mpsc::Sender<super::ViewSideInfo>>,
+    /// Sequence of the last such read requested, and of the last one applied (0: none).
+    pub(super) session_info_requested: u64,
+    pub(super) session_info_applied: u64,
     /// Session roots used to shorten tool-call paths in the transcript.
     /// Fetched best-effort from the daemon; `None` keeps raw paths.
     pub path_roots: Option<SessionPathRoots>,
@@ -418,6 +426,21 @@ pub enum ToastKind {
 }
 
 impl StructuredViewState {
+    /// The captured launch name, else the reducer's backend name.
+    pub fn agent_display_name(&self) -> Option<&str> {
+        if let Some(presentation) = &self.running_presentation {
+            return Some(&presentation.display_name);
+        }
+        let id = self.transcript.agent_name.as_deref()?;
+        Some(
+            self.agent_names
+                .get(id)
+                .map(String::as_str)
+                .or_else(|| crate::acp::agent_registry::display_name_for(id))
+                .unwrap_or(id),
+        )
+    }
+
     /// Notices the daemon still reports that the user has not dismissed here
     /// and the notice policy has not hidden.
     pub fn visible_notices(&self) -> impl Iterator<Item = &SessionNotice> {
@@ -517,6 +540,11 @@ impl StructuredViewState {
             slash_selected: 0,
             dismissed_slash_query: None,
             file_index: FileIndex::Unloaded,
+            agent_names: HashMap::new(),
+            running_presentation: None,
+            session_info_tx: None,
+            session_info_requested: 0,
+            session_info_applied: 0,
             path_roots: None,
             mention: None,
             dismissed_mention: None,

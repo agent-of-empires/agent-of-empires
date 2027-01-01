@@ -168,6 +168,96 @@ pub struct Execution {
     /// The worker was launched through the agent's own valid `agent_acp_cmd`. Not sent to
     /// clients; it decides whether `live_execution` reads the configured reset alias.
     pub own_command: bool,
+    /// What the worker was launched as. Not sent to clients; unset except on a launch, and
+    /// in records from before it was stored.
+    /// Not `launched`: a record under that key can hold a bare row id, which this type
+    /// cannot read, and the record must still load.
+    #[serde(rename = "executor", skip_serializing_if = "Option::is_none")]
+    pub launched: Option<Launched>,
+    /// Immutable user-facing identity captured from the admitted launch. Older workers carry
+    /// no presentation; current configuration cannot establish what they were called.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<Presentation>,
+}
+
+/// The identity shown for a worker, independent of the adapter that executes its prompts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Presentation {
+    pub agent: String,
+    pub display_name: String,
+}
+
+impl Presentation {
+    /// Capture the selected identity while its launch registry and configuration are admitted.
+    pub fn of(
+        registry: &crate::acp::AgentRegistry,
+        session: &crate::session::config::SessionConfig,
+        agent: &str,
+    ) -> Self {
+        Self {
+            agent: agent.to_string(),
+            display_name: registry.display_name(agent, session).into_owned(),
+        }
+    }
+}
+
+/// What a worker runs: a registry row's adapter, or the user's own command or wrapper.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Launched {
+    /// `source` tells a built-in adapter from a plugin row that later took over its id.
+    Row {
+        id: String,
+        source: crate::acp::resolved_agent::AcpAgentSource,
+        /// The name at launch. `None` in a record from before it was stored.
+        display_name: Option<String>,
+    },
+    OwnCommand,
+}
+
+impl Launched {
+    /// What a launch of `agent` runs under `session`.
+    pub fn of(
+        registry: &crate::acp::AgentRegistry,
+        session: &crate::session::config::SessionConfig,
+        agent: &str,
+    ) -> Self {
+        let wrapper = registry.builtin_row(agent).is_none()
+            && registry
+                .inherited_base(agent, &session.agent_detect_as)
+                .is_some();
+        registry
+            .launched_row(agent, session)
+            .filter(|_| !wrapper)
+            .map_or(Self::OwnCommand, |row| Self::Row {
+                id: row.id.clone(),
+                source: row.source.clone(),
+                display_name: Some(row.display_name.clone()),
+            })
+    }
+
+    /// The name a row was launched under, which outlives the row.
+    pub fn display_name(&self) -> Option<&str> {
+        match self {
+            Self::Row { display_name, .. } => display_name.as_deref(),
+            Self::OwnCommand => None,
+        }
+    }
+
+    /// Whether both run the same thing, whatever it was called.
+    pub fn same_adapter(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Row { id, source, .. },
+                Self::Row {
+                    id: other_id,
+                    source: other_source,
+                    ..
+                },
+            ) => id == other_id && source == other_source,
+            _ => self == other,
+        }
+    }
 }
 
 impl Execution {
@@ -1121,6 +1211,41 @@ mod tests {
     fn client(key: &str, session: &crate::session::config::SessionConfig) -> Arc<AgentProfile> {
         let agents = crate::acp::AgentRegistry::with_snapshot(&empty_registry());
         client_profile(empty_registry(), &agents, key, session)
+    }
+
+    #[test]
+    fn live_reset_alias_changes_keep_captured_presentation() {
+        let mut session = crate::session::config::SessionConfig::default();
+        session
+            .agent_acp_cmd
+            .insert("wrapped".into(), "wrapper acp".into());
+        session
+            .agent_clear_alias
+            .insert("wrapped".into(), "/new".into());
+        session
+            .agent_detect_as
+            .insert("wrapped".into(), "codex".into());
+        let shown = Presentation {
+            agent: "wrapped".into(),
+            display_name: "Launch label".into(),
+        };
+        let pinned = Execution {
+            own_command: true,
+            clear_aliases: vec!["/clear".into()],
+            clear_requires_driven_reset: true,
+            presentation: Some(shown.clone()),
+            ..Default::default()
+        };
+        let live = live_execution(pinned, &session, "wrapped");
+        assert!(live.drives_reset("/new"));
+        assert!(!live.is_clear_command("/clear"));
+        assert_eq!(live.presentation, Some(shown));
+        let old: Execution = serde_json::from_str("{}").unwrap();
+        assert!(old.presentation.is_none());
+        assert!(serde_json::to_value(old)
+            .unwrap()
+            .get("presentation")
+            .is_none());
     }
 
     #[test]

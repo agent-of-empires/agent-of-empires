@@ -1241,6 +1241,9 @@ pub(crate) async fn spawn_structured_session(
                                     expected_lifecycle_generation: generation,
                                     session_id: id.clone(),
                                     agent: agent.clone(),
+                                    agent_explicit: agent_override
+                                        .as_deref()
+                                        .is_some_and(|name| !name.is_empty()),
                                     tool,
                                     cwd,
                                     config_path,

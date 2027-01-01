@@ -1152,7 +1152,7 @@ fn render_transcript(
                 .fg(if active { theme.title } else { theme.hint })
                 .add_modifier(Modifier::BOLD),
         ));
-        if let Some(agent) = state.transcript.agent_name.as_deref() {
+        if let Some(agent) = state.agent_display_name() {
             identity.push(Span::styled(
                 format!(" · {agent}"),
                 Style::default().fg(theme.hint),
@@ -1434,7 +1434,7 @@ fn metadata_card_width(
 /// (agent, directory, permission mode) as shown on the metadata card.
 fn metadata_fields(state: &StructuredViewState) -> (&str, &str, &str) {
     (
-        state.transcript.agent_name.as_deref().unwrap_or("agent"),
+        state.agent_display_name().unwrap_or("agent"),
         state
             .path_roots
             .as_ref()
@@ -2058,7 +2058,7 @@ fn render_status(
             Style::default().fg(theme.branch),
         ));
     }
-    if let Some(agent) = state.transcript.agent_name.as_deref() {
+    if let Some(agent) = state.agent_display_name() {
         spans.push(Span::styled(
             format!("· {agent} "),
             Style::default().fg(theme.hint),
@@ -3554,6 +3554,65 @@ mod tests {
 
     fn render_dump(state: &StructuredViewState, w: u16, h: u16) -> String {
         render_rows(state, w, h, true).concat()
+    }
+
+    #[tokio::test]
+    async fn a_later_snapshot_keeps_the_declared_agent_name_until_a_switch() {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName, AgentSwitchInfo};
+        let mut state = test_state();
+        let mut instance = crate::session::Instance::new("zeta", "/tmp/aoe-zeta");
+        instance.id = "s-1".into();
+        let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
+        row.acp_agent = Some("zeta".into());
+        row.acp_worker_agent = Some("zeta-acp".into());
+        row.acp_agent_display_name = Some("Zeta Agent".into());
+        super::super::apply_session_info(&mut state, row.clone().into());
+        let id = AgentName("claude".into());
+        let mut snapshot = AcpState::new(AcpSessionId("s-1".into()), id, None);
+        state
+            .transcript
+            .apply_reduced_state(1, snapshot.clone(), &[]);
+
+        let painted = render_dump(&state, 100, 20);
+        assert!(painted.contains("Zeta Agent"), "{painted}");
+        assert!(!painted.contains("zeta-acp"), "{painted}");
+
+        // A switch can keep the backend id and change its presentation.
+        row.acp_agent_display_name = Some("Other Agent".into());
+        let rows = serde_json::json!({ "sessions": [row] });
+        let app = axum::Router::new().route(
+            "/api/sessions",
+            axum::routing::get(move || async move { axum::Json(rows) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state.http = HttpClient::new(DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            Source::Env,
+        ))
+        .unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        snapshot.last_agent_switch = Some(AgentSwitchInfo {
+            from: "zeta-acp".into(),
+            to: "zeta-acp".into(),
+            reason: "manual".into(),
+            switched_at: crate::time::Timestamp::now(),
+        });
+        let frame = crate::acp::client::WsMessage::ReducedState {
+            seq: 2,
+            state: Box::new(snapshot.clone()),
+            unchanged: Vec::new(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        state.session_info_tx = Some(tx);
+        super::super::apply_ws_message(&mut state, &mut None, Ok(frame)).await;
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv());
+        super::super::apply_side_info(&mut state, read.await.unwrap().unwrap());
+
+        state.transcript.apply_reduced_state(3, snapshot, &[]);
+        let painted = render_dump(&state, 100, 20);
+        assert!(painted.contains("Other Agent"), "{painted}");
+        assert!(!painted.contains("Claude Code"), "{painted}");
     }
 
     /// Render once and report where the transcript landed, so a test can check

@@ -1251,7 +1251,10 @@ impl HttpClient {
             reason: reason.map(str::to_string),
         };
         let res = self.execute(self.http.post(&url).json(&body)).await?;
-        let res = check_status(res, session_id)?;
+        if !res.status().is_success() {
+            let error = status_error(&res, Some(session_id), false);
+            return Err(brief_server_error(error, res).await);
+        }
         Ok(crate::daemon::decode_json::<SwitchAgentResponse>(res).await?)
     }
 
@@ -1506,6 +1509,43 @@ impl HttpClient {
             .find(|session| session.id == session_id)
             .map(crate::acp::session_paths::SessionViewInfo::from)
             .ok_or_else(|| HttpError::SessionNotFound(session_id.to_string()))
+    }
+
+    /// Agent id to the name users know it by, as `session_id` spawns it. An older daemon
+    /// sends no names and ignores the session.
+    pub async fn agent_display_names(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::HashMap<String, String>, HttpError> {
+        #[derive(serde::Deserialize)]
+        struct Agent {
+            name: String,
+            display_name: Option<String>,
+            #[serde(default)]
+            aliases: Vec<String>,
+        }
+        let url = format!("{}/api/acp/agents", self.endpoint.base_url);
+        let request = self.http.get(&url).query(&[("session_id", session_id)]);
+        let response = self.execute(request).await?;
+        let response = check_status(response, "<agents>")?;
+        let agents = crate::daemon::decode_json::<Vec<Agent>>(response).await?;
+        let mut names: std::collections::HashMap<String, String> = agents
+            .iter()
+            .filter_map(|agent| Some((agent, agent.display_name.as_ref()?)))
+            .flat_map(|(agent, shown)| {
+                agent
+                    .aliases
+                    .iter()
+                    .map(move |alias| (alias.clone(), shown.clone()))
+            })
+            .collect();
+        // Inserted last: a row id wins over another row's alias.
+        names.extend(
+            agents
+                .into_iter()
+                .filter_map(|agent| Some((agent.name, agent.display_name?))),
+        );
+        Ok(names)
     }
 
     /// Context-window percentage at which the daemon wants the structured

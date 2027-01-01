@@ -443,7 +443,7 @@ pub enum StartupCause {
 pub enum AdapterUnavailable {
     /// Not installed, and `acp.auto_install_adapters` is off.
     AutoInstallOff,
-    /// Missing from `AOE_ACP_ADAPTERS_DIR`, which replaces aoe's installs.
+    /// Not an executable file in `AOE_ACP_ADAPTERS_DIR`, which replaces aoe's installs.
     NotInAdaptersDir,
     /// The Node aoe found can't run its sources.
     NodeTooOld,
@@ -509,7 +509,7 @@ impl StartupCause {
                     ))
                 }
                 AdapterUnavailable::NotInAdaptersDir => Some(format!(
-                    "Add `{adapter}` to AOE_ACP_ADAPTERS_DIR, then Retry"
+                    "Put an executable `{adapter}` in AOE_ACP_ADAPTERS_DIR, then Retry"
                 )),
                 AdapterUnavailable::NodeOverrideTooOld => {
                     Some("Point AOE_ACP_NODE at a newer Node or unset it, then Retry".into())
@@ -1844,6 +1844,10 @@ pub struct AcpState {
     /// What `turn_seq` resolves to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_identity: Option<TurnIdentity>,
+    /// Seq of the latest `AcpSessionAssigned`. It moves when a replacement worker is ready,
+    /// so a client rereads what runs before any Turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_assigned_seq: Option<u64>,
     /// A `/compact` is running; the adapter goes silent for minutes.
     #[serde(default)]
     pub compacting: bool,
@@ -1860,7 +1864,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 8;
+pub const FOLD_VERSION: u32 = 9;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1948,6 +1952,7 @@ impl AcpState {
             cancelling: _,
             turn_seq: _,
             turn_identity: _,
+            session_assigned_seq: _,
             compacting: _,
             compaction_tool_id: _,
             last_seq: _,
@@ -3179,6 +3184,7 @@ impl AcpState {
                 native_subject,
                 ..
             } => {
+                self.session_assigned_seq = Some(seq);
                 if *connection_ready
                     && native_subject
                         .is_some_and(|subject| subject.kind == NativeSubjectEvent::ChannelReady)

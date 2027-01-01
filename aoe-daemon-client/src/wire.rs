@@ -2841,6 +2841,13 @@ pub struct SessionResponse {
     /// sessions with no resolved agent. See #2803.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_agent: Option<String>,
+    /// The name of what a live worker runs, else of `acp_agent`, under the session's
+    /// own config. Set by the list overlay for structured sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_display_name: Option<String>,
+    /// The live worker's captured presentation id, when it differs from `acp_agent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_worker_agent: Option<String>,
     /// LLM backend the session is pinned to; absent means the host decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_provider: Option<String>,

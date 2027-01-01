@@ -10,7 +10,7 @@ import {
   providerDescriptor,
   truncateLabel as truncate,
 } from "../../lib/acpConfigOptions";
-import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { useSessionAgentNames } from "../../lib/sessionAgentName";
 import { loadSessionModelDefault, saveAgentModelDefault, type AgentModelDefault } from "../../lib/agentModelDefault";
 import { isImeComposing } from "../../lib/ime";
 import { INPUT, MENU, MENU_HEADING, MENU_ITEM, MENU_OPTION_ROW } from "../../lib/surfaces";
@@ -389,7 +389,7 @@ export function ModelDefaultItem({
   className?: string;
 }) {
   const { sessionId, agent, open } = target;
-  const agentName = useAgentDisplayNames();
+  const agentName = useSessionAgentNames();
   const [state, setState] = useState<DefaultState>({ status: "loading" });
   useEffect(() => {
     let alive = true;
@@ -402,7 +402,8 @@ export function ModelDefaultItem({
     };
   }, [sessionId, agent]);
   // The Agent whose default changes, such as Cursor for an Agent detected as Cursor.
-  const agentLabel = agentName(state.status === "ready" ? state.value.agent_key : agent);
+  const agentLabel =
+    state.status === "ready" ? (state.value.agent_display_name ?? agentName(state.value.agent_key)) : agentName(agent);
 
   if (state.status === "failed") return null;
 

@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 
 import { SwitchAgentModal } from "./SwitchAgentModal";
 import { reportError } from "../../lib/toastBus";
+import { SessionAgentNameContext } from "../../lib/sessionAgentName";
 
 vi.mock("../../lib/toastBus", () => ({ reportError: vi.fn() }));
 
@@ -39,12 +40,13 @@ beforeEach(() => {
       description: "Claude (Sonnet)",
       command: "claude-agent-acp",
     },
-    { name: "codex", description: "OpenAI Codex", command: "codex-acp" },
-    { name: "opencode", description: "OpenCode", command: "opencode-acp" },
+    { name: "codex", description: "OpenAI Codex", command: "codex-acp", switch_ready: true },
+    { name: "opencode", description: "OpenCode", command: "opencode-acp", switch_ready: true },
     {
       name: "gemini",
       description: "Gemini CLI",
       command: "gemini",
+      switch_ready: true,
       lifecycle: { state: "deprecated", since: "2026-06-18", note: "consumer accounts cut off", replacement: null },
     },
     {
@@ -111,9 +113,7 @@ describe("SwitchAgentModal (rate_limit)", () => {
     await waitFor(() => expect(onPrefill).toHaveBeenCalledTimes(1));
     const prefilled = onPrefill.mock.calls[0]?.[0] as string;
     expect(prefilled).toContain("CONTEXT HANDOFF");
-    expect(prefilled).toContain("rate-limited");
-    expect(prefilled).toContain("claude");
-    expect(prefilled).toContain("codex");
+    expect(prefilled).toContain("claude was rate-limited; continuing with codex.");
     expect(prefilled).toContain("user: hi");
     expect(prefilled).toContain("deploy the thing");
     expect(prefilled.indexOf("user: hi")).toBeLessThan(prefilled.indexOf("deploy the thing"));
@@ -197,6 +197,123 @@ describe("SwitchAgentModal (rate_limit)", () => {
     } finally {
       await act(async () => held.resolve(null));
     }
+  });
+
+  it("names a plugin agent by its declared name and tells shared names apart by id", async () => {
+    mockFetchAgents.mockResolvedValue([
+      { name: "claude", display_name: "Claude Code", description: "", command: "a" },
+      { name: "claude-code", display_name: "Claude Code", description: "", command: "a" },
+      { name: "zeta-acp", aliases: ["zeta"], display_name: "Zeta Agent", description: "", command: "z" },
+      { name: "copy", display_name: "Claude Code (claude)", description: "", command: "c" },
+      { name: "copy2", display_name: "Claude Code (claude) (copy)", description: "", command: "c" },
+    ]);
+    const { findByText, getByText, getByDisplayValue } = render(
+      <SessionAgentNameContext.Provider value={{ agent: "zeta", worker: "zeta", name: "Zeta Agent" }}>
+        <SwitchAgentModal open sessionId="s-1" currentAgent="zeta" onClose={vi.fn()} onPrefill={vi.fn()} />
+      </SessionAgentNameContext.Provider>,
+    );
+    await findByText("Claude Code (claude-code)");
+    getByText(/Hand this session off from Zeta Agent to/);
+    expect((getByDisplayValue("zeta-acp") as HTMLInputElement).disabled).toBe(true);
+    getByText("Switch to Claude Code (claude)");
+    getByText("Claude Code (claude) (copy)");
+    getByText("Claude Code (claude) (copy) (copy2)");
+  });
+
+  it("trusts the Daemon over aliases for what a live worker runs", async () => {
+    mockFetchAgents.mockResolvedValue([
+      { name: "zeta-acp", aliases: ["zeta"], current: false, display_name: "Zeta", description: "", command: "z" },
+      { name: "codex", current: true, display_name: "Codex", description: "", command: "c" },
+    ]);
+    const onPrefill = vi.fn();
+    const { findByDisplayValue, getByText } = render(
+      <SessionAgentNameContext.Provider value={{ agent: "zeta", worker: "codex", name: "Codex" }}>
+        <SwitchAgentModal open sessionId="s-1" currentAgent="zeta" onClose={vi.fn()} onPrefill={onPrefill} />
+      </SessionAgentNameContext.Provider>,
+    );
+    expect(((await findByDisplayValue("zeta-acp")) as HTMLInputElement).disabled).toBe(false);
+    getByText(/Hand this session off from Codex to/);
+    fireEvent.click(getByText("Switch to Zeta"));
+    await waitFor(() => expect(onPrefill).toHaveBeenCalledOnce());
+    expect(onPrefill.mock.calls[0]?.[0]).toContain("codex");
+  });
+
+  it.each([
+    ["a custom Agent with no registry row", "my-b", "My launched B", []],
+    [
+      "a canonical alias with renamed B",
+      "zeta",
+      "Launched Zeta",
+      [{ name: "zeta-acp", aliases: ["zeta"], current: true, display_name: "New Zeta", description: "", command: "z" }],
+    ],
+    [
+      "an Agent renamed while it runs",
+      "zeta-acp",
+      "Zeta",
+      [{ name: "zeta-acp", current: true, display_name: "New Zeta", description: "", command: "z" }],
+    ],
+    [
+      "an implicit wrapper with no separate worker field",
+      "wrapped",
+      "Wrapped B",
+      [
+        {
+          name: "zeta-acp",
+          aliases: ["wrapped"],
+          current: true,
+          display_name: "New Zeta",
+          description: "",
+          command: "z",
+        },
+      ],
+    ],
+  ])("names what the worker runs, not the recorded Agent: %s", async (_case, worker, name, running) => {
+    mockFetchAgents.mockResolvedValue([
+      { name: "codex", current: false, display_name: "Codex", description: "", command: "c" },
+      { name: "claude", current: false, display_name: "Claude Code", description: "", command: "a" },
+      ...running,
+    ]);
+    const onPrefill = vi.fn();
+    const utils = render(
+      <SessionAgentNameContext.Provider
+        value={{
+          agent: worker === "wrapped" ? worker : "claude",
+          worker: worker === "wrapped" ? undefined : worker,
+          name,
+        }}
+      >
+        <SwitchAgentModal
+          open
+          sessionId="s-1"
+          currentAgent={worker === "zeta" || worker === "wrapped" ? "zeta-acp" : "claude"}
+          onClose={vi.fn()}
+          onPrefill={onPrefill}
+        />
+      </SessionAgentNameContext.Provider>,
+    );
+    fireEvent.click(await utils.findByText("Switch to Codex"));
+    utils.getByText(new RegExp(`Hand this session off from ${name} to`));
+    expect(utils.queryByText(/Hand this session off from New Zeta to/)).toBeNull();
+    await waitFor(() => expect(onPrefill).toHaveBeenCalledOnce());
+    expect(onPrefill.mock.calls[0]?.[0]).toContain(`[CONTEXT HANDOFF: switched from ${worker} to codex.]`);
+    expect(onPrefill.mock.calls[0]?.[0]).not.toContain("claude");
+  });
+
+  it("asks for the Session's own list and offers the agent behind an eligible tool", async () => {
+    mockFetchAgents.mockResolvedValue([
+      { name: "claude", description: "", command: "a" },
+      {
+        name: "zeta-acp",
+        aliases: ["zeta"],
+        display_name: "Zeta Agent",
+        description: "",
+        command: "z",
+        switch_ready: true,
+      },
+    ]);
+    const { findByText } = mount({ eligible: ["zeta"] });
+    await findByText("Continue in Zeta Agent");
+    expect(mockFetchAgents).toHaveBeenCalledWith("s-1");
   });
 
   it.each([

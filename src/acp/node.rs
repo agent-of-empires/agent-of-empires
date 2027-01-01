@@ -74,7 +74,7 @@ pub fn resolve_for(
         return verify_path(&path, NodeSource::Settings);
     }
 
-    if let Some(path) = which("node") {
+    if let Ok(path) = which::which("node") {
         match verify_path(&path, NodeSource::Path) {
             Ok(node) if !sources || supports_strip_types(&node.version) => return Ok(node),
             Ok(_) => {}
@@ -172,17 +172,6 @@ pub fn supports_strip_types(raw: &str) -> bool {
     parse_major_minor(raw).is_some_and(|(major, minor)| {
         major > MIN_NODE_MAJOR || (major == MIN_NODE_MAJOR && minor >= MIN_NODE_MINOR)
     })
-}
-
-fn which(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 pub fn bundled_node_path(app_dir: &Path) -> PathBuf {

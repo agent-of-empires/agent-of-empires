@@ -48,15 +48,13 @@ pub fn resolve_agent_command(
         });
     };
     if let (AdapterRef::Core(_), Some(dir)) = (&adapter, crate::acp::adapters::prebuilt_dir()) {
-        let path = dir.join(command);
-        return match path.is_file() {
-            true => Ok(ResolvedAgentCommand {
-                path,
-                prepend_paths: vec![dir],
-                version_dir: None,
-            }),
-            false => Err(Unresolved::NotInstalled),
-        };
+        let path =
+            crate::acp::adapters::prebuilt_bin(&dir, command).ok_or(Unresolved::NotInstalled)?;
+        return Ok(ResolvedAgentCommand {
+            path,
+            prepend_paths: vec![dir],
+            version_dir: None,
+        });
     }
     let dir = app_dir.ok_or(Unresolved::NotInstalled)?;
     let path = adapter.installed_bin(dir).ok_or(Unresolved::NotInstalled)?;
@@ -198,7 +196,7 @@ pub fn find_agent_binary(binary: &str) -> Option<std::path::PathBuf> {
         node_search_dirs()
             .into_iter()
             .map(|dir| dir.join(binary))
-            .find(|candidate| candidate.is_file())
+            .find(|candidate| which::which(candidate).is_ok())
     })
 }
 
@@ -386,7 +384,9 @@ mod tests {
                 std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
-        let _path = crate::session::test_support::EnvGuard::set(&[("PATH", path_dir.path())]);
+        let home = tempfile::TempDir::new().unwrap();
+        let _env = crate::session::test_support::isolate_home(home.path())
+            .and_set("PATH", path_dir.path());
         let app = tempfile::TempDir::new().unwrap();
         let pinned = "claude-agent-acp";
         let spec = |command: &str| crate::acp::AgentSpec {
@@ -407,6 +407,19 @@ mod tests {
             resolve_agent_command(&spec("aoe-definitely-not-installed"), None).err(),
             Some(Unresolved::NotFound)
         );
+        // A node-manager dir off PATH takes only what can be started, links followed.
+        #[cfg(unix)]
+        {
+            let bin = home.path().join(".nvm/versions/node/v0/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let fallback = bin.join("aoe-test-resolver-fallback");
+            let find = || resolve_agent_command(&spec("aoe-test-resolver-fallback"), None);
+            std::fs::write(&fallback, "#!/bin/sh\n").unwrap();
+            assert_eq!(find().err(), Some(Unresolved::NotFound), "not executable");
+            std::fs::remove_file(&fallback).unwrap();
+            std::os::unix::fs::symlink(path_dir.path().join(pinned), &fallback).unwrap();
+            assert_eq!(find().unwrap().path, fallback);
+        }
         for command in ["/usr/local/bin/claude-agent-acp", "${aoe_data_dir}/x"] {
             assert_eq!(
                 resolve_agent_command(&spec(command), Some(app.path())).err(),

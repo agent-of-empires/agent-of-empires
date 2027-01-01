@@ -46,6 +46,10 @@ pub struct AcpTranscript {
     /// Resolved ACP registry key shown in the header. Updated when the backend
     /// switches mid-session.
     pub agent_name: Option<String>,
+    /// When the daemon last handed the session to another agent; its name may have changed
+    /// even where the id did not.
+    pub agent_switched_at: Option<crate::time::Timestamp>,
+    pub session_assigned_seq: Option<u64>,
     /// The daemon-owned ordered transcript, reconciled by row id from the WS
     /// `transcript_snapshot` / `transcript_delta` channel and the
     /// `?view=rows` replay. `render.rs` projects these to text; nothing here
@@ -260,6 +264,8 @@ impl AcpTranscript {
             session_id: session_id.into(),
             session_title: None,
             agent_name: None,
+            agent_switched_at: None,
+            session_assigned_seq: None,
             server_rows: Vec::new(),
             projection_revision: 0,
             pending_approvals: Vec::new(),
@@ -496,6 +502,8 @@ impl AcpTranscript {
         self.armed_monitor = state.armed_monitor;
         self.set_subagents(state.subagents);
         self.agent_name = Some(state.agent.0);
+        self.agent_switched_at = state.last_agent_switch.map(|switch| switch.switched_at);
+        self.session_assigned_seq = state.session_assigned_seq;
         self.turn_active = state.turn_active;
         self.steering = state.steering;
         self.cancelling = state.cancelling;

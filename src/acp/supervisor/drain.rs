@@ -3090,10 +3090,18 @@ impl<S: BroadcastSink> Drain<S> {
                 .execution
                 .as_ref()
                 .is_some_and(|execution| execution.own_command);
+            core.launched = config
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.launched.clone());
+            core.presentation = config
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.presentation.clone());
             core
         });
         if let Some(core) = &core {
-            config.execution = Some(core.clone());
+            super::launch::run_after_neutral_boot(config, core.clone());
         }
 
         // A change during setup boots the current definition neutral instead.

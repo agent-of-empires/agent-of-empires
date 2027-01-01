@@ -213,16 +213,6 @@ pub(crate) async fn project_sessions(
     let mut session_cfg_cache =
         SessionCfgCache::new(&mut session_cfg_store, &state.list_sessions_resolver_misses);
     let mut project_override_cache = ProjectRegistryCache::new();
-    let worker_agent_keys = state
-        .acp_supervisor
-        .worker_agent_keys(
-            scoped_instances
-                .iter()
-                .filter(|inst| inst.is_structured())
-                .map(|inst| inst.id.clone())
-                .collect(),
-        )
-        .await;
     let pinned_executions = state
         .acp_supervisor
         .pinned_executions(
@@ -270,8 +260,39 @@ pub(crate) async fn project_sessions(
         // queue and publication resolve it, so a custom agent's declared reset is advertised.
         if inst.is_structured() {
             use crate::acp::supervisor::SessionAgent;
-            let agent = match worker_agent_keys.get(&inst.id) {
-                Some(key) => SessionAgent::Worker(key.clone()),
+            let config_path = inst.repo_config_path().to_string_lossy();
+            if let Some(recorded) = resp.acp_agent.as_deref() {
+                if let Some(pin) = pinned_executions.get(&inst.id) {
+                    let (agent, shown) = match &pin.execution.presentation {
+                        Some(presentation) => (
+                            presentation.agent.as_str(),
+                            presentation.display_name.as_str(),
+                        ),
+                        // Older records cannot prove a wrapper's historical identity.
+                        None => (
+                            pin.agent.as_str(),
+                            pin.execution
+                                .launched
+                                .as_ref()
+                                .and_then(|launched| launched.display_name())
+                                .unwrap_or(&pin.agent),
+                        ),
+                    };
+                    resp.acp_agent_display_name = Some(shown.to_string());
+                    resp.acp_worker_agent = (agent != recorded).then(|| agent.to_string());
+                } else {
+                    resp.acp_agent_display_name = Some(
+                        acp_registry
+                            .display_name(
+                                recorded,
+                                session_cfg_cache.resolve(&inst.source_profile, &config_path),
+                            )
+                            .to_string(),
+                    );
+                }
+            }
+            let agent = match pinned_executions.get(&inst.id) {
+                Some(pin) => SessionAgent::Worker(pin.agent.clone()),
                 None => SessionAgent::Next {
                     tool: inst.tool.clone(),
                     explicit: inst.agent_name.clone(),
@@ -1918,6 +1939,8 @@ mod workspace_ordering_tests {
             acp_session_id: None,
             import_pending: false,
             acp_agent: None,
+            acp_agent_display_name: None,
+            acp_worker_agent: None,
             acp_can_fork: false,
             structured_view_off: false,
             keeps_context: false,

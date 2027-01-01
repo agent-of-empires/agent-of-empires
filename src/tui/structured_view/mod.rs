@@ -199,10 +199,18 @@ struct ViewSetup {
     session_info_rx: tokio::sync::mpsc::Receiver<ViewSideInfo>,
 }
 
-/// One-shot daemon reads the view wants at open but must not block on. A failed
-/// fetch degrades to the fallback header or a disabled reminder, never to a
-/// startup error.
-pub(crate) struct ViewSideInfo {
+/// Daemon reads the view must not block on: those made at open, and later reads of
+/// the session row. A failed one degrades to the fallback header, a disabled
+/// reminder or the last value, never to a startup error.
+pub(crate) enum ViewSideInfo {
+    /// Sent on its own, so a slow agent list holds nothing else back.
+    AgentNames(std::collections::HashMap<String, String>),
+    View(ViewReads),
+    /// A later read of the session row; only the newest request's result applies.
+    Refreshed(u64, crate::acp::session_paths::SessionViewInfo),
+}
+
+pub(crate) struct ViewReads {
     session: Result<crate::acp::session_paths::SessionViewInfo, String>,
     compaction_reminder: Option<u8>,
     notice_policy: crate::session::config::NoticePolicy,
@@ -231,7 +239,23 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
     // is scroll, not a focus switch.
     state.focus = Focus::Composer;
 
-    let (session_info_tx, session_info_rx) = tokio::sync::mpsc::channel(1);
+    let (session_info_tx, session_info_rx) = tokio::sync::mpsc::channel(2);
+    state.session_info_tx = Some(session_info_tx.clone());
+    {
+        let http = state.http.clone();
+        let session_id = state.session_id.clone();
+        let session_info_tx = session_info_tx.clone();
+        tokio::spawn(async move {
+            match http.agent_display_names(&session_id).await {
+                Ok(names) => {
+                    _ = session_info_tx.send(ViewSideInfo::AgentNames(names)).await;
+                }
+                Err(e) => {
+                    tracing::warn!(target: "acp.tui", "agent name fetch failed; showing built-in names and ids: {e}");
+                }
+            }
+        });
+    }
     {
         let http = state.http.clone();
         let session_id = state.session_id.clone();
@@ -269,13 +293,13 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
                 }
             };
             _ = session_info_tx
-                .send(ViewSideInfo {
+                .send(ViewSideInfo::View(ViewReads {
                     session,
                     compaction_reminder,
                     notice_policy,
                     show_message_times,
                     queued,
-                })
+                }))
                 .await;
         });
     }
@@ -479,18 +503,44 @@ fn apply_session_info(
     info: crate::acp::session_paths::SessionViewInfo,
 ) {
     state.transcript.session_title = Some(info.title.clone());
-    state.transcript.agent_name = Some(info.agent_label());
+    let agent = info.agent_label();
+    state.running_presentation =
+        info.acp_agent_display_name
+            .map(|display_name| crate::acp::agent_profiles::Presentation {
+                agent: agent.clone(),
+                display_name,
+            });
+    state.transcript.agent_name = Some(agent);
     state.path_roots = Some(info.paths);
 }
 
 /// Fold the one-shot side-channel payload into the view. Shared by the
 /// full-screen loop and the embedded preview.
 pub(crate) fn apply_side_info(state: &mut StructuredViewState, side: ViewSideInfo) {
+    let side = match side {
+        ViewSideInfo::AgentNames(names) => {
+            // The running presentation is separate from registry destination names.
+            for (id, name) in names {
+                state.agent_names.entry(id).or_insert(name);
+            }
+            return;
+        }
+        ViewSideInfo::View(reads) => reads,
+        ViewSideInfo::Refreshed(seq, info) => {
+            if seq == state.session_info_requested {
+                state.session_info_applied = seq;
+                apply_session_info(state, info);
+            }
+            return;
+        }
+    };
     state.compaction_reminder_percent = side.compaction_reminder;
     state.notice_policy = side.notice_policy;
     state.set_message_times(side.show_message_times);
     state.set_queue_snapshot(side.queued);
     match side.session {
+        // A later read got here first.
+        _ if state.session_info_applied > 0 => {}
         Ok(info) => apply_session_info(state, info),
         Err(e) => {
             tracing::warn!(target: "acp.tui", "session info fetch failed; rendering fallback header and raw paths: {e}");
@@ -518,9 +568,18 @@ async fn apply_ws_message(
             let was_active = state.transcript.turn_active;
             let prior_host_intent = state.transcript.host_prompt_intent;
             let prior_failure = state.transcript.config_option_switch_failed.clone();
+            let prior_switch = state.transcript.agent_switched_at;
+            let prior_assigned = state.transcript.session_assigned_seq;
             state
                 .transcript
                 .apply_reduced_state(seq, *reduced, &unchanged);
+            // A replacement worker can run something else under the same agent id. A switch
+            // moves the row before its worker is ready.
+            if state.transcript.session_assigned_seq != prior_assigned
+                || state.transcript.agent_switched_at != prior_switch
+            {
+                refresh_session_info(state);
+            }
             toast_new_switch_failure(state, toast_deadline, prior_failure);
             state.reconcile_selection();
             state.prune_dismissed_notices();
@@ -2597,6 +2656,28 @@ async fn load_older_rows(state: &mut StructuredViewState, toast_deadline: &mut O
     }
 }
 
+/// Read the session row again, for the agent name only the daemon knows. Off the
+/// event loop: the result comes back through [`apply_side_info`].
+fn refresh_session_info(state: &mut StructuredViewState) {
+    let Some(tx) = state.session_info_tx.clone() else {
+        return;
+    };
+    state.session_info_requested += 1;
+    let seq = state.session_info_requested;
+    let http = state.http.clone();
+    let session_id = state.session_id.clone();
+    tokio::spawn(async move {
+        match http.session_view_info(&session_id).await {
+            Ok(info) => {
+                _ = tx.send(ViewSideInfo::Refreshed(seq, info)).await;
+            }
+            Err(e) => {
+                tracing::warn!(target: "acp.tui", "session info refresh failed; keeping the last agent name: {e}")
+            }
+        }
+    });
+}
+
 /// Page the next older batch of rows in front of the ones held. The row at the
 /// top of the pane is anchored first, so the next frame keeps the reader on it
 /// instead of letting the new rows push it down.
@@ -3423,6 +3504,33 @@ mod tests {
         state.composer.lines().join("\n")
     }
 
+    #[test]
+    fn a_late_open_read_does_not_overwrite_a_refreshed_agent_name() {
+        let mut state = test_state();
+        let info = |name: &str| {
+            let instance = crate::session::Instance::new("zeta", "/tmp/aoe-zeta");
+            let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
+            row.acp_agent = Some("zeta-acp".into());
+            row.acp_agent_display_name = Some(name.into());
+            crate::acp::session_paths::SessionViewInfo::from(row)
+        };
+        state.session_info_requested = 2;
+        apply_side_info(&mut state, ViewSideInfo::Refreshed(2, info("New Agent")));
+        apply_side_info(&mut state, ViewSideInfo::Refreshed(1, info("Stale Agent")));
+        apply_side_info(
+            &mut state,
+            ViewSideInfo::View(ViewReads {
+                session: Ok(info("Old Agent")),
+                compaction_reminder: Some(70),
+                notice_policy: Default::default(),
+                show_message_times: false,
+                queued: Vec::new(),
+            }),
+        );
+        assert_eq!(state.agent_display_name(), Some("New Agent"));
+        assert_eq!(state.compaction_reminder_percent, Some(70));
+    }
+
     async fn served_state(app: axum::Router) -> (StructuredViewState, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = DaemonEndpoint::new(
@@ -4040,6 +4148,56 @@ mod tests {
         let mut state = test_state();
         state.endpoint = DaemonEndpoint::new("http://127.0.0.1:1".into(), None, Source::Env);
         state
+    }
+
+    #[tokio::test]
+    async fn a_replacement_worker_rereads_the_agent_name_before_any_prompt() {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName, Event};
+        let instance = crate::session::Instance::new("zeta", "/tmp/aoe-zeta");
+        let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
+        row.id = "s-1".into();
+        row.acp_agent = Some("claude".into());
+        row.acp_worker_agent = Some("zeta-acp".into());
+        row.acp_agent_display_name = Some("New Agent".into());
+        let rows = serde_json::json!({ "sessions": [row] });
+        let app = axum::Router::new().route(
+            "/api/sessions",
+            axum::routing::get(move || async move { axum::Json(rows) }),
+        );
+        let (mut state, server) = served_state(app).await;
+        let (tx, mut reads) = tokio::sync::mpsc::channel(1);
+        state.session_info_tx = Some(tx);
+
+        let agent = AgentName("zeta-acp".into());
+        let mut acp = AcpState::new(AcpSessionId("s-1".into()), agent, None);
+        let assigned = || Event::AcpSessionAssigned {
+            acp_session_id: "native".into(),
+            connection_ready: true,
+            native_subject: Some(crate::acp::state::NativeEventSubject {
+                context: serde_json::from_value(serde_json::to_value([0_u8; 32]).unwrap()).unwrap(),
+                owner: None,
+                kind: crate::acp::state::NativeSubjectEvent::ChannelReady,
+            }),
+        };
+        let metadata = crate::acp::event_sender::EventMetadata {
+            scope: crate::acp::event_sender::EventScope::SessionCurrent,
+            ..crate::acp::event_sender::EventMetadata::history()
+        };
+        acp.apply_scoped_event(1, &assigned(), &metadata).unwrap();
+        state.transcript.apply_reduced_state(1, acp.clone(), &[]);
+        acp.apply_scoped_event(2, &assigned(), &metadata).unwrap();
+        let frame = WsMessage::ReducedState {
+            seq: 2,
+            state: Box::new(acp),
+            unchanged: Vec::new(),
+        };
+        apply_ws_message(&mut state, &mut None, Ok(frame)).await;
+
+        let read = tokio::time::timeout(Duration::from_secs(10), reads.recv()).await;
+        apply_side_info(&mut state, read.expect("no reread").unwrap());
+        assert_eq!(state.transcript.agent_name.as_deref(), Some("zeta-acp"));
+        assert_eq!(state.agent_display_name(), Some("New Agent"));
+        server.abort();
     }
 
     fn reduced_state_frame() -> Result<WsMessage, WsError> {

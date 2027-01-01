@@ -1708,6 +1708,8 @@ export interface AgentModelDefault {
   profile: string;
   /** The `acp_defaults` key it reads from: `claude` for a legacy `claude-code` Session. */
   agent_key: string;
+  /** `agent_key`'s name. Absent from an older Daemon. */
+  agent_display_name?: string;
   /** Null when the Agent picks its own. */
   model: string | null;
   pinned: boolean;
@@ -2327,6 +2329,14 @@ export interface ContextPrimerResponse {
 
 export interface AcpAgentInfo {
   name: string;
+  /** Plain name, which entries may share. Absent from an older Daemon. */
+  display_name?: string;
+  /** Other ids that run this agent. Omitted when empty, or by an older Daemon. */
+  aliases?: string[];
+  /** Whether the Session's live worker runs this entry; absent when the Daemon doesn't know. */
+  current?: boolean;
+  /** Whether the target passes this Session's switch launch preflight. Omitted on unscoped lists. */
+  switch_ready?: boolean;
   description: string;
   command: string;
   /** Registry lifecycle state, same contract as `/api/agents`: omitted
@@ -2338,9 +2348,13 @@ export interface AcpAgentInfo {
 /** List ACP registry entries the acp supervisor knows about.
  *  Distinct from `/api/agents` (session-tool agents for the wizard);
  *  this is the *acp* registry used by the rate-limit recovery
- *  modal to populate the handoff target list. See #1282. */
-export async function fetchAcpAgents(): Promise<AcpAgentInfo[]> {
-  return (await fetchJson<AcpAgentInfo[]>("/api/acp/agents")) ?? [];
+ *  modal to populate the handoff target list. Scoped requests reject on failure
+ *  so callers can distinguish an unavailable list from no targets. */
+export async function fetchAcpAgents(sessionId?: string): Promise<AcpAgentInfo[]> {
+  const query = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+  const agents = await fetchJson<AcpAgentInfo[]>(`/api/acp/agents${query}`);
+  if (sessionId && agents === null) throw new Error("Failed to load structured view agents.");
+  return agents ?? [];
 }
 
 /** One agent's last-observed config options, from the recall cache. */
@@ -2393,10 +2407,21 @@ export async function switchAcpAgent(
   const body: { target: string; model?: string; reason?: string } = { target };
   if (model) body.model = model;
   if (reason) body.reason = reason;
-  return fetchJson<SwitchAgentResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`,
-    jsonInit("POST", body),
-  );
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`, jsonInit("POST", body));
+  const text = await res.text();
+  if (!res.ok) throw new Error(refusalMessage(text, res.status));
+  return text ? (JSON.parse(text) as SwitchAgentResponse) : null;
+}
+
+/** A refused switch's reason: `message` of a structured refusal, else the plain body. */
+function refusalMessage(body: string, status: number): string {
+  let message: string | undefined;
+  try {
+    message = stringField(JSON.parse(body) as Payload, "message");
+  } catch {
+    message = undefined;
+  }
+  return message || body.slice(0, 200) || `request failed (${status})`;
 }
 
 export interface SwitchProviderResponse {
@@ -2419,16 +2444,7 @@ export async function switchAcpProvider(sessionId: string, provider: string): Pr
     jsonInit("POST", { provider }),
   );
   const body = await res.text();
-  if (!res.ok) {
-    // Structured refusals carry `message`; the respawn failures are plain text.
-    let message: string | undefined;
-    try {
-      message = stringField(JSON.parse(body) as Payload, "message");
-    } catch {
-      message = undefined;
-    }
-    throw new Error(message || body.slice(0, 200) || `request failed (${res.status})`);
-  }
+  if (!res.ok) throw new Error(refusalMessage(body, res.status));
   return JSON.parse(body) as SwitchProviderResponse;
 }
 

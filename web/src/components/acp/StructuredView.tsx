@@ -19,7 +19,7 @@ import {
   type ElicitationResolution,
 } from "../../lib/acpTypes";
 import { requestComposerPrefill } from "../../lib/composerPrefill";
-import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { SessionAgentNameContext, useRunningAgent, useSessionAgentNames } from "../../lib/sessionAgentName";
 import { connectionRetriesExhausted, isNewSessionStarting, notRunningCopy } from "./startupWait";
 import { AgentProfileProvider, useAgentProfile } from "../../lib/agentProfileContext";
 import type { AgentProfile } from "../../lib/agentProfile";
@@ -124,6 +124,9 @@ interface Props {
   agentProfile?: AgentProfile;
   /** Resolved ACP agent key; the switch-agent modal's fallback before any `AgentSwitched`. */
   acpAgent: string | null;
+  /** The session row's `acp_agent_display_name`. */
+  acpAgentDisplayName?: string;
+  acpWorkerAgent?: string;
   /** `hasStartedBefore(session)`. */
   startedBefore?: boolean;
   /** Durable Stop from a cursor-fenced server row, not the sidebar's optimistic status. */
@@ -227,14 +230,18 @@ export function StructuredView(props: Props) {
                     readOnly: !!props.serverReadOnly || !!props.trashedAt || !!props.archivedAt,
                   }}
                 >
-                  <AcpChrome
-                    view={props}
-                    ctx={ctx}
-                    showClearedTurns={showClearedTurns}
-                    onToggleClearedTurns={() => setShowClearedTurns((v) => !v)}
-                    toolDensity={toolDensity}
-                    onToggleToolDensity={toggleToolDensity}
-                  />
+                  <SessionAgentNameContext.Provider
+                    value={{ agent: props.acpAgent, worker: props.acpWorkerAgent, name: props.acpAgentDisplayName }}
+                  >
+                    <AcpChrome
+                      view={props}
+                      ctx={ctx}
+                      showClearedTurns={showClearedTurns}
+                      onToggleClearedTurns={() => setShowClearedTurns((v) => !v)}
+                      toolDensity={toolDensity}
+                      onToggleToolDensity={toggleToolDensity}
+                    />
+                  </SessionAgentNameContext.Provider>
                 </BackgroundAgentsContext.Provider>
               )}
             </AcpRuntime>
@@ -301,12 +308,11 @@ function AcpChrome({
   const { sessionId, acpWorkerState, acpAgent } = view;
   const feedOnly = !!view.feedOnly;
   const { state, status } = ctx;
-  const agentName = useAgentDisplayNames();
+  const agentName = useSessionAgentNames();
+  const runningName = agentName(useRunningAgent()(state.agent ?? acpAgent));
   const startingAgent =
-    !feedOnly && isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
-      ? agentName(state.agent ?? acpAgent)
-      : null;
-  const notRunning = feedOnly ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
+    !feedOnly && isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore) ? runningName : null;
+  const notRunning = feedOnly ? null : notRunningCopy(state, runningName);
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
   const readOnly = !!view.trashedAt || !!view.archivedAt;
   const nativeReady = status === "open" && nativeInputAvailable(state);
@@ -335,7 +341,7 @@ function AcpChrome({
   // Only a stop is known to need a launch: an absent Worker may be one the Daemon has yet to reattach.
   const hostRefused = useSandboxRequired(workerDown && state.workerStopped && view.isSandboxed === false);
   const session = sessionState({
-    agent: agentName(state.agent ?? acpAgent),
+    agent: runningName,
     incompatible: !nativeReady && state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
     // A send would start the Session, which rebuilds the container without Recreate's warning.
     containerGone:
@@ -426,6 +432,7 @@ function AcpChrome({
         <SessionBanners
           sessionId={sessionId}
           tool={view.tool}
+          agentName={runningName}
           state={state}
           acpWorkerState={acpWorkerState}
           sessionStopped={view.sessionStopped}
@@ -655,7 +662,7 @@ function AcpChrome({
               {session.card === "stopped" && (
                 <StoppedCard
                   start={start}
-                  agent={agentName(state.agent ?? acpAgent)}
+                  agent={runningName}
                   restartFailure={state.restartFailure}
                   canRestart={!!view.canRestartAgent}
                   canSend={!view.serverReadOnly && !serverDown && status === "open" && canSubmitPromptIntent(state)}
@@ -695,7 +702,7 @@ function AcpChrome({
               onToggleCollapsed={() => setComposerCollapsed((v) => !v)}
               onExpand={() => setComposerCollapsed(false)}
               startingAgent={startingAgent}
-              agent={agentName(state.agent ?? acpAgent)}
+              agent={runningName}
               session={session}
               workerDown={workerDown}
               workerStarting={workerStarting}
@@ -749,8 +756,9 @@ function ComposerDock({
   const { state, status } = ctx;
   const connecting =
     acpWorkerState === "running" && status !== "open" && !state.workerStopped && !state.workerRestarting;
-  const agentName = useAgentDisplayNames();
-  const signInAgent = state.agent ?? acpAgent ?? view.tool;
+  const agentName = useSessionAgentNames();
+  const runningAgent = useRunningAgent();
+  const signInAgent = runningAgent(state.agent ?? acpAgent) ?? view.tool;
   const { clear_aliases: clearAliases, compact_aliases: compactAliases } = useAgentProfile();
   // The Daemon's solo commands: they run as their own turn, never steered into one.
   const soloAliases = useMemo(() => [...clearAliases, ...compactAliases], [clearAliases, compactAliases]);

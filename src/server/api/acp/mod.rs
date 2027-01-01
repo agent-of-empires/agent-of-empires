@@ -62,6 +62,21 @@ pub(in crate::server::api) use worker::{
     restart_supervisor_error_response,
 };
 
+/// Runs `work` off the async thread with the session config `instance` spawns under.
+async fn blocking_on_instance_session<R: Send + 'static>(
+    instance: &crate::session::Instance,
+    work: impl FnOnce(crate::session::config::SessionConfig) -> R + Send + 'static,
+) -> Result<R, tokio::task::JoinError> {
+    let profile = instance.source_profile.clone();
+    let path = instance.repo_config_path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let config =
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(&profile, &path);
+        work(config.session)
+    })
+    .await
+}
+
 /// Startup-error banner text for a failed detached structured-view spawn.
 /// `CapacityFull` is surfaced verbatim so the UI shows the capacity banner.
 pub(crate) fn structured_spawn_error_message(err: &SupervisorError, agent: &str) -> String {
@@ -352,6 +367,10 @@ pub(crate) fn spawn_request_for(
         expected_lifecycle_generation: instance.lifecycle_generation,
         session_id: instance.id.clone(),
         agent,
+        agent_explicit: instance
+            .agent_name
+            .as_deref()
+            .is_some_and(|name| !name.is_empty()),
         tool: instance.tool.clone(),
         cwd: PathBuf::from(&instance.project_path),
         config_path: instance.repo_config_path().to_path_buf(),

@@ -2646,7 +2646,12 @@ impl SessionService {
                     ),
                     None => None,
                 };
-                if pinned.is_some_and(|pinned| pinned != cut.execution) {
+                // Launch provenance and presentation do not change prompt execution.
+                if pinned.is_some_and(|mut pinned| {
+                    pinned.launched.clone_from(&cut.execution.launched);
+                    pinned.presentation.clone_from(&cut.execution.presentation);
+                    pinned != cut.execution
+                }) {
                     tracing::info!(
                         target: "acp.queue",
                         session = %id,
@@ -9198,15 +9203,23 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
             .clone();
         let mut pin = core.clone();
         pin.clear_aliases = vec!["/reset".into()];
-        service.acp_supervisor.test_pin(id, "claude", pin).await;
+        pin.launched = Some(crate::acp::agent_profiles::Launched::OwnCommand);
+        pin.presentation = Some(crate::acp::agent_profiles::Presentation {
+            agent: "claude".into(),
+            display_name: "Launch label".into(),
+        });
+        service
+            .acp_supervisor
+            .test_pin(id, "claude", pin.clone())
+            .await;
         let cut = crate::acp::supervisor::Classified {
             agent: "claude".into(),
             execution: core,
         };
-        let request = SendTurnRequest {
+        let request = |text| SendTurnRequest {
             resume_reservation: None,
             resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
-            text: "/reset",
+            text,
             attachments: &[],
             woke_idle_dormant: false,
             prompt_ids: Vec::new(),
@@ -9216,11 +9229,25 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let outcome = service
-            .send_classified_turn(&SessionCaller::User, id, request, Some(cut))
+            .send_classified_turn(&SessionCaller::User, id, request("/reset"), Some(cut))
             .await;
         assert!(matches!(outcome, Err(SendTurnError::AgentChanged)));
         service.acp_supervisor.test_flush_worker_commands(id).await;
         assert!(recorded.lock().unwrap().is_empty());
+
+        // A batch cut before launch has no provenance or presentation evidence.
+        pin.launched = None;
+        pin.presentation = None;
+        let cut = crate::acp::supervisor::Classified {
+            agent: "claude".into(),
+            execution: pin,
+        };
+        let outcome = service
+            .send_classified_turn(&SessionCaller::User, id, request("hello"), Some(cut))
+            .await;
+        assert!(!matches!(outcome, Err(SendTurnError::AgentChanged)));
+        service.acp_supervisor.test_flush_worker_commands(id).await;
+        assert_eq!(*recorded.lock().unwrap(), ["prompt"]);
         crate::process::worker_registry::delete(id).ok();
     }
 

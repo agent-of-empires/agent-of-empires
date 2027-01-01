@@ -74,8 +74,8 @@ pub use runner::TestRunner;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
 pub(crate) use spawn::{
-    allowlisted_env_pairs_for, host_environment_denyreason, prepend_path_dirs,
-    provider_env_denyreason,
+    allowlisted_env_pairs_for, configured_env_value, host_environment_denyreason,
+    prepend_path_dirs, provider_env_denyreason,
 };
 pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
 pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};

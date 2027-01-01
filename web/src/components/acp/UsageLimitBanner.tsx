@@ -3,9 +3,10 @@ import { Link } from "react-router-dom";
 
 import { type RespawnState, useRespawnSession } from "../../hooks/useRespawnSession";
 import type { AcpState, AuthStatus } from "../../lib/acpTypes";
-import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { useRunningAgent, useSessionAgentNames } from "../../lib/sessionAgentName";
 import { useAgentProfile } from "../../lib/agentProfileContext";
-import { fetchAccountTargets, fetchAgents, switchSessionAccount } from "../../lib/api";
+import { fetchAccountTargets, fetchAcpAgents, switchSessionAccount } from "../../lib/api";
+import { currentEntryFor } from "../../lib/acpAgentTargets";
 import {
   clearPendingSwitchAccount,
   getPendingSwitchAccount,
@@ -79,8 +80,9 @@ export function UsageLimitBanner({
     return () => clearInterval(tick);
   }, []);
 
-  const agentName = useAgentDisplayNames();
-  const name = agent ? agentName(agent) : null;
+  const agentName = useSessionAgentNames();
+  const runningAgent = useRunningAgent();
+  const name = agent ? agentName(runningAgent(agent)) : null;
   const parsed = rateLimit.resets_at ? new Date(rateLimit.resets_at) : null;
   const reset = parsed && !Number.isNaN(parsed.getTime()) ? parsed : null;
   const lifted = reset !== null && now >= reset.getTime();
@@ -209,26 +211,32 @@ export function UsageLimitBanner({
 }
 
 /** Other Agents a limited Session could continue in; empty until loaded, and read only while `limited`. */
-function useSwitchTargets(current: string | null, limited: boolean): { targets: string[]; listFailed: boolean } {
+function useSwitchTargets(
+  sessionId: string,
+  running: string | null,
+  limited: boolean,
+): { targets: string[]; listFailed: boolean } {
   const [targets, setTargets] = useState<string[]>([]);
   const [listFailed, setListFailed] = useState(false);
   useEffect(() => {
     if (!limited) return;
     let cancelled = false;
-    void fetchAgents().then((agents) => {
-      if (cancelled) return;
-      setListFailed(agents === null);
-      setTargets(
-        (agents ?? [])
-          .filter((a) => a.acp_capable && a.installed && a.acp_installed && a.acp_allowed !== false)
-          .map((a) => a.name)
-          .filter((name) => name !== current),
-      );
-    });
+    void fetchAcpAgents(sessionId)
+      .then((agents) => {
+        if (cancelled) return;
+        const current = currentEntryFor(agents, running);
+        setListFailed(false);
+        setTargets(agents.filter((a) => a !== current && a.switch_ready === true).map((a) => a.name));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setListFailed(true);
+        setTargets([]);
+      });
     return () => {
       cancelled = true;
     };
-  }, [current, limited]);
+  }, [sessionId, running, limited]);
   return { targets, listFailed };
 }
 
@@ -282,7 +290,8 @@ export function UsageLimitSection({
 }) {
   // A limit with no reported reset still needs a key, and a cleared limit ends the incident.
   const resume = useRespawnSession(sessionId, rateLimit ? (rateLimit.resets_at ?? "unknown") : null);
-  const { targets, listFailed } = useSwitchTargets(agent, rateLimit !== null);
+  const runningAgent = useRunningAgent();
+  const { targets, listFailed } = useSwitchTargets(sessionId, runningAgent(agent), rateLimit !== null);
   const { targets: accountTargets, listFailed: accountListFailed } = useAccountTargets(sessionId, rateLimit !== null);
   // Also opened from the sidebar row's "Switch account" item, limited or not.
   const [accountOpen, setAccountOpen] = useState(false);

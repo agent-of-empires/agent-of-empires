@@ -812,7 +812,7 @@ host_only = true
 pub(crate) fn install_zeta_acp_plugin(extra: &str) {
     let dir = crate::plugin::plugins_dir().unwrap().join("aoe.zeta");
     std::fs::create_dir_all(dir.join("bin")).unwrap();
-    std::fs::write(dir.join("bin/proxy"), "").unwrap();
+    write_stub_adapter(&dir.join("bin"), "proxy");
     install_agent_plugin(
         "aoe.zeta",
         &format!(

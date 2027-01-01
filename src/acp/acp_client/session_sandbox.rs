@@ -426,9 +426,13 @@ mod tests {
 
         let argv = super::super::runner::agent_argv(
             Some(&proxy),
-            &sandbox_argv.docker_binary,
+            sandbox_argv.docker_binary.as_ref(),
             &sandbox_argv.docker_args,
         );
+        let argv: Vec<String> = argv
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect();
 
         assert_eq!(
             argv[..3],

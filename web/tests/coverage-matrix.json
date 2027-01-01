@@ -5137,12 +5137,22 @@
       "id": "acp.switch-agent-manual",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/SwitchAgentModal.test.tsx", "src/lib/api.test.ts"],
+      "specs": [
+        "src/components/acp/SwitchAgentModal.test.tsx",
+        "src/components/acp/UsageLimitBanner.test.tsx",
+        "src/components/acp/SessionConfigControls.test.tsx",
+        "src/lib/api.test.ts"
+      ],
       "components": [
         "web/src/components/acp/SwitchAgentModal.tsx",
         "web/src/components/acp/Composer.tsx",
-        "web/src/lib/api.ts"
-      ]
+        "web/src/lib/api.ts",
+        "web/src/lib/sessionAgentName.ts",
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/UsageLimitBanner.tsx",
+        "web/src/components/acp/SessionConfigControls.tsx"
+      ],
+      "notes": "The switch dialog lists agents for the Session (GET /api/acp/agents?session_id=). The dialog and the usage limit banner name the Session's own agent as its session row does."
     },
     {
       "id": "acp.switch-agent-context-menu",
@@ -6335,7 +6345,7 @@
         "src/components/__tests__/SessionRowTriage.test.tsx",
         "src/hooks/__tests__/useSessionsPolling.test.tsx"
       ],
-      "components": ["web/src/components/sidebar/RowBadges.tsx"]
+      "components": ["web/src/components/sidebar/RowBadges.tsx", "web/src/components/sidebar/sessionQueuedReason.ts"]
     },
     {
       "id": "story.sidebar-rate-limit",

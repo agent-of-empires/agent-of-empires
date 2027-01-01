@@ -93,6 +93,9 @@ pub struct Check {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ItemStart {
     pub agent: String,
+    /// The name to show for `agent`; absent from an older daemon.
+    #[serde(default)]
+    pub agent_display_name: Option<String>,
     pub view: String,
     #[serde(default)]
     pub worktree: bool,

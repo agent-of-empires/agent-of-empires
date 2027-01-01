@@ -742,6 +742,7 @@ pub fn spawn_request(session_id: &str) -> SpawnRequest {
         provider: None,
         session_id: session_id.into(),
         agent: "claude-code".into(),
+        agent_explicit: false,
         tool: "claude-code".into(),
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),

@@ -20,6 +20,7 @@ import { pickWorkerStoppedVariant, showWorkerStoppingBanner } from "./workerStop
 export function SessionBanners({
   sessionId,
   tool,
+  agentName,
   state,
   acpWorkerState,
   sessionStopped,
@@ -38,6 +39,8 @@ export function SessionBanners({
   sessionId: string;
   /** The session's `tool`, for the sandbox login a startup error offers. */
   tool?: string | null;
+  /** The name of what the Session runs. */
+  agentName?: string;
   state: AcpState;
   /** Set while a new Session starts: the Agent, as copy names it. */
   startingAgent: string | null;
@@ -215,7 +218,7 @@ export function SessionBanners({
         <StartupWaitLine
           key={`${sessionId}:${state.restartEpoch}`}
           sessionId={sessionId}
-          agent={clockAgent ?? state.agent ?? tool ?? "agent"}
+          agent={clockAgent ?? agentName ?? state.agent ?? tool ?? "agent"}
           visible={needsRecovery || visibleStart}
           unresolved={needsRecovery}
           canType={state.establishmentRevision === null || state.promptWakeEligible}

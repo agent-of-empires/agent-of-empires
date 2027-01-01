@@ -22,6 +22,7 @@ pub fn pinned_adapter_block(
     )
 }
 
+/// Whether `command` can be started: an executable regular file on PATH, or at its path.
 pub fn command_present(spec: &crate::acp::AgentSpec) -> bool {
     command_present_with(spec, Config::load_or_warn)
 }
@@ -34,15 +35,14 @@ pub fn command_present_with<C: std::borrow::Borrow<Config>>(
     if command.contains("${aoe_data_dir}") {
         return crate::session::get_app_dir()
             .map(|dir| {
-                std::path::Path::new(&command.replace("${aoe_data_dir}", &dir.to_string_lossy()))
-                    .exists()
+                find_in_path(&command.replace("${aoe_data_dir}", &dir.to_string_lossy())).is_some()
             })
             .unwrap_or(false);
     }
     if command.contains("${") {
         false
     } else if command.contains('/') || command.contains('\\') {
-        std::path::Path::new(command).exists()
+        find_in_path(command).is_some()
     } else {
         if let Some(adapter) = spec.adapter_ref() {
             return pinned_adapter_block(&adapter, config().borrow()).is_none();

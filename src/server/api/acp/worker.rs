@@ -3,6 +3,7 @@
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::acp::agent_profiles::Launched;
 use crate::acp::event_store::ControlKnowledge::{self, Indeterminate, Known};
 use crate::acp::protocol::{
     StopAcpWorkerBody, StopAcpWorkerReceipt, SwitchAgentRequest, SwitchAgentResponse,
@@ -17,7 +18,8 @@ use crate::server::acp_reconciler::{
 };
 use crate::server::api::find_instance;
 use crate::server::api::sessions::{
-    stop_structured_with_commit, worker_stop_refused, StructuredStopTarget,
+    cityhall_block_non_structured, stop_structured_with_commit, worker_stop_refused,
+    StructuredStopTarget,
 };
 
 use super::*;
@@ -340,6 +342,7 @@ async fn spawn_acp_inner(
         .map(|p| (p.key.clone(), p.value.clone()))
         .collect();
     let explicit = req.agent.as_deref().or(instance.agent_name.as_deref());
+    let agent_explicit = explicit.is_some_and(|name| !name.is_empty());
     let agent = pick_agent(&state, &instance, explicit).await;
     let (native, exclusion) = match launch_store_for(&state, &instance, exclusion).await {
         Ok(store) => store,
@@ -472,6 +475,7 @@ async fn spawn_acp_inner(
     }
     let request = SpawnRequest {
         launch_admission: Some(admission),
+        agent_explicit,
         additional_dirs: req.additional_dirs,
         provider_env: launch_env(
             req.provider_env,
@@ -900,6 +904,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             .into_response();
     }
     let explicit = req.agent.clone().or_else(|| instance.agent_name.clone());
+    let agent_explicit = explicit.as_deref().is_some_and(|name| !name.is_empty());
     let agent = pick_agent(&state, &instance, explicit.as_deref()).await;
     if instance.source_profile != preflight_instance.source_profile
         || instance.project_path != preflight_instance.project_path
@@ -1139,6 +1144,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     }
     let request = SpawnRequest {
         launch_admission: Some(admission),
+        agent_explicit,
         additional_dirs: req.additional_dirs,
         provider_env: launch_env(
             req.provider_env,
@@ -2062,36 +2068,157 @@ async fn stop_acp_worker_inner(
 #[derive(Debug, Serialize)]
 pub struct AcpAgentInfo {
     pub name: String,
+    pub display_name: String,
+    /// Other ids, such as its tool, whose launch runs this agent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// Whether the Session's live worker runs this row. Absent without a live worker whose
+    /// launch was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<bool>,
+    /// Whether the target passes switch launch preflight for this Session, not a launch
+    /// guarantee. Independent of `current` and absent on the unscoped list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch_ready: Option<bool>,
     pub description: String,
     pub command: String,
     #[serde(skip_serializing_if = "crate::agents::AgentLifecycle::is_active")]
     pub lifecycle: crate::agents::AgentLifecycle,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct AcpAgentsQuery {
+    /// Name agents as this session spawns them, not as the served profile does.
+    pub session_id: Option<String>,
+}
+
 /// Built-in ACP registry entries the operator policy permits.
-pub async fn list_acp_agents(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn list_acp_agents(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<AcpAgentsQuery>,
+) -> Response {
+    let scoped = if let Some(id) = query.session_id {
+        if let Some(response) = cityhall_block_non_structured(&state, &id).await {
+            return response;
+        }
+        let Some(instance) = find_instance(&state, &id).await else {
+            return session_not_found();
+        };
+        let running = state
+            .acp_supervisor
+            .pinned(&id)
+            .await
+            .map(|pin| (pin.execution.launched, pin.agent));
+        Some((instance, running))
+    } else {
+        None
+    };
     let registry = state.acp_supervisor.registry_snapshot().await;
     let policy = super::super::agent_policy().await;
-    Json(acp_agent_entries(&registry, &policy)).into_response()
+    let entries = if let Some((instance, running)) = scoped {
+        match tokio::task::spawn_blocking(move || {
+            let config = switch_config(&instance);
+            let mut entries = acp_agent_entries(
+                &registry,
+                &policy,
+                &config,
+                Some(&instance),
+                running.as_ref(),
+            );
+            // Only an unnamed Session spawns its tool's `agent_detect_as` base.
+            if instance.agent_name.as_deref().is_none_or(str::is_empty) {
+                if let Some(base) = entries
+                    .iter_mut()
+                    .find(|entry| registry.wraps(&instance.tool, &entry.name, &config.session))
+                {
+                    base.aliases.push(instance.tool.clone());
+                }
+            }
+            entries
+        })
+        .await
+        {
+            Ok(entries) => entries,
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("switch target list task failed: {error}"),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        let config = state
+            .blocking_on_served_profile(
+                crate::session::config::profile_config::resolve_config_or_warn,
+            )
+            .await
+            .unwrap_or_default();
+        acp_agent_entries(&registry, &policy, &config, None, None)
+    };
+    Json(entries).into_response()
 }
 
 fn acp_agent_entries(
     registry: &crate::acp::AgentRegistry,
     policy: &crate::acp::agent_policy::AgentPolicy,
+    config: &crate::session::Config,
+    instance: Option<&crate::session::Instance>,
+    running: Option<&(Option<Launched>, String)>,
 ) -> Vec<AcpAgentInfo> {
+    let session = &config.session;
     let mut entries: Vec<AcpAgentInfo> = registry
         .list()
         .into_iter()
         .filter(|(name, _)| policy.allows(name))
-        .map(|(name, spec)| AcpAgentInfo {
-            name: name.clone(),
-            description: spec.description.clone(),
-            command: spec.command.clone(),
-            lifecycle: crate::agents::registry_lifecycle(name),
+        .map(|(name, spec)| {
+            let switch_ready =
+                instance.map(|instance| switch_launch(registry, instance, config, name).is_none());
+            AcpAgentInfo {
+                name: name.clone(),
+                display_name: registry.display_name(name, session).to_string(),
+                aliases: session_aliases(registry, session, name),
+                current: running.map(|(launched, agent)| {
+                    let launches = Launched::of(registry, session, name);
+                    already_runs(launched.as_ref(), agent, name, &launches)
+                }),
+                switch_ready,
+                description: spec.description.clone(),
+                command: spec.command.clone(),
+                lifecycle: crate::agents::registry_lifecycle(name),
+            }
         })
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     entries
+}
+
+/// The other ids of row `id` whose sessions spawn it under the user's config.
+fn session_aliases(
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    id: &str,
+) -> Vec<String> {
+    let runs_this = |name: &str| {
+        registry
+            .launched_row(name, session)
+            .is_some_and(|row| row.id == id)
+    };
+    // The user's own command for the id takes the row's place.
+    if !runs_this(id) {
+        return Vec::new();
+    }
+    let mut aliases: Vec<String> = registry
+        .agents
+        .get(id)
+        .into_iter()
+        .flat_map(|row| row.launch_names())
+        .filter(|name| *name != id && runs_this(name))
+        .map(str::to_string)
+        .collect();
+    aliases.sort();
+    aliases.dedup();
+    aliases
 }
 
 /// `GET /api/acp/launches`: how this Daemon starts each agent it finds on `PATH`, whatever
@@ -2135,6 +2262,122 @@ pub async fn get_option_catalog() -> impl IntoResponse {
     Json(catalog).into_response()
 }
 
+/// Whether the Session's `agent`, launched as `running`, already runs what a switch to `name`
+/// launches. A worker that recorded no launch is known by its id alone.
+fn already_runs(running: Option<&Launched>, agent: &str, name: &str, launches: &Launched) -> bool {
+    running.map_or(name == agent, |running| {
+        running.same_adapter(launches)
+            && (name == agent || matches!(running, Launched::Row { id, .. } if id == name))
+    })
+}
+
+/// Why a switch target is certain not to start. Only POST renders the refusal.
+enum CannotStart {
+    NoDefinition,
+    Unusable(String),
+    InvalidOverride(SupervisorError),
+    NoAdapter(Box<crate::acp::AgentSpec>),
+}
+
+fn switch_config(instance: &crate::session::Instance) -> crate::session::Config {
+    crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+        &instance.source_profile,
+        instance.repo_config_path(),
+    )
+}
+
+/// The launch preflight shared by the Session target list and POST. Never stricter than the
+/// launch: a sandboxed Session's adapter is the container's. Call off the runtime.
+fn switch_launch(
+    registry: &crate::acp::AgentRegistry,
+    instance: &crate::session::Instance,
+    config: &crate::session::Config,
+    target: &str,
+) -> Option<CannotStart> {
+    let resolved = match registry.resolve_spec(target, &config.session) {
+        Ok(Some(resolved)) => resolved,
+        Ok(None) => return Some(CannotStart::NoDefinition),
+        Err(cause) => return Some(CannotStart::Unusable(cause)),
+    };
+    let mut spec = resolved.spec;
+    if let Some(command) =
+        crate::acp::supervisor::command_override_for_spawn(&instance.tool, &instance.command)
+    {
+        if let Err(error) = crate::acp::supervisor::apply_agent_command_override(
+            target,
+            resolved.from_registry,
+            &command,
+            &mut spec,
+        ) {
+            return Some(CannotStart::InvalidOverride(error));
+        }
+    }
+    if instance.is_sandboxed() {
+        return None;
+    }
+    // A neutral boot can't rescue a missing adapter: it either runs the same command, or the
+    // failure is not the proxy's.
+    let project = Some(std::path::Path::new(&instance.project_path));
+    if crate::session::builder::structured::adapter_reachable(&spec, project, config) {
+        return None;
+    }
+    Some(CannotStart::NoAdapter(Box::new(spec)))
+}
+
+fn switch_refusal(
+    instance: &crate::session::Instance,
+    target: &str,
+    label: &str,
+    config: &crate::session::Config,
+    why: CannotStart,
+) -> Response {
+    let session = &instance.id;
+    let refused = format!("{label} can't start for this Session, so the Session was not switched.");
+    let cause: &dyn std::fmt::Display = match &why {
+        CannotStart::NoDefinition => &"no agent definition resolves",
+        CannotStart::Unusable(cause) => cause,
+        CannotStart::InvalidOverride(error) => error,
+        CannotStart::NoAdapter(spec) => {
+            let project = Some(std::path::Path::new(&instance.project_path));
+            let reason =
+                crate::session::builder::structured::adapter_block_reason(spec, project, config);
+            tracing::warn!(
+                target: "acp.switch",
+                session = %session,
+                to = %target,
+                command = %spec.command,
+                "refusing agent switch: no adapter to launch"
+            );
+            let message = match reason {
+                Some(reason) => format!("{refused} {}.", reason.trim_end_matches('.')),
+                None => format!(
+                    "{refused} The command that starts it was not found or can't be run. Check \
+                     the setup steps for {label} and try again, or pick another Agent."
+                ),
+            };
+            return super::super::api_error(
+                StatusCode::BAD_REQUEST,
+                "acp_adapter_missing",
+                message,
+            );
+        }
+    };
+    tracing::warn!(
+        target: "acp.switch",
+        session = %session,
+        to = %target,
+        %cause,
+        "refusing agent switch: the target can't be launched"
+    );
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::AgentUnavailable,
+        format!(
+            "{refused} Its command or plugin can't be used as it is. Check the setup \
+             steps for {label} and try again, or pick another Agent."
+        ),
+    )
+}
+
 /// Validate a switch target before the current worker is torn down, returning
 /// the agent the session is switching away from.
 async fn check_switch_target(
@@ -2164,15 +2407,41 @@ async fn check_switch_target(
         )
             .into_response());
     }
-    let from_agent = pick_agent(state, instance, instance.agent_name.as_deref()).await;
-    if from_agent == target {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("session is already using {target}"),
+    // A live worker may run another Agent than the row names, or something other than what
+    // that name launches now.
+    let (from_agent, running) = match state.acp_supervisor.pinned(&instance.id).await {
+        Some(pin) => (pin.agent, pin.execution.launched),
+        None => {
+            let next = pick_agent(state, instance, instance.agent_name.as_deref()).await;
+            (next, None)
+        }
+    };
+    let registry = state.acp_supervisor.registry_snapshot().await;
+    let (probe, name) = (instance.clone(), target.to_string());
+    tokio::task::spawn_blocking(move || {
+        let config = switch_config(&probe);
+        let launches = Launched::of(&registry, &config.session, &name);
+        if already_runs(running.as_ref(), &from_agent, &name, &launches) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("session is already using {name}"),
+            )
+                .into_response());
+        }
+        if let Some(why) = switch_launch(&registry, &probe, &config, &name) {
+            let label = registry.display_name(&name, &config.session);
+            return Err(switch_refusal(&probe, &name, &label, &config, why));
+        }
+        Ok(from_agent)
+    })
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("switch check task failed: {error}"),
         )
-            .into_response());
-    }
-    Ok(from_agent)
+            .into_response()
+    })?
 }
 
 async fn complete_agent_switch(
@@ -2509,6 +2778,7 @@ async fn switch_acp_agent_inner(
     }
     let request = SpawnRequest {
         launch_admission: Some(admission),
+        agent_explicit: true,
         sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Fresh,
         model: model.clone(),
         effort: None,
@@ -2732,13 +3002,44 @@ async fn switch_acp_provider_inner(
             "The structured session launch is not finalized",
         );
     }
-    let agent = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
-    // The routing flags are Claude-specific; no other adapter reads them.
-    if !matches!(agent.as_str(), "claude" | "claude-code") {
+    let is_claude = |name: &str| matches!(name, "claude" | "claude-code");
+    let is_claude_adapter =
+        |launched: &Launched| matches!(launched, Launched::Row { id, .. } if is_claude(id));
+    // The adapter decides whether it reads Claude's routing flags. The spawn key still
+    // decides what to restart: a neutral boot can replace the adapter but keep its alias.
+    let (agent, agent_explicit, supports_provider_switch) =
+        match state.acp_supervisor.pinned(&id).await {
+            Some(pin) => {
+                let supports = match pin.execution.launched.as_ref() {
+                    Some(launched) => is_claude_adapter(launched),
+                    // A legacy pin has only its launch key; don't infer past execution
+                    // from the current registry or from a display name.
+                    None => !pin.execution.own_command && is_claude(&pin.agent),
+                };
+                // Only captured logical-tool presentation proves this backend came from the
+                // implicit wrapper. An older pin without presentation must not invent one.
+                let agent_explicit = pin
+                    .execution
+                    .presentation
+                    .as_ref()
+                    .is_none_or(|presentation| presentation.agent != instance.tool);
+                (pin.agent, agent_explicit, supports)
+            }
+            None => {
+                let agent = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
+                let agent_explicit = instance
+                    .agent_name
+                    .as_deref()
+                    .is_some_and(|name| !name.is_empty());
+                let supports = is_claude(&agent);
+                (agent, agent_explicit, supports)
+            }
+        };
+    if !supports_provider_switch {
         return super::super::api_error(
             StatusCode::CONFLICT,
             "provider_switch_unsupported",
-            format!("provider switching is Claude-only; this session runs {agent}"),
+            format!("provider switching requires a Claude adapter (selected agent: {agent})"),
         );
     }
     if instance.agent_provider.as_deref() == Some(provider.as_str()) {
@@ -2895,7 +3196,7 @@ async fn switch_acp_provider_inner(
                 native,
                 updated.clone(),
                 exclusion,
-                None,
+                Some(agent.clone()),
                 Vec::new(),
             )
             .await
@@ -2914,6 +3215,7 @@ async fn switch_acp_provider_inner(
     }
     let request = SpawnRequest {
         launch_admission: Some(admission),
+        agent_explicit,
         ..spawn_request_for(&updated, agent, sandbox_info)
     };
     drop(exclusion);
@@ -2941,6 +3243,353 @@ async fn switch_acp_provider_inner(
 mod tests {
     use super::*;
     use crate::session::SessionStore as _;
+
+    const ZETA_MANIFEST: &str = "id = \"acme.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\n\
+         api_version = 37\ncapabilities = [\"acp.agent.provide\"]\n\
+         [[agent_integrations]]\ntool = \"zeta\"\n\
+         [agent_integrations.acp]\nid = \"zeta-acp\"\ndisplay_name = \"Zeta Agent\"\n\
+         failure_policy = \"refuse\"\n[agent_integrations.acp.proxy]\n\
+         command = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 4\n";
+
+    #[test]
+    fn acp_agent_entries_carry_the_declared_plugin_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        crate::session::test_support::write_stub_adapter(&dir.path().join("bin"), "proxy");
+        let plugin = crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(ZETA_MANIFEST).unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: Some(dir.path().to_path_buf()),
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let registry = crate::acp::AgentRegistry::with_snapshot(
+            &crate::plugin::PluginRegistry::from_test_plugins(vec![plugin]),
+        );
+        let policy = crate::acp::agent_policy::AgentPolicy::for_test(false, &[]);
+        let mut config = crate::session::Config::default();
+        let entry = |config: &_, id: &str| {
+            let entries = acp_agent_entries(&registry, &policy, config, None, None);
+            entries.into_iter().find(|e| e.name == id).unwrap()
+        };
+        let zeta = entry(&config, "zeta-acp");
+        assert_eq!(zeta.display_name, "Zeta Agent");
+        assert_eq!(zeta.aliases, ["zeta"]);
+        for (id, other) in [("claude", "claude-code"), ("claude-code", "claude")] {
+            assert!(!entry(&config, id).aliases.iter().any(|a| a == other));
+        }
+
+        for name in ["zeta", "zeta-acp"] {
+            config.session.agent_acp_cmd = [(name.to_string(), "my-zeta acp".to_string())].into();
+            assert!(entry(&config, "zeta-acp").aliases.is_empty(), "{name}");
+        }
+
+        // `config` now gives `zeta-acp` the user's own command.
+        let row = Launched::of(&registry, &Default::default(), "zeta-acp");
+        // A built-in adapter that ran under the id before the plugin's row did.
+        let builtin = Launched::Row {
+            id: "zeta-acp".into(),
+            source: crate::acp::resolved_agent::AcpAgentSource::Builtin,
+            display_name: None,
+        };
+        let plain = crate::session::Config::default();
+        // The launch name doesn't decide what a worker runs.
+        let mut renamed = row.clone();
+        if let Launched::Row { display_name, .. } = &mut renamed {
+            *display_name = Some("Old Name".into());
+        }
+        for (config, launched, agent, current) in [
+            (&plain, Some(renamed), "zeta-acp", true),
+            (&plain, Some(row.clone()), "zeta", true),
+            (&plain, Some(builtin), "zeta-acp", false),
+            (&config, Some(row), "zeta-acp", false),
+            (&config, Some(Launched::OwnCommand), "zeta-acp", true),
+            (&config, Some(Launched::OwnCommand), "claude", false),
+            (&plain, None, "zeta-acp", true),
+        ] {
+            let running = (launched, agent.to_string());
+            let entries = acp_agent_entries(&registry, &policy, config, None, Some(&running));
+            let zeta = entries.iter().find(|e| e.name == "zeta-acp").unwrap();
+            assert_eq!(zeta.current, Some(current), "{running:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn agent_names_follow_the_sessions_own_profile() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let proxy = crate::plugin::plugins_dir().unwrap().join("acme.zeta/bin");
+        std::fs::create_dir_all(&proxy).unwrap();
+        crate::session::test_support::write_stub_adapter(&proxy, "proxy");
+        crate::session::test_support::install_agent_plugin("acme.zeta", ZETA_MANIFEST);
+        let work = toml::from_str("[session.agent_acp_cmd]\nzeta = \"my-zeta acp\"").unwrap();
+        crate::session::save_profile_config("work", &work).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let rows = ["work", "default"].map(|profile| {
+            let mut row = crate::session::Instance::new("zeta", project.path().to_str().unwrap());
+            row.tool = "zeta".into();
+            row.runtime = crate::session::View::Structured;
+            row.source_profile = profile.into();
+            row
+        });
+        let id = rows[0].id.clone();
+        let state = crate::server::test_support::build_test_app_state(rows.into());
+
+        let workers = Default::default();
+        let listed =
+            crate::server::api::sessions::project_sessions(&state, &workers, &Default::default())
+                .await
+                .unwrap();
+        let names = listed.iter().map(|s| s.acp_agent_display_name.as_deref());
+        assert!(names.eq([Some("zeta"), Some("Zeta Agent")]));
+
+        for (session_id, aliases) in [(Some(id.clone()), 0), (None, 1)] {
+            let scoped = session_id.is_some();
+            let query = axum::extract::Query(AcpAgentsQuery { session_id });
+            let response = list_acp_agents(State(state.clone()), query).await;
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+            let entries: serde_json::Value = serde_json::from_slice(&body.await.unwrap()).unwrap();
+            let mut entries = entries.as_array().unwrap().iter();
+            let zeta = entries.find(|e| e["name"] == "zeta-acp").unwrap();
+            let found = zeta["aliases"].as_array().map_or(0, Vec::len);
+            assert_eq!(found, aliases, "{zeta}");
+            assert_eq!(zeta.get("switch_ready").is_some(), scoped, "{zeta}");
+        }
+
+        // The live plugin launch and the configured replacement have the same ID.
+        let registry = state.acp_supervisor.registry_snapshot().await;
+        let launched = Launched::of(&registry, &Default::default(), "zeta-acp");
+        state.acp_supervisor.test_insert_worker(&id).await;
+        state
+            .acp_supervisor
+            .test_pin(
+                &id,
+                "zeta-acp",
+                crate::acp::agent_profiles::Execution {
+                    launched: Some(launched),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let bin = tempfile::tempdir().unwrap();
+        let command = bin.path().join("replacement");
+        let command = shell_words::quote(command.to_str().unwrap());
+        let work = toml::from_str(&format!(
+            "[session.agent_acp_cmd]\nzeta = \"my-zeta acp\"\nzeta-acp = {}\n",
+            toml::Value::String(command.into_owned())
+        ))
+        .unwrap();
+        crate::session::save_profile_config("work", &work).unwrap();
+
+        for ready in [false, true] {
+            if ready {
+                crate::session::test_support::write_stub_adapter(bin.path(), "replacement");
+            }
+            let query = axum::extract::Query(AcpAgentsQuery {
+                session_id: Some(id.clone()),
+            });
+            let response = list_acp_agents(State(state.clone()), query).await;
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let entries: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+            let zeta = entries.iter().find(|e| e["name"] == "zeta-acp").unwrap();
+            assert_eq!(zeta["current"], false, "{zeta}");
+            assert_eq!(zeta["switch_ready"], ready, "{zeta}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_live_worker_keeps_its_launch_name_after_its_takeover_is_disabled() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let bin = crate::plugin::plugins_dir().unwrap().join("aoe.zeta/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::session::test_support::write_stub_adapter(&bin, "proxy");
+        let manifest = ZETA_MANIFEST
+            .replace("acme.zeta", "aoe.zeta")
+            .replace("tool = \"zeta\"", "tool = \"claude\"")
+            .replace("id = \"zeta-acp\"", "id = \"claude\"")
+            // A takeover that inherits the built-in env needs a grant the fixture doesn't give.
+            + "[agent_integrations.acp.env]\nallowlist = [\"ZZ_KEY\"]\n";
+        crate::session::test_support::install_agent_plugin("aoe.zeta", &manifest);
+        let mut row = crate::session::Instance::new("claude", "/tmp/aoe-zeta");
+        row.runtime = crate::session::View::Structured;
+        row.source_profile = "default".into();
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        state.acp_supervisor.test_insert_worker(&id).await;
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let row = registry.resolved("claude").unwrap();
+        assert_eq!(row.display_name, "Zeta Agent", "{:?}", row.unavailable);
+        let execution = crate::acp::agent_profiles::Execution {
+            launched: Some(Launched::of(&registry, &Default::default(), "claude")),
+            ..Default::default()
+        };
+        state
+            .acp_supervisor
+            .test_pin(&id, "claude", execution)
+            .await;
+
+        crate::session::update_config(|config| {
+            config.plugins.get_mut("aoe.zeta").unwrap().enabled = false;
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+
+        let workers = Default::default();
+        let listed =
+            crate::server::api::sessions::project_sessions(&state, &workers, &Default::default())
+                .await
+                .unwrap();
+        let name = listed[0].acp_agent_display_name.as_deref();
+        assert_eq!(name, Some("Zeta Agent"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_live_worker_on_another_agent_than_the_row_is_what_runs() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            for name in ["alpha", "beta"] {
+                let command = format!("/nonexistent/{name}-acp");
+                config.session.agent_acp_cmd.insert(name.into(), command);
+            }
+        })
+        .unwrap();
+        let mut row = crate::session::Instance::new("alpha", "/tmp/aoe-alpha");
+        row.agent_name = Some("alpha".into());
+        row.runtime = crate::session::View::Structured;
+        row.source_profile = "default".into();
+        crate::server::test_support::select_retained_for_test(&mut row);
+        let id = row.id.clone();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        state.acp_supervisor.test_insert_worker(&id).await;
+        let execution = crate::acp::agent_profiles::Execution {
+            launched: Some(Launched::OwnCommand),
+            ..Default::default()
+        };
+        state.acp_supervisor.test_pin(&id, "beta", execution).await;
+
+        let workers = Default::default();
+        let listed =
+            crate::server::api::sessions::project_sessions(&state, &workers, &Default::default())
+                .await
+                .unwrap();
+        assert_eq!(listed[0].acp_agent_display_name.as_deref(), Some("beta"));
+        let wire = serde_json::to_value(&listed[0]).unwrap();
+        assert_eq!(wire["acp_worker_agent"], "beta");
+        for (target, refusal) in [("alpha", "was not found"), ("beta", "already using beta")] {
+            let request = SwitchAgentRequest {
+                target: target.into(),
+                model: None,
+                reason: None,
+            };
+            let response =
+                switch_acp_agent(State(state.clone()), Path(id.clone()), Ok(Json(request)))
+                    .await
+                    .into_response();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+            let body = String::from_utf8(body.await.unwrap().to_vec()).unwrap();
+            assert!(body.contains(refusal), "{target}: {body}");
+        }
+    }
+
+    /// A wrapper spawns as its `agent_detect_as` base and is still named as itself.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_running_wrapper_keeps_its_own_name() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            let detect_as = &mut config.session.agent_detect_as;
+            detect_as.insert("claude-a".into(), "claude".into());
+        })
+        .unwrap();
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        // Legacy evidence identifies only the base; an explicit base launch names that base.
+        for (stored, presentation, shown, worker) in [
+            (None, Some("claude-a"), "claude-a", None),
+            (None, None, "Claude Code", Some("claude")),
+            (
+                Some("claude-a"),
+                Some("claude"),
+                "Claude Code",
+                Some("claude"),
+            ),
+        ] {
+            let mut row = crate::session::Instance::new("claude-a", "/tmp/aoe-wrapper");
+            row.tool = "claude-a".into();
+            row.agent_name = stored.map(str::to_string);
+            row.runtime = crate::session::View::Structured;
+            row.source_profile = "default".into();
+            let id = row.id.clone();
+            let state = crate::server::test_support::build_test_app_state(vec![row]);
+            state.acp_supervisor.test_insert_worker(&id).await;
+            let execution = crate::acp::agent_profiles::Execution {
+                launched: Some(Launched::of(&registry, &Default::default(), "claude")),
+                presentation: presentation.map(|agent| crate::acp::agent_profiles::Presentation {
+                    agent: agent.into(),
+                    display_name: shown.into(),
+                }),
+                ..Default::default()
+            };
+            state
+                .acp_supervisor
+                .test_pin(&id, "claude", execution)
+                .await;
+
+            for mapping in [Some("claude"), None, Some("codex")] {
+                crate::session::config::update_config(|config| {
+                    let detect_as = &mut config.session.agent_detect_as;
+                    detect_as.remove("claude-a");
+                    if let Some(base) = mapping {
+                        detect_as.insert("claude-a".into(), base.into());
+                    }
+                })
+                .unwrap();
+                let (workers, controls) = Default::default();
+                let listed =
+                    crate::server::api::sessions::project_sessions(&state, &workers, &controls)
+                        .await
+                        .unwrap();
+                assert_eq!(listed[0].acp_agent_display_name.as_deref(), Some(shown));
+                assert_eq!(listed[0].acp_worker_agent.as_deref(), worker);
+
+                let query = axum::extract::Query(AcpAgentsQuery {
+                    session_id: Some(id.clone()),
+                });
+                let response = list_acp_agents(State(state.clone()), query).await;
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+                let entries: serde_json::Value =
+                    serde_json::from_slice(&body.await.unwrap()).unwrap();
+                let claude = entries
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["name"] == "claude")
+                    .unwrap();
+                assert_eq!(claude["current"], true);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn agent_list_refuses_a_terminal_session_in_cityhall() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let row = crate::session::Instance::new("terminal", "/tmp/aoe-terminal");
+        let session_id = Some(row.id.clone());
+        let state = crate::server::test_support::build_test_app_state_cityhall(vec![row]);
+        let query = axum::extract::Query(AcpAgentsQuery { session_id });
+        let response = list_acp_agents(State(state), query).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
 
     #[test]
     fn a_pick_only_the_request_knows_marks_the_launch() {
@@ -2971,6 +3620,375 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(vec![row]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
         state
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn spawn_request_agent_override_captures_base_presentation_without_changing_row() {
+        use crate::acp::agent_profiles::Presentation;
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_detect_as
+                .insert("wrapped".into(), "omp".into());
+            // No installed adapter is needed to reach the controlled launcher.
+            config.host_hooks.before_session = vec!["true".into()];
+        })
+        .unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let mut row =
+            crate::session::Instance::new("spawn presentation", project.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.runtime = crate::session::View::Structured;
+        row.tool = "wrapped".into();
+        row.agent_name = None;
+        crate::server::test_support::select_retained_for_test(&mut row);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let (captured, mut launches) = tokio::sync::mpsc::unbounded_channel();
+        let state = crate::server::test_support::build_test_app_state_with_launcher(
+            vec![row.clone()],
+            Arc::new(move |config, _| {
+                captured.send(config.execution.unwrap()).unwrap();
+                Box::pin(async {
+                    Err(crate::acp::acp_client::AcpError::Spawn(
+                        "captured presentation".into(),
+                    ))
+                })
+            }),
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let mut implicit_adapter = None;
+        for (agent, expected) in [
+            (
+                None,
+                Presentation {
+                    agent: "wrapped".into(),
+                    display_name: "wrapped".into(),
+                },
+            ),
+            (
+                Some("omp"),
+                Presentation {
+                    agent: "omp".into(),
+                    display_name: crate::acp::display_name_for("omp").unwrap().into(),
+                },
+            ),
+        ] {
+            let response = spawn_acp(
+                State(state.clone()),
+                Path(row.id.clone()),
+                Ok(Json(SpawnAcpRequest {
+                    recovery: None,
+                    agent: agent.map(str::to_owned),
+                    model: None,
+                    additional_dirs: Vec::new(),
+                    provider_env: Vec::new(),
+                })),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let execution = launches
+                .try_recv()
+                .expect("API request reaches the launch capture");
+            assert_eq!(execution.presentation, Some(expected));
+            if agent.is_none() {
+                implicit_adapter = Some(execution.launched);
+            } else {
+                assert_eq!(Some(execution.launched), implicit_adapter);
+            }
+            let stored = crate::session::Storage::open_unwatched("default")
+                .unwrap()
+                .load()
+                .unwrap()
+                .remove(0);
+            assert_eq!(
+                stored.agent_name, None,
+                "request selection is not persisted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn provider_switch_keeps_pinned_base_or_wrapper_selection_with_unset_row_agent() {
+        use crate::acp::agent_profiles::{Execution, Launched, Presentation};
+        for (presentation, captured_adapter) in [
+            (Some("wrapped"), true),
+            (Some("claude"), true),
+            (None, true),
+            (None, false),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            crate::session::config::update_config(|config| {
+                config
+                    .session
+                    .agent_detect_as
+                    .insert("wrapped".into(), "claude".into());
+                config.host_hooks.before_session = vec!["true".into()];
+            })
+            .unwrap();
+            let project = tempfile::tempdir().unwrap();
+            let mut row = crate::session::Instance::new(
+                "provider presentation",
+                project.path().to_str().unwrap(),
+            );
+            row.source_profile = "default".into();
+            row.runtime = crate::session::View::Structured;
+            row.tool = "wrapped".into();
+            row.agent_name = None;
+            row.agent_provider = Some("anthropic".into());
+            crate::server::test_support::select_retained_for_test(&mut row);
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![row.clone()],
+            );
+            let (captured, mut launches) = tokio::sync::mpsc::unbounded_channel();
+            let state = crate::server::test_support::build_test_app_state_with_launcher(
+                vec![row.clone()],
+                Arc::new(move |config, _| {
+                    captured.send(config.execution.unwrap()).unwrap();
+                    Box::pin(async {
+                        Err(crate::acp::acp_client::AcpError::Spawn(
+                            "captured provider launch".into(),
+                        ))
+                    })
+                }),
+            );
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let registry = crate::acp::AgentRegistry::with_defaults();
+            state.acp_supervisor.test_insert_worker(&row.id).await;
+            state
+                .acp_supervisor
+                .test_pin(
+                    &row.id,
+                    "claude",
+                    Execution {
+                        launched: captured_adapter
+                            .then(|| Launched::of(&registry, &Default::default(), "claude")),
+                        presentation: presentation
+                            .map(|agent| Presentation::of(&registry, &Default::default(), agent)),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let response = switch_acp_provider(
+                State(state.clone()),
+                Path(row.id.clone()),
+                Ok(Json(SwitchProviderRequest {
+                    provider: "vertex".into(),
+                })),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let execution = launches
+                .try_recv()
+                .expect("provider replacement reaches launch");
+            let expected = presentation.unwrap_or("claude");
+            assert_eq!(
+                execution.presentation,
+                Some(Presentation::of(&registry, &Default::default(), expected)),
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn provider_switch_restarts_a_registered_alias_after_bundled_claude_fallback() {
+        use crate::acp::acp_client::{AcpClient, IncompatibleAgentError, SpawnConfig};
+        use crate::acp::event_store::EventStore;
+        use crate::acp::resolved_agent::AcpAgentSource;
+        use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
+        use crate::acp::state::StartupErrorDetail;
+        use crate::acp::supervisor::test_support::{
+            attested_test_identity, save_attested_test_record,
+        };
+        use crate::acp::supervisor::{ChannelSink, Launcher, Supervisor};
+        use crate::process::worker_registry::{ResumeAuthority, ScopeOwnership};
+        use crate::server::test_support as support;
+        use crate::session::Instance;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let bin = crate::plugin::plugins_dir().unwrap().join("aoe.zeta/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::session::test_support::write_stub_adapter(&bin, "proxy");
+        let manifest = ZETA_MANIFEST
+            .replace("acme.zeta", "aoe.zeta")
+            .replace("tool = \"zeta\"", "tool = \"claude\"")
+            .replace(
+                "id = \"zeta-acp\"",
+                "id = \"claude\"\naliases = [\"zeta-claude\"]",
+            )
+            .replace(
+                "failure_policy = \"refuse\"",
+                "failure_policy = \"neutral_boot\"",
+            )
+            + "[agent_integrations.acp.env]\nallowlist = [\"ZZ_KEY\"]\n";
+        crate::session::test_support::install_agent_plugin("aoe.zeta", &manifest);
+
+        let project = tempfile::tempdir().unwrap();
+        let mut row = Instance::new("provider fallback", project.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.runtime = crate::session::View::Structured;
+        row.tool = "claude".into();
+        row.agent_provider = Some("anthropic".into());
+        row.agent_model = Some("old-model".into());
+        row.acp_session_id = Some(uuid::Uuid::new_v4().to_string());
+        support::select_retained_for_test(&mut row);
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+
+        let control = Arc::new(FakeProcessControl::default());
+        let process = control.clone();
+        let (captured, mut launches) = tokio::sync::mpsc::unbounded_channel();
+        let launch_number = AtomicU32::new(0);
+        let launcher: Launcher = Arc::new(move |config: SpawnConfig, id| {
+            let pid = 4401 + launch_number.fetch_add(1, Ordering::Relaxed);
+            let lease = config.launch_lease.as_ref().unwrap();
+            lease.record_scope(ScopeOwnership::Unscoped);
+            assert!(lease.record_runner(attested_test_identity(pid, config.generation)));
+            save_attested_test_record(&id.0, pid, config.generation);
+            process.alive(pid);
+            let proxy = config.proxy.is_some();
+            captured.send(config).unwrap();
+            Box::pin(async move {
+                if proxy {
+                    let detail = StartupErrorDetail::InvalidProxyHello {
+                        reason: "fixture rejected the proxy hello".into(),
+                    };
+                    Err(AcpError::IncompatibleAgent(Box::new(
+                        IncompatibleAgentError {
+                            message: detail.user_message(),
+                            detail,
+                        },
+                    )))
+                } else {
+                    let (client, tx) = AcpClient::fake_for_test(id);
+                    Ok(client
+                        .with_runner_pid(pid)
+                        .with_test_owned_event_producer(tx))
+                }
+            })
+        });
+        // Generate the pin through the real fallback path. The launch fixture stops at
+        // connection (it does not issue native Load), so use a separate retained row for POST.
+        let (events, _rx) = tokio::sync::broadcast::channel(8);
+        let store = Arc::new(EventStore::temporary_for_test(100).unwrap());
+        let source = Supervisor::new(Arc::new(ChannelSink::new(events, store)))
+            .with_process_control(control.clone())
+            .with_launcher(launcher.clone());
+        let request = SpawnRequest {
+            session_id: "provider-alias-fallback-source".into(),
+            source_profile: None,
+            agent_explicit: true,
+            ..spawn_request_for(&row, "zeta-claude".into(), None)
+        };
+        let source_id = request.session_id.clone();
+        source
+            .spawn(request, ResumeAuthority::Explicit)
+            .await
+            .unwrap();
+        let primary = launches
+            .try_recv()
+            .expect("registered alias reaches the plugin proxy");
+        assert_eq!(primary.agent_key, "zeta-claude");
+        assert!(primary.proxy.is_some());
+        let fallback = launches
+            .try_recv()
+            .expect("proxy failure relaunches bundled Claude");
+        assert_eq!(fallback.agent_key, "zeta-claude");
+        assert_eq!(fallback.spec.command, "claude-agent-acp");
+        assert_eq!(fallback.degraded.as_deref(), Some("Zeta Agent"));
+        assert!(fallback.proxy.is_none());
+        let pin = source.pinned(&source_id).await.unwrap();
+        assert_eq!(pin.agent, "zeta-claude");
+        assert!(
+            matches!(pin.execution.launched.as_ref(), Some(Launched::Row {
+            id, source: AcpAgentSource::Builtin, ..
+        }) if id == "claude")
+        );
+        source.shutdown(&source_id).await.unwrap();
+
+        let state = support::build_test_app_state_impl(
+            vec![row.clone()],
+            Vec::new(),
+            Vec::new(),
+            None,
+            false,
+            |_| {},
+            |supervisor| {
+                supervisor
+                    .with_process_control(control)
+                    .with_launcher(launcher)
+            },
+        );
+        support::refresh_canonical_metadata_for_test(&state).await;
+        state.acp_supervisor.test_insert_worker(&row.id).await;
+        state
+            .acp_supervisor
+            .test_pin(&row.id, &pin.agent, pin.execution)
+            .await;
+        let response = post_provider_switch(&state, &row.id).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let switched: SwitchProviderResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(switched.session_id, row.id);
+        assert_eq!(switched.provider, "vertex");
+        assert!(switched.model_cleared);
+        assert_eq!(switched.status, "running");
+
+        let readmitted = launches
+            .try_recv()
+            .expect("provider switch restarts the alias's primary launch");
+        assert_eq!(readmitted.agent_key, "zeta-claude");
+        assert!(readmitted.proxy.is_some());
+        let replacement = launches
+            .try_recv()
+            .expect("replacement falls back to bundled Claude");
+        assert_eq!(replacement.agent_key, "zeta-claude");
+        assert_eq!(replacement.stored_acp_session_id, row.acp_session_id);
+        assert!(replacement
+            .provider_routing
+            .iter()
+            .any(|(key, value)| { key == "CLAUDE_CODE_USE_VERTEX" && value == "1" }));
+        assert_eq!(
+            replacement.default_model.as_deref(),
+            Some(PROVIDER_DEFAULT_MODEL)
+        );
+        assert!(launches.try_recv().is_err());
+        let stored = support::load_instances_from_disk_for_test("default").remove(0);
+        assert_eq!(stored.agent_provider.as_deref(), Some("vertex"));
+        assert_eq!(stored.agent_model.as_deref(), Some(PROVIDER_DEFAULT_MODEL));
+        assert_eq!(stored.agent_name, row.agent_name);
+        assert_eq!(stored.resume_intent, row.resume_intent);
+        state.acp_supervisor.shutdown(&row.id).await.unwrap();
+    }
+
+    async fn post_provider_switch(state: &Arc<AppState>, id: &str) -> Response {
+        use tower::ServiceExt;
+
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{id}/acp/switch-provider"))
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"provider":"vertex"}"#))
+            .unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            crate::server::peer::ConnectionPeer::UnixOwner {
+                uid: nix::unistd::geteuid().as_raw(),
+            },
+        ));
+        crate::server::test_support::build_router_for_test(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
     }
 
     async fn assert_reconstructed_stop_does_not_resume(row: crate::session::Instance) {
@@ -4118,6 +5136,11 @@ mod tests {
             "unselected_provider",
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
+            // Any `before_session` hook lets the switch pass without a host `codex-acp`.
+            crate::session::config::update_config(|c| {
+                c.host_hooks.before_session = vec!["true".into()];
+            })
+            .unwrap();
             let project = tempfile::tempdir().unwrap();
             let mut row = Instance::new(case, project.path().to_str().unwrap());
             row.source_profile = "default".into();
@@ -4690,6 +5713,79 @@ mod tests {
             assert!(
                 commands.lock().unwrap().is_empty(),
                 "invalid target must not send shutdown to the worker"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn switch_rejects_a_target_that_cannot_start_without_stopping_the_worker() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            let session = &mut config.session;
+            for (name, command) in [
+                ("ghost", "/nonexistent/ghost-acp"),
+                ("folder", "/tmp"),
+                ("broken", "broken-acp \"unterminated"),
+            ] {
+                session.agent_acp_cmd.insert(name.into(), command.into());
+            }
+            session
+                .agent_detect_as
+                .insert("broken".into(), "claude".into());
+        })
+        .unwrap();
+        #[cfg(unix)]
+        let prebuilt = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let _prebuilt = {
+            use std::os::unix::fs::PermissionsExt;
+            let adapter = prebuilt.path().join("codex-acp");
+            std::fs::write(&adapter, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o644)).unwrap();
+            crate::session::test_support::EnvGuard::set(&[(
+                "AOE_ACP_ADAPTERS_DIR",
+                prebuilt.path(),
+            )])
+        };
+        for (target, code, message) in [
+            #[cfg(unix)]
+            ("codex", "acp_adapter_missing", "not an executable file"),
+            ("ghost", "acp_adapter_missing", "was not found"),
+            ("folder", "acp_adapter_missing", "can't be run"),
+            ("broken", "agent_unavailable", "can't be used"),
+        ] {
+            let mut instance = crate::session::Instance::new(target, "/tmp/aoe-missing");
+            instance.agent_name = Some("claude".into());
+            instance.runtime = crate::session::View::Structured;
+            instance.source_profile = "default".into();
+            crate::server::test_support::select_retained_for_test(&mut instance);
+            let id = instance.id.clone();
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![instance.clone()],
+            );
+            let state = crate::server::test_support::build_test_app_state(vec![instance]);
+            state.acp_supervisor.test_insert_worker(&id).await;
+            let request = SwitchAgentRequest {
+                target: target.into(),
+                model: None,
+                reason: None,
+            };
+            let response =
+                switch_acp_agent(State(state.clone()), Path(id.clone()), Ok(Json(request)))
+                    .await
+                    .into_response();
+            assert!(state.acp_supervisor.is_running(&id).await, "{target}");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{target}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], code, "{target}");
+            assert!(
+                body["message"].as_str().unwrap().contains(message),
+                "{body}"
             );
         }
     }
@@ -5635,9 +6731,29 @@ mod tests {
         .await;
 
         let profile = "default";
-        {
-            let case = "unproven stop";
-            let code = "worker_not_stopped";
+        let codex = Launched::Row {
+            id: "codex".into(),
+            source: crate::acp::resolved_agent::AcpAgentSource::Builtin,
+            display_name: None,
+        };
+        for (case, pin, code) in [
+            ("unproven stop", None, "worker_not_stopped"),
+            (
+                "legacy codex",
+                Some(("codex", None)),
+                "provider_switch_unsupported",
+            ),
+            (
+                "Claude key with a Codex adapter",
+                Some(("claude", Some(codex))),
+                "provider_switch_unsupported",
+            ),
+            (
+                "Claude key with a custom command",
+                Some(("claude", Some(Launched::OwnCommand))),
+                "provider_switch_unsupported",
+            ),
+        ] {
             let _tmp = crate::session::test_support::isolate_app_dir();
             let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-switch-provider-gate");
             inst.source_profile = profile.into();
@@ -5647,19 +6763,30 @@ mod tests {
             support::select_retained_for_test(&mut inst);
             let id = inst.id.clone();
             support::seed_instances_on_disk_for_test(profile, vec![inst.clone()]);
-            let state = support::build_test_app_state(vec![inst]);
+            let state = support::build_test_app_state_with_launcher(
+                vec![inst],
+                Arc::new(|_, _| panic!("a refused provider switch must not launch")),
+            );
             support::refresh_canonical_metadata_for_test(&state).await;
-            let lease = state.acp_supervisor.test_hold_stopping(&id).unwrap();
+            let lease = if let Some((agent, launched)) = pin {
+                state.acp_supervisor.test_insert_worker(&id).await;
+                state
+                    .acp_supervisor
+                    .test_pin(
+                        &id,
+                        agent,
+                        crate::acp::agent_profiles::Execution {
+                            launched,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                None
+            } else {
+                state.acp_supervisor.test_hold_stopping(&id)
+            };
 
-            let response = switch_acp_provider(
-                State(Arc::clone(&state)),
-                Path(id.clone()),
-                Ok(Json(SwitchProviderRequest {
-                    provider: "vertex".to_string(),
-                })),
-            )
-            .await
-            .into_response();
+            let response = post_provider_switch(&state, &id).await;
 
             assert_eq!(response.status(), StatusCode::CONFLICT, "{case}");
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -5681,7 +6808,10 @@ mod tests {
                     "{case}"
                 );
             }
-            state.acp_supervisor.test_settle_stopping(&lease);
+            match lease {
+                Some(lease) => state.acp_supervisor.test_settle_stopping(&lease),
+                None => assert!(state.acp_supervisor.is_running(&id).await, "{case}"),
+            }
         }
     }
 

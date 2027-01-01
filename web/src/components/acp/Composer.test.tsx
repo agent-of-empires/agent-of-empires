@@ -1130,7 +1130,7 @@ it.each([false, true])(
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
-        if (url === "/api/acp/agents")
+        if (url === "/api/acp/agents?session_id=sess")
           return Response.json([
             { name: "claude", description: "Claude", command: "claude-agent-acp" },
             { name: "codex", description: "Codex", command: "codex-acp" },

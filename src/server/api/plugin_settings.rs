@@ -126,12 +126,12 @@ async fn acp_agent_options(state: &AppState) -> Vec<SelectOption> {
 
     // Custom ACP agents live in the per-profile config, so resolve the profile
     // and keep entries whose command parses as a valid ACP adapter.
-    let custom = state
+    let (custom, session) = state
         .blocking_on_served_profile(|profile| {
             let session =
                 crate::session::config::profile_config::resolve_config_or_warn(profile).session;
             let detect_as = &session.agent_detect_as;
-            session
+            let custom = session
                 .agent_acp_cmd
                 .iter()
                 .filter(|(name, cmd)| {
@@ -149,7 +149,8 @@ async fn acp_agent_options(state: &AppState) -> Vec<SelectOption> {
                         })
                         .cloned(),
                 )
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (custom, session)
         })
         .await
         .unwrap_or_default();
@@ -159,6 +160,11 @@ async fn acp_agent_options(state: &AppState) -> Vec<SelectOption> {
 
     opts.sort_by(|a, b| a.value.cmp(&b.value));
     opts.dedup_by(|a, b| a.value == b.value);
+    let ids: Vec<&str> = opts.iter().map(|opt| opt.value.as_str()).collect();
+    let labels = registry.distinct_display_names(&ids, &session);
+    for (opt, label) in opts.iter_mut().zip(labels) {
+        opt.label = label;
+    }
     opts
 }
 
@@ -284,6 +290,10 @@ mod tests {
             .expect("agents");
         let registry = crate::acp::AgentRegistry::with_defaults();
         assert!(agents.iter().all(|o| registry.get(&o.value).is_some()));
+        let session = crate::session::config::SessionConfig::default();
+        assert!(agents.iter().all(|o| o
+            .label
+            .starts_with(&*registry.display_name(&o.value, &session))));
 
         // Models with no selected agent: empty (nothing to resolve yet).
         let models = resolve_option_source(&state, OptionSource::AcpModels, &[])

@@ -428,7 +428,7 @@ mod tests {
         dir: &Path,
     ) -> crate::plugin::LoadedPlugin {
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::fs::write(dir.join("bin/proxy"), "").unwrap();
+        crate::session::test_support::write_stub_adapter(&dir.join("bin"), "proxy");
         let manifest = format!(
             "id = \"{plugin_id}\"\nname = \"Acp\"\nversion = \"1.0.0\"\napi_version = 37\n\
              capabilities = [\"acp.agent.provide\"]\n\
