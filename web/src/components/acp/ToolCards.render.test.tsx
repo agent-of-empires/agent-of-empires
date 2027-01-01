@@ -548,6 +548,18 @@ index 45cf141..c376d89 100644
     ["limited stat", `${stat}\n ...\n 2 files changed, 2 insertions(+), 2 deletions(-)`],
     ["commit metadata", commit],
     ["oneline commit", "b972787 Edit message"],
+    [
+      "format-patch",
+      `From 9851179dff2711021a571f029753975c0ddac7b2 Mon Sep 17 00:00:00 2001
+From: A <a@example.org>
+Subject: [PATCH] Edit message
+
+---
+${stat}
+${summary}
+`,
+    ],
+    ["patch-with-raw", ":100644 100644 45cf141 c376d89 M\tmessage.txt\n"],
   ];
 
   it.each(preambles)("keeps a Skill patch in the diff view after %s", (_, prefix) => {
