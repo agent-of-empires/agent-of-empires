@@ -2650,6 +2650,24 @@ pub(crate) fn ensure_folder_trust_config_for_active_agent(
         let Some(volume) = desired else {
             return Ok(());
         };
+        // A reused container keeps its original binds, regardless of today's create plan.
+        if mounted.is_some_and(|mounted| {
+            crate::containers::container_interface::host_path_for_mounts(
+                &mounted.bind_mounts,
+                mounted
+                    .ordinary_mounts
+                    .iter()
+                    .chain(&mounted.opaque_mounts)
+                    .filter_map(|mount| mount.container_path.to_str()),
+                Path::new(&volume.container_path),
+                false,
+            )
+            .is_some_and(|source| {
+                staged_source(&source) != staged_source(Path::new(&volume.host_path))
+            })
+        }) {
+            return Ok(());
+        }
         let prepare = || -> Result<()> {
             // Bind-mounted into the container, which can plant a link here, and kept on
             // one inode, which a reused container may still mount.
@@ -3304,11 +3322,23 @@ fn staged_source(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-/// Whether this session ever staged a declared trust file a container could mount.
-pub(crate) fn has_staged_declared_trust(instance_id: &str) -> Result<bool> {
+/// Inspect for both stale staged binds and a replacement for currently applicable trust.
+pub(crate) fn needs_declared_trust_inspection(
+    instance_id: &str,
+    agent: ContainerAgentSelection<'_>,
+    session_config: &super::SessionConfig,
+    yolo: bool,
+) -> Result<bool> {
     Ok(crate::hooks::declared_sandbox_dir(instance_id)?
         .join("home")
-        .try_exists()?)
+        .try_exists()?
+        || declared_sandbox_agent(agent.tool, agent.command, session_config).is_some_and(|agent| {
+            agent
+                .contribution()
+                .trust
+                .as_ref()
+                .is_some_and(|trust| crate::hooks::declared_trust_applies_in_sandbox(trust, yolo))
+        }))
 }
 
 /// A stopped container cannot gain a trust bind without being recreated.

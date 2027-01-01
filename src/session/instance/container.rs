@@ -482,14 +482,17 @@ impl Instance {
         container.inspect().context(unchecked)?.context(unchecked)
     }
 
-    /// The mounts of a reused container, read only when it may hold staged trust.
-    fn staged_trust_mounts(
+    fn needs_declared_trust_inspection(
         &self,
-        container: &containers::DockerContainer,
-    ) -> Result<Option<containers::InspectedContainer>> {
-        container_config::has_staged_declared_trust(&self.id)?
-            .then(|| Self::inspect_reused(container))
-            .transpose()
+        command: &str,
+        session_config: &crate::session::config::SessionConfig,
+    ) -> Result<bool> {
+        container_config::needs_declared_trust_inspection(
+            &self.id,
+            container_config::ContainerAgentSelection::new(&self.tool, Some(command)),
+            session_config,
+            self.is_yolo_mode(),
+        )
     }
 
     fn prepare_reused_trust(
@@ -725,7 +728,10 @@ impl Instance {
             );
             let config = self.build_container_config_with(&launch_config, fold)?;
             self.reconcile_container_workdir(&container);
-            let mounted = self.staged_trust_mounts(&container)?;
+            let mounted = self
+                .needs_declared_trust_inspection(&command, &profile_config.session)?
+                .then(|| Self::inspect_reused(&container))
+                .transpose()?;
             self.prepare_reused_trust(&command, &profile_config.session, mounted.as_ref())?;
             self.finish_container_reuse(&container, &config)?;
             return Ok((container, false));
@@ -762,7 +768,8 @@ impl Instance {
                     ),
                 );
                 let config = self.build_container_config(&launch_config)?;
-                let plans_trust = container_config::has_staged_declared_trust(&self.id)?
+                let plans_trust = self
+                    .needs_declared_trust_inspection(&command, &profile_config.session)?
                     || !container_config::declared_trust_mounts_present(
                         &self.id,
                         &config.volumes,
@@ -2141,12 +2148,10 @@ mod tests {
         inst
     }
 
-    /// A stopped container cannot gain a bind, so one missing the declared trust
-    /// is replaced rather than started.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn a_stopped_container_without_the_trust_bind_is_recreated() {
+    fn a_stopped_container_uses_its_inspected_trust_bind() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
@@ -2178,17 +2183,52 @@ mod tests {
         let _path = crate::session::test_support::path_prepended(&bin);
         let mut inst = sandboxed_instance("example-helper");
         inst.project_path = home.path().to_string_lossy().into_owned();
-        let trust = crate::hooks::declared_sandbox_dir(&inst.id)
-            .unwrap()
-            .join("home/.example.json");
-        let bound = serde_json::json!([{ "Type": "bind", "Source": trust,
-            "Destination": "/root/.example.json", "RW": true }]);
-        for (mounts, verb) in [(serde_json::json!([]), "rm"), (bound, "start")] {
+        let stage = crate::hooks::declared_sandbox_dir(&inst.id).unwrap();
+        let trust = stage.join("home/.example.json");
+        let explicit = home.path().join("explicit.json");
+        let marker = stage.join("trust-applied.json");
+        std::fs::write(&explicit, "{\"user\":true}").unwrap();
+        let bind = |host: &std::path::Path, target: &str, writable: bool| serde_json::json!({"Type": "bind", "Source": host, "Destination": target, "RW": writable});
+        let automatic = bind(&trust, "/root/.example.json", true);
+        let replacement = bind(&explicit, "/root/.example.json", false);
+        let stale = trust.with_file_name("old.json");
+        for (mounts, verb, uses_explicit, stale_is_mounted) in [
+            (serde_json::json!([]), "rm", false, false),
+            (serde_json::json!([automatic]), "start", false, false),
+            (
+                serde_json::json!([replacement.clone()]),
+                "start",
+                true,
+                false,
+            ),
+            (
+                serde_json::json!([replacement, bind(&stale, "/root/old.json", true)]),
+                "start",
+                true,
+                true,
+            ),
+        ] {
             let container = serde_json::json!([{ "Id": "c1", "State": { "Running": false },
                 "Mounts": mounts }]);
             std::fs::write(&inspected, container.to_string()).unwrap();
             std::fs::write(&calls, "").unwrap();
-            inst.get_container_for_instance()
+            if uses_explicit && !stale_is_mounted {
+                // An explicit bind can be selected before any automatic source is staged.
+                crate::session::config::update_config(|c| {
+                    c.sandbox.extra_volumes =
+                        vec![format!("{}:/root/.example.json:ro", explicit.display())];
+                })
+                .unwrap();
+                std::fs::remove_file(&marker).unwrap();
+                std::fs::remove_dir_all(stage.join("home")).unwrap();
+                std::fs::create_dir(&marker).unwrap();
+            }
+            if stale_is_mounted {
+                std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+                std::fs::write(&stale, "{\"trusted\":true}").unwrap();
+            }
+            let error = inst
+                .get_container_for_instance()
                 .err()
                 .expect("the runtime fails every change");
             let recorded = std::fs::read_to_string(&calls).unwrap();
@@ -2196,7 +2236,17 @@ mod tests {
                 .lines()
                 .filter_map(|line| line.split_whitespace().next())
                 .find(|word| matches!(*word, "rm" | "start"));
-            assert_eq!(first, Some(verb), "{recorded}");
+            assert_eq!(first, Some(verb), "{error:#}\n{recorded}");
+            if uses_explicit {
+                assert!(!trust.exists());
+                assert_eq!(
+                    std::fs::read_to_string(&explicit).unwrap(),
+                    "{\"user\":true}"
+                );
+            }
+            if stale_is_mounted {
+                assert_eq!(std::fs::read_to_string(&stale).unwrap(), "{}");
+            }
         }
     }
 
