@@ -18,7 +18,9 @@ vi.mock("../../lib/api", () => ({
 
 import { DirectoryBrowser } from "../DirectoryBrowser";
 
-function response(entries: BrowseResponse["entries"]): BrowseResponse & { ok: boolean } {
+type BrowseResult = BrowseResponse & { ok: boolean };
+
+function response(entries: BrowseResponse["entries"]): BrowseResult {
   return { entries, has_more: false, ok: true };
 }
 
@@ -58,6 +60,27 @@ describe("DirectoryBrowser", () => {
 
     await screen.findByRole("option", { name: "folder" });
     expect(browseFilesystem).toHaveBeenCalledExactlyOnceWith("/", 100, undefined, false);
+  });
+
+  it.each(["initial", "saved"])("keeps Home Retry after a stale %s browse settles", async (source) => {
+    const startupPath = "/home/user/previous";
+    const startup = Promise.withResolvers<BrowseResult>();
+    if (source === "saved") window.localStorage.setItem("aoe-last-browse-dir", startupPath);
+    getHomePath.mockResolvedValueOnce(null).mockResolvedValue("/home/user");
+    browseFilesystem.mockReturnValueOnce(startup.promise).mockResolvedValue(response([dir("project")]));
+    render(<DirectoryBrowser initialPath={source === "initial" ? startupPath : undefined} onSelect={vi.fn()} />);
+    await waitFor(() => expect(browseFilesystem).toHaveBeenCalledExactlyOnceWith(startupPath, 100, undefined, false));
+
+    fireEvent.click(screen.getByRole("button", { name: "~" }));
+    await screen.findByRole("button", { name: "Retry" });
+    await act(async () => startup.resolve(response([dir("stale")])));
+
+    expect(getHomePath).toHaveBeenCalledOnce();
+    expect(browseFilesystem).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByRole("option", { name: "project" });
+    expect(getHomePath).toHaveBeenCalledTimes(2);
+    expect(browseFilesystem).toHaveBeenLastCalledWith("/home/user", 100, "", false);
   });
 
   it("goes home even with a filter still waiting to be applied", async () => {
@@ -112,6 +135,39 @@ describe("DirectoryBrowser", () => {
       );
       expect(screen.getByRole("option", { name: "new-child" })).toBeTruthy();
       expect(getHomePath).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("applies a due filter to Home before the new breadcrumb commits", async () => {
+    vi.useFakeTimers();
+    try {
+      const homeBrowse = Promise.withResolvers<BrowseResult>();
+      getHomePath.mockResolvedValue("/home/user");
+      browseFilesystem
+        .mockResolvedValueOnce(response([dir("old-child")]))
+        .mockReturnValueOnce(homeBrowse.promise)
+        .mockResolvedValue(response([dir("filtered-child")]));
+      render(<DirectoryBrowser initialPath="/home/user/previous" onSelect={vi.fn()} />);
+      await act(async () => {});
+      expect(screen.getByRole("option", { name: "old-child" })).toBeTruthy();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "~" }));
+      });
+      expect(browseFilesystem).toHaveBeenLastCalledWith("/home/user", 100, undefined, false);
+      fireEvent.change(screen.getByPlaceholderText("Type to filter..."), { target: { value: "filtered" } });
+
+      await act(async () => {
+        homeBrowse.resolve(response([dir("unfiltered-child")]));
+        await homeBrowse.promise;
+        // The response continuation ran, but React has not committed the new path.
+        expect(screen.getByTitle("/home/user/previous")).toBeTruthy();
+        vi.advanceTimersByTime(150);
+        expect(browseFilesystem).toHaveBeenLastCalledWith("/home/user", 100, "filtered", false);
+      });
+      expect(screen.getByRole("option", { name: "filtered-child" })).toBeTruthy();
+      expect(screen.getByTitle("/home/user")).toBeTruthy();
     } finally {
       vi.useRealTimers();
     }

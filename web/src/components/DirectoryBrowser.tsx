@@ -28,6 +28,8 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
   // Retain a failed target for Retry; the visible path only moves on success.
   const requestedTarget = useRef<BrowseTarget>("");
   const requestedFilter = useRef("");
+  // Debounced callbacks can run before React commits the successful path.
+  const listedPath = useRef(initialPath || "");
   const filterDebounceHandle = useRef<number | null>(null);
 
   const clearFilterDebounce = useCallback(() => {
@@ -69,8 +71,9 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
         setEntries(resp.entries);
         setHasMore(resp.has_more);
         setEntryLimit(limit);
-        setCurrentPath(path);
+        listedPath.current = path;
         requestedTarget.current = path;
+        setCurrentPath(path);
         return true;
       } catch {
         if (seq === loadSeq.current) {
@@ -91,8 +94,8 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
 
   const displayTarget = useCallback(() => {
     const target = requestedTarget.current;
-    return typeof target === "string" ? currentPath : target;
-  }, [currentPath]);
+    return typeof target === "string" ? listedPath.current : target;
+  }, []);
 
   // A toggle is a discrete action, unlike typing, so it reloads immediately instead of waiting out the filter
   // debounce.
@@ -131,9 +134,14 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
     initialized.current = true;
 
     queueMicrotask(async () => {
-      if (initialPath && (await navigate(initialPath))) return;
-      const lastDir = safeGetItem(LAST_DIR_KEY);
-      if (lastDir && (await navigate(lastDir))) return;
+      if (loadSeq.current !== 0) return;
+      for (const path of [initialPath, safeGetItem(LAST_DIR_KEY)]) {
+        if (!path) continue;
+        const attempt = navigate(path);
+        const seq: number = loadSeq.current;
+        // A superseded startup request must not start another navigation.
+        if ((await attempt) || seq !== loadSeq.current) return;
+      }
       await navigate(getHomePath().then((path) => path || "/"));
     });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
