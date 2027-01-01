@@ -2372,6 +2372,7 @@ mod tests {
                     background: false,
                     runs: 0,
                     provenance: None,
+                    report_id: None,
                 },
                 at: now(),
             },

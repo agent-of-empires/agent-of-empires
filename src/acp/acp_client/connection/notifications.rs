@@ -1,7 +1,7 @@
 //! Turn state shared between the notification handler and the command loop,
 //! and the `session/update` handler itself.
 
-use super::subagents::BackgroundReport;
+use super::subagents::{BackgroundReport, LiveSubagent};
 use crate::acp::acp_client::aoe_ingress::{
     received_at, received_ms, AoeIngress, Delivered, Ingested,
 };
@@ -45,8 +45,7 @@ use crate::acp::establishment::{
 use crate::acp::event_sender::{EventMetadata, EventScope, EventSender, LegacyIdleQuota};
 use crate::acp::protocol::AcpPromptObservation;
 use crate::acp::state::{
-    BackgroundTaskLaunch, Event, MonitorTask, NativeEventOrigin, RateLimitInfo, SubagentRecord,
-    TurnIdentity,
+    BackgroundTaskLaunch, Event, MonitorTask, NativeEventOrigin, RateLimitInfo, TurnIdentity,
 };
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
 use agent_client_protocol::schema::MaybeUndefined;
@@ -167,7 +166,7 @@ pub(super) struct Shared {
     /// Merged snapshot per subagent session; see `subagents.rs`.
     pub(super) pre_assignment: Arc<super::super::pre_assignment::PreAssignment>,
     pub(super) carried_prompts: super::super::pre_assignment::CarriedPrompts,
-    pub(super) subagents: std::sync::Mutex<HashMap<String, SubagentRecord>>,
+    pub(super) subagents: std::sync::Mutex<HashMap<String, LiveSubagent>>,
     /// Children the load replayed, in order, merged into `subagents` and
     /// published once when the load replies.
     pub(super) replayed_children: std::sync::Mutex<Vec<String>>,

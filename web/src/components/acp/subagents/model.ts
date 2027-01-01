@@ -47,7 +47,7 @@ export interface SubagentRecord {
   /** Name of the newest call, which `tools` may not reach. */
   lastTool: string | null;
   report: string;
-  /** Set once a resumed child ran again: its first report ("" if it had none), kept apart because it is not the final one. */
+  /** A superseded report ("" if it had none), kept apart because it is not the current final one. */
   earlierReport?: string;
   /** Latest assistant note while running; not the final report. */
   latestNote: string | null;
@@ -130,8 +130,12 @@ function bgStatus(s: BackgroundAgent["status"]): SubagentStatus {
   return s === "completed" ? "done" : s === "error" ? "failed" : s === "requires_action" ? "waiting" : s;
 }
 
-/** A settled child's status from how its launch call ended, else from its idle roster entry. */
+/** A terminal child reason can outlive a successful hand-back. */
 function settledStatus(result: ActivityRow | undefined, roster?: RosterEntry): SubagentStatus {
+  if (roster?.background && roster.state === "idle") {
+    if (roster.stop_reason === "cancelled") return "stopped";
+    if (roster.stop_reason === "error") return "failed";
+  }
   const kind = result?.kind;
   const reason =
     kind === "tool_error" ? "error" : kind === "tool_stopped" ? "cancelled" : result ? null : roster?.stop_reason;
@@ -154,9 +158,11 @@ function backgroundTool(t: BackgroundAgentTool, i: number, ended: boolean): Acti
 /** The later of two ISO times, ignoring a missing one. */
 const latest = (a?: string, b?: string) => (a && b ? (a > b ? a : b) : (a ?? b));
 
-/** A background child's launch result is stale once the child runs again: it is active now, or idle
- *  after a later run (the daemon's run count, or a child call past the result). */
+/** A cleared roster ID invalidates a marked report. Only unmarked legacy rows use heuristics. */
 function resultSuperseded(result: ActivityRow, children: ToolCardProps[], roster: RosterEntry): boolean {
+  if (roster.report_id != null || result.subagentReportId != null) {
+    return result.subagentReportId !== roster.report_id;
+  }
   if (roster.state === "running" || roster.state === "requires_action") return true;
   if (roster.state !== "idle") return false;
   const end = result.at ? Date.parse(result.at) : NaN;
@@ -178,7 +184,8 @@ export function fromInline(
   const result = following && toolResult?.kind === "tool_stopped" ? undefined : toolResult;
   const stale = !!(following && result && resultSuperseded(result, children, roster));
   const settled = stale ? undefined : result;
-  const running = !settled && roster?.state !== "idle";
+  const active = following && (roster.state === "running" || roster.state === "requires_action");
+  const running = active || (!settled && roster?.state !== "idle");
   const status: SubagentStatus = running
     ? roster?.state === "requires_action"
       ? "waiting"
@@ -190,6 +197,13 @@ export function fromInline(
     .filter((t): t is string => !!t)
     .sort()
     .at(-1);
+  const report = result?.kind === "tool_complete" ? result.text : result?.subagentHandBack;
+  const reportText = report ? extractTaskResult(report) : "";
+  let endedAt = settled ? (settled.at ?? lastEnd) : stale ? latest(roster?.idle_since, lastEnd) : undefined;
+  if (running) endedAt = undefined;
+  // A hand-back can precede cancellation, whose timestamp may be absent after reload.
+  else if (following && status === "stopped") endedAt = roster.idle_since;
+  const error = settled?.kind === "tool_error" ? settled.text : undefined;
   return {
     id: tool.id,
     description:
@@ -197,17 +211,16 @@ export function fromInline(
     background: roster?.background ?? false,
     status,
     startedAt: tool.started_at,
-    // The roster has no end time, so a child settled without a reply shows no duration.
-    endedAt: settled ? (settled.at ?? lastEnd) : stale && !running ? latest(roster?.idle_since, lastEnd) : undefined,
+    endedAt,
     prompt: tool.prompt ?? taskPrompt(tool.args_preview),
     tools,
     toolCount: tools.length,
     lastTool: tools.at(-1)?.name ?? null,
-    report: status === "done" && settled ? extractTaskResult(settled.text ?? "") : "",
-    earlierReport: stale ? (result?.kind === "tool_complete" ? extractTaskResult(result.text ?? "") : "") : undefined,
+    report: stale ? "" : reportText,
+    earlierReport: stale ? reportText : undefined,
     latestNote: null,
     warning: null,
-    error: status === "failed" ? settled?.text || roster?.error || "" : null,
+    error: status === "failed" ? error || roster?.error || "" : null,
   };
 }
 
@@ -226,11 +239,23 @@ export function launchFromRows(
     } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
       const done = row.toolCallId ?? row.id.replace(/^(done|stopped)-/, "");
       const child = children.get(done);
-      if (done === id) result = row;
-      else if (child) child.result = row;
+      if (done === id) {
+        if (row.kind === "tool_stopped" && result?.subagentReportId) continue;
+        if (
+          row.kind === "tool_error" &&
+          row.subagentReportId &&
+          result?.subagentReportId === row.subagentReportId &&
+          !result.outputRedacted
+        ) {
+          const handBack = result.kind === "tool_complete" ? result.text : result.subagentHandBack;
+          result = handBack ? { ...row, subagentHandBack: handBack } : row;
+        } else {
+          result = row;
+        }
+      } else if (child) child.result = row;
     }
   }
-  return tool || children.size ? { tool, result, children: [...children.values()] } : undefined;
+  return tool || result || children.size ? { tool, result, children: [...children.values()] } : undefined;
 }
 
 /** A tailed background agent. Its tools carry no inline card. */

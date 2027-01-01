@@ -604,6 +604,7 @@ fn checklist_events(entries: Vec<PlanEntry>, plan_id: Option<String>) -> Vec<Eve
             completed_at: now,
             async_subagent: false,
             output_redacted: false,
+            subagent_report_id: None,
         },
     ]
 }
@@ -750,6 +751,7 @@ pub(super) fn map_update_to_events(
                             Some(OffProtocolWorkKind::AsyncAgent)
                         ),
                     output_redacted,
+                    subagent_report_id: None,
                 });
             }
             if is_destructive(
@@ -870,6 +872,7 @@ pub(super) fn map_update_to_events(
                     completed_at: crate::time::Timestamp::now(),
                     async_subagent,
                     output_redacted,
+                    subagent_report_id: None,
                 });
             } else if !content_text.is_empty() {
                 events.push(Event::ToolCallContent {

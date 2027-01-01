@@ -1814,6 +1814,7 @@ mod tests {
                 model: None,
                 background: true,
                 runs: 0,
+                report_id: None,
             },
             at: crate::time::Timestamp::now(),
         };
@@ -1880,6 +1881,7 @@ mod tests {
                 model: None,
                 background: true,
                 runs: 0,
+                report_id: None,
             },
             at: crate::time::Timestamp::now(),
         };

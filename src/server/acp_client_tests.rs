@@ -88,6 +88,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
                 completed_at,
                 async_subagent: false,
                 output_redacted: false,
+                subagent_report_id: None,
             },
             &crate::acp::event_sender::EventMetadata::history(),
         )
@@ -218,6 +219,7 @@ async fn retained_replay_preserves_reducer_state_across_pages() {
         completed_at: at,
         async_subagent: false,
         output_redacted: false,
+        subagent_report_id: None,
     };
     let events = [
         Event::AgentMessageChunk {

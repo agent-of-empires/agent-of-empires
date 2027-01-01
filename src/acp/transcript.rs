@@ -37,6 +37,8 @@ pub struct TranscriptRow {
     /// Set on tool-lifecycle rows so a client pairs a completion with its start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_report_id: Option<String>,
     /// Full tool payload on `tool_start` rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolCall>,
@@ -931,6 +933,7 @@ impl TranscriptModel {
                 completed_at,
                 async_subagent,
                 output_redacted,
+                subagent_report_id,
             } => {
                 if self.elicitation_tool_ids.remove(tool_call_id) {
                     self.finish_tool(tool_call_id);
@@ -949,6 +952,12 @@ impl TranscriptModel {
                 self.turn_has_output = true;
                 let mut row = self.completion_row(seq, tool_call_id, *is_error, content);
                 row.at = *completed_at;
+                // A Client can hold earlier reports that this fold never saw, so a
+                // report's row id cannot depend on where the fold started.
+                if subagent_report_id.is_some() {
+                    row.id = format!("done-{tool_call_id}-{seq}");
+                }
+                row.subagent_report_id = subagent_report_id.clone();
                 row.output = output.clone();
                 row.async_subagent = *async_subagent;
                 row.output_redacted = *output_redacted;
@@ -1638,6 +1647,7 @@ impl TranscriptRow {
             elicitation_answers: Vec::new(),
             async_subagent: false,
             output_redacted: false,
+            subagent_report_id: None,
             message_start: false,
             unprompted_turn: None,
             imported: false,
@@ -2157,6 +2167,57 @@ mod tests {
             completed_at: at(200),
             async_subagent: false,
             output_redacted: false,
+            subagent_report_id: None,
+        }
+    }
+
+    #[test]
+    fn resumed_subagent_reports_survive_snapshot_and_prefix_replay() {
+        let report = |id: &str, time, text: &str| Event::ToolCallCompleted {
+            tool_call_id: "task".into(),
+            is_error: false,
+            content: text.into(),
+            output: Vec::new(),
+            completed_at: at(time),
+            async_subagent: false,
+            output_redacted: false,
+            subagent_report_id: Some(id.into()),
+        };
+        let log = [
+            started(tool("task", "Task")),
+            report("report-one", 300, "first"),
+            report("report-two", 200, "second"),
+            report("report-three", 400, "latest"),
+        ];
+        let reports = |rows: &[TranscriptRow]| {
+            rows.iter()
+                .filter(|row| row.subagent_report_id.is_some())
+                .map(|row| (row.subagent_report_id.clone(), row.at, row.text.clone()))
+                .collect::<Vec<_>>()
+        };
+        let (whole, _) = resume(TranscriptModel::new(), &log, 0, 0);
+        assert_eq!(reports(whole.rows()).len(), 3);
+        for since in 0..log.len() {
+            for cut in 0..=since {
+                let (prefix, _) = resume(TranscriptModel::new(), &log[..cut], 0, cut);
+                let stored = serde_json::to_string(&prefix.prefix_state()).unwrap();
+                let restored = TranscriptModel::from_prefix(serde_json::from_str(&stored).unwrap());
+                let (model, _) = resume(restored, &log, cut, since);
+                let snapshot = serde_json::to_string(model.rows()).unwrap();
+                let rows: Vec<TranscriptRow> = serde_json::from_str(&snapshot).unwrap();
+                // A reconnecting Client merges these into the rows it already holds.
+                let (held, _) = resume(TranscriptModel::new(), &log[..since], 0, 0);
+                let mut replayed = held.rows().to_vec();
+                for row in rows {
+                    upsert_transcript_row(&mut replayed, row.clone());
+                    upsert_transcript_row(&mut replayed, row);
+                }
+                assert_eq!(
+                    reports(&replayed),
+                    reports(whole.rows()),
+                    "cut {cut}, since {since}"
+                );
+            }
         }
     }
 
@@ -3172,6 +3233,7 @@ native_subject:None,
                 completed_at: at(200),
                 async_subagent: true,
                 output_redacted: false,
+                subagent_report_id: None,
             },
         );
         assert!(row(&m, "done-task-1").async_subagent);

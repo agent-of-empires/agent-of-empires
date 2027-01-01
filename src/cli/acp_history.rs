@@ -251,6 +251,7 @@ mod tests {
             completed_at: crate::time::Timestamp::now(),
             async_subagent: false,
             output_redacted: false,
+            subagent_report_id: None,
         }
     }
 

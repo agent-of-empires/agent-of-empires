@@ -836,6 +836,7 @@ mod retained_tests {
                     completed_at: at,
                     async_subagent: false,
                     output_redacted: false,
+                    subagent_report_id: None,
                 },
                 &crate::acp::event_sender::EventMetadata::history(),
             )
@@ -1035,6 +1036,7 @@ mod retained_tests {
                 completed_at: at,
                 async_subagent: false,
                 output_redacted: false,
+                subagent_report_id: None,
             },
             &crate::acp::event_sender::EventMetadata::history(),
         );
@@ -1198,6 +1200,7 @@ mod retained_tests {
                         completed_at: at,
                         async_subagent: false,
                         output_redacted: false,
+                        subagent_report_id: None,
                     },
                     &crate::acp::event_sender::EventMetadata::history(),
                 );
@@ -1340,6 +1343,7 @@ mod retained_tests {
                         completed_at: crate::time::Timestamp::now(),
                         async_subagent: false,
                         output_redacted: false,
+                        subagent_report_id: None,
                     },
                     &crate::acp::event_sender::EventMetadata::history(),
                 );

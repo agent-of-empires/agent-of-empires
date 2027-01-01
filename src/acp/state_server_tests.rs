@@ -168,6 +168,7 @@ fn subagent(state: SubagentState, stop_reason: Option<&str>, parent: &str) -> Ev
             model: None,
             background: false,
             runs: 0,
+            report_id: None,
         },
         at: Timestamp::now(),
     }

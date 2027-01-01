@@ -3824,6 +3824,7 @@ mod tests {
             background: false,
             provenance: None,
             runs: 0,
+            report_id: None,
         };
         let mut state = test_state();
         state
@@ -4612,6 +4613,7 @@ mod tests {
             elicitation_answers: Vec::new(),
             async_subagent: false,
             output_redacted: false,
+            subagent_report_id: None,
             message_start: false,
             unprompted_turn: None,
             imported: false,

@@ -51,6 +51,7 @@ function summaryLine(r: SubagentRecord): string | null {
   const last = r.tools.length < r.toolCount ? undefined : r.tools.at(-1);
   const line = (t: string) => t.split("\n", 1)[0]!.trim();
   if (r.status === "running") {
+    if (r.report) return line(r.report);
     if (last) return `${last.name}${last.target ? ` ${last.target}` : ""}`;
     if (r.lastTool) return r.lastTool;
     return r.latestNote ? line(r.latestNote) : null;
@@ -269,9 +270,9 @@ function OutputSection({ record }: { record: SubagentRecord }) {
         )}
       </>
     );
-  } else if (status === "stopped") {
+  } else if (status === "stopped" && !report) {
     body = <p className="text-meta text-text-secondary">Stopped before it reported.</p>;
-  } else if (status === "running") {
+  } else if (status === "running" && !report) {
     body = latestNote ? (
       <>
         <p className="mb-1 text-meta text-text-secondary">Latest note, not the final report</p>
@@ -280,13 +281,11 @@ function OutputSection({ record }: { record: SubagentRecord }) {
     ) : (
       <p className="text-meta text-text-secondary">Running…</p>
     );
-  } else if (report) {
-    body = <SteppedMarkdown text={report} />;
-  } else if (status === "stalled" || status === "detached") {
+  } else if (!report && (status === "stalled" || status === "detached")) {
     body = <p className="text-meta text-text-secondary">No activity; nothing to stop.</p>;
-  } else if (status === "done" && record.earlierReport !== undefined) {
+  } else if (!report && status === "done" && record.earlierReport !== undefined) {
     body = <p className="text-meta text-text-secondary">Final report not captured.</p>;
-  } else {
+  } else if (!report) {
     body = (
       <p className="text-meta text-text-secondary">
         {record.tools.length > 0
@@ -299,12 +298,11 @@ function OutputSection({ record }: { record: SubagentRecord }) {
     <div className="bg-surface-800">
       <div className={`${SECTION_HEAD} bg-surface-800 text-text-bright`}>
         <span>Output</span>
-        {status === "done" && report && (
-          <CopyMarkdownButton compact source={report} label="Copy report" className="ml-auto" />
-        )}
+        {report && <CopyMarkdownButton compact source={report} label="Copy report" className="ml-auto" />}
       </div>
       <div className="px-3 pb-2 text-xs md:text-meta text-text-primary">
         {body}
+        {report && <SteppedMarkdown text={report} />}
         {record.earlierReport && (
           <div className="mt-2 text-text-secondary">
             <p className="mb-1 text-meta">Output from an earlier run</p>

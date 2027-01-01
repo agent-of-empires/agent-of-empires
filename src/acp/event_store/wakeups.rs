@@ -623,6 +623,7 @@ mod tests {
             completed_at: Timestamp::now(),
             async_subagent: false,
             output_redacted: false,
+            subagent_report_id: None,
         };
         let reported =
             |call: &str, task: &str, timeout_min: Option<i64>| Event::MonitorTaskStarted {

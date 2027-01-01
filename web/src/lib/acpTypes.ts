@@ -418,6 +418,7 @@ export type AcpEvent =
         completed_at?: string;
         /** Synchronous launch of an async sub-agent whose real work never reports back on this stream. */
         async_subagent?: boolean;
+        subagent_report_id?: string | null;
         output_redacted?: boolean;
       };
     }
@@ -1011,6 +1012,8 @@ export interface SubagentRecord {
   idle_since?: string;
   /** Number of runs: 1 is the first, each later idle -> active transition adds one. Daemon-published. */
   runs?: number;
+  /** Opaque identity of the latest background completion; cleared when the child runs again. */
+  report_id?: string | null;
 }
 
 export interface BackgroundAgentTool {
@@ -1207,6 +1210,10 @@ export interface ActivityRow {
   output?: ToolOutputBlock[];
   elicitationAnswers?: ElicitationAnswer[];
   asyncSubagent?: boolean;
+  /** Opaque background report identity, matched against the child's roster entry. */
+  subagentReportId?: string;
+  /** Earlier hand-back for this error's report ID. Set only in card projections. */
+  subagentHandBack?: string;
   /** The agent withheld this call's output; `text` says so. */
   outputRedacted?: boolean;
   /** A `message` row that opens a new agent message, so its text starts a new paragraph. */
@@ -1249,6 +1256,7 @@ export interface TranscriptRow {
   };
   elicitation_answers?: ElicitationAnswer[];
   async_subagent?: boolean;
+  subagent_report_id?: string | null;
   output_redacted?: boolean;
   message_start?: boolean;
   unprompted_turn?: number;
@@ -1347,6 +1355,7 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
       ? { elicitationAnswers: row.elicitation_answers }
       : {}),
     ...(row.async_subagent ? { asyncSubagent: true } : {}),
+    ...(row.subagent_report_id != null ? { subagentReportId: row.subagent_report_id } : {}),
     ...(row.output_redacted ? { outputRedacted: true } : {}),
     ...(row.message_start ? { messageStart: true } : {}),
     ...(row.unprompted_turn !== undefined ? { unpromptedTurn: row.unprompted_turn } : {}),

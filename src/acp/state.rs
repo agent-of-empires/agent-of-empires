@@ -1626,6 +1626,8 @@ pub struct SubagentRecord {
     /// Number of runs: 1 is the first, each later idle -> active transition adds one.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub runs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_id: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -2093,6 +2095,8 @@ pub enum Event {
         /// The agent withheld the output, so `content` and `output` are empty.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         output_redacted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_report_id: Option<String>,
     },
     ToolCallContent {
         tool_call_id: String,
@@ -5278,6 +5282,7 @@ mod tests {
             completed_at: Timestamp::now(),
             async_subagent: false,
             output_redacted: false,
+            subagent_report_id: None,
         };
         assert!(
             applied([compact_tool()]).compacting,
@@ -5429,6 +5434,7 @@ mod tests {
                 model: None,
                 background: false,
                 runs: 0,
+                report_id: None,
             },
             at: Timestamp::now(),
         }
@@ -6089,6 +6095,10 @@ mod tests {
             timeout_ms: None,
             tool_call_id: None,
         };
+        let mut reported = subagent(SubagentState::Idle, Some("end_turn"), "parent");
+        if let Event::SubagentUpdated { subagent, .. } = &mut reported {
+            subagent.report_id = Some("latest-report".into());
+        }
         let events = vec![
             // Steering is only ever reported in the handshake.
             caps(true),
@@ -6117,6 +6127,7 @@ mod tests {
             prompt("again"),
             Event::ConversationCompacted,
             subagent(SubagentState::Running, None, "parent"),
+            reported,
             stopped("end_turn"),
             // Ends mid-turn, with a monitor that has seen work and a question open.
             prompt("third"),
@@ -6146,6 +6157,10 @@ mod tests {
                 "cut at {cut}"
             );
             assert!(resumed.steering, "cut at {cut}");
+            assert_eq!(
+                resumed.subagents[0].report_id.as_deref(),
+                Some("latest-report")
+            );
         }
     }
 }

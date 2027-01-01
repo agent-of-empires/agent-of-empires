@@ -496,7 +496,15 @@ function safeStringify(v: unknown): string {
 function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kind: string } {
   const fallbackAt = toolCallTimestamp(part.toolCallId);
   const res = part.result as
-    | { content?: unknown; endedAt?: unknown; stopped?: unknown; output?: ToolOutputBlock[]; outputRedacted?: boolean }
+    | {
+        content?: unknown;
+        endedAt?: unknown;
+        stopped?: unknown;
+        output?: ToolOutputBlock[];
+        outputRedacted?: boolean;
+        subagentReportId?: string;
+        subagentHandBack?: string;
+      }
     | null
     | undefined;
   const tool: ToolCall = {
@@ -524,6 +532,8 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
           at: typeof res?.endedAt === "string" ? res.endedAt : fallbackAt,
           output: res?.output,
           outputRedacted: res?.outputRedacted,
+          subagentReportId: res?.subagentReportId,
+          subagentHandBack: res?.subagentHandBack,
         }
       : undefined;
   return { tool, result, kind: part.toolName };
@@ -539,6 +549,8 @@ interface GroupChild {
     stopped?: boolean;
     output?: ToolOutputBlock[];
     outputRedacted?: boolean;
+    subagentReportId?: string;
+    subagentHandBack?: string;
   };
   isError?: boolean;
 }

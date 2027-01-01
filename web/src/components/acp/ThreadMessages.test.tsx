@@ -21,6 +21,7 @@ import * as openInNewTabModule from "../../lib/openInNewTab";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { activityToThreadMessages, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
+import { BackgroundAgentsContext } from "./backgroundAgentsContext";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 
 vi.mock("../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
@@ -533,6 +534,67 @@ describe("AssistantMessage group parts", () => {
     expect(screen.queryAllByText(note)).toHaveLength(outputRedacted ? 1 : 0);
     expect(container.textContent).toMatch(/running/i);
   });
+
+  it.each(["running", "error", "cancelled", "end_turn"] as const)(
+    "renders the current resumed background report through the grouped subagent card (%s)",
+    (outcome) => {
+      const finishedAt = "2026-05-12T00:04:00.123456Z";
+      const rows = [
+        task,
+        done("task-1", {
+          text: "second text-only report",
+          at: finishedAt,
+          subagentReportId: "current-completion",
+        }),
+      ];
+      if (outcome === "error")
+        rows.push(
+          done("task-1", {
+            id: "done-task-1-error",
+            kind: "tool_error",
+            text: "terminal diagnostic",
+            subagentReportId: "current-completion",
+          }),
+        );
+      const { container } = render(
+        <BackgroundAgentsContext.Provider
+          value={{
+            agents: [],
+            subagents: [
+              {
+                session_id: "child",
+                parent_session_id: "root",
+                parent_tool_call_id: "task-1",
+                state: outcome === "running" ? "running" : "idle",
+                stop_reason: outcome === "running" ? null : outcome,
+                cancel_capable: true,
+                background: true,
+                runs: 2,
+                report_id: "current-completion",
+              },
+            ],
+          }}
+        >
+          <Harness messages={activityToThreadMessages(rows, false)} />
+        </BackgroundAgentsContext.Provider>,
+      );
+      const toggle = container.querySelector('[data-testid="subagent-detail"] button[aria-expanded]')!;
+      if (toggle.getAttribute("aria-expanded") === "false") fireEvent.click(toggle);
+      expect(screen.getByText("second text-only report")).toBeTruthy();
+      if (outcome === "error") expect(screen.getByText("terminal diagnostic")).toBeTruthy();
+      const status =
+        outcome === "error"
+          ? "failed"
+          : outcome === "cancelled"
+            ? "stopped"
+            : outcome === "end_turn"
+              ? "done"
+              : "running";
+      expect(container.querySelector('[data-testid="subagent-detail"] [role="status"]')?.textContent).toContain(status);
+      expect(container.textContent).not.toContain("Final report not captured.");
+      expect(container.textContent).not.toContain("Output from an earlier run");
+    },
+  );
 
   it.each<[string, string, ActivityRow[]]>([
     ["tool group", TOOL_GROUP_NAME, [start("t1"), start("t2"), start("t3")]],
