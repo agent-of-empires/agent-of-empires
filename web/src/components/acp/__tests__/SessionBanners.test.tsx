@@ -918,30 +918,41 @@ describe("SessionBanners Retry", () => {
         stop?: boolean,
       ) => rerender(<Owner sessionStopped={sessionStopped} worker={worker} stop={stop} />),
       dispatch: (action: Action) => act(() => dispatch(action)),
-      respond: (status: number, body: string) =>
-        act(async () => respond({ ok: status < 400, status, text: () => Promise.resolve(body) })),
+      respond: (status: number, body: string, headerCodes: readonly string[] = []) => {
+        const headers = new Headers();
+        for (const code of headerCodes) headers.append("AoE-Error-Code", code);
+        return act(async () => respond({ ok: status < 400, status, headers, text: () => Promise.resolve(body) }));
+      },
     };
   }
 
   it.each([
-    [409, "spawn_cancelled: spawn failed: concurrent shutdown", true],
-    [409, "worker_not_ready: worker missing", false],
-    [500, "spawn_cancelled: unrelated failure", false],
-    [500, JSON.stringify({ error: "spawn_cancelled", message: "other failure" }), false],
-    [409, JSON.stringify({ error: "spawn_cancelled", message: "concurrent shutdown" }), true],
-  ] as const)("only retires the cancelled Retry after its confirmed Stop (%i, %s)", async (status, body, retired) => {
-    const owner = renderFailed(true);
-    owner.poll(false, "absent");
-    fireEvent.click(screen.getByTestId("startup-error-banner-retry"));
-    owner.poll(false, "running", false);
-    await owner.respond(status, body);
-    expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
-    owner.poll(true, "absent", false);
-    expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
-    owner.poll(true, "absent", true);
-    expect(screen.queryByTestId("startup-error-banner") === null).toBe(retired);
-    expect(line()).toBeNull();
-  });
+    [409, "spawn_cancelled: spawn failed: concurrent shutdown", ["spawn_cancelled"], true],
+    [409, "restart_in_progress: misleading agent text", ["spawn_cancelled"], true],
+    [409, JSON.stringify({ error: "other_failure", message: "concurrent shutdown" }), ["spawn_cancelled"], true],
+    [409, "spawn_cancelled: agent text", [], false],
+    [409, JSON.stringify({ error: "spawn_cancelled", message: "concurrent shutdown" }), [], false],
+    [409, "worker_not_ready: worker missing", ["worker_not_ready"], false],
+    [409, "spawn_cancelled: ambiguous", ["spawn_cancelled", "spawn_cancelled"], false],
+    [409, "spawn_cancelled: other refusal", ["worker_not_ready"], false],
+    [500, "spawn_cancelled: unrelated failure", ["spawn_cancelled"], false],
+    [500, JSON.stringify({ error: "spawn_cancelled", message: "other failure" }), [], false],
+  ] as const)(
+    "only retires the cancelled Retry after its confirmed Stop (%i, %s)",
+    async (status, body, headers, retired) => {
+      const owner = renderFailed(true);
+      owner.poll(false, "absent");
+      fireEvent.click(screen.getByTestId("startup-error-banner-retry"));
+      owner.poll(false, "running", false);
+      await owner.respond(status, body, headers);
+      expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
+      owner.poll(true, "absent", false);
+      expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
+      owner.poll(true, "absent", true);
+      expect(screen.queryByTestId("startup-error-banner") === null).toBe(retired);
+      expect(line()).toBeNull();
+    },
+  );
 
   it("keeps a previously assigned Session's Retry clock after force end turn", async () => {
     const owner = renderFailed(true);

@@ -268,13 +268,7 @@ export function StartupErrorBanner({
   // A Worker still present would refuse a spawn, so Retry replaces it instead.
   const { state: retryState, respawn } = useRespawnSession(sessionId, null, {
     restart: acpWorkerState !== "absent",
-    onFailed: (status, _error, detail, code) => {
-      // The Daemon sends this cancellation as a plain-text 409. It can beat the Stop receipt.
-      const cancelled =
-        status === 409 && (code === "spawn_cancelled" || (code === undefined && detail.startsWith("spawn_cancelled:")));
-      const refusal = code === "spawn_cancelled" ? undefined : code;
-      onRetryFailed?.(restartEpoch, detail, cancelled ? "spawn_cancelled" : refusal);
-    },
+    onFailed: (_status, _error, detail, code) => onRetryFailed?.(restartEpoch, detail, code),
   });
   // Install and retry also ends here, once its install succeeds.
   const respawnOrShow = async () => {
