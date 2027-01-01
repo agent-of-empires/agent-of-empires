@@ -3489,6 +3489,15 @@ enter to select · esc to cancel";
                 "✻ Ran 3 tools · 2 MCP tasks still running",
             ),
         ] {
+            // A cropped live prompt, or an input box holding a multiline draft, still counts.
+            for prompt in [
+                "❯ ",
+                "──────\n❯ current draft\n  more text\n──────",
+                "──────\n❯ current draft\n  ❯ pasted\n──────",
+            ] {
+                let pane = format!("{status}\n · 1 message hidden (/focus to show)\n{prompt}");
+                assert!(claude_rule_matches(rule, &pane), "{rule}: {pane}");
+            }
             for suffix in [
                 " · 1 message hidden (/focus to show)",
                 " · 3 messages hidden (/focus to show)",
@@ -3532,6 +3541,18 @@ enter to select · esc to cancel";
             "✻ Sautéed for 39s · 1 monitor still running",
         ] {
             assert_idle(&format!("{old}\n · 1 message hidden (/focus to show)"));
+            for stale in [
+                "❯ next task\n✻ Worked for 12s\n──────\n  ⏸ manual mode on",
+                "──────\n❯ next task\n✻ Worked for 12s\n──────",
+                "──────\n❯ next task\n──────\n✻ Worked for 12s",
+                "──────\n❯ next task\n ✻ Worked for 12s\n──────",
+                "❯ next task\n  ✻ Worked for 12s\n──────",
+                "  ❯ pasted",
+            ] {
+                assert_idle(&format!(
+                    "{old}\n · 1 message hidden (/focus to show)\n{stale}"
+                ));
+            }
             for current in [
                 "✻ Worked for 12s\n · 1 message hidden (/focus to show)",
                 " · 1 message hidden\n\n (/focus to show)",

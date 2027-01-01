@@ -371,6 +371,28 @@ impl<'a> Screen<'a> {
             .or_else(|| self.recent.iter().rposition(|line| is_prompt(line)))
     }
 
+    // A submitted prompt in scrollback is not evidence that a wrapped status is current.
+    // Only box furniture may follow, plus draft rows aligned after the prompt and space inside a bordered box.
+    fn current_status_prompt(&self, row: usize, input_box: &InputBox) -> bool {
+        if self.recent[row].starts_with(char::is_whitespace) {
+            return false;
+        }
+        let below = &self.recent[row + 1..];
+        let boxed = row > 0 && line_is_horizontal_rule(self.recent[row - 1].trim_end());
+        let draft_end = if boxed {
+            below
+                .iter()
+                .position(|line| line_is_horizontal_rule(line.trim_end()))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        below[..draft_end].iter().all(|line| line.starts_with("  "))
+            && below[draft_end..]
+                .iter()
+                .all(|line| line_is_input_box_chrome(line, input_box))
+    }
+
     fn compute_above_input_box(&self, input_box: &InputBox) -> Option<String> {
         let prompt = self.prompt_line(input_box);
         let box_top = prompt.unwrap_or(self.recent.len());
@@ -381,7 +403,7 @@ impl<'a> Screen<'a> {
         let Some(suffix) = input_box
             .status_suffix
             .as_ref()
-            .filter(|_| prompt.is_some())
+            .filter(|_| prompt.is_some_and(|row| self.current_status_prompt(row, input_box)))
         else {
             return Some(last.to_string());
         };
