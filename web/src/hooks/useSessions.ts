@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SessionResponse } from "../lib/types";
 import {
   fetchSessions,
@@ -133,9 +133,13 @@ function coverStopReceipt(
   return stopped === true && row.acp_worker_state === "absent" ? confirmedStop(pending) : pending;
 }
 
+// A metadata-only response can invalidate the row without lowering its ordering floor.
+// A floor by itself is not evidence that a session action has reached the displayed row.
+type RowCursor = RuntimeCursor & { floorOnly?: true };
+
 interface SessionState {
   sessions: SessionResponse[];
-  observedById: Record<string, RuntimeCursor>;
+  observedById: Record<string, RowCursor>;
   /** Last accepted full server row, separate from optimistic/pushed sidebar status. */
   stoppedById: Record<string, boolean | undefined>;
   stopAttemptsById: Record<string, SessionStopAttempt | undefined>;
@@ -407,7 +411,7 @@ export function useSessions() {
             return sameEpoch && seen?.epoch === cursor.epoch && seen.revision > cursor.revision;
           };
           const previous = new Map(prev.sessions.map((s) => [s.id, s]));
-          const observedById: Record<string, RuntimeCursor> = {};
+          const observedById: Record<string, RowCursor> = {};
           const stoppedById: SessionState["stoppedById"] = {};
           const rows = [...rowById.values()].map((row) => {
             const held = previous.get(row.id);
@@ -551,7 +555,12 @@ export function useSessions() {
               // A receipt or read of this row that is no older than the trash read stays.
               const seen = prev.observedById[s.id];
               const held = previous.get(s.id);
-              if (held && seen?.epoch === cursor.epoch && seen.revision >= cursor.revision) return held;
+              if (
+                held &&
+                seen?.epoch === cursor.epoch &&
+                (seen.revision > cursor.revision || (seen.revision === cursor.revision && !seen.floorOnly))
+              )
+                return held;
               observedById[s.id] = cursor;
               stoppedById[s.id] = stoppedObservation(s, cursor, pushed.get(s.id));
               noteSeen(s.id, cursor);
@@ -776,6 +785,7 @@ export function useSessions() {
   const applySession = useCallback((session: SessionResponse) => {
     setState((prev) => {
       const pending = prev.stopAttemptsById[session.id];
+      const cursor = prev.observedById[session.id];
       return {
         ...prev,
         stopAttemptsById:
@@ -783,8 +793,9 @@ export function useSessions() {
             ? { ...prev.stopAttemptsById, [session.id]: { ...pending, awaitingRead: true } }
             : prev.stopAttemptsById,
         sessions: prev.sessions.map((s) => (s.id === session.id ? mergeSession(session, s) : s)),
-        // Keep the accepted cursor floor even when this metadata answer cannot attest the Worker.
-        // A delayed versioned response must not install a row older than that floor.
+        observedById: cursor
+          ? { ...prev.observedById, [session.id]: { ...cursor, floorOnly: true as const } }
+          : prev.observedById,
         stoppedById: { ...prev.stoppedById, [session.id]: undefined },
       };
     });
@@ -814,7 +825,7 @@ export function useSessions() {
           // Keep the cursor floor, but wait for a full read before attesting the worker again.
           return {
             ...prev,
-            observedById: { ...prev.observedById, [session.id]: cursor },
+            observedById: { ...prev.observedById, [session.id]: { ...cursor, floorOnly: true as const } },
             stoppedById: { ...prev.stoppedById, [session.id]: undefined },
           };
         }
@@ -946,9 +957,17 @@ export function useSessions() {
     [applySessionMutation],
   );
 
+  const observedById = useMemo(() => {
+    const rows = { ...state.observedById };
+    for (const id of Object.keys(rows)) {
+      if (rows[id]?.floorOnly) delete rows[id];
+    }
+    return rows;
+  }, [state.observedById]);
+
   return {
     sessions: state.sessions,
-    observedById: state.observedById,
+    observedById,
     stoppedById: state.stoppedById,
     stopAttemptsById: state.stopAttemptsById,
     beginStopAttempt,

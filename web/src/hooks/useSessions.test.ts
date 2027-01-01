@@ -329,7 +329,8 @@ describe("useSessions / pushed status", () => {
       if (order === "late-before-pin") act(late);
       // Deliberately pass old lifecycle fields in a metadata-only response.
       act(() => result.current.applySession({ ...stopped, title: "Pinned" }));
-      expect(result.current.observedById.a).toEqual(cursor(4n));
+      expect(result.current.observedById.a).toBeUndefined();
+      expect(result.current.sessions[0]?.title).toBe("Pinned");
       expect(result.current.stoppedById.a).toBeUndefined();
       let newer = 0;
       if (order === "newer-refusal") {
@@ -339,7 +340,8 @@ describe("useSessions / pushed status", () => {
         });
       }
       if (order !== "late-before-pin") act(late);
-      expect(result.current.observedById.a).toEqual(cursor(4n));
+      expect(result.current.observedById.a).toBeUndefined();
+      expect(result.current.sessions[0]?.title).toBe("Pinned");
       expect(result.current.stoppedById.a).toBeUndefined();
       expect(result.current.stopAttemptsById.a?.confirmed).toBe(false);
       if (order === "newer-refusal") {
@@ -359,7 +361,8 @@ describe("useSessions / pushed status", () => {
       // A stale full row cannot satisfy the pending receipt or undo the cursor floor.
       act(() => result.current.refresh());
       await act(async () => resolvers[2]!(envelope([stopped], 3n)));
-      expect(result.current.observedById.a).toEqual(cursor(4n));
+      expect(result.current.observedById.a).toBeUndefined();
+      expect(result.current.sessions[0]?.title).toBe("Pinned");
       expect(result.current.stoppedById.a).toBeUndefined();
       act(() => result.current.refresh());
       await act(async () => resolvers[3]!(envelope([covering], 4n)));
@@ -392,7 +395,7 @@ describe("useSessions / pushed status", () => {
     });
     act(() => result.current.applySession({ ...running, title: "Pinned" }));
     act(() => result.current.completeStopAttempt("a", attempt, { session: stopped, cursor: cursor(5n) }));
-    expect(result.current.observedById.a).toEqual(cursor(5n));
+    expect(result.current.observedById.a).toBeUndefined();
     expect(result.current.sessions[0]?.title).toBe("Pinned");
     expect(result.current.stoppedById.a).toBeUndefined();
     expect(result.current.stopAttemptsById.a?.confirmed).toBe(false);
@@ -436,7 +439,7 @@ describe("useSessions / pushed status", () => {
       const current = result.current.stopAttemptsById.a;
       act(() => result.current.completeStopAttempt("a", first, { session: stopped, cursor: cursor(5n) }));
       expect(result.current.sessions[0]).toMatchObject({ title: "Pinned", status: "Running", lifecycle_generation: 3 });
-      expect(result.current.observedById.a).toEqual(cursor(5n));
+      expect(result.current.observedById.a).toBeUndefined();
       expect(result.current.stoppedById.a).toBeUndefined();
       expect(result.current.stopAttemptsById.a).toEqual(current);
       act(() => result.current.refresh());

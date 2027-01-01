@@ -524,7 +524,8 @@ describe("StructuredView Retry recovery", () => {
       if (order === "pin-before-final") {
         act(() => dashboard.applySession({ ...oldStop, title: "Pinned" }));
         acknowledge();
-        expect(dashboard.observedById.s1?.revision).toBe(4n);
+        expect(dashboard.observedById.s1).toBeUndefined();
+        expect(dashboard.sessions.find((s) => s.id === "s1")?.title).toBe("Pinned");
         expect(dashboard.stoppedById.s1).toBeUndefined();
         expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
       }
@@ -547,7 +548,8 @@ describe("StructuredView Retry recovery", () => {
       if (order === "pin-after-final") {
         act(() => dashboard.applySession({ ...oldStop, title: "Pinned" }));
         acknowledge();
-        expect(dashboard.observedById.s1?.revision).toBe(6n);
+        expect(dashboard.observedById.s1).toBeUndefined();
+        expect(dashboard.sessions.find((s) => s.id === "s1")?.title).toBe("Pinned");
         expect(dashboard.stoppedById.s1).toBeUndefined();
         expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
         await accept(stopped, 6n);
