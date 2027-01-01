@@ -96,7 +96,7 @@ final class AppModel: ObservableObject {
                     self.status = status
                     self.version = version
                 case .failure(let error):
-                    self.status = .stopped
+                    self.status = .unknown
                     self.message = error.localizedDescription
                 }
             }

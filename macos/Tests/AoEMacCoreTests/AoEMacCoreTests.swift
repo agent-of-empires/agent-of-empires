@@ -1,6 +1,24 @@
 import XCTest
 import ServiceManagement
+import Darwin
 @testable import AoEMacCore
+
+private final class RunnerResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Result<CommandResult, Error>?
+
+    func set(_ result: Result<CommandResult, Error>) {
+        lock.lock()
+        value = result
+        lock.unlock()
+    }
+
+    func get() -> Result<CommandResult, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
 
 final class FakeRunner: CommandRunning, @unchecked Sendable {
     struct Invocation {
@@ -57,6 +75,11 @@ final class DaemonStatusParserTests: XCTestCase {
 
     func testParsesNotRunningAndRemoteStatus() {
         XCTAssertEqual(DaemonStatusParser.parse("Daemon: not running"), .stopped)
+        XCTAssertEqual(
+            DaemonStatusParser.parse("Error: Daemon: not running\nStart one with: aoe serve"),
+            .stopped
+        )
+        XCTAssertEqual(DaemonStatusParser.parse("Error: could not inspect state"), .unknown)
         let remote = DaemonStatusParser.parse("Daemon: reachable (remote via AOE_DAEMON_URL)\nToken:  set")
         XCTAssertTrue(remote.running)
         XCTAssertNil(remote.pid)
@@ -102,7 +125,8 @@ final class DaemonControllerTests: XCTestCase {
             && $0.arguments != ["serve", "--status"] }))
         XCTAssertEqual(start.executable, binary)
         XCTAssertEqual(start.arguments, [
-            "serve", "--no-open", "--auth", "passphrase", "--passphrase-stdin", "--tailnet",
+            "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
+            "--passphrase-stdin", "--tailnet",
         ])
         let passphrase = try XCTUnwrap(start.stdin)
         XCTAssertTrue(passphrase.hasSuffix("\n"))
@@ -197,8 +221,77 @@ final class DaemonControllerTests: XCTestCase {
         let restarted = try controller.restart(tailnet: false)
         XCTAssertTrue(restarted.running)
         XCTAssertTrue(runner.invocations.contains { $0.arguments == [
-            "serve", "--no-open", "--auth", "passphrase", "--passphrase-stdin",
+            "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
+            "--passphrase-stdin",
         ] })
+    }
+
+    func testFailedStatusProbeIsUnknownAndBlocksStartAndStop() throws {
+        let runner = FakeRunner()
+        runner.handler = { invocation in
+            XCTAssertEqual(invocation.arguments, ["serve", "--status"])
+            return CommandResult(stdout: "", stderr: "Error: could not read runtime state\n", exitCode: 1)
+        }
+        let controller = DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: runner
+        )
+        XCTAssertThrowsError(try controller.status()) { error in
+            XCTAssertEqual(
+                error.localizedDescription,
+                "Could not read whether the Daemon is running. could not read runtime state"
+            )
+        }
+        XCTAssertThrowsError(try controller.stop()) { error in
+            XCTAssertTrue(error.localizedDescription.contains("Could not read whether the Daemon is running"))
+        }
+        XCTAssertThrowsError(try controller.start(tailnet: false)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("Could not read whether the Daemon is running"))
+        }
+        XCTAssertEqual(runner.invocations.map(\.arguments), [
+            ["serve", "--status"], ["serve", "--status"], ["serve", "--status"],
+        ])
+    }
+
+    func testStartAttachesAtomicallyWhenAnotherClientWinsTheRace() throws {
+        let runner = FakeRunner()
+        var startedByOtherClient = false
+        runner.handler = { invocation in
+            if invocation.arguments == ["serve", "--status"] {
+                if startedByOtherClient {
+                    return CommandResult(
+                        stdout: "Daemon: running (PID 88)\nMode:   read-only\n",
+                        stderr: "",
+                        exitCode: 0
+                    )
+                }
+                return CommandResult(stdout: "", stderr: "Daemon: not running", exitCode: 1)
+            }
+            if invocation.arguments.contains("--attach-if-running") {
+                // Another client started a Daemon before the CLI took its lock;
+                // the launch exits successfully without changing its settings.
+                startedByOtherClient = true
+                return CommandResult(stdout: "", stderr: "", exitCode: 0)
+            }
+            XCTFail("Unexpected command: \(invocation.arguments)")
+            return CommandResult(stdout: "", stderr: "", exitCode: 1)
+        }
+        let controller = DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: runner
+        )
+        let status = try controller.start(tailnet: true)
+        XCTAssertTrue(status.running)
+        XCTAssertEqual(status.pid, 88)
+        XCTAssertEqual(status.mode, "read-only")
+        let launch = try XCTUnwrap(runner.invocations.first { $0.arguments.contains("--attach-if-running") })
+        XCTAssertEqual(launch.arguments, [
+            "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
+            "--passphrase-stdin", "--tailnet",
+        ])
+        XCTAssertFalse(runner.invocations.contains { $0.arguments.contains("--stop") })
     }
 
     func testVersionAndChildEnvironment() throws {
@@ -226,6 +319,69 @@ final class DaemonControllerTests: XCTestCase {
         XCTAssertTrue(path.hasSuffix("/usr/bin:/bin"))
         XCTAssertNil(environment["AOE_DAEMON_URL"])
         XCTAssertNil(environment["AOE_DAEMON_TOKEN"])
+    }
+}
+
+final class SystemCommandRunnerTests: XCTestCase {
+    func testDrainsStdoutAndStderrWithoutBlockingOnAFullPipe() throws {
+        // Write more than the pipe buffer to stderr while stdout stays open.
+        // A serial reader deadlocks here; the concurrent drain must return.
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aoe-runner-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pidFile = directory.appendingPathComponent("pid").path
+        let script = """
+        open(my $fh, '>', $ARGV[0]) or die $!;
+        print $fh $$;
+        close $fh;
+        $| = 1;
+        print STDOUT "OUT";
+        print STDERR ("E" x 200000);
+        """
+        let runner = SystemCommandRunner()
+        let box = RunnerResultBox()
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            defer { done.signal() }
+            do {
+                let result = try runner.run(
+                    executable: URL(fileURLWithPath: "/usr/bin/perl"),
+                    arguments: ["-e", script, pidFile],
+                    stdin: nil,
+                    environment: ["PATH": "/usr/bin:/bin"]
+                )
+                box.set(.success(result))
+            } catch {
+                box.set(.failure(error))
+            }
+        }
+        if done.wait(timeout: .now() + 15) == .timedOut {
+            if let text = try? String(contentsOfFile: pidFile),
+               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            {
+                kill(pid, SIGKILL)
+            }
+            _ = done.wait(timeout: .now() + 5)
+            XCTFail("SystemCommandRunner did not finish while stderr filled its pipe")
+            return
+        }
+        let result = try XCTUnwrap(box.get()).get()
+        XCTAssertEqual(result.stdout, "OUT")
+        XCTAssertEqual(result.stderr.count, 200000)
+        XCTAssertEqual(result.exitCode, 0)
+    }
+
+    func testPassesStdinToTheChild() throws {
+        let runner = SystemCommandRunner()
+        let result = try runner.run(
+            executable: URL(fileURLWithPath: "/bin/cat"),
+            arguments: [],
+            stdin: "hello\n",
+            environment: ["PATH": "/usr/bin:/bin"]
+        )
+        XCTAssertEqual(result.stdout, "hello\n")
+        XCTAssertEqual(result.exitCode, 0)
     }
 }
 

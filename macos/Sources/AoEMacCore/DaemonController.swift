@@ -86,6 +86,7 @@ public enum DaemonControllerError: Error, LocalizedError {
     case startFailed(detail: String)
     case stopFailed(detail: String)
     case restartFailed(detail: String)
+    case statusUnavailable(detail: String)
     case commandFailed(program: String, detail: String)
 
     public var errorDescription: String? {
@@ -102,6 +103,10 @@ public enum DaemonControllerError: Error, LocalizedError {
             return detail.isEmpty
                 ? "The Daemon did not restart. Try again."
                 : "The Daemon did not restart. \(detail)"
+        case .statusUnavailable(let detail):
+            return detail.isEmpty
+                ? "Could not read whether the Daemon is running."
+                : "Could not read whether the Daemon is running. \(detail)"
         case .commandFailed(let program, let detail):
             return detail.isEmpty
                 ? "Could not run \(program)."
@@ -114,7 +119,10 @@ public enum DaemonControllerError: Error, LocalizedError {
 /// argv: it goes over stdin through `--passphrase-stdin`.
 public enum DaemonLaunch {
     public static func arguments(tailnet: Bool) -> [String] {
-        var arguments = ["serve", "--no-open", "--auth", "passphrase", "--passphrase-stdin"]
+        var arguments = [
+            "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
+            "--passphrase-stdin",
+        ]
         if tailnet {
             arguments.append("--tailnet")
         }
@@ -149,8 +157,8 @@ public final class DaemonController: @unchecked Sendable {
     public func status() throws -> DaemonStatus {
         let result = try run(["serve", "--status"], stdin: nil)
         let parsed = DaemonStatusParser.parse(result.stdout + "\n" + result.stderr)
-        if result.exitCode != 0 && !parsed.running {
-            return .stopped
+        guard parsed.running || parsed.known else {
+            throw DaemonControllerError.statusUnavailable(detail: Self.detail(result))
         }
         return parsed
     }
@@ -163,10 +171,9 @@ public final class DaemonController: @unchecked Sendable {
 
     /// Starts the Daemon, or attaches to one that is already running.
     public func start(tailnet: Bool) throws -> DaemonStatus {
-        // Hold a lock so the status check and launch below cannot be split by a
-        // concurrent start/stop from another client: if a Daemon appears between
-        // the check and the launch we must attach to it rather than sending
-        // explicit authentication settings to it.
+        // The CLI's --attach-if-running makes the decision under its lifecycle
+        // lock: a Daemon started between this probe and the launch is attached
+        // to unchanged instead of being given our authentication settings.
         try startLock.withLock {
             let current = try status()
             if current.running {

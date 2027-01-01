@@ -41,8 +41,12 @@ struct ContentView: View {
                 Circle()
                     .fill(model.status.running ? Color.green : Color.secondary)
                     .frame(width: 10, height: 10)
-                Text(model.status.running ? "Daemon running" : "Daemon stopped")
-                    .font(.title2.bold())
+                Text(
+                    model.status.running
+                        ? "Daemon running"
+                        : (model.status.known ? "Daemon stopped" : "Daemon status unavailable")
+                )
+                .font(.title2.bold())
                 Spacer()
                 if model.busy {
                     ProgressView()
@@ -78,11 +82,11 @@ struct ContentView: View {
 
             HStack(spacing: 10) {
                 Button("Start") { model.startDaemon() }
-                    .disabled(model.status.running || model.busy || model.binaryMissing)
+                    .disabled(!model.status.known || model.status.running || model.busy || model.binaryMissing)
                 Button("Stop") { model.stopDaemon() }
                     .disabled(!model.status.running || model.busy)
                 Button("Restart") { model.restartDaemon() }
-                    .disabled(model.busy || model.binaryMissing)
+                    .disabled(!model.status.known || model.busy || model.binaryMissing)
                 Spacer()
             }
 
