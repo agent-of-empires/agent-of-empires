@@ -113,23 +113,25 @@ function holdsOnlyCopy(sessionId: string, { savedAt, state }: PersistedEntry): b
 export function evictOldestPersistedAcpState(currentKey: string): boolean {
   if (typeof window === "undefined") return false;
   try {
-    let oldestKey: string | null = null;
+    let oldest: [key: string, raw: string] | null = null;
     let oldestTime = Infinity;
-    let firstCorruptKey: string | null = null;
+    let firstCorrupt: [key: string, raw: string] | null = null;
     for (const k of persistedKeys()) {
       if (k === currentKey) continue;
       const raw = window.localStorage.getItem(k);
       if (raw === null) continue;
       const parsed = parseEntry(raw);
-      if (!parsed) firstCorruptKey ??= k;
+      if (!parsed) firstCorrupt ??= [k, raw];
       else if (parsed.savedAt < oldestTime && !holdsOnlyCopy(k.slice(STORAGE_KEY_PREFIX.length), parsed)) {
         oldestTime = parsed.savedAt;
-        oldestKey = k;
+        oldest = [k, raw];
       }
     }
-    const victim = firstCorruptKey ?? oldestKey;
+    const victim = firstCorrupt ?? oldest;
     if (!victim) return false;
-    window.localStorage.removeItem(victim);
+    // Another tab can save it while the others are read, and then it may hold an only copy.
+    if (window.localStorage.getItem(victim[0]) !== victim[1]) return evictOldestPersistedAcpState(currentKey);
+    window.localStorage.removeItem(victim[0]);
     return true;
   } catch {
     return false;
@@ -546,9 +548,9 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
         // Learning a label's attempt neither restarts its retention nor brings back an entry removed elsewhere.
         const learned = before?.startsWith(`${labelOf(row)}@`);
         const old = learned ? parseEntry<LabelledEntry>(window.localStorage.getItem(key)) : null;
-        // Another tab removed the entry, or stored, dismissed or put back the row that had no room.
-        const settled = () =>
-          (learned && !hasStored(key)) || (before === UNSTORED && unsentText(sessionId, row.id) === undefined);
+        // Another tab removed the entry, or stored, dismissed or put back the row whose text was kept.
+        const kept = before === UNSTORED || unsentText(sessionId, row.id) !== undefined;
+        const settled = () => (learned && !hasStored(key)) || (kept && unsentText(sessionId, row.id) === undefined);
         if ((learned && !old) || settled()) {
           labels.set(row.id, label);
           continue;
@@ -557,8 +559,9 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
         const body = JSON.stringify({ savedAt, row: storedLabelledRow(row) } satisfies LabelledEntry);
         // Not tracked as stored when the write fails, so the next sync retries it.
         if (!storeWithEviction(key, body, settled)) {
-          if (before) labels.set(row.id, before);
-          else if (unsentText(sessionId, row.id) !== undefined) labels.set(row.id, UNSTORED);
+          if (settled()) labels.set(row.id, label);
+          else if (before) labels.set(row.id, before);
+          else if (kept) labels.set(row.id, UNSTORED);
           continue;
         }
         releaseUnsentText(sessionId, row.id);

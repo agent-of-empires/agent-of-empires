@@ -31,6 +31,7 @@ import {
   loadPersistedState,
   persistQueueClearPause,
   persistState,
+  releaseUnsentText,
   useBackgroundAgents,
 } from "./stateCache";
 import { withOptimisticRows } from "../../components/acp/optimisticRows";
@@ -579,6 +580,19 @@ describe("pending queued rows", () => {
     expect(loadPersistedState("pr-retry")).toBeUndefined();
   });
 
+  it("keeps a transcript that another tab gives an only copy while the others are read", () => {
+    writeEntry("race-old", undefined, Date.now() - 2000);
+    writeEntry("race-new", undefined, Date.now() - 1000);
+    const { getItem } = Storage.prototype;
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, k) {
+      if (k === key("race-new")) writeEntry("race-old", rejected);
+      return getItem.call(this, k);
+    });
+    expect(evictOldestPersistedAcpState("")).toBe(true);
+    expect(localStorage.length).toBe(1);
+    expect(loadPersistedState("race-old")?.rejectedPrompts).toHaveLength(1);
+  });
+
   it("keeps an edit that another tab saves while its transcript is evicted", async () => {
     vi.resetModules();
     const otherTab = await import("./stateCache");
@@ -761,6 +775,23 @@ describe("Not sent and Not confirmed rows", () => {
 
   const textsAfterReload = async (id: string) =>
     (await reload()).loadPersistedState(id)?.optimisticRows.map((r) => r.text) ?? [];
+
+  it("doesn't bring back a Not sent row that another tab dismisses while its entry makes room", async () => {
+    const { page } = await refusedInFullStorage("ns-gone");
+    vi.restoreAllMocks();
+    persistState("ns-other", emptyAcpState());
+    leaveRoom(0);
+    const { removeItem } = Storage.prototype;
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, k) {
+      removeItem.call(this, k);
+      if (k === key("ns-other")) releaseUnsentText("ns-gone", "p1");
+    });
+    const refused = withOptimistic([labelled("p1", "notSent", { text: "deploy" })]);
+    page.cacheSet("ns-gone", refused);
+    expect(localStorage.getItem(key("ns-other"))).toBeNull();
+    page.cacheSet("ns-gone", { ...refused, lastSeq: 2 });
+    expect(await textsAfterReload("ns-gone")).toEqual([]);
+  });
 
   it.each([
     ["dismissed here", []],
