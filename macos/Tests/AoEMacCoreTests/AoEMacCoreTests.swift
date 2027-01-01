@@ -20,6 +20,23 @@ private final class RunnerResultBox: @unchecked Sendable {
     }
 }
 
+private final class ProbeCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func bump() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    var calls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+}
+
 final class FakeRunner: CommandRunning, @unchecked Sendable {
     struct Invocation {
         let executable: URL
@@ -167,6 +184,25 @@ final class DaemonControllerTests: XCTestCase {
         let status = try controller.start(tailnet: false)
         XCTAssertTrue(status.running)
         XCTAssertEqual(runner.invocations.map(\.arguments), [["serve", "--status"]])
+    }
+
+    func testTailnetProbeRunsOnlyWhenLaunchingADaemon() throws {
+        let runner = FakeRunner()
+        runner.handler = { invocation in
+            if invocation.arguments == ["serve", "--status"] {
+                return self.runningStatus
+            }
+            return CommandResult(stdout: "", stderr: "", exitCode: 0)
+        }
+        let controller = DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: runner
+        )
+        let probe = ProbeCounter()
+        _ = try controller.start(tailnetProbe: { probe.bump(); return true })
+        _ = try controller.restart(tailnetProbe: { probe.bump(); return true })
+        XCTAssertEqual(probe.calls, 0)
     }
 
     func testStartFailureReportsTheDaemonMessage() throws {
