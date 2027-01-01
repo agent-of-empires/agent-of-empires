@@ -1094,7 +1094,10 @@ impl Instance {
         .map(|(outcome, _)| outcome)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Reserved Terminal starts must pass through the hook result, admission check, and prior conversation slot"
+    )]
     pub fn finish_reserved_terminal_start(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -1137,7 +1140,10 @@ impl Instance {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared launch finalization needs the frozen reservation, hook result, and optional prior conversation slot"
+    )]
     fn finish_reserved_launch_inner(
         &mut self,
         storage: &dyn crate::session::SessionStore,
@@ -2786,7 +2792,7 @@ command = "prime-agent"
                 .unwrap();
 
             let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-            let _ = crate::tmux::tmux_command()
+            _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &tmux_name])
                 .output();
             let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(tmux_name);
@@ -3493,7 +3499,7 @@ command = "prime-agent"
             .unwrap();
 
         let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let _ = crate::tmux::tmux_command()
+        _ = crate::tmux::tmux_command()
             .args(["kill-session", "-t", &tmux_name])
             .output();
 
@@ -3521,7 +3527,7 @@ command = "prime-agent"
             "the observer must enter the post-shell grace branch before death"
         );
 
-        let _ = crate::tmux::tmux_command()
+        _ = crate::tmux::tmux_command()
             .args(["kill-session", "-t", &tmux_name])
             .output();
 

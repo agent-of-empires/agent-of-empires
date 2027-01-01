@@ -246,7 +246,10 @@ pub fn render_text_field(
 /// Like `render_text_field` but with optional ghost (autocomplete) text.
 /// If `ghost_text` is provided, it is rendered after the cursor in dimmed style.
 /// Supports horizontal scrolling when text exceeds available width.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The widget takes independent focus, placeholder, and autocomplete state from its callers."
+)]
 pub fn render_text_field_with_ghost(
     frame: &mut Frame,
     area: Rect,

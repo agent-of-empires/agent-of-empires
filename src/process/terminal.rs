@@ -196,7 +196,7 @@ impl HiddenTerminal {
 impl Drop for HiddenTerminal {
     fn drop(&mut self) {
         if self.active {
-            let _ = self.restore(true);
+            _ = self.restore(true);
         }
     }
 }
@@ -341,7 +341,7 @@ impl SignalScope {
 
 impl Drop for SignalScope {
     fn drop(&mut self) {
-        let _ = self.finish(None);
+        _ = self.finish(None);
     }
 }
 

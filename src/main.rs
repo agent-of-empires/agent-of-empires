@@ -327,7 +327,8 @@ fn emit_read_outcome(outcome: cli::runtime_read::ReadOutcome) -> i32 {
         }
     }
     if let Some(stderr) = outcome.stderr {
-        let _ = std::io::stderr().lock().write_all(stderr.as_bytes());
+        // Diagnostics are best-effort: a closed stderr cannot report its own failure.
+        _ = std::io::stderr().lock().write_all(stderr.as_bytes());
     }
     outcome.exit
 }

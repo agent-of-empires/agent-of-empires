@@ -65,7 +65,10 @@ impl Extension {
     }
 
     /// The extension one declaration describes.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "An installed extension needs both manifest fields and its host layout"
+    )]
     pub(crate) fn from_declaration(
         plugin_id: &str,
         plugin_version: &str,

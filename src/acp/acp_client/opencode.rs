@@ -82,7 +82,7 @@ pub(super) fn recover_opencode_prompt_error_from_sqlite_at(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
-    let _ = conn.busy_timeout(Duration::from_millis(100));
+    conn.busy_timeout(Duration::from_millis(100)).ok()?;
     // A migrated store may carry both layouts; compare their newest nonempty errors.
     let mut newest: Option<(i64, String)> = None;
     for sql in [V2_ERROR_SQL, V1_ERROR_SQL] {

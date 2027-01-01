@@ -251,7 +251,7 @@ async fn fixture_for(
         tx: Some(tx),
         rx,
         idle: Arc::new(move || {
-            let _ = idle_tx.send(());
+            _ = idle_tx.send(());
         }),
         idle_rx,
     }
