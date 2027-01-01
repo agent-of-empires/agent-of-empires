@@ -17,12 +17,13 @@ export function buildConversationActions(
 ): ConversationActionData[] {
   return hits.flatMap((hit) => {
     const session = sessions.find((s) => s.id === hit.session_id);
-    if (!session || session.id === activeSessionId) return [];
+    if (!session) return [];
     return [
       {
         id: `conversation:${session.id}`,
         sessionId: session.id,
         title: session.title || session.branch || "(untitled)",
+        subtitle: session.id === activeSessionId ? "current" : undefined,
         detail: hit.snippet,
         meta: hit.match_count > 1 ? `${hit.match_count} matches` : undefined,
         state: sessionStateText(session),
@@ -73,6 +74,7 @@ interface Args {
   onExitFocusMode: () => void;
   /** What this device draws for the active session, when its runtime serves both surfaces. */
   deviceSurface?: { surface: Surface; choose: (surface: Surface) => void } | null;
+  includeCurrentSession?: boolean;
 }
 
 export function useCommandActions({
@@ -98,6 +100,7 @@ export function useCommandActions({
   onOpenFocusWindow,
   onExitFocusMode,
   deviceSurface,
+  includeCurrentSession = false,
 }: Args): CommandAction[] {
   // The agent pane first, so Take control claims the terminal the Session is about.
   const viewOnlyPane = useLivePanes(activeSessionId).find((p) => p.viewOnly);
@@ -267,9 +270,10 @@ export function useCommandActions({
     }
 
     for (const s of focusMode ? [] : sessions) {
-      if (s.id === activeSessionId) continue;
+      const isCurrent = s.id === activeSessionId;
+      if (isCurrent && !includeCurrentSession) continue;
       const repo = (s.main_repo_path || s.project_path).split("/").filter(Boolean).pop() ?? "";
-      const subtitleParts = [repo, s.branch, s.tool].filter(Boolean) as string[];
+      const subtitleParts = [isCurrent ? "current" : null, repo, s.branch, s.tool].filter(Boolean) as string[];
       actions.push({
         id: `session:${s.id}`,
         title: s.title || s.branch || "(untitled)",
@@ -318,6 +322,7 @@ export function useCommandActions({
     onOpenFocusWindow,
     onExitFocusMode,
     deviceSurface,
+    includeCurrentSession,
     takeControl,
   ]);
 }

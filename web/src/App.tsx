@@ -2976,6 +2976,7 @@ function AppContent({
     onOpenFocusWindow: isCoarse ? undefined : openFocusWindow,
     onExitFocusMode: exitFocusMode,
     deviceSurface: surfaceChoice,
+    includeCurrentSession: paletteQuery.trim().length > 0,
   });
 
   const openSettings = useCallback(

@@ -209,3 +209,41 @@ describe("useCommandActions device surface", () => {
     expect(choose).toHaveBeenCalledWith("terminal");
   });
 });
+
+describe("useCommandActions current session", () => {
+  it("lists the active Session with a current label only when included, and keeps its conversation hit", () => {
+    const onSelectSession = vi.fn();
+    const sessions = [
+      {
+        id: "a",
+        title: "Alpha",
+        project_path: "/tmp/repo",
+        branch: "main",
+        tool: "claude",
+        status: "idle",
+        created_at: "2026-01-01T00:00:00Z",
+      },
+      { id: "b", title: "Beta", project_path: "/tmp/other", status: "idle", created_at: "2026-01-01T00:00:00Z" },
+    ] as SessionResponse[];
+
+    expect(
+      find(actionsFor({ sessions, activeSessionId: "a", includeCurrentSession: false }), "session:a"),
+    ).toBeUndefined();
+
+    const current = find(
+      actionsFor({ sessions, activeSessionId: "a", includeCurrentSession: true, onSelectSession }),
+      "session:a",
+    );
+    expect(current?.subtitle).toBe("current · repo · main · claude");
+    current!.perform();
+    expect(onSelectSession).toHaveBeenCalledWith("a");
+
+    const conv = buildConversationActions(
+      [{ session_id: "a", seq: 1, kind: "agent", snippet: "match", match_count: 1 }],
+      sessions,
+      "a",
+    );
+    expect(conv).toHaveLength(1);
+    expect(conv[0]).toMatchObject({ id: "conversation:a", sessionId: "a", subtitle: "current" });
+  });
+});
