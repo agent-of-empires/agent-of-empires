@@ -144,9 +144,13 @@ public struct SystemCommandRunner: CommandRunning {
             errData = errRead.readDataToEndOfFile()
             drainGroup.leave()
         }
+        let closePipes = {
+            try? outRead.close()
+            try? errRead.close()
+        }
         if let deadline {
-            let limit = Date().addingTimeInterval(deadline)
-            while process.isRunning && Date() < limit {
+            let deadlineAt = DispatchTime.now() + deadline
+            while process.isRunning && DispatchTime.now() < deadlineAt {
                 Thread.sleep(forTimeInterval: 0.02)
             }
             if process.isRunning {
@@ -158,12 +162,22 @@ public struct SystemCommandRunner: CommandRunning {
                 if process.isRunning {
                     kill(process.processIdentifier, SIGKILL)
                 }
-                drainGroup.wait()
+                process.waitUntilExit()
+                closePipes()
+                _ = drainGroup.wait(timeout: .now() + 0.2)
                 throw CommandTimeoutError(seconds: deadline)
             }
+            process.waitUntilExit()
+            // A descendant can keep the pipes open after the direct child exits.
+            if drainGroup.wait(timeout: deadlineAt) == .timedOut {
+                closePipes()
+                _ = drainGroup.wait(timeout: .now() + 0.2)
+                throw CommandTimeoutError(seconds: deadline)
+            }
+        } else {
+            process.waitUntilExit()
+            drainGroup.wait()
         }
-        process.waitUntilExit()
-        drainGroup.wait()
         return CommandResult(
             stdout: String(decoding: outData, as: UTF8.self),
             stderr: String(decoding: errData, as: UTF8.self),
@@ -261,6 +275,12 @@ public final class DaemonController: @unchecked Sendable {
 
     /// Starts the Daemon, or attaches to one that is already running.
     public func start(tailnet: Bool) throws -> DaemonStatus {
+        try start(tailnetProbe: { tailnet })
+    }
+
+    /// Like `start(tailnet:)`, but the tailnet probe runs only when a fresh
+    /// Daemon is launched, after the running check.
+    public func start(tailnetProbe: @escaping @Sendable () -> Bool) throws -> DaemonStatus {
         // The CLI's --attach-if-running makes the decision under its lifecycle
         // lock: a Daemon started between this probe and the launch is attached
         // to unchanged instead of being given our authentication settings.
@@ -270,6 +290,7 @@ public final class DaemonController: @unchecked Sendable {
                 return current
             }
             let passphrase = try vault.passphrase()
+            let tailnet = tailnetProbe()
             let result = try run(DaemonLaunch.arguments(tailnet: tailnet), stdin: passphrase + "\n")
             guard result.exitCode == 0 else {
                 throw DaemonControllerError.startFailed(detail: Self.detail(result))
@@ -314,9 +335,15 @@ public final class DaemonController: @unchecked Sendable {
     /// Restarts a running Daemon with its recorded launch options, or starts
     /// one when none is running.
     public func restart(tailnet: Bool) throws -> DaemonStatus {
+        try restart(tailnetProbe: { tailnet })
+    }
+
+    /// Like `restart(tailnet:)`, but the tailnet probe runs only when no
+    /// Daemon is running and this call must launch one.
+    public func restart(tailnetProbe: @escaping @Sendable () -> Bool) throws -> DaemonStatus {
         let current = try status()
         guard current.running else {
-            return try start(tailnet: tailnet)
+            return try start(tailnetProbe: tailnetProbe)
         }
         let result = try run(["serve", "--restart"], stdin: nil)
         guard result.exitCode == 0 else {
