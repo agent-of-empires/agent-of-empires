@@ -136,10 +136,11 @@ export function evictOldestPersistedAcpState(currentKey: string): boolean {
   }
 }
 
-/** Evicts saved transcripts, oldest first, until the write fits: the Daemon has those conversations. */
-export function storeWithEviction(key: string, value: string): boolean {
+/** Evicts saved transcripts, oldest first, until the write fits: the Daemon has those conversations. Gives up once
+ *  `outdated`, since another tab can store something newer before each try. */
+export function storeWithEviction(key: string, value: string, outdated = () => false): boolean {
   while (!safeSetItem(key, value)) {
-    if (!evictOldestPersistedAcpState(key)) return false;
+    if (!evictOldestPersistedAcpState(key) || outdated()) return false;
   }
   return true;
 }
@@ -327,11 +328,11 @@ function pendingRowsOf(state: AcpState): QueuedPrompt[] {
 const knownPendingIds = new Map<string, ReadonlySet<string>>();
 const writtenPendingText = new Map<string, Map<string, string>>();
 
-function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
+function writePendingRow(sessionId: string, row: QueuedPrompt, outdated?: () => boolean): boolean {
   const key = pendingPrefix(sessionId) + row.id;
   const body = JSON.stringify({ savedAt: Date.now(), row } satisfies PendingEntry);
   // Also in place of this Session's own transcript: with an entry, no tab that evicts one can take the row along.
-  const ok = storeWithEviction(key, body);
+  const ok = storeWithEviction(key, body, outdated);
   if (ok) {
     const written = writtenPendingText.get(sessionId) ?? new Map<string, string>();
     written.set(row.id, row.text);
@@ -373,10 +374,11 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
   const rows = pendingRowsOf(state);
   const ids = new Set(rows.map((q) => q.id));
   const written = writtenPendingText.get(sessionId);
+  const before = knownPendingIds.get(sessionId);
   const known = new Set(ids);
   let retired = false;
   try {
-    for (const id of knownPendingIds.get(sessionId) ?? []) {
+    for (const id of before ?? []) {
       if (ids.has(id)) continue;
       // The Daemon's own row shows the refusal, so this browser keeps none.
       const landed = state.activity.some((r) => r.id === id) && !state.optimisticRows.some((r) => r.id === id);
@@ -393,12 +395,16 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
     for (const row of rows) {
       const stored = written?.get(row.id);
       if (stored === row.text) continue;
-      // An edit must not recreate a row another tab already confirmed or removed.
-      if (stored !== undefined && (!hasStored(pendingPrefix(sessionId) + row.id) || isFinished(sessionId, row.id)))
+      if (stored === undefined && !before?.has(row.id)) {
+        // A row sent and then queued again under its id is unfinished again.
+        window.localStorage.removeItem(donePrefix(sessionId) + row.id);
+        writePendingRow(sessionId, row);
         continue;
-      // A row sent and then queued again under its id is unfinished again.
-      if (stored === undefined) window.localStorage.removeItem(donePrefix(sessionId) + row.id);
-      writePendingRow(sessionId, row);
+      }
+      // An edit, or a write that had no room, must not recreate a row another tab already confirmed or removed.
+      const settled = () =>
+        isFinished(sessionId, row.id) || (stored !== undefined && !hasStored(pendingPrefix(sessionId) + row.id));
+      if (!settled()) writePendingRow(sessionId, row, settled);
     }
   } catch {
     // Storage unavailable.
@@ -430,7 +436,7 @@ function adoptPendingRows(sessionId: string, state: AcpState): AcpState {
   writtenPendingText.set(sessionId, written);
   for (const row of rows) {
     if (stored.has(row.id)) written.set(row.id, row.text);
-    else writePendingRow(sessionId, row);
+    else writePendingRow(sessionId, row, () => isFinished(sessionId, row.id));
   }
   return live;
 }
@@ -540,16 +546,17 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
         // Learning a label's attempt neither restarts its retention nor brings back an entry removed elsewhere.
         const learned = before?.startsWith(`${labelOf(row)}@`);
         const old = learned ? parseEntry<LabelledEntry>(window.localStorage.getItem(key)) : null;
-        // Another tab stored, dismissed or put back the row that had no room.
-        const settled = before === UNSTORED && unsentText(sessionId, row.id) === undefined;
-        if ((learned && !old) || settled) {
+        // Another tab removed the entry, or stored, dismissed or put back the row that had no room.
+        const settled = () =>
+          (learned && !hasStored(key)) || (before === UNSTORED && unsentText(sessionId, row.id) === undefined);
+        if ((learned && !old) || settled()) {
           labels.set(row.id, label);
           continue;
         }
         const savedAt = old?.savedAt ?? Date.now();
         const body = JSON.stringify({ savedAt, row: storedLabelledRow(row) } satisfies LabelledEntry);
         // Not tracked as stored when the write fails, so the next sync retries it.
-        if (!storeWithEviction(key, body)) {
+        if (!storeWithEviction(key, body, settled)) {
           if (before) labels.set(row.id, before);
           else if (unsentText(sessionId, row.id) !== undefined) labels.set(row.id, UNSTORED);
           continue;

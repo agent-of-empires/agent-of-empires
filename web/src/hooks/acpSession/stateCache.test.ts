@@ -447,6 +447,34 @@ describe("pending queued rows", () => {
     expect(loadedIds("pr-emptied") ?? []).toEqual([]);
   });
 
+  it("doesn't bring back a row that another tab settles while an edit makes room", () => {
+    const text = "x".repeat(400);
+    cacheSet("pr-settled", withRows(row("a", { text })));
+    persistState("pr-other", withRows());
+    leaveRoom(0);
+    const { removeItem } = Storage.prototype;
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(function (this: Storage, k) {
+      removeItem.call(this, k);
+      dropPendingRow("pr-settled", "a", text);
+    });
+    cacheSet("pr-settled", withRows(row("a", { text: text + "!" })));
+    expect(localStorage.getItem(key("pr-other"))).toBeNull();
+    expect(loadPersistedState("pr-settled")).toMatchObject({ queuedPrompts: [], optimisticRows: [{ id: "a", text }] });
+  });
+
+  it("doesn't bring back a row that had no room here once another tab stored and settled it", () => {
+    leaveRoom(0);
+    cacheSet("pr-late", withRows(row("a")));
+    vi.restoreAllMocks();
+    writeRow("pr-late", row("a"));
+    dropPendingRow("pr-late", "a", "a");
+    cacheSet("pr-late", { ...withRows(row("a")), lastSeq: 2 });
+    expect(loadPersistedState("pr-late")).toMatchObject({
+      queuedPrompts: [],
+      optimisticRows: [{ id: "a", text: "a" }],
+    });
+  });
+
   it("keeps a waiting row in its transcript once the row's own entry is too old to load", async () => {
     cacheSet("pr-week", withRows(row("a"), row("b")));
     // Another tab edited this one, so its text here is outdated.
