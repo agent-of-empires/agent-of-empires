@@ -3197,6 +3197,7 @@ done
                         prompt_id: None,
                         no_revive: false,
                         queued_prompt_id: None,
+                        recovery_expected: None,
                     })),
                 )
                 .await

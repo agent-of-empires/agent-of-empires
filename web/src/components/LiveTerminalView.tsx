@@ -372,15 +372,17 @@ export function LiveTerminalView(props: Props) {
     ctrlActiveRef.current = ctrlActive;
   }, [ctrlActive]);
   const [composeOpen, setComposeOpen] = useState(false);
-  const [retryCompose, setRetryCompose] = useState<{ version: number; sessionId: string; expected: string } | null>(
-    null,
-  );
+  const [retryCompose, setRetryCompose] = useState<{
+    version: number;
+    sessionId: string;
+    observeExpected: string;
+  } | null>(null);
   const retryComposeAllowed =
     retryCompose === null ||
     (recoveryCurrent &&
       projection?.actions.retry_operation === true &&
       retryCompose.sessionId === session.id &&
-      retryCompose.expected === projection.expected);
+      retryCompose.observeExpected === projection.observe_expected);
 
   const retryWriter = !readOnly && active && !observing && live.canRetryExistingWriter;
   const composeCanSend = retryCompose
@@ -528,7 +530,7 @@ export function LiveTerminalView(props: Props) {
   const submitCompose = useCallback(
     (text: string) => {
       const sent = retryCompose
-        ? retryComposeAllowed && retryWriter && submitRecoveryPaste(text)
+        ? retryComposeAllowed && retryWriter && submitRecoveryPaste(text, retryCompose.observeExpected)
         : !terminalReadOnly && active && submitPaste(text);
       if (!sent) return false;
       invalidateRetainedImeContext(inputRef.current);
@@ -823,11 +825,12 @@ export function LiveTerminalView(props: Props) {
             retryWriter
               ? () => {
                   const current = projection;
-                  if (!recoveryCurrent || !current?.actions.retry_operation) return;
+                  const observeExpected = current?.observe_expected;
+                  if (!recoveryCurrent || !current?.actions.retry_operation || !observeExpected) return;
                   setRetryCompose((previous) => ({
                     version: (previous?.version ?? 0) + 1,
                     sessionId: session.id,
-                    expected: current.expected,
+                    observeExpected,
                   }));
                   flushSync(() => setComposeOpen(true));
                 }

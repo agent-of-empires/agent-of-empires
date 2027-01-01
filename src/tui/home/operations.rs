@@ -372,6 +372,9 @@ impl HomeView {
                 return Ok(());
             }
         }
+        let fresh = recovery
+            .as_ref()
+            .is_some_and(|request| request.action == crate::session::SessionRecoveryAction::Fresh);
         let body = restart_request_with_terminal_size(
             structured,
             crate::daemon::RestartSessionBody {
@@ -385,17 +388,30 @@ impl HomeView {
             },
             crate::terminal::get_size,
         );
-        if let Err(error) = self
-            .session_feed
-            .submit(id.clone(), crate::daemon::SessionMutation::Restart(body))
-        {
-            self.info_dialog = Some(InfoDialog::new(
-                "Restart failed",
-                &format!("{error}\nReconnect the runtime and try again."),
-            ));
-            return Ok(());
-        }
+        let mutation = crate::daemon::SessionMutation::Restart(body);
+        let submitted = if fresh {
+            self.session_feed
+                .submit_mutation_with_receipt(id.clone(), mutation)
+                .map(Some)
+        } else {
+            self.session_feed
+                .submit(id.clone(), mutation)
+                .map(|()| None)
+        };
+        let receipt = match submitted {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Restart failed",
+                    &format!("{error}\nReconnect the runtime and try again."),
+                ));
+                return Ok(());
+            }
+        };
         self.restart_cooldown_at.insert(id.clone(), now);
+        if let Some(receipt) = receipt {
+            self.fresh_restart_in_flight.insert(id.clone(), receipt);
+        }
         self.restart_in_flight.insert(id);
         Ok(())
     }

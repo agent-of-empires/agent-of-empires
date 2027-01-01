@@ -1370,6 +1370,10 @@ impl NativeAvailabilityProjection {
     pub fn context(&self) -> Option<NativeEventContext> {
         self.context
     }
+
+    pub fn ready_owner(&self) -> Option<crate::acp::runner_lifecycle::RunnerIdentity> {
+        self.owner.filter(|_| self.ready)
+    }
 }
 
 impl Event {

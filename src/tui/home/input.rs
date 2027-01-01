@@ -3415,10 +3415,7 @@ impl HomeView {
                     if let Some(MessageIntent::RetryExisting { id, expected }) =
                         self.pending_message.as_ref()
                     {
-                        if self
-                            .operation_retry_projection(id)
-                            .is_none_or(|current| current.expected != *expected)
-                        {
+                        if self.operation_retry_expected(id) != Some(expected.as_str()) {
                             self.info_dialog = Some(InfoDialog::new(
                                 "Recovery Selection Changed",
                                 "Reopen Retry from the current diagnostic. This draft was not sent.",
@@ -8682,11 +8679,10 @@ impl HomeView {
         let Some(id) = self.selected_session.as_deref() else {
             return;
         };
-        let Some(recovery) = self.operation_retry_projection(id) else {
+        let Some(expected) = self.operation_retry_expected(id).map(str::to_owned) else {
             self.flash_status("Current recovery does not offer an operation retry");
             return;
         };
-        let expected = recovery.expected.clone();
         let Some(inst) = self.get_instance(id) else {
             return;
         };

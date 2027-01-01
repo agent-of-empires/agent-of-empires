@@ -59,6 +59,87 @@ fn daemon_row(instance: &Instance, status: &str) -> crate::daemon::SessionRespon
     row
 }
 
+#[test]
+#[serial]
+fn fresh_recovery_abandons_buffered_input_only_after_acceptance() {
+    use crate::daemon::{MutationReceipt, RestartOutcome};
+    use crate::session::{
+        RecoveryActions, RuntimeEvidence, SessionRecovery, SessionRecoveryAction,
+        SessionRecoveryReason, SessionRecoveryRequest,
+    };
+
+    for accepted in [false, true] {
+        let mut env = create_test_env_empty();
+        let id = structured_row(&mut env, Status::Error);
+        env.view.select_session_by_id(&id);
+        let mut row = daemon_row(env.view.get_instance(&id).unwrap(), "Error");
+        row.recovery = Some(SessionRecovery {
+            reason: SessionRecoveryReason::OperationFailed,
+            diagnostic: "failed".into(),
+            evidence: None,
+            runtime: RuntimeEvidence::AcpTransportReady,
+            work_in_progress: false,
+            uncertainty: None,
+            guidance: "Start fresh".into(),
+            actions: RecoveryActions {
+                fresh: true,
+                ..Default::default()
+            },
+            expected: "observed-selection".into(),
+            observe_expected: None,
+        });
+        let SessionFeedResult::Snapshot(mut snapshot) = snapshot_of(vec![row]) else {
+            unreachable!();
+        };
+        env.view
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
+        env.view.apply_session_feed();
+        env.view.pending_paste_for_structured_view.insert(
+            id.clone(),
+            PendingStructuredInput::from_parts(vec!["previous submission".into()], String::new()),
+        );
+
+        let mut respond = env.view.session_feed.restart_driver_for_test();
+        env.view
+            .restart_selected_recovery(SessionRecoveryRequest {
+                action: SessionRecoveryAction::Fresh,
+                expected: "observed-selection".into(),
+            })
+            .unwrap();
+        env.view.apply_restart_results();
+        assert!(env.view.pending_paste_for_structured_view.contains_key(&id));
+
+        let committed = std::sync::Arc::make_mut(&mut snapshot);
+        committed.cursor.revision += 1;
+        let row = &mut committed.contents.sessions[0];
+        let response = if accepted {
+            row.lifecycle_generation += 1;
+            row.recovery = None;
+            Ok(MutationReceipt {
+                cursor: committed.cursor.clone(),
+                outcome: RestartOutcome {
+                    lifecycle_generation: row.lifecycle_generation,
+                    profile: row.profile.clone(),
+                    target: None,
+                },
+            })
+        } else {
+            Err("definitively refused".into())
+        };
+        assert!(respond(response).is_some());
+        env.view
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+        env.view.apply_session_feed();
+        env.view.apply_restart_results();
+        assert_eq!(
+            env.view.pending_paste_for_structured_view.contains_key(&id),
+            !accepted,
+        );
+    }
+}
+
 /// A `default`-profile row held by the view, returned whole so a test can also
 /// persist it: the view's own model is loaded from storage.
 fn local_row(env: &mut TestEnv, title: &str, path: &str) -> Instance {

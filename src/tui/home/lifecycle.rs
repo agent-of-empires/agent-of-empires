@@ -309,6 +309,7 @@ impl HomeView {
             runtime_failure_reason: None,
             offline_attention: crate::tui::dialogs::DaemonAttention::Offline,
             restart_in_flight: std::collections::HashSet::new(),
+            fresh_restart_in_flight: HashMap::new(),
             pending_creation: None,
             structured_transcript_painted: false,
             creating_hook_progress: HashMap::new(),

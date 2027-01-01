@@ -404,20 +404,11 @@ pub(super) fn context_resume_with<'a>(
     }
 
     match inst.terminal_context_resume_cached_with(profile_config) {
-        TerminalContextResume::Available if inst.clone().qualify_recovery_same().is_ok() => {
-            ContextResumeAvailability::Available
+        TerminalContextResume::Available | TerminalContextResume::RuntimeCheckRequired => {
+            ContextResumeAvailability::Indeterminate {
+                reason: ContextResumeIndeterminateReason::RuntimeCheckRequired,
+            }
         }
-        TerminalContextResume::Available => ContextResumeAvailability::Indeterminate {
-            reason: ContextResumeIndeterminateReason::RuntimeCheckRequired,
-        },
-        TerminalContextResume::RuntimeCheckRequired
-            if inst.clone().qualify_recovery_same().is_ok() =>
-        {
-            ContextResumeAvailability::Available
-        }
-        TerminalContextResume::RuntimeCheckRequired => ContextResumeAvailability::Indeterminate {
-            reason: ContextResumeIndeterminateReason::RuntimeCheckRequired,
-        },
         TerminalContextResume::NoTarget => ContextResumeAvailability::Unavailable {
             reason: ContextResumeUnavailableReason::NoTarget,
         },

@@ -377,7 +377,7 @@ describe("SessionBanners login-required startup error", () => {
 });
 
 describe("SessionBanners login-required startup error command and profile", () => {
-  it("hands the command and profile of the error to the login it starts", async () => {
+  it.each([false, true])("hands session-specific details to login with recovery=%s", async (hasRecovery) => {
     const fetchSpy = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
@@ -393,6 +393,20 @@ describe("SessionBanners login-required startup error command and profile", () =
           ...emptyAcpState(),
           startupError: "sandbox login required for personal: run `aoe sandbox login --tool personal --command claude`",
           startupCause: { kind: "sandbox_login_required", command: "claude", profile: "work" },
+          recovery: hasRecovery
+            ? {
+                reason: "operation_failed",
+                diagnostic: "Sandbox login required.",
+                evidence: null,
+                runtime: "acp_transport_closed",
+                work_in_progress: false,
+                uncertainty: null,
+                guidance: "Log in before restarting.",
+                actions: { attach: false, retry_operation: false, restart_same: true, stop: false, fresh: false },
+                expected: "login-selection",
+                observe_expected: null,
+              }
+            : null,
         }}
         acpWorkerState="absent"
         trashedAt={null}
@@ -402,6 +416,10 @@ describe("SessionBanners login-required startup error command and profile", () =
         dismissError={() => {}}
       />,
     );
+    if (hasRecovery) {
+      expect(screen.getByTestId("session-recovery")).toBeTruthy();
+      expect(screen.queryByTestId("startup-error-banner-retry")).toBeNull();
+    }
     fireEvent.click(screen.getByRole("button", { name: "Log in" }));
     await waitFor(() =>
       expect(fetchSpy).toHaveBeenCalledWith(

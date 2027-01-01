@@ -270,13 +270,12 @@ impl NativeRuntime {
         state: &Arc<AppState>,
         since: PublicationFence,
     ) -> anyhow::Result<Arc<PublishedSnapshot>> {
-        let mut lane = self.publish_lane.lock().await;
-        if let Some((started, published)) = &*lane {
+        if let Some((started, published)) = &*self.publish_lane.lock().await {
             if *started > since {
                 return Ok(published.clone());
             }
         }
-        // Queue controls are part of the projection but must be read outside the publication guard.
+        // Take the observations before entering the shared publication lane.
         let started = PublicationFence::capture();
         let queue_controls = super::api::sessions::queue_control_states(state).await;
         let recovery = state
@@ -287,6 +286,12 @@ impl NativeRuntime {
                     && *state.canonical_health.read().await == RuntimeHealth::Healthy,
             )
             .await?;
+        let mut lane = self.publish_lane.lock().await;
+        if let Some((started, published)) = &*lane {
+            if *started > since {
+                return Ok(published.clone());
+            }
+        }
         let publication = state.publication.read().await;
         let boot_seeded = std::mem::take(
             &mut *self

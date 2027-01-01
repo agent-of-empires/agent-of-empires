@@ -90,10 +90,7 @@ fn deliver_to_live_pane(
 }
 
 impl HomeView {
-    pub(in crate::tui) fn operation_retry_projection(
-        &self,
-        id: &str,
-    ) -> Option<&crate::session::SessionRecovery> {
+    pub(in crate::tui) fn operation_retry_expected(&self, id: &str) -> Option<&str> {
         if !self.session_feed.current_observation_applied() || !self.session_feed.can_submit(id) {
             return None;
         }
@@ -101,6 +98,7 @@ impl HomeView {
             .applied_session(id)
             .and_then(|row| row.recovery.as_ref())
             .filter(|recovery| recovery.actions.retry_operation)
+            .and_then(|recovery| recovery.observe_expected.as_deref())
     }
 
     pub fn set_instance_status(&mut self, id: &str, status: crate::session::Status) {

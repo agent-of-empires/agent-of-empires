@@ -528,7 +528,7 @@ test("shared recovery opens a blank explicit composition and keeps native contro
     guidance: "Repair provider configuration in the Agent, then compose a new operation.",
     actions: { attach: true, retry_operation: true, restart_same: false, stop: true, fresh: false },
     expected: "opaque-current-exact-selection",
-    observe_expected: null,
+    observe_expected: "opaque-current-exact-runner",
   };
   const mutations: string[] = [];
   page.on("request", (request) => {

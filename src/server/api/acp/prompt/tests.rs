@@ -65,6 +65,7 @@ fn prompt_req(text: &str) -> Result<Json<PromptRequest>, axum::extract::rejectio
         prompt_id: None,
         no_revive: false,
         queued_prompt_id: None,
+        recovery_expected: None,
     }))
 }
 
@@ -78,6 +79,7 @@ fn send_now_req(
         prompt_id: None,
         no_revive: false,
         queued_prompt_id: Some(queued_prompt_id.to_string()),
+        recovery_expected: None,
     }))
 }
 
@@ -90,6 +92,7 @@ fn no_revive_prompt_req(
         prompt_id: None,
         no_revive: true,
         queued_prompt_id: None,
+        recovery_expected: None,
     }))
 }
 
@@ -2937,6 +2940,7 @@ async fn send_now_delivers_the_rows_stored_attachments_not_the_requests() {
                     prompt_id: None,
                     no_revive: false,
                     queued_prompt_id: Some("q1".into()),
+                    recovery_expected: None,
                 })),
             )
             .await
@@ -3047,6 +3051,7 @@ async fn a_refused_send_now_keeps_the_queued_row() {
             prompt_id: None,
             no_revive: true,
             queued_prompt_id: Some("q1".into()),
+            recovery_expected: None,
         })),
     )
     .await
@@ -4138,6 +4143,7 @@ async fn stop_newer_than_the_observed_one_refuses_the_prompt_start() {
             },
             Some(observed),
             None,
+            None,
         )
         .await;
 
@@ -4974,6 +4980,7 @@ async fn an_accepted_id_survives_pruning_and_reopening_the_session_store() {
                 prompt_id: Some("stable-id".into()),
                 no_revive: false,
                 queued_prompt_id: None,
+                recovery_expected: None,
             })),
         )
         .await

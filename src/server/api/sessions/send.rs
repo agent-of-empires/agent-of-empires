@@ -12,6 +12,8 @@ pub struct SendMessageRequest {
     /// `--no-revive` CLI flag).
     #[serde(default = "default_revive")]
     pub revive: bool,
+    #[serde(default)]
+    pub recovery_expected: Option<String>,
 }
 
 fn default_revive() -> bool {
@@ -53,6 +55,7 @@ pub(crate) struct TerminalSendError {
 pub(crate) struct SendPane {
     pub checked: Option<CheckedSendPane>,
     pub draft_wait: std::time::Duration,
+    pub recovery_expected: Option<String>,
 }
 
 #[derive(Debug)]
@@ -123,6 +126,7 @@ impl SendPane {
     pub(crate) const LIVE: SendPane = SendPane {
         checked: None,
         draft_wait: INPUT_LINE_WAIT,
+        recovery_expected: None,
     };
 }
 
@@ -527,6 +531,17 @@ async fn send_terminal_message_inner(
                     .ok_or(TerminalNotRunning)?
                     .map_err(|_| TerminalNotRunning)?,
             };
+            if let Some(expected) = target.recovery_expected.as_deref() {
+                anyhow::ensure!(
+                    instance.agent_pane_physical.as_deref() == Some(&receipt)
+                        && crate::session::projection::terminal_retry_allowed(
+                            &instance,
+                            native.storage(),
+                            expected,
+                        )?,
+                    RecoveryRetryRefused
+                );
+            }
             let pane = &receipt.identity.pane_id;
             // Readiness says the box is drawn rather than that it takes input, and a declared
             // dialog can replace the ready caption, so dialogs are looked for during both waits: a
@@ -566,6 +581,14 @@ async fn send_terminal_message_inner(
                 crate::tmux::InputLineWait::Unreadable => {
                     return Err(anyhow::Error::new(TerminalNotRunning))
                 }
+            }
+            if target.recovery_expected.is_some() {
+                anyhow::ensure!(
+                    crate::server::session_service::terminal_retry_has_clear_input(
+                        &instance, &session, pane,
+                    )?,
+                    RecoveryRetryRefused
+                );
             }
             let delivery = crate::tmux::Session::send_keys_to_observed_pane(
                 &receipt,
@@ -619,6 +642,11 @@ async fn send_terminal_message_inner(
             SendKeysError::Gone
         } else if error.is::<TerminalNotRunning>() {
             SendKeysError::NotRunning
+        } else if error.is::<RecoveryRetryRefused>() {
+            SendKeysError::Preparation {
+                response: Box::new(recovery_retry_refused()),
+                detail: serde_json::json!({"error": "recovery_retry_refused"}),
+            }
         } else if error.is::<InputLineBusy>() {
             SendKeysError::InputLineBusy
         } else if let Some(blocker) = error.downcast_ref::<TerminalPromptBlocker>() {
@@ -720,6 +748,18 @@ impl IntoResponse for TerminalSendError {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The current recovery no longer allows Retry; no input sent")]
+struct RecoveryRetryRefused;
+
+fn recovery_retry_refused() -> axum::response::Response {
+    api_error(
+        StatusCode::CONFLICT,
+        "recovery_retry_refused",
+        RecoveryRetryRefused.to_string(),
+    )
+}
+
 pub async fn send_message(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -749,14 +789,17 @@ pub async fn send_message(
             .into_response();
     }
 
-    let revive = req.revive;
+    let revive = req.recovery_expected.is_none() && req.revive;
     match send_terminal_message(
         &state.session_service,
         &id,
         req.message,
         revive,
         false,
-        SendPane::LIVE,
+        SendPane {
+            recovery_expected: req.recovery_expected,
+            ..SendPane::LIVE
+        },
     )
     .await
     {

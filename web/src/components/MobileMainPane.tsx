@@ -206,7 +206,6 @@ export function MobileMainPane({
                   feedOnly={session.view !== "structured"}
                   paneApprovals={session.pending_approvals}
                   sessionId={session.id}
-                  readOnly={readOnly}
                   acpWorkerState={session.acp_worker_state ?? "absent"}
                   rateLimitAutoResume={session.rate_limit_auto_resume}
                   rateLimitFailoverTo={session.rate_limit_failover_to}

@@ -795,6 +795,7 @@ pub struct SessionRecovery {
     pub guidance: std::borrow::Cow<'static, str>,
     pub actions: RecoveryActions,
     pub expected: String,
+    // Selection tied to the observed physical pane or a ready native runner.
     pub observe_expected: Option<String>,
 }
 

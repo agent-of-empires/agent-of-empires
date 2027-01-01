@@ -247,20 +247,22 @@ export function AcpRuntime({
     attachmentReadGenerationRef,
   } = usePendingAttachments(sessionId);
   const acpRef = useLatestRef(acp);
-  const operationRetry = useRef<{ sessionId: string; expected: string } | null>(null);
+  const operationRetry = useRef<{ sessionId: string; observeExpected: string } | null>(null);
   const [operationRetryActive, setOperationRetryActive] = useState(false);
   const compositionControlRef = useRef<ComposerCompositionControl | null>(null);
   const beginOperationRetry = useCallback(() => {
     const current = acpRef.current;
+    const recovery = current.state.recovery;
     if (
       !compositionControlRef.current ||
       current.status !== "open" ||
       !nativeInputAvailable(current.state) ||
-      !current.state.recovery?.actions.retry_operation
+      !recovery?.actions.retry_operation ||
+      !recovery.observe_expected
     ) {
       return false;
     }
-    operationRetry.current = { sessionId, expected: current.state.recovery.expected };
+    operationRetry.current = { sessionId, observeExpected: recovery.observe_expected };
     compositionControlRef.current.reset();
     resetPendingAttachments();
     clearDraft(sessionId);
@@ -280,7 +282,7 @@ export function AcpRuntime({
       const retry = operationRetry.current;
       if (retry) {
         if (retry.sessionId !== sessionId) return "retained";
-        const accepted = await acpRef.current.retryOperation(text, attachments, retry.expected);
+        const accepted = await acpRef.current.retryOperation(text, attachments, retry.observeExpected);
         if (!accepted || operationRetry.current !== retry) return "retained";
         operationRetry.current = null;
         setOperationRetryActive(false);

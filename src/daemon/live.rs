@@ -189,6 +189,9 @@ pub enum LiveClientMessage {
         text: String,
         #[serde(default)]
         submit: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(debug_assertions, ts(optional = nullable))]
+        recovery_expected: Option<String>,
     },
 }
 
@@ -363,6 +366,7 @@ mod tests {
                 LiveClientMessage::Paste {
                     text: "x".into(),
                     submit: true,
+                    recovery_expected: None,
                 },
                 serde_json::json!({"type": "paste", "text": "x", "submit": true}),
             ),

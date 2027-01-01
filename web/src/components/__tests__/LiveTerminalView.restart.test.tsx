@@ -133,10 +133,14 @@ describe("LiveTerminalView Restart with the real hook", () => {
     view.rerender(<TerminalView session={failed} readOnly={false} recoveryCurrent={false} />);
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(old.controls().filter(({ type }) => type === "paste")).toEqual([]);
+    const replacement = { ...failed, recovery: { ...recovery, observe_expected: "replacement-pane" } };
+    view.rerender(<TerminalView session={replacement} readOnly={false} recoveryCurrent />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(old.controls().filter(({ type }) => type === "paste")).toEqual([]);
     view.rerender(<TerminalView session={failed} readOnly={false} recoveryCurrent />);
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(old.controls().filter(({ type }) => type === "paste")).toEqual([
-      { type: "paste", text: "new explicit operation", submit: true },
+      { type: "paste", text: "new explicit operation", submit: true, recovery_expected: "exact-pane" },
     ]);
     old.disconnect(1006);
     fireEvent(window, new Event("online"));

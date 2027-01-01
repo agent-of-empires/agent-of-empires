@@ -1972,6 +1972,7 @@ fn map_send_error(e: SendTurnError) -> DispatchError {
         ),
         SendTurnError::WorkerNotReady
         | SendTurnError::AgentChanged
+        | SendTurnError::RecoveryRetryRefused
         | SendTurnError::WorkerLostAfterPublish => DispatchError::with_kind(
             codes::SERVICE_UNAVAILABLE,
             "worker_not_ready",

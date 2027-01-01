@@ -4592,6 +4592,7 @@ async fn admit_restart_sandbox_login(
     }
     let (tool, command) = (body.tool.clone(), body.command_override.clone());
     let expected_profile = body.expected_terminal_profile.clone();
+    let recovery = body.recovery.clone();
     let native_state = state.clone();
     let checked = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         use crate::session::SessionStore;
@@ -4624,6 +4625,18 @@ async fn admit_restart_sandbox_login(
             command.as_deref(),
         );
         if !row.is_structured() {
+            if let Some(recovery) = recovery {
+                if recovery.expected
+                    != crate::session::projection::recovery_selection(&row, source.storage())?
+                {
+                    // Durable recovery admission reports the stale selection.
+                    return Ok(());
+                }
+                match recovery.action {
+                    crate::session::SessionRecoveryAction::Same => row.qualify_recovery_same()?,
+                    crate::session::SessionRecoveryAction::Fresh => row.select_recovery_fresh(),
+                }
+            }
             row.check_resume_attempt(resume_policy)?;
         }
         let launch_store = match &target {
@@ -9990,6 +10003,7 @@ mod shared_recovery_admission_tests {
             error_code: None,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         });
         let before = serde_json::to_value(&changed).unwrap();
         let error = admit_terminal_recovery(&changed, &row, &storage, &body).unwrap_err();

@@ -903,6 +903,10 @@ impl Instance {
     /// The launch repeats this validation after hooks, under its existing fences.
     pub fn qualify_recovery_same(&mut self) -> Result<()> {
         anyhow::ensure!(
+            self.pending_initial_turn.is_none(),
+            "Same recovery cannot launch with pending creation input"
+        );
+        anyhow::ensure!(
             !matches!(
                 self.resume_intent,
                 ResumeIntent::Fork { .. } | ResumeIntent::Cleared
@@ -912,11 +916,12 @@ impl Instance {
         let (sid, binding, _) = self
             .conversation_target()
             .context("Same recovery has no selected conversation")?;
-        let binding = binding
+        let mut binding = binding
             .filter(|binding| binding.is_known() && binding.session_id == sid)
             .context("Same recovery requires an execution-qualified conversation binding")?
             .clone();
         let sid = sid.to_owned();
+        binding.provenance = ConversationProvenance::Asserted;
         self.resume_binding = Some(binding);
         self.resume_intent = ResumeIntent::Use(sid);
         self.force_fresh_next_launch = false;

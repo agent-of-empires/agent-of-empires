@@ -2777,9 +2777,7 @@ impl App {
         {
             let result: Result<()> = async {
                 anyhow::ensure!(
-                    self.home
-                        .operation_retry_projection(&id)
-                        .is_some_and(|current| current.expected == expected),
+                    self.home.operation_retry_expected(&id) == Some(expected.as_str()),
                     "Current recovery no longer offers Retry; no input sent"
                 );
                 let structured = self
@@ -2792,10 +2790,17 @@ impl App {
                 )?;
                 if structured {
                     client
-                        .prompt(&id, &text, None, true, crate::daemon::PromptOrigin::Tui)
+                        .prompt_with_recovery(
+                            &id,
+                            &text,
+                            None,
+                            true,
+                            crate::daemon::PromptOrigin::Tui,
+                            Some(&expected),
+                        )
                         .await?;
                 } else {
-                    client.send_terminal_existing(&id, &text).await?;
+                    client.send_terminal_existing(&id, &text, &expected).await?;
                 }
                 Ok(())
             }
@@ -2804,8 +2809,8 @@ impl App {
                 Ok(()) => self.set_status("Explicit input submitted without revival"),
                 Err(error) => {
                     self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
-                        "Operation Retry Refused",
-                        &error.to_string(),
+                        "Operation Retry Not Confirmed",
+                        &format!("{error}\nInspect the current session before sending more input."),
                     ));
                 }
             }
@@ -3027,6 +3032,9 @@ impl App {
 
     /// Consume the requested session's pending input only if that session mounted.
     async fn drain_pending_paste_for_structured_view(&mut self, session_id: &str) {
+        if self.home.fresh_restart_in_flight.contains_key(session_id) {
+            return;
+        }
         let Some(pending) = self
             .home
             .pending_paste_for_structured_view

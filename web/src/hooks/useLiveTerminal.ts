@@ -660,7 +660,7 @@ export function useLiveTerminal(
 
   // Recovery may use only the already-owned writer; never open, claim, or queue for it.
   const submitRecoveryPaste = useCallback(
-    (text: string) => {
+    (text: string, expected: string) => {
       const ws = recoveryWriterRef.current;
       if (
         !agentRef.current?.recoveryOnly ||
@@ -671,7 +671,7 @@ export function useLiveTerminal(
         !read().isOwner
       )
         return false;
-      ws.send(encodeControl({ type: "paste", text, submit: true }));
+      ws.send(encodeControl({ type: "paste", text, submit: true, recovery_expected: expected }));
       return true;
     },
     [read],

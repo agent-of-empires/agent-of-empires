@@ -349,6 +349,8 @@ pub struct PromptRequest {
     /// re-attributed to the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_expected: Option<String>,
 }
 
 /// `POST /api/sessions/{id}/acp/prompt/diff-comments` body.

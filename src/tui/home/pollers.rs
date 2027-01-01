@@ -11,6 +11,19 @@ impl HomeView {
     pub fn apply_restart_results(&mut self) -> bool {
         let before = self.restart_in_flight.len();
         let drained = self.session_feed.drain_command_errors();
+        self.fresh_restart_in_flight.retain(|id, receipt| {
+            use crate::tui::session_feed::CommandFailure;
+            use tokio::sync::oneshot::error::TryRecvError;
+            match receipt.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Ok(Err(CommandFailure::Rejected(_) | CommandFailure::CreateHookFailed(_))) => {}
+                // A lost reply can have committed Fresh; never replay in that case.
+                _ => {
+                    self.pending_paste_for_structured_view.remove(id);
+                }
+            }
+            false
+        });
         let presented = self.present_command_errors(drained);
         self.restart_in_flight
             .retain(|id| self.session_feed.has_pending(id));

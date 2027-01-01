@@ -1573,6 +1573,10 @@ async fn handle_live_ws_inner(
         return;
     };
 
+    let recovery_session = match kind {
+        LiveKind::Agent { .. } if !read_only => input.session.clone(),
+        _ => None,
+    };
     let wake = input
         .session
         .filter(|_| !read_only)
@@ -2891,7 +2895,7 @@ async fn handle_live_ws_inner(
                                     settings.patch.store(true, Ordering::Relaxed);
                                 }
                             }
-                            LiveClientMessage::Paste { text, submit } => {
+                            LiveClientMessage::Paste { text, submit, recovery_expected } => {
                                 let report_unconfirmed = async || {
                                     let json = live_json(&LiveServerMessage::InputUnconfirmed);
                                     let _ = out_tx.send(Message::Text(json.into())).await;
@@ -2913,11 +2917,60 @@ async fn handle_live_ws_inner(
                                 if capture_stop.is_cancelled() {
                                     break;
                                 }
+                                let recovery_scope = if let Some(expected) = recovery_expected {
+                                    let Some((state, id)) = recovery_session.as_ref().filter(|_| submit) else {
+                                        report_unconfirmed().await;
+                                        continue;
+                                    };
+                                    let namespace = state.profile_namespace.clone().read_owned().await;
+                                    if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
+                                        report_unconfirmed().await;
+                                        continue;
+                                    }
+                                    let Some(submission) = state.session_service.prompt_submission_for_session(id).await else {
+                                        report_unconfirmed().await;
+                                        continue;
+                                    };
+                                    let lock = state.session_service.instance_lock(id).await.lock_owned().await;
+                                    let row = state.instances.read().await.iter().find(|row| row.id == *id).cloned();
+                                    let Some(row) = row.filter(|row| route.matches(row)) else {
+                                        report_unconfirmed().await;
+                                        continue;
+                                    };
+                                    Some((state.clone(), row, expected, namespace, submission, lock,
+                                        tmux_name.clone(), owner_id.clone()))
+                                } else {
+                                    None
+                                };
                                 let wake_on_body = wake.as_ref().map(|wake| wake.requests.clone());
                                 #[cfg(test)]
                                 let pasted_body = pasted_body.clone();
                                 let stop = shutdown.clone();
                                 let sent = tokio::task::spawn_blocking(move || {
+                                    use crate::session::SessionStore;
+                                    let _authority = if let Some((state, mut row, expected, namespace, submission, lock, name, owner)) = recovery_scope {
+                                        let native = crate::server::session_store::NativeSessionStore::open(
+                                            state, &row.source_profile, None,
+                                        )?;
+                                        let ownership = row.acquire_auxiliary_locks_in(&native)?;
+                                        let session = crate::tmux::Session::from_name(&name);
+                                        anyhow::ensure!(
+                                            route.matches(&row)
+                                                && row.agent_pane_physical.as_deref() == Some(&route.pane)
+                                                && crate::session::projection::terminal_retry_allowed(
+                                                    &row, native.storage(), &expected,
+                                                )?
+                                                && crate::server::session_service::terminal_retry_has_clear_input(
+                                                    &row, &session, &route.pane.identity.pane_id,
+                                                )?
+                                                && !stop.is_cancelled()
+                                                && session.refresh_size_owner(&owner),
+                                            "Current recovery no longer allows Retry"
+                                        );
+                                        Some((namespace, submission, lock, ownership))
+                                    } else {
+                                        None
+                                    };
                                     route.paste(&text, submit, enter_delay_ms, &stop, || {
                                         if let Some(requests) = wake_on_body {
                                             let _ = requests.try_send(());
@@ -3788,7 +3841,7 @@ mod tests {
             ),
         ];
         for (json, want_text, want_submit, want_payload) in cases {
-            let Ok(LiveClientMessage::Paste { text, submit }) =
+            let Ok(LiveClientMessage::Paste { text, submit, .. }) =
                 serde_json::from_str::<LiveClientMessage>(json)
             else {
                 panic!("{json} did not parse as paste");

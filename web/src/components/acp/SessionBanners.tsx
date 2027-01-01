@@ -68,7 +68,8 @@ export function SessionBanners({
   onRecoveryRestarted?: () => void;
 }) {
   const nativeReady = nativeInputAvailable(state);
-  const startupDiagnosticOnly = nativeReady && state.startupCause?.kind !== "auth_required";
+  const sandboxLoginRequired = state.startupCause?.kind === "sandbox_login_required";
+  const startupDiagnosticOnly = nativeReady && state.startupCause?.kind !== "auth_required" && !sandboxLoginRequired;
   const reason = state.integrationLost;
   const startupError = state.startupError;
   const variant = reason
@@ -151,7 +152,7 @@ export function SessionBanners({
       {/* A gone container and an incompatible adapter have their own card, which owns recovery. */}
       {startupError &&
         !startupDiagnosticOnly &&
-        !recovery &&
+        (!recovery || sandboxLoginRequired) &&
         state.startupCause?.kind !== "container_missing" &&
         !state.incompatibleAgent && (
           <StartupErrorBanner
@@ -159,8 +160,9 @@ export function SessionBanners({
             tool={tool}
             message={startupError}
             acpWorkerState={acpWorkerState}
-            canRecover={canRestart && !needsRecovery && state.connectionUnavailable === null}
-            recoveryLineOwnsRetry={needsRecovery}
+            canRecover={canRestart && !recovery && !needsRecovery && state.connectionUnavailable === null}
+            recoveryLineOwnsRetry={!!recovery || needsRecovery}
+            loginDisabled={readOnly}
             retriedError={state.retriedError}
             restartFailed={state.restartFailedStart}
             restartEpoch={state.restartEpoch}
@@ -758,6 +760,8 @@ export function SessionRecoveryBanner({
         !latest.current ||
         latest.sessionId !== sessionId ||
         latest.recovery.expected !== recovery.expected ||
+        (action === "retry_operation" &&
+          (!recovery.observe_expected || latest.recovery.observe_expected !== recovery.observe_expected)) ||
         !latest.recovery.actions[action] ||
         (action !== "attach" && latest.readOnly)
       )
@@ -786,7 +790,7 @@ export function SessionRecoveryBanner({
         setBusy(false);
       }
     },
-    [sessionId, recovery.expected],
+    [sessionId, recovery.expected, recovery.observe_expected],
   );
   const handleAction = useCallback(
     (key: keyof RecoveryActions) => {
@@ -834,7 +838,7 @@ export function SessionRecoveryBanner({
         <RecoveryActionRow
           primary={action("attach", "Attach / observe", !!onAttach)}
           secondary={[
-            action("retry_operation", "Compose retry", !!onRetryOperation),
+            action("retry_operation", "Compose retry", !!onRetryOperation && !!recovery.observe_expected),
             action("restart_same", "Restart Same"),
             action("stop", "Stop"),
             action("fresh", "Fresh / launch without restore flags"),

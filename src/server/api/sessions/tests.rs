@@ -2374,6 +2374,7 @@ async fn failed_probe_refuses_terminal_revival_without_replacing_history() -> an
         Ok(Json(send::SendMessageRequest {
             message: "do not replay".into(),
             revive: true,
+            recovery_expected: None,
         })),
     )
     .await
@@ -8527,6 +8528,7 @@ async fn queued_send_refuses_a_durable_command_edit_before_ensure() -> anyhow::R
             Ok(Json(SendMessageRequest {
                 message: "do not deliver".into(),
                 revive: true,
+                recovery_expected: None,
             })),
         ))
         .await
@@ -8568,6 +8570,7 @@ async fn send_message_refreshes_instance_after_instance_lock() {
         Ok(Json(SendMessageRequest {
             message: "hello".into(),
             revive: false,
+            recovery_expected: None,
         })),
     );
     tokio::pin!(handler);
@@ -8695,6 +8698,7 @@ async fn start_paths_refuse_archived_and_trashed_sessions() {
                     Ok(Json(SendMessageRequest {
                         message: "hello".into(),
                         revive: true,
+                        recovery_expected: None,
                     })),
                 )
                 .await
@@ -8790,6 +8794,7 @@ async fn sandbox_login_gate_tmux_start_ensure_and_send_are_409() {
                 Ok(Json(SendMessageRequest {
                     message: "hello".into(),
                     revive: true,
+                    recovery_expected: None,
                 })),
             )
             .await
@@ -9068,6 +9073,7 @@ async fn assert_send_delivers_captured_snippet(peer_committed: bool) {
         Ok(Json(SendMessageRequest {
             message: "Captured snippet: prefix\x1b[200~code 雪\x1b[201~following text".to_string(),
             revive: peer_committed,
+            recovery_expected: None,
         })),
     )
     .await
@@ -9156,6 +9162,7 @@ async fn send_refuses_a_draft_without_stamping_input_recency() -> anyhow::Result
             Ok(Json(SendMessageRequest {
                 message: "automation".into(),
                 revive: false,
+                recovery_expected: None,
             })),
         )
     };
@@ -9226,6 +9233,7 @@ async fn send_refuses_a_live_pane_a_peer_shelved() {
             Ok(Json(SendMessageRequest {
                 message: "hello".into(),
                 revive: false,
+                recovery_expected: None,
             })),
         )
         .await

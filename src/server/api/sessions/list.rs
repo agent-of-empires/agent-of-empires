@@ -2614,7 +2614,7 @@ mod shared_recovery_tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if matches!(live.client.next_event().await.unwrap(),
-                    crate::acp::Event::Stopped { reason } if reason == "prompt_rejected")
+                    crate::acp::Event::Stopped { reason, .. } if reason == "prompt_rejected")
                 {
                     break;
                 }
@@ -2622,6 +2622,13 @@ mod shared_recovery_tests {
         })
         .await
         .unwrap();
+    }
+
+    fn qualified_background_agent_active(state: &crate::acp::state::AcpState) -> bool {
+        state
+            .background_agents
+            .iter()
+            .any(|agent| agent.resource_ref.is_some() && agent.ended_at.is_none())
     }
 
     async fn background_agent(
@@ -2747,6 +2754,7 @@ mod shared_recovery_tests {
                     let response = crate::server::api::sessions::restart_session(
                         State(state.clone()),
                         Path(id.clone()),
+                        Default::default(),
                         Ok(Some(Json(crate::daemon::RestartSessionBody {
                             recovery: Some(SessionRecoveryRequest {
                                 action: SessionRecoveryAction::Same,
@@ -2822,7 +2830,7 @@ mod shared_recovery_tests {
                 )
                 .await;
                 let folded = state.session_service.fold_control_state(&id).await.unwrap();
-                assert!(!folded.turn_active && folded.has_qualified_background_work());
+                assert!(!folded.turn_active && qualified_background_agent_active(&folded));
                 assert!(state
                     .acp_event_store
                     .unresolved_background_agent_launches(&id)
@@ -2854,6 +2862,7 @@ mod shared_recovery_tests {
                     let response = crate::server::api::sessions::restart_session(
                         State(state.clone()),
                         Path(id.clone()),
+                        Default::default(),
                         Ok(Some(Json(crate::daemon::RestartSessionBody {
                             recovery: Some(SessionRecoveryRequest {
                                 action,
@@ -2878,7 +2887,7 @@ mod shared_recovery_tests {
                     );
                     assert_eq!(live.native.requests(), methods);
                     let folded = state.session_service.fold_control_state(&id).await.unwrap();
-                    assert!(folded.connection_ready && folded.has_qualified_background_work());
+                    assert!(folded.connection_ready && qualified_background_agent_active(&folded));
                 }
             })
         })
@@ -2934,11 +2943,30 @@ mod shared_recovery_tests {
                 assert_eq!(live.native.requests(), before);
                 assert_eq!(live.client.actual().connected_runner(), owner);
 
+                let refused = crate::server::api::acp_prompt(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    Default::default(),
+                    Ok(Json(crate::acp::protocol::PromptRequest {
+                        text: "guarded Retry must not send while delivery is uncertain".into(),
+                        attachments: Vec::new(),
+                        prompt_id: None,
+                        no_revive: false,
+                        queued_prompt_id: None,
+                        recovery_expected: Some(recovery.expected.clone()),
+                    })),
+                )
+                .await
+                .into_response();
+                assert_eq!(refused.status(), StatusCode::CONFLICT);
+                assert_eq!(live.native.requests(), before);
+
                 // Admitting new work supersedes the error, not opening or replaying the view.
                 let next = live.start_prompt("new explicitly composed input").await;
                 let rejected = crate::server::api::sessions::restart_session(
                     State(state.clone()),
                     Path(id.clone()),
+                    Default::default(),
                     Ok(Some(Json(crate::daemon::RestartSessionBody {
                         recovery: Some(SessionRecoveryRequest {
                             action: SessionRecoveryAction::Same,
@@ -2986,7 +3014,7 @@ mod shared_recovery_tests {
                     background_agent(&mut live, "historical-untracked-launch", "").await;
                     let folded = state.session_service.fold_control_state(&id).await.unwrap();
                     assert!(folded.has_active_background_agent());
-                    assert!(!folded.has_qualified_background_work());
+                    assert!(!qualified_background_agent_active(&folded));
                 }
                 if action == SessionRecoveryAction::Fresh {
                     state.session_service.set_pending_initial_turn(
@@ -3007,7 +3035,7 @@ mod shared_recovery_tests {
                         &original.pending_initial_turn, &original.queued_prompts,
                     )).unwrap();
                     let refused = crate::server::api::sessions::restart_session(
-                        State(state.clone()), Path(id.clone()),
+                        State(state.clone()), Path(id.clone()), Default::default(),
                         Ok(Some(Json(crate::daemon::RestartSessionBody {
                             recovery: Some(SessionRecoveryRequest {
                                 action: SessionRecoveryAction::Same,
@@ -3061,7 +3089,7 @@ mod shared_recovery_tests {
                 );
                 let events = scope.bind_external_launch(&id, config);
                 let response = crate::server::api::sessions::restart_session(
-                    State(state.clone()), Path(id.clone()),
+                    State(state.clone()), Path(id.clone()), Default::default(),
                     Ok(Some(Json(crate::daemon::RestartSessionBody {
                         recovery: Some(SessionRecoveryRequest { action, expected: recovery.expected }),
                         ..Default::default()
@@ -3162,6 +3190,7 @@ mod shared_recovery_tests {
                 let response = crate::server::api::sessions::restart_session(
                     State(state.clone()),
                     Path(id.clone()),
+                    Default::default(),
                     Ok(Some(Json(crate::daemon::RestartSessionBody {
                         recovery: Some(SessionRecoveryRequest {
                             action: SessionRecoveryAction::Fresh,

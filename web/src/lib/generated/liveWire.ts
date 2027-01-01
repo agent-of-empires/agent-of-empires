@@ -90,4 +90,4 @@ mouseSgr: boolean, pane0: LivePane0 | null,
  */
 wrapped?: Array<number>, } | { "type": "size_owner", is_owner: boolean, owner?: LiveOwnerKind, } | { "type": "input_unconfirmed" } | { "type": "clipboard", text: string, agent_launch_at?: string, } | { "type": "transport", grid: boolean, reason?: LiveTransportReason, agent_launch_at?: string, };
 
-export type LiveClientMessage = { "type": "resize", cols: number, rows: number, } | { "type": "window", lines: number, } | { "type": "cadence", fast: boolean, } | { "type": "claim_if_vacant" } | { "type": "claim" } | { "type": "caps", deflate: boolean, patch: boolean, } | { "type": "resync" } | { "type": "paste", text: string, submit: boolean, };
+export type LiveClientMessage = { "type": "resize", cols: number, rows: number, } | { "type": "window", lines: number, } | { "type": "cadence", fast: boolean, } | { "type": "claim_if_vacant" } | { "type": "claim" } | { "type": "caps", deflate: boolean, patch: boolean, } | { "type": "resync" } | { "type": "paste", text: string, submit: boolean, recovery_expected?: string | null, };

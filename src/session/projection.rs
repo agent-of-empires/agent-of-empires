@@ -67,26 +67,11 @@ pub fn project_recovery(
     } else {
         return None;
     };
-    let mutable = mutations
-        && row.ensure_startable().is_ok()
-        && row.terminal_handoff.is_none()
-        && row.launch_is_finalized()
-        && !row.has_fresh_lifecycle_reservation(Timestamp::now())
-        && !matches!(
-            row.status,
-            Status::Creating | Status::Deleting | Status::Starting
-        );
+    let mutable = mutations && recovery_mutable(row);
     let idle = !observation.work_in_progress;
     let actions = RecoveryActions {
         attach: !matches!(row.status, Status::Creating | Status::Deleting),
-        retry_operation: mutable
-            && idle
-            && observation.owned_input
-            && !observation.output_uncertain
-            && evidence.is_some_and(|error| {
-                error.retryable == Some(true)
-                    && error.blocking_scope == Some(ErrorBlockingScope::Operation)
-            }),
+        retry_operation: mutable && diagnostic.is_some() && retry_permitted(&observation, evidence),
         restart_same: mutable
             && idle
             && observation.same_qualified
@@ -127,6 +112,30 @@ pub fn project_recovery(
         actions,
         expected,
     })
+}
+
+fn recovery_mutable(row: &Instance) -> bool {
+    row.ensure_startable().is_ok()
+        && row.terminal_handoff.is_none()
+        && row.launch_is_finalized()
+        && !row.has_fresh_lifecycle_reservation(Timestamp::now())
+        && !matches!(
+            row.status,
+            Status::Creating | Status::Deleting | Status::Starting
+        )
+}
+
+fn retry_permitted(
+    observation: &RecoveryObservation<'_>,
+    evidence: Option<super::OperationErrorEvidence>,
+) -> bool {
+    !observation.work_in_progress
+        && observation.owned_input
+        && !observation.output_uncertain
+        && evidence.is_some_and(|error| {
+            error.retryable == Some(true)
+                && error.blocking_scope == Some(super::ErrorBlockingScope::Operation)
+        })
 }
 
 /// Equality witness only. Never decode this as authority or expose private launch material.
@@ -218,6 +227,29 @@ impl std::io::Write for RecoveryDigest {
 }
 
 pub fn terminal_recovery_observation(row: &Instance) -> RecoveryObservation<'_> {
+    terminal_observation(row, true)
+}
+
+pub fn terminal_retry_allowed(
+    row: &Instance,
+    storage: &super::Storage,
+    expected: &str,
+) -> anyhow::Result<bool> {
+    let Some(physical) = row.agent_pane_physical.as_deref() else {
+        return Ok(false);
+    };
+    if row.is_structured()
+        || row.last_error.as_deref().is_none()
+        || !recovery_mutable(row)
+        || !retry_permitted(&terminal_observation(row, false), row.last_error_evidence)
+    {
+        return Ok(false);
+    }
+    let selection = recovery_selection(row, storage)?;
+    Ok(recovery_observation_selection(&selection, physical)? == expected)
+}
+
+fn terminal_observation(row: &Instance, qualify_same: bool) -> RecoveryObservation<'_> {
     use super::{PanePresence, RuntimeEvidence};
     let owned = row.agent_pane.state == PanePresence::Alive && row.agent_pane_physical.is_some();
     let runtime = match row.agent_pane.state {
@@ -225,9 +257,12 @@ pub fn terminal_recovery_observation(row: &Instance) -> RecoveryObservation<'_> 
         PanePresence::Dead => RuntimeEvidence::PaneExited { exit_code: None },
         _ => RuntimeEvidence::Unknown,
     };
-    let same_qualified = row.clone().qualify_recovery_same().is_ok();
+    let same_qualified = qualify_same
+        && row.pending_initial_turn.is_none()
+        && row.clone().qualify_recovery_same().is_ok();
     // Unbound selections can fail qualification before command validation.
-    let managed_resume_cause = if !same_qualified
+    let managed_resume_cause = if qualify_same
+        && !same_qualified
         && matches!(row.status, Status::Error | Status::Unknown)
         && row.conversation_target().is_some()
     {
@@ -252,7 +287,7 @@ pub fn terminal_recovery_observation(row: &Instance) -> RecoveryObservation<'_> 
             Status::Running | Status::Waiting | Status::Starting
         ),
         output_uncertain: false,
-        owned_input: owned,
+        owned_input: owned && row.pending_initial_turn.is_none(),
         owned_runtime: owned,
         same_qualified,
         replacement_qualified: owned
@@ -325,13 +360,22 @@ pub fn current_recovery(
                 || !state.original_decision_nonces.is_empty()
         }),
         output_uncertain: folded.is_some_and(|state| state.operation_output_uncertain),
-        owned_input: current && native.ready && !pending,
+        owned_input: current && native.ready_owner().is_some() && !pending,
         owned_runtime: available && !pending,
         same_qualified,
         replacement_qualified: available && !pending,
         channel_unavailable: available && native.unavailable.is_some(),
     };
-    Ok(project_recovery(row, observation, expected, mutations))
+    let mut recovery = project_recovery(row, observation, expected, mutations);
+    if let Some(recovery) = recovery
+        .as_mut()
+        .filter(|recovery| recovery.actions.retry_operation)
+    {
+        let mut digest = RecoveryDigest::new(b"aoe-session-recovery-runner-v1\0");
+        serde_json::to_writer(&mut digest, &(&recovery.expected, native.ready_owner()))?;
+        recovery.observe_expected = Some(digest.into_token());
+    }
+    Ok(recovery)
 }
 
 pub struct SessionProjection<'a> {

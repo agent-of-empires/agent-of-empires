@@ -56,7 +56,7 @@ const recovery: SessionRecovery = {
   guidance: "Compose explicit input for the existing Agent.",
   actions: { attach: true, retry_operation: true, restart_same: false, stop: true, fresh: false },
   expected: "original-selection",
-  observe_expected: null,
+  observe_expected: "original-native-runner",
 };
 const stored = { kind: "image" as const, mimeType: "image/png", dataB64: "b2xk", name: "stored.png" };
 let calls: Call[];
@@ -232,6 +232,7 @@ it("isolates Retry from already-read stored files and unfinished file encoding, 
   const body = JSON.parse(posts()[0]!.body!);
   expect(body.text).toBe("new retry input");
   expect(body.no_revive).toBe(true);
+  expect(body.recovery_expected).toBe("original-native-runner");
   expect(body.attachments).toEqual([{ kind: "image", mime_type: "image/png", name: "new.png", data: "bmV3" }]);
   expect(queueWrites()).toEqual([]);
   expect(await getDraftAttachments(id)).toEqual([]);
@@ -294,6 +295,7 @@ it.each([
   const body = JSON.parse(posts()[0]!.body!);
   expect(body.text).toBe("submitted runtime retry");
   expect(body.no_revive).toBe(true);
+  expect(body.recovery_expected).toBe("original-native-runner");
   expect(body.attachments).toEqual([
     { kind: "image", mime_type: "image/png", name: "submitted.png", data: "c3VibWl0dGVk" },
   ]);
@@ -330,7 +332,42 @@ it.each([
   expect(queueWrites()).toEqual([]);
 });
 
-it("retains a refused Retry until explicit cancel, then permits ordinary input without replay", async () => {
+it.each(["transport loss", "unconfirmed response"])(
+  "labels uncertain Retry delivery after %s and consumes the submitted draft without replay",
+  async (failure) => {
+    promptRoute = () =>
+      failure === "transport loss"
+        ? Promise.reject(new TypeError("response lost"))
+        : json({ code: "prompt_delivery_unconfirmed" }, 503);
+    const view = await mount("retry-delivery-uncertain");
+    fireEvent.click(view.getByRole("button", { name: "Retry", exact: true }));
+    fireEvent.change(view.textarea(), { target: { value: "might have arrived" } });
+    fireEvent.keyDown(view.textarea(), { key: "Enter" });
+
+    await waitFor(() => expect(view.textarea().value).toBe(""));
+    expect(current.operationRetryActive).toBe(false);
+    expect(posts()).toHaveLength(1);
+    const { prompt_id: promptId } = JSON.parse(posts()[0]!.body!);
+    expect(current.state.optimisticRows).toContainEqual(
+      expect.objectContaining({
+        id: promptId,
+        text: "might have arrived",
+        unconfirmed: true,
+        unconfirmedMessage: expect.stringContaining("Inspect the conversation"),
+      }),
+    );
+
+    fireEvent.keyDown(view.textarea(), { key: "Enter" });
+    await flushAsync();
+    expect(posts()).toHaveLength(1);
+    expect(queueWrites()).toEqual([]);
+  },
+);
+
+it.each([
+  { status: 503, detail: "worker_not_ready: existing Agent unavailable" },
+  { status: 409, detail: "recovery_retry_refused: selected recovery changed" },
+])("retains a refused Retry ($status) until explicit cancel without replay", async ({ status, detail }) => {
   const response = Promise.withResolvers<Response>();
   promptRoute = () => response.promise;
   const files = holdFileReads();
@@ -345,11 +382,12 @@ it("retains a refused Retry until explicit cancel, then permits ordinary input w
   expect(view.textarea().value).toBe("keep this refused retry");
   expect(current.pendingAttachments.map((file) => file.name)).toEqual(["retry.png"]);
   await act(async () => {
-    response.resolve(new Response("worker_not_ready: existing Agent unavailable", { status: 503 }));
+    response.resolve(new Response(detail, { status }));
     await response.promise;
   });
   await waitFor(() => expect(current.state.interactionError).not.toBeNull());
   expect(view.textarea().value).toBe("keep this refused retry");
+  expect(current.state.optimisticRows.some((row) => row.id === JSON.parse(posts()[0]!.body!).prompt_id)).toBe(false);
   expect(current.pendingAttachments.map((file) => file.name)).toEqual(["retry.png"]);
   fireEvent(window, new Event("pagehide"));
   expect(getDraft(id)).toBe("keep this refused retry");

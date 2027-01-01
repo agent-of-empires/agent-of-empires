@@ -575,6 +575,19 @@ impl HttpClient {
         no_revive: bool,
         origin: crate::daemon::PromptOrigin,
     ) -> Result<PromptDispatchWire, HttpError> {
+        self.prompt_with_recovery(session_id, text, prompt_id, no_revive, origin, None)
+            .await
+    }
+
+    pub(crate) async fn prompt_with_recovery(
+        &self,
+        session_id: &str,
+        text: &str,
+        prompt_id: Option<&str>,
+        no_revive: bool,
+        origin: crate::daemon::PromptOrigin,
+        recovery_expected: Option<&str>,
+    ) -> Result<PromptDispatchWire, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/prompt",
             self.endpoint.base_url,
@@ -586,6 +599,7 @@ impl HttpClient {
             prompt_id: prompt_id.map(str::to_owned),
             no_revive,
             queued_prompt_id: None,
+            recovery_expected: recovery_expected.map(str::to_owned),
         };
         let mut request = self.http.post(&url).json(&body);
         if let Some(origin) = origin.as_header_value() {
@@ -617,12 +631,27 @@ impl HttpClient {
     }
 
     /// Explicit composition for an existing owned terminal only; never revive or prepare a runtime.
-    pub async fn send_terminal_existing(
+    pub(crate) async fn send_terminal_existing(
         &self,
         session_id: &str,
         text: &str,
+        recovery_expected: &str,
     ) -> Result<(), HttpError> {
-        self.send_message(session_id, text, true).await
+        let url = format!(
+            "{}/api/sessions/{}/send",
+            self.endpoint.base_url,
+            path_segment(session_id)?
+        );
+        let body = serde_json::json!({
+            "message": text,
+            "revive": false,
+            "recovery_expected": recovery_expected,
+        });
+        let response = self
+            .execute(self.http.post(&url).json(&body).timeout(SEND_TIMEOUT))
+            .await?;
+        check_status(response, session_id)?;
+        Ok(())
     }
 
     /// `GET /api/plugins/ui-state`. The daemon-wide plugin UI snapshot
@@ -2613,7 +2642,7 @@ mod tests {
                         .map(|_| ())
                 } else {
                     client
-                        .send_terminal_existing("session", "explicit input")
+                        .send_terminal_existing("session", "explicit input", "expected")
                         .await
                 }
             })

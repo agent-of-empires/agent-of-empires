@@ -738,6 +738,7 @@ impl McpServer {
             SendPane {
                 checked: Some(checked_pane),
                 draft_wait: std::time::Duration::ZERO,
+                recovery_expected: None,
             },
         )
         .await
@@ -934,6 +935,7 @@ impl McpServer {
                 SendPane {
                     checked: checked_pane,
                     draft_wait: std::time::Duration::ZERO,
+                    recovery_expected: None,
                 },
             )
             .await
@@ -1458,7 +1460,9 @@ async fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
         | PromptSubmitError::Turn(SendTurnError::SessionNotFound) => not_found(id),
         PromptSubmitError::WorkerNotReady
         | PromptSubmitError::Turn(SendTurnError::WorkerNotReady)
-        | PromptSubmitError::Turn(SendTurnError::AgentChanged) => tool_error(
+        | PromptSubmitError::Turn(
+            SendTurnError::AgentChanged | SendTurnError::RecoveryRetryRefused,
+        ) => tool_error(
             "busy",
             "The session's agent is not ready yet; try again shortly",
         ),

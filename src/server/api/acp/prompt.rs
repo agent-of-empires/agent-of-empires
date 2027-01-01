@@ -198,7 +198,7 @@ pub async fn acp_prompt(
         uploads: &req.attachments,
         prompt_id: req.prompt_id.clone(),
         queued_prompt_id: req.queued_prompt_id.clone(),
-        no_revive: req.no_revive,
+        no_revive: req.no_revive || req.recovery_expected.is_some(),
         refuse_if_ignored: false,
         origin: super::super::prompt_origin(&headers),
     };
@@ -208,6 +208,7 @@ pub async fn acp_prompt(
         &id,
         submission,
         Arc::new(guard),
+        req.recovery_expected.as_deref(),
     )
     .await
     {
@@ -264,6 +265,13 @@ pub async fn acp_prompt(
         Err(PromptSubmitError::HookFailed { message, queued_id }) => {
             before_start_hook_failed_queued(&message, &queued_id)
         }
+        Err(PromptSubmitError::Turn(e)) if req.recovery_expected.is_some() && e.published() => {
+            crate::server::api::api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "prompt_delivery_unconfirmed",
+                "Inspect the current conversation before sending more input",
+            )
+        }
         Err(PromptSubmitError::Turn(e)) => match e {
             SendTurnError::LoginRequired(_) | SendTurnError::HookFailed(_) => {
                 unreachable!("submit_prompt keeps these prompts queued")
@@ -276,6 +284,7 @@ pub async fn acp_prompt(
             | SendTurnError::ContainerMissing
             | SendTurnError::WorkerLostAfterPublish => worker_not_ready(),
             SendTurnError::ControlStateUnavailable => control_state_unavailable(),
+            SendTurnError::RecoveryRetryRefused => recovery_retry_refused(),
             SendTurnError::RevivalRefused => no_revive_refused(),
             SendTurnError::Unavailable(unavailability)
             | SendTurnError::UnavailableAfterPublish(unavailability) => {
@@ -383,7 +392,15 @@ pub(crate) async fn submit_prompt(
     else {
         return Err(PromptSubmitError::SessionNotFound);
     };
-    submit_prompt_locked(state, caller, id, req, Arc::new(submission)).await
+    submit_prompt_locked(state, caller, id, req, Arc::new(submission), None).await
+}
+
+fn recovery_retry_refused() -> Response {
+    crate::server::api::api_error(
+        StatusCode::CONFLICT,
+        "recovery_retry_refused",
+        "The current recovery no longer allows Retry; no input sent",
+    )
 }
 
 async fn submit_prompt_locked(
@@ -392,7 +409,11 @@ async fn submit_prompt_locked(
     id: &str,
     req: PromptSubmission<'_>,
     submission: SubmissionHold,
+    recovery_expected: Option<&str>,
 ) -> Result<PromptSubmitted, PromptSubmitError> {
+    if recovery_expected.is_some() && req.queued_prompt_id.is_some() {
+        return Err(PromptSubmitError::AdmissionRefused(recovery_retry_refused()));
+    }
     if let Some(admission) = state
         .session_service
         .check_prompt_retry(id, req.prompt_id.as_deref())
@@ -444,7 +465,8 @@ async fn submit_prompt_locked(
         None => caller.origin_session().map(str::to_string),
     };
     let origin = queued_row.as_ref().map_or(req.origin, |r| r.origin);
-    let allow_explicit_stop = matches!(caller, SessionCaller::User)
+    let allow_explicit_stop = recovery_expected.is_none()
+        && matches!(caller, SessionCaller::User)
         && queued_row.is_none()
         && matches!(
             req.origin,
@@ -452,15 +474,23 @@ async fn submit_prompt_locked(
                 | crate::daemon::PromptOrigin::Tui
                 | crate::daemon::PromptOrigin::Cli
         );
-    let touch = state
-        .session_service
-        .touch_and_wake_on_prompt_with(
-            id,
-            req.no_revive,
-            req.refuse_if_ignored,
-            allow_explicit_stop,
-        )
-        .await;
+    let touch = if recovery_expected.is_some() {
+        // Recovery uses the existing receiver only. No wake, attach or queue.
+        PromptTouch::Touched {
+            idle_dormant: false,
+            resume_reservation: None,
+        }
+    } else {
+        state
+            .session_service
+            .touch_and_wake_on_prompt_with(
+                id,
+                req.no_revive,
+                req.refuse_if_ignored,
+                allow_explicit_stop,
+            )
+            .await
+    };
     let (woke_idle_dormant, resume_reservation) = match touch {
         PromptTouch::Touched {
             idle_dormant,
@@ -497,6 +527,9 @@ async fn submit_prompt_locked(
         .prompt_dispatch_under_submission(id, req.text, woke_idle_dormant, req.no_revive)
         .await
         .map_err(|_| PromptSubmitError::Turn(SendTurnError::ControlStateUnavailable))?;
+    if recovery_expected.is_some() && !matches!(dispatch, PromptDispatch::Sent) {
+        return Err(PromptSubmitError::AdmissionRefused(recovery_retry_refused()));
+    }
     if let PromptDispatch::Unavailable { unavailability } = dispatch {
         return Err(PromptSubmitError::Turn(SendTurnError::Unavailable(
             unavailability,
@@ -531,6 +564,9 @@ async fn submit_prompt_locked(
     let missing_container = !state.acp_supervisor.is_running(id).await
         && (resume_reservation.is_some() || matches!(dispatch, PromptDispatch::Sent))
         && state.session_service.waits_on_missing_container(id).await != Some(false);
+    if missing_container && recovery_expected.is_some() {
+        return Err(PromptSubmitError::AdmissionRefused(recovery_retry_refused()));
+    }
     let dispatch = if missing_container {
         PromptDispatch::Queued {
             reason: QueueReason::WorkerDown,
@@ -695,17 +731,21 @@ async fn submit_prompt_locked(
             },
             observed_stop.clone(),
             Some(Arc::clone(&submission)),
+            recovery_expected,
         )
         .await;
     // A fresh prompt supersedes a queued rate-limit continuation (#3028),
     // but only once it is published: a prompt refused before that, including one held for
     // the sandbox login, must leave the pending turn in place (#4081 review, #5253). After
     // the login both the pending turn and the kept prompt are delivered.
-    if outcome.as_ref().err().is_none_or(SendTurnError::published) {
+    if recovery_expected.is_none() && outcome.as_ref().err().is_none_or(SendTurnError::published) {
         state.session_service.clear_pending_initial_turn(id).await;
     }
     let seq = match outcome {
         Ok(seq) => seq,
+        Err(error) if recovery_expected.is_some() => {
+            return Err(PromptSubmitError::Turn(error));
+        }
         // Kept in the queue instead of refused: the sandbox login or the hook is the
         // only thing missing, and the prompt is delivered once it is there.
         Err(SendTurnError::LoginRequired(blocked)) => {

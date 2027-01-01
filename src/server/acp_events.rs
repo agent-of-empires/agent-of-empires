@@ -5725,6 +5725,7 @@ mod tests {
                     Ok(axum::Json(crate::acp::protocol::PromptRequest {
                         text: "original explicit request".into(), attachments: Vec::new(),
                         prompt_id: None, no_revive: false, queued_prompt_id: None,
+                        recovery_expected: None,
                     })),
                 ).await.into_response();
                 assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);

@@ -595,6 +595,9 @@ impl DeferredNativePreparation {
     }
 }
 
+pub(crate) type MutationConfirmation =
+    tokio::sync::oneshot::Receiver<Result<RuntimeCursor, CommandFailure>>;
+
 struct PendingCommand {
     grant: Arc<AtomicU64>,
     lease: u64,
@@ -605,7 +608,7 @@ struct PendingCommand {
     is_engagement: bool,
     changes_nothing: bool,
     deferred_native: Option<Box<DeferredNativePreparation>>,
-    diff_save: Option<tokio::sync::oneshot::Sender<Result<RuntimeCursor, CommandFailure>>>,
+    mutation_receipt: Option<tokio::sync::oneshot::Sender<Result<RuntimeCursor, CommandFailure>>>,
 }
 
 impl PendingCommand {
@@ -641,8 +644,7 @@ impl PendingCommand {
 
     fn fail(&mut self, id: &str, failure: CommandFailure, errors: &mut Vec<SessionCommandError>) {
         let unknown = matches!(&failure, CommandFailure::Unknown(_));
-        let diff_failure = self.diff_save.take();
-        if let Some(result) = diff_failure {
+        if let Some(result) = self.mutation_receipt.take() {
             let _ = result.send(Err(failure.clone()));
         }
         let message = failure.message();
@@ -1727,24 +1729,28 @@ impl SessionFeed {
         &mut self,
         id: String,
         base_branch: Option<String>,
-    ) -> anyhow::Result<tokio::sync::oneshot::Receiver<Result<RuntimeCursor, CommandFailure>>> {
-        self.enqueue(
-            id.clone(),
-            SessionRequest::Mutation(SessionMutation::DiffBase(
-                crate::daemon::UpdateDiffBaseBody {
-                    base_branch,
-                    repo: None,
-                    expected_generation: None,
-                },
-            )),
-            None,
-            None,
-        )?;
+    ) -> anyhow::Result<MutationConfirmation> {
+        self.submit_mutation_with_receipt(
+            id,
+            SessionMutation::DiffBase(crate::daemon::UpdateDiffBaseBody {
+                base_branch,
+                repo: None,
+                expected_generation: None,
+            }),
+        )
+    }
+
+    pub(crate) fn submit_mutation_with_receipt(
+        &mut self,
+        id: String,
+        mutation: SessionMutation,
+    ) -> anyhow::Result<MutationConfirmation> {
+        self.enqueue(id.clone(), SessionRequest::Mutation(mutation), None, None)?;
         let (result, receiver) = tokio::sync::oneshot::channel();
         self.pending
             .get_mut(&id)
-            .expect("admitted diff command")
-            .diff_save = Some(result);
+            .expect("admitted mutation")
+            .mutation_receipt = Some(result);
         Ok(receiver)
     }
 
@@ -2400,7 +2406,7 @@ impl SessionFeed {
                 is_engagement,
                 changes_nothing,
                 deferred_native: None,
-                diff_save: None,
+                mutation_receipt: None,
             },
         );
         Ok(())
@@ -2517,9 +2523,12 @@ impl SessionFeed {
                     && cursor.revision <= snapshot.cursor.revision
                 {
                     if matches!(reply, CommandReply::CommittedFailure { .. }) {
-                        let Some(CommandReply::CommittedFailure { failure, .. }) = pending.reply.take() else {
+                        let Some(CommandReply::CommittedFailure { cursor, failure }) = pending.reply.take() else {
                             unreachable!();
                         };
+                        if let Some(result) = pending.mutation_receipt.take() {
+                            let _ = result.send(Ok(cursor));
+                        }
                         if pending.in_doubt(&failure) {
                             unknown_ids.push(id.clone());
                         }
@@ -2636,7 +2645,7 @@ impl SessionFeed {
                         }
                     }
                     if let Some(reply) = pending.reply.take() {
-                        if let Some(result) = pending.diff_save.take() {
+                        if let Some(result) = pending.mutation_receipt.take() {
                             let _ = result.send(Ok(reply.cursor().clone()));
                         }
                         let outcome = match reply {

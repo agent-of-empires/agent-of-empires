@@ -4073,6 +4073,7 @@ mod tests {
                 Ok(Json(crate::server::api::SendMessageRequest {
                     message: "profile B still receives".into(),
                     revive: false,
+                    recovery_expected: None,
                 })),
             ),
         )
