@@ -3418,8 +3418,8 @@ mod tests {
         struct ChildGuard(std::process::Child);
         impl Drop for ChildGuard {
             fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                _ = self.0.kill();
+                _ = self.0.wait();
             }
         }
         for irreversible in [true, false] {
@@ -3812,6 +3812,10 @@ mod tests {
 
         fn load(&self) -> Result<Vec<Instance>> {
             self.storage.load()
+        }
+
+        fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+            self.storage.try_load()
         }
 
         fn check_available(&self) -> Result<()> {
@@ -4774,7 +4778,7 @@ mod tests {
                                         Ok(())
                                     })
                                     .unwrap();
-                                let _ = event_tx.send(PathBuf::new());
+                                _ = event_tx.send(PathBuf::new());
                                 present
                             }))
                             .unwrap();
@@ -6538,7 +6542,7 @@ mod tests {
                 let result = perform_deletion(&request);
 
                 let survived = dir.join("file.txt").exists();
-                let _ = fs::remove_dir_all(&dir);
+                _ = fs::remove_dir_all(&dir);
                 assert!(survived, "scratch={scratch}: {dir:?} must survive");
                 assert_eq!(
                     result.errors.iter().any(|e| e.contains("scratch guard")),

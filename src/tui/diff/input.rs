@@ -148,7 +148,7 @@ impl DiffView {
                 DiffAction::Continue
             }
             (KeyCode::End, _) | (KeyCode::Char('G'), _) => {
-                self.scroll_offset = self.total_lines.saturating_sub(self.visible_lines);
+                self.scroll_down(u16::MAX);
                 DiffAction::Continue
             }
 

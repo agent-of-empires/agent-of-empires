@@ -52,7 +52,7 @@ where
             {
                 #[cfg(debug_assertions)]
                 if let Some(observed) = agents.test_journal_registry_busy.lock().unwrap().take() {
-                    let _ = observed.send(());
+                    _ = observed.send(());
                 }
                 owner.with_owner(|| Ok(()))?;
                 pending = Some(effect);
@@ -476,7 +476,9 @@ impl Follower {
         if let Some((stop, tailer)) = self.tailers.remove(agent_id) {
             stop.cancel();
             if let Some(tailer) = tailer {
-                let _ = tailer.await;
+                if let Err(error) = tailer.await {
+                    tracing::warn!(target: "acp.protocol", %error, agent_id, "workflow agent tailer failed before completion");
+                }
             }
         }
     }

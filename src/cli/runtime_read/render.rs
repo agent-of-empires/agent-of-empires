@@ -155,7 +155,7 @@ fn render_list(
             let mut rows = Vec::new();
             for profile in snapshot.profiles.iter().filter(|profile| profile.listed) {
                 if !profile_sessions_healthy(profile) {
-                    let _ = writeln!(
+                    _ = writeln!(
                         stderr,
                         "warning: profile '{}': unavailable for this listing",
                         terminal_text(&profile.name)
@@ -184,7 +184,7 @@ fn render_list(
         let mut total = 0usize;
         for profile in snapshot.profiles.iter().filter(|profile| profile.listed) {
             if !profile_sessions_healthy(profile) {
-                let _ = writeln!(
+                _ = writeln!(
                     stderr,
                     "warning: profile '{}': unavailable for this listing",
                     terminal_text(&profile.name)
@@ -442,7 +442,7 @@ fn render_show(
 
     if args.json {
         #[derive(Serialize)]
-        struct ShowJson {
+        struct ShowJson<'a> {
             id: String,
             title: String,
             default_name: bool,
@@ -465,6 +465,8 @@ fn render_show(
             #[serde(skip_serializing_if = "Option::is_none")]
             parent_session_id: Option<String>,
             profile: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            recovery: Option<&'a crate::session::SessionRecovery>,
             #[serde(skip_serializing_if = "Option::is_none")]
             base_branch_override: Option<String>,
             diff_base_generation: u64,
@@ -494,6 +496,7 @@ fn render_show(
             agent_session_id: session.agent_session_id.clone(),
             parent_session_id: session.parent_session_id.clone(),
             profile: profile_name.to_string(),
+            recovery: session.recovery.as_ref(),
             base_branch_override: session.base_branch_override.clone(),
             diff_base_generation: session.diff_base_generation,
             workspace_repos: session
@@ -536,7 +539,7 @@ fn render_show(
     };
     if let Some(timestamp) = timestamp {
         let timestamp = wire_instant_at(timestamp)?;
-        let _ = writeln!(
+        _ = writeln!(
             output,
             "  State:   {} ({})",
             session.state.as_str(),
@@ -544,6 +547,53 @@ fn render_show(
         );
     }
     output.push_str(&format!("  Profile: {}\n", terminal_text(profile_name)));
+    if let Some(recovery) = &session.recovery {
+        _ = writeln!(
+            output,
+            "  Diagnostic: {}\n  Observed runtime: {}",
+            terminal_text(&recovery.diagnostic),
+            recovery.runtime.description()
+        );
+        if let Some(evidence) = recovery.evidence {
+            let scope = match evidence.blocking_scope {
+                Some(crate::session::ErrorBlockingScope::Operation) => "operation",
+                Some(crate::session::ErrorBlockingScope::Runtime) => "runtime",
+                None => "unknown",
+            };
+            _ = writeln!(
+                output,
+                "  Operation: {:?}\n  Blocking scope: {scope}",
+                evidence.operation
+            );
+            if let Some(code) = evidence.reported_code {
+                _ = writeln!(output, "  Reported code: {code}");
+            }
+        }
+        if recovery.work_in_progress {
+            output.push_str("  Agent work is ongoing; no concurrent retry is authorized.\n");
+        }
+        if let Some(uncertainty) = recovery.uncertainty.as_deref() {
+            _ = writeln!(output, "  Uncertainty: {}", terminal_text(uncertainty));
+        }
+        _ = writeln!(
+            output,
+            "  Recovery: {}\n  Server-authorized actions:",
+            terminal_text(&recovery.guidance)
+        );
+        for (label, allowed) in [
+            ("Attach existing runtime", recovery.actions.attach),
+            (
+                "Retry operation with explicit input",
+                recovery.actions.retry_operation,
+            ),
+            ("Restart same conversation", recovery.actions.restart_same),
+            ("Stop owned runtime", recovery.actions.stop),
+            ("Launch without AoE restore flags", recovery.actions.fresh),
+        ] {
+            let availability = if allowed { "available" } else { "unavailable" };
+            _ = writeln!(output, "    {label}: {availability}");
+        }
+    }
     if let Some(parent_id) = &session.parent_session_id {
         // A purged parent can leave a dangling id.
         let line = match sessions.iter().find(|candidate| &candidate.id == parent_id) {
@@ -676,7 +726,7 @@ fn render_trash(
                 .as_deref()
                 .expect("validated trashed timestamp"),
         )?;
-        let _ = writeln!(
+        _ = writeln!(
             output,
             "  {}  {}  (trashed {})",
             session.id,
@@ -1030,6 +1080,8 @@ mod tests {
             last_accessed_at: None,
             idle_entered_at: None,
             last_error: None,
+            last_error_evidence: None,
+            recovery: None,
             archived_at: None,
             ignored_at: None,
             trashed_at: None,

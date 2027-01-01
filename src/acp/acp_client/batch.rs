@@ -151,7 +151,7 @@ async fn split_incoming<R: AsyncRead + Unpin>(
         }
     }
     // The SDK must see EOF, not a quiet pipe.
-    let _ = to_sdk.shutdown().await;
+    _ = to_sdk.shutdown().await;
 }
 
 /// Hands a reply to the write pump without waiting: a blocked send could
@@ -444,13 +444,13 @@ mod tests {
             assert_eq!(entries.len(), 4, "{reply}");
             assert_eq!(entries[0..1].iter().filter(|e| e["id"] == 1).count(), 1);
             assert_eq!(entries.iter().filter(|e| e["id"].is_null()).count(), 3);
-            let _ = done_tx.send(());
+            done_tx.send(()).unwrap();
         };
         let client = Client.v1().connect_with(
             ByteStreams::new(write.compat_write(), read.compat()),
             async move |_cx| {
                 // Returning earlier would shut the connection down under the peer.
-                let _ = done_rx.await;
+                done_rx.await.unwrap();
                 Ok(())
             },
         );
@@ -491,7 +491,7 @@ mod tests {
             _: &mut Context<'_>,
             _: &[u8],
         ) -> Poll<std::io::Result<usize>> {
-            let _ = self.0.try_send(());
+            _ = self.0.try_send(());
             Poll::Pending
         }
 
@@ -580,13 +580,13 @@ mod tests {
                     .count(),
                 1
             );
-            let _ = done_tx.send(());
+            done_tx.send(()).unwrap();
         };
         let client = Client.v1().connect_with(
             ByteStreams::new(write.compat_write(), read.compat()),
             async move |_cx| {
                 // Returning earlier would shut the connection down under the peer.
-                let _ = done_rx.await;
+                done_rx.await.unwrap();
                 Ok(())
             },
         );

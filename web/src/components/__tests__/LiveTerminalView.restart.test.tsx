@@ -2,13 +2,13 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LiveTerminalView } from "../LiveTerminalView";
 import { TerminalView } from "../TerminalView";
 import { PairedShellPane } from "../PairedTerminal";
 import { installResizeObserver } from "./liveTerminalHarness";
 import { clearMobileKeyboardProxyInput, deliverMobileKeyboardProxyInput } from "../../lib/mobileKeyboardProxy";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
+import type { SessionRecovery } from "../../lib/acpTypes";
 import * as toastBus from "../../lib/toastBus";
 
 const { ensureSession, ensureTerminal, pasteImage, reportTelemetrySeen } = vi.hoisted(() => ({
@@ -100,6 +100,64 @@ afterEach(() => {
 });
 
 describe("LiveTerminalView Restart with the real hook", () => {
+  it("sends an explicit recovery draft only through the existing writer", async () => {
+    const session = makeSession({ status: "Idle", agent_launch_at: "2026-01-01T00:00:00Z" });
+    const recovery: SessionRecovery = {
+      reason: "operation_failed",
+      diagnostic: "The terminal operation failed.",
+      evidence: null,
+      runtime: "pane_alive",
+      work_in_progress: false,
+      uncertainty: null,
+      guidance: "Compose a new operation.",
+      actions: { attach: true, retry_operation: true, restart_same: false, stop: true, fresh: false },
+      expected: "exact-binding",
+      observe_expected: "exact-pane",
+    };
+    const view = render(<TerminalView session={session} readOnly={false} />);
+    await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+    const old = FakeWS.sockets[0]!;
+    old.open();
+    old.deliver({ type: "transport", grid: false, agent_launch_at: session.agent_launch_at });
+    old.deliver({ type: "size_owner", is_owner: true });
+    fireEvent.click(screen.getByRole("button", { name: "Compose" }));
+    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "original ordinary draft" } });
+    fireEvent.click(screen.getByRole("button", { name: /Minimize/ }));
+
+    const failed = { ...session, recovery };
+    view.rerender(<TerminalView session={failed} readOnly={false} recoveryCurrent />);
+    fireEvent.click(screen.getByTestId("session-recovery-retry-operation"));
+    const draft = screen.getByLabelText<HTMLTextAreaElement>("Message");
+    expect(draft.value).toBe("");
+    fireEvent.input(draft, { target: { value: "new explicit operation" } });
+    view.rerender(<TerminalView session={failed} readOnly={false} recoveryCurrent={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(old.controls().filter(({ type }) => type === "paste")).toEqual([]);
+    const replacement = { ...failed, recovery: { ...recovery, observe_expected: "replacement-pane" } };
+    view.rerender(<TerminalView session={replacement} readOnly={false} recoveryCurrent />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(old.controls().filter(({ type }) => type === "paste")).toEqual([]);
+    view.rerender(<TerminalView session={failed} readOnly={false} recoveryCurrent />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(old.controls().filter(({ type }) => type === "paste")).toEqual([
+      {
+        type: "paste",
+        text: "new explicit operation",
+        submit: true,
+        recovery_expected: "exact-pane",
+        recovery_request_id: expect.any(Number),
+      },
+    ]);
+    expect(draft.value).toBe("new explicit operation");
+    old.disconnect(1006);
+    await screen.findByText(/Delivery not confirmed/);
+    expect(draft.value).toBe("new explicit operation");
+    expect(draft.readOnly).toBe(true);
+    fireEvent(window, new Event("online"));
+    expect(screen.getByTestId("session-recovery-retry-operation")).toHaveProperty("disabled", true);
+    expect(FakeWS.sockets).toHaveLength(1);
+    expect(ensureSession).toHaveBeenCalledTimes(1);
+  });
   it("drops the outgoing socket on Error and keeps the draft until a fresh owner can send it", async () => {
     const session = makeSession({ status: "Running", agent_launch_at: "2026-01-01T00:00:00Z" });
     const view = render(<TerminalView session={session} readOnly={false} />);
@@ -171,12 +229,16 @@ describe("LiveTerminalView Restart with the real hook", () => {
   });
 
   it("dials a new socket only after ensure resolves, and clears the exited strip once it opens", async () => {
-    render(<LiveTerminalView readOnly={false} session={makeSession({ id: "restart" })} />);
+    render(<TerminalView readOnly={false} session={makeSession({ id: "restart" })} />);
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
     FakeWS.sockets[0]!.disconnect(4001);
 
+    const ensured = Promise.withResolvers<{ ok: boolean; message: null }>();
+    ensureSession.mockReturnValueOnce(ensured.promise);
     fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
     await waitFor(() => expect(ensureSession).toHaveBeenCalledTimes(2));
+    expect(FakeWS.sockets).toHaveLength(1);
+    await act(async () => ensured.resolve({ ok: true, message: null }));
     await waitFor(() => expect(FakeWS.sockets).toHaveLength(2));
 
     const fresh = FakeWS.sockets[1]!;
@@ -187,7 +249,6 @@ describe("LiveTerminalView Restart with the real hook", () => {
     await waitFor(() => expect(screen.queryByText("Agent exited")).toBeNull());
   });
 });
-
 const frame = (content: string, seq = 1) => ({
   type: "frame",
   seq,
@@ -719,7 +780,7 @@ describe("read-only live consumers with the real socket and terminal", () => {
       socket.onclose?.(new CloseEvent("close", { code: 4001 }));
     });
     view.rerender(<TerminalView session={{ ...stopped, status: "Running" }} readOnly />);
-    expect(await screen.findByText("Agent exited")).toBeTruthy();
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Live terminal input").readOnly).toBe(true);
     expect(screen.queryByRole("button", { name: "Restart" })).toBeNull();
     expect(ensureSession).not.toHaveBeenCalled();
     expect(FakeWS.sockets).toHaveLength(1);

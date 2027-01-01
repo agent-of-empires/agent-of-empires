@@ -26,13 +26,13 @@ impl TmuxTestSession {
 
 impl Drop for TmuxTestSession {
     fn drop(&mut self) {
-        let _ = crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
+        _ = crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_command().args([
             "kill-session",
             "-t",
             &self.name,
         ]));
         // Never panics: the test may already be unwinding.
-        let _ = wait_for_settled_server();
+        _ = wait_for_settled_server();
     }
 }
 
@@ -200,9 +200,11 @@ pub(crate) fn pane_pipe_pid_supported(pane: &str) -> bool {
         .expect("probe pipe-pane");
     assert!(probe.status.success());
     let supported = !pane_field(pane, "#{pane_pipe_pid}").is_empty();
-    let _ = crate::tmux::tmux_command()
+    assert!(crate::tmux::tmux_command()
         .args(["pipe-pane", "-t", pane])
-        .output();
+        .status()
+        .expect("close the test probe pipe")
+        .success());
     supported
 }
 
@@ -335,7 +337,7 @@ pub fn watch_drafts(pane: &str) -> std::sync::mpsc::Receiver<()> {
 pub(crate) fn observe_draft(pane: &str) {
     for (watched, tx) in DRAFT_WATCHERS.lock().unwrap().iter() {
         if watched == pane {
-            let _ = tx.send(());
+            _ = tx.send(());
         }
     }
     for hook in take_hooks(&DRAFT_SEEN_HOOKS, pane) {
@@ -473,6 +475,31 @@ pub fn after_screen_captured(pane: &str) {
     }
 }
 
+static FAILED_INPUT_CAPTURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Fail only the input check, not readiness or the target pane's liveness checks.
+pub fn fail_input_captures(pane: &str) -> impl Drop {
+    struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut failed = FAILED_INPUT_CAPTURES.lock().unwrap();
+            if let Some(i) = failed.iter().position(|p| p == &self.0) {
+                failed.swap_remove(i);
+            }
+        }
+    }
+    FAILED_INPUT_CAPTURES.lock().unwrap().push(pane.to_owned());
+    Guard(pane.to_owned())
+}
+
+pub(crate) fn input_capture_fails(pane: &str) -> bool {
+    FAILED_INPUT_CAPTURES
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p == pane)
+}
+
 static FAILED_SCREEN_CAPTURES: std::sync::Mutex<Vec<(String, usize)>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -485,7 +512,7 @@ pub fn fail_screen_captures(pane: &str, count: usize) {
 }
 
 /// Whether this readiness capture of `pane` is one [`fail_screen_captures`] asked to fail.
-pub(crate) fn screen_capture_fails(pane: &str) -> bool {
+pub fn screen_capture_fails(pane: &str) -> bool {
     let mut failing = FAILED_SCREEN_CAPTURES.lock().unwrap();
     let Some(entry) = failing.iter_mut().find(|(p, n)| p == pane && *n > 0) else {
         return false;

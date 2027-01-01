@@ -18,6 +18,15 @@ type TextareaRef = React.RefObject<HTMLTextAreaElement | null>;
 /** The slice of `aui.composer` the Composer drives. */
 export type ComposerClient = Pick<ReturnType<typeof useAui>["composer"], "getState" | "setText">;
 
+export interface ComposerCompositionControl {
+  reset: () => void;
+  restoreText: (text: string) => void;
+  /** Capture the submitted composition's right to clear after an asynchronous admission. */
+  captureOwnership: () => () => boolean;
+}
+
+export type CompositionSendResult = "consumed" | "retained";
+
 /** A stable client over `aui.composer`, whose identity changes on every store
  *  update. `draftTextRef` is stamped synchronously on `setText`, because the
  *  store applies it a tick later and a persist in that window would restore a
@@ -30,6 +39,7 @@ export function useComposerClient() {
   }, [aui]);
   const composerText = useAuiState((s) => s.composer.text);
   const draftTextRef = useRef(composerText);
+  const compositionRevisionRef = useRef(0);
   useEffect(() => {
     draftTextRef.current = composerText;
   }, [composerText]);
@@ -37,13 +47,14 @@ export function useComposerClient() {
     () => ({
       getState: () => composerRef.current.getState(),
       setText: (text: string) => {
+        compositionRevisionRef.current += 1;
         draftTextRef.current = text;
         composerRef.current.setText(text);
       },
     }),
     [],
   );
-  return { client, composerText, draftTextRef };
+  return { client, composerText, draftTextRef, compositionRevisionRef };
 }
 
 /** Set the text, move the caret to the end, and resize (setText fires no input event). */
@@ -275,9 +286,14 @@ export function useQueueRecall(
 export function useAttachments(
   pendingAttachments: PromptAttachmentInput[],
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>,
+  readGenerationRef: React.RefObject<number>,
 ) {
+  const invalidateReads = useCallback(() => {
+    readGenerationRef.current += 1;
+  }, [readGenerationRef]);
   const addFiles = useCallback(
     async (files: FileList | File[]) => {
+      const generation = readGenerationRef.current;
       // Encode only what fits, so a large drop does not stall on discarded files.
       const remaining = Math.max(0, MAX_ATTACHMENTS - pendingAttachments.length);
       if (remaining === 0) return;
@@ -286,6 +302,7 @@ export function useAttachments(
         // Checked before reading: a long video would freeze the page.
         const tooLarge = file.size > MAX_ATTACHMENT_MIB * 1024 * 1024;
         const dataB64 = tooLarge ? "" : await fileToBase64(file).catch(() => "");
+        if (generation !== readGenerationRef.current) return;
         if (!dataB64) {
           const why = tooLarge ? `files over ${MAX_ATTACHMENT_MIB} MiB are refused.` : "it is empty or can't be read.";
           reportError(`${file.name || "File"} not attached: ${why}`);
@@ -297,7 +314,7 @@ export function useAttachments(
       if (accepted.length === 0) return;
       setPendingAttachments((prev) => prev.concat(accepted).slice(0, MAX_ATTACHMENTS));
     },
-    [pendingAttachments.length, setPendingAttachments],
+    [pendingAttachments.length, readGenerationRef, setPendingAttachments],
   );
   const remove = useCallback(
     (index: number) => {
@@ -306,5 +323,5 @@ export function useAttachments(
     },
     [pendingAttachments, setPendingAttachments],
   );
-  return { addFiles, remove };
+  return { addFiles, remove, invalidateReads };
 }

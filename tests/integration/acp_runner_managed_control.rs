@@ -140,9 +140,20 @@ async fn agent_request_during_session_new_does_not_deadlock_the_runner() {
             assert!(receipt.owner.birth_fingerprint.is_some());
             assert!(*original_delivery);
             assert!(receipt.replay.closed && !receipt.replay.lost);
-            let record = crate::process::worker_registry::load_strict(&client.id)
-                .unwrap()
-                .unwrap();
+            let record = control_deadline(async {
+                loop {
+                    match crate::process::worker_registry::load_strict(&client.id) {
+                        Ok(record) => break record.expect("actual original registry record"),
+                        Err(error)
+                            if error.is::<crate::process::worker_registry::RegistryBusy>() =>
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                        Err(error) => panic!("original registry observation failed: {error}"),
+                    }
+                }
+            })
+            .await;
             assert_eq!(
                 record.stored_acp_session_id.as_deref(),
                 Some("callback-native")
@@ -191,7 +202,10 @@ async fn runner_owns_handshake_and_caches_across_attaches() {
         let before_receipt = original.actual().establishment_projection().unwrap().receipt_snapshot().unwrap();
         let store = original.app_state().acp_event_store.clone();
         let before = store.highest_seq(&original.id).unwrap();
-        inspection.query("observe-producer").await;
+        assert_eq!(
+            inspection.query("observe-producer").await,
+            json!({"observing":true})
+        );
         original.send_prompt("complete before replacement attaches", &[]).await.unwrap();
         let prompt_id = control_deadline(prompt_received).await.unwrap();
         native.send(json!({"jsonrpc":"2.0","id":prompt_id,"result":{"stopReason":"end_turn"}})).await;
