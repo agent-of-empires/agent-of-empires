@@ -1107,6 +1107,10 @@ would never run.
 
 ## GET /api/sessions/{id}/acp/install-info and POST /api/sessions/{id}/acp/install-agent
 
+In CityHall mode, both `install-info` and `GET /api/sessions/{id}/acp-default-model`
+return `403` with `AoE-Error-Code: cityhall_mode` for any ID that does not name a
+structured Session, including an unknown ID.
+
 For a host Session whose adapter is aoe-managed, core-pinned or declared by a
 plugin, `install-agent` never runs npm. It returns `400` with
 `AoE-Error-Code: not_npm_installable`, and `install-info` reports `managed_by`.
@@ -2262,6 +2266,11 @@ generation, even when `expected_generation` is omitted.
 `DELETE /api/sessions/:id/acp` is a durable user stop, not a daemon detach. It commits the native stopped/dormant generation before retiring the captured original worker and returns `204` only after retirement is proven. Generic `POST /api/sessions/:id/stop` uses the same structured-worker stop boundary.
 
 Admitted stop work survives HTTP cancellation; its committed native fence survives daemon reconstruction. Automatic reconciliation does not resume a committed stop. A later explicit spawn, start, restart, backend/provider switch or accepted prompt proves original retirement before consuming only its observed stop generation and token; a newer stop wins. A `no_revive` prompt cannot clear the stop.
+
+A cancelled structured worker start on `POST /api/sessions/{id}/acp/spawn` or
+`POST /api/sessions/{id}/acp/restart` returns `409` with `AoE-Error-Code: spawn_cancelled`.
+If another restart is already in progress, the code is `restart_in_progress` instead.
+Use the status and header, not the diagnostic text, to distinguish these refusals.
 
 A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /api/sessions/{id}/acp/prompt` without `no_revive` or a queued prompt id) starts it. If a newer stop wins that start, the answer is `409` with header `aoe-error-code: resume_failed` and a `stop_fenced: ...` body. The prompt is not queued, so do not retry it automatically. Prompts from other origins stay queued behind the stop until an explicit start.
 
