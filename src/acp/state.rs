@@ -1772,7 +1772,7 @@ pub struct AcpState {
     pub operation_error: Option<crate::session::OperationErrorEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_diagnostic: Option<String>,
-    /// Retained in memory to distinguish a reattachment from a new actor.
+    /// Off the client wire; checkpoints preserve reattachment identity.
     #[doc(hidden)]
     #[serde(skip)]
     pub operation_diagnostic_origin: Option<NativeEventOrigin>,
@@ -1877,7 +1877,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 8;
+pub const FOLD_VERSION: u32 = 9;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1890,6 +1890,7 @@ struct CheckpointRef<'a> {
     native_control_seq: u64,
     sidebar_observation_origin: Option<NativeEventOrigin>,
     sidebar_observation_seq: u64,
+    operation_diagnostic_origin: Option<NativeEventOrigin>,
     resources: Vec<Option<Arc<crate::acp::establishment::NativeResourceWitness>>>,
     children: Vec<Option<Arc<crate::acp::event_sender::NativeChildProvenance>>>,
 }
@@ -1904,6 +1905,7 @@ struct Checkpoint {
     native_control_seq: u64,
     sidebar_observation_origin: Option<NativeEventOrigin>,
     sidebar_observation_seq: u64,
+    operation_diagnostic_origin: Option<NativeEventOrigin>,
     resources: Vec<Option<Arc<crate::acp::establishment::NativeResourceWitness>>>,
     children: Vec<Option<Arc<crate::acp::event_sender::NativeChildProvenance>>>,
 }
@@ -1982,6 +1984,7 @@ impl AcpState {
             native_control_seq: self.native_control_seq,
             sidebar_observation_origin: self.sidebar_observation_origin,
             sidebar_observation_seq: self.sidebar_observation_seq,
+            operation_diagnostic_origin: self.operation_diagnostic_origin,
             resources: self
                 .background_agents
                 .iter()
@@ -2005,6 +2008,7 @@ impl AcpState {
             native_control_seq,
             sidebar_observation_origin,
             sidebar_observation_seq,
+            operation_diagnostic_origin,
             resources,
             children,
             sidebar_phase,
@@ -2016,6 +2020,7 @@ impl AcpState {
         state.native_control_seq = native_control_seq;
         state.sidebar_observation_origin = sidebar_observation_origin;
         state.sidebar_observation_seq = sidebar_observation_seq;
+        state.operation_diagnostic_origin = operation_diagnostic_origin;
         for (agent, witness) in state.background_agents.iter_mut().zip(resources) {
             agent.resource_witness = witness;
         }
@@ -2674,6 +2679,10 @@ impl AcpState {
                 .background_agents
                 .iter()
                 .any(|agent| agent.resource_ref.is_some() && agent.ended_at.is_none())
+            || self
+                .subagents
+                .iter()
+                .any(|child| child.provenance.is_some() && child.state.is_active())
     }
 
     pub fn restore_autonomous(
@@ -4532,6 +4541,7 @@ mod tests {
             "native_control_seq",
             "sidebar_observation_seq",
             "sidebar_observation_origin",
+            "operation_diagnostic_origin",
             "birth_fingerprint",
             "worker_generation",
         ] {
@@ -4768,6 +4778,71 @@ mod tests {
                 .unwrap();
             assert_eq!(state.sidebar_status(), Status::Running);
         }
+    }
+
+    #[test]
+    fn checkpoint_preserves_operation_diagnostic_origin_for_reattachment() {
+        let origin = |generation: u64| NativeEventOrigin {
+            context: NativeEventContext([0xa5; 32]),
+            generation,
+            attempt_id: format!("00000000-0000-0000-0000-{generation:012}")
+                .parse()
+                .unwrap(),
+            producer: uuid::Uuid::new_v4(),
+            owner: None,
+        };
+        let failed_origin = origin(1);
+        let mut failed_metadata = current_session_metadata();
+        failed_metadata.native_origin = Some(failed_origin.clone());
+        failed_metadata.output_uncertainty = Some(crate::acp::protocol::AcpPromptWindowId::new());
+        let mut state = AcpState::default();
+        state
+            .apply_scoped_event(1, &prompt("first"), &current_session_metadata())
+            .unwrap();
+        state
+            .apply_scoped_event(
+                2,
+                &Event::PromptRuntimeError {
+                    message: "request failed".into(),
+                    evidence: None,
+                    native_subject: None,
+                },
+                &failed_metadata,
+            )
+            .unwrap();
+        assert_eq!(
+            state.operation_diagnostic_origin,
+            Some(failed_origin.clone())
+        );
+        assert!(state.operation_diagnostic.is_some() && state.operation_output_uncertain);
+
+        let mut restored = AcpState::from_checkpoint(&state.to_checkpoint().unwrap()).unwrap();
+        assert_eq!(
+            restored.operation_diagnostic_origin,
+            Some(failed_origin.clone())
+        );
+        assert!(restored.operation_diagnostic.is_some() && restored.operation_output_uncertain);
+
+        let mut same_metadata = current_session_metadata();
+        same_metadata.native_origin = Some(failed_origin);
+        restored
+            .apply_scoped_event(3, &observed_channel_ready("same"), &same_metadata)
+            .unwrap();
+        assert!(restored.operation_diagnostic.is_some());
+
+        let mut replacement_metadata = current_session_metadata();
+        replacement_metadata.native_origin = Some(origin(2));
+        restored
+            .apply_scoped_event(
+                4,
+                &observed_channel_ready("replacement"),
+                &replacement_metadata,
+            )
+            .unwrap();
+        assert!(restored.operation_diagnostic.is_none());
+        assert!(restored.operation_error.is_none());
+        assert!(!restored.operation_output_uncertain);
+        assert_eq!(restored.operation_diagnostic_origin, None);
     }
 
     #[test]

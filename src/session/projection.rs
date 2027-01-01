@@ -626,7 +626,10 @@ mod recovery_tests {
     #[test]
     #[serial_test::serial]
     fn autonomous_native_work_blocks_replacement_but_keeps_attach_and_stop() {
-        use crate::acp::state::{AcpState, NativeAvailabilityProjection, NativeEventContext};
+        use crate::acp::state::{
+            AcpState, NativeAvailabilityProjection, NativeEventContext, NativeEventOrigin,
+            SubagentRecord, SubagentState,
+        };
 
         let _home = crate::session::test_support::isolate_app_dir();
         let storage = Storage::new_unwatched("recovery").unwrap();
@@ -652,10 +655,50 @@ mod recovery_tests {
         assert!(busy.actions.attach && busy.actions.stop);
 
         state.native_autonomous_active = false;
-        let idle = current_recovery(&row, &storage, Some(&state), native, true)
+        let context = serde_json::to_value([7u8; 32]).unwrap();
+        let origin: NativeEventOrigin = serde_json::from_value(serde_json::json!({
+            "context": context,
+            "generation": 1,
+            "attempt_id": "00000000-0000-0000-0000-000000000001",
+            "producer": "00000000-0000-0000-0000-000000000002",
+            "owner": null,
+        }))
+        .unwrap();
+        let qualified = std::sync::Arc::new(crate::acp::event_sender::NativeChildProvenance {
+            origin,
+            ancestry: vec![
+                agent_client_protocol::v1::schema::SessionId::from("root"),
+                agent_client_protocol::v1::schema::SessionId::from("child"),
+            ]
+            .into(),
+        });
+        state.subagents = vec![SubagentRecord {
+            session_id: "child".into(),
+            parent_session_id: "root".into(),
+            provenance: Some(qualified),
+            parent_tool_call_id: None,
+            title: None,
+            description: None,
+            state: SubagentState::Running,
+            stop_reason: None,
+            error: None,
+            cancel_capable: false,
+            model: None,
+            background: false,
+            runs: 0,
+        }];
+        let busy_child = current_recovery(&row, &storage, Some(&state), native, true)
             .unwrap()
             .unwrap();
-        assert!(idle.actions.fresh);
+        assert!(busy_child.work_in_progress);
+        assert!(!busy_child.actions.restart_same && !busy_child.actions.fresh);
+        assert!(busy_child.actions.attach && busy_child.actions.stop);
+
+        state.subagents[0].provenance = None;
+        let unqualified = current_recovery(&row, &storage, Some(&state), native, true)
+            .unwrap()
+            .unwrap();
+        assert!(unqualified.actions.fresh);
     }
 
     #[test]
