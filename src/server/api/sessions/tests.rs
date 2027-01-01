@@ -3673,6 +3673,13 @@ async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> a
         let runtime = tempfile::TempDir::new_in("/tmp")?;
         let (_runtime, calls) =
             crate::session::test_support::failing_container_runtime(runtime.path());
+        let status = std::process::Command::new(runtime.path().join("runtime-bin/docker"))
+            .arg("info")
+            .status()
+            .expect("execute synthetic Docker by absolute path");
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(std::fs::read_to_string(&calls)?, "info\n");
+        std::fs::remove_file(&calls)?;
         let path = std::env::var_os("PATH");
         let launcher = agent.launcher(true);
         assert!(

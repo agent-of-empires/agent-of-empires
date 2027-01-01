@@ -1553,8 +1553,8 @@ for line in sys.stdin:
     /// With `owned_runner`, build it in an isolated app dir, before seeding stored rows.
     pub fn launcher(&self, owned_runner: bool) -> Launcher {
         if owned_runner {
-            // Migrate before the runner's launch deadline with no fallback to host Docker.
-            let empty_path = tempfile::tempdir().expect("create empty migration PATH");
+            // Keep host Docker out of migrations, even if TMPDIR contains a PATH separator.
+            let empty_path = tempfile::tempdir_in("/tmp").expect("create empty migration PATH");
             let _path = crate::session::test_support::EnvGuard::set(&[("PATH", empty_path.path())]);
             crate::migrations::run_migrations().expect("migrate the fixture app dir");
         }
