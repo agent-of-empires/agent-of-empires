@@ -469,7 +469,9 @@ pub async fn close_handler(
         .device_codes
         .close(&id, owner_id(&owner), Instant::now());
     match outcome {
-        CloseOutcome::Closed => Json(serde_json::json!({ "ok": true })).into_response(),
+        CloseOutcome::Closed => {
+            Json(serde_json::json!({ "ok": true, "state": "closed" })).into_response()
+        }
         CloseOutcome::Missing => {
             Json(serde_json::json!({ "ok": true, "state": "ended" })).into_response()
         }

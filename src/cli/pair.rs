@@ -211,9 +211,17 @@ async fn close(client: &HttpClient, args: IdArgs) -> Result<()> {
         Err(error) if is_ended(&error) => serde_json::json!({ "ok": true, "state": "ended" }),
         Err(error) => return Err(coded_error(error)),
     };
-    let closed = value.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
-    let already_ended = value.get("state").and_then(serde_json::Value::as_str) == Some("ended");
+    let ok = value.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+    let state = value.get("state").and_then(serde_json::Value::as_str);
+    let closed = ok && state == Some("closed");
+    let already_ended = ok && state == Some("ended");
 
+    if ok && !closed && !already_ended {
+        bail!(
+            "The Daemon did not confirm that the code closed. It may still be usable. Check it with `aoe pair status {}`.",
+            args.id
+        );
+    }
     if args.json {
         println!("{}", serde_json::to_string(&value)?);
     } else if already_ended {
