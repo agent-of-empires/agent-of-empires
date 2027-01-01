@@ -3251,20 +3251,25 @@ export interface CreationTrustReview {
   mcp_need_trust: boolean;
 }
 
+function isCreationTrustFingerprint(value: unknown): value is CreationTrustFingerprint {
+  const fingerprint = asPayload(value);
+  return (
+    fingerprint !== null &&
+    typeof fingerprint.project_path === "string" &&
+    typeof fingerprint.base_hooks_hash === "string" &&
+    isNullableString(fingerprint.hooks_hash) &&
+    isNullableString(fingerprint.mcp_hash)
+  );
+}
+
 function parseCreationTrustReview(value: unknown): CreationTrustReview {
   const invalid = () => {
     throw new Error("Invalid creation trust review");
   };
   if (!value || typeof value !== "object") invalid();
   const review = value as Record<string, unknown>;
-  const fingerprint = review.fingerprint;
-  if (!fingerprint || typeof fingerprint !== "object") invalid();
-  const fp = fingerprint as Record<string, unknown>;
   if (
-    typeof fp.project_path !== "string" ||
-    typeof fp.base_hooks_hash !== "string" ||
-    (fp.hooks_hash !== null && typeof fp.hooks_hash !== "string") ||
-    (fp.mcp_hash !== null && typeof fp.mcp_hash !== "string") ||
+    !isCreationTrustFingerprint(review.fingerprint) ||
     typeof review.hooks_need_trust !== "boolean" ||
     typeof review.mcp_need_trust !== "boolean" ||
     !Array.isArray(review.mcp_summaries) ||
@@ -4991,14 +4996,14 @@ export interface StartHooksReview {
   needs_mcp_trust?: boolean;
   /** Redacted one-line summaries of the repo's MCP servers. */
   mcp_summaries?: string[];
-  review_fingerprint: string;
+  review_fingerprint: CreationTrustFingerprint;
 }
 
 export interface StartOptions {
   /** Links the item's repo to this registered Project, then starts. */
   project?: { path: string };
   approve_hooks?: boolean;
-  review_fingerprint?: string;
+  review_fingerprint?: CreationTrustFingerprint;
 }
 
 export type StartResult =
@@ -5037,8 +5042,8 @@ function startResult(status: number, text: string): StartResult {
   }
   if (status === 409 && code === "hooks_need_trust") {
     const commands = asPayload(body.commands);
-    const fingerprint = str(body.review_fingerprint);
-    if (commands && fingerprint) {
+    const fingerprint = body.review_fingerprint;
+    if (commands && isCreationTrustFingerprint(fingerprint)) {
       return {
         kind: code,
         review: {

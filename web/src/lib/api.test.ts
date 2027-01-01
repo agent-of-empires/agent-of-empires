@@ -1764,6 +1764,7 @@ describe("createSession", () => {
   });
 
   describe("startSuggestion", () => {
+    const fingerprint = { project_path: "/p", base_hooks_hash: "base", hooks_hash: "repo", mcp_hash: null };
     const reply = (status: number, body: object) =>
       fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify(body), { status }));
 
@@ -1789,11 +1790,17 @@ describe("createSession", () => {
       [
         "409 hooks_need_trust",
         409,
-        { error: "hooks_need_trust", commands: { on_create: ["npm ci"] }, review_fingerprint: "fp" },
+        { error: "hooks_need_trust", commands: { on_create: ["npm ci"] }, review_fingerprint: fingerprint },
         {
           kind: "hooks_need_trust",
-          review: { commands: { on_create: ["npm ci"] }, review_fingerprint: "fp" },
+          review: { commands: { on_create: ["npm ci"] }, review_fingerprint: fingerprint },
         },
+      ],
+      [
+        "409 hooks_need_trust with malformed fingerprint",
+        409,
+        { error: "hooks_need_trust", commands: { on_create: ["npm ci"] }, review_fingerprint: "fp" },
+        { kind: "error", error: "The server returned an invalid hooks review." },
       ],
       [
         "422 start_failed",

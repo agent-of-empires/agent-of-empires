@@ -195,6 +195,13 @@ describe("SuggestionsView", () => {
     expect(startSuggestion).toHaveBeenCalledTimes(1);
   });
 
+  const fingerprint = (hooksHash: string) => ({
+    project_path: "/repo",
+    base_hooks_hash: "base",
+    hooks_hash: hooksHash,
+    mcp_hash: null,
+  });
+
   it("lists the MCP servers in the hooks review, and a trust_changed answer asks again without approval", async () => {
     startSuggestion
       .mockResolvedValueOnce({
@@ -203,13 +210,13 @@ describe("SuggestionsView", () => {
           commands: { on_create: ["npm ci"] },
           needs_mcp_trust: true,
           mcp_summaries: ["docs: npx docs-mcp --token ***"],
-          review_fingerprint: "fp-1",
+          review_fingerprint: fingerprint("fp-1"),
         },
       })
       .mockResolvedValueOnce({ kind: "trust_changed" })
       .mockResolvedValueOnce({
         kind: "hooks_need_trust",
-        review: { commands: { on_create: ["npm ci", "make"] }, review_fingerprint: "fp-2" },
+        review: { commands: { on_create: ["npm ci", "make"] }, review_fingerprint: fingerprint("fp-2") },
       });
     await open(snapshot());
     fireEvent.click(await screen.findByRole("button", { name: "Start" }));
@@ -225,7 +232,7 @@ describe("SuggestionsView", () => {
         kind: "hooks_need_trust",
         review: {
           commands: { on_create: ["npm ci"], on_launch: ["./scripts/dev-setup.sh"] },
-          review_fingerprint: "fp-1",
+          review_fingerprint: fingerprint("fp-1"),
         },
       })
       .mockResolvedValueOnce({ kind: "started", sessionId: "s1", title: "Fix lifecycle" });
@@ -241,7 +248,7 @@ describe("SuggestionsView", () => {
     await waitFor(() => expect(startSuggestion).toHaveBeenCalledTimes(2));
     expect(startSuggestion).toHaveBeenLastCalledWith("github", "issue-1", {
       approve_hooks: true,
-      review_fingerprint: "fp-1",
+      review_fingerprint: fingerprint("fp-1"),
     });
     await waitFor(() => expect(screen.queryByText("Review this repo's hooks")).toBeNull());
   });
@@ -249,7 +256,7 @@ describe("SuggestionsView", () => {
   it("hooks reviews stay bound to their own row when Starts overlap", async () => {
     const review = (cmd: string, fp: string) => ({
       kind: "hooks_need_trust",
-      review: { commands: { on_create: [cmd] }, review_fingerprint: fp },
+      review: { commands: { on_create: [cmd] }, review_fingerprint: fingerprint(fp) },
     });
     startSuggestion
       .mockResolvedValueOnce(review("npm ci", "fp-a"))
@@ -273,21 +280,21 @@ describe("SuggestionsView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Approve and start" }));
     expect(startSuggestion).toHaveBeenLastCalledWith("github", "issue-1", {
       approve_hooks: true,
-      review_fingerprint: "fp-a",
+      review_fingerprint: fingerprint("fp-a"),
     });
     expect(await screen.findByText("make")).toBeTruthy();
     // A's approval is still in flight; B's review opens fresh and approves with its own fingerprint.
     fireEvent.click(screen.getByRole("button", { name: "Approve and start" }));
     expect(startSuggestion).toHaveBeenLastCalledWith("github", "issue-2", {
       approve_hooks: true,
-      review_fingerprint: "fp-b",
+      review_fingerprint: fingerprint("fp-b"),
     });
   });
 
   it("Cancel on the hooks review starts nothing", async () => {
     startSuggestion.mockResolvedValue({
       kind: "hooks_need_trust",
-      review: { commands: { on_create: ["npm ci"] }, review_fingerprint: "fp-1" },
+      review: { commands: { on_create: ["npm ci"] }, review_fingerprint: fingerprint("fp-1") },
     });
     await open(snapshot());
     fireEvent.click(await screen.findByRole("button", { name: "Start" }));
