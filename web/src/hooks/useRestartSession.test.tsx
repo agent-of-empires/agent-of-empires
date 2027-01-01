@@ -1,0 +1,103 @@
+// @vitest-environment jsdom
+
+import { act, cleanup, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { makeSession } from "../components/__tests__/fixtures";
+import { toastBus } from "../lib/toastBus";
+import type { SessionResponse } from "../lib/types";
+import { useRestartSession } from "./useRestartSession";
+
+const info = vi.fn();
+const error = vi.fn();
+
+const reply = (status: number, body = "") => ({
+  ok: status < 300,
+  status,
+  headers: new Headers(),
+  text: async () => body,
+  json: async () => JSON.parse(body),
+});
+
+beforeEach(() => {
+  toastBus.handler = { info, error, push: vi.fn(), openLink: vi.fn(), action: vi.fn(), infoAction: vi.fn() };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply(200)));
+});
+
+afterEach(() => {
+  cleanup();
+  toastBus.handler = null;
+  vi.resetAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function setup(over: Partial<SessionResponse>) {
+  const session = makeSession({ id: "s1", view: "structured", ...over });
+  const { result } = renderHook(() => useRestartSession(() => [session]));
+  const run = (step: (hook: typeof result.current) => void) => act(async () => step(result.current));
+  return { session, result, run };
+}
+
+describe("useRestartSession", () => {
+  it.each([
+    ["structured", "/api/sessions/s1/acp/restart", "{}"],
+    ["terminal", "/api/sessions/s1/restart", undefined],
+  ] as const)("restarts a %s view Session at once", async (view, path, body) => {
+    const { run } = setup({ view });
+    await run((hook) => hook.request("s1"));
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, init] = vi.mocked(fetch).mock.calls[0]!;
+    expect([url, init?.method, init?.body]).toEqual([path, "POST", body]);
+    expect(String(info.mock.calls[0]?.[0])).toContain("Restarting");
+  });
+
+  it.each(["Running", "Waiting"] as const)("asks before restarting a %s agent", async (status) => {
+    const { session, result, run } = setup({ status });
+    await run((hook) => hook.request("s1"));
+    expect(result.current.pending).toEqual(session);
+    await run((hook) => hook.cancel());
+    expect(result.current.pending).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+
+    await run((hook) => hook.request("s1"));
+    await run((hook) => hook.confirm());
+    expect(result.current.pending).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  const json = (code: string, message?: string) => JSON.stringify({ error: code, message });
+  const noRawCode = expect.stringMatching(/^[^_]+$/);
+
+  it.each([
+    ["structured", json("session_archived", "Unarchive it first."), "Unarchive it first."],
+    [
+      "structured",
+      "worker_not_stopped: internal details",
+      "The previous agent has not finished stopping. Try again shortly.",
+    ],
+    ["structured", "restart_in_progress: internal details", null],
+    ["terminal", json("lifecycle_busy", "The session is starting."), "The session is starting."],
+    ["terminal", json("restart_failed"), noRawCode],
+  ] as const)("reports a %s view refusal %s in plain words", async (view, body, notice) => {
+    vi.mocked(fetch).mockResolvedValue(reply(409, body) as Response);
+    const { run } = setup({ view });
+    await run((hook) => hook.request("s1"));
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls).toEqual(notice === null ? [] : [[notice]]);
+  });
+
+  it("ignores a second press while a restart runs", async () => {
+    const response = Promise.withResolvers<Response>();
+    vi.mocked(fetch).mockReturnValueOnce(response.promise);
+    const { run } = setup({});
+    await run((hook) => hook.request("s1"));
+    await run((hook) => hook.request("s1"));
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    await act(async () => response.resolve(reply(200) as Response));
+    await run((hook) => hook.request("s1"));
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+});
