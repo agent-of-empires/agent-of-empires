@@ -90,6 +90,8 @@ pub enum WsMessage {
         seq: u64,
         base_seq: u64,
         has_more_history: bool,
+        /// Ids of held rows to drop before merging `rows`.
+        withdrawn: Vec<String>,
     },
     /// One incremental row change the server folded from a live event.
     /// Boxed: a `Patch` carries a full `TranscriptRow`, which would otherwise
@@ -482,6 +484,8 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
         base_seq: u64,
         #[serde(default)]
         has_more_history: bool,
+        #[serde(default)]
+        withdrawn: Vec<String>,
     }
     #[derive(serde::Deserialize)]
     struct TranscriptDeltaFrame {
@@ -514,6 +518,7 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
                     seq: frame.seq,
                     base_seq: frame.base_seq,
                     has_more_history: frame.has_more_history,
+                    withdrawn: frame.withdrawn,
                 }));
             }
             Some("transcript_delta") => {

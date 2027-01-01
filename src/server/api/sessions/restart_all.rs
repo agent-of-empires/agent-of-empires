@@ -215,6 +215,7 @@ async fn target_outcome(response: axum::response::Response) -> RestartAllTargetO
         | ApiErrorCode::BeforeStartHookFailed
         | ApiErrorCode::SandboxLoginRequired
         | ApiErrorCode::SandboxLoginUnsupported
+        | ApiErrorCode::SandboxRefused
         | ApiErrorCode::AgentHooksNotApproved
         | ApiErrorCode::HostOnlyAgentInSandbox
         | ApiErrorCode::ManagedResumeRefused(_)),
@@ -346,6 +347,48 @@ mod tests {
         let saved = storage.load()?;
         assert_eq!(saved[0].lifecycle_generation, generation + 1);
         assert_eq!(saved[1].lifecycle_generation, busy_generation);
+        Ok(())
+    }
+
+    /// A sandbox AoE keeps for its only copy is a definite refusal, not an unknown outcome.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn restart_all_names_a_sandbox_refusal() -> anyhow::Result<()> {
+        use crate::session::test_support;
+        let home = test_support::isolate_app_dir();
+        let runtime = test_support::FakeAppleContainer::new(home.path());
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true;
+        })?;
+        let mut row = Instance::new("kept", &test_support::project_dir(home.path()));
+        row.source_profile = "default".into();
+        row.status = Status::Stopped;
+        row.sandbox_store_generation = 2;
+        row.sandbox_info = Some(test_support::sandbox_fixture());
+        let old = [("com.agent-of-empires.sandbox-store-generation", "1")];
+        runtime.create_old(&row.id, false, false, &old);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(RUNTIME_EPOCH_HEADER, "fixture".parse()?);
+
+        let body = RestartAllBody {
+            profile: Some("default".into()),
+            parallel: 1,
+            size: None,
+            caller: None,
+        };
+        let response = restart_all_sessions(State(state), None, headers, Ok(Json(body))).await;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let receipt: RestartAllOutcome = serde_json::from_slice(&bytes)?;
+        assert!(runtime.calls("delete").is_empty());
+        let outcome = &receipt.targets[0].outcome;
+        assert!(
+            matches!(outcome, RestartAllTargetOutcome::Failed { code, .. } if code == "sandbox_refused"),
+            "{outcome:?}"
+        );
         Ok(())
     }
 

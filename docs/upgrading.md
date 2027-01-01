@@ -10,6 +10,10 @@ If Docker does not answer within 10 seconds, or the import of agent logins from 
 
 A daemon from an older build may not expose the local Unix runtime transport, even when a previous attempt already advanced the schema marker. The TUI asks you to restart that daemon rather than trying to use an incompatible transport. Stop and restart capture the original process incarnation before signaling; an exited but unreaped daemon does not require unsafe PID-based escalation.
 
+An upgrade preserves a conversation whose launch AoE could not resolve and its existing evidence, but does not let old capture reports change it. Merely re-enabling the plugin does not make an earlier launch current. Start or restart the Session with its original agent plugin before it reports capture again. If a resume probe already failed, use the [explicit recovery choices](guides/session-resume.md#pinning-or-resetting-a-conversation).
+
+An upgrade from schema 94 refuses to change data if saved Terminal handoffs do not establish whether to preserve native history. A preview also used schema 94 without recording that decision. Keep the original data and backups, and recover the original handoff records before running `aoe migrate` again. Do not edit the schema marker or guess the history decision.
+
 ## Daemon directory permissions
 
 Local Unix transport requires a current-user-owned `daemon/` directory with mode

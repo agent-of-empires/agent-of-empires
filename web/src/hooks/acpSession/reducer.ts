@@ -49,11 +49,13 @@ export type Action =
       kind: "frames";
       frames: AcpFrame[];
       rows?: ActivityRow[];
+      /** Seq the log ended at when `rows` were read. */
+      head?: number;
       oldestSeq?: number;
     }
-  | { kind: "prepend"; rows: ActivityRow[]; oldestSeq: number }
+  | { kind: "prepend"; rows: ActivityRow[]; head?: number; oldestSeq: number }
   | { kind: "handshake"; frames: AcpFrame[] }
-  | { kind: "transcript_snapshot"; rows: ActivityRow[]; keepExisting?: boolean }
+  | { kind: "transcript_snapshot"; rows: ActivityRow[]; head?: number; keepExisting?: boolean; withdrawn?: string[] }
   | { kind: "transcript_append"; row: ActivityRow }
   | { kind: "transcript_patch"; row: ActivityRow }
   | { kind: "transcript_remove"; id: string }
@@ -370,9 +372,28 @@ export function canRetireRetry(state: AcpState): boolean {
   );
 }
 
+function noteWithdrawals(state: AcpState, withdrawn: readonly (readonly [string, number])[]): AcpState {
+  if (withdrawn.length === 0) return state;
+  const withdrawnNotices = { ...state.withdrawnNotices };
+  for (const [id, seq] of withdrawn) withdrawnNotices[id] = Math.max(seq, withdrawnNotices[id] ?? 0);
+  return { ...state, withdrawnNotices };
+}
+
+const withdrawalsIn = (frames: readonly AcpFrame[]) =>
+  frames.flatMap(({ seq, event }) =>
+    typeof event === "object" && "SessionNotice" in event && !event.SessionNotice.title
+      ? [[`notice-${event.SessionNotice.key ?? seq}`, seq] as const]
+      : [],
+  );
+
+/** `rows`, read when the log ended at `head`, without those withdrawn since. */
+const notWithdrawn = (state: AcpState, rows: ActivityRow[], head = Infinity) =>
+  rows.filter((r) => (state.withdrawnNotices[r.id] ?? 0) <= head);
+
 export function reducer(state: AcpState, action: Action): AcpState {
   switch (action.kind) {
     case "frame": {
+      state = noteWithdrawals(state, withdrawalsIn([action.frame]));
       const failed = failedHandoffsIn([action.frame]);
       const next = applyEvent(state, action.frame);
       return failed.length > 0 ? labelFailedHandoffs(next, failed) : next;
@@ -382,10 +403,13 @@ export function reducer(state: AcpState, action: Action): AcpState {
     case "native_authority_pending":
       return revokeNativeAuthority(state);
     case "frames": {
+      state = noteWithdrawals(state, withdrawalsIn(action.frames));
       // Frames feed control state; the transcript comes from the server-folded rows.
       let next = action.frames.reduce(applyEvent, state);
+      // Frames without rows catch control state up below rows that already reflect them.
+      if (!action.rows) next = { ...next, activity: state.activity };
       if (action.rows && action.rows.length > 0)
-        next = withServerRows(next, mergeServerRows(next.activity, action.rows));
+        next = withServerRows(next, mergeServerRows(next.activity, notWithdrawn(state, action.rows, action.head)));
       next = labelFailedHandoffs(next, failedHandoffsIn(action.frames));
       if (action.oldestSeq != null && state.oldestSeq === 0) return { ...next, oldestSeq: action.oldestSeq };
       return next;
@@ -393,8 +417,9 @@ export function reducer(state: AcpState, action: Action): AcpState {
     case "prepend": {
       // Older history only adds rows; control state is not a pure fold and must not be touched.
       const next = { ...state, oldestSeq: action.oldestSeq };
-      if (action.rows.length === 0) return next;
-      return labelFailedHandoffs(withServerRows(next, mergePrependedActivity(action.rows, state.activity)), []);
+      const rows = notWithdrawn(state, action.rows, action.head);
+      if (rows.length === 0) return next;
+      return labelFailedHandoffs(withServerRows(next, mergePrependedActivity(rows, state.activity)), []);
     }
     case "reset":
       // A new history: a Not sent, Not confirmed or pending queue row may be the only copy of its prompt, so it stays.
@@ -408,9 +433,24 @@ export function reducer(state: AcpState, action: Action): AcpState {
       };
     case "drop_rows":
       return { ...state, activity: [], oldestSeq: 0 };
-    case "transcript_snapshot":
-      if (action.rows.length === 0) return state;
-      return withServerRows(state, mergeSnapshotRows(state.activity, action.rows, action.keepExisting));
+    case "transcript_snapshot": {
+      const { head, keepExisting, withdrawn = [] } = action;
+      const rows = notWithdrawn(state, action.rows, head);
+      // One the snapshot shows again is live at its head.
+      const gone = withdrawn.filter((id) => !rows.some((r) => r.id === id));
+      if (head !== undefined)
+        state = noteWithdrawals(
+          state,
+          gone.map((id) => [id, head] as const),
+        );
+      // A held row the snapshot also has at the same time is the live one, and stays.
+      const stale = (r: ActivityRow) =>
+        withdrawn.includes(r.id) && !rows.some((live) => live.id === r.id && live.at === r.at);
+      const held =
+        withdrawn.length > 0 && !keepExisting ? { ...state, activity: state.activity.filter((r) => !stale(r)) } : state;
+      if (rows.length === 0) return held;
+      return withServerRows(held, mergeSnapshotRows(held.activity, rows, keepExisting));
+    }
     case "transcript_append":
       return withServerRows(state, mergeServerRows(state.activity, [action.row]));
     case "transcript_patch":

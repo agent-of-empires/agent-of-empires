@@ -956,6 +956,8 @@ export interface AcpState {
   dismissedLabels: string[];
   /** Failed handoffs received since this state was created. A page read before one was stored can arrive after it. */
   failedHandoffs: FailedHandoff[];
+  /** Seq of the latest withdrawal received of each notice row. Rows read before it can arrive after it. */
+  withdrawnNotices: Record<string, number>;
 }
 
 /** Progress an agent reports for a `_meta.aoe` workflow run. */
@@ -1548,6 +1550,7 @@ export function emptyAcpState(): AcpState {
     dismissedNoticeIds: [],
     dismissedLabels: [],
     failedHandoffs: [],
+    withdrawnNotices: {},
     connectionUnavailableNotice: null,
     replayTurnActive: false,
     rateLimitRetriesExhausted: null,
@@ -1870,6 +1873,12 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     // the same notice already adopted from a `reduced_state` snapshot. A keyed
     // notice replaces its earlier version in place.
     const id = notice.key ? `notice-${notice.key}` : `notice-${frame.seq}`;
+    // An empty title withdraws the notice, from the history too.
+    if (!notice.title) {
+      next.activity = next.activity.filter((r) => r.id !== id);
+      next.sessionNotices = next.sessionNotices.filter((n) => n.id !== id);
+      return next;
+    }
     const entry = {
       id,
       severity: notice.severity,
@@ -2857,8 +2866,9 @@ export function normaliseTurnState(
       : 0;
   const next: AcpState = {
     ...state,
-    // Pages read after a reload have these failures.
+    // Pages read after a reload reflect both.
     failedHandoffs: [],
+    withdrawnNotices: {},
     connectionUnavailable: state.connectionUnavailable ?? null,
     connectionUnavailableNotice: state.connectionUnavailableNotice ?? state.connectionUnavailable ?? null,
     connectionReady: state.connectionReady === true,

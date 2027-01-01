@@ -106,6 +106,7 @@ mod v091_mcp_drift_stores;
 mod v092_reconcile_acp;
 mod v093_instance_runtime;
 mod v094_handoff_native_history;
+mod v095_revoke_unresolved_capture;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -140,7 +141,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 94;
+const CURRENT_VERSION: u32 = 95;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -437,6 +438,11 @@ const MIGRATIONS: &[Migration] = &[
         "handoff_native_history",
         v094_handoff_native_history::run,
     ),
+    (
+        95,
+        "revoke_unresolved_capture",
+        v095_revoke_unresolved_capture::run,
+    ),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -603,6 +609,12 @@ fn run_migrations_inner(
         }
     }
     debug!(target: "aoe_core::migrations::version", "Current schema version: {}", current);
+    if current < CURRENT_VERSION || announce || (transaction.is_some() && serve.is_some()) {
+        // The preview and main both published 94 for different work. Do not retry v094 on
+        // that marker: its inputs may have changed since the preview published it. Inspect
+        // every profile and frozen purge request before any migration or recovery can write.
+        v095_revoke_unresolved_capture::preflight(current)?;
+    }
     if current < CURRENT_VERSION {
         let pending: Vec<&Migration> = MIGRATIONS
             .iter()
@@ -621,6 +633,7 @@ fn run_migrations_inner(
                 (44, Some(transaction)) => {
                     v044_reconcile_serve_passphrase_policy::run_with_exclusion(transaction, serve)
                 }
+                (95, _) if current == 94 => v095_revoke_unresolved_capture::run_from_schema94(),
                 _ => run(),
             }
             .and_then(|()| set_version(*version))
@@ -661,7 +674,7 @@ pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
     }
 }
 
-/// Rerun v089 and v093 on repaired files and retry v002's deferred import under
+/// Rerun v089, v093 and v095 on repaired files and retry v002's deferred import under
 /// the exclusion a migration needs: serve.lock, which also serializes v002's
 /// marker, and no live daemon. Ordinary TUI and CLI starts hold neither, so only
 /// daemon starts and `aoe migrate` retry.
@@ -678,7 +691,9 @@ fn retry_unfinished(
     {
         return Ok(());
     }
+    // Preflight has checked capture evidence and duplicate keys over the whole inventory.
     v093_instance_runtime::run()?;
+    v095_revoke_unresolved_capture::run()?;
     v089_push_login_ids::run()?;
     v002_seed_sandbox_from_volumes::retry(explicit)
 }

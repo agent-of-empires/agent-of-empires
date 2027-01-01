@@ -404,7 +404,10 @@ impl Instance {
         let mut desired = launch.launched.clone();
         desired.promote_on_launch(
             self.launch_has_session_publisher(),
-            self.plugin_captures(launch.launched.active.as_ref()),
+            self.plugin_captures(
+                launch.launched.active.as_ref(),
+                launch.launched.unresolved_launch.as_ref(),
+            ),
         );
         desired
     }
@@ -502,6 +505,7 @@ impl Instance {
             }
         };
         target.active = self.active_execution.clone();
+        target.unresolved_launch.clone_from(&self.unresolved_launch);
         let profile = storage.storage().profile().to_owned();
         let identity = storage.storage().bound_profile_identity()?;
         storage.update(|rows, _| {
@@ -698,6 +702,7 @@ impl Instance {
             self.adopt_conversation_state(launch.launched.clone());
             self.capture_started_at = launch.capture_started_at;
             self.launch_declaration = launch.launch_declaration;
+            self.sandbox_launch = launch.sandbox_launch;
             self.finalize_launch_with_store(
                 session.name(),
                 storage,
@@ -714,12 +719,23 @@ impl Instance {
             );
             self.capture_started_at = launch.capture_started_at;
             self.launch_declaration = launch.launch_declaration;
+            self.sandbox_launch = launch.sandbox_launch;
             self.maybe_start_poller_since_in(CaptureStorage::Scoped(storage))?;
         }
         if self.lifecycle_reservation_is_owned(LifecycleOperation::Launch, key.generation) {
-            self.commit_lifecycle_launch(storage, key.generation, false, None)?;
+            return self.commit_lifecycle_launch(storage, key.generation, false, None);
         }
-        Ok(())
+        // The recovery's claim releases in the background and may be gone already; the next
+        // restart needs the records all the same.
+        storage.update(|rows, _| {
+            let row = rows
+                .iter_mut()
+                .find(|row| row.id == self.id && row.lifecycle_generation == key.generation)
+                .ok_or(LifecycleReservationError::Superseded)?;
+            row.launch_declaration.clone_from(&self.launch_declaration);
+            row.sandbox_launch.clone_from(&self.sandbox_launch);
+            Ok(())
+        })
     }
 
     fn validate_terminal_handoff_target(
@@ -751,21 +767,23 @@ impl Instance {
 
     /// The conversation a fresh launch abandons, for the capture-exclusion log.
     ///
-    /// A launch that re-emits the id it started from, preallocated or observed
-    /// under this launch's execution, is running that conversation: nothing is
-    /// abandoned, and a stale exclusion for it must be dropped instead. Only an
-    /// id the launch did not keep is recorded as abandoned.
+    /// A launch keeps the id it started from if it still holds it, bound to its
+    /// execution when it resolved one. A kept id is not abandoned, and a stale
+    /// exclusion for it is dropped instead.
     fn abandoned_prior_conversation(
         &self,
         expected: &ConversationState,
         prior_sid: &str,
     ) -> Option<ConversationBinding> {
         let kept = self.agent_session_id.as_deref() == Some(prior_sid)
-            && self.agent_session_binding.as_ref().is_some_and(|binding| {
-                binding.session_id == prior_sid
-                    && self.active_execution.as_ref().is_some_and(|execution| {
-                        Self::same_execution(binding.execution.as_ref(), Some(&execution.binding))
-                    })
+            && self.active_execution.as_ref().is_none_or(|execution| {
+                self.agent_session_binding.as_ref().is_some_and(|binding| {
+                    binding.session_id == prior_sid
+                        && Self::same_execution(
+                            binding.execution.as_ref(),
+                            Some(&execution.binding),
+                        )
+                })
             });
         if kept {
             return None;
@@ -851,6 +869,17 @@ impl Instance {
                 "agent launch command prepared"
             );
 
+            // No pane is left to write it, and this launch's own file must be read again.
+            if self.session_id_file_tool.is_some() {
+                self.session_id_file_tool = crate::hooks::unlink_session_id_via_guard(&self.id)
+                    .err()
+                    .map(|error| {
+                        tracing::warn!(target: "session.store", session = %self.id, %error,
+                            "could not remove the previous tool's session id file");
+                        // This launch may write it too, so from here it is no tool's to read.
+                        String::new()
+                    });
+            }
             self.clear_pane_identity_sidecar();
             // The outgoing process is gone, so its last status says nothing about this launch.
             if let Err(error) = crate::hooks::unlink_status_via_guard(&self.id) {
@@ -909,6 +938,15 @@ impl Instance {
                     crate::session::environment::native_context_notice_command(reason)
                 );
             }
+            if let (Some(notice), Some(command)) = (
+                self.sandbox_notice.take().flatten(),
+                prepared.command.as_mut(),
+            ) {
+                *command = format!(
+                    "{}\n{command}",
+                    crate::session::environment::native_context_notice_command(&notice)
+                );
+            }
             self.capture_started_at = Some(SystemTime::now());
             let handoff_launch = if let Some(key) = handoff_key {
                 self.validate_terminal_handoff(storage, key)?;
@@ -923,6 +961,7 @@ impl Instance {
                 prior_launch = Some((
                     self.launch_executable.take(),
                     self.launch_declaration.take(),
+                    self.sandbox_launch.take(),
                 ));
                 self.apply_prepared_launch_state(&mut prepared, omp_capture_metadata.as_ref());
                 prepared.launch_env.pane.push(tmux::PaneEnvMutation::set(
@@ -944,6 +983,7 @@ impl Instance {
                     receipt: None,
                     birth_inventory: Some(birth_inventory),
                     launch_declaration: self.launch_declaration.clone(),
+                    sandbox_launch: self.sandbox_launch.clone(),
                 })
             } else {
                 None
@@ -978,6 +1018,8 @@ impl Instance {
                         .expect("validated handoff")
                         .launch = handoff_launch.clone();
                 }
+                row.session_id_file_tool
+                    .clone_from(&self.session_id_file_tool);
                 if handoff_key.is_none() {
                     row.unproven_native_birth_generation = Some(generation);
                     row.native_birth_checkpoint = None;
@@ -1089,6 +1131,9 @@ impl Instance {
                         .ok_or(LifecycleReservationError::Superseded)?
                         .receipt = Some(std::sync::Arc::clone(&receipt));
                     row.sandbox_launch.clone_from(&self.sandbox_launch);
+                    // The receipt proves this launch ran, so recovery must retain its absence
+                    // consumption decision even if conversation publication never happens.
+                    row.consume_checkpointed_absence(&prepared);
                     Ok(())
                 })?;
                 self.terminal_handoff
@@ -1120,6 +1165,7 @@ impl Instance {
                     capture_started_at: self.capture_started_at,
                     launch_executable: self.launch_executable.clone(),
                     launch_declaration: self.launch_declaration.clone(),
+                    sandbox_launch: self.sandbox_launch.clone(),
                     omp_capture_metadata: omp_capture_metadata.clone(),
                 };
                 storage.update(|rows, _| {
@@ -1134,9 +1180,14 @@ impl Instance {
                         LifecycleReservationError::Superseded
                     );
                     row.native_birth_checkpoint = Some(Box::new(checkpoint));
+                    row.unwritten_retry = None;
+                    // The checkpoint and consumed absence must land together: recovery reloads
+                    // the row before adopting the launched conversation snapshot.
+                    row.consume_checkpointed_absence(&prepared);
                     row.sandbox_launch.clone_from(&self.sandbox_launch);
                     Ok(())
                 })?;
+                self.unwritten_retry = None;
             }
             #[cfg(test)]
             test_support::observe(self, test_support::FinalizePhase::Before);
@@ -1167,9 +1218,10 @@ impl Instance {
                 None => {
                     self.adopt_conversation_state(prior);
                     self.capture_started_at = prior_capture_started_at;
-                    if let Some((executable, declaration)) = prior_launch {
+                    if let Some((executable, declaration, sandbox_launch)) = prior_launch {
                         self.launch_executable = executable;
                         self.launch_declaration = declaration;
+                        self.sandbox_launch = sandbox_launch;
                     }
                     None
                 }
@@ -1214,6 +1266,7 @@ impl Instance {
         self.capture_started_at = checkpoint.capture_started_at;
         self.launch_executable = checkpoint.launch_executable;
         self.record_launch_declaration(checkpoint.launch_declaration);
+        self.sandbox_launch = checkpoint.sandbox_launch;
         if !checkpoint.launched.matches(self) {
             self.adopt_conversation_state(checkpoint.launched);
             self.finalize_launch_with_store(
@@ -1225,6 +1278,29 @@ impl Instance {
             )?;
         }
         self.release_indeterminate_launch(storage, generation, &probe, None)
+    }
+
+    /// Persist consumption only with proven birth, matching the prior launch's exact absence.
+    fn consume_checkpointed_absence(&mut self, prepared: &PreparedLaunch) {
+        let prior = &prepared.expected_conversation;
+        let consumed = prepared.is_existing
+            && self.unwritten_pin.as_ref().is_some_and(|pin| {
+                prior.session_id.as_ref() == Some(&pin.session_id)
+                    && prior
+                        .active
+                        .as_ref()
+                        .map(|active| active.launch_id.as_str())
+                        .or_else(|| {
+                            prior
+                                .unresolved_launch
+                                .as_ref()
+                                .map(|launch| launch.launch_id.as_str())
+                        })
+                        == Some(pin.launch_id.as_str())
+            });
+        if consumed {
+            self.unwritten_pin = None;
+        }
     }
 
     fn published_launch_conversation(&self) -> ConversationState {
@@ -1251,6 +1327,26 @@ impl Instance {
             .filter(|execution| execution.inputs.container.is_none())
             .map(|execution| execution.program.clone());
         self.sandbox_launch = prepared.sandbox_launch.take();
+        let recorded = prepared.unresolved_launch.take();
+        let minted_unresolved = recorded.is_some();
+        // Without new launch evidence, keep the stored id's owner so another plugin cannot
+        // receive it. A resume consumes absence evidence independently of that ownership.
+        if prepared.is_existing {
+            self.unwritten_pin = None;
+        }
+        let retains_owner = prepared.execution.is_none()
+            && matches!(self.resume_intent, ResumeIntent::Default)
+            && self.agent_session_id.is_some()
+            && self.agent_session_id == prepared.expected_conversation.session_id;
+        self.unresolved_launch = recorded.or_else(|| {
+            self.unresolved_launch
+                .take()
+                .filter(|_| retains_owner)
+                .map(|mut launch| {
+                    launch.capture_current = false;
+                    launch
+                })
+        });
         self.record_launch_declaration(prepared.launch_declaration.take());
         if let Some(execution) = prepared.execution.take() {
             let attested = self.attested_claude_store_route(&execution);
@@ -1341,23 +1437,7 @@ impl Instance {
                 }
                 super::execution::attest_observed_default_store(&mut binding, attested.as_ref());
                 self.attest_launch_default_store(attested.as_ref());
-                // A launch that resumes the id leaves the minting launch's record alone; one that
-                // starts it fresh mints it again, whatever its provenance.
-                if !prepared.is_existing
-                    && !matches!(prepared.expected_conversation.intent, ResumeIntent::Use(_))
-                {
-                    self.minted_launch = Some(super::MintedLaunch {
-                        session_id: sid.clone(),
-                        launch_id: launch_id.clone(),
-                        confirmed: false,
-                    });
-                } else if self
-                    .minted_launch
-                    .as_ref()
-                    .is_some_and(|minted| minted.session_id != sid)
-                {
-                    self.minted_launch = None;
-                }
+                self.record_minted_launch(prepared, &sid, &launch_id);
                 self.set_agent_conversation(Some(sid), Some(binding), self.pi_session_path.clone());
             } else {
                 self.minted_launch = None;
@@ -1372,6 +1452,33 @@ impl Instance {
             {
                 self.agent_session_binding = None;
             }
+            if let (Some(sid), Some(launch), true) = (
+                self.agent_session_id.clone(),
+                self.unresolved_launch.clone(),
+                minted_unresolved,
+            ) {
+                self.record_minted_launch(prepared, &sid, &launch.launch_id);
+            }
+        }
+    }
+
+    /// A launch that resumes the id leaves the minting launch's record alone; one that starts it
+    /// fresh mints it again, whatever its provenance.
+    fn record_minted_launch(&mut self, prepared: &PreparedLaunch, sid: &str, launch_id: &str) {
+        if !prepared.is_existing
+            && !matches!(prepared.expected_conversation.intent, ResumeIntent::Use(_))
+        {
+            self.minted_launch = Some(super::MintedLaunch {
+                session_id: sid.to_owned(),
+                launch_id: launch_id.to_owned(),
+                confirmed: false,
+            });
+        } else if self
+            .minted_launch
+            .as_ref()
+            .is_some_and(|minted| minted.session_id != sid)
+        {
+            self.minted_launch = None;
         }
     }
 
@@ -1700,6 +1807,7 @@ mod tests {
                 expected_prior_omp_generation: None,
                 execution: None,
                 sandbox_launch: launched.clone(),
+                unresolved_launch: None,
                 launch_declaration: None,
                 require_conversation_publication: false,
             };
@@ -1755,6 +1863,7 @@ mod tests {
             expected_prior_omp_generation: None,
             execution: Some(execution),
             sandbox_launch: None,
+            unresolved_launch: None,
             launch_declaration: None,
             require_conversation_publication: false,
         };
@@ -2013,6 +2122,7 @@ preassign = true
         );
 
         assert_eq!(set_capture(&state, &id, &latest).unwrap(), applied);
+        assert!(!load().minted_launch.unwrap().confirmed);
         assert!(load().agent_session_binding.unwrap().is_known());
         assert_eq!(recorded_parent().as_deref(), Some("source"));
 
@@ -2151,6 +2261,908 @@ preassign = true
             (minted.session_id, minted.launch_id, minted.confirmed),
             (sid, launch, false)
         );
+    }
+
+    /// A Claude row whose first launch, in an Apple Container, minted the returned id.
+    fn minted_in_apple_container(root: &std::path::Path) -> (impl Sized, Instance, String) {
+        let home = crate::session::test_support::isolate_app_dir_at(root);
+        let (path, mut inst) = super::super::test_helpers::apple_container_instance(root, "claude");
+
+        let mut first = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        assert!(first.execution.is_none());
+        let command = first.command.clone().unwrap();
+        inst.apply_prepared_launch_state(&mut first, None);
+        let sid = inst.agent_session_id.clone().unwrap();
+        assert!(
+            command.contains(&format!("--session-id {sid}")),
+            "{command}"
+        );
+        ((path, home), inst, sid)
+    }
+
+    /// Apple Container resolves no execution, so the id its first launch minted has none to check,
+    /// and the next start must resume it rather than refuse.
+    #[test]
+    #[serial_test::serial]
+    fn an_apple_container_restart_resumes_the_id_its_first_launch_minted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_guards, mut inst, sid) = minted_in_apple_container(tmp.path());
+        let second = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap_or_else(|error| panic!("the second start was refused: {error:#}"));
+        let command = second.command.unwrap();
+        assert!(
+            second.is_existing && command.contains(&format!("--resume {sid}")),
+            "{command}"
+        );
+    }
+
+    /// What the row does record, or the user chose, still refuses, and so does another failure.
+    #[test]
+    #[serial_test::serial]
+    fn an_apple_container_restart_refuses_a_bound_or_pinned_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_guards, mut inst, sid) = minted_in_apple_container(tmp.path());
+        let mut bound = inst.clone();
+        bound.agent_session_binding = Some(ConversationBinding {
+            session_id: sid.clone(),
+            execution: Some(ExecutionBinding {
+                agent: "claude".into(),
+                stores: Vec::new(),
+                configuration: Vec::new(),
+                cwd: "/workspace/project".into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            }),
+            provenance: ConversationProvenance::Preallocated,
+            transcript_path: None,
+        });
+        let mut pinned = inst.clone();
+        pinned.resume_intent = ResumeIntent::Use(sid);
+        for mut refused in [bound, pinned] {
+            assert!(refused
+                .prepare_launch_command(refused.conversation_state())
+                .is_err());
+        }
+        super::super::execution::FAIL_NEXT_NATIVE_RESOLUTION.with(|fail| fail.set(true));
+        assert!(inst
+            .prepare_launch_command(inst.conversation_state())
+            .is_err());
+    }
+
+    /// Prime needs its execution attested, so a stored id stays a managed refusal there.
+    #[test]
+    #[serial_test::serial]
+    fn an_apple_container_prime_resume_is_a_managed_refusal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let (_path, mut inst) =
+            super::super::test_helpers::apple_container_instance(tmp.path(), "prime-agent");
+        inst.agent_session_id = Some("11111111-2222-3333-4444-555555555555".into());
+        let error = inst
+            .prepare_launch_command(inst.conversation_state())
+            .err()
+            .expect("the resume is refused");
+        assert!(error.is::<ManagedResumeRefused>(), "{error:#}");
+    }
+
+    /// A stopped row whose tool `plugin` preassigns ids for and captures, on the host or in an
+    /// Apple Container.
+    fn preassigned_row(
+        root: &std::path::Path,
+        plugin: &str,
+        tool: &str,
+        sandboxed: bool,
+    ) -> (impl Sized, String) {
+        use crate::plugin::host_api::tests::{install_capture_plugin_at, install_plugin_manifest};
+        let reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir_at(root);
+        install_capture_plugin_at(plugin, tool, 75);
+        let path = crate::plugin::plugins_dir()
+            .unwrap()
+            .join(plugin)
+            .join("aoe-plugin.toml");
+        let manifest = std::fs::read_to_string(path)
+            .unwrap()
+            .replace("sandbox = \"unsupported\"", "sandbox = \"pane_scoped\"")
+            .replace(
+                "[\"runtime.worker\"]",
+                "[\"runtime.worker\", \"session.write\"]",
+            )
+            .replace(
+                "preassign = true\n",
+                "preassign = true\n[agent_integrations.launch.env]\nLAUNCH = \"{launch_id}\"\n",
+            );
+        install_plugin_manifest(plugin, &manifest);
+        let (runtime, mut inst) = super::super::test_helpers::apple_container_instance(root, tool);
+        let agent = crate::session::test_support::install_login_shell_path_command(
+            root,
+            tool,
+            "#!/bin/sh\nexit 1\n",
+        );
+        if !sandboxed {
+            inst.sandbox_info = None;
+        }
+        inst.status = Status::Stopped;
+        let id = inst.id.clone();
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+        ((agent, runtime, home, reload), id)
+    }
+
+    /// Prepare, apply and publish one start of the stored row. A host launch resolves an execution
+    /// unless `unresolved` injects the failure; an Apple Container one never does.
+    fn publish_start(id: &str, unresolved: bool) -> (PreparedLaunch, Instance) {
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let load = || {
+            let rows = storage.load().unwrap();
+            rows.into_iter().find(|row| row.id == id).unwrap()
+        };
+        let mut inst = load();
+        super::super::execution::FAIL_NEXT_NATIVE_RESOLUTION
+            .with(|fail| fail.set(unresolved && !inst.is_sandboxed()));
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap_or_else(|error| panic!("the start was refused: {error:#}"));
+        assert_eq!(prepared.execution.is_none(), unresolved);
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.record_abandoned_launch_conversation(&prepared);
+        assert_eq!(
+            inst.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
+            SidPersistOutcome::Published
+        );
+        // The launch commit stores the owner and the sandbox launch.
+        storage
+            .update(|rows, _| {
+                let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                row.launch_declaration.clone_from(&inst.launch_declaration);
+                row.sandbox_launch.clone_from(&inst.sandbox_launch);
+                Ok(())
+            })
+            .unwrap();
+        (prepared, load())
+    }
+
+    /// A preassigned launch that resolves no execution still names a minted id, and its
+    /// environment, its record and the mint share one launch id.
+    #[test]
+    #[serial_test::serial]
+    fn an_unresolved_preassigned_launch_mints_and_records_its_id() {
+        for sandboxed in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_guards, id) =
+                preassigned_row(tmp.path(), "acme.capture", "capture-helper", sandboxed);
+
+            let (prepared, row) = publish_start(&id, true);
+
+            let sid = row.agent_session_id.clone().unwrap();
+            let launch = row.unresolved_launch.clone().unwrap();
+            let command = prepared.command.unwrap();
+            assert!(
+                command.contains(&format!("--session-id {sid}")),
+                "{command}"
+            );
+            let named = ("LAUNCH".to_owned(), launch.launch_id.clone());
+            assert!(
+                prepared.launch_env.container.contains(&named)
+                    || command.contains(&format!("LAUNCH='{}'", launch.launch_id)),
+                "{command}"
+            );
+            assert_eq!(launch.plugin, "acme.capture");
+            assert_eq!(
+                crate::plugin::agent_integration::active_launch(&row),
+                Some(launch.launch_id.as_str())
+            );
+            let minted = row.minted_launch.unwrap();
+            assert_eq!(
+                (minted.session_id, minted.launch_id, minted.confirmed),
+                (sid, launch.launch_id, false)
+            );
+            assert!(row.agent_session_binding.is_none());
+        }
+    }
+
+    /// The next start resumes the id, also for a takeover of a bundled tool, and the plugin can
+    /// confirm it from that launch without the following start being refused.
+    #[test]
+    #[serial_test::serial]
+    fn an_unresolved_preassigned_id_resumes_before_and_after_it_is_confirmed() {
+        use crate::plugin::host_api::tests::{report_as, state};
+        for (plugin, tool, sandboxed) in [
+            ("acme.capture", "capture-helper", true),
+            ("aoe.capture", "claude", true),
+            ("aoe.capture", "claude", false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_guards, id) = preassigned_row(tmp.path(), plugin, tool, sandboxed);
+            let (_, first) = publish_start(&id, true);
+            let sid = first.agent_session_id.unwrap();
+
+            for confirmed in [false, true] {
+                let (prepared, row) = publish_start(&id, true);
+                let command = prepared.command.unwrap();
+                assert!(
+                    prepared.is_existing && command.contains(&format!("--resume {sid}")),
+                    "{tool} {command}"
+                );
+                assert_eq!(row.minted_launch.unwrap().confirmed, confirmed);
+                let launch = row.unresolved_launch.unwrap().launch_id;
+                assert_eq!(
+                    report_as(&state(tmp.path()), plugin, &id, &sid, &launch, true).unwrap(),
+                    serde_json::json!({ "applied": true })
+                );
+            }
+        }
+    }
+
+    /// Whatever takes the tool over from the plugin is not handed the id its launch left
+    /// unresolved, whether or not the new launch resolves an execution.
+    #[test]
+    #[serial_test::serial]
+    fn an_unresolved_id_is_not_resumed_by_another_provider() {
+        let (declared, bundled) = ("capture-helper", "claude");
+        for (tool, next, sandboxed, resolves) in [
+            (declared, Some("acme.other"), false, false),
+            (declared, Some("acme.other"), false, true),
+            (declared, Some("acme.other"), true, false),
+            (bundled, None, false, false),
+            (bundled, None, false, true),
+            (bundled, None, true, false),
+            (declared, None, false, false),
+        ] {
+            let case = format!("{tool} to {next:?} sandboxed={sandboxed} resolves={resolves}");
+            let tmp = tempfile::tempdir().unwrap();
+            let plugin = if tool == bundled {
+                "aoe.capture"
+            } else {
+                "acme.capture"
+            };
+            let (_guards, id) = preassigned_row(tmp.path(), plugin, tool, sandboxed);
+            let (_, mut row) = publish_start(&id, true);
+            let sid = row.agent_session_id.clone().unwrap();
+            replace_plugin(plugin, next);
+            let provider = row.declared_agent();
+            assert_eq!(provider.as_ref().map(|agent| agent.plugin_id()), next);
+
+            super::super::execution::FAIL_NEXT_NATIVE_RESOLUTION
+                .with(|fail| fail.set(!sandboxed && !resolves));
+            match row.prepare_launch_command(row.conversation_state()) {
+                Err(error) => assert_eq!(
+                    error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+                    ManagedResumeCause::PluginReplaced,
+                    "{case}: {error:#}"
+                ),
+                Ok(prepared) => {
+                    // Nothing that takes an id provides the tool any more.
+                    assert!(tool == declared && next.is_none(), "{case}: handed over");
+                    assert!(
+                        !prepared.command.unwrap_or_default().contains(&sid),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A launch with no plugin for the tool hands the id to no agent, so its owner stays on record:
+    /// another plugin that then provides the tool is refused, and the owner resumes it.
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_without_the_plugin_keeps_the_owner_of_an_unresolved_id() {
+        use crate::plugin::host_api::tests::{report_as, set_capture_as, state};
+        let owner = "acme.capture";
+        for (sandboxed, next) in [
+            (false, "acme.other"),
+            (true, "acme.other"),
+            (false, owner),
+            (true, owner),
+        ] {
+            let case = format!("{next} sandboxed={sandboxed}");
+            let tmp = tempfile::tempdir().unwrap();
+            let (_guards, id) = preassigned_row(tmp.path(), owner, "capture-helper", sandboxed);
+            let path = crate::plugin::plugins_dir().unwrap().join(owner);
+            let manifest = std::fs::read_to_string(path.join("aoe-plugin.toml")).unwrap();
+            let (_, first) = publish_start(&id, true);
+            let sid = first.agent_session_id.unwrap();
+            let old_launch = first.unresolved_launch.unwrap().launch_id;
+
+            replace_plugin(owner, None);
+            let (fallback, mut row) = publish_start(&id, true);
+            assert!(!fallback.command.unwrap_or_default().contains(&sid));
+            assert_eq!(row.agent_session_id.as_ref(), Some(&sid), "{case}");
+            let retained = row.unresolved_launch.as_ref().unwrap();
+            assert_eq!(retained.plugin, owner, "{case}");
+            assert_eq!(retained.launch_id, old_launch, "{case}");
+            assert!(!retained.capture_current, "{case}");
+            if sandboxed {
+                let launch = &row.sandbox_launch.as_ref().unwrap().launch_id;
+                let active = crate::plugin::agent_integration::active_launch(&row);
+                assert_eq!(active, Some(launch.as_str()), "{case}");
+            } else {
+                assert_eq!(crate::plugin::agent_integration::active_launch(&row), None);
+            }
+
+            crate::plugin::host_api::tests::install_plugin_manifest(
+                next,
+                &manifest.replace(owner, next),
+            );
+            if next == owner {
+                let state = state(tmp.path());
+                let stale = serde_json::json!({ "applied": false, "reason": "stale" });
+                let expected = row.conversation_state();
+                let pin = row.unwritten_pin.clone();
+                for launch in std::iter::once(old_launch.as_str()).chain(
+                    row.sandbox_launch
+                        .as_ref()
+                        .map(|launch| launch.launch_id.as_str()),
+                ) {
+                    for reported in [sid.as_str(), "late-conversation"] {
+                        assert_eq!(
+                            set_capture_as(&state, owner, &id, reported, Some(launch)).unwrap(),
+                            stale,
+                            "{case} set {reported} {launch}"
+                        );
+                    }
+                    for exists in [false, true] {
+                        assert_eq!(
+                            report_as(&state, owner, &id, &sid, launch, exists).unwrap(),
+                            stale,
+                            "{case} exists={exists} {launch}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    set_capture_as(&state, owner, &id, "late-conversation", None).unwrap(),
+                    stale,
+                    "{case} unnamed capture"
+                );
+                let reloaded = crate::session::Storage::new_unwatched("default")
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .unwrap();
+                assert_eq!(reloaded.conversation_state(), expected, "{case}");
+                assert_eq!(reloaded.unwritten_pin, pin, "{case}");
+            }
+            super::super::execution::FAIL_NEXT_NATIVE_RESOLUTION.with(|fail| fail.set(!sandboxed));
+            match row.prepare_launch_command(row.conversation_state()) {
+                Ok(prepared) => {
+                    let resumes = prepared
+                        .command
+                        .unwrap()
+                        .contains(&format!("--resume {sid}"));
+                    assert!(next == owner && resumes, "{case}: handed over");
+                }
+                Err(error) => {
+                    let refused = error.downcast_ref::<ManagedResumeRefused>();
+                    let replaced =
+                        refused.is_some_and(|r| r.0 == ManagedResumeCause::PluginReplaced);
+                    assert!(next != owner && replaced, "{case}: {error:#}");
+                }
+            }
+            if next == owner {
+                let (prepared, resumed) = publish_start(&id, true);
+                assert!(prepared
+                    .command
+                    .unwrap()
+                    .contains(&format!("--resume {sid}")));
+                let current = resumed.unresolved_launch.unwrap();
+                assert!(current.capture_current);
+                assert_ne!(current.launch_id, old_launch);
+                assert_eq!(
+                    report_as(
+                        &state(tmp.path()),
+                        owner,
+                        &id,
+                        &sid,
+                        &current.launch_id,
+                        true
+                    )
+                    .unwrap(),
+                    serde_json::json!({ "applied": true }),
+                    "{case} current capture after reload"
+                );
+            }
+        }
+    }
+
+    /// A fallback consumes neither the stored id nor an absence its owner already reported.
+    #[test]
+    #[serial_test::serial]
+    fn an_unresolved_absence_survives_a_launch_without_its_plugin() {
+        use crate::plugin::host_api::tests::{install_plugin_manifest, report_as, state};
+        let owner = "acme.capture";
+        for sandboxed in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_guards, id) = preassigned_row(tmp.path(), owner, "capture-helper", sandboxed);
+            let manifest = std::fs::read_to_string(
+                crate::plugin::plugins_dir()
+                    .unwrap()
+                    .join(owner)
+                    .join("aoe-plugin.toml"),
+            )
+            .unwrap();
+            let (_, first) = publish_start(&id, true);
+            let sid = first.agent_session_id.unwrap();
+            let old_launch = first.unresolved_launch.unwrap().launch_id;
+            let state = state(tmp.path());
+            assert_eq!(
+                report_as(&state, owner, &id, &sid, &old_launch, false).unwrap(),
+                serde_json::json!({ "applied": true })
+            );
+
+            replace_plugin(owner, None);
+            let (_, fallback) = publish_start(&id, true);
+            let pin = fallback.unwritten_pin.unwrap();
+            assert_eq!(pin.session_id, sid);
+            assert_eq!(pin.launch_id, old_launch);
+            assert!(!fallback.unresolved_launch.unwrap().capture_current);
+
+            install_plugin_manifest(owner, &manifest);
+            assert_eq!(
+                report_as(&state, owner, &id, &sid, &old_launch, true).unwrap(),
+                serde_json::json!({ "applied": false, "reason": "stale" })
+            );
+            let (prepared, retried) = publish_start(&id, true);
+            let command = prepared.command.unwrap();
+            assert!(!prepared.is_existing && command.contains(&format!("--session-id {sid}")));
+            assert!(!command.contains("--resume"), "{command}");
+            assert_eq!(retried.agent_session_id.as_deref(), Some(sid.as_str()));
+            assert!(retried.unwritten_pin.is_none());
+            let current = retried.unresolved_launch.unwrap();
+            assert!(current.capture_current);
+            assert_ne!(current.launch_id, old_launch);
+            let minted = retried.minted_launch.unwrap();
+            assert_eq!(minted.launch_id, current.launch_id);
+            assert!(!minted.confirmed);
+            assert_eq!(
+                report_as(&state, owner, &id, &sid, &current.launch_id, true).unwrap(),
+                serde_json::json!({ "applied": true })
+            );
+        }
+    }
+
+    const UNCAPTURED_RESUME: &str = r#"
+            id = "acme.capture"
+            name = "Capture"
+            version = "1.0.0"
+            api_version = 75
+            capabilities = []
+            [[agent_integrations]]
+            tool = "capture-helper"
+            command = "capture-helper"
+            [agent_integrations.launch.resume]
+            kind = "flag_pair"
+            existing = "--resume"
+            new_session = "--session-id"
+            [agent_integrations.launch.capture]
+            backend = "extension_sidecar"
+            host = "pane_scoped"
+            sandbox = "pane_scoped"
+            preassign = false
+        "#;
+
+    /// A declaration that stopped capturing can still consume the id with its resume selector.
+    #[test]
+    #[serial_test::serial]
+    fn an_uncaptured_resume_consumes_the_previous_launchs_absence() {
+        use crate::plugin::host_api::tests::{install_plugin_manifest, report_as, state};
+        let owner = "acme.capture";
+        for sandboxed in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_guards, id) = preassigned_row(tmp.path(), owner, "capture-helper", sandboxed);
+            let manifest = std::fs::read_to_string(
+                crate::plugin::plugins_dir()
+                    .unwrap()
+                    .join(owner)
+                    .join("aoe-plugin.toml"),
+            )
+            .unwrap();
+            let (_, first) = publish_start(&id, true);
+            let sid = first.agent_session_id.unwrap();
+            let launch = first.unresolved_launch.unwrap().launch_id;
+            assert_eq!(
+                report_as(&state(tmp.path()), owner, &id, &sid, &launch, false).unwrap(),
+                serde_json::json!({ "applied": true })
+            );
+
+            install_plugin_manifest(owner, UNCAPTURED_RESUME);
+            let (prepared, mut consumed) = publish_start(&id, true);
+            let command = prepared.command.unwrap();
+            assert!(prepared.is_existing && command.contains(&format!("--resume {sid}")));
+            let retained = consumed.unresolved_launch.as_ref().unwrap();
+            assert_eq!(retained.plugin, owner);
+            assert_eq!(retained.launch_id, launch);
+            assert!(!retained.capture_current);
+            assert!(consumed.unwritten_pin.is_none());
+            assert_eq!(consumed.agent_session_id.as_deref(), Some(sid.as_str()));
+
+            replace_plugin(owner, Some("acme.other"));
+            let error = consumed
+                .prepare_launch_command(consumed.conversation_state())
+                .err()
+                .expect("a replacement plugin must not receive the retained conversation");
+            assert_eq!(
+                error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+                ManagedResumeCause::PluginReplaced
+            );
+            replace_plugin("acme.other", None);
+            install_plugin_manifest(owner, &manifest);
+            let (prepared, resumed) = publish_start(&id, true);
+            let command = prepared.command.unwrap();
+            assert!(prepared.is_existing && command.contains(&format!("--resume {sid}")));
+            assert!(!command.contains("--session-id"), "{command}");
+            assert_eq!(resumed.agent_session_id.as_deref(), Some(sid.as_str()));
+        }
+    }
+
+    /// A crash between proven birth and conversation publication must not replay old absence.
+    #[test]
+    #[serial_test::serial]
+    fn a_recovered_uncaptured_resume_keeps_its_absence_consumed() {
+        use crate::plugin::host_api::tests::{install_plugin_manifest, report_as, state};
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = "acme.capture";
+        let (_guards, id) = preassigned_row(tmp.path(), owner, "capture-helper", false);
+        let Some(_tmux) = hook_launch_env(tmp.path()) else {
+            return;
+        };
+        let manifest = std::fs::read_to_string(
+            crate::plugin::plugins_dir()
+                .unwrap()
+                .join(owner)
+                .join("aoe-plugin.toml"),
+        )
+        .unwrap();
+        let (_, first) = publish_start(&id, true);
+        let sid = first.agent_session_id.unwrap();
+        let launch = first.unresolved_launch.unwrap().launch_id;
+        assert_eq!(
+            report_as(&state(tmp.path()), owner, &id, &sid, &launch, false).unwrap(),
+            serde_json::json!({ "applied": true })
+        );
+        install_plugin_manifest(owner, UNCAPTURED_RESUME);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let mut row = storage.load().unwrap().remove(0);
+        row.acquire_lifecycle_reservation(
+            &storage,
+            LifecycleOperation::Launch,
+            Some(Status::Starting),
+        )
+        .unwrap();
+        super::super::execution::FAIL_NEXT_NATIVE_RESOLUTION.with(|fail| fail.set(true));
+        let mut prepared = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        assert!(prepared.is_existing);
+        assert!(prepared
+            .command
+            .as_ref()
+            .unwrap()
+            .contains(&format!("--resume {sid}")));
+        // Keep the proven pane available while the interrupted publication is recovered.
+        prepared.command = Some("exec sleep 60".into());
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
+            row.tmux_session().unwrap().name(),
+        );
+        let observer = test_support::FinalizeObserver::install(id.clone(), |_, phase| {
+            if matches!(phase, test_support::FinalizePhase::Before) {
+                panic!("interrupt after the durable birth checkpoint");
+            }
+        });
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            row.spawn_prepared_launch(None, &storage, prepared)
+        }));
+        drop(observer);
+        assert!(interrupted.is_err());
+        let checkpointed = storage.load().unwrap().remove(0);
+        assert!(checkpointed.native_birth_checkpoint.is_some());
+        assert!(checkpointed.unwritten_pin.is_none());
+
+        row.recover_native_birth_in(&storage).unwrap();
+        let recovered = storage.load().unwrap().remove(0);
+        assert!(recovered.lifecycle_reservation.is_none());
+        assert!(recovered.unwritten_pin.is_none());
+        let retained = recovered.unresolved_launch.unwrap();
+        assert_eq!(retained.plugin, owner);
+        assert!(!retained.capture_current);
+        install_plugin_manifest(owner, &manifest);
+        let (prepared, _) = publish_start(&id, true);
+        assert!(prepared.is_existing);
+        assert!(prepared
+            .command
+            .unwrap()
+            .contains(&format!("--resume {sid}")));
+    }
+
+    /// Switching tools parks an unresolved id with its launch, so switching back resumes it.
+    #[test]
+    #[serial_test::serial]
+    fn an_unresolved_id_resumes_after_a_switch_to_another_tool_and_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_guards, id) = preassigned_row(tmp.path(), "aoe.capture", "claude", false);
+        let (_, first) = publish_start(&id, true);
+        let sid = first.agent_session_id.unwrap();
+
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        for (tool, held) in [("codex", None), ("claude", Some(&sid))] {
+            let row = storage
+                .update(|rows, _| {
+                    rows[0].swap_tool(tool);
+                    Ok(rows[0].clone())
+                })
+                .unwrap();
+            assert_eq!(row.agent_session_id.as_ref(), held);
+            assert!(held.is_some() || row.unresolved_launch.is_none());
+            if let Some(launch) = row.unresolved_launch.as_ref() {
+                assert!(!launch.capture_current);
+                assert_eq!(
+                    crate::plugin::host_api::tests::set_capture_as(
+                        &crate::plugin::host_api::tests::state(tmp.path()),
+                        "aoe.capture",
+                        &id,
+                        "late-conversation",
+                        Some(&launch.launch_id),
+                    )
+                    .unwrap(),
+                    serde_json::json!({ "applied": false, "reason": "stale" })
+                );
+            }
+        }
+        let (prepared, mut row) = publish_start(&id, true);
+        assert!(prepared.command.unwrap().contains(&sid));
+        assert_eq!(row.agent_session_id, Some(sid));
+
+        // Another row took the parked id over: its launch must not describe the next one.
+        row.acp_session_id = Some("acp".into());
+        row.swap_tool("codex");
+        let parked = row.prior_tool_session_ids.get_mut("claude").unwrap();
+        parked.agent_session_id = None;
+        row.swap_tool("claude");
+        assert!(row.unresolved_launch.is_none());
+    }
+
+    /// An absence report starts the id fresh only while launches stay unresolved: a resolved one
+    /// has a store the report says nothing about.
+    #[test]
+    #[serial_test::serial]
+    fn an_unresolved_absent_id_starts_fresh_only_on_another_unresolved_launch() {
+        use crate::plugin::host_api::tests::{report_as, state};
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin = "acme.capture";
+        let (_guards, id) = preassigned_row(tmp.path(), plugin, "capture-helper", false);
+        let (_, mut row) = publish_start(&id, true);
+        let sid = row.agent_session_id.clone().unwrap();
+
+        for (unresolved, flag) in [(true, "--session-id"), (false, "--resume")] {
+            let launch = row.unresolved_launch.unwrap().launch_id;
+            assert_eq!(
+                report_as(&state(tmp.path()), plugin, &id, &sid, &launch, false).unwrap(),
+                serde_json::json!({ "applied": true })
+            );
+            let (prepared, next) = publish_start(&id, unresolved);
+            let command = prepared.command.unwrap();
+            assert!(command.contains(&format!("{flag} {sid}")), "{command}");
+            assert_eq!(next.unresolved_launch.is_some(), unresolved);
+            let excluded = &next.retroactive_capture_excludes;
+            assert!(excluded.is_empty(), "the held id is excluded: {excluded:?}");
+            assert_eq!(next.active_execution.is_some(), !unresolved);
+            assert_eq!(
+                next.minted_launch.as_ref().unwrap().launch_id == launch,
+                !unresolved
+            );
+            row = next;
+        }
+    }
+
+    /// Reinstall `plugin` with `from` replaced by `to` in its manifest.
+    fn rewrite_manifest(plugin: &str, (from, to): (&str, &str)) {
+        let path = crate::plugin::plugins_dir()
+            .unwrap()
+            .join(plugin)
+            .join("aoe-plugin.toml");
+        let manifest = std::fs::read_to_string(path).unwrap();
+        assert!(manifest.contains(from), "{manifest}");
+        crate::plugin::host_api::tests::install_plugin_manifest(
+            plugin,
+            &manifest.replace(from, to),
+        );
+    }
+
+    /// Uninstall `from`, and install the same manifest as `to` if named.
+    fn replace_plugin(from: &str, to: Option<&str>) {
+        let path = crate::plugin::plugins_dir().unwrap().join(from);
+        let manifest = std::fs::read_to_string(path.join("aoe-plugin.toml")).unwrap();
+        crate::session::config::update_config(|config| {
+            config.plugins.remove(from);
+        })
+        .unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+        match to {
+            Some(to) => crate::plugin::host_api::tests::install_plugin_manifest(
+                to,
+                &manifest.replace(from, to),
+            ),
+            None => drop(crate::plugin::reload_registry()),
+        }
+    }
+
+    /// Make the fake Apple Container runtime at `root` run the agent on the host.
+    fn run_container_agent_on_host(root: &std::path::Path) {
+        let shim = root.join("bin/container");
+        let script = std::fs::read_to_string(&shim)
+            .unwrap()
+            .replace("[{", "[{\"status\":\"running\",")
+            .replace(
+                "\"mounts\":[]",
+                "\"mounts\":[],\"labels\":{\"com.agent-of-empires.sandbox-store-generation\":\"2\"}",
+            )
+            .replace(
+                "case \"$last\" in\n",
+                "case \"$last\" in\n  *--resume*|*--session-id*) exec sh -c \"$(echo \"$last\" | sed s,/workspace/project,/,)\" ;;\n",
+            );
+        std::fs::write(&shim, script).unwrap();
+    }
+
+    /// The fixture succeeds if AoE mistakenly starts the same ID fresh instead of returning
+    /// the failed resume; argv and the durable generation must both show that it never did.
+    fn assert_failed_preassigned_resume(
+        root: &std::path::Path,
+        plugin: &str,
+        tool: &str,
+        sandboxed: bool,
+        restart: bool,
+        edit: impl FnOnce(&mut Instance),
+    ) -> Instance {
+        let (_guards, id) = preassigned_row(root, plugin, tool, sandboxed);
+        crate::session::config::update_config(|config| {
+            config.systemd.enabled = false;
+            config.session.auto_resume_on_restart = true;
+        })
+        .unwrap();
+        let log = root.join("launches");
+        let _agent = crate::session::test_support::install_login_shell_path_command(
+            root,
+            tool,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *--resume*|*--session-id*) echo \"$*\" >> '{}' ;; esac\ncase \"$*\" in *--session-id*) exec /bin/sleep 60 ;; esac\nexit 1\n",
+                log.display()
+            ),
+        );
+        if sandboxed {
+            run_container_agent_on_host(root);
+        }
+        let (_, mut row) = publish_start(&id, sandboxed);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let prior = storage
+            .update(|rows, _| {
+                edit(&mut rows[0]);
+                Ok(rows[0].clone())
+            })
+            .unwrap();
+        let sid = prior.agent_session_id.as_deref().unwrap();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
+            row.tmux_session().unwrap().name(),
+        );
+        let outcome = if restart {
+            row.restart_with_resume_policy(None, true, ResumeAttemptPolicy::Allow)
+        } else {
+            row.start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow)
+        };
+        assert_eq!(
+            outcome.unwrap(),
+            StartOutcome::ResumeFailed { sid: sid.into() }
+        );
+        let failed = storage.load().unwrap().remove(0);
+        assert_eq!(failed.status, Status::Error);
+        assert_eq!(failed.agent_session_id.as_deref(), Some(sid));
+        assert_eq!(failed.resume_probe_failed_sid.as_deref(), Some(sid));
+        assert_eq!(failed.minted_launch, prior.minted_launch);
+        assert_eq!(failed.resume_binding, prior.resume_binding);
+        assert_eq!(failed.unresolved_launch.is_some(), sandboxed);
+        assert!(failed.lifecycle_reservation.is_none());
+
+        for policy in [
+            ResumeAttemptPolicy::Automatic,
+            ResumeAttemptPolicy::Allow,
+            ResumeAttemptPolicy::HonorAutoResumeSetting,
+            ResumeAttemptPolicy::ExplicitTerminalStart,
+        ] {
+            let result = if policy == ResumeAttemptPolicy::HonorAutoResumeSetting {
+                row.restart_with_resume_policy(None, true, policy)
+            } else {
+                row.start_with_resume_fallback(None, true, policy)
+            };
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+                ManagedResumeCause::PreviousProbeFailed,
+            );
+        }
+        let stored = storage.load().unwrap().remove(0);
+        assert_eq!(stored.conversation_state(), failed.conversation_state());
+        assert_eq!(stored.lifecycle_generation, failed.lifecycle_generation);
+        assert_eq!(stored.resume_failure(), failed.resume_failure());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().trim(),
+            format!("--resume {sid}")
+        );
+        assert!(!row.tmux_session().unwrap().exists_live());
+        stored
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn failed_preassigned_resume_never_spawns_again() {
+        crate::tmux::test_helpers::require_tmux!();
+        for (sandboxed, restart, confirmed) in [
+            (false, true, false),
+            (false, false, false),
+            (true, true, false),
+            (false, true, true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            assert_failed_preassigned_resume(
+                tmp.path(),
+                "acme.capture",
+                "capture-helper",
+                sandboxed,
+                restart,
+                |row| row.minted_launch.as_mut().unwrap().confirmed = confirmed,
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn failed_preassigned_fork_resume_does_not_refork_the_parent() {
+        crate::tmux::test_helpers::require_tmux!();
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = "11111111-2222-3333-4444-555555555555";
+        let failed = assert_failed_preassigned_resume(
+            tmp.path(),
+            "aoe.capture",
+            "claude",
+            false,
+            true,
+            |row| {
+                let mut binding = row.agent_session_binding.clone().unwrap();
+                binding.session_id = parent.into();
+                binding.provenance = ConversationProvenance::Observed;
+                row.resume_binding = Some(binding);
+            },
+        );
+        assert_eq!(failed.resume_intent, ResumeIntent::Default);
+        assert_eq!(failed.resume_binding.unwrap().session_id, parent);
+    }
+
+    /// A declaration may preassign without a worker that reports: its unresolved launch is still
+    /// on record, so the next one resumes.
+    #[test]
+    #[serial_test::serial]
+    fn a_workerless_unresolved_id_is_recorded_and_resumes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_guards, id) = preassigned_row(tmp.path(), "aoe.capture", "claude", true);
+        rewrite_manifest(
+            "aoe.capture",
+            (
+                "[agent_integrations.session_id]\nmethod = \"claude.session_id\"\n",
+                "",
+            ),
+        );
+        let (_, first) = publish_start(&id, true);
+        assert_eq!(first.unresolved_launch.unwrap().plugin, "aoe.capture");
+        assert!(publish_start(&id, true).0.is_existing);
     }
 
     /// A `claude` conversation recorded in `store` by the fallback, then a sidecar takeover.
@@ -2542,7 +3554,6 @@ preassign = true
             "{command}"
         );
         inst.apply_prepared_launch_state(&mut prepared, None);
-        assert!(inst.unwritten_pin.is_some());
         assert_eq!(inst.minted_launch.unwrap().launch_id, "launch-1");
     }
 

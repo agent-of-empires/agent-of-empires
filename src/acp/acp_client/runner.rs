@@ -843,6 +843,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         assert_eq!(
             proxy_launch_config_json(&config, "sess-1", root)["container_id"],

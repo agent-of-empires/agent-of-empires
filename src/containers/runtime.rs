@@ -21,6 +21,7 @@ pub enum RuntimeKind {
     Podman,
 }
 
+#[derive(Clone)]
 pub struct ContainerRuntime {
     pub(crate) base: RuntimeBase,
     pub kind: RuntimeKind,
@@ -84,6 +85,34 @@ impl ContainerRuntime {
     /// False when `read_only` volumes are mounted read-write instead.
     pub fn supports_read_only_volumes(&self) -> bool {
         self.base.supports_read_only_volumes
+    }
+
+    /// See `dropped_directory_mounts`.
+    pub fn file_mount_drops_directory(&self) -> bool {
+        self.base.file_mount_drops_directory
+    }
+
+    /// The runtime as a stored row recorded it.
+    pub(super) fn recorded(snapshot: &super::RuntimeExecutionSnapshot) -> Self {
+        let mut runtime = snapshot.runtime();
+        runtime.base.recorded = Some(std::sync::Arc::new(snapshot.clone()));
+        runtime
+    }
+
+    pub fn is_recorded(&self) -> bool {
+        self.recorded_route().is_some()
+    }
+
+    pub(crate) fn recorded_route(&self) -> Option<&super::RuntimeExecutionSnapshot> {
+        self.base.recorded.as_deref()
+    }
+
+    /// Whether the runtime's program is there, without running it.
+    pub fn is_installed(&self) -> bool {
+        match &self.base.recorded {
+            Some(recorded) => recorded.program.is_file(),
+            None => which::which(self.base.binary).is_ok(),
+        }
     }
 
     pub fn is_available(&self) -> bool {
@@ -171,7 +200,7 @@ impl ContainerRuntime {
         mut now: impl FnMut() -> Instant + Send + 'static,
     ) -> image_pull::Waiter {
         let runtime = ContainerRuntime {
-            base: self.base,
+            base: self.base.clone(),
             kind: self.kind,
         };
         let pulled = image.to_string();
@@ -524,7 +553,15 @@ impl ContainerRuntime {
 
     /// Read actual runtime configuration, not desired create arguments.
     pub(crate) fn inspect_container(&self, name_or_id: &str) -> Result<Option<InspectedContainer>> {
-        let mut command = self.base.command();
+        self.inspect_container_with_command(name_or_id, || self.base.command())
+    }
+
+    pub(super) fn inspect_container_with_command(
+        &self,
+        name_or_id: &str,
+        new_command: impl Fn() -> std::process::Command,
+    ) -> Result<Option<InspectedContainer>> {
+        let mut command = new_command();
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
                 command.args(["container", "inspect", name_or_id]);
@@ -547,7 +584,7 @@ impl ContainerRuntime {
         };
         if matches!(self.kind, RuntimeKind::Docker | RuntimeKind::Podman) {
             Self::resolve_docker_volume_mounts(&mut inspected, |name| {
-                let mut command = self.base.command();
+                let mut command = new_command();
                 command.args(["volume", "inspect", name]);
                 let output = self.base.probe_output(&mut command)?;
                 if !output.status.success() {
@@ -1111,7 +1148,7 @@ struct RuntimeImages<'a> {
 
 impl super::sandbox_image::ImageSource for RuntimeImages<'_> {
     fn exists_locally(&self, image: &str) -> bool {
-        let base = self.runtime.base;
+        let base = &self.runtime.base;
         let exists = base.image_exists_locally(image);
         if exists {
             tracing::info!(target: "containers.runtime", "Using local {} image '{}'", base.name, image);

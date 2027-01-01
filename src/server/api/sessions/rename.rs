@@ -379,27 +379,62 @@ fn release_recovered_sandbox(row: &Instance, discard: bool) -> anyhow::Result<bo
             _ => return Err(RecoveredSandboxUnverified.into()),
         }
     };
-    match (&row.sandbox_pin, recorded) {
+    let pinned = match (&row.sandbox_pin, recorded) {
         (Some(pin), Some(id)) if pin.container_id == id => {
             if ambient_present {
-                let same_endpoint =
+                let same_route =
                     crate::containers::RuntimeExecutionSnapshot::capture(container.runtime())
                         .is_ok_and(|ambient| {
-                            ambient.kind == pin.runtime.kind
-                                && ambient.endpoint == pin.runtime.endpoint
+                            // Apple's endpoint is a constant, so only the whole route tells
+                            // two CLIs apart.
+                            if pin.runtime.kind
+                                == crate::session::ContainerRuntimeName::AppleContainer
+                            {
+                                ambient == pin.runtime
+                            } else {
+                                ambient.kind == pin.runtime.kind
+                                    && ambient.endpoint == pin.runtime.endpoint
+                            }
                         });
-                anyhow::ensure!(same_endpoint, RecoveredSandboxUnverified);
+                anyhow::ensure!(same_route, RecoveredSandboxUnverified);
             }
-            pin.runtime
-                .release_stopped_slot(&container.name, id, discard)
-                .map_err(|error| {
-                    tracing::warn!(target: "containers.runtime", session = %row.id, %error, "could not release recovered worktree sandbox");
-                    RenameRefusal::ContainerHoldsWorktree.into()
-                })
+            Some(pin.clone())
         }
-        (None, None) => Ok(false),
-        _ => Err(RecoveredSandboxUnverified.into()),
+        (None, None) => None,
+        _ => return Err(RecoveredSandboxUnverified.into()),
+    };
+    // A launch record names an Apple container the pin does not.
+    let mut targets = row.recorded_apple_containers();
+    if let Some(pin) = pinned {
+        targets.retain(|target| target != &pin);
+        targets.insert(0, pin);
     }
+    let release = |target: &crate::session::SandboxPin, discard| {
+        target
+            .runtime
+            .release_stopped_slot(&container.name, &target.container_id, discard)
+            .map_err(|error| {
+                tracing::warn!(target: "containers.runtime", session = %row.id, %error, "could not release recovered worktree sandbox");
+                anyhow::Error::from(RenameRefusal::ContainerHoldsWorktree)
+            })
+    };
+    for target in &targets {
+        crate::session::unmounted_store::ensure_pinned_removable(
+            target,
+            &container.name,
+            &row.id,
+            &row.project_path,
+        )
+        .map_err(RenameRefusal::from)?;
+        release(target, false)?;
+    }
+    let mut removed = false;
+    if discard {
+        for target in &targets {
+            removed |= release(target, true)?;
+        }
+    }
+    Ok(removed)
 }
 
 fn observe_recovered_worktree(
@@ -914,6 +949,13 @@ async fn edit_session(
                 check_explicit_branch_claims(native.storage(), &before, current_path, edit)?;
             }
         }
+        // Before the worker stops: the edit removes the container. `release_recovered_sandbox`
+        // asks the runtimes a recovered session has on record.
+        if recovered.is_none() && moves_workspace && before.is_sandboxed() {
+            before
+                .ensure_sandbox_removable()
+                .map_err(RenameRefusal::from)?;
+        }
         if recovered.is_some() && moves_workspace && (before.is_structured() || cli_rename) {
             release_recovered_sandbox(&before, false)?;
         }
@@ -1087,14 +1129,13 @@ async fn edit_session(
                 worktree_edit::edit_worktree_workdir_in(request, Some(&found.git))
             } else {
                 ensure_container_released(
-                    &before.id,
-                    before.is_sandboxed(),
+                    before,
                     WorktreeChange {
                         moves_dir: moves_directory,
                         renames_branch: false,
                     },
                 )?;
-                apply_worktree_edit(request, &before.id, before.is_sandboxed())
+                apply_worktree_edit(request, before)
             };
             match result {
                 Ok(result) => {
@@ -1359,6 +1400,7 @@ fn session_edit_error(
             RenameRefusal::Running | RenameRefusal::ContainerHoldsWorktree => {
                 ApiErrorCode::SessionRunning
             }
+            RenameRefusal::OnlyCopy(_) => ApiErrorCode::WorktreeEditConflict,
             RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
         };
         return if typed_worktree_errors {
@@ -1708,4 +1750,108 @@ async fn resolve_project_input(profile: &str, raw: &str) -> Result<std::path::Pa
     })
     .await
     .map_err(|e| format!("project lookup panicked: {e}"))?
+}
+
+#[cfg(all(test, unix))]
+mod recovered_sandbox_tests {
+    use super::*;
+    use crate::containers::{ContainerRuntime, DockerContainer, RuntimeExecutionSnapshot};
+    use crate::session::{test_support, ContainerRuntimeName, SandboxPin};
+    use std::path::Path;
+
+    fn create_guest(
+        root: &Path,
+        row: &Instance,
+        store_mounted: bool,
+    ) -> anyhow::Result<test_support::FakeAppleContainer> {
+        let cli = test_support::FakeAppleContainer::new(root);
+        cli.create_old(&row.id, false, store_mounted, &[]);
+        let inspect = root.join("inspect");
+        let mut data: serde_json::Value = serde_json::from_slice(&std::fs::read(&inspect)?)?;
+        data[0]["id"] = serde_json::json!(DockerContainer::generate_name(&row.id));
+        std::fs::write(inspect, data.to_string())?;
+        Ok(cli)
+    }
+
+    /// A stopped Apple sandbox, with one same-named guest on a saved route under `saved` and
+    /// one on the ambient route under `root`.
+    fn two_routes(
+        root: &Path,
+        saved_store_mounted: bool,
+    ) -> anyhow::Result<(
+        Instance,
+        RuntimeExecutionSnapshot,
+        test_support::FakeAppleContainer,
+    )> {
+        let mut row = Instance::new("same-name", "/tmp/aoe-moved-worktree");
+        let name = DockerContainer::generate_name(&row.id);
+        row.status = Status::Stopped;
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            container_id: Some(name.clone()),
+            container_name: name,
+            container_runtime: Some(ContainerRuntimeName::AppleContainer),
+            ..test_support::sandbox_fixture()
+        });
+        let saved_route = {
+            let _cli = create_guest(&root.join("saved"), &row, saved_store_mounted)?;
+            RuntimeExecutionSnapshot::capture(&ContainerRuntime::apple_container())?
+        };
+        let ambient = create_guest(root, &row, true)?;
+        Ok((row, saved_route, ambient))
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_pin_on_another_apple_route_is_not_the_ambient_guest() -> anyhow::Result<()> {
+        let home = test_support::isolate_app_dir();
+        let (mut row, saved_route, ambient) = two_routes(home.path(), true)?;
+        row.sandbox_pin = Some(SandboxPin {
+            runtime: saved_route,
+            container_id: DockerContainer::generate_name(&row.id),
+        });
+
+        let error = release_recovered_sandbox(&row, true).unwrap_err();
+
+        assert!(error.is::<RecoveredSandboxUnverified>(), "{error:#}");
+        assert!(ambient.calls("delete").is_empty());
+        assert!(home.path().join("saved/inspect").exists());
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn each_same_named_apple_route_is_checked_before_removal() -> anyhow::Result<()> {
+        let home = test_support::isolate_app_dir();
+        // The saved guest holds the only copy; the pinned ambient one does not.
+        let (mut row, saved_route, ambient) = two_routes(home.path(), false)?;
+        let name = DockerContainer::generate_name(&row.id);
+        row.sandbox_pin = Some(SandboxPin {
+            runtime: RuntimeExecutionSnapshot::capture(&ContainerRuntime::apple_container())?,
+            container_id: name.clone(),
+        });
+        let mut data = serde_json::to_value(&row)?;
+        data["sandbox_launch"] = serde_json::json!({"launch_id": "saved-guest", "container": {
+            "runtime": saved_route, "name": name, "id": name, "mounts": [], "shadow_mounts": []
+        }});
+        row = serde_json::from_value(data)?;
+
+        let error = release_recovered_sandbox(&row, true).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("conversation is saved only inside"),
+            "{error:#}"
+        );
+        assert!(ambient.calls("delete").is_empty());
+        let saved = home.path().join("saved");
+        assert!(saved.join("inspect").exists());
+
+        // Once the saved guest's store is mounted, both checked guests are removed.
+        drop(create_guest(&saved, &row, true)?);
+        assert!(release_recovered_sandbox(&row, true)?);
+        assert!(!saved.join("inspect").exists());
+        assert!(!home.path().join("inspect").exists());
+        Ok(())
+    }
 }

@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 
+use crate::containers::container_interface::{dropped_directory_mounts, ContainerLink};
 use crate::containers::{ContainerConfig, EnvEntry, NamedVolumeMount, RunPolicy, VolumeMount};
 use crate::git::GitWorktree;
 use crate::session::config::{SharedCredentialMode, VolumeIgnoresStrategy};
@@ -2597,8 +2598,8 @@ fn apply_folder_trust_config(
             // Bind-mounted into the container, which can plant a link here.
             crate::hooks::SymlinkPolicy::Never,
         ),
-        // The same host file is bind-mounted at both `$CLAUDE_CONFIG_DIR/.claude.json`
-        // (via the config dir) and `~/.claude.json` (via `home_seed_files`), so one
+        // The same host file serves both `$CLAUDE_CONFIG_DIR/.claude.json` (via the
+        // config dir) and `~/.claude.json` (via `home_seed_files`), so one
         // write covers whichever path this Claude Code build reads.
         ("claude", ".claude") => crate::hooks::trust_claude_project(
             &sandbox_dir.join(".claude.json"),
@@ -3567,6 +3568,9 @@ pub(crate) fn build_container_config(
     })?;
 
     let project_path = Path::new(project_path_str);
+    // The runtime the launch creates the container on; the setting may have changed since.
+    let runtime =
+        crate::containers::ContainerRuntime::from(launch_config.global.sandbox.container_runtime);
     let profile_config = &launch_config.profile;
     let profile_session_config = &profile_config.session;
     let plugin_agent = declared_sandbox_agent(
@@ -3623,7 +3627,7 @@ pub(crate) fn build_container_config(
         None => vec![project_path.to_path_buf()],
     };
     // A runtime that mounts read-only volumes read-write would get no-op overlays.
-    if crate::containers::get_container_runtime().supports_read_only_volumes() {
+    if runtime.supports_read_only_volumes() {
         volumes.extend(git_exec_surface_overlays(&volumes, &git_candidates)?);
     }
 
@@ -3748,6 +3752,8 @@ pub(crate) fn build_container_config(
     let mut active_sandbox_config: Option<(&AgentConfigMount, PathBuf)> = None;
     let auto_propagate = launch_config.global.skills.auto_propagate;
     let mut shared_credential_mounts = Vec::new();
+    let file_mount_drops_directory = runtime.file_mount_drops_directory();
+    let mut home_links = Vec::new();
     let mut identity_publisher_installed = false;
     let mut identity_publisher_path: Option<(PathBuf, String)> = None;
     let mut identity_output_path: Option<(PathBuf, String)> = None;
@@ -3821,7 +3827,7 @@ pub(crate) fn build_container_config(
         }
         volumes.push(VolumeMount {
             host_path: sandbox_dir.to_string_lossy().to_string(),
-            container_path,
+            container_path: container_path.clone(),
             read_only: false,
         });
 
@@ -3831,10 +3837,18 @@ pub(crate) fn build_container_config(
                 if !home_seed_mountable(&store, filename)? {
                     continue;
                 }
+                let home_path = format!("{CONTAINER_HOME}/{filename}");
+                if file_mount_drops_directory {
+                    home_links.push(ContainerLink {
+                        path: home_path,
+                        target: format!("{container_path}/{filename}"),
+                    });
+                    continue;
+                }
                 let file_path = sandbox_dir.join(filename);
                 volumes.push(VolumeMount {
                     host_path: file_path.to_string_lossy().to_string(),
-                    container_path: format!("{}/{}", CONTAINER_HOME, filename),
+                    container_path: home_path,
                     read_only: false,
                 });
             }
@@ -4236,6 +4250,13 @@ pub(crate) fn build_container_config(
         }
     }
     deduped.reverse();
+    if file_mount_drops_directory {
+        for (directory, file) in dropped_directory_mounts(&deduped) {
+            tracing::warn!(target: "session.profile", host = %directory.host_path,
+                mount = %directory.container_path, file = %file.host_path,
+                "Apple Container will not mount this folder, because a file directly in it is mounted too");
+        }
+    }
 
     if plugin_sidecar_publisher {
         let candidate = ContainerConfig {
@@ -4271,6 +4292,7 @@ pub(crate) fn build_container_config(
     Ok(ContainerConfig {
         working_dir: workspace_path,
         volumes: deduped,
+        home_links,
         anonymous_volumes,
         named_ignore_volumes,
         named_ignore_volumes_authoritative,
@@ -4989,6 +5011,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         }
     }
 
@@ -5745,6 +5768,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
         let instance_id = "separate-login-a";
         let store = host.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id);
@@ -5813,6 +5837,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
         let shared = host.join(SANDBOX_PRIVATE_SUBDIR).join(".credentials.json");
         // A store the v027 move left a copy in, and a fresh one with none: both
@@ -6065,6 +6090,7 @@ extra_run_args = ["--privileged"]
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
 
         let project_path_str = project_dir.path().to_str().unwrap();
@@ -6125,6 +6151,7 @@ extra_run_args = ["--privileged"]
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             };
 
             let config = build_container_config(
@@ -6184,6 +6211,7 @@ port_mappings = ["3000:3000", "0.0.0.0:22:22"]
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
 
         let config = build_container_config(
@@ -6264,6 +6292,7 @@ volume_ignores = ["**/bin", "**/obj", "target"]
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
 
         let project_path_str = project_dir.path().to_str().unwrap();
@@ -6357,6 +6386,7 @@ volume_ignores_strategy = "named"
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             };
             build_container_config(
                 project.to_str().unwrap(),
@@ -6426,6 +6456,7 @@ volume_ignores_strategy = "named"
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
         let instance_id = "codex-sandbox-hooks-test";
         let config = build_container_config(
@@ -6674,6 +6705,7 @@ volume_ignores_strategy = "named"
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             };
             let instance_id = format!("claude-trust-test-{is_yolo}");
             let config = build_container_config(
@@ -6756,6 +6788,7 @@ claude-personal = "~/.claude-personal"
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
         let instance_id = "declared-config-dir-test";
         let config = build_container_config(
@@ -6861,6 +6894,7 @@ sandbox = "SANDBOX"
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
         let launch = |instance: &str, yolo: bool| {
             build_container_config(
@@ -7473,6 +7507,7 @@ sandbox = "SANDBOX"
     #[test]
     #[serial_test::serial]
     fn every_sandboxable_agent_mounts_its_own_content_root() {
+        use crate::session::ContainerRuntimeName;
         let (_hg, _, _tmp_base) = BaseGuard::ready();
         let home = TempDir::new().unwrap();
         let _home_guard = crate::session::test_support::isolate_home(home.path());
@@ -7490,44 +7525,74 @@ sandbox = "SANDBOX"
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
-        for agent in crate::agents::native_agents().filter(|agent| !agent.host_only) {
-            let mounts: Vec<_> = agent_config_mounts()
-                .iter()
-                .filter(|mount| mount.tool_name == agent.name)
-                .collect();
-            assert!(
-                !mounts.is_empty(),
-                "{} has no private content mount",
-                agent.name
-            );
-            let id = format!("{}-content-mount-test", agent.name);
-            let config = build_container_config(
-                project.path().to_str().unwrap(),
-                &sandbox_info,
-                ContainerAgentSelection::new(agent.name, None),
-                SandboxYolo::default(),
-                &id,
-                None,
-                "",
-            )
+        for runtime in [
+            ContainerRuntimeName::Docker,
+            ContainerRuntimeName::AppleContainer,
+        ] {
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = runtime;
+            })
             .unwrap();
-            for mount in mounts {
-                let source = sandbox_dir_for(mount, home.path(), Some(&id)).unwrap();
-                let target = if agent.name == "codex" {
-                    Path::new("/root/.codex").join(&id)
-                } else {
-                    Path::new("/root").join(&mount.container_suffix)
-                };
+            for agent in crate::agents::native_agents().filter(|agent| !agent.host_only) {
+                let mounts: Vec<_> = agent_config_mounts()
+                    .iter()
+                    .filter(|mount| mount.tool_name == agent.name)
+                    .collect();
                 assert!(
-                    config.volumes.iter().any(|volume| {
-                        Path::new(&volume.host_path) == source
-                            && Path::new(&volume.container_path) == target
-                    }),
-                    "{} omitted private mount {}",
-                    agent.name,
-                    mount.container_suffix
+                    !mounts.is_empty(),
+                    "{} has no private content mount",
+                    agent.name
                 );
+                let id = format!("{}-content-mount-test-{runtime:?}", agent.name);
+                let config = build_container_config(
+                    project.path().to_str().unwrap(),
+                    &sandbox_info,
+                    ContainerAgentSelection::new(agent.name, None),
+                    SandboxYolo::default(),
+                    &id,
+                    None,
+                    "",
+                )
+                .unwrap();
+                let seeds: Vec<_> = mounts
+                    .iter()
+                    .flat_map(|mount| &mount.home_seed_files)
+                    .map(|(name, _)| format!("/root/{name}"))
+                    .collect();
+                if runtime == ContainerRuntimeName::AppleContainer {
+                    let dropped = dropped_directory_mounts(&config.volumes);
+                    assert!(dropped.is_empty(), "{}: {dropped:?}", agent.name);
+                    let linked: Vec<_> = config.home_links.iter().map(|l| &l.path).collect();
+                    assert_eq!(linked, seeds.iter().collect::<Vec<_>>(), "{}", agent.name);
+                } else {
+                    assert!(config.home_links.is_empty());
+                    for seed in &seeds {
+                        assert!(
+                            config.volumes.iter().any(|v| &v.container_path == seed),
+                            "{} omitted {seed}",
+                            agent.name
+                        );
+                    }
+                }
+                for mount in mounts {
+                    let source = sandbox_dir_for(mount, home.path(), Some(&id)).unwrap();
+                    let target = if agent.name == "codex" {
+                        Path::new("/root/.codex").join(&id)
+                    } else {
+                        Path::new("/root").join(&mount.container_suffix)
+                    };
+                    assert!(
+                        config.volumes.iter().any(|volume| {
+                            Path::new(&volume.host_path) == source
+                                && Path::new(&volume.container_path) == target
+                        }),
+                        "{} omitted private mount {}",
+                        agent.name,
+                        mount.container_suffix
+                    );
+                }
             }
         }
     }
@@ -7553,6 +7618,7 @@ sandbox = "SANDBOX"
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
 
         let result = build_container_config(
@@ -7653,6 +7719,7 @@ sandbox = "pane_scoped"
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
         let instance_id = "plugin-hook-mount";
         let config = build_container_config(
@@ -7859,6 +7926,7 @@ sandbox = "pane_scoped"
                     before_start_hook_env: Vec::new(),
                     container_workdir: None,
                     workspace_root_identity: None,
+                    container_runtime: None,
                 },
                 ContainerAgentSelection::new("claude", Some("claude-next")),
                 SandboxYolo::default(),
@@ -8119,6 +8187,7 @@ sandbox = "pane_scoped"
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
         let instance_id = "codex-sandbox-refresh-hooks-test";
         build_container_config(
@@ -8386,6 +8455,7 @@ volume_ignores = ["target", "node_modules"]
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
 
         let project_path_str = worktree_path.to_str().unwrap();
@@ -8460,6 +8530,7 @@ volume_ignores = ["target", "node_modules"]
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         };
 
         for (name, expect_err) in [("wt:x", true), ("wt", false)] {

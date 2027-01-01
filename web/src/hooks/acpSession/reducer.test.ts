@@ -925,6 +925,34 @@ describe("integration lost", () => {
     expect(state.sessionNotices.map((n) => n.title)).toEqual(["Fake features unavailable", "c", "d"]);
     const next = run(state, frame(6, { UserPromptSent: { text: "hi", prompt_id: "p" } }));
     expect(next.sessionNotices.map((n) => n.title)).toEqual(["Fake features unavailable"]);
+    expect(run(next, notice(7, "", "proxy-degraded")).sessionNotices).toEqual([]);
+  });
+
+  it("a withdrawn notice leaves the history, and a later one lands at its own place", () => {
+    const row = (id: string, text = id): ActivityRow => ({ id, kind: "notice", at: `at-${text}`, text });
+    const held = run(empty(), {
+      kind: "transcript_snapshot",
+      rows: [row("p1"), row("notice-sandbox-store", "old"), row("p2")],
+    });
+    const rows = [row("p3"), row("notice-sandbox-store", "new")];
+    const texts = (state: AcpState) => state.activity.map((r) => r.text);
+    const withdrawal = { SessionNotice: { severity: "", title: "", description: null, key: "sandbox-store" } };
+    // The raw event of a replay, then the snapshot of a reconnect or a lag rebuild.
+    const replayed = run(held, frame(4, withdrawal), { kind: "transcript_snapshot", rows });
+    expect(texts(replayed)).toEqual(["p1", "p2", "p3", "new"]);
+    const withdrawn = ["notice-sandbox-store"];
+    expect(texts(run(held, { kind: "transcript_snapshot", rows, withdrawn }))).toEqual(["p1", "p2", "p3", "new"]);
+    expect(texts(run(held, { kind: "transcript_snapshot", rows: [], withdrawn }))).toEqual(["p1", "p2"]);
+    // A cached cursor catches control state up from frames below a tail that already reflects them.
+    const tail = run(empty(), { kind: "frames", frames: [], rows, oldestSeq: 1 });
+    const { frame: old } = frame(4, withdrawal) as Extract<Action, { kind: "frame" }>;
+    expect(texts(run(tail, { kind: "frames", frames: [old] }))).toEqual(["p3", "new"]);
+    // The withdrawal at 4 outranks rows read at 3.
+    const late = { rows, head: 3 };
+    expect(texts(run(empty(), frame(4, withdrawal), { kind: "transcript_snapshot", ...late }))).toEqual(["p3"]);
+    expect(texts(run(empty(), frame(4, withdrawal), { kind: "frames", frames: [], ...late }))).toEqual(["p3"]);
+    const live = { kind: "transcript_snapshot" as const, rows: [row("notice-sandbox-store", "new"), row("p4")] };
+    expect(texts(run(replayed, { ...live, withdrawn }))).toEqual(["p1", "p2", "p3", "new", "p4"]);
   });
 
   it("only current projection retires the degraded-proxy banner after assignment", () => {

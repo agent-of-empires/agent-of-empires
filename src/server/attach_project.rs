@@ -120,6 +120,9 @@ pub(crate) async fn attach_project(
             plan.check_placement_filesystems()?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
+            if restarts && instance.is_sandboxed() {
+                instance.ensure_sandbox_removable()?;
+            }
             let original_identity = if restarts {
                 Some(
                     crate::session::AnchoredDir::open_traversal(Path::new(&instance.project_path))?

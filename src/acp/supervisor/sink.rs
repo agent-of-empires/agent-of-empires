@@ -1407,7 +1407,7 @@ mod tests {
 
         store.test_set_writes_failing(false);
         assert!(sink.publish_persisted("s-1", 4, &marker));
-        let later = store.handoffs_after("s-1", 1, &["user-seq-1"]).unwrap();
+        let later = store.row_changes_after("s-1", 1, &["user-seq-1"]).unwrap();
         assert!(matches!(
             later.as_slice(),
             [(stored, Some(_))] if stored.seq == 4

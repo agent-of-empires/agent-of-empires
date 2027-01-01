@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::file_watch::FileWatchService;
 use crate::session::capture::validated_session_id;
-use crate::session::instance::{CaptureCommit, ConversationKey, ConversationState};
+use crate::session::instance::{CaptureCommit, ConversationKey, ConversationState, ResumeFailure};
 use crate::session::poller::{SessionIdGuard, SessionIdObservation};
 use crate::session::storage::{CaptureStorage, SessionStore};
 use crate::session::{Instance, ResumeIntent, SidWrite, Status};
@@ -62,7 +62,7 @@ struct Update {
 struct Rollback {
     id: String,
     conversation: ConversationState,
-    disk_failed_sid: Option<String>,
+    disk_failure: ResumeFailure,
     disk_omp_capture_generation: Option<String>,
 }
 
@@ -372,7 +372,7 @@ fn drain_and_persist_session_ids_inner(
         });
     }
 
-    let mut to_apply: Vec<(&Update, Option<String>)> = Vec::with_capacity(updates.len());
+    let mut to_apply: Vec<(&Update, ResumeFailure)> = Vec::with_capacity(updates.len());
     let mut to_rollback: Vec<Rollback> = Vec::with_capacity(updates.len());
 
     let mut capture_generations: Vec<(String, u64)> = Vec::with_capacity(updates.len());
@@ -437,7 +437,7 @@ fn drain_and_persist_session_ids_inner(
         match outcome.outcome {
             // Acknowledged once its transcript path is stored, in the loop below.
             SidWrite::Applied => {
-                to_apply.push((update, outcome.failed_sid));
+                to_apply.push((update, outcome.failure));
             }
             SidWrite::OwnershipConflict => {
                 // The owner holds this sid until it releases it, and the loser
@@ -490,10 +490,10 @@ fn drain_and_persist_session_ids_inner(
         }
     }
 
-    for (update, failed_sid) in &mut to_apply {
+    for (update, failure) in &mut to_apply {
         if let Some(inst) = instances.iter_mut().find(|i| i.id == update.id) {
             inst.apply_conversation_observation(&update.observation);
-            inst.resume_probe_failed_sid = failed_sid.take();
+            inst.set_resume_failure(std::mem::take(failure));
             if update.completes_fork {
                 inst.resume_intent = ResumeIntent::Default;
                 inst.resume_binding = None;
@@ -523,7 +523,7 @@ fn drain_and_persist_session_ids_inner(
                 acknowledge_poller_observation(inst, &update.unwrap().observation);
             }
             inst.adopt_conversation_state(rb.conversation.clone());
-            inst.resume_probe_failed_sid = rb.disk_failed_sid.clone();
+            inst.set_resume_failure(rb.disk_failure.clone());
             inst.omp_capture_generation = rb.disk_omp_capture_generation.clone();
             if let Some(update) = update {
                 if !stale_same_sid && stores.persist_pi_observation(inst, &update.observation)? {
@@ -858,7 +858,7 @@ fn persist_conversation_observation_to_store(
         }
         Ok(CaptureCommit {
             outcome: SidWrite::Applied,
-            failed_sid: instance.resume_probe_failed_sid.clone(),
+            failure: instance.resume_failure(),
         })
     })
 }
@@ -872,14 +872,14 @@ fn reload_skipped_from_disk(storage: &dyn SessionStore, id: &str) -> anyhow::Res
     Ok(Rollback {
         id: id.to_string(),
         conversation: disk_inst.conversation_state(),
-        disk_failed_sid: disk_inst.resume_probe_failed_sid,
+        disk_failure: disk_inst.resume_failure(),
         disk_omp_capture_generation: disk_inst.omp_capture_generation,
     })
 }
 
 fn publish_tmux_env(
     instances: &[Instance],
-    to_apply: &[(&Update, Option<String>)],
+    to_apply: &[(&Update, ResumeFailure)],
     to_rollback: &[Rollback],
     filtered_ids: &HashSet<String>,
 ) {

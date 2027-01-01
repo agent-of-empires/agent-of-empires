@@ -382,7 +382,7 @@ fn set_resume_target_in(
             }
             inst.resume_binding = binding.clone();
             inst.resume_intent = new_intent.clone();
-            inst.resume_probe_failed_sid = None;
+            inst.set_resume_failure(Default::default());
             if let Some((intent_id, stage)) = pending_recovery {
                 let context = match &new_intent {
                     crate::session::ResumeIntent::Use(_) => {
@@ -636,6 +636,10 @@ mod session_mutation_tests {
         );
         inst.agent_session_id = Some(SID_A.to_string());
         inst.resume_probe_failed_sid = Some(SID_A.to_string());
+        inst.unwritten_retry = Some(crate::session::UnwrittenRetry {
+            session_id: SID_A.to_string(),
+            generation: 0,
+        });
         let (storage, id) = seed("set-sid-clear-marker", inst);
 
         set_session_id(
@@ -651,7 +655,7 @@ mod session_mutation_tests {
 
         let row = stored(&storage, &id);
         assert_eq!(row.resume_intent, ResumeIntent::Use(SID_B.to_string()));
-        assert_eq!(row.resume_probe_failed_sid, None);
+        assert_eq!(row.resume_failure(), Default::default());
     }
 
     #[tokio::test]

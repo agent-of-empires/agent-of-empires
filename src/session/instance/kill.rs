@@ -608,7 +608,7 @@ impl Instance {
 
         self.kill_locked()?;
         self.release_scope()?;
-        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed())?;
+        crate::session::worktree_edit::stop_sandbox_container(self)?;
         anyhow::ensure!(
             !publication_failed,
             "could not persist final conversation publication; hook evidence retained"
@@ -795,6 +795,103 @@ mod tests {
         assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
         assert_eq!(releases.get(), 0);
     }
+    /// Stop reaches the container a paired terminal built and the older one the agent still runs
+    /// in. One that does not answer never keeps the others running, and fails the stop only when
+    /// the session is known to use it.
+    #[test]
+    #[serial_test::serial]
+    fn a_stop_halts_every_container_of_the_session() {
+        use crate::session::{test_support, ContainerRuntimeName as Name};
+        for (old, record, down, stopped, ok) in [
+            (
+                Name::Docker,
+                "execution",
+                "",
+                vec!["docker", "podman"],
+                true,
+            ),
+            (Name::Docker, "launch", "", vec!["docker", "podman"], true),
+            (
+                Name::AppleContainer,
+                "launch",
+                "",
+                vec!["container", "podman"],
+                true,
+            ),
+            (
+                Name::AppleContainer,
+                "launch",
+                "container",
+                vec!["podman"],
+                false,
+            ),
+            (Name::Docker, "launch", "podman", vec!["docker"], false),
+            (Name::Docker, "setting", "docker", vec!["podman"], true),
+        ] {
+            let case = format!("{old:?} from {record}, down: {down}");
+            let root = tempfile::tempdir().unwrap();
+            let _home = test_support::isolate_app_dir_at(root.path());
+            let script = "#!/bin/sh\nname=${0##*/}\n\
+                 [ \"$name\" = \"$(cat \"${0%/*}/down\")\" ] && { echo 'cannot connect' >&2; exit 1; }\n\
+                 case \"$1 $name\" in stop*) echo \"$name\" >> \"${0%/*}/stopped\" ;;\n\
+                 *' container') echo '[{\"id\":\"c\",\"status\":\"running\",\"configuration\":{}}]' ;;\n\
+                 *) echo true ;; esac\n";
+            let _path = ["docker", "podman", "container"].map(|name| {
+                test_support::install_login_shell_path_command(root.path(), name, script)
+            });
+            let bin = root.path().join("bin");
+            std::fs::write(bin.join("down"), down).unwrap();
+            crate::session::config::update_config(|config| {
+                config.sandbox.container_runtime = if record == "setting" {
+                    old
+                } else {
+                    Name::Podman
+                };
+            })
+            .unwrap();
+            let mut inst = Instance::new("stop all", "/tmp/aoe-stop-all");
+            let (mut pin, _) = test_support::fake_sandbox_pin(root.path(), "podman-id", 0, "");
+            pin.runtime.kind = Name::Podman;
+            pin.runtime.program = bin.join("podman");
+            inst.sandbox_pin = Some(pin);
+            let mut sandbox = test_support::sandbox_fixture();
+            sandbox.container_id = Some("podman-id".into());
+            inst.sandbox_info = Some(sandbox);
+            let mut launch = test_support::sandbox_launch_record(root.path(), "older");
+            launch.container.runtime.kind = old;
+            launch.container.runtime.program = bin.join(match old {
+                Name::AppleContainer => "container",
+                _ => "docker",
+            });
+            match record {
+                "launch" => inst.sandbox_launch = Some(launch),
+                "execution" => {
+                    inst.active_execution = Some(ActiveExecution {
+                        capture_plugin: None,
+                        launch_id: "older".into(),
+                        binding: serde_json::from_value(serde_json::json!({
+                            "agent": "claude", "filesystem": "container", "stores": [],
+                            "configuration": [], "cwd": "/workspace",
+                            "cwd_filesystem": "container",
+                        }))
+                        .unwrap(),
+                        capture: None,
+                        container: Some(launch.container),
+                        container_cwd: None,
+                    })
+                }
+                _ => {}
+            }
+
+            let result = inst.stop_resources_locked(None);
+            let log = std::fs::read_to_string(bin.join("stopped")).unwrap_or_default();
+            let mut halted: Vec<_> = log.lines().collect();
+            halted.sort_unstable();
+            assert_eq!(halted, stopped, "{case}: {result:?}");
+            assert_eq!(result.is_ok(), ok, "{case}: {result:?}");
+        }
+    }
+
     /// Every sandboxed restart stops its launch in the container, found by its execution or by
     /// the record a launch with no execution left, also when its pane already died (the relaunch
     /// of a remain-on-exit pane); a failed stop doesn't block the restart, and an unmarked launch
@@ -823,6 +920,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         let tmux = tmux_available();
         let session = inst.tmux_session().unwrap().name().to_owned();

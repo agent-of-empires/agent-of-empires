@@ -494,10 +494,8 @@ pub(super) fn prime_runtime_for_spawn(
             r#"printf '%s\n' "${{PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}}"; command -v {}"#,
             crate::session::environment::shell_escape(&config.spec.command)
         );
-        let transport = crate::containers::RuntimeExecutionSnapshot::capture(
-            &crate::containers::get_container_runtime(),
-        )
-        .map_err(|e| AcpError::Spawn(e.to_string()))?;
+        let transport = crate::containers::RuntimeExecutionSnapshot::capture(&sandbox.runtime())
+            .map_err(|e| AcpError::Spawn(e.to_string()))?;
         let mut probe = transport.command(&[]);
         probe
             .args(&argv.docker_args[..argv.exec_prefix_len])

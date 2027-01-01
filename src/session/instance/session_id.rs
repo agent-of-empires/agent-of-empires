@@ -247,24 +247,25 @@ impl Instance {
                 }
                 None => stored,
             };
-            // A plugin's absence report for the last launch's minted id; commit clears it.
+            // This selects the command for an already admitted launch; an absence report
+            // cannot lift a durable failed-probe refusal. Commit consumes the report.
             // It covers only that launch's store, so an unverifiable destination keeps resume, and
             // the launch's own declaration must still preassign, else the id resumes with its only flag.
-            let declared_preassigns = execution.and_then(|execution| match &execution.agent {
-                super::execution::NativeAgent::Declared(declared) => {
-                    Some(declared.preassigns_in(execution.inputs.container.is_some()))
-                }
-                super::execution::NativeAgent::Builtin(_) => None,
-            });
+            let declared_preassigns = self.declared_preassigns(execution);
             let preassigns = declared_preassigns == Some(true);
             let reported_unwritten = preassigns
-                && self
-                    .launch_reported_unwritten(&stored)
-                    .is_some_and(|reported| {
-                        execution.is_some_and(|execution| {
-                            Self::execution_identity_matches(&reported.binding, &execution.binding)
-                        })
-                    });
+                && execution.map_or_else(
+                    || self.unresolved_launch_reported_unwritten(&stored),
+                    |execution| {
+                        self.launch_reported_unwritten(&stored)
+                            .is_some_and(|reported| {
+                                Self::execution_identity_matches(
+                                    &reported.binding,
+                                    &execution.binding,
+                                )
+                            })
+                    },
+                );
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
             // a container's store counts only when it is a host directory. The built-in reader also
             // answers a plugin launch unless the last launch ran under a plugin's capture.
@@ -322,7 +323,7 @@ impl Instance {
                     "stored sid has no conversation on disk; launching fresh \
                      instead of resuming to avoid a certain resume failure"
                 );
-                if declared_preassigns == Some(false) {
+                if execution.is_some() && declared_preassigns == Some(false) {
                     // This declaration lets the agent make its own id.
                     self.set_agent_conversation(None, None, None);
                     return (None, false);
@@ -354,7 +355,26 @@ impl Instance {
         (session_id, false)
     }
 
-    /// Preassign with known execution identity; otherwise capture the agent's publication.
+    /// Whether the declaration this launch runs through mints its id; `None` without one.
+    fn declared_preassigns(
+        &self,
+        execution: Option<&super::execution::NativeExecution>,
+    ) -> Option<bool> {
+        match execution {
+            Some(execution) => match &execution.agent {
+                super::execution::NativeAgent::Declared(declared) => {
+                    Some(declared.preassigns_in(execution.inputs.container.is_some()))
+                }
+                super::execution::NativeAgent::Builtin(_) => None,
+            },
+            None => self
+                .declared_agent()
+                .map(|declared| declared.preassigns_in(self.is_sandboxed())),
+        }
+    }
+
+    /// Preassign for a known agent or a declaration that asks for it; otherwise capture the
+    /// agent's publication.
     fn fresh_launch_session_id(
         &self,
         backend: Option<crate::agents::SessionCaptureBackend>,
@@ -362,6 +382,9 @@ impl Instance {
         mint_fresh_id: &dyn Fn(&str) -> Option<String>,
     ) -> Option<String> {
         let backend = backend?;
+        if self.declared_preassigns(execution) == Some(true) {
+            return Some(generate_session_uuid());
+        }
         if execution.is_none() && self.resolved_agent().is_none() {
             return None;
         }
@@ -369,14 +392,6 @@ impl Instance {
             crate::agents::SessionCaptureBackend::Claude => Some(generate_session_uuid()),
             crate::agents::SessionCaptureBackend::OpenCode
             | crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
-            _ if execution.is_some_and(|execution| {
-                execution.agent.capture_spec().is_some_and(|capture| {
-                    capture.preassigns_in(execution.inputs.container.is_some())
-                })
-            }) =>
-            {
-                Some(generate_session_uuid())
-            }
             _ => None,
         }
     }
@@ -594,7 +609,7 @@ impl Instance {
             if let Some(observation) = captured {
                 self.apply_conversation_observation(&observation);
             }
-            self.resume_probe_failed_sid = commit.failed_sid;
+            self.set_resume_failure(commit.failure);
             tracing::info!(
                 target: "session.store",
                 instance = %self.id,
@@ -826,8 +841,10 @@ impl Instance {
                 }
             }
             ResumeIntent::Default => {
-                if self.agent_session_id.is_some()
-                    && self.agent_session_id == self.resume_probe_failed_sid
+                if self
+                    .agent_session_id
+                    .as_deref()
+                    .is_some_and(|sid| self.has_failed_resume_probe(sid))
                 {
                     TerminalContextResume::PreviousFailure
                 } else if self.agent_session_id.is_some()
@@ -1197,6 +1214,7 @@ impl Instance {
             if row.agent_session_id.as_deref() == Some(sid) {
                 row.resume_probe_failed_sid = Some(sid.to_owned());
             }
+            row.unwritten_retry = None;
             Ok(())
         })?;
         let disk = storage
@@ -1204,9 +1222,9 @@ impl Instance {
             .into_iter()
             .find(|row| row.id == self.id)
             .ok_or(LifecycleReservationError::Superseded)?;
+        self.set_resume_failure(disk.resume_failure());
         self.agent_session_id = disk.agent_session_id;
         self.resume_intent = disk.resume_intent;
-        self.resume_probe_failed_sid = disk.resume_probe_failed_sid;
         Ok(())
     }
 }

@@ -544,12 +544,14 @@ async fn apply_ws_message(
             seq,
             base_seq,
             has_more_history,
+            withdrawn,
         }) => {
             // Server-folded rows on connect, reconnect or lag rebuild, reconciled
             // by id. A snapshot starting below the held rows brings older rows,
             // which go in front. A bounded reset the held rows do not run
             // through is rebuilt from the tail, since they may leave a gap.
             let t = &mut state.transcript;
+            t.drop_withdrawn(&withdrawn, &rows);
             let covers = t.oldest_seq != 0
                 && t.oldest_seq <= base_seq + 1
                 && t.rows_seq >= base_seq
@@ -4577,6 +4579,7 @@ mod tests {
             seq: 92,
             base_seq: 89,
             has_more_history: false,
+            withdrawn: Vec::new(),
         };
         apply_ws_message(&mut state, &mut None, Ok(snapshot)).await;
         assert_eq!(row_ids(&state), ["user-seq-1", "msg-92"]);
@@ -4819,6 +4822,7 @@ mod tests {
                 seq: 2500,
                 base_seq: 2498,
                 has_more_history,
+                withdrawn: Vec::new(),
             })
         };
         let mut deadline = None;

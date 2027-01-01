@@ -255,15 +255,13 @@ async fn stored_fork_parents(
     }
 }
 
-/// [`sandboxed_fork_source`] for a Terminal view fork asked into a sandbox. It takes only from a
+/// [`sandboxed_fork_source`] for a Terminal view fork. A fork asked into a sandbox takes from a
 /// sandboxed source whose agent names its conversation file; the seed judges every other one.
 async fn sandboxed_terminal_fork_source(
     state: &Arc<AppState>,
     body: &CreateSessionBody,
 ) -> Result<Option<SandboxedForkSource>, axum::response::Response> {
-    if body.sandbox != Some(true) {
-        return Ok(None);
-    }
+    let sandboxed = body.sandbox == Some(true);
     let source_id = non_blank(&body.fork_session_id);
     let parent_id = non_blank(&body.fork_from);
     let rows = if let Some(id) = &source_id {
@@ -285,9 +283,16 @@ async fn sandboxed_terminal_fork_source(
             Some(parent) if source_id.is_none() => fork_parent(parent, false, &rows),
             _ => rows.first(),
         }
-        .filter(|row| {
-            row.is_sandboxed() && crate::session::fork::named_conversation_execution(row).is_some()
-        })?;
+        .filter(|row| row.is_sandboxed())?;
+        // Every fork reads the source's store, also a host fork.
+        if let Err(reason) = crate::session::conversation_carry::ensure_fork_source_readable(source)
+        {
+            return Some(Err(reason));
+        }
+        if !sandboxed {
+            return None;
+        }
+        crate::session::fork::named_conversation_execution(source)?;
         let refusal = crate::session::conversation_carry::terminal_fork_source_refusal(
             source,
             &tool,
@@ -1367,7 +1372,7 @@ pub(crate) fn run_create_hooks(
         if let Some(sandbox) = instance.sandbox_info.as_ref() {
             repo_config::execute_hooks_in_container_streamed(
                 plan.on_create(),
-                &sandbox.container_name,
+                sandbox,
                 &workdir,
                 progress,
                 &hook_env,

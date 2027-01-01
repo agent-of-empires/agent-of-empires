@@ -8,7 +8,7 @@ use super::state::AppState;
 /// Conversation and lifecycle state observed before the blocking maintenance walk.
 pub(super) type SessionIdentityBaseline = (
     crate::session::ConversationState,
-    Option<String>,
+    crate::session::ResumeFailure,
     Option<String>,
     Option<std::time::Instant>,
     Option<std::time::SystemTime>,
@@ -26,8 +26,8 @@ pub(super) fn apply_drained_identity_if_unchanged(
     if baseline_conversation.matches(live) && live.omp_capture_generation == *baseline_generation {
         live.adopt_conversation_state(drained.conversation_state());
         live.omp_capture_generation = drained.omp_capture_generation.clone();
-        if live.resume_probe_failed_sid == *baseline_marker {
-            live.resume_probe_failed_sid = drained.resume_probe_failed_sid.clone();
+        if live.resume_failure() == *baseline_marker {
+            live.set_resume_failure(drained.resume_failure());
         }
     }
 }
@@ -92,7 +92,7 @@ pub(super) async fn drain_session_id_updates_in_state(state: &Arc<AppState>) {
                     inst.id.clone(),
                     (
                         inst.conversation_state(),
-                        inst.resume_probe_failed_sid.clone(),
+                        inst.resume_failure(),
                         inst.omp_capture_generation.clone(),
                         inst.capture_poller.retry_after(),
                         inst.capture_started_at,
@@ -516,7 +516,10 @@ mod tests {
                 session_id: Some("old-sid".into()),
                 ..Instance::new("session", "/tmp/project").conversation_state()
             },
-            Some("old-marker".to_string()),
+            crate::session::ResumeFailure {
+                failed_sid: Some("old-marker".to_string()),
+                retry: None,
+            },
             Some("generation-a".to_string()),
             None,
             None,
@@ -568,7 +571,7 @@ mod tests {
         live.tool = "claude".into();
         let baseline = (
             live.conversation_state(),
-            None,
+            Default::default(),
             None,
             None,
             None,
@@ -588,7 +591,7 @@ mod tests {
         live.lifecycle_generation = 7;
         let baseline: SessionIdentityBaseline = (
             live.conversation_state(),
-            None,
+            Default::default(),
             None,
             None,
             None,
@@ -635,7 +638,7 @@ mod tests {
     fn poller_runtime_reapply_keeps_a_deferred_retry() {
         let baseline: SessionIdentityBaseline = (
             Instance::new("session", "/tmp/project").conversation_state(),
-            None,
+            Default::default(),
             None,
             None,
             None,
@@ -680,7 +683,7 @@ mod tests {
     fn drained_lifecycle_reapply_keeps_a_concurrent_reservation() {
         let baseline: SessionIdentityBaseline = (
             Instance::new("session", "/tmp/project").conversation_state(),
-            None,
+            Default::default(),
             None,
             None,
             None,
@@ -745,7 +748,7 @@ mod tests {
         live.lifecycle_generation = 7;
         let baseline: SessionIdentityBaseline = (
             live.conversation_state(),
-            None,
+            Default::default(),
             None,
             None,
             None,
@@ -794,7 +797,7 @@ mod tests {
         live.lifecycle_generation = 7;
         let baseline: SessionIdentityBaseline = (
             live.conversation_state(),
-            None,
+            Default::default(),
             None,
             None,
             None,

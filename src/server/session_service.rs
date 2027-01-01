@@ -4774,7 +4774,7 @@ impl SessionService {
         Ok((reduced, observation))
     }
 
-    async fn fold_control_state_raw(
+    pub(super) async fn fold_control_state_raw(
         &self,
         id: &str,
     ) -> anyhow::Result<crate::acp::state::AcpState> {

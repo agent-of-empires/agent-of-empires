@@ -141,6 +141,44 @@ pub(super) fn read_sessions(
     }
 }
 
+/// Retain the v093 repair policy for unreadable journals, but reject a duplicate in any
+/// otherwise readable component before the v093 rewrite can erase evidence needed by v094.
+pub(super) fn read_journal(raw: &str, path: &Path) -> Result<Option<Value>> {
+    match read_component::<UniqueJson>(raw.as_bytes(), path) {
+        Ok(UniqueJson(journal)) => Ok(Some(journal)),
+        Err(error) if serde_json::from_str::<Value>(raw).is_ok() => Err(error),
+        Err(error) => {
+            tracing::warn!(target: "migrations.v093", path = %path.display(), %error, "Preserved purge journal that does not parse; repair it and run aoe migrate");
+            Ok(None)
+        }
+    }
+}
+
+/// The two builds that wrote 94 cannot be distinguished by the marker alone. A preview-only
+/// capture gate is not proof of a handoff's history decision. The decision must already be
+/// present and valid wherever a handoff exists; never derive it here from today's row.
+pub(super) fn require_recorded_history(row: &Value) -> Result<()> {
+    anyhow::ensure!(row.is_object(), "session row is not an object");
+    let Some(handoff) = row.get("terminal_handoff").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        handoff
+            .get("preserve_native_history")
+            .is_some_and(Value::is_boolean),
+        "terminal handoff has no explicit boolean preserve_native_history decision"
+    );
+    validated_intent(handoff)?;
+    Ok(())
+}
+
+fn validated_intent(handoff: &Value) -> Result<TerminalHandoffIntent> {
+    let intent = TerminalHandoffIntent::deserialize(handoff)
+        .context("existing terminal handoff authority is malformed")?;
+    intent.validate_relationships()?;
+    Ok(intent)
+}
+
 fn read_component<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &Path) -> Result<T> {
     // Skipping a component could let runtime persist an unmigrated handoff with the new default.
     serde_json::from_slice(bytes).with_context(|| {
@@ -230,9 +268,7 @@ fn record_preservation(row: &mut Value) -> Result<Option<bool>> {
     let Some(handoff) = row.get("terminal_handoff").filter(|value| !value.is_null()) else {
         return Ok(None);
     };
-    let intent = TerminalHandoffIntent::deserialize(handoff)
-        .context("existing terminal handoff authority is malformed")?;
-    intent.validate_relationships()?;
+    let intent = validated_intent(handoff)?;
     if handoff.get("preserve_native_history").is_some() {
         return Ok(Some(false));
     }

@@ -20,6 +20,8 @@ use crate::session::StorageFlock;
 /// Routing target for a terminal command.
 #[derive(Debug, Clone)]
 pub struct TerminalSandbox {
+    /// The container CLI to run.
+    pub runtime: &'static str,
     pub container_name: String,
     /// Resolved env entries to forward into the container for this command.
     pub env_entries: Vec<EnvEntry>,
@@ -163,9 +165,8 @@ impl TerminalManager {
         let mut child = {
             let mut command = match sandbox {
                 Some(s) => {
-                    let runtime = crate::containers::get_container_runtime();
                     let env = build_sandbox_exec_args(s, &cwd, command, &args);
-                    let mut command = Command::new(runtime.base.binary);
+                    let mut command = Command::new(s.runtime);
                     command.args(&env.argv);
                     for (key, value) in &env.inherit {
                         command.env(key, value);
@@ -501,6 +502,7 @@ mod tests {
             };
             let (inherits, targets) = (pairs(inherits), pairs(targets));
             let sandbox = TerminalSandbox {
+                runtime: "docker",
                 container_name: "aoe-sandbox-test".into(),
                 env_entries,
             };

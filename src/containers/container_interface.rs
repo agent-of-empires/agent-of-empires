@@ -186,10 +186,20 @@ pub struct RunPolicy {
     pub extra_run_args: Vec<String>,
 }
 
+/// A symlink AoE makes inside the container, both paths being container paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerLink {
+    pub path: String,
+    pub target: String,
+}
+
 #[derive(Default)]
 pub struct ContainerConfig {
     pub working_dir: String,
     pub volumes: Vec<VolumeMount>,
+    /// Home files linked into the mounted agent store, on a runtime that cannot mount them
+    /// beside it.
+    pub home_links: Vec<ContainerLink>,
     pub anonymous_volumes: Vec<String>,
     pub named_ignore_volumes: Vec<NamedVolumeMount>,
     /// False unless the paths come from the real project layout; gates volume reclaim.
@@ -223,6 +233,27 @@ pub(crate) const WORKSPACE_ROOT_LABEL: &str = "com.agent-of-empires.workspace-ro
 
 /// The systemd slice aoe passed as `--cgroup-parent`; read back to start the container the same way.
 pub(crate) const CGROUP_PARENT_LABEL: &str = "com.agent-of-empires.cgroup-parent";
+
+/// The directory mounts Apple Container silently drops, each with the file mount that causes it:
+/// one whose host file sits directly in the mounted directory (apple/container#2148).
+pub(crate) fn dropped_directory_mounts(
+    volumes: &[VolumeMount],
+) -> Vec<(&VolumeMount, &VolumeMount)> {
+    let resolved: Vec<_> = volumes
+        .iter()
+        .filter_map(|volume| Some((volume, std::fs::canonicalize(&volume.host_path).ok()?)))
+        .collect();
+    resolved
+        .iter()
+        .filter(|(_, source)| source.is_dir())
+        .filter_map(|(directory, source)| {
+            resolved
+                .iter()
+                .find(|(_, file)| file.is_file() && file.parent() == Some(source))
+                .map(|(file, _)| (*directory, *file))
+        })
+        .collect()
+}
 
 impl ContainerConfig {
     pub(crate) fn mount_fingerprint(&self) -> String {

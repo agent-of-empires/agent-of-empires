@@ -413,7 +413,7 @@ async fn spawn_acp_inner(
     let ensured = match preparation_fault(&id) {
         Some(fault) => Err((fault, Some(exclusion))),
         None => {
-            crate::server::acp_sandbox::ensure_container_holding_exclusion(
+            crate::server::acp_sandbox::prepare_container_holding_exclusion(
                 native.clone(),
                 instance.clone(),
                 exclusion,
@@ -432,8 +432,8 @@ async fn spawn_acp_inner(
             &SupervisorError::spawn_cancelled(id.clone()),
         );
     }
-    let (sandbox_info, exclusion) = match ensured {
-        Ok(info) => info,
+    let (sandbox, exclusion) = match ensured {
+        Ok(prepared) => prepared,
         Err((e, exclusion)) => {
             admission.release_unissued_selection(producer).await;
             drop(reservation);
@@ -470,6 +470,31 @@ async fn spawn_acp_inner(
             &SupervisorError::AgentNotAllowed(agent.clone()),
         );
     }
+    // Past the preparation refusals. Include this launch's keyed notice in the admission
+    // watermark, not in the history of a quietly refused preparation.
+    let (sandbox_info, exclusion) = match sandbox.publish_store_notice(native, exclusion).await {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            admission.release_unissued_selection(producer).await;
+            return launch_error_response("publish sandbox store notice", &error);
+        }
+    };
+    let starting = match prepared {
+        Some(mut prepared) => {
+            prepared.admit(reservation.lease().epoch()).await;
+            Some(prepared)
+        }
+        None => RetryStartingGuard::begin(&state, &id, origin, reservation.lease().epoch()).await,
+    };
+    // Stop can cancel during notice publication. Once it has run, roll back from the
+    // admitted watermark so our own notice cannot strand the next Retry.
+    if spawn_request.cancellation().is_cancelled() {
+        admission.release_unissued_selection(producer).await;
+        return supervisor_error_response(
+            "spawn cancelled",
+            &SupervisorError::spawn_cancelled(id.clone()),
+        );
+    }
     let request = SpawnRequest {
         launch_admission: Some(admission),
         additional_dirs: req.additional_dirs,
@@ -482,14 +507,6 @@ async fn spawn_acp_inner(
         ),
         model: req.model.or_else(|| instance.agent_model.clone()),
         ..spawn_request_for(&instance, agent.clone(), sandbox_info)
-    };
-    // Past every refusal: only the launch itself can fail from here.
-    let starting = match prepared {
-        Some(mut prepared) => {
-            prepared.admit(reservation.lease().epoch()).await;
-            Some(prepared)
-        }
-        None => RetryStartingGuard::begin(&state, &id, origin, reservation.lease().epoch()).await,
     };
     // The request owns its admitted selection; the MCP hint no longer applies.
     crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
@@ -985,7 +1002,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     let ensured = match preparation_fault(&id) {
         Some(fault) => Err((fault, Some(exclusion))),
         None => {
-            crate::server::acp_sandbox::ensure_container_holding_exclusion(
+            crate::server::acp_sandbox::prepare_container_holding_exclusion(
                 native.clone(),
                 instance.clone(),
                 exclusion,
@@ -1004,8 +1021,8 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
     }
-    let (sandbox_info, exclusion) = match ensured {
-        Ok(info) => info,
+    let (sandbox, exclusion) = match ensured {
+        Ok(prepared) => prepared,
         Err((error, exclusion)) => {
             admission.release_unissued_selection(producer).await;
             drop(reservation);
@@ -1137,6 +1154,45 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
                 rate_limit_resume_marker_resets_at(Some(park), Timestamp::now());
         }
     }
+    if restart.is_cancelled() {
+        admission.release_unissued_selection(producer).await;
+        drop(reservation);
+        drop(exclusion);
+        return cancelled(installed_turn).await;
+    }
+    // Past the preparation refusals, including the continuation checks. Publish before
+    // taking the Retry admission watermark, while still holding launch exclusion.
+    let (sandbox_info, exclusion) = match sandbox
+        .publish_store_notice(native.clone(), exclusion)
+        .await
+    {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            admission.release_unissued_selection(producer).await;
+            drop(reservation);
+            if let Err(cleanup) = discard(installed_turn).await {
+                return launch_error_response(
+                    "discard failed restart continuation",
+                    &cleanup.context(error),
+                );
+            }
+            return launch_error_response("publish sandbox store notice", &error);
+        }
+    };
+    let starting = match prepared {
+        Some(mut prepared) => {
+            prepared.admit(reservation.lease().epoch()).await;
+            Some(prepared)
+        }
+        None => RetryStartingGuard::begin(&state, &id, origin, reservation.lease().epoch()).await,
+    };
+    // As in Spawn, a Stop during publication rolls back from the admitted watermark.
+    if restart.is_cancelled() {
+        admission.release_unissued_selection(producer).await;
+        drop(reservation);
+        drop(exclusion);
+        return cancelled(installed_turn).await;
+    }
     let request = SpawnRequest {
         launch_admission: Some(admission),
         additional_dirs: req.additional_dirs,
@@ -1149,15 +1205,6 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         ),
         model: req.model.or_else(|| instance.agent_model.clone()),
         ..spawn_request_for(&instance, agent.clone(), sandbox_info)
-    };
-    // Past every refusal, capacity included, and after resume_structured_stop read the row's
-    // `Stopped`.
-    let starting = match prepared {
-        Some(mut prepared) => {
-            prepared.admit(reservation.lease().epoch()).await;
-            Some(prepared)
-        }
-        None => RetryStartingGuard::begin(&state, &id, origin, reservation.lease().epoch()).await,
     };
     // The request owns its admitted selection; the MCP hint no longer applies.
     crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
@@ -5729,6 +5776,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         inst.source_profile = "default".to_string();
         let id = inst.id.clone();
@@ -5841,6 +5889,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         let id = inst.id.clone();
         let state = seeded_state(inst).await;
@@ -5981,6 +6030,7 @@ mod tests {
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
             inst
         };
@@ -6086,6 +6136,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         let id = inst.id.clone();
         let state = seeded_state(inst).await;

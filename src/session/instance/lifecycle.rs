@@ -136,6 +136,7 @@ impl Instance {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Trash));
         }
         let generation = self.next_available_lifecycle_generation(ttl, now)?;
+        self.settle_interrupted_retry(now);
         self.lifecycle_generation = generation;
         self.failed_purge = None;
         self.lifecycle_reservation = Some(LifecycleReservation {
@@ -278,9 +279,31 @@ impl Instance {
                     && !self.lifecycle_reservation_holds(reservation, ttl, now)
         ) {
             self.lifecycle_reservation = None;
+            self.settle_interrupted_retry(now);
             true
         } else {
             false
+        }
+    }
+
+    /// Settle a legacy same-ID retry whose launch ended before it recorded a pane.
+    /// Only proof that there is no pane marks the ID failed again.
+    pub fn settle_interrupted_retry(&mut self, now: Timestamp) {
+        let held = self.has_fresh_launch_reservation(now);
+        let generation = self.lifecycle_generation;
+        let Some(retry) = self
+            .unwritten_retry
+            .take_if(|retry| !held || retry.generation != generation)
+        else {
+            return;
+        };
+        if self.agent_session_id.as_ref() == Some(&retry.session_id)
+            && matches!(
+                crate::tmux::unique_agent_session_presence(&self.id),
+                Ok(crate::tmux::SessionExistence::Absent)
+            )
+        {
+            self.resume_probe_failed_sid = Some(retry.session_id);
         }
     }
 
@@ -318,9 +341,11 @@ impl Instance {
                 .launched_startup_turns
                 .clone_from(&self.launched_startup_turns);
             stored.active_execution = self.active_execution.clone();
+            stored.unresolved_launch.clone_from(&self.unresolved_launch);
             stored.sandbox_launch.clone_from(&self.sandbox_launch);
+            stored.older_sandbox_pins.clear();
             if restart && stored.agent_session_id == self.agent_session_id {
-                stored.resume_probe_failed_sid = self.resume_probe_failed_sid.clone();
+                stored.set_resume_failure(self.resume_failure());
             }
             stored.first_launch_names_agent = false;
             stored.unproven_native_birth_generation = None;
@@ -329,6 +354,7 @@ impl Instance {
             Ok(true)
         })?;
         anyhow::ensure!(committed, LifecycleReservationError::Superseded);
+        self.older_sandbox_pins.clear();
         self.lifecycle_reservation = None;
         self.unproven_native_birth_generation = None;
         self.native_birth_checkpoint = None;
@@ -405,7 +431,10 @@ impl Instance {
             acp_load_session_capable,
             resume_probe_failed_sid,
             active_execution,
+            unresolved_launch,
+            minted_launch,
             unwritten_pin,
+            session_id_file_tool,
             launch_declaration,
             sandbox_launch,
             acp_effort,
@@ -520,6 +549,7 @@ impl Instance {
             stored.sandbox_info = self.sandbox_info.clone();
             stored.capture_started_at = self.capture_started_at;
             stored.active_execution = self.active_execution.clone();
+            stored.unresolved_launch.clone_from(&self.unresolved_launch);
             stored.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
             committed = true;
             Ok(())
@@ -1039,6 +1069,11 @@ mod tests {
     #[test]
     fn refused_restart_restores_the_last_launch() {
         let mut before = Instance::new("pinned", "/tmp");
+        before.minted_launch = Some(MintedLaunch {
+            session_id: "sid".into(),
+            launch_id: "launch-1".into(),
+            confirmed: false,
+        });
         before.unwritten_pin = Some(UnwrittenPin {
             session_id: "sid".into(),
             launch_id: "launch-1".into(),
@@ -1050,6 +1085,7 @@ mod tests {
         let admitted = Instance::new("pinned", "/tmp");
         let mut row = admitted.clone();
         assert!(row.restore_refused_restart_fields(&before, &admitted, Status::Starting));
+        assert_eq!(row.minted_launch, before.minted_launch);
         assert_eq!(row.unwritten_pin, before.unwritten_pin);
         assert_eq!(row.launch_declaration, before.launch_declaration);
 

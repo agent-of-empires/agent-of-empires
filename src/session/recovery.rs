@@ -50,14 +50,13 @@ pub fn is_recovery_candidate(inst: &Instance) -> bool {
     let resumable_id = inst
         .agent_session_id
         .as_deref()
-        .is_some_and(super::is_valid_session_id);
+        .is_some_and(|sid| super::is_valid_session_id(sid) && !inst.has_failed_resume_probe(sid));
     inst.terminal_handoff.is_none()
         && !inst.is_structured()
         && !inst.is_archived()
         && !inst.is_snoozed()
         && !inst.is_trashed()
         && inst.status != super::Status::Stopped
-        && inst.agent_session_id != inst.resume_probe_failed_sid
         && inst.supports_native_resume()
         && resumable_id
 }

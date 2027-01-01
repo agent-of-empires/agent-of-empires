@@ -7,7 +7,6 @@ use crate::time::Timestamp;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::containers::DockerContainer;
 use crate::git::cleanup::{remove_managed_worktree, WorktreeCleanupOptions};
 use crate::git::GitWorktree;
 use crate::session::config::repo_config;
@@ -1366,8 +1365,9 @@ pub fn cleanup_abandoned_session(instance: Instance, keep_container: bool) {
             .as_ref()
             .is_some_and(|sandbox| sandbox.enabled)
     {
-        let container = DockerContainer::from_session_id(&instance.id);
-        if let crate::containers::Teardown::Failed(error) = container.teardown(&instance.id) {
+        let torn_down =
+            instance.remove_sandbox_containers(|container| container.teardown(&instance.id));
+        if let crate::containers::Teardown::Failed(error) = torn_down {
             tracing::warn!(target: "session.delete", session_id = %instance.id, %error,
                 "abandoned purge container teardown failed");
         }
@@ -1578,7 +1578,11 @@ pub fn perform_deletion(request: &DeletionRequest) -> DeletionResult {
     perform_deletion_core(
         request,
         false,
-        |session_id| DockerContainer::from_session_id(session_id).teardown(session_id),
+        |session_id| {
+            request
+                .instance
+                .remove_sandbox_containers(|container| container.teardown(session_id))
+        },
         &config,
         &[&CleanupProtection::default()],
     )
@@ -1630,7 +1634,11 @@ fn perform_deletion_teardown_lifecycle_locked(
     perform_deletion_core(
         request,
         true,
-        |session_id| DockerContainer::from_session_id(session_id).teardown(session_id),
+        |session_id| {
+            request
+                .instance
+                .remove_sandbox_containers(|container| container.teardown(session_id))
+        },
         &config,
         &protections,
     )
@@ -4355,6 +4363,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
 
         let config = crate::session::Config::load().unwrap();
@@ -4787,6 +4796,7 @@ mod tests {
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
             DeletionRequest {
                 session_id: instance.id.clone(),
@@ -5968,6 +5978,7 @@ mod tests {
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
 
             (tmp, main_repo, worktree_path, instance)

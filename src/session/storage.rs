@@ -4859,17 +4859,67 @@ pub(crate) fn publish_migration_snapshot(
     Ok(())
 }
 
+/// Publish the exact bytes a migration inspected without resolving its profile path again.
+/// The caller holds the bound directory's storage lock.
+pub(crate) fn backup_bound_migration_bytes(
+    directory: &super::AnchoredDir,
+    source: &std::ffi::OsStr,
+    bytes: &[u8],
+) -> Result<()> {
+    let path = directory.path().join(source);
+    let mut prefix = source.to_os_string();
+    prefix.push(MIGRATION_BACKUP_MARKER);
+    let mut previous: Vec<_> = directory
+        .read_dir(Path::new(""), usize::MAX)?
+        .into_iter()
+        .filter_map(|name| {
+            let stamp = name
+                .as_encoded_bytes()
+                .strip_prefix(prefix.as_encoded_bytes())?;
+            let stamp = std::str::from_utf8(stamp).ok()?.parse::<u128>().ok()?;
+            Some((stamp, directory.path().join(name)))
+        })
+        .collect();
+    previous.sort_by_key(|(stamp, _)| *stamp);
+    let target = backup_target_from(&path, MIGRATION_BACKUP_MARKER, previous)?;
+    let name = Path::new(target.path.file_name().context("backup needs a name")?);
+    let snapshot = directory.bind_file(name.as_os_str())?;
+    snapshot.replace(bytes)?;
+    snapshot.sync_parent()?;
+    let mut remaining = target.previous.len();
+    for (_, oldest) in &target.previous {
+        if remaining < BACKUPS_TO_KEEP {
+            break;
+        }
+        remaining -= 1;
+        let name = Path::new(oldest.file_name().context("backup needs a name")?);
+        if let Err(error) = directory.remove_file(name) {
+            tracing::warn!(target: "session.store", %error, path = %oldest.display(), "old backup not pruned");
+        }
+    }
+    directory.sync()?;
+    Ok(())
+}
+
 struct BackupTarget {
     path: PathBuf,
     previous: Vec<(u128, PathBuf)>,
 }
 
 fn backup_target(path: &Path, marker: &str) -> Result<BackupTarget> {
+    let backups = backups_beside(path, marker)
+        .with_context(|| format!("failed listing backups beside {}", path.display()))?;
+    backup_target_from(path, marker, backups)
+}
+
+fn backup_target_from(
+    path: &Path,
+    marker: &str,
+    backups: Vec<(u128, PathBuf)>,
+) -> Result<BackupTarget> {
     let file_name = path
         .file_name()
         .ok_or_else(|| anyhow!("a file to back up needs a name: {}", path.display()))?;
-    let backups = backups_beside(path, marker)
-        .with_context(|| format!("failed listing backups beside {}", path.display()))?;
     // Above every sibling while the stamp space leaves room, so a copy taken in
     // the same millisecond as the last one cannot land on it. Only `u128::MAX`
     // leaves no room above; the search then takes a free stamp at the clock,

@@ -16,6 +16,7 @@ const NOTHING_CHANGED = new Set([
   "lifecycle_locked",
   "session_archived",
   "session_trashed",
+  "tool_switch_refused",
 ]);
 
 /** Restarts a terminal session on another installed tool; it stays open on a refusal. */

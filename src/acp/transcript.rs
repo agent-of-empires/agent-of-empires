@@ -369,6 +369,8 @@ pub struct TranscriptModel {
     active_operation: Option<crate::acp::establishment::NativeOperationId>,
     /// The client holds no rows below this model's, so an open tool's terminal needs a start.
     prior_rows_unseen: bool,
+    /// Ids of the notices withdrawn by a folded event, which a client may still hold a row for.
+    withdrawn: Vec<String>,
     /// When the event being folded was recorded, for rows rebuilt from the log.
     recorded_at: Option<Timestamp>,
 }
@@ -387,6 +389,11 @@ impl TranscriptModel {
 
     pub fn rows(&self) -> &[TranscriptRow] {
         &self.rows
+    }
+
+    /// Rows a client drops before it merges [`Self::rows`] into those it holds.
+    pub fn withdrawn(&self) -> &[String] {
+        &self.withdrawn
     }
 
     pub fn into_rows(self) -> Vec<TranscriptRow> {
@@ -446,6 +453,7 @@ impl TranscriptModel {
             imported,
             active_operation,
             prior_rows_unseen: _,
+            withdrawn: _,
             recorded_at: _,
         } = self;
         TranscriptPrefixState {
@@ -494,6 +502,7 @@ impl TranscriptModel {
             imported,
             active_operation,
             prior_rows_unseen: _,
+            withdrawn: _,
             recorded_at: _,
         } = self;
         TranscriptGrouping {
@@ -589,6 +598,7 @@ impl TranscriptModel {
             imported,
             active_operation,
             prior_rows_unseen: false,
+            withdrawn: Vec::new(),
             recorded_at: None,
         }
     }
@@ -750,13 +760,13 @@ impl TranscriptModel {
                         None | Some(ToolLifecycle::Buffered(_))
                     )
             }
+            Event::SessionNotice { title, .. } => self.turn_has_output |= !title.is_empty(),
             // A reset assumes a prompt row precedes it, as one almost always does.
             Event::AgentMessageChunk { .. }
             | Event::AgentThoughtChunk { .. }
             | Event::ConversationCompacted
             | Event::SessionContextReset { .. }
-            | Event::PromptRuntimeError { .. }
-            | Event::SessionNotice { .. } => self.turn_has_output = true,
+            | Event::PromptRuntimeError { .. } => self.turn_has_output = true,
             _ => {}
         }
     }
@@ -1153,6 +1163,16 @@ impl TranscriptModel {
                 seq,
                 format!("mode switch to \"{mode_id}\" failed: {reason}"),
             )],
+            // Removed even when this fold holds no such row, since the client may.
+            Event::SessionNotice { title, key, .. } if title.is_empty() => {
+                let id = notice_id(key.as_deref(), seq);
+                self.rows.retain(|r| r.id != id);
+                self.row_ids.remove(&id);
+                if !self.withdrawn.contains(&id) {
+                    self.withdrawn.push(id.clone());
+                }
+                vec![TranscriptDelta::Remove(id)]
+            }
             Event::SessionNotice {
                 severity,
                 title,
@@ -1741,6 +1761,18 @@ pub fn upsert_transcript_row(rows: &mut Vec<TranscriptRow>, incoming: Transcript
     };
     let row = merge_into(&rows[idx], incoming);
     rows[idx] = row;
+}
+
+/// Drop the held rows a snapshot withdraws, before merging its `rows`. One the snapshot
+/// also has at the same time is the live row, and stays.
+pub fn drop_withdrawn_rows(
+    held: &mut Vec<TranscriptRow>,
+    withdrawn: &[String],
+    rows: &[TranscriptRow],
+) {
+    held.retain(|r| {
+        !withdrawn.contains(&r.id) || rows.iter().any(|live| live.id == r.id && live.at == r.at)
+    });
 }
 
 /// [`upsert_transcript_row`] for a whole snapshot: one id index for the rows
@@ -3561,6 +3593,15 @@ native_subject:None,
                     title: "Compaction failed".into(),
                     description: None,
                     key: None,
+                }],
+            ),
+            (
+                "notice withdrawal",
+                vec![Event::SessionNotice {
+                    severity: "warning".into(),
+                    title: String::new(),
+                    description: None,
+                    key: Some("sandbox-store".into()),
                 }],
             ),
         ];

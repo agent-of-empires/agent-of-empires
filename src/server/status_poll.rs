@@ -310,7 +310,7 @@ async fn refresh_sandbox_stores(state: &Arc<AppState>) {
                 return Ok(());
             }
             let config = store.configuration(Some(store.storage().profile()))?;
-            let container = crate::containers::DockerContainer::from_session_id(&id);
+            let container = row.sandbox_container();
             let command = row.get_tool_command();
             if row.predates_shared_credential(&container, &command, &config.session)? {
                 return Ok(());

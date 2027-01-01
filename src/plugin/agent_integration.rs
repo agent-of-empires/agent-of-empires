@@ -532,7 +532,9 @@ impl DeclaredAgent {
 
     /// Whether the plugin's worker can report on a launch of this agent.
     pub(crate) fn captures_launches(&self) -> bool {
-        self.contribution().session_id.is_some() && self.has_capability("session.write")
+        // An active plugin is granted exactly what its manifest declares.
+        self.contribution().session_id.is_some()
+            && self.has_capability(super::host_api::CAP_SESSION_WRITE)
     }
 
     /// Whether the declaration mints the conversation id itself on a fresh launch in this context.
@@ -2552,10 +2554,10 @@ pub fn snapshot(instance: &Instance) -> Option<AgentIntegrationSnapshot> {
 
 /// The launch a sandboxed report has to name.
 ///
-/// A launch with a native execution records its id there. One AoE prepared
-/// without an execution, such as a declared command it runs as a wrapper, mints
-/// an id into `sandbox_launch` and exports the same id as `AOE_SESSION_SOURCE`,
-/// so its reports bind to it rather than to the freshness bound alone.
+/// A launch with a native execution records its id there. One without records it in
+/// `sandbox_launch`, or on the host in `unresolved_launch` when a plugin captures it. An unresolved
+/// record retained only for conversation ownership does not name the active launch. A sandbox
+/// exports the id as `AOE_SESSION_SOURCE`; a host launch without an execution does not.
 pub(crate) fn active_launch(instance: &Instance) -> Option<&str> {
     instance
         .active_execution
@@ -2565,6 +2567,13 @@ pub(crate) fn active_launch(instance: &Instance) -> Option<&str> {
             instance
                 .sandbox_launch
                 .as_ref()
+                .map(|launch| launch.launch_id.as_str())
+        })
+        .or_else(|| {
+            instance
+                .unresolved_launch
+                .as_ref()
+                .filter(|launch| launch.capture_current)
                 .map(|launch| launch.launch_id.as_str())
         })
 }
@@ -5259,6 +5268,7 @@ oneshot_flag = "-p"
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         assert_eq!(
             owned_status(&instance, true),

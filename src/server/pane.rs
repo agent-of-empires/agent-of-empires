@@ -979,10 +979,10 @@ pub(crate) async fn ensure_native_container_terminal(
         if identity_changed {
             row.identity_publisher_launched = instance.identity_publisher_launched;
         }
-        if minted_env {
-            if let (Some(current), Some(launched)) =
-                (row.sandbox_info.as_mut(), instance.sandbox_info)
-            {
+        if let (Some(current), Some(launched)) = (row.sandbox_info.as_mut(), instance.sandbox_info)
+        {
+            current.container_runtime = launched.container_runtime;
+            if minted_env {
                 current.before_start_env = launched.before_start_env;
             }
         }

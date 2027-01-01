@@ -54,7 +54,7 @@ const RUNTIME_ROUTING_KEYS: &[&str] = &[
 ];
 
 impl RuntimeExecutionSnapshot {
-    fn runtime(&self) -> ContainerRuntime {
+    pub(crate) fn runtime(&self) -> ContainerRuntime {
         match self.kind {
             crate::session::ContainerRuntimeName::Docker => ContainerRuntime::docker(),
             crate::session::ContainerRuntimeName::Podman => ContainerRuntime::podman(),
@@ -95,6 +95,25 @@ impl RuntimeExecutionSnapshot {
             }
         }
         command
+    }
+
+    /// This runtime, run from `/` when its folder is gone: a deleted folder would read as a
+    /// program that is not installed.
+    pub(crate) fn reachable(&self) -> Self {
+        let mut runtime = self.clone();
+        if !runtime.cwd.is_dir() {
+            runtime.cwd = "/".into();
+        }
+        runtime
+    }
+
+    /// Whether container `id` runs, or may: an endpoint that does not answer proves nothing.
+    pub(crate) fn may_run(&self, id: &str) -> bool {
+        !matches!(
+            self.runtime()
+                .is_container_running_with_command(id, &mut self.reachable().command(&[])),
+            Ok(false)
+        )
     }
 
     /// Stops container `id` on this endpoint; an absent container is already stopped.
@@ -156,6 +175,15 @@ impl RuntimeExecutionSnapshot {
         Ok(self
             .runtime()
             .does_container_exist_with_command(id, &mut self.command(&[]))?)
+    }
+
+    pub(crate) fn inspect_container(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<super::container_interface::InspectedContainer>> {
+        Ok(self
+            .runtime()
+            .inspect_container_with_command(id, || self.command(&[]))?)
     }
 
     fn probe(&self, args: &[&str]) -> anyhow::Result<Vec<u8>> {

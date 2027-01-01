@@ -231,6 +231,12 @@ impl ResolvedDataFile {
         unreachable!()
     }
 
+    /// Lightweight resolved binding evidence for migrations that release their descriptors
+    /// before a later inventory revalidation.
+    pub(crate) fn binding_identity(&self) -> Result<(crate::session::DirectoryIdentity, OsString)> {
+        Ok((self.parent.directory_identity()?, self.leaf.clone()))
+    }
+
     pub fn same_target(&self, other: &Self) -> Result<bool> {
         if self.leaf != other.leaf {
             return Ok(false);

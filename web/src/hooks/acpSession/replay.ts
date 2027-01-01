@@ -39,9 +39,6 @@ const getReplay = (sid: string, params: string, signal?: AbortSignal): Promise<R
 const getReplayPair = (sid: string, params: string, signal: AbortSignal): Promise<[Response, Response]> =>
   Promise.all([getReplay(sid, params, signal), getReplay(sid, `${params}&view=rows`, signal)]);
 
-const readRows = async (res: Response): Promise<TranscriptRow[]> =>
-  ((await res.json()) as ReplayPageResponse).rows ?? [];
-
 /**
  * Catch up from `lastSeq.current`, updating it on a cold open. A state with a cursor but no loaded history
  * (`oldestSeq` 0) recovers its transcript from the tail, then folds frames forward from its own cursor; the
@@ -177,9 +174,13 @@ async function fetchTail(
     return false;
   }
   signal.throwIfAborted();
+  // Withdrawals the catch-up brings must be known before the tail's rows, which may predate them.
+  const isRows = (a: Action) => a.kind === "frames" && a.rows !== undefined;
+  caughtUp.filter((a) => !isRows(a)).forEach(dispatch);
   if (dropHeldRows) dispatch({ kind: "drop_rows" });
-  dispatch({ kind: "frames", frames: applyFrames ? (tail.frames ?? []) : [], rows, oldestSeq: cursor });
-  caughtUp.forEach(dispatch);
+  const head = tailRows.highest_seq;
+  dispatch({ kind: "frames", frames: applyFrames ? (tail.frames ?? []) : [], rows, head, oldestSeq: cursor });
+  caughtUp.filter(isRows).forEach(dispatch);
   // The dial reads this ref before React commits the dispatches above, so hand the cursor over explicitly.
   if (reached !== null && reached > lastSeq.current) lastSeq.current = reached;
   setHasMoreOlder(hasMore);
@@ -227,7 +228,8 @@ async function fetchForward(
     ]);
     if (!res.ok || (rowsRes && !rowsRes.ok)) return null;
     const data = (await res.json()) as ReplayPageResponse;
-    const pageRows = rowsOnly ? (data.rows ?? []) : rowsRes ? await readRows(rowsRes) : [];
+    const rowsData = rowsRes ? ((await rowsRes.json()) as ReplayPageResponse) : data;
+    const pageRows = rowsData.rows ?? [];
     signal.throwIfAborted();
     if (target === null) {
       target = data.highest_seq;
@@ -243,7 +245,8 @@ async function fetchForward(
     }
     overlapped = false;
     if ((data.frames ?? []).length > 0 || pageRows.length > 0) {
-      dispatch({ kind: "frames", frames: data.frames ?? [], rows: toActivityRows(pageRows, sid) });
+      const rows = legs === "frames" ? undefined : toActivityRows(pageRows, sid);
+      dispatch({ kind: "frames", frames: data.frames ?? [], rows, head: rowsData.highest_seq });
     }
     const next = data.next_cursor;
     if (!(data.has_more && next != null && next > cursor && next < target)) break;
@@ -253,18 +256,27 @@ async function fetchForward(
   return target;
 }
 
-/** Fetch the page below `before`. Returns whether more older history remains, or null on failure. */
+/**
+ * Page back from `before` until a page has rows: one can come back without any, its only row withdrawn since.
+ * Returns whether more older history remains, or null on failure.
+ */
 export async function fetchOlderPage(
   sid: string,
   before: number,
   dispatch: Dispatch,
   signal: AbortSignal,
 ): Promise<boolean | null> {
-  const res = await getReplay(sid, `before=${before}&limit=${REPLAY_PAGE_SIZE}&view=rows`, signal);
-  if (!res.ok) return null;
-  const data = (await res.json()) as ReplayPageResponse;
-  signal.throwIfAborted();
-  const rows = toActivityRows(data.rows ?? [], sid);
-  if (rows.length > 0) dispatch({ kind: "prepend", rows, oldestSeq: data.next_cursor ?? before });
-  return data.has_more ?? false;
+  let cursor = before;
+  for (;;) {
+    const res = await getReplay(sid, `before=${cursor}&limit=${REPLAY_PAGE_SIZE}&view=rows`, signal);
+    if (!res.ok) return null;
+    const data = (await res.json()) as ReplayPageResponse;
+    signal.throwIfAborted();
+    const rows = toActivityRows(data.rows ?? [], sid);
+    const next = data.next_cursor ?? cursor;
+    const hasMore = (data.has_more ?? false) && next < cursor;
+    dispatch({ kind: "prepend", rows, head: data.highest_seq, oldestSeq: next });
+    if (rows.length > 0 || !hasMore) return hasMore;
+    cursor = next;
+  }
 }

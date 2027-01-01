@@ -191,6 +191,10 @@ async fn local_start_refusals_keep_the_specific_safe_message() {
             ApiErrorCode::SandboxLoginUnsupported,
             "use host_seed or Docker/Podman",
         ),
+        (
+            ApiErrorCode::SandboxRefused,
+            "copy the conversation out of its sandbox container first",
+        ),
     ] {
         let mut response = hyper::Response::builder()
             .status(code.status())

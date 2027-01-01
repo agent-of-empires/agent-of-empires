@@ -165,6 +165,22 @@ fn classify_running_probe(result: Result<bool>) -> Probe {
     }
 }
 
+/// Removes each container with `remove`, up to the first failure.
+pub fn remove_each(
+    containers: &[DockerContainer],
+    remove: impl Fn(&DockerContainer) -> Teardown,
+) -> Teardown {
+    let mut outcome = Teardown::AlreadyGone;
+    for container in containers {
+        match remove(container) {
+            Teardown::AlreadyGone => {}
+            Teardown::Removed => outcome = Teardown::Removed,
+            failed @ Teardown::Failed(_) => return failed,
+        }
+    }
+    outcome
+}
+
 pub struct DockerContainer {
     pub name: String,
     pub image: String,
@@ -184,6 +200,15 @@ impl DockerContainer {
         format!("{SANDBOX_NAME_PREFIX}{}", truncate_id(session_id, 8))
     }
 
+    /// Container `id`, asked for with the program and routing a stored row recorded.
+    pub(crate) fn recorded(snapshot: &RuntimeExecutionSnapshot, id: &str) -> Self {
+        Self {
+            name: id.to_owned(),
+            image: String::new(),
+            runtime: ContainerRuntime::recorded(snapshot),
+        }
+    }
+
     pub fn from_session_id(session_id: &str) -> Self {
         Self::new(session_id, "", get_container_runtime())
     }
@@ -193,6 +218,15 @@ impl DockerContainer {
     }
 
     /// Best effort: an unpinned container is left running by a structured stop, never failed.
+    /// The record this container was made from, see [`Self::recorded`].
+    pub(crate) fn recorded_pin(&self) -> Option<crate::session::SandboxPin> {
+        let runtime = self.runtime.base.recorded.as_deref()?.reachable();
+        Some(crate::session::SandboxPin {
+            runtime,
+            container_id: self.name.clone(),
+        })
+    }
+
     pub(crate) fn pin(
         &self,
         id: &str,

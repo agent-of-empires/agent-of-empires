@@ -677,10 +677,14 @@ impl Instance {
         options: ResumeLaunchOptions,
     ) -> Result<StartOutcome> {
         let generation = reservation.generation;
+        let discard = options
+            .discard_sandbox_container
+            .then(|| self.pick_discard_runtime(storage, generation, false))
+            .transpose()?;
         let reservation = match self.prepare_reserved_launch_hooks(
             storage,
             options.restart,
-            options.discard_sandbox_container,
+            discard.as_deref(),
             reservation,
         ) {
             Ok(reservation) => reservation,
@@ -836,28 +840,71 @@ impl Instance {
         }
     }
 
+    /// Picks the runtime this restart launches on and the containers it removes. A removal the
+    /// user did not ask for is refused while one of them may hold the only copy.
+    pub fn pick_discard_runtime(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        generation: u64,
+        user_asked: bool,
+    ) -> Result<Vec<DockerContainer>> {
+        let picked = (|| {
+            let config = storage.launch_configuration(self.repo_config_path())?;
+            let runtime = config.global.sandbox.container_runtime;
+            if self.sandbox_info.is_none() {
+                return Ok(Vec::new());
+            }
+            if !user_asked {
+                self.ensure_sandbox_launch_target_matches(&runtime.into())?;
+            }
+            self.sandbox_info.as_mut().unwrap().container_runtime = Some(runtime);
+            if user_asked {
+                let mut containers = self.sandbox_containers();
+                // Explicit Recreate also removes the selected launch container: a saved route
+                // and ID do not stand for the session's name on the newly selected endpoint.
+                let selected = DockerContainer::from_session_id(&self.id);
+                let runtime = selected.runtime();
+                if runtime.is_installed() && !containers.iter().any(self.launch_uses(runtime)) {
+                    containers.push(selected);
+                }
+                return Ok(containers);
+            }
+            Ok(self.ensure_sandbox_removable()?)
+        })();
+        if let Err(error) = &picked {
+            self.fail_reserved_launch(storage, generation, error, None, None);
+        }
+        picked
+    }
+
     pub fn discard_reserved_restart_container(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
+        discard: &[DockerContainer],
     ) -> Result<()> {
         let planned = if self.is_structured() && self.sandbox_info.is_some() {
             self.ensure_workspace_mount_is_project(storage, true)
         } else {
             Ok(())
         };
-        if let Err(error) = planned.and_then(|()| self.discard_stale_sandbox_container()) {
+        if let Err(error) = planned
+            .and_then(|()| self.discard_stale_sandbox_containers(discard))
+            .and_then(|()| self.forget_discarded_container(storage))
+        {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
         Ok(())
     }
 
+    /// `discard` holds the containers [`Self::pick_discard_runtime`] picked, if this launch
+    /// replaces them.
     pub fn prepare_reserved_launch_hooks(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         restart: bool,
-        discard_sandbox_container: bool,
+        discard: Option<&[DockerContainer]>,
         reservation: LaunchReservation,
     ) -> Result<PreparedLaunchReservation> {
         let LaunchReservation {
@@ -873,8 +920,14 @@ impl Instance {
             }
         }
 
-        let retired = if discard_sandbox_container && self.is_sandboxed() && !self.is_structured() {
-            let result = self.retire_and_discard_terminal_sandbox(revival.as_ref());
+        let discard = discard.filter(|_| self.is_sandboxed() && !self.is_structured());
+        let retired = if let Some(discard) = discard {
+            let result = self
+                .retire_and_discard_terminal_sandbox(revival.as_ref(), discard)
+                .and_then(|publication| {
+                    self.forget_discarded_container(storage)?;
+                    Ok(publication)
+                });
             match result {
                 Ok(publication) => Some(publication),
                 Err(error) => {
@@ -922,13 +975,28 @@ impl Instance {
 
     /// That plugin says with `session.capture.exists` whether a conversation was written.
     pub(super) fn plugin_captures_last_launch(&self) -> bool {
-        self.plugin_captures(self.active_execution.as_ref())
+        self.plugin_captures(
+            self.active_execution.as_ref(),
+            self.unresolved_launch.as_ref(),
+        )
     }
 
-    pub(super) fn plugin_captures(&self, launch: Option<&ActiveExecution>) -> bool {
-        launch
-            .and_then(|active| active.capture_plugin.as_deref())
-            .is_some_and(|plugin| crate::plugin::agent_integration::owns_capture(self, plugin))
+    /// `unresolved` stands in for a launch that has no `active` execution.
+    pub(super) fn plugin_captures(
+        &self,
+        active: Option<&ActiveExecution>,
+        unresolved: Option<&crate::session::UnresolvedLaunch>,
+    ) -> bool {
+        let plugin = match active {
+            Some(active) => active.capture_plugin.as_deref(),
+            None => unresolved.map(|launch| launch.plugin.as_str()),
+        };
+        plugin.is_some_and(|plugin| {
+            self.declared_agent().is_some_and(|agent| {
+                // An execution names its plugin only if that one can report.
+                agent.owns_capture(plugin) && (active.is_some() || agent.captures_launches())
+            })
+        })
     }
 
     fn transcript_on_disk(
@@ -959,6 +1027,19 @@ impl Instance {
         self.active_execution
             .as_ref()
             .filter(|active| pin.session_id == sid && active.launch_id == pin.launch_id)
+    }
+
+    /// As [`Self::launch_reported_unwritten`], for a last launch that resolved no execution. Two
+    /// such launches have no identity to compare, so the same plugin must own both.
+    pub(super) fn unresolved_launch_reported_unwritten(&self, sid: &str) -> bool {
+        self.unwritten_pin
+            .as_ref()
+            .zip(self.unresolved_launch.as_ref())
+            .is_some_and(|(pin, launch)| {
+                pin.session_id == sid
+                    && pin.launch_id == launch.launch_id
+                    && crate::plugin::agent_integration::owns_capture(self, &launch.plugin)
+            })
     }
 
     /// Drops a spent fork parent, and returns a pending one whose child is absent.
@@ -1441,21 +1522,21 @@ impl Instance {
     fn retire_and_discard_terminal_sandbox(
         &self,
         revival: Option<&RevivalTarget>,
+        discard: &[DockerContainer],
     ) -> Result<Option<PrimeRootPublication>> {
         let publication = self.prime_root_publication(true);
         self.kill_for_revival_locked(revival)?;
-        self.discard_stale_sandbox_container()?;
+        self.discard_stale_sandbox_containers(discard)?;
         Ok(publication)
     }
 
     /// A failure fails the restart: relaunching into the old container would run the new tool
     /// against the previous tool's config store.
-    fn discard_stale_sandbox_container(&self) -> Result<()> {
-        if !self.is_sandboxed() {
+    fn discard_stale_sandbox_containers(&self, containers: &[DockerContainer]) -> Result<()> {
+        let Some(sandbox) = self.sandbox_info.as_ref().filter(|sandbox| sandbox.enabled) else {
             return Ok(());
-        }
-        let container = DockerContainer::from_session_id(&self.id);
-        match container.discard() {
+        };
+        match self.discard_sandbox_containers_for(containers, &sandbox.runtime()) {
             crate::containers::Teardown::Removed => {
                 tracing::info!(
                     target: "containers.runtime",
@@ -1468,7 +1549,7 @@ impl Instance {
             crate::containers::Teardown::Failed(e) => anyhow::bail!(
                 "failed to remove sandbox container {}; remove it before restarting, or the \
                  restart reuses it: {e}",
-                container.name
+                DockerContainer::generate_name(&self.id)
             ),
         }
     }
@@ -1487,7 +1568,7 @@ impl Instance {
         let Some(sid) = self
             .acp_session_id
             .as_deref()
-            .filter(|sid| self.resume_probe_failed_sid.as_deref() == Some(*sid))
+            .filter(|sid| self.has_failed_resume_probe(sid))
         else {
             return Ok(());
         };
@@ -1547,7 +1628,7 @@ impl Instance {
 
         // A pin reconstructed from capture is not a new assertion. The normal
         // launch preflight still has to attest any exact target that we admit.
-        if self.resume_probe_failed_sid.as_deref() == Some(sid)
+        if self.has_failed_resume_probe(sid)
             && !((manual_terminal_start || policy == ResumeAttemptPolicy::ExplicitTerminalHandoff)
                 && matches!(intent, ResumeIntent::Use(_))
                 && binding.is_some_and(|binding| {
@@ -2164,6 +2245,7 @@ command = "prime-agent"
                     before_start_hook_env: Vec::new(),
                     container_workdir: None,
                     workspace_root_identity: None,
+                    container_runtime: None,
                 });
             }
             let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
@@ -2861,6 +2943,29 @@ command = "prime-agent"
     }
 
     #[test]
+    #[serial]
+    fn legacy_interrupted_retry_cannot_admit_another_birth() {
+        let temp = tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let sid = "44444444-4444-4444-8444-444444444444";
+        let mut row = Instance::new("interrupted-retry", temp.path().to_str().unwrap());
+        row.tool = "claude".into();
+        row.agent_session_id = Some(sid.into());
+        row.unwritten_retry = Some(UnwrittenRetry {
+            session_id: sid.into(),
+            generation: row.lifecycle_generation,
+        });
+        let error = row
+            .check_resume_attempt(ResumeAttemptPolicy::Automatic)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+            ManagedResumeCause::PreviousProbeFailed,
+        );
+        assert_eq!(row.unwritten_retry.unwrap().session_id, sid);
+    }
+
+    #[test]
     fn failed_probe_guidance_does_not_offer_rebinding_a_sandbox_transcript() {
         let sid = "44444444-4444-4444-8444-444444444444";
         for tool in ["pi", "omp"] {
@@ -3174,6 +3279,10 @@ command = "prime-agent"
                 plugin: "recovered-plugin".into(),
                 command: "claude".into(),
             };
+            let mut sandbox_launch =
+                crate::session::test_support::sandbox_launch_record(root.path(), "recovered");
+            sandbox_launch.container.runtime.kind =
+                crate::session::ContainerRuntimeName::AppleContainer;
             storage
                 .update(|rows, _| {
                     let stored = rows.iter_mut().find(|stored| stored.id == row.id).unwrap();
@@ -3195,6 +3304,7 @@ command = "prime-agent"
                             capture_started_at: None,
                             launch_executable: None,
                             launch_declaration: Some(declaration.clone()),
+                            sandbox_launch: Some(sandbox_launch.clone()),
                             omp_capture_metadata: None,
                         })
                     });
@@ -3226,6 +3336,12 @@ command = "prime-agent"
                 }
             );
             assert_eq!(stored.launch_declaration, matches.then_some(declaration));
+            // The recovery stores no container id, so the launch alone names the container.
+            assert_eq!(
+                stored.sandbox_container().name == sandbox_launch.container.id,
+                matching_receipt.is_some()
+            );
+            assert_eq!(stored.sandbox_launch, matches.then_some(sandbox_launch));
             let current = row.capture_revival_target().unwrap().unwrap();
             assert_eq!(current.pane.identity, receipt.identity);
         }
@@ -3870,7 +3986,8 @@ command = "prime-agent"
         let (_pane, observation) = observed_dead_resume_fixture(&instance);
         let target = instance.capture_revival_target().unwrap().unwrap();
         let (peer, pid, birth) = add_live_probe_peer(&observation.identity.pane_id);
-        let result = instance.retire_and_discard_terminal_sandbox(Some(&target));
+        let result = instance
+            .retire_and_discard_terminal_sandbox(Some(&target), &instance.sandbox_containers());
         assert!(matches!(result, Err(error) if error.is::<LaunchIndeterminateCause>()));
         assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
         assert_eq!(
@@ -4081,10 +4198,10 @@ command = "prime-agent"
                 .unwrap();
             started.inherit_process_runtime(inst);
             inst = started;
-            inst.prepare_reserved_launch_hooks(&storage, false, false, reservation)
+            inst.prepare_reserved_launch_hooks(&storage, false, None, reservation)
                 .unwrap();
         } else {
-            inst.prepare_reserved_launch_hooks(&storage, true, false, reservation)
+            inst.prepare_reserved_launch_hooks(&storage, true, None, reservation)
                 .unwrap();
         }
         inst.reconcile_from_store(&storage).unwrap();

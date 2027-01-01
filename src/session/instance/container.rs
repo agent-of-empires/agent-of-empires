@@ -38,7 +38,8 @@
 
 use super::*;
 use crate::session::sandbox_login::LaunchAuth;
-use crate::session::{SessionStore, Storage};
+use crate::session::unmounted_store::{self, run_container_script};
+use crate::session::{SandboxRefusal, SessionStore, Storage};
 
 const IDENTITY_PUBLISHER_DEPENDENCY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(2);
@@ -84,6 +85,61 @@ fn identity_publisher_mount_matches(
 ) -> Result<bool> {
     Ok(container.mount_fingerprint_matches(config)? == Some(true))
 }
+
+/// Links each target, path pair of its arguments.
+fn home_link_script(created: bool) -> String {
+    let test = if created {
+        ""
+    } else {
+        r#"[ -e "$2" ] || [ -L "$2" ] || "#
+    };
+    format!(r#"while [ $# -gt 1 ]; do {test}ln -sfn "$1" "$2" || exit 1; shift 2; done"#)
+}
+
+/// Make `config.home_links` in the container. A new container's image may ship the file, so
+/// its links replace whatever is there; a reused one keeps what it has, be it a mount or a
+/// file the agent put in the link's place. None is made under a mount the container really has,
+/// whatever `config` says: there it would replace the user's own file on the host.
+fn link_home_files(
+    container: &containers::DockerContainer,
+    config: &crate::containers::ContainerConfig,
+    created: bool,
+) -> Result<()> {
+    if config.home_links.is_empty() {
+        return Ok(());
+    }
+    let mounts = container
+        .inspect()?
+        .context("the container runtime did not report the mounts")?
+        .bind_mounts;
+    let mut paths = Vec::new();
+    for link in &config.home_links {
+        match mounts
+            .iter()
+            .find(|mount| Path::new(&link.path).starts_with(&mount.container_path))
+        {
+            Some(mount) => tracing::warn!(target: "containers.runtime", name = %container.name,
+                path = %link.path, mount = %mount.container_path, host = %mount.host_path,
+                "a mount covers this home file, so the agent uses the mount's file instead of the one AoE maintains"),
+            None => paths.extend([link.target.as_str(), link.path.as_str()]),
+        }
+    }
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let output = run_container_script(container, &home_link_script(created), &paths)?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+/// The next step for a launch whose home files could not be linked.
+const LINK_FAILURE_STEP: &str =
+    "The agent was not started. Start the session again. If this repeats, check \
+    that the sandbox image has `ln` and lets its user write to /root.";
 
 /// How long a resolved `host_hooks.before_start` environment stays good for the next
 /// container come-up. A session held longer re-runs the hook, so it never starts on a stale
@@ -394,6 +450,357 @@ impl Instance {
                 .unwrap_or(false)
     }
 
+    /// Every container the stored row names, with the runtime that was asked for it. A launch
+    /// record counts whatever the container id says: a recovered launch stores no id. A pin does
+    /// not beside another id: only a launch stores one, after it checked the pinned container.
+    fn recorded_containers(&self) -> Vec<(&containers::RuntimeExecutionSnapshot, &str)> {
+        let id = self
+            .sandbox_info
+            .as_ref()
+            .and_then(|sandbox| sandbox.container_id.as_ref());
+        let pinned = self
+            .sandbox_pin
+            .as_ref()
+            .filter(|pin| id.is_none_or(|id| *id == pin.container_id))
+            .map(|pin| (&pin.runtime, pin.container_id.as_str()));
+        let unborn = self
+            .native_birth_checkpoint
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.sandbox_launch.as_ref());
+        let handed_off = self
+            .terminal_handoff
+            .as_ref()
+            .and_then(|handoff| handoff.launch.as_ref())
+            .and_then(|launch| launch.sandbox_launch.as_ref());
+        let launched = [self.sandbox_launch.as_ref(), unborn, handed_off]
+            .into_iter()
+            .flatten()
+            .map(|launch| (&launch.container.runtime, launch.container.id.as_str()));
+        let active = self
+            .active_execution
+            .as_ref()
+            .and_then(|execution| execution.container.as_ref())
+            .map(|container| (&container.runtime, container.id.as_str()));
+        let older = self
+            .older_sandbox_pins
+            .iter()
+            .map(|pin| (&pin.runtime, pin.container_id.as_str()));
+        pinned
+            .into_iter()
+            .chain(active)
+            .chain(launched)
+            .chain(older)
+            .collect()
+    }
+
+    /// Every recorded container, on its saved endpoint and by its exact ID. A runtime without
+    /// a record falls back to the session's name. Apple also retains its legacy name lookup:
+    /// its containers may hold the only copy of the conversation.
+    pub fn sandbox_containers(&self) -> Vec<DockerContainer> {
+        let records = self.recorded_containers();
+        let mut found: Vec<DockerContainer> = Vec::new();
+        let mut runtimes = Vec::new();
+        for (snapshot, id) in &records {
+            if id.is_empty() {
+                continue;
+            }
+            if !found.iter().any(|other| {
+                other.name == *id && other.runtime().recorded_route() == Some(snapshot)
+            }) {
+                found.push(DockerContainer::recorded(snapshot, id));
+            }
+        }
+        // An older AoE stored no record, but Apple Container's id is the name.
+        let sandbox = self.sandbox_info.as_ref();
+        let named = sandbox.is_some_and(|sandbox| {
+            sandbox.container_id.as_deref() == Some(&DockerContainer::generate_name(&self.id))
+        });
+        if records.is_empty() && named {
+            runtimes.push(containers::ContainerRuntime::apple_container());
+        }
+        runtimes.extend(sandbox.map(|sandbox| sandbox.runtime()));
+        runtimes.push(containers::get_container_runtime());
+        for runtime in runtimes {
+            let container = DockerContainer::new(&self.id, "", runtime);
+            let known = found.iter().any(|other| {
+                let other_runtime = other.runtime();
+                other_runtime.kind == container.runtime().kind
+                    && (!other_runtime.file_mount_drops_directory()
+                        || !other_runtime.is_recorded()
+                        || (other.name == container.name && other_runtime.is_installed()))
+            });
+            if !known {
+                found.push(container);
+            }
+        }
+        found
+    }
+
+    /// The Apple containers of [`Self::sandbox_containers`] on record, each with the runtime
+    /// that was asked for it.
+    pub fn recorded_apple_containers(&self) -> Vec<super::SandboxPin> {
+        self.sandbox_containers()
+            .iter()
+            .filter(|container| container.runtime().kind == containers::RuntimeKind::AppleContainer)
+            .filter_map(DockerContainer::recorded_pin)
+            .collect()
+    }
+
+    /// The container to stop, watch or clean up in: the first of [`Self::sandbox_containers`]
+    /// on a runtime that is installed. Not for a check of what a container holds.
+    pub fn sandbox_container(&self) -> DockerContainer {
+        let mut containers = self.sandbox_containers();
+        let reachable = containers
+            .iter()
+            .position(|container| container.runtime().is_installed());
+        containers.swap_remove(reachable.unwrap_or(0))
+    }
+
+    /// The container the agent's last launch ran in, preferring its active execution.
+    pub(crate) fn agent_container(&self) -> Option<&containers::ContainerExecutionSnapshot> {
+        match (&self.active_execution, &self.sandbox_launch) {
+            (Some(active), _) => active.container.as_ref(),
+            (None, launch) => launch.as_ref().map(|launch| &launch.container),
+        }
+    }
+
+    /// Refuses when removing the session's containers would delete the only copy of its
+    /// conversation. Returns the containers it checked: an automatic removal removes only those,
+    /// because the runtime setting may change before the next [`Self::sandbox_containers`].
+    pub fn ensure_sandbox_removable(&self) -> Result<Vec<DockerContainer>, SandboxRefusal> {
+        let containers = self.sandbox_containers();
+        for container in &containers {
+            unmounted_store::ensure_removable(container, &self.id)?;
+        }
+        Ok(containers)
+    }
+
+    /// Removes every container of the session, unchecked: for a removal the user asked for.
+    /// A missing nonconfigured runtime or recorded Apple program does not hold it up.
+    pub fn remove_sandbox_containers(
+        &self,
+        remove: impl Fn(&DockerContainer) -> containers::Teardown,
+    ) -> containers::Teardown {
+        use containers::{error::DockerError, Teardown};
+        let configured = containers::get_container_runtime().kind;
+        containers::remove_each(&self.sandbox_containers(), |container| {
+            match remove(container) {
+                Teardown::Failed(DockerError::NotInstalled)
+                    if (container.runtime().file_mount_drops_directory()
+                        && container.runtime().is_recorded())
+                        || container.runtime().kind != configured =>
+                {
+                    self.left_behind(container, &DockerError::NotInstalled)
+                }
+                outcome => outcome,
+            }
+        })
+    }
+
+    /// Discards `containers` for a launch on `runtime`. A failure stops it only where the launch
+    /// could reuse the container.
+    pub fn discard_sandbox_containers_for(
+        &self,
+        containers: &[DockerContainer],
+        runtime: &containers::ContainerRuntime,
+    ) -> containers::Teardown {
+        use containers::{error::DockerError, Teardown};
+        let launched = self.launch_uses(runtime);
+        // Another Apple route may fail only when the launch's own container is removed here too.
+        let removes_launched = containers.iter().any(&launched);
+        containers::remove_each(containers, |container| match container.discard() {
+            Teardown::Failed(error)
+                if container.runtime().kind != runtime.kind
+                    || (container.runtime().file_mount_drops_directory()
+                        && container.runtime().is_recorded()
+                        && matches!(error, DockerError::NotInstalled))
+                    || (removes_launched && !launched(container)) =>
+            {
+                self.left_behind(container, &error)
+            }
+            outcome => outcome,
+        })
+    }
+
+    /// Whether a launch on `runtime` uses this container's full execution route, not merely
+    /// its endpoint and ID. Cleanup needs the configured fallback when a saved CLI is missing.
+    pub(super) fn launch_uses(
+        &self,
+        runtime: &containers::ContainerRuntime,
+    ) -> impl Fn(&DockerContainer) -> bool {
+        let name = DockerContainer::generate_name(&self.id);
+        let kind = runtime.kind;
+        let records = self.recorded_containers();
+        let has_records = records
+            .iter()
+            .any(|(snapshot, _)| snapshot.runtime().kind == kind);
+        let route = (runtime.file_mount_drops_directory() || has_records)
+            .then(|| containers::RuntimeExecutionSnapshot::capture(runtime).ok())
+            .flatten();
+        let id = route.as_ref().and_then(|route| {
+            if runtime.file_mount_drops_directory() {
+                Some(name.clone())
+            } else if records.iter().any(|(saved, _)| *saved == route) {
+                DockerContainer::recorded(route, &name).id().ok()
+            } else {
+                None
+            }
+        });
+        move |container| {
+            container.runtime().kind == kind
+                && match container.runtime().recorded_route() {
+                    Some(saved) => {
+                        Some(saved) == route.as_ref() && Some(&container.name) == id.as_ref()
+                    }
+                    None => container.name == name,
+                }
+        }
+    }
+
+    /// Refuses automatic reuse or replacement outside the recorded Docker/Podman identity.
+    /// Explicit Recreate includes the configured target before clearing its records.
+    pub fn ensure_sandbox_launch_target_matches(
+        &self,
+        runtime: &containers::ContainerRuntime,
+    ) -> Result<()> {
+        use containers::error::DockerError;
+
+        // Apple has its own only-copy and route admission; keep those refusals unchanged.
+        if runtime.file_mount_drops_directory() {
+            return Ok(());
+        }
+        let records = self.recorded_containers();
+        if !records
+            .iter()
+            .any(|(snapshot, id)| !id.is_empty() && snapshot.runtime().kind == runtime.kind)
+        {
+            return Ok(());
+        }
+        let route = containers::RuntimeExecutionSnapshot::capture(runtime)?;
+        let selected = DockerContainer::recorded(&route, &DockerContainer::generate_name(&self.id));
+        let id = match selected.id() {
+            Ok(id) => id,
+            Err(DockerError::ContainerNotFound(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        // Execution details such as cwd do not change the Docker/Podman target's identity.
+        if records.iter().any(|(snapshot, saved_id)| {
+            snapshot.kind == route.kind && snapshot.endpoint == route.endpoint && *saved_id == id
+        }) {
+            return Ok(());
+        }
+        Err(SandboxRefusal(
+            "The current container setup reaches a different container from the one saved for this Session. AoE cannot safely reuse or replace it. Restore the previous container setup, or use Recreate container in the web dashboard to replace both containers."
+                .to_owned(),
+        )
+        .into())
+    }
+
+    fn left_behind(
+        &self,
+        container: &DockerContainer,
+        error: &containers::error::DockerError,
+    ) -> containers::Teardown {
+        tracing::warn!(target: "containers.runtime", session = %self.id, name = %container.name, %error,
+            "left the old sandbox container behind");
+        containers::Teardown::AlreadyGone
+    }
+
+    /// Drops every record of the session's container once it was discarded on purpose. Records
+    /// that are only missing or disagree keep counting, see [`Self::recorded_containers`].
+    pub(crate) fn forget_sandbox_container(&mut self) {
+        self.sandbox_pin = None;
+        self.older_sandbox_pins.clear();
+        self.sandbox_launch = None;
+        if let Some(checkpoint) = self.native_birth_checkpoint.as_mut() {
+            checkpoint.sandbox_launch = None;
+        }
+        let handoff = self.terminal_handoff.as_mut();
+        if let Some(launch) = handoff.and_then(|handoff| handoff.launch.as_mut()) {
+            launch.sandbox_launch = None;
+        }
+        if let Some(sandbox) = self.sandbox_info.as_mut() {
+            sandbox.container_id = None;
+        }
+    }
+
+    /// [`Self::forget_sandbox_container`], also in the store.
+    pub(super) fn forget_discarded_container(&mut self, store: &dyn SessionStore) -> Result<()> {
+        self.forget_sandbox_container();
+        store.commit_metadata(&mut |rows, _| {
+            if let Some(row) = rows.iter_mut().find(|row| row.id == self.id) {
+                row.forget_sandbox_container();
+            }
+            Ok(())
+        })
+    }
+
+    /// Clears the record of a launch the row no longer describes, but keeps its Apple container
+    /// on record.
+    pub(super) fn retire_sandbox_launch(&mut self) {
+        let Some(launch) = self.sandbox_launch.take() else {
+            return;
+        };
+        let container = launch.container;
+        if container.runtime.runtime().file_mount_drops_directory() {
+            if let Some(sandbox) = self.sandbox_info.as_mut() {
+                sandbox.container_id = Some(container.id.clone());
+            }
+            self.sandbox_pin = Some(super::SandboxPin {
+                runtime: container.runtime,
+                container_id: container.id,
+            });
+        }
+    }
+
+    /// The pin of the container this row names, if it has one.
+    pub(crate) fn current_sandbox_pin(&self) -> Option<&super::SandboxPin> {
+        let id = self.sandbox_info.as_ref()?.container_id.as_deref();
+        self.sandbox_pin
+            .as_ref()
+            .filter(|pin| id == Some(pin.container_id.as_str()))
+    }
+
+    /// Takes the container `built` launches in. Its launch checked every older one.
+    pub fn adopt_built_sandbox(&mut self, built: &Self) {
+        self.sandbox_info.clone_from(&built.sandbox_info);
+        self.sandbox_pin.clone_from(&built.sandbox_pin);
+        self.older_sandbox_pins.clear();
+        self.sandbox_launch.clone_from(&built.sandbox_launch);
+    }
+
+    /// Refuses a launch while a container it does not reach holds, or may hold, the only copy.
+    fn ensure_no_only_copy_elsewhere(
+        &self,
+        previous: &[DockerContainer],
+        launch: &DockerContainer,
+        no_stop: bool,
+    ) -> Result<(), SandboxRefusal> {
+        let runtime = launch.runtime();
+        // A successful lookup on another Apple route proves only that the name is in use there.
+        let selected_route = (runtime.file_mount_drops_directory()
+            && previous.iter().any(|container| {
+                container.name == launch.name && container.runtime().is_recorded()
+            }))
+        .then(|| containers::RuntimeExecutionSnapshot::capture(runtime).ok())
+        .flatten();
+        previous
+            .iter()
+            .filter(|container| {
+                container.runtime().kind != runtime.kind
+                    || container.runtime().recorded_route().is_some_and(|saved| {
+                        container.name != launch.name || selected_route.as_ref() != Some(saved)
+                    })
+            })
+            .try_for_each(|container| {
+                if no_stop {
+                    unmounted_store::ensure_removable(container, &self.id)
+                } else {
+                    unmounted_store::ensure_replaceable(container, &self.id)
+                }
+            })
+    }
+
     fn move_sandbox_store_in(
         &self,
         store: &dyn SessionStore,
@@ -402,6 +809,8 @@ impl Instance {
         if container.is_running()? {
             return Ok(false);
         }
+        // The move removes the stopped container.
+        unmounted_store::ensure_removable(container, &self.id)?;
         store
             .migrate_sandbox_store(&self.id, container.runtime())
             .map_err(|error| {
@@ -418,12 +827,16 @@ impl Instance {
     }
 
     /// The name is the stable handle; a stored ID goes stale when the
-    /// container is recreated outside this session's launch path.
+    /// container is recreated outside this session's launch path. A launch record of another
+    /// container is older, and that one was checked before this one was picked.
     fn refresh_container_id(&mut self, container: &containers::DockerContainer) -> Result<()> {
         if let Some(sandbox) = self.sandbox_info.as_mut() {
             let id = container.id()?;
             // The container's own record, read by the ID stored beside it.
             sandbox.workspace_root_identity = container.workspace_root_identity(&id)?;
+            self.sandbox_pin = container.pin(&id, self.sandbox_pin.as_ref(), None);
+            self.sandbox_launch
+                .take_if(|launch| launch.container.id != id);
             sandbox.container_id = Some(id);
         }
         Ok(())
@@ -465,14 +878,23 @@ impl Instance {
             identity_publisher_mount_matches(container, config)?,
             || hook_runtime_available(container),
         );
-        self.refresh_container_id(container)?;
-        let id = self
-            .sandbox_info
-            .as_ref()
-            .and_then(|s| s.container_id.clone());
-        if let Some(id) = id {
-            self.sandbox_pin = container.pin(&id, self.sandbox_pin.as_ref(), None);
+        if let Err(error) = link_home_files(container, config, false) {
+            tracing::warn!(target: "containers.runtime", session = %self.id, name = %container.name,
+                error = %format_args!("{error:#}"), "could not link the home files in a reused container");
+            return Err(SandboxRefusal(format!(
+                "The agent's settings could not be connected to the sandbox. Nothing was deleted. {LINK_FAILURE_STEP}"
+            ))
+            .into());
         }
+        self.sandbox_notice = match unmounted_store::find(container) {
+            Ok(found) => Some(found.map(|found| found.notice(container, &self.id))),
+            Err(error) => {
+                tracing::warn!(target: "containers.runtime", session = %self.id, name = %container.name,
+                    error = %format_args!("{error:#}"), "could not check whether the agent store is mounted");
+                None
+            }
+        };
+        self.refresh_container_id(container)?;
         self.reconcile_container_workdir(container);
         container_config::ensure_folder_trust_config_for_active_agent(
             &self.tool,
@@ -509,7 +931,20 @@ impl Instance {
         run_hook: impl BeforeStartHook,
     ) -> Result<(containers::DockerContainer, bool)> {
         let guard = self.is_structured();
-        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, guard)
+        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, guard, false)
+    }
+
+    /// Prepares an auxiliary shell's container without stopping the agent that may use it.
+    /// Keep the row's view and reconciliation rules: this is not a destination preflight.
+    pub(super) fn ensure_container_for_terminal_in(
+        &mut self,
+        store: &dyn SessionStore,
+        cancel: &tokio_util::sync::CancellationToken,
+        launch_generation: Option<u64>,
+        run_hook: impl BeforeStartHook,
+    ) -> Result<(containers::DockerContainer, bool)> {
+        let guard = self.is_structured();
+        self.ensure_container_guarded(store, cancel, launch_generation, run_hook, guard, true)
     }
 
     fn ensure_container_guarded(
@@ -519,7 +954,9 @@ impl Instance {
         launch_generation: Option<u64>,
         mut run_hook: impl BeforeStartHook,
         acp_workspace_guard: bool,
+        no_stop: bool,
     ) -> Result<(containers::DockerContainer, bool)> {
+        let no_stop = no_stop || self.terminal_destination_preflight;
         let launch_config = store.launch_configuration(self.repo_config_path())?;
         let global_config = &launch_config.global;
         let profile_config = &launch_config.profile;
@@ -530,19 +967,23 @@ impl Instance {
             }
             Ok(())
         };
-        // Owned, because the pull below reads it after `self` is borrowed
-        // mutably again by the reconciliation steps in between.
-        let image = self
+        let previous = self.sandbox_containers();
+        let sandbox = self
             .sandbox_info
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Cannot ensure container for non-sandboxed session"))?
-            .image
-            .clone();
+            .ok_or_else(|| anyhow::anyhow!("Cannot ensure container for non-sandboxed session"))?;
+        // The pull below needs the image after reconciliation borrows `self` mutably.
+        let image = sandbox.image.clone();
         let container = DockerContainer::new(
             &self.id,
             &image,
             global_config.sandbox.container_runtime.into(),
         );
+        self.ensure_sandbox_launch_target_matches(container.runtime())?;
+        self.ensure_no_only_copy_elsewhere(&previous, &container, no_stop)?;
+        if let Some(sandbox) = &mut self.sandbox_info {
+            sandbox.container_runtime = Some(global_config.sandbox.container_runtime);
+        }
         // A come-up resolves its `before_start` environment, and gates on it again if it has
         // to mint, before any destructive step below (store move, container removal, image
         // pull): a refusal then leaves everything as it was. A running container comes up
@@ -553,6 +994,7 @@ impl Instance {
             && !container.is_running()?
         {
             self.ensure_before_start_env(true, &launch_config, &mut run_hook)?;
+            self.ensure_sandbox_launch_target_matches(container.runtime())?;
             self.before_start_minted_for_launch = true;
         }
         // Migration takes the transition lock exclusively, before the shared guard below.
@@ -576,16 +1018,22 @@ impl Instance {
         // still permits reuse, never removal.
         if container.exists()? {
             let reloaded = self.try_reconcile_from_store(store);
+            self.ensure_sandbox_launch_target_matches(container.runtime())?;
             if container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false) {
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
                 )?;
+                if no_stop {
+                    unmounted_store::ensure_removable(&container, &self.id)?;
+                } else {
+                    unmounted_store::ensure_replaceable(&container, &self.id)?;
+                }
                 tracing::info!(
                     target: "containers.runtime",
                     session = %self.id,
                     "removing sandbox container built for another tool; it will be recreated"
                 );
-                if self.terminal_destination_preflight && container.is_running()? {
+                if no_stop && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
                 }
                 if acp_workspace_guard {
@@ -653,6 +1101,9 @@ impl Instance {
                     )?,
                 );
                 **transition = instance.container_transition_lock()?;
+                instance.ensure_sandbox_launch_target_matches(
+                    &global_config.sandbox.container_runtime.into(),
+                )?;
                 store.check_available()
             },
         );
@@ -664,6 +1115,7 @@ impl Instance {
             if self.sandbox_store_generation >= container_config::CURRENT_SANDBOX_STORE_GENERATION
                 && container.sandbox_store_generation_matches()? == Some(false)
             {
+                unmounted_store::ensure_removable(&container, &self.id)?;
                 anyhow::bail!(
                     "running sandbox {} uses a legacy store generation; stop it before relaunch",
                     self.id
@@ -679,6 +1131,7 @@ impl Instance {
             }
             // Still rotating the copy in its store.
             if self.predates_shared_credential(&container, &command, &profile_config.session)? {
+                unmounted_store::ensure_removable(&container, &self.id)?;
                 anyhow::bail!(
                     "running sandbox {} predates the shared credential file; stop it, then relaunch to rebuild it",
                     self.id
@@ -713,6 +1166,7 @@ impl Instance {
         let mut recreate = false;
         if container.exists()? {
             if container.sandbox_store_generation_matches()? == Some(false) {
+                unmounted_store::ensure_removable(&container, &self.id)?;
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
@@ -739,6 +1193,7 @@ impl Instance {
                 // refreshes.
                 recreate = container.shared_credential_mounts_match(&config)? == Some(false);
                 if recreate {
+                    unmounted_store::ensure_removable(&container, &self.id)?;
                     if acp_workspace_guard {
                         self.ensure_config_mounts_project(&config)?;
                     }
@@ -844,6 +1299,29 @@ impl Instance {
         let root_before = Self::open_workspace_root(&config);
         config.workspace_root_identity = root_before.as_ref().map(|(_, identity)| *identity);
         let (container_id, created) = container.create(&config)?;
+        self.sandbox_notice = Some(None);
+        if let Err(error) = link_home_files(&container, &config, created) {
+            tracing::warn!(target: "containers.runtime", session = %self.id, id = %container_id, created,
+                error = %format_args!("{error:#}"), "could not link the home files in the sandbox container");
+            // Kept, the next launch would reuse it without the agent's settings.
+            if created {
+                if let Err(cleanup) = container.remove_created(&container_id) {
+                    tracing::warn!(target: "containers.runtime", session = %self.id, id = %container_id,
+                        error = %cleanup, "could not remove the unlinked sandbox container");
+                    return Err(SandboxRefusal(
+                        "The sandbox could not be set up, and its new container could not be removed. The agent was \
+                         not started. Your conversation is not in that container. Open this session's menu in the web \
+                         dashboard and choose More > Recreate container."
+                            .to_owned(),
+                    )
+                    .into());
+                }
+            }
+            return Err(SandboxRefusal(format!(
+                "The sandbox could not be set up. {LINK_FAILURE_STEP}"
+            ))
+            .into());
+        }
         // A timed-out create can return a container already there, built from
         // another config: its label, not this config's identity, describes it.
         if !created {
@@ -856,6 +1334,8 @@ impl Instance {
         );
 
         self.sandbox_pin = container.pin(&container_id, None, Some(&config));
+        // Every older container was checked above, and nothing ran in this one yet.
+        self.sandbox_launch = None;
         if let Some(ref mut sandbox) = self.sandbox_info {
             sandbox.container_id = Some(container_id);
             // Pin the workdir to exactly what the container was built with, so
@@ -1477,7 +1957,7 @@ impl Instance {
         }?;
         let gate = container_config::login_gate(
             mode,
-            containers::get_container_runtime().kind,
+            containers::ContainerRuntime::from(config.global.sandbox.container_runtime).kind,
             target.login,
             &self.launch_auth(
                 config,
@@ -1575,7 +2055,7 @@ impl Instance {
 
     /// Adopts the workdir of this session's live container without persisting it.
     pub fn adopt_live_container_workdir(&mut self) {
-        self.reconcile_container_workdir(&containers::DockerContainer::from_session_id(&self.id));
+        self.reconcile_container_workdir(&self.sandbox_container());
     }
 
     /// Get the container working directory for this instance.
@@ -2103,8 +2583,275 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         inst
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn recorded_container_cleanup_keeps_endpoint_and_id() {
+        use crate::containers::{ContainerExecutionSnapshot, ContainerRuntime, Teardown};
+        use crate::session::{test_support, ContainerRuntimeName as Name, SandboxPin};
+
+        for (kind, binary, route_key, runtime) in [
+            (
+                Name::Docker,
+                "docker",
+                "DOCKER_HOST",
+                ContainerRuntime::docker(),
+            ),
+            (
+                Name::Podman,
+                "podman",
+                "CONTAINER_HOST",
+                ContainerRuntime::podman(),
+            ),
+        ] {
+            let home = test_support::isolate_app_dir();
+            crate::session::config::update_config(|c| c.sandbox.container_runtime = kind).unwrap();
+            let root = home.path();
+            for endpoint in ["saved", "ambient"] {
+                std::fs::create_dir(root.join(endpoint)).unwrap();
+            }
+            let script = format!(
+                r#"#!/bin/sh
+root='{}'
+endpoint=${{{route_key}}}
+case "$endpoint" in
+  unix:///saved.sock) state="$root/saved" ;;
+  unix:///ambient.sock) state="$root/ambient" ;;
+  *) exit 2 ;;
+esac
+printf '%s|%s\n' "$endpoint" "$*" >> "$root/calls"
+printf '%s|%s|%s\n' "$endpoint" "$PWD" "$*" >> "$root/execution-calls"
+[ "$1 $2" = 'container inspect' ] && shift
+for id in "$@"; do :; done
+case "$1" in
+  inspect|stop|rm)
+    [ "$id" = "$(cat "$root/name")" ] && id=$(cat "$state/name")
+    [ -f "$state/$id" ] || {{ echo 'Error: No such container' >&2; exit 1; }} ;;
+esac
+case "$1" in
+  info) echo true ;;
+  inspect)
+    case "$*" in
+      *'.State.Running'*) cat "$state/$id" ;;
+      *'.Config.Entrypoint'*) echo 'null|false|null|0' ;;
+      *) echo "$id" ;;
+    esac ;;
+  stop) echo false > "$state/$id" ;;
+  rm) rm "$state/$id" ;;
+  volume) : ;;
+  *) exit 2 ;;
+esac
+"#,
+                root.display()
+            );
+            let _path = test_support::install_login_shell_path_command(root, binary, &script);
+            let _ambient = test_support::EnvGuard::set(&[(route_key, "unix:///ambient.sock")])
+                .and_unset(&["DOCKER_CONTEXT", "CONTAINER_CONNECTION"]);
+            let mut saved = {
+                let _route = test_support::EnvGuard::set(&[(route_key, "unix:///saved.sock")]);
+                containers::RuntimeExecutionSnapshot::capture(&runtime).unwrap()
+            };
+            // Model a launch before the Daemon's cwd changed, without process-wide chdir.
+            let saved_cwd = root.join("saved").canonicalize().unwrap();
+            saved.cwd = saved_cwd.clone();
+            let mut row = sandboxed_instance("claude");
+            let name = DockerContainer::generate_name(&row.id);
+            std::fs::write(root.join("name"), &name).unwrap();
+            std::fs::write(root.join("saved/name"), "saved-id").unwrap();
+            std::fs::write(root.join("ambient/name"), "unrelated-id").unwrap();
+            row.sandbox_info.as_mut().unwrap().container_id = Some("saved-id".into());
+            row.sandbox_info.as_mut().unwrap().container_runtime = Some(kind);
+            let pin = SandboxPin {
+                runtime: saved.clone(),
+                container_id: "saved-id".into(),
+            };
+            let container = ContainerExecutionSnapshot {
+                runtime: saved,
+                name,
+                id: "saved-id".into(),
+                mounts: Vec::new(),
+                shadow_mounts: Vec::new(),
+            };
+            for evidence in ["pin", "launch", "execution"] {
+                row.sandbox_pin = (evidence == "pin").then(|| pin.clone());
+                row.sandbox_launch = (evidence == "launch").then(|| SandboxLaunch {
+                    launch_id: "saved-launch".into(),
+                    container: container.clone(),
+                });
+                row.active_execution = (evidence == "execution").then(|| ActiveExecution {
+                    capture_plugin: None,
+                    launch_id: "saved-launch".into(),
+                    binding: serde_json::from_value(serde_json::json!({
+                        "agent": "claude", "filesystem": "container", "stores": [],
+                        "configuration": [], "cwd": "/workspace", "cwd_filesystem": "container",
+                    }))
+                    .unwrap(),
+                    capture: None,
+                    container: Some(container.clone()),
+                    container_cwd: None,
+                });
+                // Duplicate evidence must not hide a second ID on the same saved route.
+                row.older_sandbox_pins = vec![
+                    pin.clone(),
+                    SandboxPin {
+                        container_id: "older-id".into(),
+                        ..pin.clone()
+                    },
+                ];
+                assert!(row.recorded_apple_containers().is_empty());
+                for file in ["saved/saved-id", "saved/collision-id", "ambient/saved-id"] {
+                    std::fs::write(root.join(file), "true\n").unwrap();
+                }
+                std::fs::write(root.join("calls"), "").unwrap();
+                {
+                    let _route = test_support::EnvGuard::set(&[(route_key, "unix:///saved.sock")]);
+                    row.ensure_sandbox_launch_target_matches(&runtime).unwrap();
+                    let store = Storage::new_unwatched(&row.effective_profile()).unwrap();
+                    let mut automatic = row.clone();
+                    automatic.pick_discard_runtime(&store, 0, false).unwrap();
+                    let targets = row.sandbox_containers();
+                    // The same endpoint must not admit another immutable ID.
+                    std::fs::write(root.join("saved/name"), "collision-id").unwrap();
+                    assert!(row.ensure_sandbox_launch_target_matches(&runtime).is_err());
+                    assert!(!targets.iter().any(row.launch_uses(&runtime)));
+                    std::fs::write(root.join("saved/name"), "saved-id").unwrap();
+                }
+                // The same ID on a different endpoint is not the saved container either.
+                std::fs::write(root.join("ambient/name"), "saved-id").unwrap();
+                assert!(row.ensure_sandbox_launch_target_matches(&runtime).is_err());
+                assert!(!row
+                    .sandbox_containers()
+                    .iter()
+                    .any(row.launch_uses(&runtime)));
+                std::fs::write(root.join("ambient/name"), "unrelated-id").unwrap();
+                let calls = std::fs::read_to_string(root.join("calls")).unwrap();
+                assert!(!calls
+                    .lines()
+                    .any(|line| line.contains("|stop ") || line.contains("|rm ")));
+                std::fs::remove_file(root.join("saved/collision-id")).unwrap();
+                std::fs::remove_file(root.join("ambient/saved-id")).unwrap();
+                for action in ["stop", "discard", "purge"] {
+                    for file in ["saved/saved-id", "saved/older-id", "ambient/unrelated-id"] {
+                        std::fs::write(root.join(file), "true\n").unwrap();
+                    }
+                    std::fs::write(root.join("calls"), "").unwrap();
+                    std::fs::write(root.join("execution-calls"), "").unwrap();
+                    let targets = row.sandbox_containers();
+                    assert!(!targets.iter().any(row.launch_uses(&runtime)));
+                    match action {
+                        "stop" => {
+                            crate::session::worktree_edit::stop_sandbox_container(&row).unwrap()
+                        }
+                        "discard" => assert!(matches!(
+                            row.discard_sandbox_containers_for(&targets, &runtime),
+                            Teardown::Removed
+                        )),
+                        _ => assert!(matches!(
+                            row.remove_sandbox_containers(|c| c.teardown(&row.id)),
+                            Teardown::Removed
+                        )),
+                    }
+                    let calls = std::fs::read_to_string(root.join("calls")).unwrap();
+                    let mut mutations: Vec<_> = calls
+                        .lines()
+                        .filter(|line| line.contains("|stop ") || line.contains("|rm "))
+                        .collect();
+                    mutations.sort_unstable();
+                    let verb = if action == "stop" { "stop" } else { "rm -f -v" };
+                    assert_eq!(
+                        mutations,
+                        [
+                            format!("unix:///saved.sock|{verb} older-id"),
+                            format!("unix:///saved.sock|{verb} saved-id"),
+                        ],
+                        "{kind:?}, {evidence}, {action}"
+                    );
+                    let execution_calls =
+                        std::fs::read_to_string(root.join("execution-calls")).unwrap();
+                    let mut executed_mutations: Vec<_> = execution_calls
+                        .lines()
+                        .filter(|line| line.contains("|stop ") || line.contains("|rm "))
+                        .collect();
+                    executed_mutations.sort_unstable();
+                    assert_eq!(
+                        executed_mutations,
+                        [
+                            format!("unix:///saved.sock|{}|{verb} older-id", saved_cwd.display()),
+                            format!("unix:///saved.sock|{}|{verb} saved-id", saved_cwd.display()),
+                        ],
+                        "{kind:?}, {evidence}, {action} must execute from the saved cwd"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(root.join("ambient/unrelated-id")).unwrap(),
+                        "true\n"
+                    );
+                    for id in ["saved-id", "older-id"] {
+                        let file = root.join("saved").join(id);
+                        if action == "stop" {
+                            assert_eq!(std::fs::read_to_string(file).unwrap(), "false\n");
+                        } else {
+                            assert!(!file.exists());
+                        }
+                    }
+                }
+                // Explicit Recreate still removes the selected launch container as well.
+                let store = Storage::new_unwatched(&row.effective_profile()).unwrap();
+                let mut recreate = row.clone();
+                let targets = recreate.pick_discard_runtime(&store, 0, true).unwrap();
+                assert!(matches!(
+                    recreate.discard_sandbox_containers_for(&targets, &runtime),
+                    Teardown::Removed
+                ));
+                assert!(!root.join("ambient/unrelated-id").exists());
+            }
+            // A missing recorded CLI must fail the required configured-runtime cleanup,
+            // not fall back to the same name on the ambient endpoint or report success.
+            row.forget_sandbox_container();
+            row.active_execution = None;
+            let mut missing = pin.clone();
+            missing.runtime.program = root.join("missing-runtime");
+            row.sandbox_pin = Some(missing);
+            row.sandbox_info.as_mut().unwrap().container_id = Some("saved-id".into());
+            std::fs::write(root.join("ambient/unrelated-id"), "true\n").unwrap();
+            assert!(matches!(
+                row.remove_sandbox_containers(|c| c.discard()),
+                Teardown::Failed(containers::error::DockerError::NotInstalled)
+            ));
+            assert!(matches!(
+                row.discard_sandbox_containers_for(&row.sandbox_containers(), &runtime),
+                Teardown::Failed(containers::error::DockerError::NotInstalled)
+            ));
+            assert_eq!(
+                std::fs::read_to_string(root.join("ambient/unrelated-id")).unwrap(),
+                "true\n"
+            );
+            // Explicit Recreate must retain the working configured CLI as a fallback even
+            // when it reaches the same endpoint and ID as the missing saved executable.
+            {
+                let _route = test_support::EnvGuard::set(&[(route_key, "unix:///saved.sock")]);
+                std::fs::write(root.join("saved/saved-id"), "true\n").unwrap();
+                let store = Storage::new_unwatched(&row.effective_profile()).unwrap();
+                let mut recreate = row.clone();
+                let targets = recreate.pick_discard_runtime(&store, 0, true).unwrap();
+                assert!(matches!(
+                    recreate.discard_sandbox_containers_for(&targets, &runtime),
+                    Teardown::Removed
+                ));
+                assert!(!root.join("saved/saved-id").exists());
+            }
+            // Legacy rows without recorded evidence still use the configured name.
+            row.forget_sandbox_container();
+            crate::session::worktree_edit::stop_sandbox_container(&row).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(root.join("ambient/unrelated-id")).unwrap(),
+                "false\n"
+            );
+        }
     }
 
     fn set_shared_credential_mode(mode: SharedCredentialMode) {
@@ -2864,6 +3611,7 @@ mod tests {
             before_start_hook_env: Vec::new(),
             container_workdir: Some("/workspace/Thymeline-worktrees/groceries".to_string()),
             workspace_root_identity: None,
+            container_runtime: None,
         });
 
         inst.adopt_container_workdir(None);
@@ -3018,6 +3766,7 @@ mod tests {
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
             instance.sandbox_store_generation =
                 crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
@@ -3105,6 +3854,7 @@ mod tests {
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
             assert_eq!(
                 instance
@@ -3115,6 +3865,345 @@ mod tests {
                 "{tool}/{detect_as}"
             );
         }
+    }
+
+    /// An Apple container an older AoE created holds the only copy of its conversation: only the
+    /// user may remove it. (tool label, generation label, credential label, running, store mounted)
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn an_apple_container_with_the_only_copy_is_kept_and_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let runtime = crate::session::test_support::FakeAppleContainer::new(temp.path());
+        write_shared_credential(temp.path(), &usable_credential());
+        let project = crate::session::test_support::project_dir(temp.path());
+        for (tool, generation, credential, running, mounted) in [
+            ("claude", "2", true, true, false),
+            ("codex", "2", true, false, false),
+            ("codex", "2", true, true, false),
+            ("claude", "1", true, false, false),
+            ("claude", "2", false, false, false),
+            ("claude", "2", false, true, false),
+            ("codex", "2", true, false, true),
+        ] {
+            let case = format!("{tool} {generation} {credential} {running} {mounted}");
+            let mut inst = sandboxed_instance("claude");
+            inst.project_path = project.clone();
+            inst.sandbox_store_generation = container_config::CURRENT_SANDBOX_STORE_GENERATION;
+            super::test_helpers::admit_sandbox_fixture(&inst);
+            let shared = inst.build_container_config_for_test().unwrap();
+            let shared = shared.shared_credential_label();
+            let mut labels = vec![
+                ("com.agent-of-empires.sandbox-store-generation", generation),
+                ("com.agent-of-empires.agent-tool", tool),
+            ];
+            if credential {
+                labels.push(("com.agent-of-empires.shared-credential-mounts", &shared));
+            }
+            runtime.create_old(&inst.id, running, mounted, &labels);
+            runtime.forget_calls();
+
+            let result = inst.get_container_for_instance();
+            if mounted {
+                let removed = runtime.calls("delete");
+                assert_eq!(removed.len(), 1, "{case}: a mounted store loses nothing");
+                continue;
+            }
+            // Moving the worktree needs the container gone too.
+            let released = crate::session::worktree_edit::ensure_sandbox_container_released(&inst);
+            assert!(released.is_err(), "{case}");
+            assert!(runtime.calls("delete").is_empty(), "{case}");
+            let told = match result {
+                Ok(_) => inst.sandbox_notice.take().flatten().expect(&case),
+                Err(error) => error.to_string(),
+            };
+            let copy = format!(
+                "container cp {}:/root/.claude/projects '{}/.claude/sandbox-v2/{}'",
+                DockerContainer::generate_name(&inst.id),
+                temp.path().display(),
+                inst.id
+            );
+            assert!(told.contains(&copy), "{case}: {told}");
+            assert!(told.contains("More > Recreate container"), "{case}: {told}");
+            // A tool switch must not leave the old agent running, and `cp` needs it started.
+            let stopped = !runtime.calls("stop").is_empty();
+            assert_eq!(stopped, tool == "codex" && running, "{case}");
+            assert_eq!(
+                told.contains("container start"),
+                !running || stopped,
+                "{case}: {told}"
+            );
+        }
+    }
+
+    /// Links replace what a new container's image ships and keep what a reused one holds; a new
+    /// container that cannot be linked is removed.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn home_links_keep_a_reused_containers_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let runtime = crate::session::test_support::FakeAppleContainer::new(temp.path());
+        write_shared_credential(temp.path(), &usable_credential());
+        let mut inst = sandboxed_instance("claude");
+        inst.project_path = crate::session::test_support::project_dir(temp.path());
+        inst.sandbox_store_generation = container_config::CURRENT_SANDBOX_STORE_GENERATION;
+        super::test_helpers::admit_sandbox_fixture(&inst);
+        runtime.fail_links();
+        let error = inst.get_container_for_instance().err().expect("links fail");
+        assert_eq!(
+            runtime.calls("delete"),
+            ["delete -f new-container"],
+            "{error:#}"
+        );
+        assert!(!error.to_string().contains("read-only"), "{error}");
+
+        let (path, target) = (temp.path().join("file"), temp.path().join("store-file"));
+        for created in [false, true] {
+            std::fs::write(&path, "the agent's own").unwrap();
+            let status = std::process::Command::new("sh")
+                .args(["-c", &home_link_script(created), "sh"])
+                .args([&target, &path])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(path.is_symlink(), created);
+        }
+    }
+
+    /// A link under a mount would replace the user's file on the host. The container's own mounts
+    /// decide: the setting may be gone, and a run argument never was one.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_home_link_is_never_made_under_a_mount_the_container_has() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let runtime = crate::session::test_support::FakeAppleContainer::new(temp.path());
+        write_shared_credential(temp.path(), &usable_credential());
+        let bind = format!("{}:/root", temp.path().join("users-home").display());
+        let links = || {
+            let calls = runtime.calls("exec");
+            calls.iter().filter(|call| call.contains("ln -sfn")).count()
+        };
+        // (volumes, run arguments, links made for a new and for a reused container)
+        for (volumes, run_args, expected) in [
+            (vec![], vec![], [1, 1]),
+            (vec![bind.clone()], vec![], [0, 0]),
+            (vec![], vec!["-v".to_owned(), bind.clone()], [0, 0]),
+        ] {
+            let case = format!("{volumes:?} {run_args:?}");
+            let configure = |volumes: Vec<String>, run_args: Vec<String>| {
+                crate::session::config::update_config(|config| {
+                    config.sandbox.extra_volumes = volumes;
+                    config.sandbox.extra_run_args = run_args;
+                })
+                .unwrap();
+            };
+            configure(volumes, run_args);
+            let mut inst = sandboxed_instance("claude");
+            inst.project_path = crate::session::test_support::project_dir(temp.path());
+            inst.sandbox_store_generation = container_config::CURRENT_SANDBOX_STORE_GENERATION;
+            super::test_helpers::admit_sandbox_fixture(&inst);
+            let mut made = [0; 2];
+            for made in &mut made {
+                runtime.forget_calls();
+                inst.get_container_for_instance().expect(&case);
+                *made = links();
+                configure(vec![], vec![]);
+            }
+            assert_eq!(made, expected, "{case}");
+            runtime.remove();
+        }
+    }
+
+    /// Podman configured and answering, Docker without a container, and a row for `root`.
+    #[cfg(unix)]
+    fn podman_target(root: &Path) -> (impl Sized, Instance) {
+        use crate::session::test_support::{self, install_login_shell_path_command};
+        let home = test_support::isolate_app_dir_at(root);
+        write_shared_credential(root, &usable_credential());
+        let docker = install_login_shell_path_command(root, "docker", NO_CONTAINER);
+        let podman = install_login_shell_path_command(
+            root,
+            "podman",
+            "#!/bin/sh\ncase \"$*\" in info*) echo false ;; image*) ;; run*) echo podman-id ;;\n\
+             'exec -it'*) exec sleep 30 ;; exec*) ;;\n\
+             *) echo 'Error: No such container' >&2; exit 1 ;; esac\n",
+        );
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Podman;
+        })
+        .unwrap();
+        let mut inst = sandboxed_instance("claude");
+        inst.project_path = test_support::project_dir(root);
+        inst.sandbox_store_generation = container_config::CURRENT_SANDBOX_STORE_GENERATION;
+        super::test_helpers::admit_sandbox_fixture(&inst);
+        ((podman, docker, home), inst)
+    }
+
+    #[cfg(unix)]
+    const NO_CONTAINER: &str =
+        "#!/bin/sh\necho 'Error: No such container (container not found)' >&2\nexit 1\n";
+
+    /// A Structured session leaves only its pin as the record of the container its worker runs
+    /// in, so a paired terminal on another runtime must not make Stop lose it.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_structured_stop_reaches_the_container_a_paired_terminal_replaced() {
+        use crate::session::{test_support, ContainerRuntimeName as Name};
+        for (old, running) in [
+            (Name::Docker, true),
+            (Name::Docker, false),
+            (Name::AppleContainer, true),
+        ] {
+            let case = format!("{old:?}, running: {running}");
+            let temp = tempfile::tempdir().unwrap();
+            let (_guards, mut inst) = podman_target(temp.path());
+            inst.runtime = crate::session::View::Structured;
+            let (mut pin, calls) = test_support::fake_sandbox_pin(temp.path(), "old-id", 0, "");
+            pin.runtime.kind = old;
+            let answer = if old == Name::AppleContainer {
+                r#"[{"id":"old-id","status":"running","configuration":{"mounts":[]}}]"#.to_owned()
+            } else {
+                running.to_string()
+            };
+            let script = format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho '{answer}'\n",
+                calls.display()
+            );
+            std::fs::write(&pin.runtime.program, script).unwrap();
+            inst.sandbox_pin = Some(pin);
+            inst.sandbox_info.as_mut().unwrap().container_id = Some("old-id".into());
+            let store = Storage::new_unwatched(&inst.effective_profile()).unwrap();
+            store
+                .update(|rows, _| {
+                    rows.push(inst.clone());
+                    Ok(())
+                })
+                .unwrap();
+
+            inst.start_container_terminal_with_size(None).expect(&case);
+            inst.kill_container_terminal().unwrap();
+            let row = store.load().unwrap().remove(0);
+            assert_eq!(
+                row.sandbox_pin.as_ref().unwrap().container_id,
+                "podman-id",
+                "{case}"
+            );
+            let kinds: Vec<_> = row
+                .sandbox_containers()
+                .iter()
+                .map(|container| container.runtime().kind)
+                .collect();
+            assert_eq!(kinds[0], containers::RuntimeKind::Podman, "{case}");
+            assert_eq!(kinds.len(), 1 + usize::from(running), "{case}: {kinds:?}");
+            crate::session::worktree_edit::stop_pinned_sandbox_container(&row).expect(&case);
+            let log = std::fs::read_to_string(&calls).unwrap();
+            let stopped = log.lines().any(|call| call == "stop old-id");
+            assert_eq!(stopped, running, "{case}: {log}");
+        }
+    }
+
+    /// A paired terminal that builds the container on another runtime leaves the row on it, and
+    /// drops the older launch unless its agent may still run there.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_paired_terminal_leaves_the_records_on_the_container_it_built() {
+        use crate::session::{test_support, ContainerRuntimeName};
+        use crate::tmux::test_helpers::TmuxTestSession;
+        for (old, agent_runs) in [
+            (ContainerRuntimeName::Docker, false),
+            (ContainerRuntimeName::Docker, true),
+            (ContainerRuntimeName::AppleContainer, false),
+            (ContainerRuntimeName::AppleContainer, true),
+        ] {
+            let case = format!("{old:?}, agent runs: {agent_runs}");
+            let temp = tempfile::tempdir().unwrap();
+            let (_guards, mut inst) = podman_target(temp.path());
+            let mut launch = test_support::sandbox_launch_record(temp.path(), "older");
+            launch.container.runtime.kind = old;
+            let program = launch.container.runtime.program.clone();
+            std::fs::write(&program, NO_CONTAINER).unwrap();
+            inst.sandbox_launch = Some(launch.clone());
+            let store = Storage::new_unwatched(&inst.effective_profile()).unwrap();
+            store
+                .update(|rows, _| {
+                    rows.push(inst.clone());
+                    Ok(())
+                })
+                .unwrap();
+            let agent = agent_runs.then(|| {
+                let name = inst.tmux_session().unwrap().name().to_owned();
+                let session = TmuxTestSession::from_name(name.clone());
+                let args = ["new-session", "-d", "-s", &name, "sleep 30"];
+                assert!(crate::tmux::tmux_command()
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success());
+                session
+            });
+
+            inst.start_container_terminal_with_size(None).expect(&case);
+            inst.kill_container_terminal().unwrap();
+            drop(agent);
+            let row = store.load().unwrap().remove(0);
+            assert_eq!(
+                row.sandbox_container().runtime().kind,
+                containers::RuntimeKind::Podman,
+                "{case}"
+            );
+            assert_eq!(row.sandbox_launch, agent_runs.then_some(launch), "{case}");
+            std::fs::remove_file(program).unwrap();
+            if old == ContainerRuntimeName::AppleContainer && !agent_runs {
+                row.ensure_sandbox_removable()
+                    .expect("the older container was checked");
+            }
+        }
+    }
+
+    /// The runtime a launch picked plans the mounts too, whatever the setting says by then.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_runtime_switch_during_the_start_hook_does_not_change_the_planned_mounts() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let runtime = crate::session::test_support::FakeAppleContainer::new(temp.path());
+        write_shared_credential(temp.path(), &usable_credential());
+        crate::session::config::update_config(|config| {
+            config.host_hooks.before_start = vec!["true".into()];
+        })
+        .unwrap();
+        let mut inst = sandboxed_instance("claude");
+        inst.project_path = crate::session::test_support::project_dir(temp.path());
+        inst.sandbox_store_generation = container_config::CURRENT_SANDBOX_STORE_GENERATION;
+        super::test_helpers::admit_sandbox_fixture(&inst);
+        let store = Storage::new_unwatched(&inst.effective_profile()).unwrap();
+        let mut hook_ran = false;
+        inst.ensure_container_with_hook_in(
+            &store,
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+            |_: &mut Instance, _: &crate::session::LaunchConfig| {
+                hook_ran = true;
+                crate::session::config::update_config(|config| {
+                    config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(hook_ran);
+        let run = runtime.calls("run").remove(0);
+        assert!(!run.contains(":/root/.claude.json"), "{run}");
+        let exec = runtime.calls("exec").join("\n");
+        assert!(exec.contains("/root/.claude.json"), "{exec}");
     }
 
     /// #4205: an archive or trash that completes while the `before_start` hook runs stops the
@@ -3212,6 +4301,7 @@ mod tests {
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
             let id = instance.id.clone();
             storage

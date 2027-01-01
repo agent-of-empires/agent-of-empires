@@ -251,6 +251,7 @@ enum HookTarget<'a> {
         project_path: &'a Path,
     },
     Container {
+        runtime: &'static str,
         container_name: &'a str,
         workdir: &'a str,
     },
@@ -312,10 +313,11 @@ fn build_hook_command(
             command
         }
         HookTarget::Container {
+            runtime,
             container_name,
             workdir,
         } => {
-            let mut command = std::process::Command::new(crate::containers::runtime_binary());
+            let mut command = std::process::Command::new(runtime);
             command.arg("exec").arg("--workdir").arg(workdir);
             let pairs = extra_env
                 .iter()
@@ -592,12 +594,13 @@ pub fn execute_hooks(
 
 pub fn execute_hooks_in_container(
     commands: &[String],
-    container_name: &str,
+    sandbox: &crate::session::SandboxInfo,
     workdir: &str,
     extra_env: &[(&'static str, String)],
 ) -> Result<()> {
     let target = HookTarget::Container {
-        container_name,
+        runtime: sandbox.runtime().base.binary,
+        container_name: &sandbox.container_name,
         workdir,
     };
     run_hooks_captured(commands, &target, extra_env)
@@ -840,6 +843,7 @@ pub fn execute_hooks_in_container_best_effort(
     extra_env: &[(&'static str, String)],
 ) -> Vec<String> {
     let target = HookTarget::Container {
+        runtime: crate::containers::runtime_binary(),
         container_name,
         workdir,
     };
@@ -858,13 +862,14 @@ pub fn execute_hooks_streamed(
 
 pub fn execute_hooks_in_container_streamed(
     commands: &[String],
-    container_name: &str,
+    sandbox: &crate::session::SandboxInfo,
     workdir: &str,
     progress: Option<&dyn Fn(HookProgress)>,
     extra_env: &[(&'static str, String)],
 ) -> Result<()> {
     let target = HookTarget::Container {
-        container_name,
+        runtime: sandbox.runtime().base.binary,
+        container_name: &sandbox.container_name,
         workdir,
     };
     run_hooks_streamed(commands, &target, progress, extra_env)
@@ -902,6 +907,7 @@ mod tests {
         env: &[(&'static str, String)],
     ) -> std::process::Command {
         let target = HookTarget::Container {
+            runtime: "docker",
             container_name: "test_container",
             workdir: "/work",
         };

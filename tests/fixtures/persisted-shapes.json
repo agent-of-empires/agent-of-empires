@@ -1,5 +1,5 @@
 {
-  "current_version": 94,
+  "current_version": 95,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -736,7 +736,12 @@
             "transcript_path": "string"
           },
           "session_id": "string",
-          "tool": "string"
+          "tool": "string",
+          "unresolved_launch": {
+            "capture_current": "boolean",
+            "launch_id": "string",
+            "plugin": "string"
+          }
         },
         "omp_capture_metadata": {
           "container_runtime": "string",
@@ -870,7 +875,12 @@
             "transcript_path": "string"
           },
           "session_id": "string",
-          "tool": "string"
+          "tool": "string",
+          "unresolved_launch": {
+            "capture_current": "boolean",
+            "launch_id": "string",
+            "plugin": "string"
+          }
         },
         "receipt": {
           "identity": {
@@ -887,11 +897,63 @@
             "socket": "string"
           }
         },
+        "sandbox_launch": {
+          "container": {
+            "id": "string",
+            "mounts": [
+              {
+                "container_path": "string",
+                "host_path": "string",
+                "read_only": "boolean"
+              }
+            ],
+            "name": "string",
+            "runtime": {
+              "cwd": "string",
+              "endpoint": "string",
+              "global_arguments": [
+                "string"
+              ],
+              "kind": "string",
+              "local_mounts": "boolean",
+              "program": "string",
+              "routing": [
+                [
+                  "string"
+                ]
+              ]
+            },
+            "shadow_mounts": [
+              "string"
+            ]
+          },
+          "launch_id": "string"
+        },
         "session_name": "string"
       },
       "notify_on_error": "boolean",
       "notify_on_idle": "boolean",
       "notify_on_waiting": "boolean",
+      "older_sandbox_pins": [
+        {
+          "container_id": "string",
+          "runtime": {
+            "cwd": "string",
+            "endpoint": "string",
+            "global_arguments": [
+              "string"
+            ],
+            "kind": "string",
+            "local_mounts": "boolean",
+            "program": "string",
+            "routing": [
+              [
+                "string"
+              ]
+            ]
+          }
+        }
+      ],
       "omp_capture_generation": "string",
       "parent_session_id": "string",
       "pending_attach_move": {
@@ -1003,7 +1065,12 @@
             "transcript_path": "string"
           },
           "agent_session_id": "string",
-          "pi_session_path": "string"
+          "pi_session_path": "string",
+          "unresolved_launch": {
+            "capture_current": "boolean",
+            "launch_id": "string",
+            "plugin": "string"
+          }
         }
       },
       "project_path": "string",
@@ -1214,6 +1281,7 @@
         }
       ],
       "scratch": "boolean",
+      "session_id_file_tool": "string",
       "smart_rename_attempted": "boolean",
       "snoozed_until": "string",
       "status": "string",
@@ -1400,7 +1468,12 @@
               "transcript_path": "string"
             },
             "session_id": "string",
-            "tool": "string"
+            "tool": "string",
+            "unresolved_launch": {
+              "capture_current": "boolean",
+              "launch_id": "string",
+              "plugin": "string"
+            }
           },
           "omp_capture_metadata": {
             "container_runtime": "string",
@@ -1534,7 +1607,12 @@
               "transcript_path": "string"
             },
             "session_id": "string",
-            "tool": "string"
+            "tool": "string",
+            "unresolved_launch": {
+              "capture_current": "boolean",
+              "launch_id": "string",
+              "plugin": "string"
+            }
           },
           "receipt": {
             "identity": {
@@ -1550,6 +1628,38 @@
               "pid": "number",
               "socket": "string"
             }
+          },
+          "sandbox_launch": {
+            "container": {
+              "id": "string",
+              "mounts": [
+                {
+                  "container_path": "string",
+                  "host_path": "string",
+                  "read_only": "boolean"
+                }
+              ],
+              "name": "string",
+              "runtime": {
+                "cwd": "string",
+                "endpoint": "string",
+                "global_arguments": [
+                  "string"
+                ],
+                "kind": "string",
+                "local_mounts": "boolean",
+                "program": "string",
+                "routing": [
+                  [
+                    "string"
+                  ]
+                ]
+              },
+              "shadow_mounts": [
+                "string"
+              ]
+            },
+            "launch_id": "string"
           }
         },
         "launch_required": "boolean",
@@ -1731,7 +1841,12 @@
             "transcript_path": "string"
           },
           "session_id": "string",
-          "tool": "string"
+          "tool": "string",
+          "unresolved_launch": {
+            "capture_current": "boolean",
+            "launch_id": "string",
+            "plugin": "string"
+          }
         },
         "source_event_seq": "number",
         "stage": "string",
@@ -1855,7 +1970,12 @@
             "transcript_path": "string"
           },
           "session_id": "string",
-          "tool": "string"
+          "tool": "string",
+          "unresolved_launch": {
+            "capture_current": "boolean",
+            "launch_id": "string",
+            "plugin": "string"
+          }
         },
         "unborn_fence": {
           "fence_generation": "number",
@@ -1883,9 +2003,18 @@
       "trashed_at": "string",
       "unproven_native_birth_generation": "number",
       "unread": "boolean",
+      "unresolved_launch": {
+        "capture_current": "boolean",
+        "launch_id": "string",
+        "plugin": "string"
+      },
       "unused_reset_at": "string",
       "unwritten_pin": {
         "launch_id": "string",
+        "session_id": "string"
+      },
+      "unwritten_retry": {
+        "generation": "number",
         "session_id": "string"
       },
       "workspace_info": {

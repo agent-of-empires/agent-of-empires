@@ -870,7 +870,7 @@ pub(crate) async fn spawn_structured_session(
                     .ok_or(crate::session::LifecycleReservationError::Superseded)?;
                 anyhow::ensure!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
                     crate::session::LifecycleReservationError::Superseded);
-                row.sandbox_info = instance.sandbox_info.clone();
+                row.adopt_built_sandbox(&instance);
                 row.status = Status::Stopped;
                 row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
                 instance = row.clone();
@@ -898,7 +898,7 @@ pub(crate) async fn spawn_structured_session(
                 instance.prepare_reserved_launch_hooks(
                     store,
                     false,
-                    false,
+                    None,
                     crate::session::LaunchReservation {
                         generation,
                         revival: None,
@@ -968,7 +968,7 @@ pub(crate) async fn spawn_structured_session(
                         row.release_unissued_acp_selection(native.storage(), &admitted)?;
                     }
                     instance.acp_establishment = row.acp_establishment.clone();
-                    row.sandbox_info = instance.sandbox_info.clone();
+                    row.adopt_built_sandbox(&instance);
                     row.status = Status::Starting;
                     row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
                     Ok(())
@@ -2351,6 +2351,7 @@ mod tests {
                         before_start_hook_env: Vec::new(),
                         container_workdir: None,
                         workspace_root_identity: None,
+                        container_runtime: None,
                     });
                     peer
                 })

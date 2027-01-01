@@ -2039,6 +2039,7 @@ esac
             before_start_hook_env: Vec::new(),
             container_workdir: None,
             workspace_root_identity: None,
+            container_runtime: None,
         });
         assert!(session.ensure_sandbox_login().is_err(), "held");
         assert_eq!(

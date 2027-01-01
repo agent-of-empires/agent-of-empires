@@ -106,6 +106,15 @@ pub fn worktree_branch_rename_required(
     rename_branch && git_sanitize_branch_name(new_name) != worktree_info.branch
 }
 
+/// Why a sandbox container keeps the worktree where it is.
+#[derive(Debug, thiserror::Error)]
+pub enum WorktreeHold {
+    #[error("sandbox container still holds the worktree; stop the session first")]
+    Mounted,
+    #[error(transparent)]
+    OnlyCopy(#[from] super::SandboxRefusal),
+}
+
 /// Release a sandbox session's hold on its worktree directory ahead of a
 /// `git worktree move`, and report whether the worktree is *still* held.
 ///
@@ -138,8 +147,7 @@ pub fn worktree_branch_rename_required(
 /// worktree in place until a later daemon reconcile happened to remove the
 /// container first. See #1927 follow-up, #2596, and #3171.
 ///
-/// `is_sandboxed` is taken so non-sandbox sessions skip the `docker inspect`
-/// subprocess entirely.
+/// Non-sandbox sessions skip the `docker inspect` subprocess entirely.
 ///
 /// Fails closed on a transient `docker inspect` failure: a [`Probe::Unknown`]
 /// answer is treated as "possibly running" and blocks the rename, rather
@@ -147,14 +155,24 @@ pub fn worktree_branch_rename_required(
 /// that would let the rename proceed against a live container. This function
 /// is *the* barrier that stops the failed rename, not a best-effort post-move
 /// cleanup.
-pub fn ensure_sandbox_container_released(session_id: &str, is_sandboxed: bool) -> bool {
-    if !is_sandboxed {
-        return false;
+pub fn ensure_sandbox_container_released(instance: &super::Instance) -> Result<(), WorktreeHold> {
+    if !instance.is_sandboxed() {
+        return Ok(());
     }
-    let container = DockerContainer::from_session_id(session_id);
+    instance
+        .sandbox_containers()
+        .iter()
+        .try_for_each(|container| release_stopped_container(container, &instance.id))
+}
+
+fn release_stopped_container(
+    container: &DockerContainer,
+    session_id: &str,
+) -> Result<(), WorktreeHold> {
     match container.probe_running() {
-        Probe::Running => true,
+        Probe::Running => Err(WorktreeHold::Mounted),
         Probe::NotRunning => {
+            super::unmounted_store::ensure_removable(container, session_id)?;
             // Stopped, but a surviving container still pins the bind mount.
             // Dropping it now is what makes the rename succeed. Non-force, so a
             // container that came back up between the probe above and here is
@@ -168,9 +186,9 @@ pub fn ensure_sandbox_container_released(session_id: &str, is_sandboxed: bool) -
                         session = %session_id,
                         "removed stopped sandbox container to release its bind mount before the worktree move"
                     );
-                    false
+                    Ok(())
                 }
-                Teardown::AlreadyGone => false,
+                Teardown::AlreadyGone => Ok(()),
                 // Couldn't drop it, so assume it still holds the mount and fail the rename with a
                 // real reason instead of letting git fail with a bare `Permission denied`.
                 Teardown::Failed(e) => {
@@ -180,18 +198,20 @@ pub fn ensure_sandbox_container_released(session_id: &str, is_sandboxed: bool) -
                         error = %e,
                         "failed to remove stopped sandbox container before the worktree move; reporting the worktree as held"
                     );
-                    true
+                    Err(WorktreeHold::Mounted)
                 }
             }
         }
         Probe::Unknown(e) => {
+            // Says how to go on when the runtime is off for good.
+            super::unmounted_store::ensure_removable(container, session_id)?;
             tracing::warn!(
                 target: "containers.runtime",
                 session = %session_id,
                 error = %e,
                 "docker inspect failed while probing sandbox container for the worktree rename gate; failing closed and reporting the worktree as held to prevent a failed rename against a possibly-live container"
             );
-            true
+            Err(WorktreeHold::Mounted)
         }
     }
 }
@@ -217,12 +237,20 @@ pub fn ensure_sandbox_container_released(session_id: &str, is_sandboxed: bool) -
 /// rename without passing the gate. Best-effort: a failure is logged, not
 /// surfaced, since the
 /// rename itself has already succeeded. See #1927 follow-up and #2596.
-pub fn discard_sandbox_container_after_move(session_id: &str, is_sandboxed: bool) {
-    if !is_sandboxed {
+pub fn discard_sandbox_container_after_move(instance: &super::Instance) {
+    if !instance.is_sandboxed() {
         return;
     }
-    let container = DockerContainer::from_session_id(session_id);
-    match container.discard() {
+    let session_id = &instance.id;
+    let containers = match instance.ensure_sandbox_removable() {
+        Ok(containers) => containers,
+        Err(refusal) => {
+            tracing::warn!(target: "containers.runtime", session = %session_id, %refusal,
+                "kept a stale sandbox container after the worktree move");
+            return;
+        }
+    };
+    match crate::containers::remove_each(&containers, DockerContainer::discard) {
         Teardown::Removed => tracing::info!(
             target: "containers.runtime",
             session = %session_id,
@@ -237,46 +265,80 @@ pub fn discard_sandbox_container_after_move(session_id: &str, is_sandboxed: bool
     }
 }
 
-/// Stop, but retain, the container. Run outside UI threads and publication locks.
-pub fn stop_sandbox_container(session_id: &str, is_sandboxed: bool) -> anyhow::Result<()> {
-    if !is_sandboxed {
+/// Stop, but retain, every container of the session: the agent may still run in an older one.
+/// Each is tried. A failure is reported when that container runs, is the one in use, or is where
+/// the agent last ran, also when the program that reaches it is gone. Run outside UI threads and publication locks.
+pub fn stop_sandbox_container(instance: &super::Instance) -> anyhow::Result<()> {
+    use crate::containers::error::DockerError;
+
+    if !instance.is_sandboxed() {
         return Ok(());
     }
-    let container = DockerContainer::from_session_id(session_id);
-    match container.probe_running() {
-        Probe::NotRunning => return Ok(()),
-        Probe::Running => {}
-        Probe::Unknown(error) => {
-            tracing::warn!(target: "containers.runtime", session = %session_id,
-                "container state is unknown; attempting stop: {error}");
+    let session_id = &instance.id;
+    let containers = instance.sandbox_containers();
+    let in_use = containers
+        .iter()
+        .find(|container| container.runtime().is_installed())
+        .unwrap_or(&containers[0]);
+    let agent = instance.agent_container();
+    // A container is only the agent's on the route and ID it was launched with.
+    let is_agents = |container: &DockerContainer| {
+        agent.is_some_and(|agent| {
+            let runtime = container.runtime();
+            runtime.kind == agent.runtime.runtime().kind
+                && container.name == agent.id
+                && runtime.recorded_route() == Some(&agent.runtime)
+        })
+    };
+    let mut failure = None;
+    for container in &containers {
+        let kind = container.runtime().kind;
+        let running = match container.probe_running() {
+            Probe::NotRunning => continue,
+            Probe::Running => true,
+            Probe::Unknown(error) => {
+                tracing::warn!(target: "containers.runtime", session = %session_id, ?kind,
+                    "container state is unknown; attempting stop: {error}");
+                false
+            }
+        };
+        let error = match container.stop() {
+            Ok(()) | Err(DockerError::ContainerNotFound(_)) => continue,
+            Err(error) => error,
+        };
+        tracing::warn!(target: "containers.runtime", session = %session_id, ?kind, %error,
+            "could not stop a sandbox container");
+        let current = kind == in_use.runtime().kind
+            && container.name == in_use.name
+            && container.runtime().recorded_route() == in_use.runtime().recorded_route();
+        if running || current || is_agents(container) {
+            failure.get_or_insert(error);
         }
     }
-    match container.stop() {
-        Ok(()) | Err(crate::containers::error::DockerError::ContainerNotFound(_)) => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+    failure.map_or(Ok(()), |error| Err(error.into()))
 }
 
-/// Stop, but retain, the container this row pinned. Unpinned or replaced containers are
-/// left running rather than guessed from the current runtime configuration.
+/// Stop, but retain, the containers this row pinned: the current one, and those a paired terminal
+/// replaced. Each is tried. Unpinned containers are left running rather than guessed from the
+/// current runtime configuration.
 pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()> {
     if !row.is_sandboxed() {
         return Ok(());
     }
-    let recorded = row
-        .sandbox_info
-        .as_ref()
-        .and_then(|s| s.container_id.as_deref());
-    match &row.sandbox_pin {
-        Some(pin) if recorded == Some(pin.container_id.as_str()) => {
-            pin.runtime.stop_container(&pin.container_id)
-        }
-        _ => {
-            tracing::warn!(target: "containers.runtime", session = %row.id,
-                "sandbox container target is not pinned; leaving it running");
-            Ok(())
+    let current = row.current_sandbox_pin();
+    if current.is_none() {
+        tracing::warn!(target: "containers.runtime", session = %row.id,
+            "sandbox container target is not pinned; leaving it running");
+    }
+    let mut stopped = Ok(());
+    for pin in current.into_iter().chain(&row.older_sandbox_pins) {
+        if let Err(error) = pin.runtime.stop_container(&pin.container_id) {
+            tracing::warn!(target: "containers.runtime", session = %row.id, id = %pin.container_id,
+                %error, "could not stop a pinned sandbox container");
+            stopped = stopped.and(Err(error));
         }
     }
+    stopped
 }
 
 /// Inputs for an in-place worktree workdir edit.
@@ -638,6 +700,7 @@ mod tests {
                 before_start_hook_env: Vec::new(),
                 container_workdir: None,
                 workspace_root_identity: None,
+                container_runtime: None,
             });
             row.sandbox_pin = pinned.map(|_| pin);
             let result = stop_pinned_sandbox_container(&row);

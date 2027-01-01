@@ -324,6 +324,14 @@ pub(crate) fn sandbox_login_unsupported_response(
     )
 }
 
+/// 409 for a launch or change AoE refused over the session's sandbox container.
+pub(crate) fn sandbox_refused_response(refusal: &crate::session::SandboxRefusal) -> Response {
+    api_error_with_code_header(
+        crate::daemon::ApiErrorCode::SandboxRefused,
+        refusal.to_string(),
+    )
+}
+
 /// 502 for a launch whose `host_hooks.before_start` hook produced no environment. The
 /// message is the error's fixed words, never the command or its output.
 pub(crate) fn before_start_hook_failed_response(

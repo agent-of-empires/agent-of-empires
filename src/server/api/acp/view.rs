@@ -934,7 +934,10 @@ fn sandbox_preflight_refusal(error: &anyhow::Error) -> Response {
         crate::daemon::ApiErrorCode::TerminalSwitchRefused(
             TerminalSwitchReason::SandboxStartFailed,
         ),
-        format!("The sandbox container did not start: {error:#}"),
+        match error.downcast_ref::<crate::session::SandboxRefusal>() {
+            Some(refusal) => refusal.to_string(),
+            None => format!("The sandbox container did not start: {error:#}"),
+        },
     )
 }
 
@@ -1076,10 +1079,7 @@ async fn terminal_plan(
                 if instance.is_sandboxed() {
                     // A stopped container's store is unreadable until it starts, so the switch
                     // attests it after the pre-flight.
-                    if !crate::containers::DockerContainer::from_session_id(&instance.id)
-                        .is_running()
-                        .unwrap_or(false)
-                    {
+                    if !instance.sandbox_container().is_running().unwrap_or(false) {
                         return true;
                     }
                     instance.adopt_live_container_workdir();
@@ -5151,6 +5151,23 @@ mod tests {
             .await?;
             assert_eq!(std::fs::read(&births)?, b"x");
             assert_eq!(std::fs::read(&hooks)?, b"x");
+            // As a crash between the birth and its commit leaves it.
+            storage.update(|rows, _| {
+                let row = rows.iter_mut().find(|row| row.id == source.id).unwrap();
+                let mut value = serde_json::to_value(&*row)?;
+                value["terminal_handoff"]["launch"]["sandbox_launch"] = serde_json::json!({
+                    "launch_id": "handed-off",
+                    "container": {
+                        "runtime": {
+                            "kind": "docker", "program": "docker", "cwd": "/", "endpoint": "",
+                            "local_mounts": true, "routing": [], "global_arguments": [],
+                        },
+                        "name": "c", "id": "c", "mounts": [], "shadow_mounts": [],
+                    },
+                });
+                *row = serde_json::from_value(value)?;
+                Ok(())
+            })?;
             db.execute_batch(&format!("CREATE TRIGGER refuse_handoff_delete BEFORE DELETE ON acp_rate_limit_budgets WHEN OLD.session_id = '{}' BEGIN SELECT RAISE(ABORT, 'durable handoff cleanup blocked'); END;", source.id))?;
             drop(launched);
             drop(events);
@@ -5245,6 +5262,10 @@ mod tests {
                 attempt_generation
             );
             assert_eq!(pending_intent.target_generation, target_generation);
+            if owed == HandoffStage::TerminalLaunchOwed {
+                let row = serde_json::to_value(&pending)?;
+                assert_eq!(row["sandbox_launch"]["launch_id"], "handed-off");
+            }
             assert_eq!(
                 projection_counts(&db, &source.id)?,
                 counts,

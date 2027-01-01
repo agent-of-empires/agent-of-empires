@@ -740,7 +740,7 @@ impl EventStore {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Make `handoffs_after` fail while other reads keep working.
+    /// Make `row_changes_after` fail while other reads keep working.
     #[cfg(any(test, debug_assertions))]
     pub fn test_fail_handoff_reads(&self) {
         self.handoffs_fail
