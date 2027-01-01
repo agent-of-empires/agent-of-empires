@@ -6817,6 +6817,18 @@ async fn prepare_agent_session_inner(
                             !current.is_structured(),
                             crate::session::LifecycleReservationError::Superseded
                         );
+                        if matches!(&outcome, Ok((_, true))) {
+                            let generation = current.lifecycle_generation;
+                            store.update(|rows, _| {
+                                if let Some(row) = rows.iter_mut().find(|row| row.id == instance.id)
+                                {
+                                    if row.lifecycle_generation == generation {
+                                        row.sandbox_idle_required_generation = None;
+                                    }
+                                }
+                                Ok(())
+                            })?;
+                        }
                         return outcome.map(|_| None);
                     }
                     Some(outcome)

@@ -948,6 +948,7 @@ mod tests {
                     status: Status::Idle,
                     idle_entered_at: None,
                     last_accessed_at: Some(new_ts),
+                    sandbox_idle_required_generation: None,
                 },
             );
         bundles
@@ -966,6 +967,7 @@ mod tests {
                     status: Status::Running,
                     idle_entered_at: None,
                     last_accessed_at: Some(new_ts),
+                    sandbox_idle_required_generation: None,
                 },
             );
 

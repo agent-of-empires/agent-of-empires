@@ -233,7 +233,7 @@ impl Instance {
         }
         let baseline = self.live_status_baseline;
         self.update_status_with_metadata_inner(metadata, resolved_name);
-        if self.sandbox_idle_required_generation == Some(self.lifecycle_generation) {
+        if self.sandbox_idle_required_generation.is_some() {
             if let Some(pane) = metadata.filter(|pane| !pane.pane_dead) {
                 let session = resolved_name
                     .map(tmux::Session::from_name)

@@ -470,9 +470,7 @@ impl Instance {
                 row.unproven_native_birth_generation = None;
                 row.native_birth_checkpoint = None;
             }
-            row.sandbox_idle_required_generation = self
-                .sandbox_idle_required_generation
-                .filter(|required| *required == generation);
+            row.sandbox_idle_required_generation = self.sandbox_idle_required_generation;
             row.capture_started_at = self.capture_started_at;
             row.launch_executable.clone_from(&self.launch_executable);
             row.launch_declaration.clone_from(&self.launch_declaration);

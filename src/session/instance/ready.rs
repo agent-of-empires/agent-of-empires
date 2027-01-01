@@ -242,9 +242,7 @@ impl Instance {
         pane: &crate::tmux::PaneMetadata,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<Option<bool>> {
-        if !self.is_sandboxed()
-            || self.sandbox_idle_required_generation != Some(self.lifecycle_generation)
-        {
+        if !self.is_sandboxed() || self.sandbox_idle_required_generation.is_none() {
             return Ok(None);
         }
         let session = self.tmux_session()?;

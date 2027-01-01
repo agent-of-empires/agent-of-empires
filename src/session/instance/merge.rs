@@ -128,6 +128,7 @@ impl Instance {
         }
         self.lifecycle_generation = src.lifecycle_generation;
         self.status = src.status;
+        self.sandbox_idle_required_generation = src.sandbox_idle_required_generation;
         // A launch decided before a peer archived the row reports a pane
         // the archive tore down.
         if self.is_archived() {
@@ -498,6 +499,9 @@ impl Instance {
         self.lifecycle_generation = patch.lifecycle_generation;
         self.status = patch.status;
         self.set_idle_entry(patch.idle_entered_at);
+        if patch.sandbox_idle_required_generation.is_none() {
+            self.sandbox_idle_required_generation = None;
+        }
         // Ignore pane observations captured before a concurrent archive.
         if self.is_archived() {
             self.settle_archived_status();
@@ -736,6 +740,7 @@ mod tests {
             status,
             idle_entered_at,
             last_accessed_at,
+            sandbox_idle_required_generation: None,
         }
     }
 
