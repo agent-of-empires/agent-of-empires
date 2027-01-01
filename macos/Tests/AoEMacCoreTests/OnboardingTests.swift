@@ -111,6 +111,7 @@ final class OnboardingTests: XCTestCase {
             displayName: "Claude Code",
             command: "claude",
             signInCommand: "PROFILE=Team A claude",
+            signInArgv: ["PROFILE=Team A", "claude"],
             credentialPaths: [".claude/.credentials.json"]
         )
         let command = OnboardingProbe(
