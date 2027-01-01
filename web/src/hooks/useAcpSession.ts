@@ -742,6 +742,13 @@ function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Pr
 
 // Ids of the rows whose last enqueue got no usable answer.
 const failedPostIds = new Set<string>();
+// Rows a replay left for an open view, per Session: a replay can outlive the view that started it.
+const deferredReplays = new Map<string, Set<string>>();
+function deferredReplaysOf(sessionId: string): Set<string> {
+  let ids = deferredReplays.get(sessionId);
+  if (!ids) deferredReplays.set(sessionId, (ids = new Set()));
+  return ids;
+}
 // Waits on a row's replay, woken when it fails; the row stays queued for Retry.
 const replayFailureWaiters = new Map<string, Set<() => void>>();
 
@@ -1624,14 +1631,14 @@ export function useAcpSession(
   useEffect(() => {
     if (!sessionId || !queueMigrationEligible) return;
     const resume = (ids: Iterable<string>) => {
-      const skipped = queueMigrationRef.current.get(sessionId)?.skipped;
+      const skipped = deferredReplays.get(sessionId);
       if (!skipped?.size) return;
       const retry = new Set([...ids].filter((id) => skipped.has(id) && !isQueuedReplayBlocked(sessionId, id)));
       for (const id of retry) skipped.delete(id);
       resumeDeferredPosts(sessionId, retry, refreshQueue, skipped);
     };
     // A release can land while the connection is closed.
-    resume(queueMigrationRef.current.get(sessionId)?.skipped ?? []);
+    resume(deferredReplays.get(sessionId) ?? []);
     return onQueueClearRelease(sessionId, resume);
   }, [sessionId, queueMigrationEligible]);
   // The sidebar badge takes this browser's count only between the first queue list after an open and the close.
@@ -1654,7 +1661,7 @@ export function useAcpSession(
     let migration = queueMigrationRef.current.get(sessionId);
     if (!migration && queueMigrationEligible) {
       const pending = queuedPromptsRef.current.filter((q) => q.pending);
-      const skipped = new Set<string>();
+      const skipped = deferredReplaysOf(sessionId);
       const ready = waitForReplays(migrateQueue(sessionId, pending, skipped, refreshQueue), refreshQueue);
       migration = { ready, skipped };
       queueMigrationRef.current.set(sessionId, migration);

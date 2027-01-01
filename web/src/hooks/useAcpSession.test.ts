@@ -2805,6 +2805,44 @@ describe("server queue", () => {
     },
   );
 
+  it("resumes a held row a closed view left waiting, once a later view reconnects, and sends the row behind it once", async () => {
+    serverBusy = true;
+    const id = "sess-reload-remount-drop";
+    const hook = await openSession(id);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => void vi.useRealTimers());
+    const { finish } = await holdFirstWhileSecondWaits(hook);
+    onTestFinished(() => finish());
+    hook.unmount();
+    const reloaded = await reload(id, 5000);
+    act(() => void reloaded.result.current.sendPrompt("third").catch(() => {}));
+    await act(() => flushAsync());
+    // To Terminal and back while the hold runs, then the connection drops across its end.
+    reloaded.unmount();
+    const page = await import("./useAcpSession");
+    const back = renderHook(() => page.useAcpSession(id), { wrapper: profileWrapper });
+    onTestFinished(() => back.unmount());
+    const ready = async () => {
+      await flushAsync();
+      lastSocket().open();
+      await flushAsync();
+      lastSocket().message(currentControlSnapshot(back.result.current.state, { ready: true }));
+    };
+    await ready();
+    act(() => lastSocket().drop());
+    await vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 4000);
+    await act(() => flushAsync());
+    expect(timesPosted("second")).toBe(0);
+    act(() => back.result.current.manualReconnect());
+    await ready();
+    await waitFor(() => expect(timesPosted("third")).toBe(1));
+    const sent = calls
+      .filter((c) => c.method === "POST" && (c.url.endsWith("/queue") || c.url.endsWith("/acp/prompt")))
+      .map((c) => (JSON.parse(c.body!) as { text: string }).text);
+    expect(sent.filter((text) => text === "second" || text === "third")).toEqual(["second", "third"]);
+    await waitFor(() => expect(back.result.current.sendsHeld).toBe(false));
+  });
+
   it("sends the row behind a held one whose replay fails after a view comes back, and keeps the failed one to retry", async () => {
     serverBusy = true;
     const id = "sess-reload-replay-fails";
