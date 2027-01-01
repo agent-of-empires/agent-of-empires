@@ -65,7 +65,9 @@ impl EventStore {
             None => (">", query.after),
         };
         let found: Option<(i64, i64, i64, i64, Option<String>)> = transaction.query_row(
-            &format!("SELECT rowid, seq, created_at, scope, qualification_json FROM {table} WHERE session_id = ?1 AND seq {comparison} ?2 ORDER BY seq LIMIT 1"),
+            &format!(
+                "SELECT rowid, seq, created_at, scope, CASE WHEN qualification_json IS NULL THEN NULL ELSE json_remove(qualification_json, '$.native_autonomous.stop_reason') END FROM {table} WHERE session_id = ?1 AND seq {comparison} ?2 ORDER BY seq LIMIT 1"
+            ),
             rusqlite::params![session, i64::try_from(sequence).unwrap_or(i64::MAX)], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
             },
@@ -135,8 +137,13 @@ impl EventStore {
                 } else {
                     meta.ends_import =
                         !meta.invalid && matches_header(&source, &["AcpSessionAssigned"])?;
-                    meta.connection_unavailable =
-                        !meta.invalid && matches_header(&source, &["AcpConnectionUnavailable"])?;
+                    if !meta.invalid && matches_header(&source, &["AcpConnectionUnavailable"])? {
+                        if valid_connection_unavailable(&source)? {
+                            meta.connection_unavailable = true;
+                        } else {
+                            meta.invalid = true;
+                        }
+                    }
                     if query.offset != 0 {
                         return Ok(RetainedSourceRead::InvalidCursor);
                     }
@@ -160,6 +167,42 @@ struct Page {
     start: u64,
     length: usize,
     bytes: [u8; 256],
+}
+
+#[derive(serde::Deserialize)]
+enum ConnectionUnavailableRecord {
+    AcpConnectionUnavailable {
+        source: crate::acp::state::AcpConnectionSource,
+        cause: crate::acp::state::AcpConnectionCause,
+        phase: crate::acp::state::AcpConnectionPhase,
+    },
+}
+
+struct BlobReader<'a, 'connection> {
+    source: &'a BlobSource<'a, 'connection>,
+    offset: u64,
+}
+
+impl io::Read for BlobReader<'_, '_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.source.read_at(self.offset, buffer)?;
+        self.offset += count as u64;
+        Ok(count)
+    }
+}
+
+fn valid_connection_unavailable(source: &BlobSource<'_, '_>) -> io::Result<bool> {
+    let reader = BlobReader { source, offset: 0 };
+    let Ok(ConnectionUnavailableRecord::AcpConnectionUnavailable {
+        source,
+        cause,
+        phase,
+    }) = serde_json::from_reader(reader)
+    else {
+        return Ok(false);
+    };
+    let _fields = (source, cause, phase);
+    Ok(true)
 }
 struct BlobSource<'a, 'connection> {
     blob: &'a Blob<'connection>,

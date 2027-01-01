@@ -27,6 +27,21 @@ fn retained_source_marks_connection_unavailable_without_payload() {
     assert!(meta.omitted);
     assert!(meta.connection_unavailable);
     assert_eq!((meta.total_bytes, bytes.len()), (0, 0));
+    store
+        .conn()
+        .execute(
+            "UPDATE acp_events SET event_json = '{\"AcpConnectionUnavailable\":{}}' WHERE session_id = 'connection' AND seq = 1",
+            [],
+        )
+        .unwrap();
+    let RetainedSourceRead::Block { meta, bytes } = store
+        .retained_source("connection", &RetainedSourceQuery::default())
+        .unwrap()
+    else {
+        panic!("malformed connection unavailable marker expected");
+    };
+    assert!(meta.omitted && meta.invalid && !meta.connection_unavailable);
+    assert!(bytes.is_empty());
 }
 
 #[test]
