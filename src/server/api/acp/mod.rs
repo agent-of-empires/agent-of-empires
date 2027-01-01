@@ -168,8 +168,17 @@ fn connection_unavailable_response(
         .into_response()
 }
 
-/// Status mapping for a `SupervisorError`. The dashboard also matches legacy
-/// body prefixes (`worker_not_ready`, `rate_limited`, `spawn_cancelled`).
+fn spawn_cancelled_response(context: &str, error: &dyn std::fmt::Display) -> Response {
+    let code = crate::daemon::ApiErrorCode::SpawnCancelled;
+    (
+        code.status(),
+        code.header(),
+        format!("spawn_cancelled: {context}: {error}"),
+    )
+        .into_response()
+}
+
+/// Keep the diagnostic prefixes for older Clients. New Clients use the status and code.
 pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
     if matches!(
         err,
@@ -205,7 +214,13 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
             "structured view worker already running for session".to_string(),
         ),
         SupervisorError::RestartInProgress(_) => {
-            (StatusCode::CONFLICT, format!("restart_in_progress: {err}"))
+            let code = crate::daemon::ApiErrorCode::RestartInProgress;
+            return (
+                code.status(),
+                code.header(),
+                format!("restart_in_progress: {err}"),
+            )
+                .into_response();
         }
         SupervisorError::StopSuperseded(_) => {
             return (
@@ -251,10 +266,7 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
             format!("rate_limited: {context}: {err}"),
         ),
         // A stop superseded the spawn.
-        SupervisorError::SpawnCancelled(_) => (
-            StatusCode::CONFLICT,
-            format!("spawn_cancelled: {context}: {err}"),
-        ),
+        SupervisorError::SpawnCancelled(_) => return spawn_cancelled_response(context, err),
         SupervisorError::Blocked(blocked) => {
             return crate::server::api::start_blocked_response(*blocked);
         }
@@ -413,7 +425,14 @@ fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if error.is::<crate::session::SessionGone>() {
         return session_not_found();
     }
-    if error.is::<crate::session::LifecycleReservationError>() {
+    if let Some(reservation) = error.downcast_ref::<crate::session::LifecycleReservationError>() {
+        if matches!(
+            reservation,
+            crate::session::LifecycleReservationError::Superseded
+        ) {
+            return spawn_cancelled_response(context, error);
+        }
+        // Preserve the legacy body without labelling contention or overflow as cancellation.
         return (
             StatusCode::CONFLICT,
             format!("spawn_cancelled: {context}: {error}"),
@@ -449,6 +468,42 @@ async fn pick_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_spawns_and_duplicate_restarts_have_distinct_codes() {
+        let cancelled =
+            supervisor_error_response("launch", &SupervisorError::SpawnCancelled("s".into()));
+        let duplicate =
+            supervisor_error_response("launch", &SupervisorError::RestartInProgress("s".into()));
+        let superseded = launch_error_response(
+            "preflight",
+            &crate::session::LifecycleReservationError::Superseded.into(),
+        );
+        for (response, code) in [
+            (cancelled, "spawn_cancelled"),
+            (superseded, "spawn_cancelled"),
+            (duplicate, "restart_in_progress"),
+        ] {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("AoE-Error-Code")
+                    .and_then(|v| v.to_str().ok()),
+                Some(code)
+            );
+        }
+        for refusal in [
+            crate::session::LifecycleReservationError::Busy(
+                aoe_daemon_client::LifecycleOperation::Launch,
+            ),
+            crate::session::LifecycleReservationError::GenerationOverflow,
+        ] {
+            let other = launch_error_response("preflight", &refusal.into());
+            assert_eq!(other.status(), StatusCode::CONFLICT);
+            assert!(!other.headers().contains_key("AoE-Error-Code"));
+        }
+    }
 
     fn terminal_handoff_test_state(
         prior: Vec<crate::session::Instance>,
@@ -1954,6 +2009,507 @@ mod tests {
             ("spawn", true, vec![], Idle, None, vec![], 0),
         ];
         assert_eq!(got, want);
+    }
+
+    /// #6640: the quiet rollback of a resumed Stop is not a new durable Stop. Both
+    /// that rollback and a real dashboard Stop must allow the next Retry to own its
+    /// preparation and report its own failure.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_retry_after_a_refused_resumed_stop_still_shows_starting_and_errors() {
+        use crate::acp::Event;
+        use crate::server::acp_events::retry_test_gate::{fail_next_preparation, RevertGate};
+        use crate::session::Status::{Error, Idle, Starting, Stopped};
+        use std::time::Duration;
+
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let deadline = Duration::from_secs(10);
+        for (index, (dashboard_stop, endpoint)) in [
+            (false, "spawn"),
+            (false, "restart"),
+            (true, "spawn"),
+            (true, "restart"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("retry-6640-{index}");
+            let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+            let state =
+                stored_retry_state(retry_instance(project.path(), &id, Stopped), launcher).await;
+            fail_next_preparation(&id, || {
+                crate::session::SandboxLoginRequired {
+                    tool: "claude".into(),
+                    credential: "/tmp/aoe-6640-credential".into(),
+                    profile: None,
+                    command: None,
+                }
+                .into()
+            });
+            let (prepare, preparing) = RevertGate::arm(&format!("{id}#prepare"));
+            let mut first = Box::pin(spawn_acp(
+                State(state.clone()),
+                Path(id.clone()),
+                retry_request(),
+            ));
+            tokio::select! {
+                response = &mut first => panic!("first Retry returned before preparation: {}", response.into_response().status()),
+                parked = tokio::time::timeout(deadline, preparing) => {
+                    parked.expect("first Retry reaches preparation").expect("gate open");
+                }
+            }
+            assert_eq!(state.instances.read().await[0].status, Starting);
+            let resumed_generation = state.instances.read().await[0].lifecycle_generation;
+
+            let first_status = if dashboard_stop {
+                // Both handlers take submission and instance exclusion. A real Stop
+                // waits here; release preparation before waiting for its HTTP outcome.
+                let (rollback, rolling_back) = RevertGate::arm(&id);
+                let mut stop = Box::pin(crate::server::api::sessions::stop_session(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    axum::body::Bytes::new(),
+                ));
+                assert!(futures_util::poll!(stop.as_mut()).is_pending());
+                prepare.release();
+                let (response, stopped) =
+                    tokio::time::timeout(deadline, async { tokio::join!(first, stop) })
+                        .await
+                        .expect("Retry and dashboard Stop must settle without deadlock");
+                assert_eq!(stopped.into_response().status(), StatusCode::OK);
+                tokio::time::timeout(deadline, rolling_back)
+                    .await
+                    .expect("the refused Retry reaches its rollback")
+                    .expect("gate open");
+                rollback.release();
+                response.into_response().status()
+            } else {
+                prepare.release();
+                tokio::time::timeout(deadline, first)
+                    .await
+                    .expect("the refused Retry finishes")
+                    .into_response()
+                    .status()
+            };
+            assert_eq!(first_status, StatusCode::CONFLICT);
+            tokio::time::timeout(deadline, state.runtime.work.drain())
+                .await
+                .expect("the first Retry's rollback finishes");
+            state.acp_supervisor.flush_events();
+            let before = state.instances.read().await[0].clone();
+            let stored = crate::server::test_support::load_instances_from_disk_for_test("default");
+            let row = stored.iter().find(|row| row.id == id).unwrap();
+            if dashboard_stop {
+                assert_eq!(before.status, Stopped);
+                assert_eq!(row.status, Stopped);
+                assert!(row.lifecycle_generation > resumed_generation);
+                assert_eq!(before.lifecycle_generation, row.lifecycle_generation);
+                assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+            } else {
+                assert_eq!(before.status, Idle);
+                assert_eq!(row.status, Idle);
+                assert_eq!(before.lifecycle_generation, resumed_generation);
+                assert_eq!(rolled_back(&state, &id), Some(true));
+                assert_eq!(
+                    state.retry_starting.lock().unwrap()[&id].origin,
+                    crate::server::acp_events::RetryOrigin::ResumedStop
+                );
+            }
+            assert_eq!(
+                state.acp_supervisor.worker_state(&id).await,
+                crate::daemon::AcpWorkerState::Absent
+            );
+            assert!(!state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .unwrap()
+                .iter()
+                .any(|stored| matches!(stored.event.as_ref(), Event::AgentStartupError { .. })));
+
+            fail_next_preparation(&id, || anyhow::anyhow!("second preparation failed"));
+            let (prepare, preparing) = RevertGate::arm(&format!("{id}#prepare"));
+            let (launch_state, launch_id) = (state.clone(), id.clone());
+            let mut retry = Box::pin(async move {
+                if endpoint == "spawn" {
+                    spawn_acp(State(launch_state), Path(launch_id), retry_request())
+                        .await
+                        .into_response()
+                } else {
+                    restart_acp(State(launch_state), Path(launch_id), retry_request())
+                        .await
+                        .into_response()
+                }
+            });
+            tokio::select! {
+                response = &mut retry => panic!("second Retry returned before preparation: {}", response.status()),
+                parked = tokio::time::timeout(deadline, preparing) => {
+                    parked.expect("second Retry reaches preparation").expect("gate open");
+                }
+            }
+            assert_eq!(
+                state.instances.read().await[0].status,
+                Starting,
+                "dashboard_stop={dashboard_stop}, endpoint={endpoint}"
+            );
+            prepare.release();
+            let response = tokio::time::timeout(deadline, retry)
+                .await
+                .expect("second Retry finishes");
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            tokio::time::timeout(deadline, state.runtime.work.drain())
+                .await
+                .expect("the second Retry's failure settles");
+            state.acp_supervisor.flush_events();
+            assert_eq!(state.instances.read().await[0].status, Error);
+            assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+            let messages: Vec<_> = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .unwrap()
+                .into_iter()
+                .filter_map(|stored| match stored.event.as_ref() {
+                    Event::AgentStartupError { message, .. } => Some(message.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(matches!(
+                messages.as_slice(),
+                [message] if message.contains("second preparation failed")
+            ));
+        }
+    }
+
+    /// A refusal before admission and one after it both leave a Retry able to
+    /// take Starting and report a failure from the actual launcher, not preparation.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_retry_after_a_refusal_reaches_its_own_launcher_failure() {
+        use crate::acp::Event;
+        use crate::server::acp_events::retry_test_gate::{fail_next_preparation, RevertGate};
+        use crate::session::Status::{Error, Idle, Starting, Stopped};
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let deadline = Duration::from_secs(10);
+        for (case, expected, admitted) in [
+            ("login", StatusCode::CONFLICT, false),
+            ("unknown-agent", StatusCode::BAD_REQUEST, true),
+        ] {
+            let id = format!("retry-6640-launch-{case}");
+            let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+            let state =
+                stored_retry_state(retry_instance(project.path(), &id, Stopped), launcher).await;
+            let mut request = retry_request().unwrap();
+            if admitted {
+                request.0.agent = Some("unknown-6640-agent".into());
+            } else {
+                fail_next_preparation(&id, || {
+                    crate::session::SandboxLoginRequired {
+                        tool: "claude".into(),
+                        credential: "/tmp/aoe-6640-credential".into(),
+                        profile: None,
+                        command: None,
+                    }
+                    .into()
+                });
+            }
+            let first = tokio::time::timeout(
+                deadline,
+                spawn_acp(State(state.clone()), Path(id.clone()), Ok(request)),
+            )
+            .await
+            .expect("first Retry returns its refusal")
+            .into_response();
+            assert_eq!(first.status(), expected, "{case}");
+            tokio::time::timeout(deadline, state.runtime.work.drain())
+                .await
+                .expect("the refused Retry rolls back");
+            assert_eq!(state.instances.read().await[0].status, Idle);
+            assert_eq!(
+                state.retry_starting.lock().unwrap()[&id].epoch.is_some(),
+                admitted,
+                "{case}"
+            );
+            assert_eq!(launches.load(Ordering::SeqCst), 0, "{case}");
+
+            let (gate, parked) = RevertGate::arm(&format!("{id}#prepare"));
+            let mut second = Box::pin(spawn_acp(
+                State(state.clone()),
+                Path(id.clone()),
+                retry_request(),
+            ));
+            tokio::select! {
+                response = &mut second => panic!("{case}: second Retry returned before preparation: {}", response.into_response().status()),
+                preparing = tokio::time::timeout(deadline, parked) => {
+                    preparing.expect("second Retry reaches preparation").expect("gate open");
+                }
+            }
+            assert_eq!(state.instances.read().await[0].status, Starting, "{case}");
+            gate.release();
+            let response = tokio::time::timeout(deadline, second)
+                .await
+                .expect("second Retry finishes")
+                .into_response();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            tokio::time::timeout(deadline, state.runtime.work.drain())
+                .await
+                .expect("the second Retry's launch failure settles");
+            state.acp_supervisor.flush_events();
+            assert_eq!(state.instances.read().await[0].status, Error, "{case}");
+            assert_eq!(launches.load(Ordering::SeqCst), 1, "{case}");
+            let failures: Vec<_> = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .unwrap()
+                .into_iter()
+                .filter_map(|stored| match stored.event.as_ref() {
+                    Event::AgentStartupError { message, .. } => Some(message.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                matches!(
+                    failures.as_slice(),
+                    [message] if message.starts_with("Failed to start structured view agent \"codex\"")
+                        && message.contains("test launcher")
+                ),
+                "{case}: {failures:?}"
+            );
+        }
+    }
+
+    /// The next Retry may reserve the session before the previous quiet rollback
+    /// runs. Its sandbox preparation must already own Starting, not wait for final
+    /// launch admission while the earlier attempt can still restore Idle.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_retry_takes_over_a_resumed_stop_before_the_earlier_rollback() {
+        use crate::acp::Event;
+        use crate::server::acp_events::retry_test_gate::{fail_next_preparation, RevertGate};
+        use crate::session::Status::{Error, Starting, Stopped};
+        use std::time::Duration;
+
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let deadline = Duration::from_secs(10);
+        for (index, endpoint) in ["spawn", "restart"].into_iter().enumerate() {
+            let id = format!("retry-6640-r{index}");
+            let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+            let state =
+                stored_retry_state(retry_instance(project.path(), &id, Stopped), launcher).await;
+            let (rollback, rolling_back) = RevertGate::arm(&id);
+            let (completed, finishing) = RevertGate::arm(&format!("{id}#reverted"));
+            fail_next_preparation(&id, || {
+                crate::session::SandboxLoginRequired {
+                    tool: "claude".into(),
+                    credential: "/tmp/aoe-6640-credential".into(),
+                    profile: None,
+                    command: None,
+                }
+                .into()
+            });
+            let first = tokio::time::timeout(
+                deadline,
+                spawn_acp(State(state.clone()), Path(id.clone()), retry_request()),
+            )
+            .await
+            .expect("first Retry returns its refusal")
+            .into_response();
+            assert_eq!(first.status(), StatusCode::CONFLICT);
+            tokio::time::timeout(deadline, rolling_back)
+                .await
+                .expect("the refused Retry parks its rollback")
+                .expect("gate open");
+            assert_eq!(state.instances.read().await[0].status, Starting);
+            let old_attempt = state.retry_starting.lock().unwrap()[&id].attempt;
+            assert_eq!(rolled_back(&state, &id), Some(false));
+
+            fail_next_preparation(&id, || anyhow::anyhow!("replacement preparation failed"));
+            let (prepare, preparing) = RevertGate::arm(&format!("{id}#prepare"));
+            let (launch_state, launch_id) = (state.clone(), id.clone());
+            let mut retry = Box::pin(async move {
+                if endpoint == "spawn" {
+                    spawn_acp(State(launch_state), Path(launch_id), retry_request())
+                        .await
+                        .into_response()
+                } else {
+                    restart_acp(State(launch_state), Path(launch_id), retry_request())
+                        .await
+                        .into_response()
+                }
+            });
+            tokio::select! {
+                response = &mut retry => panic!("replacement Retry returned before preparation: {}", response.status()),
+                parked = tokio::time::timeout(deadline, preparing) => {
+                    parked.expect("replacement Retry reaches preparation").expect("gate open");
+                }
+            }
+            let new_attempt = state
+                .retry_starting
+                .lock()
+                .unwrap()
+                .get(&id)
+                .unwrap_or_else(|| panic!("{endpoint}: lost Retry before preparation"))
+                .attempt;
+            assert_ne!(
+                old_attempt, new_attempt,
+                "{endpoint}: preparation owns the Retry"
+            );
+            assert_eq!(state.instances.read().await[0].status, Starting);
+
+            // The first task actually finishes its rollback while the second remains
+            // parked, proving the old task cannot restore Idle on the newer attempt.
+            let mut changes = state.status_tx.subscribe();
+            rollback.release();
+            tokio::time::timeout(deadline, finishing)
+                .await
+                .expect("old rollback has returned")
+                .expect("completion gate open");
+            assert_eq!(state.instances.read().await[0].status, Starting);
+            assert_eq!(
+                state.retry_starting.lock().unwrap()[&id].attempt,
+                new_attempt
+            );
+            assert_eq!(rolled_back(&state, &id), Some(false));
+            assert!(
+                changes.try_recv().is_err(),
+                "{endpoint}: old rollback changed the row"
+            );
+            completed.release();
+
+            prepare.release();
+            let response = tokio::time::timeout(deadline, retry)
+                .await
+                .expect("replacement Retry finishes");
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            tokio::time::timeout(deadline, state.runtime.work.drain())
+                .await
+                .expect("replacement failure settles");
+            state.acp_supervisor.flush_events();
+            assert_eq!(state.instances.read().await[0].status, Error);
+            assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+            let messages: Vec<_> = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .unwrap()
+                .into_iter()
+                .filter_map(|stored| match stored.event.as_ref() {
+                    Event::AgentStartupError { message, .. } => Some(message.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(matches!(
+                messages.as_slice(),
+                [message] if message.contains("replacement preparation failed")
+            ));
+        }
+    }
+
+    /// A same-id replacement can retain the transient Starting projection. The
+    /// previous resumed Stop must neither settle it nor publish its diagnostic.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_resumed_retry_cannot_roll_back_a_replaced_starting_row() {
+        use crate::acp::Event;
+        use crate::server::acp_events::retry_test_gate::{fail_next_preparation, RevertGate};
+        use crate::session::Status::{Starting, Stopped};
+        use std::time::Duration;
+
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let deadline = Duration::from_secs(10);
+        for (index, (canonical_reload, report)) in
+            [(false, false), (false, true), (true, false), (true, true)]
+                .into_iter()
+                .enumerate()
+        {
+            let id = format!("retry-6640-x{index}");
+            let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+            let state =
+                stored_retry_state(retry_instance(project.path(), &id, Stopped), launcher).await;
+            let (rollback, rolling_back) = RevertGate::arm(&id);
+            if report {
+                fail_next_preparation(&id, || anyhow::anyhow!("superseded preparation failed"));
+            } else {
+                fail_next_preparation(&id, || {
+                    crate::session::SandboxLoginRequired {
+                        tool: "claude".into(),
+                        credential: "/tmp/aoe-6640-credential".into(),
+                        profile: None,
+                        command: None,
+                    }
+                    .into()
+                });
+            }
+            let response = tokio::time::timeout(
+                deadline,
+                spawn_acp(State(state.clone()), Path(id.clone()), retry_request()),
+            )
+            .await
+            .expect("first Retry returns")
+            .into_response();
+            assert_eq!(
+                response.status(),
+                if report {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::CONFLICT
+                }
+            );
+            tokio::time::timeout(deadline, rolling_back)
+                .await
+                .expect("the old rollback parks")
+                .expect("gate open");
+            let before = state.instances.read().await[0].clone();
+            assert_eq!(before.status, Starting);
+            let expected = if canonical_reload {
+                crate::session::Status::Idle
+            } else {
+                Starting
+            };
+            let mut changes = state.status_tx.subscribe();
+            if canonical_reload {
+                let storage = crate::session::Storage::open_reference("default").unwrap();
+                storage
+                    .update(|rows, _| {
+                        rows.iter_mut()
+                            .find(|row| row.id == id)
+                            .unwrap()
+                            .lifecycle_generation += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+                assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+                let change = changes.try_recv().expect("released inherited Starting");
+                assert_eq!((change.old, change.new), (Starting, expected));
+                assert!(change.restores_prior);
+            } else {
+                // Exercise the guard itself, independent of canonical invalidation.
+                state.instances.write().await[0].lifecycle_generation += 1;
+            }
+            assert_eq!(state.instances.read().await[0].status, expected);
+            assert!(
+                state.instances.read().await[0].lifecycle_generation > before.lifecycle_generation
+            );
+            rollback.release();
+            tokio::time::timeout(deadline, state.runtime.work.drain())
+                .await
+                .expect("superseded rollback finishes");
+            state.acp_supervisor.flush_events();
+            assert_eq!(state.instances.read().await[0].status, expected);
+            assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+            assert!(changes.try_recv().is_err());
+            assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(!state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .unwrap()
+                .iter()
+                .any(|stored| matches!(stored.event.as_ref(), Event::AgentStartupError { .. })));
+        }
     }
 
     /// A Retry from a Stopped row shows `Starting` while its sandbox is prepared, not the
