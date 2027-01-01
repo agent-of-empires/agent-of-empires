@@ -472,8 +472,10 @@ pub mod service {
                         Ok(output(true, "\n", ""))
                     } else if args.contains(&"--property=ActiveState") {
                         Ok(output(true, "inactive\n", ""))
+                    } else if args.contains(&"--property=LoadState") {
+                        Ok(output(true, "not-found\n", ""))
                     } else {
-                        Ok(output(true, "", ""))
+                        Ok(output(false, "", "Failed to disable the unit"))
                     }
                 }),
             };

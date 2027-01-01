@@ -1829,8 +1829,8 @@ pub(crate) async fn ensure_local_daemon(
 ) -> Result<(crate::daemon::DaemonEndpoint, Option<u32>)> {
     use clap::Parser;
     let mut transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
-    let service_installed = crate::cli::service::service_installed();
-    if service_installed {
+    let service_installed = crate::cli::service::service_installed()?;
+    if service_installed && allow_start {
         // Release the lifecycle lock so the manager's Daemon can acquire it
         // and become the verified owner.
         drop(transaction);
@@ -1850,7 +1850,12 @@ pub(crate) async fn ensure_local_daemon(
         DaemonStatus::Unverified => {
             bail!("Cannot verify the existing daemon; refusing local runtime startup")
         }
-        DaemonStatus::Absent if service_installed => bail!(SERVICE_OWNS_DAEMON),
+        DaemonStatus::Absent if service_installed && allow_start => {
+            bail!(
+                "The aoe login service is installed but its Daemon stopped before it could \
+                 answer. Check `aoe service status` and `aoe logs`."
+            )
+        }
         DaemonStatus::Absent => None,
     };
     let started = if existing.is_none() {
@@ -5849,7 +5854,7 @@ mod tests {
         // visible to a Client that reads it before the lock.
         let reservation = crate::daemon::lifecycle::Transaction::acquire().await?;
         let client =
-            tokio::spawn(async { crate::cli::serve::ensure_local_daemon(Some(""), false).await });
+            tokio::spawn(async { crate::cli::serve::ensure_local_daemon(Some(""), true).await });
         tokio::task::yield_now().await;
         let platform = if cfg!(target_os = "macos") {
             "launchd"

@@ -121,6 +121,7 @@ enum ResolvedService {
     None,
 }
 
+#[derive(Debug)]
 struct StatusOutcome {
     platform: &'static str,
     name: String,
@@ -205,7 +206,7 @@ fn install_with_reserved(
     ensure_install_profile(&paths.app_dir, profile)?;
     let namespace = paths.namespace;
     let record_path = paths.record_path();
-    let existing_record = load_record(&record_path, backend, namespace);
+    let existing_record = read_record(&record_path, backend, namespace)?;
     if let Some(record) = &existing_record {
         if record.profile != profile {
             bail!(
@@ -314,10 +315,24 @@ fn install_with_reserved(
         return Ok(());
     }
     if let Err(error) = backend.load(&name, &unit_path, args.adopt) {
-        // Keep the definition for a retry, but do not hold Client autostart
-        // behind a service the manager never started.
-        record.supervised = false;
-        write_record(&record_path, &record)?;
+        // Keep the definition for a retry. A fresh reservation that never
+        // became supervised releases Client autostart; a prior service keeps
+        // its ownership because the manager may still run it. Leave a newer
+        // install's record alone.
+        if !earlier_supervised {
+            let current = read_record(&record_path, backend, namespace)?;
+            let still_ours = current.as_ref().is_some_and(|current| {
+                current.name == record.name
+                    && current.unit_path == record.unit_path
+                    && current.binary == record.binary
+                    && current.profile == record.profile
+                    && current.supervised
+            });
+            if still_ours {
+                record.supervised = false;
+                write_record(&record_path, &record)?;
+            }
+        }
         return Err(error);
     }
     println!("Started the aoe daemon as a login service. Check it with `aoe service status`.");
@@ -388,6 +403,7 @@ fn status_with(
 ) -> Result<StatusOutcome> {
     match resolve_service(backend, paths, profile, default_profile)? {
         ResolvedService::Managed(identity) => {
+            backend.check_job_origin(&identity.name, &identity.unit_path, false)?;
             let active = backend.is_active(&identity.name)?;
             Ok(StatusOutcome {
                 platform: backend.platform_name(),
@@ -461,7 +477,7 @@ fn resolve_service(
     default_profile: &str,
 ) -> Result<ResolvedService> {
     let namespace = paths.namespace;
-    if let Some(record) = load_record(&paths.record_path(), backend, namespace) {
+    if let Some(record) = read_record(&paths.record_path(), backend, namespace)? {
         if record.profile == profile {
             return Ok(match classify_unit(backend, &record.unit_path)? {
                 UnitEntry::Absent => ResolvedService::Managed(InstalledIdentity {
@@ -565,31 +581,45 @@ fn ensure_install_profile(app_dir: &Path, profile: &str) -> Result<()> {
 /// Whether a managed login service is installed for this build namespace.
 /// Clients must not start an unmanaged Daemon while the service manager owns
 /// the lifecycle.
-pub(crate) fn service_installed() -> bool {
-    let Ok(paths) = ServicePaths::from_env() else {
-        return false;
-    };
-    let Ok(backend) = backend() else {
-        return false;
-    };
-    load_record(&paths.record_path(), &*backend, paths.namespace)
-        .is_some_and(|record| record.supervised)
+pub(crate) fn service_installed() -> Result<bool> {
+    let paths = ServicePaths::from_env()?;
+    let backend = backend()?;
+    Ok(
+        read_record(&paths.record_path(), &*backend, paths.namespace)?
+            .is_some_and(|record| record.supervised),
+    )
 }
 
-fn load_record(
+fn read_record(
     path: &Path,
     backend: &dyn ServiceBackend,
     namespace: BuildNamespace,
-) -> Option<ServiceRecord> {
-    let bytes = std::fs::read(path).ok()?;
-    let record: ServiceRecord = serde_json::from_slice(&bytes).ok()?;
+) -> Result<Option<ServiceRecord>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Could not read the login service record at {}. Your Sessions are safe. Remove the file or run `aoe service install` again.",
+                    path.display()
+                )
+            })
+        }
+    };
+    let record: ServiceRecord = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "The login service record at {} is unreadable or malformed. Your Sessions are safe. Remove the file or run `aoe service install` again.",
+            path.display()
+        )
+    })?;
     if record.schema != RECORD_SCHEMA
         || record.platform != backend.platform_name()
         || record.namespace != namespace.as_str()
     {
-        return None;
+        return Ok(None);
     }
-    Some(record)
+    Ok(Some(record))
 }
 
 fn write_record(path: &Path, record: &ServiceRecord) -> Result<()> {
@@ -670,6 +700,7 @@ mod tests {
         active: Cell<bool>,
         load_fails: Cell<bool>,
         stop_fails: Cell<bool>,
+        origin_fails: Cell<bool>,
         loads: RefCell<Vec<String>>,
         stops: RefCell<Vec<String>>,
         reloads: Cell<usize>,
@@ -682,6 +713,7 @@ mod tests {
                 active: Cell::new(false),
                 load_fails: Cell::new(false),
                 stop_fails: Cell::new(false),
+                origin_fails: Cell::new(false),
                 loads: RefCell::new(Vec::new()),
                 stops: RefCell::new(Vec::new()),
                 reloads: Cell::new(0),
@@ -735,6 +767,9 @@ mod tests {
         }
 
         fn check_job_origin(&self, _name: &str, _unit_path: &Path, _adopt: bool) -> Result<()> {
+            if self.origin_fails.get() {
+                bail!("Refusing to replace or stop the job: it comes from another definition.");
+            }
             Ok(())
         }
 
@@ -818,7 +853,9 @@ mod tests {
         assert!(std::fs::read_to_string(&unit)
             .unwrap()
             .starts_with("# fake-service"));
-        let record = load_record(&paths.record_path(), &backend, BuildNamespace::Release).unwrap();
+        let record = read_record(&paths.record_path(), &backend, BuildNamespace::Release)
+            .unwrap()
+            .unwrap();
         assert_eq!(record.name, "fake-release-work");
         assert_eq!(record.unit_path, unit);
         assert_eq!(record.binary, exe);
@@ -1072,7 +1109,11 @@ mod tests {
             .home
             .join("fake-units/fake-release-default.unit")
             .exists());
-        assert!(load_record(&paths.record_path(), &backend, BuildNamespace::Release).is_some());
+        assert!(
+            read_record(&paths.record_path(), &backend, BuildNamespace::Release)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -1157,7 +1198,9 @@ mod tests {
             DaemonStatus::Absent,
         )
         .unwrap();
-        let record = load_record(&paths.record_path(), &backend, BuildNamespace::Release).unwrap();
+        let record = read_record(&paths.record_path(), &backend, BuildNamespace::Release)
+            .unwrap()
+            .unwrap();
         assert!(record.unit_path.exists());
         assert!(!record.supervised);
 
@@ -1170,7 +1213,9 @@ mod tests {
             DaemonStatus::Absent,
         )
         .unwrap();
-        let record = load_record(&paths.record_path(), &backend, BuildNamespace::Release).unwrap();
+        let record = read_record(&paths.record_path(), &backend, BuildNamespace::Release)
+            .unwrap()
+            .unwrap();
         assert!(record.supervised);
 
         backend.load_fails.set(true);
@@ -1184,11 +1229,71 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("load failed"));
-        let record = load_record(&paths.record_path(), &backend, BuildNamespace::Release).unwrap();
-        assert!(
-            !record.supervised,
-            "a failed load keeps the record for retry only"
-        );
+        let record = read_record(&paths.record_path(), &backend, BuildNamespace::Release)
+            .unwrap()
+            .unwrap();
+        assert!(record.supervised, "failed reinstall keeps prior ownership");
+        // A fresh reservation whose load never took ownership releases it.
+        let fresh = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(fresh.path());
+        let error = install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("load failed"));
+        let record = read_record(&paths.record_path(), &backend, BuildNamespace::Release)
+            .unwrap()
+            .unwrap();
+        assert!(!record.supervised);
+    }
+
+    #[test]
+    fn malformed_record_refuses_destructive_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        std::fs::write(paths.record_path(), "{not json").unwrap();
+        let error =
+            uninstall_with(&backend, &paths, "work", "work", &uninstall_args()).unwrap_err();
+        assert!(error.to_string().contains("unreadable or malformed"));
+        assert!(backend.stops.borrow().is_empty());
+        assert!(paths
+            .home
+            .join("fake-units/fake-release-default.unit")
+            .exists());
+    }
+
+    #[test]
+    fn status_refuses_a_job_from_another_definition() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        backend.origin_fails.set(true);
+        let error = status_with(&backend, &paths, "main", "main").unwrap_err();
+        assert!(error.to_string().contains("another definition"));
     }
 
     #[test]
