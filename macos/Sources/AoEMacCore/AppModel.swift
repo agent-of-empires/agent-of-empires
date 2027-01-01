@@ -64,10 +64,6 @@ public final class AppModel: ObservableObject {
         controller == nil
     }
 
-    public var tailnetAvailable: Bool {
-        Tailscale.isInstalled()
-    }
-
     public func startMonitoring() {
         monitoringWindows += 1
         guard timer == nil else { return }
@@ -131,8 +127,8 @@ public final class AppModel: ObservableObject {
     }
 
     public func startDaemon() {
-        let tailnet = tailnetAvailable
         perform { controller in
+            let tailnet = Tailscale.isUsable()
             let status = try controller.start(tailnet: tailnet)
             return (status, try? controller.version())
         }
@@ -146,8 +142,8 @@ public final class AppModel: ObservableObject {
     }
 
     public func restartDaemon() {
-        let tailnet = tailnetAvailable
         perform { controller in
+            let tailnet = Tailscale.isUsable()
             let status = try controller.restart(tailnet: tailnet)
             return (status, try? controller.version())
         }
@@ -204,11 +200,18 @@ public final class AppModel: ObservableObject {
                 self.refreshOnboarding()
             case .failure(let error):
                 let text = error.localizedDescription
-                if text.contains("login service is installed") {
+                if case DaemonControllerError.statusUnavailable = error {
+                    if self.status != .unknown {
+                        self.status = .unknown
+                        self.statusGeneration += 1
+                    }
+                    self.probeError = text
+                } else if text.contains("login service is installed") {
                     self.serviceNotice = text
                 } else {
                     self.message = text
                 }
+                self.refreshOnboarding()
             }
         }
     }
@@ -257,7 +260,9 @@ public final class AppModel: ObservableObject {
                 message = "Could not find \(url.lastPathComponent). Open it yourself, then check again."
             }
         case .openAgentSignIn(_, let command):
-            TerminalLauncher.run(command: command)
+            if let error = TerminalLauncher.run(command: command) {
+                message = error
+            }
         case .retry:
             refreshOnboarding()
         }

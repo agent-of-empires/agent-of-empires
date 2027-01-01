@@ -101,4 +101,8 @@ pub trait ServiceBackend {
     fn stop_and_disable(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()>;
     fn reload(&self) -> Result<()>;
     fn is_active(&self, name: &str) -> Result<bool>;
+    /// Whether the manager could still start this definition at login or on its
+    /// next action. A fresh install that cannot start must release its
+    /// supervision reservation.
+    fn scheduled_at_login(&self, name: &str, unit_path: &Path) -> Result<bool>;
 }

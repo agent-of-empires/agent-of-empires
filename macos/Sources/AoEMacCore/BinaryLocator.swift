@@ -7,7 +7,8 @@ public enum BinaryLocator {
         bundleURL: URL?,
         homeDirectory: URL,
         pathEnvironment: String?,
-        fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:)
+        fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:),
+        isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:)
     ) -> URL? {
         var candidates: [String] = []
         if let bundleURL {
@@ -30,7 +31,7 @@ public enum BinaryLocator {
                 URL(fileURLWithPath: entry).appendingPathComponent("aoe").path
             )
         }
-        for candidate in candidates where fileExists(candidate) {
+        for candidate in candidates where fileExists(candidate) && isExecutable(candidate) {
             return URL(fileURLWithPath: candidate)
         }
         return nil
@@ -42,7 +43,8 @@ public enum BinaryLocator {
         tool name: String,
         extraDirectories: [String],
         pathEnvironment: String?,
-        fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:)
+        fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:),
+        isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:)
     ) -> URL? {
         if name.contains("/") {
             return fileExists(name) ? URL(fileURLWithPath: name) : nil
@@ -54,7 +56,7 @@ public enum BinaryLocator {
             .filter { !$0.isEmpty })
         for directory in directories {
             let candidate = URL(fileURLWithPath: directory).appendingPathComponent(name).path
-            if fileExists(candidate) {
+            if fileExists(candidate), isExecutable(candidate) {
                 return URL(fileURLWithPath: candidate)
             }
         }
