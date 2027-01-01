@@ -579,7 +579,7 @@ impl HttpClient {
             .await
     }
 
-    pub(crate) async fn prompt_with_recovery(
+    pub async fn prompt_with_recovery(
         &self,
         session_id: &str,
         text: &str,
@@ -631,7 +631,7 @@ impl HttpClient {
     }
 
     /// Explicit composition for an existing owned terminal only; never revive or prepare a runtime.
-    pub(crate) async fn send_terminal_existing(
+    pub async fn send_terminal_existing(
         &self,
         session_id: &str,
         text: &str,

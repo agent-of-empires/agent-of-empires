@@ -1,6 +1,7 @@
 //! Canonical session projection, including terminal and structured rows.
 use super::*;
 use crate::session::Status;
+use crate::tui::home::PendingStructuredInput;
 use crate::tui::session_feed::{SessionFeed, SessionFeedResult};
 
 fn structured_row(env: &mut TestEnv, status: Status) -> String {
@@ -2150,7 +2151,7 @@ fn recovery_retry_is_blank_and_cannot_retarget_or_fall_back_to_ordinary_actions(
             fresh: true,
         },
         expected: "selection-a".into(),
-        observe_expected: None,
+        observe_expected: Some("observation-a".into()),
     });
     publish_canonical_snapshot(&mut env, vec![row.clone()], vec![], 1);
     env.view.pending_paste = Some("DO_NOT_REPLAY_OLD_INPUT".into());
@@ -2163,7 +2164,9 @@ fn recovery_retry_is_blank_and_cannot_retarget_or_fall_back_to_ordinary_actions(
     for character in "explicit new input".chars() {
         env.view.handle_key(key(KeyCode::Char(character)), None);
     }
-    row.recovery.as_mut().unwrap().expected = "selection-b".into();
+    let recovery = row.recovery.as_mut().unwrap();
+    recovery.expected = "selection-b".into();
+    recovery.observe_expected = Some("observation-b".into());
     publish_canonical_snapshot(&mut env, vec![row.clone()], vec![], 2);
     assert!(env.view.handle_key(key(KeyCode::Enter), None).is_none());
     assert!(
