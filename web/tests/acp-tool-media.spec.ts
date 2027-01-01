@@ -1,0 +1,103 @@
+import type { Page, Route } from "@playwright/test";
+
+import { test, expect } from "./helpers/mockedTest";
+import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped, toolCallStarted } from "./helpers/acpMock";
+import { clickSidebarSession } from "./helpers/sidebar";
+
+test.use({ viewport: { width: 1280, height: 800 }, hasTouch: false });
+
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
+const servePng = (route: Route) => route.fulfill({ contentType: "image/png", body: PNG });
+
+const imageCall = (size: [number, number]) => [
+  toolCallStarted({ id: "shot", name: "Screenshot", kind: "other", args_preview: "{}" }),
+  {
+    ToolCallCompleted: {
+      tool_call_id: "shot",
+      is_error: false,
+      content: "",
+      output: [{ kind: "image", mime_type: "image/png", stored: { seq: 2, index: 0, hash: "0", size } }],
+    },
+  },
+];
+
+/** Holds every media request until the test answers it, in the order they arrived. */
+async function holdMedia(page: Page) {
+  const held: { sessionId: string; route: Route }[] = [];
+  await page.route("**/api/sessions/*/acp/media/**", (route) => {
+    held.push({ sessionId: new URL(route.request().url()).pathname.split("/")[3]!, route });
+  });
+  return held;
+}
+
+test("a kept view hidden behind another Session stops loading media until it is shown again", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.localStorage.setItem("aoe-web-settings", JSON.stringify({ persistentStructuredViews: true }));
+  });
+  const mock = await mockAcpSession(page, {
+    title: "media-first",
+    otherTitle: "media-second",
+    initialEvents: [...imageCall([400, 300]), stopped()],
+  });
+  const held = await holdMedia(page);
+  const sessionsAsked = () => held.map(({ sessionId }) => sessionId);
+  const shownImage = page.locator('[aria-hidden="false"]').getByAltText("tool output image (image/png)");
+  const other = `${mock.sessionId}-other`;
+
+  await openStructuredSession(page, mock);
+  await expect.poll(sessionsAsked).toEqual([mock.sessionId]);
+
+  const abandoned = page.waitForEvent("requestfailed", (request) => request === held[0]!.route.request());
+  await clickSidebarSession(page, "media-second");
+  await abandoned;
+  await expect.poll(sessionsAsked).toEqual([mock.sessionId, other]);
+  await servePng(held[1]!.route);
+  await expect(shownImage).toBeVisible();
+  expect(sessionsAsked()).toEqual([mock.sessionId, other]);
+
+  await clickSidebarSession(page, "media-first");
+  await expect.poll(sessionsAsked).toEqual([mock.sessionId, other, mock.sessionId]);
+  await servePng(held[2]!.route);
+  await expect(shownImage).toBeVisible();
+});
+
+test("a short image above the reader fails, retries and loads without moving the text", async ({ page }) => {
+  const paragraphs = Array.from({ length: 40 }, (_, i) => `Paragraph ${i}.`).join("\n\n");
+  const mock = await mockAcpSession(page, {
+    title: "media-short",
+    initialEvents: [...imageCall([300, 8]), agentMessageChunk(paragraphs), stopped()],
+  });
+  const held = await holdMedia(page);
+  await openStructuredSession(page, mock);
+
+  const viewport = page.getByTestId("acp-viewport");
+  const reading = viewport.getByText("Paragraph 20.", { exact: true });
+  await expect(reading).toBeVisible();
+  await viewport.hover();
+  await expect(async () => {
+    await page.mouse.wheel(0, -100);
+    expect(held).toHaveLength(1);
+  }).toPass();
+  const label = viewport.getByText("image (image/png)");
+  await expect(label).not.toBeInViewport();
+  const top = async () => (await reading.boundingBox())!.y;
+  const before = await top();
+
+  await held[0]!.route.fulfill({ status: 500 });
+  const retry = viewport.getByRole("button", { name: /Try again/ });
+  await expect(retry).toBeAttached();
+  expect(await top()).toBe(before);
+
+  await retry.dispatchEvent("click");
+  await expect.poll(() => held.length).toBe(2);
+  expect(await top()).toBe(before);
+
+  await servePng(held[1]!.route);
+  const image = viewport.getByAltText("tool output image (image/png)");
+  await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth)).toBe(1);
+  await expect(image).not.toBeInViewport();
+  expect(await top()).toBe(before);
+});

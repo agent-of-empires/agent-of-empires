@@ -5092,7 +5092,8 @@
       "specs": [
         "src/lib/acpTypes.test.ts",
         "src/components/acp/ToolCards.render.test.tsx",
-        "src/components/acp/ReadFileResult.test.tsx"
+        "src/components/acp/ReadFileResult.test.tsx",
+        "tests/acp-tool-media.spec.ts"
       ],
       "components": [
         "web/src/components/acp/ToolCards.tsx",
