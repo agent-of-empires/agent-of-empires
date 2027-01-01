@@ -45,7 +45,8 @@ export function withOptimisticRows(
   const tail: ActivityRow[] = [];
   for (const row of pending) {
     const anchor = row.afterId;
-    if (!(row.notSent || row.unconfirmed) || anchor === undefined) tail.push(row);
+    if (!(row.notSent || row.unconfirmed)) tail.push({ ...row, sending: true });
+    else if (anchor === undefined) tail.push(row);
     else if (anchor !== null && serverIds.has(anchor)) placed.set(anchor, [...(placed.get(anchor) ?? []), row]);
     else if (olderUnloaded) continue;
     else if (anchor === null) placed.set(null, [...(placed.get(null) ?? []), row]);

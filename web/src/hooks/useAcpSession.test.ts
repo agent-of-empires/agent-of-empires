@@ -47,6 +47,7 @@ import {
   clearAcpCache,
   pendingRowIds,
   pendingRowsChanged,
+  reserveSendPlace,
   useAcpSession,
   type PromptSendOutcome,
 } from "./useAcpSession";
@@ -1884,6 +1885,8 @@ describe("server queue", () => {
   let queuePostUncommitted: Promise<void> | null;
   /** A status: a proxy answers with it in place of the Daemon. */
   let dropQueuePostReply: boolean | number;
+  // Texts whose queue POST the Daemon refuses.
+  let queuePostRefused: Set<string>;
   // Holds a removal before it is applied.
   let queueRemovalHeld: Promise<void> | null;
   // One per request, then "ok". "lost" removes the row and loses the reply, "late" removes it
@@ -1933,6 +1936,7 @@ describe("server queue", () => {
     deliveredOnPost = new Set();
     queuePostUncommitted = null;
     dropQueuePostReply = false;
+    queuePostRefused = new Set();
     queueRemovalHeld = null;
     queueRemovalReplies = [];
     withdrawnRemovals = new Set();
@@ -1994,6 +1998,7 @@ describe("server queue", () => {
         }
         if (method === "POST") {
           const parsed = JSON.parse(body!) as { id: string; text: string };
+          if (queuePostRefused.has(parsed.text)) return new Response("the queue is full", { status: 409 });
           const saved = queue.get(parsed.id) ?? row(parsed.id, parsed.text);
           queue.set(parsed.id, saved);
           queuePostStarted?.();
@@ -2624,12 +2629,15 @@ describe("server queue", () => {
     }
   });
 
-  it("keeps a waiting text-only prompt across a page reload and sends it when the session opens", async () => {
+  it("keeps a waiting text-only prompt across a page reload and sends it once the send ahead has run out", async () => {
     serverBusy = true;
     const id = "sess-waiting-reload";
     const hook = await openSession(id);
     const { finish } = await holdFirstWhileSecondWaits(hook);
     let closeReloaded = () => {};
+    // The reload comes after the send ahead's deadline; before it, a page leaves the row to the page that held it.
+    const now = Date.now.bind(Date);
+    const later = vi.spyOn(Date, "now").mockImplementation(() => now() + WRITE_RECEIPT_DEADLINE_MS + 1000);
     try {
       hook.unmount();
       vi.resetModules();
@@ -2646,9 +2654,341 @@ describe("server queue", () => {
       await waitFor(() => expect(textsOnServer()).toEqual(["second"]));
       expect(timesPosted("second")).toBe(1);
     } finally {
+      later.mockRestore();
       closeReloaded();
       await finish();
     }
+  });
+
+  // Send again takes its place at the click and reads its files; "second" is sent meanwhile.
+  async function secondWaitsBehindPlace(hook: Awaited<ReturnType<typeof openSession>>, id: string) {
+    const place = reserveSendPlace(id, "p-resent", 60_000);
+    const { send, settled } = sendingFrom(hook);
+    send("second");
+    await act(() => flushAsync());
+    expect(promptTexts()).toEqual([]);
+    expect(waitingTexts(hook)).toEqual(["second"]);
+    return { place, send, settled: () => act(async () => void (await settled())) };
+  }
+
+  it("holds a prompt sent while Send again reads its files as waiting, and sends it after the resend", async () => {
+    const id = "sess-place-order";
+    const hook = await openSession(id);
+    const { place, settled } = await secondWaitsBehindPlace(hook, id);
+    expect(hook.result.current.resending).toEqual(["p-resent"]);
+    expect(place.claim()).toBe(true);
+    act(() => void hook.result.current.sendPrompt("resent", undefined, place).catch(() => {}));
+    await waitFor(() => expect(promptTexts()).toEqual(["resent", "second"]));
+    expect(waitingTexts(hook)).toEqual([]);
+    await waitFor(() => expect(hook.result.current.resending).toEqual([]));
+    await settled();
+  });
+
+  it("keeps a row waiting behind Send again in order when a second page opens, and it goes once", async () => {
+    serverBusy = true;
+    const id = "sess-place-second-page";
+    const hook = await openSession(id);
+    const { place, settled } = await secondWaitsBehindPlace(hook, id);
+    vi.resetModules();
+    const secondPage = await import("./useAcpSession");
+    const second = renderHook(() => secondPage.useAcpSession(id), { wrapper: profileWrapper });
+    try {
+      await flushAsync();
+      expect(second.result.current.state.queuedPrompts).toMatchObject([{ text: "second", pending: true }]);
+      lastSocket().open();
+      await act(() => flushAsync());
+      // The second page has replayed its stored rows and left the held one.
+      expect(textsOnServer()).toEqual([]);
+      expect(place.claim()).toBe(true);
+      act(() => void hook.result.current.sendPrompt("resent", undefined, place).catch(() => {}));
+      await waitFor(() => expect(textsOnServer()).toEqual(["resent", "second"]));
+      expect(timesPosted("second")).toBe(1);
+    } finally {
+      second.unmount();
+      place.release();
+      await settled();
+    }
+  });
+
+  // A reload `shiftMs` after the steps, while a row is still held behind the first page's send.
+  async function reload(id: string, shiftMs: number) {
+    const now = Date.now.bind(Date);
+    const later = vi.spyOn(Date, "now").mockImplementation(() => now() + shiftMs);
+    onTestFinished(() => later.mockRestore());
+    vi.resetModules();
+    const page = await import("./useAcpSession");
+    const reloaded = renderHook(() => page.useAcpSession(id), { wrapper: profileWrapper });
+    onTestFinished(() => reloaded.unmount());
+    await flushAsync();
+    lastSocket().open();
+    await flushAsync();
+    lastSocket().message(currentControlSnapshot(reloaded.result.current.state, { ready: true }));
+    await act(() => flushAsync());
+    return reloaded;
+  }
+
+  it("makes a send after a reload wait behind a row still held from before it", async () => {
+    serverBusy = true;
+    const id = "sess-reload-then-send";
+    const hook = await openSession(id);
+    // The hold below runs out on fake time; real time still runs, for waitFor.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => void vi.useRealTimers());
+    const { finish } = await holdFirstWhileSecondWaits(hook);
+    onTestFinished(() => finish());
+    hook.unmount();
+    // 5 s later, so the hold runs out here 5 s before the first page, still in this process, would post second itself.
+    const reloaded = await reload(id, 5000);
+    act(() => void reloaded.result.current.sendPrompt("third").catch(() => {}));
+    await act(() => flushAsync());
+    expect(waitingTexts(reloaded)).toEqual(["third"]);
+    expect([timesPosted("second"), timesPosted("third")]).toEqual([0, 0]);
+    expect(reloaded.result.current.sendsHeld, "so the composer keeps a message with files").toBe(true);
+    // The view goes, as a switch to Terminal unmounts it, and the hold runs out: with no view to replay second, third
+    // waits too.
+    reloaded.unmount();
+    await vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 4000);
+    await act(() => flushAsync());
+    expect([timesPosted("second"), timesPosted("third")]).toEqual([0, 0]);
+    // A view comes back and replays second, and third follows it.
+    const page = await import("./useAcpSession");
+    const back = renderHook(() => page.useAcpSession(id), { wrapper: profileWrapper });
+    onTestFinished(() => back.unmount());
+    await flushAsync();
+    lastSocket().open();
+    await flushAsync();
+    lastSocket().message(currentControlSnapshot(back.result.current.state, { ready: true }));
+    await waitFor(() => expect(timesPosted("third")).toBe(1));
+    const sent = () =>
+      calls.flatMap((c) =>
+        c.method === "POST" && /\/(acp\/prompt|queue)$/.test(c.url) ? [JSON.parse(c.body!).text] : [],
+      );
+    expect(sent().filter((t) => t === "second" || t === "third")).toEqual(["second", "third"]);
+    await waitFor(() => expect(back.result.current.sendsHeld).toBe(false));
+  });
+
+  it.each(["before the hold runs out", "while the row waits for a view"])(
+    "retires a held row another tab finished %s, and sends the row behind it",
+    async (when) => {
+      serverBusy = true;
+      const id = `sess-reload-finished-${when.split(" ").at(-1)}`;
+      const hook = await openSession(id);
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => void vi.useRealTimers());
+      const { finish } = await holdFirstWhileSecondWaits(hook);
+      onTestFinished(() => finish());
+      hook.unmount();
+      const reloaded = await reload(id, 5000);
+      const second = reloaded.result.current.state.queuedPrompts.find((q) => q.text === "second")!;
+      act(() => void reloaded.result.current.sendPrompt("third").catch(() => {}));
+      await act(() => flushAsync());
+      expect(waitingTexts(reloaded)).toEqual(["third"]);
+      // What another tab writes when it removes or confirms the row, as its storage event.
+      const otherTabFinishes = () => {
+        const key = `${PENDING_DONE_KEY_PREFIX}${id}:${second.id}`;
+        const newValue = JSON.stringify({ savedAt: Date.now() });
+        localStorage.setItem(key, newValue);
+        window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
+      };
+      if (when.startsWith("before")) otherTabFinishes();
+      else reloaded.unmount();
+      await vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 4000);
+      await act(() => flushAsync());
+      if (!when.startsWith("before")) {
+        expect(timesPosted("third"), "waits for the view").toBe(0);
+        otherTabFinishes();
+      }
+      await waitFor(() => expect(timesPosted("third")).toBe(1));
+      expect(timesPosted("second")).toBe(0);
+      if (when.startsWith("before"))
+        expect(reloaded.result.current.state.queuedPrompts.some((q) => q.id === second.id)).toBe(false);
+    },
+  );
+
+  it("resumes a held row a closed view left waiting, once a later view reconnects, and sends the row behind it once", async () => {
+    serverBusy = true;
+    const id = "sess-reload-remount-drop";
+    const hook = await openSession(id);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => void vi.useRealTimers());
+    const { finish } = await holdFirstWhileSecondWaits(hook);
+    onTestFinished(() => finish());
+    hook.unmount();
+    const reloaded = await reload(id, 5000);
+    act(() => void reloaded.result.current.sendPrompt("third").catch(() => {}));
+    await act(() => flushAsync());
+    // To Terminal and back while the hold runs, then the connection drops across its end.
+    reloaded.unmount();
+    const page = await import("./useAcpSession");
+    const back = renderHook(() => page.useAcpSession(id), { wrapper: profileWrapper });
+    onTestFinished(() => back.unmount());
+    const ready = async () => {
+      await flushAsync();
+      lastSocket().open();
+      await flushAsync();
+      lastSocket().message(currentControlSnapshot(back.result.current.state, { ready: true }));
+    };
+    await ready();
+    act(() => lastSocket().drop());
+    await vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 4000);
+    await act(() => flushAsync());
+    expect(timesPosted("second")).toBe(0);
+    act(() => back.result.current.manualReconnect());
+    await ready();
+    await waitFor(() => expect(timesPosted("third")).toBe(1));
+    const sent = calls
+      .filter((c) => c.method === "POST" && (c.url.endsWith("/queue") || c.url.endsWith("/acp/prompt")))
+      .map((c) => (JSON.parse(c.body!) as { text: string }).text);
+    expect(sent.filter((text) => text === "second" || text === "third")).toEqual(["second", "third"]);
+    await waitFor(() => expect(back.result.current.sendsHeld).toBe(false));
+  });
+
+  it("sends the row behind a held one whose replay fails after a view comes back, and keeps the failed one to retry", async () => {
+    serverBusy = true;
+    const id = "sess-reload-replay-fails";
+    const hook = await openSession(id);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => void vi.useRealTimers());
+    const { finish } = await holdFirstWhileSecondWaits(hook);
+    onTestFinished(() => finish());
+    hook.unmount();
+    const reloaded = await reload(id, 5000);
+    act(() => void reloaded.result.current.sendPrompt("third").catch(() => {}));
+    await act(() => flushAsync());
+    // The view goes, the hold runs out, and second waits for a view to replay it.
+    reloaded.unmount();
+    await vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 4000);
+    await act(() => flushAsync());
+    expect(timesPosted("third")).toBe(0);
+    queuePostRefused.add("second");
+    const page = await import("./useAcpSession");
+    const back = renderHook(() => page.useAcpSession(id), { wrapper: profileWrapper });
+    onTestFinished(() => back.unmount());
+    await flushAsync();
+    lastSocket().open();
+    await flushAsync();
+    lastSocket().message(currentControlSnapshot(back.result.current.state, { ready: true }));
+    await waitFor(() => expect(timesPosted("third")).toBe(1));
+    // Kept, not posted, for Retry.
+    expect(back.result.current.state.queuedPrompts.filter((q) => q.text === "second")).toMatchObject([
+      { pending: true },
+    ]);
+    await waitFor(() => expect(back.result.current.sendsHeld).toBe(false));
+  });
+
+  it("holds a row behind a Send again place for as long as the place's upload may take", async () => {
+    const id = "sess-place-upload";
+    const hook = await openSession(id);
+    const before = Date.now();
+    const place = reserveSendPlace(id, "p-resent", 10_000, undefined, 2_500_000);
+    const { send, settled } = sendingFrom(hook);
+    onTestFinished(async () => {
+      place.release();
+      await act(async () => void (await settled()));
+    });
+    send("second");
+    await act(() => flushAsync());
+    // The read, then the write deadline and 2,500,000 base64 characters at 250 a millisecond.
+    const [row] = hook.result.current.state.queuedPrompts;
+    expect(row!.holdUntil! - before).toBeGreaterThanOrEqual(10_000 + WRITE_RECEIPT_DEADLINE_MS + 10_000);
+  });
+
+  it("keeps two rows behind Send again in order when a reload comes after the later one's own time", async () => {
+    const id = "sess-reload-two-behind";
+    const hook = await openSession(id);
+    const { place, send, settled } = await secondWaitsBehindPlace(hook, id);
+    onTestFinished(async () => {
+      place.release();
+      await settled();
+    });
+    send("third");
+    await act(() => flushAsync());
+    expect(waitingTexts(hook)).toEqual(["second", "third"]);
+    hook.unmount();
+    // Past the write deadline of "third" alone, but not the place ahead of "second".
+    const reloaded = await reload(id, WRITE_RECEIPT_DEADLINE_MS + 5000);
+    expect(reloaded.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["second", "third"]);
+    expect([timesPosted("second"), timesPosted("third")]).toEqual([0, 0]);
+  });
+
+  it.each(["before", "after"])(
+    "keeps a prompt sent %s a later Send again gives up waiting behind the earlier one",
+    async (when) => {
+      const id = `sess-place-middle-${when}`;
+      const hook = await openSession(id);
+      const first = reserveSendPlace(id, "p-first", 60_000);
+      const middle = reserveSendPlace(id, "p-middle", 60_000);
+      const { send, settled } = sendingFrom(hook);
+      if (when === "before") send("third");
+      act(() => middle.release());
+      expect(hook.result.current.resending).toEqual(["p-first"]);
+      if (when === "after") send("third");
+      await act(() => flushAsync());
+      expect(promptTexts()).toEqual([]);
+      expect(waitingTexts(hook)).toEqual(["third"]);
+      expect(first.claim()).toBe(true);
+      act(() => void hook.result.current.sendPrompt("resent", undefined, first).catch(() => {}));
+      await waitFor(() => expect(promptTexts()).toEqual(["resent", "third"]));
+      await act(async () => void (await settled()));
+    },
+  );
+
+  it.each(["on an archived Session", "while the connection is down"])(
+    "gives up a claimed Send again place refused %s, so a later send goes",
+    async (how) => {
+      const id = `sess-place-refused-${how.split(" ").at(-1)}`;
+      const archived = how.includes("archived");
+      const hook = renderHook(({ archivedAt }) => useAcpSession(id, "running", archivedAt), {
+        wrapper: profileWrapper,
+        initialProps: { archivedAt: archived ? "2026-12-27T00:00:00Z" : (null as string | null) },
+      });
+      const ready = async () => {
+        await flushAsync();
+        lastSocket().open();
+        await flushAsync();
+        lastSocket().message(currentControlSnapshot(hook.result.current.state, { ready: true }));
+      };
+      await ready();
+      const place = reserveSendPlace(id, "p-resent", 60_000);
+      expect(place.claim()).toBe(true);
+      // The files are read; then the connection drops before the send.
+      if (!archived) act(() => lastSocket().drop());
+      const refused = await act(() => hook.result.current.sendPrompt("resent", undefined, place));
+      expect(refused.kind).toBe("unsent");
+      if (archived) hook.rerender({ archivedAt: null });
+      else {
+        act(() => hook.result.current.manualReconnect());
+        await ready();
+      }
+      const { send, settled } = sendingFrom(hook);
+      send("next");
+      await waitFor(() => expect(promptTexts()).toEqual(["next"]));
+      await act(async () => void (await settled()));
+    },
+  );
+
+  it("gives a Send again place up at its deadline, sending the waiting prompt once; a late claim fails", async () => {
+    const id = "sess-place-deadline";
+    const hook = await openSession(id);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const expired = vi.fn();
+    const place = reserveSendPlace(id, "p-resent", 1_000, expired);
+    const { send, settled } = sendingFrom(hook);
+    send("second");
+    await act(() => vi.advanceTimersByTimeAsync(999));
+    expect(waitingTexts(hook)).toEqual(["second"]);
+    expect(promptTexts()).toEqual([]);
+    expect(expired).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    vi.useRealTimers();
+    await waitFor(() => expect(promptTexts()).toEqual(["second"]));
+    expect(hook.result.current.resending).toEqual([]);
+    expect(place.claim()).toBe(false);
+    place.release();
+    expect(expired).toHaveBeenCalledOnce();
+    await act(async () => void (await settled()));
+    expect(timesPosted("second")).toBe(1);
   });
 
   it.each(["page reload", "leave and reopen"])(

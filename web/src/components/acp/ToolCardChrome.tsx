@@ -193,6 +193,7 @@ export function CardChrome({
   return (
     <div
       data-tool-id={toolId ?? undefined}
+      data-browser-menu
       className="my-1 overflow-hidden rounded-md border border-surface-700 bg-surface-800/50 text-sm"
     >
       <Header

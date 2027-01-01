@@ -4,7 +4,7 @@
 // device-binding header, so it renders broken. Pin that the Image part
 // resolves through ArtifactImage's authenticated fetch instead (see artifactMedia.tsx).
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   AssistantRuntimeProvider,
@@ -21,6 +21,7 @@ import * as openInNewTabModule from "../../lib/openInNewTab";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { activityToThreadMessages, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
+import { PromptActionsContext } from "./messageActions";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 
 vi.mock("../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
@@ -225,6 +226,42 @@ describe("UserMessage send labels", () => {
     expect(status.textContent).toBe("");
   });
 
+  it("marks a resent message beside its copy button after a moment, and offers no second Send again", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => vi.useRealTimers());
+    const rows: ActivityRow[] = ["Check the logs", "Check the config"].map((text, i): ActivityRow => ({
+      id: `p${i}`,
+      kind: "user_prompt",
+      text,
+      at: `2026-10-06T00:00:0${i}Z`,
+    }));
+    const actions = { edit: vi.fn(() => "put" as const), resend: vi.fn(), resending: ["p1"] };
+    render(
+      <PromptActionsContext.Provider value={actions}>
+        <Harness messages={activityToThreadMessages(rows, false)} />
+      </PromptActionsContext.Provider>,
+    );
+    act(() => vi.advanceTimersByTime(399));
+    expect(screen.queryByTestId("user-message-sending-again-mark")).toBeNull();
+    act(() => vi.advanceTimersByTime(1));
+    vi.useRealTimers();
+    const marks = screen.getAllByTestId("user-message-sending-again");
+    expect(marks.map((m) => [m.textContent, m.getAttribute("role")])).toEqual([
+      ["", "status"],
+      ["Sending again", "status"],
+    ]);
+    const root = document.querySelector(`[aria-describedby="${marks[1]!.id}"]`);
+    expect(root?.textContent).toContain("Check the config");
+    // Beside the copy button of the message it belongs to, and silent: the status line speaks for it.
+    const mark = screen.getByTestId("user-message-sending-again-mark");
+    expect(mark.closest(".acp-copy-row")?.querySelector('[aria-label="Copy prompt"]')).not.toBeNull();
+    expect(root?.contains(mark)).toBe(true);
+    expect(mark.getAttribute("aria-hidden")).toBe("true");
+    fireEvent.contextMenu(screen.getByText("Check the config"));
+    await screen.findByTestId("message-menu-edit");
+    expect(screen.queryByTestId("message-menu-resend")).toBeNull();
+  });
+
   it.each([
     ["notSent", "Refused (400): <b>prompt too long</b>"],
     ["unconfirmed", "Error 500: boom"],
@@ -244,6 +281,32 @@ describe("UserMessage send labels", () => {
       }[label],
     );
     expect(labelLine.compareDocumentPosition(reason) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+});
+
+describe("UserMessage diff-comments card", () => {
+  it("copies a legacy card's rebuilt prompt from the menu, as its Copy prompt does, not the sentinel", async () => {
+    vi.mocked(writeClipboard).mockClear();
+    const payload = {
+      intro: "Take a look:",
+      outro: "",
+      isMultiRepo: false,
+      comments: [
+        { id: "c1", filePath: "src/app.ts", side: "new", startLine: 3, endLine: 3, body: "Handle the error." },
+      ].map((c) => ({ ...c, capturedSnippet: "run();", createdAt: "2026-01-01T00:00:00Z" })),
+    };
+    const bin = String.fromCharCode(...new TextEncoder().encode(JSON.stringify(payload)));
+    const text = `<!-- aoe:diff-comments:v1 ${btoa(bin)} -->\nHandle the error.\n`;
+    const rows: ActivityRow[] = [{ id: "p1", kind: "user_prompt", text, at: "2026-10-06T00:00:00Z" }];
+    render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    fireEvent.click(screen.getByRole("button", { name: "Copy prompt" }));
+    fireEvent.contextMenu(screen.getByText("Handle the error."));
+    fireEvent.click(await screen.findByTestId("message-menu-copy"));
+    await waitFor(() => expect(writeClipboard).toHaveBeenCalledTimes(2));
+    const [card, menu] = vi.mocked(writeClipboard).mock.calls.map(([copied]) => copied);
+    expect(menu).toBe(card);
+    expect(menu).toContain("Handle the error.");
+    expect(menu).not.toContain("aoe:diff-comments");
   });
 });
 
@@ -731,6 +794,32 @@ describe("AssistantMessage copy buttons", () => {
     expect(full).toContain("**Read**");
     expect(full).toContain('"path": "a.rs"');
     expect(full).toContain("fn a() {}");
+  });
+
+  it.each<[string, () => HTMLElement]>([
+    ["a tool card", () => screen.getAllByText(/a\.rs/)[0]!],
+    ["a Thinking block", () => screen.getByText("Weighing PINEAPPLE-7")],
+    ["a subagent's section", () => screen.getByTestId("subagent-detail")],
+  ])("leaves a right-click or long press on %s to the browser", async (_n, target) => {
+    const thought: ActivityRow = { id: "th1", kind: "thinking", text: "Weighing PINEAPPLE-7", at };
+    const tool = (id: string, name: string, extra: Partial<ToolCall> = {}): ActivityRow => ({
+      id: `start-${id}`,
+      kind: "tool_start",
+      text: name,
+      at,
+      toolCallId: id,
+      tool: { id, name, kind: "think", args_preview: '{"description":"go"}', started_at: at, ...extra },
+    });
+    const task = [tool("task-1", "Task"), tool("c1", "Read", { parent_tool_call_id: "task-1" })];
+    render(<Harness messages={thread([thought, reply("m1", "before"), ...read, ...task, reply("m2", "after")])} />);
+    // Not prevented, and no press held: the browser's own menu and selection stay.
+    expect(fireEvent.contextMenu(target())).toBe(true);
+    fireEvent.touchStart(target(), { touches: [{ clientX: 1, clientY: 1 }] });
+    expect(document.querySelector("[data-pressing]")).toBeNull();
+    fireEvent.touchEnd(target());
+    expect(screen.queryByTestId("message-menu-copy")).toBeNull();
+    fireEvent.contextMenu(screen.getByText("after"));
+    expect(await screen.findByTestId("message-menu-copy")).toBeTruthy();
   });
 });
 

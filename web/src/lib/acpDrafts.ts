@@ -391,9 +391,10 @@ export async function getDraftAttachments(sessionId: string): Promise<PromptAtta
 // a tombstone record); localStorage keeps only the marker, so `hasDraft` stays synchronous
 // and a write in another tab still fires a `storage` event. A marker that cannot be written hides
 // the draft from both, so it counts as a failed save.
-/** Resolves true once this write is stored, whatever later writes do; false when it was refused or a newer write was
- *  already stored. `sentAt` puts back files refused after a send at that revision, so files another tab staged since
- *  win even when its marker was overwritten. After a later clear they need a newer revision. */
+/** Resolves true once this write is stored, whatever later writes do. A save with files resolves false when it was
+ *  refused or a newer write was already stored; a clear resolves false only when its write failed. `sentAt` puts back
+ *  files refused after a send at that revision, so files another tab staged since win even when its marker was
+ *  overwritten. After a later clear they need a newer revision. */
 export function setDraftAttachments(
   sessionId: string,
   attachments: readonly PromptAttachmentInput[],

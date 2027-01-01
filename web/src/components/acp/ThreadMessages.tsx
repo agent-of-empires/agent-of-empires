@@ -1,4 +1,4 @@
-import { createContext, Fragment, useContext, useMemo, useState } from "react";
+import { createContext, Fragment, type ReactNode, useContext, useEffect, useId, useMemo, useState } from "react";
 
 import { MessagePrimitive, useAui, useAuiState } from "@assistant-ui/react";
 import { FileText } from "lucide-react";
@@ -19,7 +19,11 @@ import { attachmentCaption } from "./attachmentCaption";
 import { ArtifactImage } from "./artifactMedia";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
-import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
+import {
+  diffCommentsPromptText,
+  isDiffCommentsCardPayload,
+  parseDiffCommentsSentinel,
+} from "../diff/comments/buildPrompt";
 import {
   type GroupReasoning,
   OUTCOME_UNKNOWN,
@@ -31,16 +35,51 @@ import {
 import { ElicitationAnswerCard } from "./ElicitationAnswerCard";
 import { SessionLink } from "../SessionLink";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
+import { Spinner } from "../SandboxImageBanner";
 import { Markdown } from "./Markdown";
 import { MessageCopyMenu } from "./MessageCopyMenu";
+import { messageActionRows, PromptActionsContext, type MessageAction } from "./messageActions";
+import { messageToMarkdown, type MessagePart } from "./messageMarkdown";
+import { messageBodyText, selectMessageText, useMessageMenu, type MessagePress } from "./useMessageMenu";
+import { useCopy } from "./useCopy";
 import { MessageTime } from "./MessageTime";
 import { AsyncSubagentCard, SubagentCard, ToolGroupCard } from "./GroupToolCards";
 import { TodoGroupCard } from "./TodoCards";
 import { ToolCard } from "./ToolCards";
 import { WithheldReply } from "./ToolCardChrome";
 
+// While a finger is down, so the browser's callout and selection don't open over the message menu.
+const PRESSING = "data-pressing:select-none data-pressing:[-webkit-touch-callout:none]";
+
 // True while the parts render inside one shared bubble, so text drops its own.
 const SharedBubbleContext = createContext(false);
+
+// Most resends go within a moment; a mark only for a wait long enough to notice.
+const SENDING_AGAIN_AFTER_MS = 400;
+// True while this message's resend has waited that long.
+const SendingAgainContext = createContext(false);
+
+/** A bubble's copy row, with the resend mark beside the copy button. The mark sits outside the reveal, so it shows
+ *  while the button is hover-only. Screen readers get the message's status line instead. */
+function CopyRow({ children }: { children?: ReactNode }) {
+  const sendingAgain = useContext(SendingAgainContext);
+  if (!sendingAgain && !children) return null;
+  return (
+    <div className="acp-copy-row flex items-center gap-1.5">
+      {sendingAgain && (
+        <span
+          aria-hidden
+          data-testid="user-message-sending-again-mark"
+          className="flex items-center gap-1 text-meta italic text-text-secondary"
+        >
+          <Spinner size="h-3 w-3" />
+          Sending again
+        </span>
+      )}
+      {children && <div className="acp-copy-reveal">{children}</div>}
+    </div>
+  );
+}
 
 const NO_ROWS: readonly ActivityRow[] = [];
 
@@ -149,6 +188,7 @@ export function UserMessage() {
     (s) => (s.message.metadata?.custom as { outcomeUnknown?: unknown } | undefined)?.outcomeUnknown,
   );
   const labelled = notSent === true || unconfirmed === true || outcomeUnknown === true;
+  const sending = useAuiState((s) => (s.message.metadata?.custom as { sending?: unknown } | undefined)?.sending);
   const attachmentsNotKept = useAuiState(
     (s) => (s.message.metadata?.custom as { attachmentsNotKept?: unknown } | undefined)?.attachmentsNotKept,
   );
@@ -180,9 +220,64 @@ export function UserMessage() {
   const promptText = useAuiState((s) =>
     s.message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n"),
   );
+  const typedComments = useAuiState(
+    (s) => (s.message.metadata?.custom as { diffComments?: unknown } | undefined)?.diffComments,
+  );
+  // A diff-comments card copies the prompt it shows, as its own Copy prompt does, not a legacy prompt's sentinel.
+  const copyText = useMemo(() => {
+    const comments = isDiffCommentsCardPayload(typedComments) ? typedComments : parseDiffCommentsSentinel(promptText);
+    return comments ? diffCommentsPromptText(comments) : promptText;
+  }, [typedComments, promptText]);
+  const card = useAuiState((s) => {
+    const custom = s.message.metadata?.custom as { diffComments?: unknown; elicitationAnswers?: unknown } | undefined;
+    return (
+      !!custom?.diffComments ||
+      !!custom?.elicitationAnswers ||
+      s.message.content.some((part) => part.type === "text" && !!parseDiffCommentsSentinel(part.text))
+    );
+  });
+  const promptActions = useContext(PromptActionsContext);
+  const resending = !!promptActions?.resending.includes(messageId);
+  const [waited, setWaited] = useState(false);
+  useEffect(() => {
+    if (!resending) return;
+    const timer = setTimeout(() => setWaited(true), SENDING_AGAIN_AFTER_MS);
+    return () => {
+      clearTimeout(timer);
+      setWaited(false);
+    };
+  }, [resending]);
+  const sendingAgain = resending && waited;
+  const resendingId = useId();
+  const [editBusy, setEditBusy] = useState(false);
+  const [, copy] = useCopy();
+  const rows = messageActionRows({
+    role: "user",
+    card,
+    label: notSent === true ? "notSent" : labelled ? "unconfirmed" : null,
+    canSend: !!promptActions && (notSent !== true || !!putBack),
+    sending: sending === true,
+    resending,
+  });
+  const act = (action: MessageAction, root: HTMLElement, at: MessagePress | null) => {
+    if (action === "copy") void copy(copyText);
+    else if (action === "putBack" && putBack)
+      setPutBackBusy(putBack(messageId, attempt, browserLabel, () => setPutBackBusy(false)) === "busy");
+    else if (action === "edit" && promptActions)
+      setEditBusy(promptActions.edit(messageId, () => setEditBusy(false)) === "busy");
+    else if (action === "resend") promptActions?.resend(messageId);
+    else if (action === "select") selectMessageText(root, at);
+  };
+  const { rootRef, rootProps, menu } = useMessageMenu(rows, act);
   const parts = <MessagePrimitive.Parts components={{ Text: UserText, Image: UserImage, File: UserFile }} />;
   return (
-    <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
+    <MessagePrimitive.Root
+      ref={rootRef}
+      {...rootProps}
+      aria-describedby={sendingAgain ? resendingId : undefined}
+      className={`group mt-4 flex flex-col items-end gap-1 ${PRESSING}`}
+    >
+      {menu}
       <MessageTime />
       {labelled && (
         // Reversed so the label stays flush right with Dismiss before it, and is read first. A label too wide to share
@@ -240,6 +335,16 @@ export function UserMessage() {
           {putBackBusy && "Empty the message box to put this back"}
         </div>
       )}
+      {!labelled && promptActions && (
+        // Out of the flow while empty, so every prompt doesn't gain a gap; mounted so a refusal is announced.
+        <div
+          data-testid="user-message-edit-status"
+          role="status"
+          className={editBusy ? "text-meta text-text-secondary text-right" : "sr-only"}
+        >
+          {editBusy && "Empty the message box to edit this"}
+        </div>
+      )}
       {labelled && typeof sendFailure === "string" && (
         <div
           data-testid="user-message-send-failure"
@@ -265,22 +370,29 @@ export function UserMessage() {
           </div>
         )
       )}
-      {shareBubble ? (
-        <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
-          <div
-            data-testid="user-message-bubble"
-            className="flex max-w-full min-w-0 flex-col gap-1.5 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 p-1.5 text-sm"
-          >
-            <SharedBubbleContext.Provider value>{parts}</SharedBubbleContext.Provider>
-          </div>
-          {promptText.trim() && (
-            <div className="acp-copy-reveal">
-              <CopyMarkdownButton compact source={promptText} label="Copy prompt" />
+      <SendingAgainContext.Provider value={sendingAgain}>
+        {shareBubble ? (
+          <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
+            <div
+              data-testid="user-message-bubble"
+              data-message-body
+              className="flex max-w-full min-w-0 flex-col gap-1.5 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 p-1.5 text-sm"
+            >
+              <SharedBubbleContext.Provider value>{parts}</SharedBubbleContext.Provider>
             </div>
-          )}
+            <CopyRow>
+              {promptText.trim() && <CopyMarkdownButton compact source={promptText} label="Copy prompt" />}
+            </CopyRow>
+          </div>
+        ) : (
+          parts
+        )}
+      </SendingAgainContext.Provider>
+      {!labelled && promptActions && (
+        // Mounted with the row, so the mark is announced once when it shows.
+        <div id={resendingId} data-testid="user-message-sending-again" role="status" className="sr-only">
+          {sendingAgain && "Sending again"}
         </div>
-      ) : (
-        parts
       )}
     </MessagePrimitive.Root>
   );
@@ -366,20 +478,41 @@ function UserText({ text }: { text: string }) {
     <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
       <div
         data-testid="user-message-bubble"
+        data-message-body
         className="max-w-full min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3 py-1.5 text-sm"
       >
         <Markdown text={text} smooth={false} breaks />
       </div>
-      <div className="acp-copy-reveal">
+      <CopyRow>
         <CopyMarkdownButton compact source={text} label="Copy prompt" />
-      </div>
+      </CopyRow>
     </div>
   );
 }
 
 export function AssistantMessage() {
+  const parts = useAuiState((s) => s.message.content) as readonly MessagePart[];
+  const [, copy] = useCopy();
+  const act = (action: MessageAction, root: HTMLElement, at: MessagePress | null) => {
+    // What the reader sees: the rendered text parts, without tool calls or thinking.
+    if (action === "copy") void copy(messageBodyText(root));
+    else if (action === "copyMarkdown") void copy(messageToMarkdown(parts, { includeTools: false }));
+    else if (action === "select") selectMessageText(root, at);
+  };
+  const hasText = parts.some((p) => p.type === "text" && p.text?.trim());
+  // A reply's image has no full-screen view, so the browser's menu is how it is saved.
+  const { rootRef, rootProps, menu } = useMessageMenu(
+    hasText ? messageActionRows({ role: "assistant" }) : [],
+    act,
+    true,
+  );
   return (
-    <MessagePrimitive.Root className="acp-copy-host group mt-4 mr-auto w-full">
+    <MessagePrimitive.Root
+      ref={rootRef}
+      {...rootProps}
+      className={`acp-copy-host group mt-4 mr-auto w-full ${PRESSING}`}
+    >
+      {menu}
       <MessageTime />
       <div className="text-sm text-text-primary leading-relaxed">
         <MessagePrimitive.Parts
@@ -408,7 +541,7 @@ function AssistantText({ text }: { text: string }) {
         <summary className="cursor-pointer select-none px-3 py-1 text-text-secondary hover:text-text-primary">
           📝 Compaction summary
         </summary>
-        <div className="px-3 pb-2">
+        <div data-message-body className="px-3 pb-2">
           <Markdown text={text} smooth={false} />
         </div>
       </details>
@@ -416,7 +549,9 @@ function AssistantText({ text }: { text: string }) {
   }
   return (
     <div className="acp-copy-host">
-      <Markdown text={text} smooth={isRunning} />
+      <div data-message-body>
+        <Markdown text={text} smooth={isRunning} />
+      </div>
       {ownsFooter && (
         <div className="acp-copy-reveal flex justify-end">
           <CopyMarkdownButton source={text} label="Copy text as markdown" compact />
@@ -430,7 +565,7 @@ function AssistantText({ text }: { text: string }) {
 function AssistantReasoning({ text }: { text: string }) {
   if (!text.trim()) return null;
   return (
-    <details className="my-1 rounded border border-surface-800 bg-surface-900/40">
+    <details data-browser-menu className="my-1 rounded border border-surface-800 bg-surface-900/40">
       <summary className="cursor-pointer select-none px-3 py-1 text-text-secondary hover:text-text-primary">
         Thinking
       </summary>

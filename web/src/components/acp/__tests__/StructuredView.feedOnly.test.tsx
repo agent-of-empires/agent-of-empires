@@ -38,6 +38,8 @@ vi.mock("../../../hooks/useAcpSession", () => ({
       resolveApproval: async () => {},
       resolveElicitation: async () => {},
       sendPrompt,
+      resending: [],
+      sendsHeld: false,
       retryRejectedPrompt: async () => {},
       pendingAttachments: [],
       setPendingAttachments: () => {},

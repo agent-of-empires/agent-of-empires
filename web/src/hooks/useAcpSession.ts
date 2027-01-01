@@ -52,8 +52,11 @@ import {
   cacheSet,
   flushPersist,
   isQueuedReplayBlocked,
+  onQueuedRowFinished,
+  queuedRowFinished,
   onQueueClearRelease,
   persistQueueClearPause,
+  subscribeAcpState,
   sweepExpiredStorage,
   withQueueClearPauses,
   registerLiveAcpActions,
@@ -316,37 +319,171 @@ function orderQueueAdmission(sessionId: string, task: (promptId: string) => Prom
 
 // A replay timeout aborts the upload. The shorter composer deadline only releases the next send.
 const UPLOAD_BYTES_PER_MS = 250;
+/** The time a send gets past the write deadline to upload `chars` of base64. */
+const uploadAllowanceMs = (chars: number) => Math.ceil(chars / UPLOAD_BYTES_PER_MS);
 const REPLAY_BYTES_PER_MS = 125;
 
 // Ids of the rows this page held back and sends itself. A view can still show one as pending after it was sent.
 const heldBackIds = new Set<string>();
 
-/** Starts `send` once the session's earlier composer message is answered or out of time, showing a waiting row meanwhile. */
+/** A place in a Session's send order, taken for a send whose body isn't ready yet. */
+export interface SendPlace {
+  /** True once, if the place is still held: the send then goes in it. */
+  claim(): boolean;
+  /** Gives the place up, claimed or not; the sends waiting behind it go once the place ahead of it has. */
+  release(): void;
+}
+const placesInOrder = new WeakMap<SendPlace, Promise<void> | undefined>();
+// When each send in an order runs out, so a waiting row can carry it to another page.
+const sendUntil = new WeakMap<Promise<void>, number>();
+const runsOut = (send: Promise<void> | undefined) => (send && sendUntil.get(send)) ?? 0;
+// Each Session's held places, by the id of the message each sends again; a new array on every change.
+const heldPlaces = new Map<string, readonly string[]>();
+const heldPlaceListeners = new Set<() => void>();
+const NOTHING_HELD: readonly string[] = [];
+
+function holdPlace(sessionId: string, forId: string, held: boolean): void {
+  const ids = heldPlaces.get(sessionId) ?? NOTHING_HELD;
+  const at = ids.indexOf(forId);
+  const next = held ? [...ids, forId] : ids.filter((_, i) => i !== at);
+  if (next.length > 0) heldPlaces.set(sessionId, next);
+  else heldPlaces.delete(sessionId);
+  for (const listener of heldPlaceListeners) listener();
+}
+
+// Each Session's holds a reload restored, which keep a new send waiting as a Send again place does.
+const restoredHolds = new Map<string, number>();
+
+function countRestoredHold(sessionId: string, by: 1 | -1): void {
+  const n = (restoredHolds.get(sessionId) ?? 0) + by;
+  if (n > 0) restoredHolds.set(sessionId, n);
+  else restoredHolds.delete(sessionId);
+  for (const listener of heldPlaceListeners) listener();
+}
+
+/** Whether a send from the composer would now wait behind an earlier one, so it keeps its files until then. */
+function useSendsHeld(sessionId: string | null): boolean {
+  return useSyncExternalStore(
+    subscribeHeldPlaces,
+    () => sessionId !== null && (heldPlaces.has(sessionId) || restoredHolds.has(sessionId)),
+    () => false,
+  );
+}
+
+function subscribeHeldPlaces(listener: () => void): () => void {
+  heldPlaceListeners.add(listener);
+  return () => heldPlaceListeners.delete(listener);
+}
+
+/** Takes the next place in `sessionId`'s send order now, for the message `forId` sends again. Sends made meanwhile
+ *  wait behind it with their waiting rows, as behind any earlier send; it is given up after `deadlineMs`, `onExpire`
+ *  runs, and `claim` refuses. */
+export function reserveSendPlace(
+  sessionId: string,
+  forId: string,
+  deadlineMs: number,
+  onExpire?: () => void,
+  uploadChars = 0,
+): SendPlace {
+  const order = admissionOrder(sessionId);
+  const ahead = order.lastSend;
+  let finish!: () => void;
+  const mine = new Promise<void>((resolve) => (finish = resolve));
+  order.lastSend = mine;
+  // Claimed by its deadline, the place's send waits for the one ahead, then has the write deadline and its upload.
+  const limitMs = WRITE_RECEIPT_DEADLINE_MS + uploadAllowanceMs(uploadChars);
+  sendUntil.set(mine, Math.max(Date.now() + deadlineMs, runsOut(ahead)) + limitMs);
+  // Keeps the order, and its last send, from being forgotten while the place is held.
+  const key = newRandomId();
+  order.pending.add(key);
+  holdPlace(sessionId, forId, true);
+  let marked = true;
+  const unmark = () => {
+    if (marked) holdPlace(sessionId, forId, false);
+    marked = false;
+  };
+  const done = () => {
+    finish();
+    if (order.lastSend === mine) order.lastSend = undefined;
+    if (order.pending.delete(key)) forgetSettledOrder(sessionId, order);
+    unmark();
+  };
+  let state: "held" | "claimed" | "released" = "held";
+  // A given-up place stops being sent again at once; only the order still waits for the place ahead.
+  const giveUp = () => {
+    state = "released";
+    clearTimeout(timer);
+    unmark();
+    if (ahead) void ahead.then(done);
+    else done();
+  };
+  const timer = setTimeout(() => {
+    if (state !== "held") return;
+    giveUp();
+    onExpire?.();
+  }, deadlineMs);
+  const place: SendPlace = {
+    claim: () => {
+      if (state !== "held") return false;
+      state = "claimed";
+      clearTimeout(timer);
+      return true;
+    },
+    release: () => {
+      if (state !== "released") giveUp();
+    },
+  };
+  placesInOrder.set(place, ahead);
+  return place;
+}
+
+/** The messages being sent again in `sessionId`, each until the send in its place has gone or it is given up. */
+function useResending(sessionId: string | null): readonly string[] {
+  return useSyncExternalStore(
+    subscribeHeldPlaces,
+    () => (sessionId !== null && heldPlaces.get(sessionId)) || NOTHING_HELD,
+    () => NOTHING_HELD,
+  );
+}
+
+/** Starts `send` once the session's earlier composer message is answered or out of time, showing a waiting row
+ *  meanwhile. With a claimed `place`, the send goes in that place instead of at the end. */
 function orderPromptSend(
   sessionId: string,
   text: string,
   attachments: PromptAttachmentInput[] | undefined,
   send: (id: string, text: string, afterEarlier: boolean) => Promise<void>,
+  place?: SendPlace,
 ): Promise<boolean> {
   const order = admissionOrder(sessionId);
-  const earlier = order.lastSend;
+  const uploadBytes = (attachments ?? []).reduce((sum, a) => sum + a.dataB64.length, 0);
+  const limitMs = WRITE_RECEIPT_DEADLINE_MS + uploadAllowanceMs(uploadBytes);
+  let earlier: Promise<void> | undefined;
+  let done: () => void;
+  if (place) {
+    earlier = placesInOrder.get(place);
+    done = place.release;
+  } else {
+    earlier = order.lastSend;
+    let finish!: () => void;
+    const mine = new Promise<void>((resolve) => (finish = resolve));
+    order.lastSend = mine;
+    // It may wait behind the send ahead first, so its time starts when that one runs out.
+    sendUntil.set(mine, Math.max(Date.now(), runsOut(earlier)) + limitMs);
+    done = () => {
+      finish();
+      if (order.lastSend === mine) order.lastSend = undefined;
+    };
+  }
   let mustWait = earlier !== undefined;
   void earlier?.then(() => (mustWait = false));
-  let finish!: () => void;
-  const mine = new Promise<void>((resolve) => (finish = resolve));
-  order.lastSend = mine;
-  const done = () => {
-    finish();
-    if (order.lastSend === mine) order.lastSend = undefined;
-  };
-  const uploadBytes = (attachments ?? []).reduce((sum, a) => sum + a.dataB64.length, 0);
-  const limitMs = WRITE_RECEIPT_DEADLINE_MS + Math.ceil(uploadBytes / UPLOAD_BYTES_PER_MS);
   const run = orderQueueAdmission(sessionId, async (id) => {
     let current = text;
     if (mustWait) {
       heldBackIds.add(id);
       order.waiting.set(id, text);
-      dispatchQueueAction(sessionId, { kind: "enqueue_prompt", id, text, attachments });
+      const holdUntil = earlier && sendUntil.get(earlier);
+      dispatchQueueAction(sessionId, { kind: "enqueue_prompt", id, text, attachments, holdUntil });
       await earlier;
       const edited = order.waiting.get(id);
       if (edited === undefined) return;
@@ -388,8 +525,8 @@ function resumeDeferredPosts(
   deferred: ReadonlySet<string>,
   refresh: () => void,
   skipped?: Set<string>,
-): void {
-  if (!deferred.size) return;
+): Promise<unknown> {
+  if (!deferred.size) return Promise.resolve();
   const resumed = postQueuedInOrder(sessionId, async (entry) => {
     const rows = cacheGet(sessionId)?.queuedPrompts ?? [];
     for (const row of rows) {
@@ -403,6 +540,62 @@ function resumeDeferredPosts(
     }
   });
   trackQueueWrite(sessionId, waitForReplays(resumed, refresh));
+  return resumed;
+}
+
+const stillPending = (sessionId: string, id: string) =>
+  !!cacheGet(sessionId)?.queuedPrompts.some((q) => q.id === id && q.pending);
+
+/** Resolves once row `id` is no longer pending here, another tab marks it finished, or its replay fails. */
+function leavesQueue(sessionId: string, id: string): Promise<void> {
+  const settled = () => !stillPending(sessionId, id) || queuedRowFinished(sessionId, id) || failedPostIds.has(id);
+  if (settled()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      stop();
+      unmark();
+      replayFailureWaiters.get(id)?.delete(done);
+      resolve();
+    };
+    const stop = subscribeAcpState(sessionId, () => {
+      if (!stillPending(sessionId, id)) done();
+    });
+    const unmark = onQueuedRowFinished(sessionId, id, done);
+    replayFailureWaiters.set(id, (replayFailureWaiters.get(id) ?? new Set()).add(done));
+  });
+}
+
+/** Posts rows another page holds behind its own send, in their stored order, each once the one before it has gone and
+ *  its hold has run out; if that page sends one first, the Daemon replays its id. Until then they hold this Session's
+ *  next place, so a send from this page waits behind them. */
+function postHeldInOrder(sessionId: string, rows: QueuedPrompt[], skipped: Set<string>, refresh: () => void): void {
+  const order = admissionOrder(sessionId);
+  const ahead = order.lastSend;
+  let finish!: () => void;
+  const mine = new Promise<void>((resolve) => (finish = resolve));
+  order.lastSend = mine;
+  sendUntil.set(mine, Math.max(...rows.map((q) => q.holdUntil ?? 0)) + WRITE_RECEIPT_DEADLINE_MS);
+  const key = newRandomId();
+  order.pending.add(key);
+  countRestoredHold(sessionId, 1);
+  void (async () => {
+    await ahead;
+    for (const q of rows) {
+      const wait = (q.holdUntil ?? 0) - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      await resumeDeferredPosts(sessionId, new Set([q.id]), refresh, skipped).catch(() => undefined);
+      // Only an open view replays the queue, so a row left for one keeps its place until it has gone.
+      if (skipped.has(q.id)) await leavesQueue(sessionId, q.id);
+      // Another tab sent or removed it, so this page's copy goes without being posted.
+      if (queuedRowFinished(sessionId, q.id) && stillPending(sessionId, q.id))
+        dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: q.id });
+    }
+  })().finally(() => {
+    countRestoredHold(sessionId, -1);
+    finish();
+    if (order.lastSend === mine) order.lastSend = undefined;
+    if (order.pending.delete(key)) forgetSettledOrder(sessionId, order);
+  });
 }
 
 function startQueueClear(sessionId: string, visibleIds: readonly string[], refresh: () => void): void {
@@ -549,6 +742,15 @@ function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Pr
 
 // Ids of the rows whose last enqueue got no usable answer.
 const failedPostIds = new Set<string>();
+// Rows a replay left for an open view, per Session: a replay can outlive the view that started it.
+const deferredReplays = new Map<string, Set<string>>();
+function deferredReplaysOf(sessionId: string): Set<string> {
+  let ids = deferredReplays.get(sessionId);
+  if (!ids) deferredReplays.set(sessionId, (ids = new Set()));
+  return ids;
+}
+// Waits on a row's replay, woken when it fails; the row stays queued for Retry.
+const replayFailureWaiters = new Map<string, Set<() => void>>();
 
 /** "unresolved": it was removed while its POST was out, and nothing says yet whether it will still be sent. */
 type QueuePostResult =
@@ -631,6 +833,7 @@ async function postQueuedRow(
   if (saved === "refused" || saved === "unconfirmed") {
     if (entry.removed.has(row.id)) return posting.retired ? "cleared" : removeLate(false);
     failedPostIds.add(row.id);
+    for (const wake of [...(replayFailureWaiters.get(row.id) ?? [])]) wake();
     return "post_failed";
   }
   failedPostIds.delete(row.id);
@@ -688,16 +891,28 @@ async function postQueuedRow(
   return "confirmed";
 }
 
-function migrateQueue(sessionId: string, pending: QueuedPrompt[], skipped: Set<string>): Promise<void> {
+function migrateQueue(
+  sessionId: string,
+  pending: QueuedPrompt[],
+  skipped: Set<string>,
+  refresh: () => void,
+): Promise<void> {
   const waiting = queueAdmissionOrder.get(sessionId)?.waiting;
   for (const { id } of pending) {
     if (heldBackIds.has(id) && !waiting?.has(id)) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
   }
-  const rows = pending.filter((q) => !heldBackIds.has(q.id));
+  const now = Date.now();
+  const restored = pending.filter((q) => !heldBackIds.has(q.id));
+  // From the first row another page still holds behind its own send, every row waits its turn.
+  const first = restored.findIndex((q) => (q.holdUntil ?? 0) > now);
+  if (first >= 0) postHeldInOrder(sessionId, restored.slice(first), skipped, refresh);
+  const rows = first >= 0 ? restored.slice(0, first) : restored;
   if (rows.length === 0) return Promise.resolve();
   return postQueuedInOrder(sessionId, async (entry) => {
     for (const q of rows) {
-      if ((await postQueuedRow(sessionId, entry, q)) === "deferred") skipped.add(q.id);
+      const result = await postQueuedRow(sessionId, entry, q);
+      if (result === "deferred") skipped.add(q.id);
+      if (result === "post_failed") dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_POST_FAILED });
     }
   });
 }
@@ -968,6 +1183,8 @@ export function useAcpSession(
     sessionGeneration,
     sessionCursor,
   );
+  const resending = useResending(sessionId);
+  const sendsHeld = useSendsHeld(sessionId);
   const queueClear = useSyncExternalStore(
     subscribeQueueClears,
     () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear ?? null)),
@@ -1233,14 +1450,19 @@ export function useAcpSession(
   // AcpRuntime can restore or label an unsent prompt's row; refused when nothing was submitted,
   // with the sender's reason when there is one.
   const sendPrompt = useCallback(
-    async (text: string, attachments?: PromptAttachmentInput[]): Promise<PromptSendOutcome> => {
-      if (!sessionId) return { kind: "refused", message: null };
+    async (text: string, attachments?: PromptAttachmentInput[], place?: SendPlace): Promise<PromptSendOutcome> => {
+      if (!sessionId) {
+        place?.release();
+        return { kind: "refused", message: null };
+      }
       // An archived session never starts on a prompt; the daemon refuses it too.
       if (archivedAtRef.current) {
+        place?.release();
         const message = "session is archived; unarchive it first";
         return { kind: "unsent", text, attachments, rowId: null, message, reason: "This session is archived" };
       }
       if (!requireNativeInput(undefined, "prompt_intent")) {
+        place?.release();
         return {
           kind: "unsent",
           text,
@@ -1252,7 +1474,7 @@ export function useAcpSession(
       }
       // Set by the callback below, so a send that never reaches it stays refused.
       let outcome: PromptSendOutcome = { kind: "refused", message: null };
-      const admitted = await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
+      const deliver = async (promptId: string, sent: string, afterEarlier: boolean) => {
         const edited = sent === text ? undefined : sent;
         const authorizedSnoozeWake = !!snoozedUntilRef.current && inputStateRef.current.promptWakeEligible;
         if (snoozedUntilRef.current && !requireNativeInput(undefined, "prompt_intent")) {
@@ -1352,7 +1574,8 @@ export function useAcpSession(
           return;
         }
         outcome = { kind: "accepted", promptId, queued: false, edited };
-      });
+      };
+      const admitted = await orderPromptSend(sessionId, text, attachments, deliver, place);
       if (!admitted) {
         return {
           kind: "unsent",
@@ -1408,14 +1631,14 @@ export function useAcpSession(
   useEffect(() => {
     if (!sessionId || !queueMigrationEligible) return;
     const resume = (ids: Iterable<string>) => {
-      const skipped = queueMigrationRef.current.get(sessionId)?.skipped;
+      const skipped = deferredReplays.get(sessionId);
       if (!skipped?.size) return;
       const retry = new Set([...ids].filter((id) => skipped.has(id) && !isQueuedReplayBlocked(sessionId, id)));
       for (const id of retry) skipped.delete(id);
       resumeDeferredPosts(sessionId, retry, refreshQueue, skipped);
     };
     // A release can land while the connection is closed.
-    resume(queueMigrationRef.current.get(sessionId)?.skipped ?? []);
+    resume(deferredReplays.get(sessionId) ?? []);
     return onQueueClearRelease(sessionId, resume);
   }, [sessionId, queueMigrationEligible]);
   // The sidebar badge takes this browser's count only between the first queue list after an open and the close.
@@ -1438,8 +1661,8 @@ export function useAcpSession(
     let migration = queueMigrationRef.current.get(sessionId);
     if (!migration && queueMigrationEligible) {
       const pending = queuedPromptsRef.current.filter((q) => q.pending);
-      const skipped = new Set<string>();
-      const ready = waitForReplays(migrateQueue(sessionId, pending, skipped), refreshQueue);
+      const skipped = deferredReplaysOf(sessionId);
+      const ready = waitForReplays(migrateQueue(sessionId, pending, skipped, refreshQueue), refreshQueue);
       migration = { ready, skipped };
       queueMigrationRef.current.set(sessionId, migration);
     }
@@ -1819,6 +2042,8 @@ export function useAcpSession(
   return {
     state: visibleState,
     queueClearState,
+    resending,
+    sendsHeld,
     ...connection,
     maxRetries: ACP_MAX_RETRIES,
     resolveApproval,

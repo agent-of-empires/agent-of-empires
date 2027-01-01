@@ -8,7 +8,8 @@ import type { Revision } from "../../lib/attachmentStore";
 export interface ComposerField {
   /** Holds something a restore would take over: text, or a recalled queued message open for editing. */
   occupied: () => boolean;
-  load: (text: string) => void;
+  /** Focuses the field too when `focus`. */
+  load: (text: string, focus?: boolean) => void;
   /** A message from it is on its way. Call the result with the text that was accepted, or with null once an unsent
    *  one is back in the field. */
   sending?: (text: string) => ((accepted: string | null) => void) | undefined;

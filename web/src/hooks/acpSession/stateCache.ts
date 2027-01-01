@@ -246,6 +246,21 @@ export function isQueuedReplayBlocked(sessionId: string, id: string): boolean {
   return false;
 }
 
+/** Whether a tab confirmed or removed the row: final, unlike a pause, so it is never posted again. */
+export function queuedRowFinished(sessionId: string, id: string): boolean {
+  return hasStored(donePrefix(sessionId) + id);
+}
+
+/** Calls `cb` once another tab marks the row finished. */
+export function onQueuedRowFinished(sessionId: string, id: string, cb: () => void): () => void {
+  const key = donePrefix(sessionId) + id;
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === key && event.newValue !== null) cb();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
+}
+
 // Project saved pauses onto the strip without copying them into the stored drafts.
 export function withQueueClearPauses(sessionId: string, rows: QueuedPrompt[]): QueuedPrompt[] {
   if (!rows.some((q) => q.pending)) return rows;
@@ -714,7 +729,7 @@ function notifyStateListeners(sessionId: string): void {
   for (const cb of stateListeners.get(sessionId) ?? []) cb();
 }
 
-function subscribeAcpState(sessionId: string, cb: () => void): () => void {
+export function subscribeAcpState(sessionId: string, cb: () => void): () => void {
   let set = stateListeners.get(sessionId);
   if (!set) {
     set = new Set();
