@@ -592,6 +592,49 @@ fn settings_actions_check_the_profile_used_by_blocking_work() {
             ] {
                 assert_profile_conflict(path, switch_profile_during_request(&f, method, path, body).await).await;
             }
+            // A stale request gets a typed conflict even if its target no longer
+            // exists. With the current profile, the same target fails validation.
+            for (method, path, mut body, expected_status, expected_code) in [
+                (
+                    Method::PATCH,
+                    "/api/suggestions/sources",
+                    json!({
+                        "expected_profile": "default", "provider_id": "missing-provider",
+                        "criterion": "assigned", "enabled": false,
+                    }),
+                    StatusCode::NOT_FOUND,
+                    "unknown_provider",
+                ),
+                (
+                    Method::PATCH,
+                    "/api/suggestions/sources",
+                    json!({
+                        "expected_profile": "default", "provider_id": PROVIDER,
+                        "criterion": "missing-criterion", "enabled": false,
+                    }),
+                    StatusCode::BAD_REQUEST,
+                    "validation_failed",
+                ),
+                (
+                    Method::POST,
+                    "/api/suggestions/fix",
+                    json!({ "expected_profile": "default", "provider_id": "missing-provider" }),
+                    StatusCode::NOT_FOUND,
+                    "unknown_provider",
+                ),
+            ] {
+                let refused =
+                    switch_profile_during_request(&f, method.clone(), path, body.clone()).await;
+                assert_profile_conflict(path, refused).await;
+
+                body["expected_profile"] = json!("other");
+                let (status, code, body) = f.call(method, path, body).await;
+                assert_eq!(
+                    (status, code.as_str()),
+                    (expected_status, expected_code),
+                    "{path}: {body}"
+                );
+            }
             // Legacy reads still work and report the Profile that provided the data.
             let (status, raced) = super::suggestions::response_json(
                 switch_profile_during_request(&f, Method::GET, "/api/suggestions", Value::Null).await,

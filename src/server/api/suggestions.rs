@@ -336,7 +336,17 @@ async fn repair_suggestion(state: &AppState, body: &ProviderRef) -> axum::respon
         return unavailable();
     };
     if find_provider(&body.provider_id).is_none() {
-        return unknown_provider();
+        // Only this path bypasses the Host's profile guard for a repair.
+        let Some(expected) = body.expected_profile.clone() else {
+            return unknown_provider();
+        };
+        let host = host.clone();
+        return match tokio::task::spawn_blocking(move || wrong_profile(&host, Some(&expected)))
+            .await
+        {
+            Ok(refused) => refused.unwrap_or_else(unknown_provider),
+            Err(error) => internal(error),
+        };
     }
     match host
         .run_suggestion_fix(&body.provider_id, body.expected_profile.as_deref())
@@ -522,21 +532,13 @@ pub async fn update_suggestion_source(
     let Some(host) = state.plugin_host.clone() else {
         return unavailable();
     };
-    let Some(provider) = find_provider(&body.provider_id) else {
-        return unknown_provider();
+    // Discover providers before taking the DB lock, but let a guarded request's
+    // actual profile take precedence over a validation error.
+    let validation = check_declared(find_provider(&body.provider_id), &body.criterion).map(|_| ());
+    let validation = match (body.expected_profile.as_ref(), validation) {
+        (None, Err(refused)) => return refused,
+        (_, validation) => validation,
     };
-    if !provider
-        .spec
-        .sources
-        .iter()
-        .any(|s| s.criterion == body.criterion)
-    {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "validation_failed",
-            "The provider does not declare that criterion",
-        );
-    }
     let stored = {
         let (host, provider_id, criterion) = (
             host.clone(),
@@ -549,6 +551,7 @@ pub async fn update_suggestion_source(
                 {
                     return Err(refused);
                 }
+                validation?;
                 suggestions::set_source(conn, profile, &provider_id, &criterion, body.enabled)
                     .map_err(internal)?;
                 Ok(profile.to_owned())

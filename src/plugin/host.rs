@@ -193,6 +193,10 @@ fn session_status_changed_params(
     params
 }
 
+fn notification_line(method: &str, params: Value) -> String {
+    serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params }).to_string() + "\n"
+}
+
 /// Result of looking up and dispatching a provider's recorded repair.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SuggestionFixOutcome {
@@ -294,6 +298,14 @@ impl PluginHost {
         self.api.suggestions_profile()
     }
 
+    async fn resolve_suggestions_profile(&self) -> Result<String> {
+        if !self.api.profile().is_empty() {
+            return Ok(self.api.profile().to_owned());
+        }
+        let api = self.api.clone();
+        Ok(tokio::task::spawn_blocking(move || api.suggestions_profile()).await?)
+    }
+
     /// Run `f` on the suggestions store, keyed by the profile workers publish under.
     pub fn with_suggestions_db<T>(&self, f: impl FnOnce(&rusqlite::Connection, &str) -> T) -> T {
         self.api.with_suggestions_db(f)
@@ -381,11 +393,15 @@ impl PluginHost {
                 continue;
             }
             match self
-                .enqueue_notification(&id, method, params.clone(), Some(&profile), true)
+                .enqueue_notification(&id, method, params.clone(), &profile, true)
                 .await
             {
-                Ok(notified) => sent += usize::from(notified),
-                Err(_) => break,
+                Ok(Ok(notified)) => sent += usize::from(notified),
+                Ok(Err(_)) => break,
+                Err(error) => {
+                    tracing::warn!(target: "plugin.host", %error, "suggestions: could not resolve the profile for refresh");
+                    break;
+                }
             }
         }
         sent
@@ -425,17 +441,17 @@ impl PluginHost {
                         provider_id,
                         &method,
                         serde_json::json!({}),
-                        Some(&profile),
+                        &profile,
                         false,
                     )
-                    .await
+                    .await?
                 {
                     Ok(notified) => SuggestionFixOutcome::Notified(notified),
                     Err(actual) => SuggestionFixOutcome::ProfileMismatch(actual),
                 },
             ),
             outcome => {
-                let actual = self.suggestions_profile();
+                let actual = self.resolve_suggestions_profile().await?;
                 if actual != profile {
                     return Ok(SuggestionFixOutcome::ProfileMismatch(actual));
                 }
@@ -530,37 +546,56 @@ impl PluginHost {
     /// worker is the trust boundary: it acts only on methods it implements and
     /// ignores the rest (the honest-plugin model, D8).
     pub async fn notify_worker(&self, plugin_id: &str, method: &str, params: Value) -> bool {
-        self.enqueue_notification(plugin_id, method, params, None, false)
-            .await
-            .unwrap_or(false)
+        let line = notification_line(method, params);
+        let table = self.state.lock().await;
+        self.send_notification(&table, plugin_id, line, false)
     }
 
-    /// A profile mismatch returns the actual key without touching the worker or
-    /// its refresh marker. Check after taking the async lock, at enqueue time.
+    /// A profile mismatch returns the actual key without touching the worker.
     async fn enqueue_notification(
         &self,
         plugin_id: &str,
         method: &str,
         params: Value,
-        profile: Option<&str>,
+        profile: &str,
         refresh: bool,
-    ) -> Result<bool, String> {
-        let line = serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params })
-            .to_string()
-            + "\n";
-        let table = self.state.lock().await;
-        if let Some(profile) = profile {
-            let actual = self.suggestions_profile();
+    ) -> Result<Result<bool, String>> {
+        let line = notification_line(method, params);
+        if !self.api.profile().is_empty() {
+            return Ok(if self.api.profile() == profile {
+                let table = self.state.lock().await;
+                Ok(self.send_notification(&table, plugin_id, line, refresh))
+            } else {
+                Err(self.api.profile().to_owned())
+            });
+        }
+        loop {
+            // Resolve after the wait, outside the lock. If the table was taken
+            // during lookup, wait again and discard the sampled Profile.
+            drop(self.state.lock().await);
+            let actual = self.resolve_suggestions_profile().await?;
             if actual != profile {
-                return Err(actual);
+                return Ok(Err(actual));
+            }
+            if let Ok(table) = self.state.try_lock() {
+                return Ok(Ok(self.send_notification(&table, plugin_id, line, refresh)));
             }
         }
+    }
+
+    fn send_notification(
+        &self,
+        table: &WorkerTable,
+        plugin_id: &str,
+        line: String,
+        refresh: bool,
+    ) -> bool {
         let Some(tx) = table
             .running
             .get(plugin_id)
             .and_then(|w| w.inbound.as_ref())
         else {
-            return Ok(false);
+            return false;
         };
         // Mark before sending, so a report that races the notification clears it.
         if refresh {
@@ -570,7 +605,7 @@ impl PluginHost {
         if refresh && !notified {
             self.api.clear_refreshing(plugin_id);
         }
-        Ok(notified)
+        notified
     }
 
     /// Sends a JSON-RPC request to a running worker and awaits its reply. A worker that is
@@ -2191,6 +2226,91 @@ mod tests {
             host.run_suggestion_fix("acme.github", None).await.unwrap();
         })
         .await;
+    }
+
+    fn dynamic_suggestion_host(dir: &std::path::Path) -> Arc<PluginHost> {
+        PluginHost::new(
+            dir,
+            "",
+            None,
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
+        )
+        .unwrap()
+    }
+
+    fn set_suggestions_default(profile: &str) {
+        crate::session::update_config(|config| config.default_profile = profile.into()).unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn suggestion_enqueue_does_not_hold_worker_table_during_profile_lookup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", tmp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", tmp.path().to_path_buf()),
+        ]);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                set_suggestions_default("current");
+                let host = dynamic_suggestion_host(tmp.path());
+                let mut worker = host.register_inbound_test_worker("acme.github").await;
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let (release, blocked) = std::sync::mpsc::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    let _ = blocked.recv();
+                });
+                ready.await.unwrap();
+                let mut enqueue = Box::pin(host.enqueue_notification(
+                    "acme.github",
+                    "suggestions.fix.reconnect",
+                    json!({}),
+                    "current",
+                    false,
+                ));
+                assert!(futures_util::poll!(enqueue.as_mut()).is_pending());
+                assert!(
+                    host.state.try_lock().is_ok(),
+                    "profile lookup holds the worker table"
+                );
+                assert!(worker.try_recv().is_err());
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+                assert!(enqueue.await.unwrap().unwrap());
+                assert!(worker.try_recv().is_ok());
+            });
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn suggestion_enqueue_checks_profile_after_worker_table_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", tmp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", tmp.path().to_path_buf()),
+        ]);
+        set_suggestions_default("current");
+        let host = dynamic_suggestion_host(tmp.path());
+        let mut worker = host.register_inbound_test_worker("acme.github").await;
+        let table = host.state.lock().await;
+        let mut enqueue = Box::pin(host.enqueue_notification(
+            "acme.github",
+            aoe_plugin_api::suggestions::SUGGESTIONS_REFRESH,
+            json!({}),
+            "current",
+            true,
+        ));
+        assert!(futures_util::poll!(enqueue.as_mut()).is_pending());
+        set_suggestions_default("other");
+        drop(table);
+        assert_eq!(enqueue.await.unwrap(), Err("other".into()));
+        assert!(worker.try_recv().is_err());
+        assert!(host.refreshing_suggestions().is_empty());
     }
 
     #[tokio::test]
