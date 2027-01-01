@@ -123,9 +123,14 @@ async function readBack(
   return { moved: moved && !extra, now };
 }
 
-/** The path a profile's write moves the Group to: the new path under its stored root's leading slashes, as the Daemon
- *  tells /team from team. */
-const written = (r: RenameLeft, to: string) => `${r.form.trimStart().match(/^\/*/)![0]}${to}`;
+/** The path a profile's write moves the Group to: its stored root through the last slash, so the Daemon keeps its
+ *  parent as spelled, then the new name; a top-level root keeps only its leading slashes, as the Daemon tells /team
+ *  from team. */
+function written(r: RenameLeft, to: string): string {
+  const cut = r.form.lastIndexOf("/");
+  const parent = cut > r.form.search(/[^/]/) ? r.form.slice(0, cut + 1) : r.form.match(/^\s*\/*/)![0].trimStart();
+  return `${parent}${to.slice(to.lastIndexOf("/") + 1)}`;
+}
 
 /** How `raw` spells the Group `from`: its start, ending at a slash or the end, that the sidebar reads as `from`, such as
  *  `team ` for `team /x`. The Daemon moves what is stored under it exactly as spelled. */
@@ -161,6 +166,16 @@ function inventory(all: SessionsEnvelope, from: string, to: string): RenameLeft[
   }
   const order = [...ids.keys()].sort();
   if (order.length === 0) return renameRefusal({ ok: false, status: 404, code: null });
+  // The Daemon moves every Session stored under the root as spelled, and refuses a write that doesn't name them all.
+  for (const profile of order)
+    for (const root of forms.get(profile)!) {
+      const hidden = all.sessions.find((s) => {
+        const raw = s.group_path ?? "";
+        return s.profile === profile && !ids.get(profile)!.has(s.id) && (raw === root || raw.startsWith(`${root}/`));
+      });
+      if (hidden)
+        return `In ${inProfiles([profile])}, a session in "${hidden.group_path}" is stored under this group too, so nothing was renamed. Move it to another group, then rename.`;
+    }
   const mixed = order.find((profile) => forms.get(profile)!.size > 1);
   if (mixed) {
     const spelled = [...forms.get(mixed)!].join(" and ");

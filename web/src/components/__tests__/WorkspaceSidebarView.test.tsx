@@ -856,7 +856,15 @@ describe("Rename group", () => {
   // A path is in the default profile unless it names another.
   it.each<[string, (string | [string, string])[], string[][], string | null]>([
     ["sends the stored path when the Group is stored with a leading slash", ["/web"], [["/web", "/app"]], null],
-    ["keeps the stored parent of a nested Group", ["/team/web", "team/x"], [["/team/web", "/team/app"]], null],
+    [
+      "keeps each profile's stored parent of a nested Group",
+      ["/team/web", "team/x", [" team/web", "work"]],
+      [
+        ["/team/web", "/team/app"],
+        [" team/web", " team/app"],
+      ],
+      null,
+    ],
     ["refuses a Group stored under two spellings in one profile", ["web", "/web"], [], "stored as both web and /web"],
     [
       "sends each profile the path its Sessions are stored under, a trailing space included",
@@ -866,6 +874,12 @@ describe("Rename group", () => {
         ["web ", "app"],
       ],
       null,
+    ],
+    [
+      "refuses a Group when a profile stores another Session under the path it would send",
+      ["web", ["web ", "work"], ["web /child", "work"]],
+      [],
+      'In the work profile, a session in "web /child" is stored under this group too',
     ],
   ])("%s", async (_n, paths, sent, refused) => {
     renderSidebar(
