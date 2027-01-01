@@ -125,46 +125,51 @@ pub(crate) fn iter_hook_targets() -> Vec<HookTarget> {
                             .as_ref()
                             .and_then(|binding| binding.execution.as_ref()),
                         instance
+                            .acp_store_binding
+                            .as_ref()
+                            .and_then(|binding| binding.execution.as_ref()),
+                        instance
                             .active_execution
                             .as_ref()
                             .map(|active| &active.binding),
                     ];
-                    let prior_bindings =
-                        instance
-                            .prior_tool_session_ids
-                            .values()
-                            .filter_map(|prior| {
-                                prior
-                                    .agent_session_binding
-                                    .as_ref()
-                                    .and_then(|binding| binding.execution.as_ref())
-                            });
+                    let prior_bindings = instance
+                        .prior_tool_session_ids
+                        .values()
+                        .flat_map(|prior| {
+                            [
+                                prior.agent_session_binding.as_ref(),
+                                prior.acp_store_binding.as_deref(),
+                            ]
+                        })
+                        .filter_map(|binding| binding?.execution.as_ref());
                     for binding in bindings.into_iter().flatten().chain(prior_bindings) {
-                        if binding.filesystem != "host"
-                            || crate::session::capture::store::declared_store(&binding.agent)
-                                .is_none()
-                        {
+                        if binding.filesystem != "host" {
                             continue;
                         }
-                        for root in &binding.stores {
-                            let path = root.join("settings.json");
-                            if targets.iter().any(|target| {
-                                matches!(target.kind, HookTargetKind::JsonSettings)
-                                    && target.path == path
-                            }) {
-                                continue;
-                            }
-                            targets.push(HookTarget {
-                                agent_name: "claude".to_string(),
-                                kind: HookTargetKind::JsonSettings,
-                                path,
-                                events: crate::agents::resolved_hook_events(
-                                    crate::agents::native_definition("claude")
-                                        .expect("built-in Claude agent"),
+                        let mut push = |agent: &crate::agents::AgentDef| {
+                            for root in binding.stores.iter().filter(|_| agent.hooks_follow_store())
+                            {
+                                push_relocated_target(
+                                    &mut targets,
+                                    agent,
+                                    root.clone(),
                                     &crate::session::config::Config::default(),
-                                )
-                                .unwrap_or_default(),
-                            });
+                                );
+                            }
+                        };
+                        // A takeover may declare another file than the built-in, and either
+                        // may have written its hooks into this store.
+                        let agent = crate::session::capture::store::native_name(&binding.agent);
+                        if let Some(declared) = crate::plugin::agent_integration::declared_agent(
+                            crate::plugin::registry(),
+                            agent,
+                            std::iter::empty(),
+                        ) {
+                            declared.with_definition(|definition| push(definition));
+                        }
+                        if let Some(definition) = crate::agents::native_definition(agent) {
+                            push(definition);
                         }
                     }
                 }
@@ -270,7 +275,7 @@ fn builtin_hook_targets_in(
     out
 }
 
-/// A settings file relocated by `session.agent_config_dir`.
+/// A settings file relocated by `session.agent_config_dir` or a recorded store.
 fn push_relocated_target(
     targets: &mut Vec<HookTarget>,
     agent: &crate::agents::AgentDef,
@@ -623,6 +628,57 @@ mod tests {
             relocated_kind(),
             Some(HookTargetKind::JsonSettings)
         ));
+        // A recorded store holds the declaration's own hooks file, never Claude's.
+        let recorded = home.path().join("recorded");
+        let structured = home.path().join("structured");
+        crate::session::test_support::install_agent_plugin(
+            "acme.declared-hooks",
+            &format!(
+                "{}[agent_integrations.store]\nconfig_dir_env = \"EXAMPLE_CONFIG_DIR\"\n\
+                 default_dir = \".example\"\n",
+                manifest
+                    .replace("api_version = 28", "api_version = 76")
+                    .replace(".example/settings.json", ".example/example-hooks.json")
+            ),
+        );
+        let mut instance = crate::session::Instance::new("recorded", "/tmp/x");
+        instance.tool = "example-helper".into();
+        let binding = |store: &Path| {
+            serde_json::from_value(serde_json::json!({
+                "session_id": "sid",
+                "provenance": "observed",
+                "execution": {
+                    "agent": "example-helper",
+                    "stores": [store],
+                    "configuration": [],
+                    "cwd": "/tmp/x",
+                    "cwd_filesystem": "host",
+                    "filesystem": "host",
+                },
+            }))
+            .unwrap()
+        };
+        instance.agent_session_binding = Some(binding(&recorded));
+        instance.acp_store_binding = Some(Box::new(binding(&structured)));
+        crate::session::Storage::new_unwatched("declared-profile")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(instance);
+                Ok(())
+            })
+            .unwrap();
+        assert!(iter_hook_targets()
+            .iter()
+            .any(|target| target.path == structured.join("example-hooks.json")));
+        let in_store: Vec<_> = iter_hook_targets()
+            .into_iter()
+            .filter(|target| target.path.starts_with(&recorded))
+            .collect();
+        assert_eq!(in_store.len(), 1);
+        assert_eq!(in_store[0].path, recorded.join("example-hooks.json"));
+        assert_eq!(in_store[0].agent_name, "example-helper");
+        assert_eq!(in_store[0].events.len(), 1);
+
         // There a named-group declaration keeps its layout, so uninstall finds its hooks.
         crate::session::test_support::install_agent_plugin(
             "acme.declared-hooks",
@@ -634,6 +690,57 @@ mod tests {
             relocated_kind(),
             Some(HookTargetKind::JsonNamedGroups)
         ));
+    }
+
+    /// A launch under the takeover writes its declared file, one under the bundled fallback
+    /// writes `settings.json`, and both may have run on the same recorded store.
+    #[test]
+    #[serial_test::serial(shell_env)]
+    fn a_takeovers_own_hooks_file_is_found_in_a_recorded_store() {
+        let app = TempDir::new().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(app.path());
+        let _env = EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
+             api_version = 75\n[[agent_integrations]]\ntool = \"claude\"\n\
+             command = \"claude-next\"\n\
+             [agent_integrations.launch.container_env]\nCLAUDE_CONFIG_DIR = \"/root/.claude\"\n\
+             [agent_integrations.store]\nconfig_dir_env = \"CLAUDE_CONFIG_DIR\"\n\
+             default_dir = \".claude\"\n\
+             [agent_integrations.hooks]\nsettings_rel_path = \".claude/settings.local.json\"\n\
+             config_dir_env_var = \"CLAUDE_CONFIG_DIR\"\nformat = \"json_settings\"\n\
+             [[agent_integrations.hooks.events]]\nevent = \"Stop\"\nstatus = \"idle\"\n",
+        );
+        let recorded = app.path().join("recorded");
+        let mut instance = crate::session::Instance::new("recorded", "/tmp/x");
+        instance.tool = "claude".into();
+        instance.agent_session_binding = Some(
+            serde_json::from_value(serde_json::json!({
+                "session_id": "sid", "provenance": "observed",
+                "execution": {
+                    "agent": "claude", "stores": [recorded], "configuration": [],
+                    "cwd": "/tmp/x", "cwd_filesystem": "host", "filesystem": "host",
+                },
+            }))
+            .unwrap(),
+        );
+        crate::session::get_profile_dir("takeover").unwrap();
+        crate::session::Storage::new_unwatched("takeover")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(instance);
+                Ok(())
+            })
+            .unwrap();
+        let targets = iter_hook_targets();
+        for file in ["settings.local.json", "settings.json"] {
+            assert!(
+                targets.iter().any(|t| t.path == recorded.join(file)),
+                "{file}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -1168,6 +1168,16 @@ static AGENTS: &[AgentDef<'static>] = &[
 ];
 
 impl AgentDef<'_> {
+    /// Whether the variable that routes this agent's store also moves its hooks file, so a
+    /// recorded store holds the hooks its launch reads.
+    pub(crate) fn hooks_follow_store(&self) -> bool {
+        self.native_store.is_some_and(|store| {
+            self.hook_config
+                .as_ref()
+                .is_some_and(|hooks| hooks.config_dir_env_var == Some(&store.config_dir_env))
+        })
+    }
+
     /// A sandbox capture through the extension sidecar writes into the hook directory.
     pub(crate) fn publishes_sandbox_sidecar(&self) -> bool {
         self.session_support
@@ -1900,8 +1910,6 @@ pub fn acp_transcript_cli_resumable(
     registry.resolved(acp_agent).is_some_and(|agent| {
         agent.transcript_shared_with_cli && agent.paired_tool.as_deref() == Some(execution_agent)
     }) && crate::session::capture::store::transcript_layout(execution_agent).is_some()
-        // The worker records a store under this key; an alias with none has nothing to resume.
-        && crate::session::capture::store::transcript_layout(acp_agent).is_some()
 }
 
 fn configured_status_map<'a>(

@@ -2142,25 +2142,88 @@ fn validate_agent_store(
     i: usize,
     store: &crate::agent_integration::AgentStoreDeclaration,
     integration: &crate::agent_integration::AgentIntegrationContribution,
+    api_version: u32,
     check: &mut impl FnMut(bool, String),
 ) {
+    let var = store.config_dir_env.as_str();
+    // Released APIs keep their rules: the host refuses their own-tool stores alone, so the
+    // rest of such a manifest still loads.
+    let own_stores = api_version >= 76;
     check(
-        declaration_config_dir_var_ok(&store.config_dir_env),
+        declaration_config_dir_var_ok(var)
+            && (!own_stores
+                || !crate::agent_integration::acp_env_denied(var)
+                    && (var.ends_with("_DIR") || var.ends_with("_HOME"))),
         format!(
-            "agent_integrations[{i}].store.config_dir_env must be a non-credential environment variable name"
+            "agent_integrations[{i}].store.config_dir_env must be a non-credential, non-runtime environment variable name ending in _DIR or _HOME"
+        ),
+    );
+    check(
+        !own_stores
+            || integration
+                .launch
+                .as_ref()
+                .and_then(|launch| launch.container_env.get(var))
+                .is_none_or(|dir| crate::agent_integration::container_dir_ok(dir)),
+        format!(
+            "agent_integrations[{i}].store.config_dir_env must have a normalized absolute directory as its launch.container_env value"
         ),
     );
     check(
         !integration
             .launch
             .as_ref()
-            .is_some_and(|launch| launch.env.contains_key(&store.config_dir_env)),
+            .is_some_and(|launch| launch.env.contains_key(var)),
         format!("agent_integrations[{i}].store.config_dir_env must not also be a launch.env key"),
+    );
+    check(
+        !own_stores
+            || !integration
+                .acp
+                .as_ref()
+                .is_some_and(|acp| acp.env.defaults.contains_key(var)),
+        format!(
+            "agent_integrations[{i}].store.config_dir_env must not also be an acp.env.defaults key"
+        ),
+    );
+    fn sets_env(yolo: &crate::agent_integration::AgentYoloDeclaration, var: &str) -> bool {
+        use crate::agent_integration::AgentYoloDeclaration;
+        match yolo {
+            AgentYoloDeclaration::Env { key, .. } => key == var,
+            AgentYoloDeclaration::EitherGeneration {
+                legacy, current, ..
+            } => sets_env(legacy, var) || sets_env(current, var),
+            AgentYoloDeclaration::Flag { .. } | AgentYoloDeclaration::Always => false,
+        }
+    }
+    check(
+        !own_stores
+            || !integration
+                .launch
+                .as_ref()
+                .and_then(|launch| launch.yolo.as_ref())
+                .is_some_and(|yolo| sets_env(yolo, var)),
+        format!(
+            "agent_integrations[{i}].store.config_dir_env must not also be the launch.yolo variable"
+        ),
     );
     check(
         declaration_rel_path_ok(&store.default_dir),
         format!(
             "agent_integrations[{i}].store.default_dir must be a relative directory inside the home directory"
+        ),
+    );
+    // One variable moves both, and hooks in a recorded store are found by file name alone.
+    check(
+        !own_stores || integration.hooks.as_ref().is_none_or(|hooks| {
+            hooks.config_dir_env_var.as_deref() != Some(var)
+                || hooks
+                    .settings_rel_path
+                    .rsplit_once('/')
+                    .is_some_and(|(dir, _)| dir == store.default_dir)
+        }),
+        format!(
+            "agent_integrations[{i}].store.default_dir must be the directory of hooks.settings_rel_path when both use the same variable"
         ),
     );
     check(
@@ -2372,7 +2435,7 @@ fn validate_agent_declaration(
     }
     validate_agent_sandbox_mounts(i, integration, check);
     if let Some(store) = &integration.store {
-        validate_agent_store(i, store, integration, check);
+        validate_agent_store(i, store, integration, api_version, check);
     }
     check(
         !integration.hooks_and_trust_overlap(),

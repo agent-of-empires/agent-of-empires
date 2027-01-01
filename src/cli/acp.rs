@@ -626,7 +626,7 @@ async fn daemon_launches() -> Option<AcpLaunches> {
 /// the probe lacks. A Daemon started later inherits this shell, so without one this process
 /// answers.
 fn probe_matches_launch(row: &ResolvedAcpAgent, daemon: Option<&AcpLaunches>) -> bool {
-    let Some(here) = PathLaunch::of(&row.spec) else {
+    let Some(here) = PathLaunch::of(row) else {
         return false;
     };
     daemon
@@ -669,12 +669,20 @@ fn launches(
                 None => registry.inherited_base(name, &session.agent_detect_as),
             };
             let mut exported = Vec::new();
+            // A plugin's own tool exports a configured directory as its store variable. Without
+            // one, an exported default store is no `agent_config_dir`.
+            let store = row
+                .declared_store
+                .as_ref()
+                .filter(|_| base.is_none() && session.agent_config_dir.contains_key(tool));
             apply_declared_config_dir(
                 &mut exported,
+                &mut None,
+                false,
                 config,
+                (store.and(row.paired_tool.as_deref()), store),
                 tool,
-                name,
-                base.as_deref().unwrap_or(name),
+                (name, base.as_deref().unwrap_or(name)),
             );
             let mut spec = row.spec.clone();
             if let Some(command_override) = &command_override {
@@ -2236,7 +2244,7 @@ mod tests {
                 Some(key) => env.and_set(key, "key"),
                 None => env,
             };
-            let launch = PathLaunch::of(&row.spec).unwrap();
+            let launch = PathLaunch::of(row).unwrap();
             AcpLaunches {
                 path_tools: [(row.id.clone(), launch)].into(),
                 ..Default::default()
@@ -2251,6 +2259,18 @@ mod tests {
         let relative = std::env::join_paths([dir.path(), "node_modules/.bin".as_ref()]).unwrap();
         let relative = &as_daemon(&relative, None).path_tools[&row.id];
         assert!(!relative.same_lookup(relative), "{relative:?}");
+        // A plugin agent's exported store variable reaches its session, not the probe.
+        let mut stored = row.clone();
+        stored.paired_tool = Some("zeta".into());
+        stored.declared_store = serde_json::from_value(
+            serde_json::json!({"config_dir_env": "ZETA_HOME", "default_dir": ".zeta"}),
+        )
+        .ok();
+        for (value, beyond) in [("", false), ("/daemon", true)] {
+            let _env = crate::session::test_support::EnvGuard::unset(allowlist)
+                .and_set("ZETA_HOME", value);
+            assert_eq!(PathLaunch::of(&stored).unwrap().env_beyond_probe, beyond);
+        }
         let _env = crate::session::test_support::EnvGuard::unset(allowlist)
             .and_set("PATH", paths[0].to_str().unwrap());
         let config = crate::session::Config::default();
@@ -2349,9 +2369,19 @@ mod tests {
             ("claude", false, true, ("wrapper", "/opt/acme"), false),
             ("claude", false, true, ("claude", "/opt/acme"), false),
             ("acme", false, false, ("acme", "/opt/acme"), false),
+            // A plugin's own tool with a declared store exports the directory too.
+            ("zeta", false, false, ("zeta", "/opt/acme"), true),
         ] {
             row.id = id.into();
-            row.paired_tool = Some(if id == "acme" { id } else { "claude" }.into());
+            row.paired_tool = Some(if id == "claude-code" { "claude" } else { id }.into());
+            row.declared_store = (id == "zeta")
+                .then(|| {
+                    serde_json::from_value(
+                        serde_json::json!({"config_dir_env": "ZETA_HOME", "default_dir": ".zeta"}),
+                    )
+                })
+                .transpose()
+                .unwrap();
             reg.agents.insert(row.id.clone(), row.clone());
             let mut config = crate::session::Config::default();
             let session = &mut config.session;

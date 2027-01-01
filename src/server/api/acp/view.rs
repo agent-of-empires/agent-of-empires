@@ -54,6 +54,8 @@ struct StructuredSeed {
     stored_acp_session_id: Option<String>,
     seed_history_replay: bool,
     import_terminal: bool,
+    /// A store looked up for an adopted conversation that nothing records one for.
+    looked_up_route: Option<Box<crate::session::ConversationBinding>>,
 }
 
 /// An existing `acp_session_id` is loaded (replayed only when importing).
@@ -71,6 +73,7 @@ fn resolve_structured_seed(
             stored_acp_session_id: Some(id.to_string()),
             seed_history_replay: import_pending,
             import_terminal: false,
+            looked_up_route: None,
         };
     }
     if cli_resumable && transcript_present {
@@ -79,6 +82,7 @@ fn resolve_structured_seed(
                 stored_acp_session_id: Some(id.to_string()),
                 seed_history_replay: true,
                 import_terminal: true,
+                looked_up_route: None,
             };
         }
     }
@@ -86,6 +90,7 @@ fn resolve_structured_seed(
         stored_acp_session_id: None,
         seed_history_replay: import_pending,
         import_terminal: false,
+        looked_up_route: None,
     }
 }
 
@@ -112,16 +117,38 @@ fn structured_seed_for(
     let identity = instance.execution_identity_name(&registry, agent_name);
     let cli_resumable =
         crate::agents::acp_transcript_cli_resumable(&registry, &identity, agent_name);
-    let transcript_present = cli_resumable
-        && selected_acp_session_id.is_none_or(str::is_empty)
-        && resume_sid.is_some_and(|sid| enable_import_transcript_present(instance, &identity, sid));
-    let seed = resolve_structured_seed(
+    // The Terminal conversation a switch is about to adopt: whether its transcript is there,
+    // looked up where the committed row will load it.
+    let adopted = resume_sid
+        .filter(|sid| {
+            cli_resumable
+                && instance.acp_session_id.as_deref().is_none_or(str::is_empty)
+                && selected_acp_session_id.is_none_or(|id| id.is_empty() || id == *sid)
+        })
+        .map(|sid| {
+            let mut adopting = instance.clone();
+            adopting.adopt_terminal_conversation(sid);
+            match adopting.unrecorded_terminal_route(&identity, sid) {
+                Some((on_disk, route)) => (on_disk, Some(Box::new(route))),
+                None => (adopting.claude_transcript_on_disk(&identity, sid), None),
+            }
+        })
+        .filter(|(on_disk, _)| *on_disk != Some(false));
+    let mut seed = resolve_structured_seed(
         cli_resumable,
         selected_acp_session_id,
         resume_sid,
         instance.import_pending == Some(true),
-        transcript_present,
+        adopted.is_some(),
     );
+    if let Some((on_disk, Some(route))) = adopted {
+        // A looked-up store that can't be read is loaded from, not replayed.
+        if on_disk.is_none() {
+            seed.seed_history_replay = false;
+            seed.import_terminal = false;
+        }
+        seed.looked_up_route = Some(route);
+    }
     (seed, claude_store_pin)
 }
 
@@ -394,9 +421,18 @@ async fn commit_structured_view(
                 slot.agent_session_id = Some(binding.session_id.clone());
                 slot.agent_session_binding = Some(binding.clone());
             }
-            slot.acp_session_id.clone_from(&seed.stored_acp_session_id);
+            match &seed.stored_acp_session_id {
+                // Drops the store an earlier structured run left under this id.
+                Some(sid) if slot.acp_session_id.is_none() => slot.adopt_terminal_conversation(sid),
+                selected => slot.acp_session_id.clone_from(selected),
+            }
             if seed.seed_history_replay {
                 slot.import_pending = Some(true);
+            }
+            // Both launch paths open this route, whether or not they replay the history.
+            if seed.looked_up_route.is_some() {
+                slot.import_pending = seed.seed_history_replay.then_some(true);
+                slot.acp_store_binding.clone_from(&seed.looked_up_route);
             }
             // Structured status is event-driven and the tmux poller skips
             // structured rows, so a Running/Waiting status would never settle.
@@ -8006,6 +8042,220 @@ mod tests {
                 .collect();
             assert_eq!(launches, [expected], "{case}");
         }
+    }
+
+    /// A plugin agent's first switch looks in the store recorded for its Terminal conversation,
+    /// not the one configured now, and only for that conversation.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_switch_looks_for_the_conversation_in_its_recorded_store() {
+        use crate::acp::establishment::{EstablishmentBlockReason, EstablishmentTarget};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::EnvGuard::unset(&["ZETA_HOME"]);
+        std::fs::create_dir_all(home.path().join("bin")).unwrap();
+        std::fs::write(home.path().join("bin/proxy"), "").unwrap();
+        let manifest = "id = \"acme.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\n\
+             api_version = 76\ncapabilities = [\"acp.agent.provide\"]\n\
+             [[agent_integrations]]\ntool = \"zeta\"\ncommand = \"zeta\"\n\
+             [agent_integrations.store]\nconfig_dir_env = \"ZETA_HOME\"\ndefault_dir = \".zeta\"\n\
+             transcript = \"sessions/{cwd}/{id}.jsonl\"\n\
+             [agent_integrations.acp]\nid = \"zeta-acp\"\ndisplay_name = \"Zeta\"\n\
+             transcript_shared_with_cli = true\nfailure_policy = \"neutral_boot\"\n\
+             [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
+             protocol_version = 2\nprimitive_schema_version = 4\n";
+        let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(manifest).unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Community,
+            source: None,
+            dir: Some(home.path().to_path_buf()),
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        let project = home.path().to_str().unwrap().to_string();
+        let recorded = home.path().join("recorded");
+        let dir =
+            recorded
+                .join("sessions")
+                .join(crate::session::capture::encode_claude_project_path(
+                    &std::fs::canonicalize(&project).unwrap().to_string_lossy(),
+                ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{SWITCHED_SID}.jsonl")), b"{}\n").unwrap();
+        let mut row = Instance::new("switch", &project);
+        row.tool = "zeta".into();
+        row.agent_session_id = Some(SWITCHED_SID.into());
+        row.agent_session_binding = Some(crate::session::ConversationBinding {
+            session_id: SWITCHED_SID.into(),
+            execution: Some(crate::session::ExecutionBinding {
+                agent: "zeta".into(),
+                stores: vec![recorded.clone()],
+                configuration: Vec::new(),
+                cwd: project.clone().into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: Some(true),
+            }),
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+
+        let carried = |row: &Instance, sid: &str| {
+            let (seed, _) = structured_seed_for(row, "zeta-acp", Some(sid));
+            seed.stored_acp_session_id
+                .map(|sid| (sid, seed.seed_history_replay))
+        };
+        let mut stale = row.agent_session_binding.clone().unwrap();
+        stale.execution.as_mut().unwrap().stores = vec![home.path().join("earlier")];
+        row.acp_store_binding = Some(Box::new(stale));
+
+        assert_eq!(
+            carried(&row, SWITCHED_SID),
+            Some((SWITCHED_SID.to_string(), true))
+        );
+        assert_eq!(carried(&row, "other"), None);
+        assert_eq!(row.selected_claude_store_pin(), None, "not yet adopted");
+        row.adopt_terminal_conversation(SWITCHED_SID);
+        let pin = row
+            .selected_claude_store_pin()
+            .expect("the committed row keeps the store");
+        assert_eq!(pin.store, recorded);
+
+        // An unrecorded relative store is the project's, as the launch resolves it.
+        let relative = home
+            .path()
+            .join("relative/sessions")
+            .join(dir.file_name().unwrap());
+        std::fs::create_dir_all(relative.parent().unwrap()).unwrap();
+        std::fs::rename(&dir, &relative).unwrap();
+        row.acp_session_id = None;
+        row.acp_store_binding = None;
+        let mut legacy = row.clone();
+        row.agent_session_binding = None;
+        {
+            let _env = crate::session::test_support::EnvGuard::set(&[("ZETA_HOME", "relative")]);
+            assert_eq!(
+                carried(&row, SWITCHED_SID),
+                Some((SWITCHED_SID.to_string(), true))
+            );
+        }
+
+        // A binding from before the store declaration: the default store under the profile's
+        // HOME, not the `agent_config_dir` of now.
+        let binding = legacy.agent_session_binding.as_mut().unwrap();
+        binding.execution.as_mut().unwrap().stores = Vec::new();
+        let profile_home = home.path().join("profile-home");
+        let default = profile_home
+            .join(".zeta/sessions")
+            .join(dir.file_name().unwrap());
+        std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+        std::fs::rename(&relative, &default).unwrap();
+        crate::session::config::update_config(|config| {
+            config.environment = vec![format!("HOME={}", profile_home.display())];
+            config.session.agent_config_dir.insert(
+                "zeta".into(),
+                home.path().join("elsewhere").display().to_string(),
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            carried(&legacy, SWITCHED_SID),
+            Some((SWITCHED_SID.to_string(), true))
+        );
+
+        // A newly configured store that misses leaves the default to check, and one that can't be
+        // read keeps the conversation. Both launches open the route the switch recorded.
+        let new_store = home.path().join("new-account");
+        std::fs::create_dir_all(&new_store).unwrap();
+        let _ambient =
+            crate::session::test_support::EnvGuard::set(&[("ZETA_HOME", new_store.as_path())]);
+        legacy.source_profile = "default".into();
+        for (unreadable, immediate) in [(false, true), (false, false), (true, true), (true, false)]
+        {
+            if unreadable {
+                _ = std::fs::remove_dir_all(&default);
+                std::fs::write(new_store.join("sessions"), b"").unwrap();
+            }
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![legacy.clone()],
+            );
+            let launches = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = launches.clone();
+            let succeed = crate::server::test_support::succeeding_launcher();
+            let state = crate::server::test_support::build_test_app_state_with_launcher(
+                vec![legacy.clone()],
+                Arc::new(move |config, id| {
+                    seen.lock().unwrap().push((
+                        config.stored_acp_session_id.clone(),
+                        config.seed_history_replay,
+                        config.claude_store_pin.clone().map(|pin| pin.store),
+                    ));
+                    succeed(config, id)
+                }),
+            );
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let mut switched = legacy.clone();
+            let namespace = state.profile_namespace.clone().read_owned().await;
+            let (import_terminal, reservation) =
+                commit_structured_view(&state, &mut switched, None, "zeta-acp", namespace)
+                    .await
+                    .unwrap();
+            // The looked-up route is the structured conversation's alone.
+            assert!(switched.loads_looked_up_route());
+            assert_eq!(switched.agent_session_binding, legacy.agent_session_binding);
+            if immediate {
+                spawn_enabled_worker(
+                    state.clone(),
+                    switched,
+                    "zeta-acp".into(),
+                    None,
+                    import_terminal,
+                    reservation,
+                );
+                state.runtime.work.drain().await;
+            } else {
+                drop(reservation);
+                reconciler_tick(&state).await;
+            }
+            let route = if unreadable {
+                new_store.clone()
+            } else {
+                profile_home.join(".zeta")
+            };
+            assert_eq!(
+                *launches.lock().unwrap(),
+                [(Some(SWITCHED_SID.to_string()), !unreadable, Some(route))],
+                "unreadable={unreadable}, immediate={immediate}"
+            );
+        }
+
+        // A rejected exact Load keeps the conversation and its route: only Start fresh moves on.
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let mut rejected = storage.load().unwrap().remove(0);
+        rejected.source_profile = "default".into();
+        rejected.acp_establishment = None;
+        let attempt = rejected.arm_acp_establishment(&storage, None).unwrap();
+        assert!(matches!(
+            &attempt.target,
+            EstablishmentTarget::Load { session_id, import: false } if session_id == SWITCHED_SID
+        ));
+        rejected
+            .block_acp_establishment(&storage, &attempt, EstablishmentBlockReason::Rejected)
+            .unwrap();
+        assert_eq!(rejected.acp_session_id.as_deref(), Some(SWITCHED_SID));
+        assert!(rejected.loads_looked_up_route());
+        assert!(rejected.arm_acp_establishment(&storage, None).is_err());
+        rejected.status = Status::Idle;
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            "default",
+            vec![rejected.clone()],
+        );
+        let (state, launches) = state_recording_launches(rejected).await;
+        reconciler_tick(&state).await;
+        assert!(launches.lock().unwrap().is_empty(), "no implicit New");
     }
 
     #[tokio::test]

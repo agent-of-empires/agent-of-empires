@@ -71,6 +71,9 @@ pub struct ResolvedAcpAgent {
     /// `crate::acp::agent_profiles::resolve_session` for when its execution fields apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_profile: Option<aoe_plugin_api::agent_integration::AgentProfileDeclaration>,
+    /// The `store` of the same entry, which the launch environment was routed by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_store: Option<aoe_plugin_api::agent_integration::AgentStoreDeclaration>,
     /// The adapter supports ACP `session/fork`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structured_fork: bool,
@@ -124,6 +127,7 @@ impl ResolvedAcpAgent {
             proxy: None,
             unavailable: None,
             declared_profile: None,
+            declared_store: None,
             structured_fork,
             transcript_shared_with_cli: paired_tool == Some("claude"),
         }
@@ -235,6 +239,7 @@ impl ResolvedAcpAgent {
             }),
             unavailable: None,
             declared_profile: None,
+            declared_store: None,
             structured_fork: false,
             transcript_shared_with_cli: acp.transcript_shared_with_cli.unwrap_or(false),
         })

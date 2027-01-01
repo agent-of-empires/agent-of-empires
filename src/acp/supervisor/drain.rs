@@ -653,6 +653,14 @@ impl<S: BroadcastSink> Drain<S> {
                                                 Some(acp_session_id.clone());
                                             spawn_config.seed_history_replay = false;
                                             spawn_config.fork_from = None;
+                                            // A respawn loads from the store this conversation
+                                            // opened, wherever configuration points by then.
+                                            if let Some(store) = &handle.client.native_store {
+                                                spawn_config.claude_store_pin =
+                                                    crate::session::capture::ClaudeStorePin::of(
+                                                        store,
+                                                    );
+                                            }
                                             if *connection_ready
                                                 && spawn_config.require_load
                                                 && !McpStamp::reload_held(&self.session_id)
@@ -3183,6 +3191,18 @@ impl<S: BroadcastSink> Drain<S> {
             ),
         }
 
+        // The environment below routes by the store declared now. Read before it, so a later
+        // change still differs from the row this launch was admitted with. A removed store
+        // cannot route the pinned conversation, so it stays a difference and refuses the respawn.
+        if let Some(admitted) = config.admitted.as_deref_mut() {
+            let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
+            let current = registry
+                .current_row(admitted)
+                .filter(|row| row.declared_store.is_some() || config.claude_store_pin.is_none());
+            if let Some(row) = current {
+                admitted.declared_store = row.declared_store.clone();
+            }
+        }
         let (target, native) = launch_keys(&config.agent_key, &config.wrapper_substitution);
         let mut claude_config_dir = None;
         if config.sandbox_info.is_none() {
@@ -3215,18 +3235,23 @@ impl<S: BroadcastSink> Drain<S> {
                     )
                 }
             }
+            let store = config.pin_store();
+            let mut pin = config.claude_store_pin.take();
             claude_config_dir =
-                apply_claude_store_pin(&mut host_environment, config.claude_store_pin.as_ref())
+                apply_claude_store_pin(&mut host_environment, pin.as_ref(), store.as_ref())
                     .or_else(|| {
                         let cfg = resolved.as_ref().ok()?;
                         apply_declared_config_dir(
                             &mut host_environment,
+                            &mut pin,
+                            config.stored_acp_session_id.is_some(),
                             cfg,
+                            (config.store_agent(), store.as_ref()),
                             &config.tool,
-                            target,
-                            native,
+                            (target, native),
                         )
                     });
+            config.claude_store_pin = pin;
             config.host_environment = host_environment;
         }
 
@@ -6391,6 +6416,7 @@ exit 0
             ("CLAUDE_CONFIG_DIR".into(), hook_store.display().to_string()),
         ];
         config.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
+            agent: "claude".into(),
             store: temp.path().join(".claude"),
             exported_default_store: Some(false),
         });
@@ -6475,6 +6501,87 @@ exit 0
         );
     }
 
+    /// A respawn loads a new conversation from the store it opened, wherever configuration
+    /// points by then.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_certified_assignment_pins_the_opened_store_for_a_respawn() {
+        use crate::acp::establishment::{
+            AcpEstablishment, NativeEstablishmentOutcome, NativeEstablishmentReceipt,
+            NativeReplayClosure,
+        };
+
+        let _home = isolate_home();
+        let id = "s-pin";
+        let sid = "stored-conversation";
+        let (owner, data) = current_constructor_event(
+            id,
+            Event::AcpSessionAssigned {
+                acp_session_id: sid.into(),
+                connection_ready: true,
+                native_subject: None,
+            },
+        );
+        let store = crate::session::ExecutionBinding {
+            agent: "claude".into(),
+            stores: vec!["/opened".into()],
+            configuration: Vec::new(),
+            cwd: "/tmp".into(),
+            cwd_filesystem: "host".into(),
+            filesystem: "host".into(),
+            exported_default_store: Some(false),
+        };
+        // The profile `seed_row` wrote.
+        let storage = crate::session::Storage::new_unwatched("").unwrap();
+        let row = storage.load().unwrap().remove(0);
+        let attempt = row.acp_establishment.as_ref();
+        let attempt = attempt.and_then(AcpEstablishment::attempt).unwrap().clone();
+        let receipt = Arc::new(NativeEstablishmentReceipt {
+            attempt: Arc::new(attempt),
+            owner,
+            store: Some(store.clone()),
+            transcript_shared_with_cli: Some(true),
+            outcome: NativeEstablishmentOutcome::Succeeded {
+                session_id: sid.into(),
+            },
+            replay: NativeReplayClosure {
+                notifications: 0,
+                closed: true,
+                lost: false,
+            },
+        });
+        let postimage = receipt.postimage(receipt.attempt.context).unwrap();
+        let sup = Supervisor::new(VecSink::new());
+        let (client, _events) = AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let mut client = client.with_test_applied_receipt(receipt, postimage);
+        client.native_store = Some(store);
+        let socket = worker_registry::socket_path_for(id).unwrap();
+        let kind = WorkerKind::Runner {
+            spawn_config: Box::new(runner_config(socket)),
+        };
+        let lease = sup.test_install_handle(id, client, kind, Some(owner)).await;
+        let (inbound_tx, inbound_rx) = mpsc::channel(4);
+        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+        inbound_tx.send(SdkEvent::Data(data)).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(WorkerKind::Runner { spawn_config }) =
+                    sup.workers.lock().await.get(id).map(|handle| &handle.kind)
+                {
+                    if let Some(pin) = &spawn_config.claude_store_pin {
+                        assert_eq!(pin.store, std::path::Path::new("/opened"));
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the certified assignment pins its store");
+        drain.abort();
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn respawn_reapplies_selected_claude_store_before_native_mcp_discovery() {
@@ -6511,6 +6618,7 @@ exit 0
         let socket = worker_registry::socket_path_for("s-store").unwrap();
         let mut config = runner_config(socket);
         config.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
+            agent: "claude".into(),
             store: selected.clone(),
             exported_default_store: None,
         });

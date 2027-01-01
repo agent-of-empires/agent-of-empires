@@ -307,6 +307,21 @@ fn read_yes(input: &mut impl io::BufRead) -> io::Result<bool> {
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
+/// The rows every other prompt shows for an agent declaration, under the CLI's own heading.
+fn agent_lines(
+    id: &str,
+    integrations: &[aoe_plugin_api::agent_integration::AgentIntegrationContribution],
+) -> Vec<String> {
+    integrations
+        .iter()
+        .flat_map(|integration| {
+            let mut lines = crate::plugin::agent_integration::consent_lines(id, integration);
+            lines[0].insert_str(0, "  agent command (runs as your user, unsandboxed): ");
+            lines
+        })
+        .collect()
+}
+
 fn disclose(
     id: &str,
     capabilities: &[String],
@@ -330,27 +345,8 @@ fn disclose(
     for command in build_steps {
         println!("  build (runs now as your user, unsandboxed): {command}");
     }
-    for integration in integrations {
-        println!(
-            "  agent command (runs as your user, unsandboxed): {}: {}",
-            integration.tool,
-            integration
-                .command
-                .as_deref()
-                .unwrap_or("No launch command declared"),
-        );
-        if let Some(line) =
-            crate::plugin::agent_integration::host_terminal_consent_line(id, integration)
-        {
-            println!("{line}");
-        }
-        if let Some(line) = integration
-            .launch
-            .as_ref()
-            .and_then(crate::plugin::agent_integration::launch_env_line)
-        {
-            println!("{line}");
-        }
+    for line in agent_lines(id, integrations) {
+        println!("{line}");
     }
     println!("Only install plugins you trust. Workers and build steps are not contained by capability checks or OS sandboxing.");
 }
@@ -605,6 +601,26 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+
+    #[test]
+    fn the_prompt_shows_an_agents_conversation_store() {
+        let integration = toml::from_str(
+            "tool = \"example\"\ncommand = \"example\"\n[store]\n\
+             config_dir_env = \"EXAMPLE_HOME\"\ndefault_dir = \".example\"\n",
+        )
+        .unwrap();
+        let lines = agent_lines("acme.x", &[integration]);
+        assert_eq!(
+            lines[0],
+            "  agent command (runs as your user, unsandboxed): example: example"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("conversation store: ~/.example or $EXAMPLE_HOME")),
+            "{lines:?}"
+        );
+    }
 
     #[test]
     fn only_a_yes_confirms() {

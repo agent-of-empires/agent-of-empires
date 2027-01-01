@@ -1381,7 +1381,7 @@ pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<Install
                 &prepared.capabilities,
                 &prepared.fetched.manifest.ui,
                 build,
-                &prepared.fetched.manifest.agent_integrations,
+                &applied_integrations(&prepared.fetched.manifest),
             )?
         };
         if !granted {
@@ -1428,7 +1428,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
             .iter()
             .map(|s| s.command.join(" "))
             .collect(),
-        agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(&p.fetched.manifest),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         fingerprint: p.fingerprint,
     };
@@ -1520,22 +1520,41 @@ struct Prepared {
     stays_active_if_declined: bool,
 }
 
+/// `integration` without a store or sandbox mounts that no launch applies, as every consent
+/// prompt lists it.
+fn applied_integration(
+    manifest: &PluginManifest,
+    integration: &AgentIntegrationContribution,
+) -> AgentIntegrationContribution {
+    let mut out = integration.clone();
+    if !super::agent_integration::applies_store(manifest, integration) {
+        out.store = None;
+    }
+    if !super::agent_integration::applies_sandbox_mounts(manifest.id.as_str(), integration) {
+        out.sandbox_mounts.clear();
+    }
+    out
+}
+
+fn applied_integrations(manifest: &PluginManifest) -> Vec<AgentIntegrationContribution> {
+    let entries = manifest.agent_integrations.iter();
+    entries
+        .map(|entry| applied_integration(manifest, entry))
+        .collect()
+}
+
 /// The consent structures serialize to the CLI/TUI/web disclosures, so their
 /// agent commands carry the display-escaped form rather than the raw bytes.
 /// The runnable command in the manifest is never altered.
-fn disclosure_integrations(
-    plugin_id: &str,
-    integrations: &[AgentIntegrationContribution],
-) -> Vec<AgentIntegrationContribution> {
-    integrations
+fn disclosure_integrations(manifest: &PluginManifest) -> Vec<AgentIntegrationContribution> {
+    let plugin_id = manifest.id.as_str();
+    manifest
+        .agent_integrations
         .iter()
         .map(|integration| {
-            let mut out = integration.clone();
+            let mut out = applied_integration(manifest, integration);
             if let Some(command) = &out.command {
                 out.command = Some(super::agent_integration::display_command(command));
-            }
-            if !super::agent_integration::applies_sandbox_mounts(plugin_id, integration) {
-                out.sandbox_mounts.clear();
             }
             if let Some(acp) = &mut out.acp {
                 if acp.env == AcpEnv::default()
@@ -1616,6 +1635,15 @@ pub(super) fn installed_manifest(id: &str) -> Option<(PluginManifest, String)> {
     Some((manifest, hash))
 }
 
+/// Whether an update turns on a declaration the host refused for its store: raising
+/// `api_version` alone does that, with every entry unchanged.
+fn store_newly_allowed(previous: &PluginManifest, current: &PluginManifest) -> bool {
+    use super::agent_integration::store_allowed;
+    current.agent_integrations.iter().any(|entry| {
+        entry.store.is_some() && store_allowed(current, entry) && !store_allowed(previous, entry)
+    })
+}
+
 fn agent_integrations_changed(
     previous: Option<&[AgentIntegrationContribution]>,
     current: &[AgentIntegrationContribution],
@@ -1694,14 +1722,14 @@ async fn prepare_update(
             && installed
                 .as_ref()
                 .is_some_and(|(_, hash)| hash == &manifest_hash);
-        let previous_agent_integrations = installed
+        let previous_manifest = installed
             .as_ref()
             .filter(|(_, hash)| {
                 prior_grant
                     .as_ref()
                     .is_some_and(|grant| &grant.manifest_hash == hash)
             })
-            .map(|(manifest, _)| manifest.agent_integrations.as_slice());
+            .map(|(manifest, _)| manifest);
         let stays_active_if_declined = grant_valid
             && plugin_config.enabled
             && super::registry()
@@ -1792,9 +1820,11 @@ async fn prepare_update(
             .is_some_and(|g| g.adapter_digests != adapter_digests);
         let agents_changed = adapters_changed
             || agent_integrations_changed(
-                previous_agent_integrations,
+                previous_manifest.map(|manifest| manifest.agent_integrations.as_slice()),
                 &fetched.manifest.agent_integrations,
-            );
+            )
+            || previous_manifest
+                .is_some_and(|previous| store_newly_allowed(previous, &fetched.manifest));
         let new_is_release_binary = matches!(
             fetched.manifest.runtime,
             Some(RuntimeSpec::ReleaseBinary { .. })
@@ -1997,7 +2027,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                     &prepared.capabilities,
                     &prepared.fetched.manifest.ui,
                     build_steps(&prepared.fetched.manifest),
-                    &prepared.fetched.manifest.agent_integrations,
+                    &applied_integrations(&prepared.fetched.manifest),
                 )?
             {
                 Some(CapabilityGrant {
@@ -2102,7 +2132,7 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
             .iter()
             .map(|s| s.command.join(" "))
             .collect(),
-        agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(&p.fetched.manifest),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
@@ -2284,7 +2314,7 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         validation: plugin.validation.as_str().to_string(),
         capabilities: grant.capabilities.clone(),
         ui: ui_views(&plugin.manifest.ui),
-        agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(&plugin.manifest),
         fingerprint: format!("{policy}|{files}"),
         adapter_digests: grant.adapter_digests.clone(),
         changed_files,
@@ -5313,11 +5343,51 @@ mod tests {
             replies: false,
             ..Default::default()
         };
-        let disclosed = disclosure_integrations("acme.x", std::slice::from_ref(&raw));
+        let disclosed = disclosed("acme.x", 75, &raw);
         // The consent that the CLI/TUI/web serialize carries the escaped form.
         assert_eq!(disclosed[0].command.as_deref(), Some("x\\u{202e}tail"));
         // The manifest / launch command stays raw.
         assert_eq!(raw.command.as_deref(), Some("x\u{202e}tail"));
+    }
+
+    fn disclosed(
+        id: &str,
+        api_version: u32,
+        entry: &AgentIntegrationContribution,
+    ) -> Vec<AgentIntegrationContribution> {
+        let mut manifest: PluginManifest = toml::from_str(&format!(
+            "id = \"{id}\"\nname = \"X\"\nversion = \"1.0.0\"\napi_version = {api_version}\n"
+        ))
+        .unwrap();
+        manifest.agent_integrations = vec![entry.clone()];
+        disclosure_integrations(&manifest)
+    }
+
+    #[test]
+    fn disclosure_lists_a_store_only_when_a_launch_applies_it() {
+        let entry = AgentIntegrationContribution {
+            tool: "example".into(),
+            command: Some("example".into()),
+            store: Some(aoe_plugin_api::agent_integration::AgentStoreDeclaration {
+                config_dir_env: "EXAMPLE_HOME".into(),
+                default_dir: ".example".into(),
+                export_default: false,
+                pin_per_conversation: true,
+                transcript: None,
+            }),
+            ..Default::default()
+        };
+        let row = |api: u32| {
+            disclosed("acme.x", api, &entry)
+                .iter()
+                .flat_map(|entry| super::super::agent_integration::consent_lines("acme.x", entry))
+                .find(|line| line.contains("conversation store"))
+        };
+        assert_eq!(
+            row(76).as_deref(),
+            Some("  conversation store: ~/.example or $EXAMPLE_HOME; a launch sets $EXAMPLE_HOME unless it uses the default directory")
+        );
+        assert_eq!(row(75), None);
     }
 
     #[test]
@@ -5344,9 +5414,7 @@ mod tests {
             ..Default::default()
         };
         let mounts = |id: &str, entry: &AgentIntegrationContribution| {
-            disclosure_integrations(id, std::slice::from_ref(entry))[0]
-                .sandbox_mounts
-                .len()
+            disclosed(id, 75, entry)[0].sandbox_mounts.len()
         };
         assert_eq!(mounts("aoe.claude", &launch), 1);
         assert_eq!(mounts("acme.claude", &launch), 0);
@@ -5605,6 +5673,42 @@ primitive_schema_version = 3
         assert!(error.to_string().contains("changed since it was shown"));
     }
 
+    /// The host refuses an own tool's store below API 76, so raising only the version turns
+    /// it on.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn an_api_version_bump_that_turns_on_a_store_asks_again() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = tempfile::tempdir().unwrap();
+        let input = source.path().to_str().unwrap().to_owned();
+        let write = |api: u32| {
+            let manifest = format!(
+                "id = \"acme.store\"\nname = \"Store\"\nversion = \"1.0.{api}\"\napi_version = {api}\n\
+                 [[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+                 [agent_integrations.store]\nconfig_dir_env = \"EXAMPLE_HOME\"\n\
+                 default_dir = \".example\"\n"
+            );
+            std::fs::write(source.path().join("aoe-plugin.toml"), manifest).unwrap();
+        };
+        write(74);
+        let consent = preview_install(&input, false).await.unwrap();
+        apply_install(&input, &consent.fingerprint, false, OperationLog::Inherit)
+            .await
+            .unwrap();
+        write(75);
+        assert!(matches!(
+            preview_update("acme.store", true).await.unwrap(),
+            UpdatePreview::SafeUpdate { .. }
+        ));
+        write(76);
+        assert!(matches!(
+            preview_update("acme.store", true).await.unwrap(),
+            UpdatePreview::ConsentRequired { .. }
+        ));
+    }
+
     #[test]
     fn disclosure_integrations_escapes_the_acp_declaration_for_display() {
         let mut raw = acp_integration();
@@ -5613,7 +5717,7 @@ primitive_schema_version = 3
         acp.display_name = "H\u{1b}elper".into();
         acp.env.allowlist.push("K\u{202e}".into());
         acp.adapter.as_mut().unwrap().upstream_pin = "2\u{1b}".into();
-        let disclosed = disclosure_integrations("acme.x", std::slice::from_ref(&raw));
+        let disclosed = disclosed("acme.x", 75, &raw);
         let shown = disclosed[0].acp.as_ref().unwrap();
         assert_eq!(shown.proxy.command, "bin/x\\u{202e}proxy");
         assert_eq!(shown.display_name, "H\\u{1b}elper");

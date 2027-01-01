@@ -3656,6 +3656,13 @@ impl Instance {
         );
         self.resume_binding = choice.resume_binding.clone();
         self.resume_intent = choice.intent.clone();
+        if let Some(sid) = &postimage.choice.acp_session_id {
+            self.record_acp_store(
+                sid,
+                receipt.store.as_ref(),
+                matches!(&expected.target, EstablishmentTarget::Load { .. }),
+            );
+        }
         self.acp_establishment = Some(AcpEstablishment::Applied {
             attempt_id: expected.id,
         });

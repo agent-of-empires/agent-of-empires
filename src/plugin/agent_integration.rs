@@ -190,19 +190,87 @@ fn matches_bundled_store(entry: &AgentIntegrationContribution) -> bool {
         })
 }
 
-/// Whether `entry`'s `store` is refused: only a reserved-namespace takeover of a
-/// bundled tool may declare one, and it must equal the fallback's.
+/// The first API whose hosts apply a store on a plugin's own tool.
+const OWN_STORE_API: u32 = 76;
+
+/// The variables core routes a native agent's store or hooks by. Another tool sharing one would
+/// keep its conversations and hooks in that agent's directory.
+const NATIVE_STORE_VARIABLES: [&str; 27] = [
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "CODEX_SQLITE_HOME",
+    "COPILOT_CONFIG_DIR",
+    "COPILOT_HOME",
+    "CURSOR_CONFIG_DIR",
+    "GEMINI_CLI_HOME",
+    "GEMINI_CONFIG_DIR",
+    "HERMES_HOME",
+    "HERMES_MANAGED_DIR",
+    "KIMI_CODE_HOME",
+    "KIMI_SHARE_DIR",
+    "KIRO_CONFIG_DIR",
+    "OPENCODE_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
+    "PI_CONFIG_DIR",
+    "PRIME_AGENT_CODING_AGENT_DIR",
+    "PRIME_AGENT_CODING_AGENT_SESSION_DIR",
+    "PRIME_AGENT_SESSION_DIR",
+    "QWEN_CONFIG_DIR",
+    "SAVE_DIR",
+    "VIBE_HOME",
+    "VIBE_SESSION_LOGGING__SAVE_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+];
+
+/// Whether `entry` may declare its `store`: on a plugin's own tool under its own variable, or
+/// on a reserved-namespace takeover of a bundled tool when it equals the fallback's.
+pub(crate) fn store_allowed(
+    manifest: &aoe_plugin_api::PluginManifest,
+    entry: &AgentIntegrationContribution,
+) -> bool {
+    if super::bundled_agents::contains(&entry.tool) {
+        manifest.id.is_reserved_namespace() && matches_bundled_store(entry)
+    } else {
+        manifest.api_version >= OWN_STORE_API
+            && entry.store.as_ref().is_none_or(|store| {
+                !NATIVE_STORE_VARIABLES.contains(&store.config_dir_env.as_str())
+            })
+    }
+}
+
+/// Whether a launch routes the agent through a declared store. One with `omp`
+/// capture finds its store through that capture instead.
+fn routes_store(entry: &AgentIntegrationContribution) -> bool {
+    use aoe_plugin_api::agent_integration::AgentCaptureBackend;
+    entry
+        .launch
+        .as_ref()
+        .and_then(|launch| launch.capture.as_ref())
+        .is_none_or(|capture| capture.backend != AgentCaptureBackend::Omp)
+}
+
+/// Whether a launch applies `entry`'s `store`, which is what consent may list.
+pub(crate) fn applies_store(
+    manifest: &aoe_plugin_api::PluginManifest,
+    entry: &AgentIntegrationContribution,
+) -> bool {
+    store_allowed(manifest, entry) && routes_store(entry)
+}
+
 fn store_refused(plugin: &super::LoadedPlugin, entry: &AgentIntegrationContribution) -> bool {
     if entry.store.is_none() {
         return false;
     }
-    let allowed = plugin.manifest.id.is_reserved_namespace() && matches_bundled_store(entry);
+    let allowed = store_allowed(&plugin.manifest, entry);
     if !allowed {
         warn_reserved(
             plugin.id(),
             &entry.tool,
             &entry.tool,
-            "a store is only allowed on a reserved-namespace takeover and must equal the bundled fallback's",
+            "a store needs api_version 76 and a variable no built-in agent uses on a plugin's own tool, and on a bundled tool a reserved-namespace takeover that equals the fallback's",
         );
     }
     !allowed
@@ -615,8 +683,8 @@ impl DeclaredAgent {
         definition.mounts_hook_dir =
             status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
         // A takeover that declares no fork keeps the fallback's whole fork. The argv
-        // grammar and the store, which every route reads by native identity, always
-        // stay the fallback's.
+        // grammar and the store, which every route reads by native identity and stored
+        // conversations resume on, always stay the fallback's.
         let fallback = super::bundled_agents::definition(&entry.tool);
         let mut kept_fork_flags = Vec::new();
         if let Some(fallback) = fallback {
@@ -634,7 +702,7 @@ impl DeclaredAgent {
             }
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
-        } else {
+        } else if !routes_store(entry) {
             definition.native_store = None;
         }
         definition.spans_agent_generations = matches!(
@@ -1873,6 +1941,19 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             display_command(&trust.file),
             relocated,
             trust.sandbox
+        ));
+    }
+    if let Some(store) = &integration.store {
+        lines.push(format!(
+            "  conversation store: ~/{} or ${}; a launch sets ${} {}",
+            display_command(&store.default_dir),
+            display_command(&store.config_dir_env),
+            display_command(&store.config_dir_env),
+            if store.export_default {
+                "to the store it uses"
+            } else {
+                "unless it uses the default directory"
+            }
         ));
     }
     let applied_mounts = if applies_sandbox_mounts(plugin_id, integration) {
@@ -7172,50 +7253,68 @@ switches = ["--verbose", "--session"]
     }
 
     #[test]
-    fn a_store_that_differs_from_the_bundled_fallback_refuses_the_declaration() {
-        let layout = |value: &str| format!("transcript = \"{value}\"\n");
-        let bundled = layout("projects/{cwd}/{id}.jsonl");
-        let other = layout("sessions/{cwd}/{id}.jsonl");
-        for (tool, id, var, dir, extra, applies) in [
+    fn a_store_applies_on_an_own_tool_or_when_it_equals_the_bundled_fallback() {
+        const CLAUDE: &str = "CLAUDE_CONFIG_DIR";
+        let bundled = Some("projects/{cwd}/{id}.jsonl");
+        let other = Some("sessions/{cwd}/{id}.jsonl");
+        for (api, tool, id, var, dir, files, applies) in [
+            (68, "claude", "aoe.x", CLAUDE, ".claude", None, true),
+            (75, "claude", "aoe.x", CLAUDE, ".claude", bundled, true),
+            (75, "claude", "aoe.x", CLAUDE, ".claude", other, false),
+            (75, "claude", "aoe.x", "CODEX_HOME", ".ssh", None, false),
+            (75, "claude", "acme.x", CLAUDE, ".claude", None, false),
+            // A grant from a released host, which refused own stores, never showed them.
             (
-                "claude",
-                "aoe.x",
-                "CLAUDE_CONFIG_DIR",
-                ".claude",
-                None,
-                true,
-            ),
-            (
-                "claude",
-                "aoe.x",
-                "CLAUDE_CONFIG_DIR",
-                ".claude",
-                Some(&bundled),
-                true,
-            ),
-            (
-                "claude",
-                "aoe.x",
-                "CLAUDE_CONFIG_DIR",
-                ".claude",
-                Some(&other),
-                false,
-            ),
-            ("claude", "aoe.x", "CODEX_HOME", ".ssh", None, false),
-            (
-                "claude",
+                75,
+                "example",
                 "acme.x",
-                "CLAUDE_CONFIG_DIR",
-                ".claude",
+                "EXAMPLE_HOME",
+                ".example",
                 None,
                 false,
             ),
-            ("example", "acme.x", "EXAMPLE_HOME", ".example", None, false),
+            (
+                76,
+                "example",
+                "acme.x",
+                "EXAMPLE_HOME",
+                ".example",
+                None,
+                true,
+            ),
+            (76, "example", "acme.x", CLAUDE, ".example", None, false),
+            (
+                76,
+                "example",
+                "acme.x",
+                "CODEX_HOME",
+                ".example",
+                None,
+                false,
+            ),
+            (
+                76,
+                "example",
+                "acme.x",
+                "CURSOR_CONFIG_DIR",
+                ".example",
+                None,
+                false,
+            ),
+            (
+                76,
+                "example",
+                "acme.x",
+                "PI_CONFIG_DIR",
+                ".example",
+                None,
+                false,
+            ),
         ] {
-            let extra = extra.map_or("", String::as_str);
+            let files = files.map_or(String::new(), |files| format!("transcript = \"{files}\"\n"));
             let manifest = format!(
-                "{}[agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\npin_per_conversation = true\n{extra}",
-                bundled_manifest(id, 75, tool, "launch command")
+                "{}[agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\npin_per_conversation = true\n{files}",
+                bundled_manifest(id, api, tool, "launch command")
             );
             let registry = test_registry(&[(manifest, true)]);
             let plugin = &registry.all()[0];
@@ -7223,15 +7322,15 @@ switches = ["--verbose", "--session"]
             assert_eq!(
                 launch_declaration_applies(plugin, entry),
                 applies,
-                "{id} {var} {extra}"
+                "{id} {var} {files}"
             );
             assert_eq!(
                 acp_declaration_applies(plugin, entry),
                 applies,
-                "{id} {var} {extra}"
+                "{id} {var} {files}"
             );
             let agent = declared_agent(registry.clone(), tool, std::iter::empty());
-            assert_eq!(agent.is_some(), applies, "{id} {var} {extra}");
+            assert_eq!(agent.is_some(), applies, "{id} {var} {files}");
         }
     }
 }

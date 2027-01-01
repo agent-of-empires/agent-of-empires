@@ -2111,7 +2111,7 @@ pub async fn list_acp_launches(
         let path_tools = registry
             .agents
             .iter()
-            .filter_map(|(id, row)| Some((id.clone(), PathLaunch::of(&row.spec)?)))
+            .filter_map(|(id, row)| Some((id.clone(), PathLaunch::of(row)?)))
             .collect();
         AcpLaunches {
             path_tools,
@@ -2227,6 +2227,7 @@ async fn persist_agent_switch(
             if instance.agent_name.as_deref() != Some(target.as_str()) {
                 instance.acp_session_id = None;
                 instance.import_pending = None;
+                instance.acp_store_binding = None;
             }
             instance.agent_name = Some(target.clone());
             instance.acp_effort = None;
@@ -4982,6 +4983,9 @@ mod tests {
             inst.agent_model = Some("claude-fable-5-1".to_string());
             inst.acp_effort = Some("high".to_string());
             inst.acp_session_id = Some("acp-old".to_string());
+            inst.acp_store_binding = Some(Box::new(crate::session::ConversationBinding::unknown(
+                "acp-old",
+            )));
             let id = inst.id.clone();
             crate::server::test_support::seed_instances_on_disk_for_test(
                 profile,
@@ -5011,6 +5015,7 @@ mod tests {
                 "requested {requested:?}: the disk row is what a restart reads"
             );
             assert_eq!(stored.acp_session_id, None);
+            assert_eq!(stored.acp_store_binding, None);
             assert_eq!(stored.acp_effort, None);
             assert!(stored.terminal_rebind_pending);
 

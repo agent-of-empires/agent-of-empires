@@ -299,6 +299,7 @@ impl Instance {
                 && match execution {
                     Some(execution) => execution.binding.stores.first().cloned(),
                     None => crate::session::capture::claude_home_for_host_environment(
+                        &self.project_path,
                         self.declared_agent_config_dir_for(&self.tool).as_deref(),
                         &self.resolved_host_environment(),
                     )

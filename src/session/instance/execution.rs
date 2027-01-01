@@ -2392,15 +2392,20 @@ impl Instance {
         let mut roots = if omp_backend || storeless_sidecar {
             Vec::new()
         } else if let Some(store) = agent.native_store {
-            let recorded_execution = (inputs.container.is_none())
+            let bound_execution = (inputs.container.is_none())
                 .then(|| {
                     target
                         .and_then(|(_, binding, _)| binding)
                         .filter(|binding| self.recorded_store_decides(binding))
                         .and_then(|binding| binding.execution.as_ref())
-                        .filter(|execution| !execution.stores.is_empty())
                 })
                 .flatten();
+            let recorded_execution =
+                bound_execution.filter(|execution| !execution.stores.is_empty());
+            // A conversation recorded before the store was declared ran without `agent_config_dir`.
+            let declared = declared
+                .as_deref()
+                .filter(|_| bound_execution.is_some() == recorded_execution.is_some());
             let recorded = recorded_execution
                 .map(|execution| inputs.canonical_path(&absolute(execution.stores[0].clone())))
                 .transpose()?;
@@ -2420,7 +2425,7 @@ impl Instance {
                                 .and_then(|execution| execution.exported_default_store),
                         )
                     }),
-                    declared: declared.as_deref(),
+                    declared,
                     ambient: ambient.as_deref(),
                     home: Some(&home),
                     container: inputs.container.is_some(),
@@ -3903,7 +3908,7 @@ impl Instance {
         } else if let Some(store) = store {
             let (declared_store, layout) =
                 crate::session::capture::store::declared_store(&execution.agent)
-                    .and_then(|declared| Some((declared, declared.transcript_layout()?)))
+                    .zip(crate::session::capture::store::transcript_layout(&execution.agent))
                     .context("--store doesn't work with this agent. Nothing changed. For a session in Terminal view, run the command again without --store.")?;
             let primary = execution
                 .stores
@@ -3925,7 +3930,7 @@ impl Instance {
                         &selected_home.join(&declared_store.default_dir),
                     )
                     && crate::session::capture::store::is_default(
-                        declared_store,
+                        &declared_store,
                         primary,
                         &selected_home,
                     ),
@@ -4971,6 +4976,61 @@ sandbox = "pane_scoped"
             .asserted_resume_binding("2f6a1f9c-0d7a-4d0e-9b58-2c4b3f1e5a11", None)
             .expect("a declared sidecar binds an id without a store");
         assert_eq!(bound.session_id, "2f6a1f9c-0d7a-4d0e-9b58-2c4b3f1e5a11");
+
+        // With a declared store, the launch records it and exports it by the declared variable;
+        // the recorded store then outranks a moved one.
+        crate::session::test_support::install_agent_plugin(
+            "acme.sidecar",
+            "id = \"acme.sidecar\"\nname = \"Sidecar\"\nversion = \"1.0.0\"\n\
+             api_version = 76\n[[agent_integrations]]\ntool = \"example-helper\"\n\
+             command = \"example-helper\"\n[agent_integrations.launch.resume]\n\
+             kind = \"flag\"\nflag = \"--resume\"\n[agent_integrations.launch.capture]\n\
+             backend = \"extension_sidecar\"\nhost = \"pane_scoped\"\n\
+             sandbox = \"unsupported\"\n[agent_integrations.store]\n\
+             config_dir_env = \"EXAMPLE_HELPER_HOME\"\ndefault_dir = \".example-helper\"\n",
+        );
+        let home = temp.path().canonicalize().unwrap();
+        let routed = |instance: &Instance, target| {
+            let execution = instance.resolve_native_execution(target).unwrap();
+            let exported = execution
+                .routing
+                .iter()
+                .find(|(key, _)| key == "EXAMPLE_HELPER_HOME")
+                .and_then(|(_, value)| value.clone())
+                .map(PathBuf::from);
+            (execution.binding, exported)
+        };
+        let (default, exported) = routed(&instance, None);
+        assert_eq!(default.stores, [home.join(".example-helper")]);
+        assert_eq!(exported, None);
+
+        let recorded = home.join("recorded");
+        let binding = ConversationBinding {
+            session_id: "sid".into(),
+            execution: Some(ExecutionBinding {
+                stores: vec![recorded.clone()],
+                ..default
+            }),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        };
+        let (resumed, exported) = routed(&instance, Some(("sid", Some(&binding), false)));
+        assert_eq!(resumed.stores, std::slice::from_ref(&recorded));
+        assert_eq!(exported, Some(recorded));
+
+        // A conversation from before the declaration never followed `agent_config_dir`.
+        crate::session::update_config(|config| {
+            config
+                .session
+                .agent_config_dir
+                .insert("example-helper".into(), "~/work".into());
+        })
+        .unwrap();
+        assert_eq!(routed(&instance, None).0.stores, [home.join("work")]);
+        let mut storeless = binding.clone();
+        storeless.execution.as_mut().unwrap().stores.clear();
+        let (resumed, _) = routed(&instance, Some(("sid", Some(&storeless), false)));
+        assert_eq!(resumed.stores, [home.join(".example-helper")]);
     }
 
     /// A launch the bundled fallback recorded keeps its store and configuration

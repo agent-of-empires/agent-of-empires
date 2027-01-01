@@ -161,6 +161,7 @@ impl Instance {
             acp_effort: None,
             acp_model_config: std::collections::BTreeMap::new(),
             acp_session_id: None,
+            acp_store_binding: None,
             acp_establishment: None,
             import_pending: None,
             fork_pending: None,
@@ -1394,6 +1395,43 @@ impl Instance {
             .then_some((sid, execution))
     }
 
+    /// A view switch adopts the Terminal conversation `sid`. Its recorded store replaces one an
+    /// earlier structured run left under the same id.
+    pub fn adopt_terminal_conversation(&mut self, sid: &str) {
+        if matches!(self.conversation_target(), Some((target, Some(binding), _))
+            if target == sid && binding.is_known())
+        {
+            self.acp_store_binding = None;
+        }
+        self.acp_session_id = Some(sid.to_owned());
+    }
+
+    /// The host execution whose store the next launch keeps: the one a plugin agent's structured
+    /// conversation opened, else the selected conversation's.
+    pub(super) fn selected_store_execution(&self) -> Option<&ExecutionBinding> {
+        if self.is_sandboxed() {
+            return None;
+        }
+        let structured = self
+            .acp_store_binding
+            .as_ref()
+            .filter(|binding| self.acp_session_id.as_ref() == Some(&binding.session_id));
+        if let Some(binding) = structured {
+            return binding.execution.as_ref();
+        }
+        if matches!(self.resume_intent, ResumeIntent::Fork { .. }) {
+            return None;
+        }
+        let (sid, binding, _) = self.conversation_target()?;
+        let binding = binding.filter(|binding| binding.is_known())?;
+        binding.execution.as_ref().filter(|execution| {
+            // Claude's ACP id is its terminal id. Another agent's structured conversation, a new
+            // one included, is not the terminal's.
+            let same = self.acp_session_id.as_deref() == Some(sid);
+            execution.filesystem == "host" && (execution.agent == "claude" || same)
+        })
+    }
+
     /// What `before_session` printed for the launch in progress.
     pub fn minted_host_env(&self) -> crate::acp::mcp_rewrite::McpCredentialEnv {
         self.pending_host_env.clone().into()
@@ -1401,10 +1439,17 @@ impl Instance {
 
     /// Legacy route markers follow current launch configuration so alias changes stay visible.
     pub fn selected_claude_store_pin(&self) -> Option<crate::session::capture::ClaudeStorePin> {
-        let (_, execution) = self.selected_claude_conversation()?;
+        let execution = self.selected_store_execution()?;
         let mut pin = crate::session::capture::ClaudeStorePin::of(execution)?;
+        let Some(store) = crate::session::capture::store::declared_store(&execution.agent) else {
+            // A plugin that drops its store keeps the pin, so the structured launch refuses
+            // rather than opening another folder.
+            let native = crate::session::capture::store::native_name(&execution.agent);
+            return crate::agents::native_definition(native)
+                .is_none()
+                .then_some(pin);
+        };
         if pin.exported_default_store.is_none() {
-            let store = crate::session::capture::store::declared_store(&execution.agent)?;
             let host_env = self.resolved_host_environment();
             let declared = self.declared_agent_config_dir_for(&self.tool);
             let ambient =
@@ -1412,7 +1457,7 @@ impl Instance {
                     .map(std::path::PathBuf::from);
             let explicit = super::hooks::host_home(&host_env).is_some_and(|home| {
                 crate::session::capture::store::is_explicit_route(
-                    store,
+                    &store,
                     &pin.store,
                     &home,
                     declared.as_deref(),
@@ -1436,6 +1481,10 @@ impl Instance {
             );
         }
         let pin = self.selected_claude_store_pin();
+        // A plugin agent loads a conversation with no recorded store without `agent_config_dir`.
+        let declared =
+            crate::agents::native_definition(crate::session::capture::store::native_name(agent))
+                .and_then(|_| self.declared_agent_config_dir_for(&self.tool));
         crate::session::capture::store::host_transcript_lookup(
             agent,
             &self.project_path,
@@ -1443,8 +1492,66 @@ impl Instance {
             &self.resolved_host_environment(),
             pin.as_ref()
                 .map(|pin| pin.store.as_path())
-                .or(self.declared_agent_config_dir_for(&self.tool).as_deref()),
+                .or(declared.as_deref()),
         )
+    }
+
+    /// Whether the structured conversation loads a route a view switch looked up and no worker
+    /// has observed yet.
+    pub fn loads_looked_up_route(&self) -> bool {
+        self.acp_store_binding.as_ref().is_some_and(|route| {
+            route.provenance == ConversationProvenance::Unknown
+                && self.acp_session_id.as_ref() == Some(&route.session_id)
+        })
+    }
+
+    /// The route of a plugin agent's Terminal conversation that nothing records a store for, and
+    /// whether its transcript is there. A miss in the configured store counts only once the
+    /// plugin's default misses too, since the conversation may predate that setting.
+    pub fn unrecorded_terminal_route(
+        &self,
+        agent: &str,
+        sid: &str,
+    ) -> Option<(Option<bool>, ConversationBinding)> {
+        use crate::session::capture::store;
+        if self.is_sandboxed()
+            || crate::agents::native_definition(store::native_name(agent)).is_some()
+            || self.selected_claude_store_pin().is_some()
+        {
+            return None;
+        }
+        let layout = store::transcript_layout(agent)?;
+        let host_env = self.resolved_host_environment();
+        let configured = store::host_store(agent, &self.project_path, None, &host_env).ok()?;
+        let default =
+            super::hooks::host_home(&host_env)?.join(store::declared_store(agent)?.default_dir);
+        let cwd = crate::session::capture::canonicalize_or_raw(&self.project_path);
+        let lookup = |dir: &std::path::Path| {
+            store::transcript_lookup(layout, dir, &cwd.to_string_lossy(), sid)
+        };
+        let mut found = (lookup(&configured), configured);
+        if found.0 != Some(true) && found.1 != default {
+            let fallback = lookup(&default);
+            if fallback == Some(true) || found.0 == Some(false) {
+                found = (fallback, default);
+            }
+        }
+        let binding = ConversationBinding {
+            session_id: sid.to_owned(),
+            execution: Some(ExecutionBinding {
+                agent: agent.to_owned(),
+                stores: vec![found.1],
+                configuration: Vec::new(),
+                cwd,
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            }),
+            // Looked up, not observed: the worker's report replaces it.
+            provenance: ConversationProvenance::Unknown,
+            transcript_path: None,
+        };
+        Some((found.0, binding))
     }
 
     /// Attest the store route an observed launch applied onto both bindings
@@ -1470,6 +1577,31 @@ impl Instance {
             attested |= super::execution::attest_observed_default_store(binding, Some(observed));
         }
         attested
+    }
+
+    /// Keep the store a plugin agent's structured conversation opened apart from the Terminal
+    /// binding, so a dormant session reopens it.
+    pub(crate) fn record_acp_store(
+        &mut self,
+        sid: &str,
+        opened: Option<&ExecutionBinding>,
+        retained_load: bool,
+    ) {
+        let Some(opened) = opened.filter(|store| {
+            store.filesystem == "host" && store.agent != "claude" && !self.is_sandboxed()
+        }) else {
+            // A new conversation can reuse the old store's ID without using its folder.
+            if !retained_load {
+                self.acp_store_binding = None;
+            }
+            return;
+        };
+        self.acp_store_binding = Some(Box::new(ConversationBinding {
+            session_id: sid.to_owned(),
+            execution: Some(opened.clone()),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        }));
     }
 
     /// The persisted observed store for `sid`, only while its transcript still exists.

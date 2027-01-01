@@ -230,6 +230,42 @@ fn routed_settings_path(
     Some(routed_root?.join(Path::new(hook_cfg.settings_rel_path).file_name()?))
 }
 
+/// The directory `agent` reads its trust file from, `declared` unless its store's variable moves
+/// that file: then the store the launch routes, or home when it leaves the variable unset.
+fn trust_config_dir(
+    agent: &crate::agents::AgentDef,
+    home: &Path,
+    environment: &[String],
+    declared: Option<PathBuf>,
+    recorded: Option<(&Path, Option<bool>)>,
+) -> Option<PathBuf> {
+    use crate::session::capture::store::{resolve, StoreInputs};
+    let variable = agent
+        .trust
+        .and_then(|trust| trust.config_dir_env_var.as_ref());
+    let Some(store) = agent
+        .native_store
+        .filter(|store| variable == Some(&store.config_dir_env))
+    else {
+        return declared;
+    };
+    let ambient = crate::hooks::resolve_config_dir_override(&store.config_dir_env, environment)
+        .map(PathBuf::from);
+    let inputs = StoreInputs {
+        recorded,
+        declared: declared.as_deref(),
+        ambient: ambient.as_deref(),
+        home: Some(home),
+        container: false,
+    };
+    let route = resolve(store, &inputs, |path| Ok(path.to_path_buf())).ok()?;
+    Some(if route.export {
+        route.dir
+    } else {
+        home.to_path_buf()
+    })
+}
+
 /// Resolve the disclosure for `tool_name`, which a launch runs as `agent`.
 /// `config` is the profile-merged config whose environment and session config
 /// decide the paths.
@@ -257,9 +293,14 @@ pub fn host_hook_disclosure(
                 trust,
                 &home,
                 host_env,
-                session_config
-                    .agent_config_dir_for(tool_name, &home)
-                    .as_deref(),
+                trust_config_dir(
+                    agent,
+                    &home,
+                    host_env,
+                    session_config.agent_config_dir_for(tool_name, &home),
+                    None,
+                )
+                .as_deref(),
             )
             .to_string_lossy()
             .into_owned(),
@@ -667,16 +708,100 @@ impl Instance {
         Ok(true)
     }
 
+    /// The profile config this launch's hooks and folder trust follow. A conversation recorded
+    /// before its agent declared a store, or loaded from a looked-up route, launches without
+    /// `agent_config_dir`, so they do too.
+    fn launch_config(&self, agent: &crate::agents::AgentDef<'_>) -> crate::session::config::Config {
+        let mut config = crate::session::config::profile_config::resolve_config_or_warn(
+            &self.effective_profile(),
+        );
+        if self.resumes_unrouted(agent) || (self.is_structured() && self.loads_looked_up_route()) {
+            config.session.agent_config_dir.remove(&self.tool);
+        }
+        // As a terminal launch does with every agent's setting, before it follows symlinks.
+        if !self.is_structured() {
+            if let Some(dir) = config.session.agent_config_dir.get_mut(&self.tool) {
+                let (home, rest) = match dir.strip_prefix("~/") {
+                    Some(rest) => ("~/", rest),
+                    None => ("", dir.as_str()),
+                };
+                let rest = crate::git::template::lexical_normalize(Path::new(rest));
+                if !rest.starts_with("..") {
+                    *dir = format!("{home}{}", rest.display());
+                }
+            }
+        }
+        config
+    }
+
+    /// The variable of `agent`'s store when the launch collapses `..` in that path before it
+    /// follows symlinks. A terminal launch does; a structured one passes the path on as written.
+    fn normalized_store_variable<'a>(
+        &self,
+        agent: &'a crate::agents::AgentDef<'_>,
+    ) -> Option<&'a str> {
+        if self.is_structured() {
+            return None;
+        }
+        match agent.name {
+            "codex" => Some("CODEX_HOME"),
+            "cursor" => Some("CURSOR_CONFIG_DIR"),
+            _ => agent
+                .native_store
+                .map(|store| store.config_dir_env.as_str()),
+        }
+    }
+
+    /// `environment` with each config-dir variable as the agent reads it: a relative one starts at
+    /// the agent's working directory, not at the daemon's.
+    fn launch_paths(
+        &self,
+        agent: &crate::agents::AgentDef<'_>,
+        mut environment: Vec<String>,
+    ) -> Vec<String> {
+        let cwd = std::fs::canonicalize(&self.project_path)
+            .unwrap_or_else(|_| PathBuf::from(&self.project_path));
+        let own = [
+            agent
+                .hook_config
+                .as_ref()
+                .and_then(|hooks| hooks.config_dir_env_var),
+            agent
+                .trust
+                .and_then(|trust| trust.config_dir_env_var.as_deref()),
+            agent
+                .native_store
+                .map(|store| store.config_dir_env.as_str()),
+        ];
+        // The built-in agents' variables, which the other-agent guards read too.
+        let builtin = [
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "CURSOR_CONFIG_DIR",
+            "GEMINI_CLI_TRUSTED_FOLDERS_PATH",
+        ];
+        let normalized = self.normalized_store_variable(agent);
+        for variable in own.into_iter().flatten().chain(builtin) {
+            let value = crate::hooks::resolve_config_dir_override(variable, &environment);
+            if let Some(value) = value {
+                let mut path = cwd.join(value);
+                if normalized == Some(variable) {
+                    path = crate::git::template::lexical_normalize(&path);
+                }
+                environment.push(format!("{variable}={}", path.display()));
+            }
+        }
+        environment
+    }
+
     /// Checks again after preparation, which can move the binding (account carry, unwritten
-    /// fork). The earlier result stays if this finds no store, fails, or `before_session` moved
+    /// fork), and trusts the folder in the store it moved to. The earlier result stays if this finds no store, fails, or `before_session` moved
     /// the environment's hook path: no check has compared that redirect. Nothing is refused.
     pub(super) fn recheck_hook_path_before_install(&mut self) {
         let checked = self.checked_hook_root.clone();
         let rechecked = self.with_hook_agent(|this, agent| {
             if let Some(agent) = agent {
-                let config = crate::session::config::profile_config::resolve_config_or_warn(
-                    &this.effective_profile(),
-                );
+                let config = this.launch_config(agent);
                 this.ensure_hook_path_unmoved(agent, &config.session, None)?;
             }
             this.ensure_disclosed_host_hook_path(agent)
@@ -686,6 +811,7 @@ impl Instance {
                 error = %format_args!("{error:#}"), "could not recheck the hook path");
         }
         self.checked_hook_root = self.checked_hook_root.take().or(checked);
+        self.with_hook_agent(|this, agent| this.ensure_host_folder_trust(agent));
     }
 
     /// Refuses when `before_session` changed which file the hooks go to.
@@ -695,8 +821,8 @@ impl Instance {
         session: &crate::session::config::SessionConfig,
         routed_root: Option<&std::path::Path>,
     ) -> Result<()> {
-        let profile_environment = self.profile_host_environment();
-        let resolved_environment = self.resolved_host_environment();
+        let profile_environment = self.launch_paths(agent, self.profile_host_environment());
+        let resolved_environment = self.launch_paths(agent, self.resolved_host_environment());
         let profile_home = host_home(&profile_environment)
             .context("home directory unavailable for disclosed hook path")?;
         let resolved_home = host_home(&resolved_environment)
@@ -739,9 +865,7 @@ impl Instance {
         let Some(agent) = agent else {
             return Ok(());
         };
-        let config = crate::session::config::profile_config::resolve_config_or_warn(
-            &self.effective_profile(),
-        );
+        let config = self.launch_config(agent);
         if !self.host_hook_approval_check(agent, &config)? {
             return Ok(());
         }
@@ -758,9 +882,8 @@ impl Instance {
     /// The store this session's agent reads its settings from when the launch
     /// routes one, read from the conversation binding the native execution
     /// routes with: a recorded store outranks the declared config directory and
-    /// the ambient variable, and `resolve_native_execution` exports it as
-    /// `CLAUDE_CONFIG_DIR` unless it is the implicit `~/.claude` that the
-    /// profile's own path already names.
+    /// the ambient variable, and `resolve_native_execution` exports it unless it
+    /// is the implicit default that the profile's own path already names.
     ///
     /// The hook target follows that store rather than the profile environment,
     /// which never receives it, so the file hooks are installed into is the
@@ -770,12 +893,43 @@ impl Instance {
         &self,
         agent: &crate::agents::AgentDef,
     ) -> Option<std::path::PathBuf> {
-        let (_, binding, _) = self.conversation_target()?;
-        let binding = binding.filter(|binding| self.recorded_store_decides(binding))?;
-        let execution = binding.execution.as_ref()?;
-        (agent.name == "claude" && execution.agent == agent.name && execution.filesystem == "host")
-            .then(|| execution.stores.first().cloned())
-            .flatten()
+        let (store, _) = self.recorded_host_store(agent)?;
+        agent.hooks_follow_store().then(|| store.to_path_buf())
+    }
+
+    /// The host store `agent`'s conversation recorded, and whether its launch exported it as an
+    /// implicit default. A structured view has its own conversation.
+    fn recorded_host_store(
+        &self,
+        agent: &crate::agents::AgentDef,
+    ) -> Option<(&Path, Option<bool>)> {
+        let execution = if self.is_structured() {
+            self.selected_store_execution()?
+        } else {
+            let (_, binding, _) = self.conversation_target()?;
+            let binding = binding.filter(|binding| self.recorded_store_decides(binding))?;
+            binding.execution.as_ref()?
+        };
+        let store = execution.stores.first()?;
+        (execution.agent == agent.name && execution.filesystem == "host")
+            .then_some((store.as_path(), execution.exported_default_store))
+    }
+
+    /// Whether this launch resumes a conversation from before `agent` declared a store.
+    fn resumes_unrouted(&self, agent: &crate::agents::AgentDef) -> bool {
+        if agent.native_store.is_none() || self.is_sandboxed() {
+            return false;
+        }
+        if self.is_structured() {
+            return crate::agents::native_definition(agent.name).is_none()
+                && self.acp_session_id.is_some()
+                && self.recorded_host_store(agent).is_none();
+        }
+        self.conversation_target()
+            .and_then(|(_, binding, _)| binding)
+            .filter(|binding| binding.is_known())
+            .and_then(|binding| binding.execution.as_ref())
+            .is_some_and(|execution| execution.stores.is_empty())
     }
 
     /// Install optional status-reporting agent hooks and mandatory authoritative identity hooks.
@@ -786,13 +940,11 @@ impl Instance {
         launch: Option<&crate::session::ExecutionBinding>,
     ) {
         self.identity_publisher_launched = false;
-        let config = crate::session::config::profile_config::resolve_config_or_warn(
-            &self.effective_profile(),
-        );
-        let agent_hooks_enabled = config.session.agent_hooks;
         let Some(agent) = agent else {
             return;
         };
+        let config = self.launch_config(agent);
+        let agent_hooks_enabled = config.session.agent_hooks;
         if !self.is_sandboxed()
             && crate::agents::hook_install_required(agent, agent_hooks_enabled)
             && !host_hooks_acknowledged()
@@ -817,6 +969,7 @@ impl Instance {
         } else {
             self.resolved_host_environment()
         };
+        let environment = self.launch_paths(agent, environment);
         let Some(home) = host_home(&environment) else {
             return;
         };
@@ -855,21 +1008,25 @@ impl Instance {
         let Some(hook_cfg) = agent.hook_config.as_ref() else {
             return false;
         };
-        // An empty event set installs nothing, so it keeps the profile's own
-        // target; a real install follows the store the prepared launch opens, if the approval
-        // check compared it.
+        // An empty event set removes AoE's hooks, from the store the agent reads too. A real
+        // install follows the store the prepared launch opens, if the approval check compared it.
         let opened = launch
             .filter(|launch| {
                 !events.is_empty()
-                    && agent.name == "claude"
+                    && agent.hooks_follow_store()
                     && launch.agent == agent.name
                     && launch.filesystem == "host"
             })
             .and_then(|launch| launch.stores.first());
+        let recorded = events
+            .is_empty()
+            .then(|| self.routed_hook_root(agent))
+            .flatten();
         let routed_root = opened.filter(|store| {
             let checked = self.checked_hook_root.as_deref();
             checked.is_some_and(|checked| same_hook_target(checked, store))
         });
+        let routed_root = recorded.as_ref().or(routed_root);
         let Some(path) = host_hook_config_path(
             &self.tool,
             agent,
@@ -882,7 +1039,7 @@ impl Instance {
         };
         // A check that compared a routed store never saw the environment's file.
         if routed_root.is_none() && self.checked_hook_root.is_some() {
-            let environment = self.profile_host_environment();
+            let environment = self.launch_paths(agent, self.profile_host_environment());
             let disclosed = host_home(&environment).and_then(|home| {
                 host_hook_config_path(&self.tool, agent, &home, session_cfg, &environment, None)
             });
@@ -947,43 +1104,40 @@ impl Instance {
         if self.is_sandboxed() {
             return;
         }
-        let profile = self.effective_profile();
-        let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
-        if !config.session.pre_trust_agent_folders {
-            return;
-        }
         let (Some(agent), Some(home)) = (agent, host_home(&self.resolved_host_environment()))
         else {
             return;
         };
+        let config = self.launch_config(agent);
+        if !config.session.pre_trust_agent_folders {
+            return;
+        }
         let project_path = std::fs::canonicalize(&self.project_path)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| self.project_path.clone());
-        let environment = self.resolved_host_environment();
+        let environment = self.launch_paths(agent, self.resolved_host_environment());
         let config_dir = config.session.agent_config_dir_for(&self.tool, &home);
         // One writer per origin: an agent with a trust table (a declaration or the
         // bundled Claude fallback) writes through it; other native agents by name.
         if let Some(trust) = agent.trust {
-            let path = crate::hooks::declared_trust_path(
-                trust,
-                &home,
-                &environment,
-                config_dir.as_deref(),
-            );
+            let trust_path = |home: &Path, environment: &[String]| {
+                let config_dir = config.session.agent_config_dir_for(&self.tool, home);
+                // An unrouted structured launch leaves the variable as it is, even for a store
+                // that exports its default.
+                let dir = if self.is_structured() && self.resumes_unrouted(agent) {
+                    None
+                } else {
+                    let recorded = self.recorded_host_store(agent);
+                    trust_config_dir(agent, home, environment, config_dir, recorded)
+                };
+                crate::hooks::declared_trust_path(trust, home, environment, dir.as_deref())
+            };
+            let path = trust_path(&home, &environment);
             // `aoe hooks status` discloses the path the profile resolves; a
             // `before_session` redirect must not move the write elsewhere.
-            let profile_environment = self.profile_host_environment();
-            let disclosed = host_home(&profile_environment).map(|profile_home| {
-                crate::hooks::declared_trust_path(
-                    trust,
-                    &profile_home,
-                    &profile_environment,
-                    config
-                        .session
-                        .agent_config_dir_for(&self.tool, &profile_home)
-                        .as_deref(),
-                )
-            });
+            let profile_environment = self.launch_paths(agent, self.profile_host_environment());
+            let disclosed = host_home(&profile_environment)
+                .map(|profile_home| trust_path(&profile_home, &profile_environment));
             if disclosed
                 .as_deref()
                 .is_some_and(|disclosed| !same_hook_target(disclosed, &path))
@@ -1554,6 +1708,345 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&listed).unwrap()["trustedWorkspaces"],
             serde_json::json!([project.to_str().unwrap()])
         );
+    }
+
+    /// Installs as a prepared launch does: into the store its recorded conversation opens.
+    fn install_as_prepared(inst: &mut Instance, agent: Option<&crate::agents::AgentDef<'_>>) {
+        let binding = match inst.is_structured() {
+            true => inst.acp_store_binding.as_deref(),
+            false => inst.agent_session_binding.as_ref(),
+        };
+        let launch = binding.and_then(|binding| binding.execution.clone());
+        inst.install_agent_hooks(agent, launch.as_ref());
+    }
+
+    const STORE_AND_TRUST_PLUGIN: &str =
+        "id = \"acme.older\"\nname = \"Older\"\nversion = \"1.0.0\"\napi_version = 76\n\
+             [[agent_integrations]]\ntool = \"example-helper\"\ncommand = \"example-helper\"\n\
+             [agent_integrations.launch.container_env]\nEXAMPLE_HOME = \"/opt/example\"\n\
+             [agent_integrations.store]\nconfig_dir_env = \"EXAMPLE_HOME\"\n\
+             default_dir = \".example\"\n[agent_integrations.hooks]\n\
+             settings_rel_path = \".example/settings.json\"\nformat = \"json_settings\"\n\
+             config_dir_env_var = \"EXAMPLE_HOME\"\n[[agent_integrations.hooks.events]]\n\
+             event = \"Stop\"\nstatus = \"idle\"\n[agent_integrations.trust]\n\
+             file = \".example.json\"\nlocation = \"config_dir_or_home\"\n\
+             config_dir_env_var = \"EXAMPLE_HOME\"\n\
+             pointer = \"/projects/{path}/trusted\"\nvalue = true\nsandbox = \"always\"\n";
+
+    /// Hooks and trust go where the resumed agent reads them, not where `agent_config_dir`
+    /// points now: a conversation keeps its recorded store, and one from before its agent
+    /// declared a store resumes without the setting.
+    #[test]
+    #[serial_test::serial]
+    fn hooks_and_trust_follow_the_resumed_conversation() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _env = EnvGuard::unset(&["EXAMPLE_HOME"]);
+        crate::session::test_support::install_agent_plugin("acme.older", STORE_AND_TRUST_PLUGIN);
+        acknowledge_hooks();
+        crate::session::config::update_config(|config| {
+            config.session.pre_trust_agent_folders = true;
+            let dir = tmp.path().join("work").to_string_lossy().into_owned();
+            let dirs = &mut config.session.agent_config_dir;
+            dirs.insert("example-helper".into(), dir);
+        })
+        .unwrap();
+        let mut inst = tool_instance("example-helper", tmp.path().to_str().unwrap());
+        inst.agent_session_id = Some("sid".into());
+        inst.agent_session_binding = Some(
+            serde_json::from_value(serde_json::json!({
+                "session_id": "sid",
+                "provenance": "observed",
+                "execution": {
+                    "agent": "example-helper", "stores": [], "configuration": [],
+                    "cwd": tmp.path(), "cwd_filesystem": "host", "filesystem": "host",
+                },
+            }))
+            .unwrap(),
+        );
+        let written = |path: &str| tmp.path().join(path).exists();
+        let launch = |inst: &mut Instance| {
+            inst.with_hook_agent(|this, agent| {
+                this.ensure_disclosed_host_hook_path(agent).unwrap();
+                install_as_prepared(this, agent);
+                this.ensure_host_folder_trust(agent);
+            })
+        };
+        let mut binding = inst.agent_session_binding.clone();
+        for work in [false, true] {
+            launch(&mut inst);
+            assert!(written(".example/settings.json"));
+            assert!(written(".example.json"));
+            assert_eq!(written("work/settings.json"), work);
+            assert_eq!(written("work/.example.json"), work);
+            // A new conversation follows `agent_config_dir`.
+            inst.agent_session_id = None;
+            inst.agent_session_binding = None;
+        }
+
+        // A recorded store keeps both, and an implicit default one keeps its trust in home.
+        for file in [".example.json", "work/settings.json", "work/.example.json"] {
+            std::fs::remove_file(tmp.path().join(file)).unwrap();
+        }
+        inst.agent_session_id = Some("sid".into());
+        for (store, trust) in [
+            (".example", ".example.json"),
+            ("recorded", "recorded/.example.json"),
+        ] {
+            let execution = binding.as_mut().unwrap().execution.as_mut().unwrap();
+            execution.stores = vec![tmp.path().join(store)];
+            execution.exported_default_store = Some(false);
+            inst.agent_session_binding = binding.clone();
+            launch(&mut inst);
+            assert!(written(&format!("{store}/settings.json")) && written(trust));
+            assert!(!written("work/settings.json") && !written("work/.example.json"));
+        }
+        assert!(!written(".example/.example.json"));
+
+        // An account carry moves the binding after the first trust write.
+        let execution = inst.agent_session_binding.as_mut().unwrap();
+        execution.execution.as_mut().unwrap().stores = vec![tmp.path().join("swapped")];
+        inst.recheck_hook_path_before_install();
+        assert!(written("swapped/.example.json"));
+        inst.agent_session_binding = binding;
+
+        // A route a view switch looked up launches without `agent_config_dir`, also for hooks
+        // that the store variable does not move.
+        crate::session::test_support::install_agent_plugin(
+            "acme.older",
+            &STORE_AND_TRUST_PLUGIN
+                .replacen(
+                    "[agent_integrations.store]",
+                    "EXAMPLE_HOOKS = \"/opt/hooks\"\n[agent_integrations.store]",
+                    1,
+                )
+                .replacen(
+                    "config_dir_env_var = \"EXAMPLE_HOME\"",
+                    "config_dir_env_var = \"EXAMPLE_HOOKS\"",
+                    1,
+                ),
+        );
+        let mut switched = inst.clone();
+        switched.runtime = crate::session::View::Structured;
+        switched.acp_session_id = Some("sid".into());
+        let mut route = inst.agent_session_binding.clone().unwrap();
+        route.provenance = crate::session::ConversationProvenance::Unknown;
+        switched.acp_store_binding = Some(Box::new(route));
+        std::fs::remove_file(tmp.path().join(".example/settings.json")).unwrap();
+        launch(&mut switched);
+        assert!(written(".example/settings.json"));
+        assert!(!written("work/settings.json"));
+        crate::session::test_support::install_agent_plugin("acme.older", STORE_AND_TRUST_PLUGIN);
+
+        // Turning hooks off removes them from the store the agent reads.
+        crate::session::config::update_config(|config| config.session.agent_hooks = false).unwrap();
+        launch(&mut inst);
+        let recorded = std::fs::read_to_string(tmp.path().join("recorded/settings.json")).unwrap();
+        assert!(!recorded.contains("aoe-hooks"), "{recorded}");
+    }
+
+    /// Trust lands where a launch with these settings makes the agent read it, for a new
+    /// conversation, for a structured one, and in what the approval dialog names.
+    #[test]
+    #[serial_test::serial]
+    fn trust_follows_the_store_route_of_the_active_view() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _env = EnvGuard::unset(&["EXAMPLE_HOME"]);
+        acknowledge_hooks();
+        let mut inst = tool_instance("example-helper", tmp.path().to_str().unwrap());
+        let recorded: ConversationBinding = serde_json::from_value(serde_json::json!({
+            "session_id": "acp",
+            "provenance": "observed",
+            "execution": {
+                "agent": "example-helper", "stores": [tmp.path().join("recorded")],
+                "configuration": [], "cwd": tmp.path(), "cwd_filesystem": "host",
+                "filesystem": "host",
+            },
+        }))
+        .unwrap();
+        // (configured directory, `export_default`, structured conversation and its binding, trust)
+        for (dir, export, structured, trust) in [
+            (".example", false, None, ".example.json"),
+            (".example", true, None, ".example/.example.json"),
+            ("work", false, None, "work/.example.json"),
+            (
+                "work",
+                false,
+                Some(Some(recorded)),
+                "recorded/.example.json",
+            ),
+            ("work", true, Some(None), ".example.json"),
+        ] {
+            let store = format!("[agent_integrations.store]\nexport_default = {export}\n");
+            crate::session::test_support::install_agent_plugin(
+                "acme.older",
+                &STORE_AND_TRUST_PLUGIN.replace("[agent_integrations.store]\n", &store),
+            );
+            crate::session::config::update_config(|config| {
+                config.session.pre_trust_agent_folders = true;
+                let dir = tmp.path().join(dir).to_string_lossy().into_owned();
+                let dirs = &mut config.session.agent_config_dir;
+                dirs.insert("example-helper".into(), dir);
+            })
+            .unwrap();
+            let fresh = structured.is_none();
+            if let Some(binding) = structured {
+                inst.runtime = crate::session::View::Structured;
+                inst.acp_session_id = Some("acp".into());
+                inst.acp_store_binding = binding.map(Box::new);
+            }
+            let files =
+                ["", ".example/", "work/", "recorded/"].map(|dir| format!("{dir}.example.json"));
+            for file in &files {
+                _ = std::fs::remove_file(tmp.path().join(file));
+            }
+            let disclosed = inst.with_hook_agent(|this, agent| {
+                this.ensure_disclosed_host_hook_path(agent).unwrap();
+                install_as_prepared(this, agent);
+                this.ensure_host_folder_trust(agent);
+                let config = this.launch_config(agent.unwrap());
+                host_hook_disclosure(&this.tool, agent.unwrap(), &config).trust_paths
+            });
+            let written: Vec<_> = files
+                .iter()
+                .filter(|file| tmp.path().join(file).exists())
+                .collect();
+            assert_eq!(written, [trust], "{dir} {export}");
+            if fresh {
+                assert_eq!(disclosed, [tmp.path().join(trust).to_string_lossy()]);
+            }
+        }
+        assert!(tmp.path().join("recorded/settings.json").exists());
+    }
+
+    /// A relative config-dir variable names a folder in the project, where the agent runs, not in
+    /// the daemon's working directory.
+    #[test]
+    #[serial_test::serial]
+    fn a_relative_store_variable_resolves_in_the_project() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _env = EnvGuard::unset(&["EXAMPLE_HOME", "CODEX_HOME"]);
+        crate::session::test_support::install_agent_plugin("acme.older", STORE_AND_TRUST_PLUGIN);
+        acknowledge_hooks();
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        for (tool, variable, files) in [
+            (
+                "example-helper",
+                "EXAMPLE_HOME",
+                ["settings.json", ".example.json"],
+            ),
+            ("codex", "CODEX_HOME", ["hooks.json", "config.toml"]),
+        ] {
+            // Unique, so a failure leaves nothing that a later run could read.
+            let relative = format!("w-{}", Uuid::new_v4().simple());
+            crate::session::config::update_config(|config| {
+                config.session.pre_trust_agent_folders = true;
+                config.environment = vec![format!("{variable}=./{relative}")];
+            })
+            .unwrap();
+            let mut inst = tool_instance(tool, project.to_str().unwrap());
+            inst.with_hook_agent(|this, agent| {
+                this.ensure_disclosed_host_hook_path(agent).unwrap();
+                // As after a check of a store this launch does not open.
+                this.checked_hook_root = Some(PathBuf::from("/checked"));
+                install_as_prepared(this, agent);
+                this.ensure_host_folder_trust(agent);
+            });
+            let stray = Path::new(&relative).exists();
+            _ = std::fs::remove_dir_all(&relative);
+            assert!(!stray, "{tool} wrote in the daemon's directory");
+            for file in files {
+                assert!(project.join(&relative).join(file).exists(), "{file}");
+            }
+        }
+    }
+
+    /// Only a terminal launch collapses `link/..` in the store path it exports. Every other path
+    /// reaches the agent as written, so the filesystem follows the link first.
+    #[test]
+    #[serial_test::serial]
+    fn hooks_and_trust_resolve_a_symlinked_parent_as_the_launch_does() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(tmp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _env = EnvGuard::unset(&["EXAMPLE_HOME", "EXAMPLE_CONFIG_DIR", "CODEX_HOME"]);
+        acknowledge_hooks();
+        let (project, other) = (tmp.path().join("project"), tmp.path().join("other"));
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir_all(other.join("child")).unwrap();
+        std::os::unix::fs::symlink(other.join("child"), project.join("link")).unwrap();
+        let absolute = project.join("link/../store").to_string_lossy().into_owned();
+        let own = STORE_AND_TRUST_PLUGIN.to_string();
+        let independent = own
+            .replace(
+                "config_dir_env_var = \"EXAMPLE_HOME",
+                "config_dir_env_var = \"EXAMPLE_CONFIG_DIR",
+            )
+            .replace(
+                "[agent_integrations.store]",
+                "EXAMPLE_CONFIG_DIR = \"/opt/example\"\n[agent_integrations.store]",
+            );
+        // (manifest, structured, variable or `agent_config_dir`, value, folder written)
+        for (manifest, structured, source, value, root) in [
+            (&own, false, "EXAMPLE_HOME", "link/../store", &project),
+            (&own, false, "EXAMPLE_HOME", &absolute, &project),
+            (&own, false, "agent_config_dir", &absolute, &project),
+            (&own, false, "CODEX_HOME", "link/../store", &project),
+            (&own, true, "CODEX_HOME", "link/../store", &other),
+            (&own, true, "EXAMPLE_HOME", "link/../store", &other),
+            (&own, true, "agent_config_dir", &absolute, &other),
+            (
+                &independent,
+                false,
+                "EXAMPLE_CONFIG_DIR",
+                "link/../store",
+                &other,
+            ),
+        ] {
+            crate::session::test_support::install_agent_plugin("acme.older", manifest);
+            crate::session::config::update_config(|config| {
+                config.session.pre_trust_agent_folders = true;
+                config.environment.clear();
+                config.session.agent_config_dir.clear();
+                if source == "agent_config_dir" {
+                    let dirs = &mut config.session.agent_config_dir;
+                    dirs.insert("example-helper".into(), value.into());
+                } else {
+                    config.environment.push(format!("{source}={value}"));
+                }
+            })
+            .unwrap();
+            let (tool, files) = match source {
+                "CODEX_HOME" => ("codex", ["hooks.json", "config.toml"]),
+                _ => ("example-helper", ["settings.json", ".example.json"]),
+            };
+            let mut inst = tool_instance(tool, project.to_str().unwrap());
+            if structured {
+                inst.runtime = crate::session::View::Structured;
+            }
+            inst.with_hook_agent(|this, agent| {
+                this.ensure_disclosed_host_hook_path(agent).unwrap();
+                install_as_prepared(this, agent);
+                this.ensure_host_folder_trust(agent);
+            });
+            for dir in [&project, &other] {
+                for file in files {
+                    let written = dir.join("store").join(file).exists();
+                    assert_eq!(written, dir == root, "{source}={value} {structured} {file}");
+                }
+                _ = std::fs::remove_dir_all(dir.join("store"));
+            }
+        }
     }
 
     /// #4159: an event can install both an identity extractor and a status

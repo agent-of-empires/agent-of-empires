@@ -4291,9 +4291,11 @@ mod tests {
         use crate::acp::event_sender::{EventSender, ProjectionState};
         use crate::acp::event_store::{EventStore, ReplayCommit};
 
-        for shared in [false, true] {
+        // (launch shares transcripts, agent whose store the runner opened)
+        for (shared, agent) in [(false, "claude"), (true, "claude"), (false, "zeta")] {
             let mut fixture =
                 OwnedNativeFixture::fork_with_terminal_conversation("acp-parent", shared);
+            fixture.store.agent = agent.into();
             fixture.begin().await;
             let request = fixture.read_request().await;
             fixture
@@ -4362,6 +4364,19 @@ mod tests {
             receipt
                 .current_applied_postimage(&row, &fixture.storage, &receipt.owner)
                 .unwrap();
+            // A reattach takes the store from the same seal.
+            let attach = journal.certified_attach_store(&row, &fixture.storage, &receipt.owner);
+            assert_eq!(attach.unwrap().as_ref(), Some(&fixture.store));
+            // A plugin agent's structured conversation keeps the store it opened.
+            let kept = row.acp_store_binding.map(|binding| {
+                (
+                    binding.session_id,
+                    binding.execution.map(|store| store.stores),
+                )
+            });
+            let opened = (agent == "zeta")
+                .then(|| ("acp-child".to_owned(), Some(fixture.store.stores.clone())));
+            assert_eq!(kept, opened);
         }
     }
 

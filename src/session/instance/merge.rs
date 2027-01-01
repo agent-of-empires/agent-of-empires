@@ -353,6 +353,7 @@ impl Instance {
                 agent_session_binding: self.agent_session_binding.take(),
                 pi_session_path: self.pi_session_path.take(),
                 acp_session_id: self.acp_session_id.take(),
+                acp_store_binding: self.acp_store_binding.take(),
             };
             if !outgoing.is_empty() {
                 self.prior_tool_session_ids
@@ -368,6 +369,7 @@ impl Instance {
                 restored.pi_session_path,
             );
             self.acp_session_id = restored.acp_session_id;
+            self.acp_store_binding = restored.acp_store_binding;
             self.resume_intent = ResumeIntent::Default;
             self.resume_binding = None;
         }
@@ -1250,6 +1252,8 @@ mod tests {
         let mut inst = tool_instance("claude", "/home/user/project");
         inst.agent_session_id = Some("claude-session-123".to_string());
         inst.acp_session_id = Some("acp-claude-1".to_string());
+        let store = Some(Box::new(ConversationBinding::unknown("acp-claude-1")));
+        inst.acp_store_binding = store.clone();
         inst.acp_load_session_capable = Some(true);
         inst.resume_probe_failed_sid = Some("claude-session-123".to_string());
         inst.acp_effort = Some("high".to_string());
@@ -1273,6 +1277,8 @@ mod tests {
             (inst.agent_session_id.clone(), inst.acp_session_id.clone()),
             (None, None)
         );
+        assert_eq!(inst.acp_store_binding, None);
+        inst.acp_store_binding = Some(Box::new(ConversationBinding::unknown("acp-pi-1")));
         assert_eq!(inst.acp_load_session_capable, None);
         assert_eq!(
             (
@@ -1290,6 +1296,7 @@ mod tests {
         inst.swap_tool("claude");
         assert_eq!(inst.agent_session_id.as_deref(), Some("claude-session-123"));
         assert_eq!(inst.acp_session_id.as_deref(), Some("acp-claude-1"));
+        assert_eq!(inst.acp_store_binding, store);
         assert_eq!(inst.acp_load_session_capable, None);
         assert_eq!(
             inst.prior_tool_session_ids["pi"]
@@ -1371,6 +1378,7 @@ mod tests {
             PriorToolSession {
                 agent_session_id: Some("stale-on-the-other-account".to_string()),
                 acp_session_id: None,
+                acp_store_binding: None,
                 agent_session_binding: None,
                 pi_session_path: None,
             },
@@ -1410,6 +1418,7 @@ mod tests {
             PriorToolSession {
                 agent_session_id: Some("keep-me".to_string()),
                 acp_session_id: None,
+                acp_store_binding: None,
                 agent_session_binding: None,
                 pi_session_path: None,
             },

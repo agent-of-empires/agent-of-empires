@@ -140,7 +140,71 @@ pub struct SpawnConfig {
     pub transcript_cli_agent: Option<String>,
 }
 
+/// The agent whose declared store a host launch of `agent_key` uses. A plugin row names its
+/// tool, since its ACP id can differ; a custom agent has none, even under a plugin tool's name.
+pub(crate) fn store_agent<'a>(
+    agent_key: &'a str,
+    admitted: Option<&'a crate::acp::resolved_agent::ResolvedAcpAgent>,
+    wrapper: Option<&(String, String)>,
+) -> Option<&'a str> {
+    match admitted.filter(|_| wrapper.is_none()) {
+        Some(row) => row.paired_tool.as_deref(),
+        None => {
+            crate::agents::native_definition(crate::session::capture::store::native_name(agent_key))
+                .map(|_| agent_key)
+        }
+    }
+}
+
+/// The store a host launch routes and records by. A plugin agent's is the admitted row's, so a
+/// plugin update during the launch cannot split the environment from the record.
+pub(crate) fn launch_store(
+    store_agent: Option<&str>,
+    admitted: Option<&crate::acp::resolved_agent::ResolvedAcpAgent>,
+) -> Option<aoe_plugin_api::agent_integration::AgentStoreDeclaration> {
+    let native = crate::session::capture::store::native_name(store_agent?);
+    match crate::agents::native_definition(native) {
+        Some(definition) => definition.native_store.cloned(),
+        None => admitted?.declared_store.clone(),
+    }
+}
+
 impl SpawnConfig {
+    pub(crate) fn launch_store(
+        &self,
+    ) -> Option<aoe_plugin_api::agent_integration::AgentStoreDeclaration> {
+        launch_store(self.store_agent(), self.admitted.as_deref())
+    }
+
+    /// [`Self::launch_store`], or for a wrapper, which names no store agent, the store of the
+    /// built-in its pin was made for.
+    pub(crate) fn pin_store(
+        &self,
+    ) -> Option<aoe_plugin_api::agent_integration::AgentStoreDeclaration> {
+        self.launch_store().or_else(|| {
+            let pin = self.claude_store_pin.as_ref()?;
+            crate::agents::native_definition(&pin.agent)?
+                .native_store
+                .cloned()
+        })
+    }
+
+    pub(crate) fn store_agent(&self) -> Option<&str> {
+        store_agent(
+            &self.agent_key,
+            self.admitted.as_deref(),
+            self.wrapper_substitution.as_ref(),
+        )
+    }
+
+    // A prebuilt replacement need not use the store named in the launch environment.
+    pub(super) fn uses_prebuilt_adapter(&self) -> bool {
+        matches!(
+            self.spec.adapter_ref(),
+            Some(crate::acp::adapters::AdapterRef::Core(_))
+        ) && crate::acp::adapters::prebuilt_dir().is_some()
+    }
+
     pub(crate) fn uses_native_prime(&self) -> bool {
         self.wrapper_substitution
             .as_ref()
@@ -284,6 +348,22 @@ pub(super) struct EnvKeys {
     host: Vec<String>,
 }
 
+/// A plugin agent's store variable as the Daemon has it. The store lookup reads it, so the
+/// adapter gets it whether or not the plugin allowlists it. Sandboxed agents get none, nor
+/// does a reload that imports no Terminal conversation: an earlier Structured one ran without it.
+fn plugin_store_env_pair(config: &SpawnConfig) -> Option<(String, String)> {
+    let native = crate::session::capture::store::native_name(config.store_agent()?);
+    let reload = config.stored_acp_session_id.is_some() && !config.seed_history_replay;
+    if reload || config.sandbox_info.is_some() || crate::agents::native_definition(native).is_some()
+    {
+        return None;
+    }
+    let variable = config.launch_store()?.config_dir_env;
+    allowlisted_env_pairs_for(Some(std::slice::from_ref(&variable)))
+        .pop()
+        .filter(|(_, value)| !value.is_empty())
+}
+
 /// The env layers both spawn paths share, in precedence order, lowest first.
 /// `extra_path_dirs` are prepended to PATH so the adapter's own `node` lookups
 /// match its install. Neither `env_clear` nor the layers unique to one path
@@ -315,7 +395,10 @@ pub(super) fn apply_env_filter(
         cmd.env(name, value);
         keys.forwarded.push(name.to_string());
     }
-    for (key, value) in allowlisted_env_pairs(config) {
+    for (key, value) in allowlisted_env_pairs(config)
+        .into_iter()
+        .chain(plugin_store_env_pair(config))
+    {
         cmd.env(&key, value);
         keys.forwarded.push(key);
     }
@@ -333,10 +416,7 @@ pub(super) fn apply_env_filter(
 
 /// Applies the pin after ambient, inherited, allowlist, and provider layers.
 pub(super) fn apply_claude_store_route(cmd: &mut std::process::Command, config: &SpawnConfig) {
-    let (Some(pin), Some(store)) = (
-        config.claude_store_pin.as_ref(),
-        crate::session::capture::store::declared_store("claude"),
-    ) else {
+    let Some((pin, store)) = config.claude_store_pin.as_ref().zip(config.pin_store()) else {
         return;
     };
     let home = config
@@ -348,7 +428,7 @@ pub(super) fn apply_claude_store_route(cmd: &mut std::process::Command, config: 
         .or_else(|| effective_env_value(cmd, "HOME").filter(|value| !value.is_empty()))
         .or_else(|| std::env::var("HOME").ok().filter(|value| !value.is_empty()))
         .map(PathBuf::from);
-    if pin.exports(store, home.as_deref()) {
+    if pin.exports(&store, home.as_deref()) {
         cmd.env(&store.config_dir_env, &pin.store);
     } else {
         cmd.env_remove(&store.config_dir_env);
@@ -434,7 +514,8 @@ pub(super) fn native_store_snapshot(
     if config.sandbox_info.is_some() {
         return None;
     }
-    let store = crate::session::capture::store::declared_store(&config.agent_key)?;
+    let agent = config.store_agent()?;
+    let store = config.launch_store()?;
     let value = |name: &str| {
         overrides
             .iter()
@@ -460,13 +541,10 @@ pub(super) fn native_store_snapshot(
         exported.is_some()
             && home
                 .as_ref()
-                .is_some_and(|home| crate::session::capture::store::is_default(store, &dir, home)),
+                .is_some_and(|home| crate::session::capture::store::is_default(&store, &dir, home)),
     );
     Some(crate::session::ExecutionBinding {
-        agent: crate::acp::agent_profiles::resolve(&config.agent_key)
-            .native_config_agent
-            .unwrap_or(&config.agent_key)
-            .into(),
+        agent: crate::session::capture::store::native_name(agent).into(),
         stores: vec![dir],
         configuration: Vec::new(),
         cwd,
@@ -1077,6 +1155,7 @@ mod tests {
             ("ANTHROPIC_API_KEY".into(), "request-auth".into()),
         ];
         config.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
+            agent: "claude".into(),
             store: default,
             exported_default_store: Some(false),
         });
@@ -1094,11 +1173,95 @@ mod tests {
     }
 
     #[test]
+    fn wrapper_default_store_pin_still_unsets_the_variable() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = env_test_spawn_config(home.path().to_path_buf());
+        config.agent_key = "mywrap".into();
+        config.wrapper_substitution = Some(("mywrap".into(), "claude".into()));
+        let home_value = home.path().to_string_lossy().into_owned();
+        config.host_environment = vec![("HOME".into(), home_value)];
+        config.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
+            agent: "claude".into(),
+            store: home.path().join(".claude"),
+            exported_default_store: Some(false),
+        });
+        let mut cmd = std::process::Command::new("true");
+        cmd.env("CLAUDE_CONFIG_DIR", "/other");
+        apply_claude_store_route(&mut cmd, &config);
+        assert!(cmd
+            .get_envs()
+            .any(|(name, value)| name == "CLAUDE_CONFIG_DIR" && value.is_none()));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn prebuilt_override_only_disqualifies_a_core_adapter() {
+        use crate::session::test_support::EnvGuard;
+
+        let home = tempfile::tempdir().unwrap();
+        let _unset = EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let mut config = env_test_spawn_config(home.path().to_path_buf());
+        assert!(!config.uses_prebuilt_adapter());
+        let _prebuilt = EnvGuard::set(&[("AOE_ACP_ADAPTERS_DIR", home.path())]);
+        assert!(config.uses_prebuilt_adapter());
+        config.spec.command = "plugin-acp".into();
+        assert!(!config.uses_prebuilt_adapter());
+    }
+
+    /// The installed plugins no longer name this agent's store: the launch still records under
+    /// the declaration it was admitted with, which its environment was routed by.
+    #[test]
+    #[serial_test::serial]
+    fn native_snapshot_records_by_the_admitted_store() {
+        use crate::acp::resolved_agent::ResolvedAcpAgent;
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let mut config = env_test_spawn_config(home.clone());
+        let mut row = ResolvedAcpAgent::builtin("zeta-acp", "zeta", &[], "Zeta");
+        row.paired_tool = Some("zeta".into());
+        row.declared_store = serde_json::from_value(
+            serde_json::json!({"config_dir_env": "ZETA_HOME", "default_dir": ".zeta"}),
+        )
+        .unwrap();
+        config.admitted = Some(Box::new(row));
+        let environment = [(
+            "ZETA_HOME".to_string(),
+            home.join("work").display().to_string(),
+        )];
+        let command = std::process::Command::new("/bin/true");
+        let snapshot = native_store_snapshot(&config, &command, &environment).unwrap();
+        assert_eq!(snapshot.stores, [home.join("work")]);
+
+        // A variable only the Daemon has reaches the adapter, allowlisted or not, except on the
+        // reload of an earlier Structured conversation, which ran without it.
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(&home);
+        let daemon = home.join("daemon");
+        let _env = crate::session::test_support::EnvGuard::set(&[("ZETA_HOME", daemon.as_path())]);
+        for (stored, imports, forwarded) in [
+            (None, false, true),
+            (Some("switched"), true, true),
+            (Some("earlier"), false, false),
+        ] {
+            config.stored_acp_session_id = stored.map(str::to_string);
+            config.seed_history_replay = imports;
+            let mut command = std::process::Command::new("/bin/true");
+            let inherited = inherited_host_env_pairs(&config);
+            apply_env_filter(&mut command, &config, &[], inherited);
+            assert_eq!(
+                effective_env_value(&command, "ZETA_HOME"),
+                forwarded.then(|| daemon.display().to_string()),
+                "{stored:?}"
+            );
+        }
+    }
+
+    #[test]
     fn native_snapshot_records_the_effective_default_route_marker() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path().canonicalize().unwrap();
         let mut config = env_test_spawn_config(home.clone());
         config.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
+            agent: "claude".into(),
             store: home.join(".claude"),
             exported_default_store: Some(false),
         });

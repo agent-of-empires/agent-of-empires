@@ -136,6 +136,11 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
     };
     let ok = body("EXAMPLE_HOME", ".example", true);
     assert!(parse(68, &ok).agent_integrations[0].store.is_some());
+    // A released API keeps its rules: the host refuses this own-tool store, not the manifest.
+    let released = body("NODE_OPTIONS", ".example", true);
+    for api in [68, 75] {
+        assert!(parse(api, &released).agent_integrations[0].store.is_some());
+    }
     for (api, text, expected) in [
         (67, ok.clone(), "store requires api_version >= 68"),
         (
@@ -143,7 +148,56 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
             body("EXAMPLE_TOKEN", ".example", true),
             "store.config_dir_env",
         ),
+        (
+            76,
+            body("NODE_OPTIONS", ".example", true),
+            "store.config_dir_env",
+        ),
+        (
+            76,
+            body("AOE_HOME", ".example", true),
+            "store.config_dir_env",
+        ),
+        (
+            76,
+            ok.replace(
+                "[agent_integrations.store]",
+                "[agent_integrations.launch.container_env]\nEXAMPLE_HOME = \"relative\"\n\
+                 [agent_integrations.store]",
+            ),
+            "launch.container_env value",
+        ),
+        (
+            76,
+            format!(
+                "{ok}[agent_integrations.acp]\nid = \"example\"\ndisplay_name = \"Example\"\n\
+                 failure_policy = \"refuse\"\n[agent_integrations.acp.proxy]\n\
+                 command = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 3\n\
+                 [agent_integrations.acp.env.defaults]\nEXAMPLE_HOME = \"/other\"\n"
+            ),
+            "acp.env.defaults key",
+        ),
+        (
+            76,
+            ok.replace(
+                "[agent_integrations.store]",
+                "[agent_integrations.launch.yolo]\nkind = \"env\"\nkey = \"EXAMPLE_HOME\"\n\
+                 value = \"1\"\n[agent_integrations.store]",
+            ),
+            "launch.yolo variable",
+        ),
         (68, body("EXAMPLE_HOME", "/abs", true), "store.default_dir"),
+        (
+            76,
+            ok.replace(
+                "[agent_integrations.store]",
+                "[agent_integrations.hooks]\nsettings_rel_path = \".config/example/hooks.json\"\n\
+                 config_dir_env_var = \"EXAMPLE_HOME\"\nformat = \"json_settings\"\n\
+                 [[agent_integrations.hooks.events]]\nevent = \"Stop\"\nstatus = \"idle\"\n\
+                 [agent_integrations.store]",
+            ),
+            "directory of hooks.settings_rel_path",
+        ),
         (
             68,
             body("EXAMPLE_HOME", "../out", true),
@@ -160,6 +214,30 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
             errors.iter().any(|e| e.contains(expected)),
             "{expected}: {errors:?}"
         );
+    }
+    for (legacy, current, refused) in [
+        ("EXAMPLE_HOME", "OTHER_HOME", true),
+        ("OTHER_HOME", "EXAMPLE_HOME", true),
+        ("OTHER_HOME", "OTHER_HOME", false),
+    ] {
+        let text = ok.replace(
+            "[agent_integrations.store]",
+            &format!(
+                "[agent_integrations.launch.yolo]\nkind = \"either_generation\"\n\
+                 [agent_integrations.launch.yolo.legacy]\nkind = \"env\"\nkey = \"{legacy}\"\nvalue = \"1\"\n\
+                 [agent_integrations.launch.yolo.current]\nkind = \"env\"\nkey = \"{current}\"\nvalue = \"1\"\n\
+                 [agent_integrations.store]"
+            ),
+        );
+        if refused {
+            let errors = invalid(76, &text);
+            assert!(
+                errors.iter().any(|e| e.contains("launch.yolo variable")),
+                "{errors:?}"
+            );
+        } else {
+            parse(76, &text);
+        }
     }
 }
 

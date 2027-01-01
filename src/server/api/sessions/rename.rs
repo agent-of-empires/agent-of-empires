@@ -1008,6 +1008,7 @@ async fn edit_session(
         let mut after = after;
         after.acp_session_id = current.acp_session_id.clone();
         after.acp_establishment = current.acp_establishment.clone();
+        after.acp_store_binding = current.acp_store_binding.clone();
         after.agent_session_id = current.agent_session_id.clone();
         after.agent_session_binding = current.agent_session_binding.clone();
         after.resume_binding = current.resume_binding.clone();

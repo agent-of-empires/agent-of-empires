@@ -416,6 +416,7 @@ mod tests {
                 agent_session_binding: None,
                 pi_session_path: None,
                 acp_session_id: None,
+                acp_store_binding: None,
             },
         );
         let storage = crate::session::Storage::new_unwatched(PROFILE).unwrap();
