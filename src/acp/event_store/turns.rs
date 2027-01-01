@@ -2477,6 +2477,33 @@ mod tests {
     }
 
     #[test]
+    fn latest_reply_id_ignores_replies_of_earlier_turns() {
+        let (_tmp, store) = open_store(1000);
+        let reply = |id: Option<&str>| Event::AgentMessageChunk {
+            text: "text".into(),
+            message_id: id.map(Into::into),
+        };
+        let turn = Event::TurnStarted {
+            generation: 1,
+            ordinal: 1,
+        };
+        for (seq, (event, latest)) in (1..).zip([
+            (user_prompt("p1"), None),
+            (reply(Some("m1")), Some("m1")),
+            (reply(Some("m2")), Some("m2")),
+            (stopped("prompt_complete"), Some("m2")),
+            (user_prompt("p2"), None),
+            (reply(Some("m3")), Some("m3")),
+            (turn, None),
+            (reply(Some("m4")), Some("m4")),
+            (reply(None), None),
+        ]) {
+            record_from(&store, "s-1", seq, [event]);
+            assert_eq!(store.latest_reply_id("s-1").as_deref(), latest, "{seq}");
+        }
+    }
+
+    #[test]
     fn last_completed_turn_reads_the_newest_clean_turn() {
         let (_tmp, store) = open_store(1000);
         let msg = |text: &str, id: &str| Event::AgentMessageChunk {
