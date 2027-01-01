@@ -2019,6 +2019,8 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
         ("update after", true, new, high, Some(refused), Some(refused)),
         ("update after none", true, new, high, Some(refused), Some(refused)),
         ("reply after update", true, new, high, Some(refused), Some(refused)),
+        // The update says that the picked model is current.
+        ("update beats reply", true, new, high, Some(refused), None),
         ("reply", false, new, high, Some("no effort setting"), None),
         ("reply", false, new, Some("default"), None, None),
         ("reply", false, None, high, None, None),
@@ -2028,7 +2030,7 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
         Box::pin(async move {
             for (place, refuse, model, picked, effort_notice, model_notice) in cases {
                 let (in_update, late) = (place != "reply", place.starts_with("update after"));
-                let early = in_update && !late;
+                let racing = place == "update beats reply";
                 let directory = scope.tempdir();
                 let (opened, mut open) = mpsc::unbounded_channel();
                 let (mut config, peer) =
@@ -2057,17 +2059,22 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                 config.default_effort = picked.or(high).map(Into::into);
                 config.default_effort_explicit = picked.is_some();
                 config.default_mode = Some("plan".into());
-                let (gate, release, reached) = scope.gate();
+                let (gate, release, mut reached) = scope.gate();
                 if late {
                     scope.configure_sdk(SdkTestOptions {
                         establishment_usable: Some(gate),
                         ..Default::default()
                     });
+                } else if racing {
+                    scope.configure_sdk(SdkTestOptions {
+                        fresh_response_application: Some(gate),
+                        ..Default::default()
+                    });
                 }
                 let notify = async || {
                     let mut options = start_options();
-                    if early {
-                        // History has the picked model, but the agent runs with another.
+                    if !late {
+                        // Read before the reply this is history, and the agent runs with another.
                         options[0]["currentValue"] = "new".into();
                     }
                     let mut mode = options[0].clone();
@@ -2088,27 +2095,40 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                 let (client, ()) = tokio::join!(scope.spawn(config, "s-effort"), async {
                     if in_update {
                         let id = open.recv().await.unwrap();
-                        if !late {
+                        if !late && !racing {
                             notify().await;
                         }
                         let mut result = serde_json::json!({"sessionId":"s-effort"});
                         match place {
                             "update after none" => result["configOptions"] = serde_json::json!([]),
-                            "reply after update" => result["configOptions"] = start_options(),
+                            "reply after update" | "update beats reply" => {
+                                result["configOptions"] = start_options()
+                            }
                             _ => {}
                         }
                         peer.send(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
                             .await;
+                    }
+                    if racing {
+                        (&mut reached).await.unwrap();
+                        notify().await;
+                        // The update arrives while the reply waits.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        assert!(release.release());
                     }
                 });
                 let mut client = client.unwrap();
                 if late {
                     reached.await.unwrap();
                     notify().await;
-                    while !matches!(
-                        client.next_event().await.expect("the update"),
-                        Event::ConfigOptionsUpdated { options } if !options.is_empty()
-                    ) {}
+                    let shown = async {
+                        while !matches!(
+                            client.next_event().await.expect("the update"),
+                            Event::ConfigOptionsUpdated { options } if !options.is_empty()
+                        ) {}
+                    };
+                    let waited = tokio::time::timeout(Duration::from_secs(10), shown).await;
+                    waited.expect("the update is shown");
                     assert!(release.release());
                 }
                 client.ready().await;
@@ -2137,12 +2157,13 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                     let expected: &[&str] = match place {
                         "update before" => &[],
                         "reply after update" => &["old", "low"],
+                        "update beats reply" => &["new", "low", "new"],
                         _ => &["old", "low", "old"],
                     };
                     assert_eq!(shown.collect::<Vec<_>>(), expected, "{place}");
                     let methods = peer.requests();
                     let sets = methods.iter().filter(|m| m.contains("set_config_option"));
-                    assert_eq!(sets.count(), 2);
+                    assert_eq!(sets.count(), if racing { 1 } else { 2 }, "{place}");
                 }
                 client.shutdown().await.unwrap();
             }

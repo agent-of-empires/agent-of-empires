@@ -942,6 +942,13 @@ impl Shared {
         *self.notified_options.lock().expect("notified options") = Some(HashMap::new());
     }
 
+    /// Whether the last update that had options for `id` was current.
+    pub(super) fn has_current_options(&self, id: &SessionId) -> bool {
+        let notified = self.notified_options.lock().expect("notified options");
+        let last = notified.as_ref().and_then(|notified| notified.get(id));
+        last.is_some_and(|last| last.current)
+    }
+
     /// The options that the last update had for `id`. No more are kept after this.
     pub(super) fn take_notified_options(&self, id: &SessionId) -> Option<NotifiedOptions> {
         let mut notified = self.notified_options.lock().expect("notified options");
