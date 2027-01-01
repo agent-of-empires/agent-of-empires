@@ -454,7 +454,7 @@ mod tests {
         }
         std::fs::remove_file(&failing).unwrap();
         std::fs::rename(&config_dir, tmp.path().join(".claude")).unwrap();
-        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let _env = _env.and_unset(&["CLAUDE_CONFIG_DIR"]);
         assert!(resources.has_saved("claude", "sid"), "default folder");
     }
 
