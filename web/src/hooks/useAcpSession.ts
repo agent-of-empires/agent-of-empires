@@ -44,6 +44,8 @@ import {
 } from "../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
+import { useRetryStop } from "./acpSession/useRetryStop";
+import type { SessionStopAttempt } from "./useSessions";
 import {
   cacheGet,
   cacheSet,
@@ -947,9 +949,14 @@ export function useAcpSession(
   snoozedUntil: string | null = null,
   /** The session list's `queued_count`; a change means another client may have changed the queue. */
   polledQueuedCount?: number,
+  sessionStopped?: boolean,
+  sessionRuntimeEpoch?: string | null,
+  sessionStopAttempt?: SessionStopAttempt,
+  sessionGeneration?: number,
 ) {
   sweepExpiredStorage();
   const [state, dispatch] = useReducer(reducer, sessionId, initialState);
+  useRetryStop(sessionId, sessionStopped, state, dispatch, sessionRuntimeEpoch, sessionStopAttempt, sessionGeneration);
   const queueClear = useSyncExternalStore(
     subscribeQueueClears,
     () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear ?? null)),

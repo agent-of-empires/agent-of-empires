@@ -69,6 +69,90 @@ describe("useSessions / pushed status", () => {
     expect(result.current.sessions.find((s) => s.id === "a")?.last_idle_at).toBe("2000-01-01T12:03:00Z");
   });
 
+  it("only observes a durable Stop from a current full worker row, never optimism or superseded reads", async () => {
+    const { result, resolvers, row, envelope } = mountWithReads();
+    const running = { ...row("a", "Running"), acp_worker_state: "running" as const };
+    const stopped = { ...row("a", "Stopped"), acp_worker_state: "absent" as const };
+    await act(async () => resolvers[0]!(envelope([running], 3n)));
+    expect(result.current.stoppedById.a).toBe(false);
+    act(() => result.current.setSessionStatus("a", "Stopped"));
+    expect(result.current.sessions[0]?.status).toBe("Stopped");
+    expect(result.current.stoppedById.a).toBe(false);
+    act(() => result.current.setSessionStatus("a", "Error"));
+    expect(result.current.stoppedById.a).toBe(false);
+    // A delayed Stop answer from before the running row cannot retire the current worker.
+    act(() => result.current.applySessionMutation({ session: stopped, cursor: cursor(2n) }));
+    expect(result.current.stoppedById.a).toBe(false);
+    act(() => result.current.applyPushedStatus("a", "Stopped", cursor(4n)));
+    expect(result.current.stoppedById.a).toBeUndefined();
+    act(() => result.current.refresh());
+    await act(async () => resolvers[1]!(envelope([running], 3n)));
+    expect(result.current.stoppedById.a).toBeUndefined();
+    act(() => result.current.refresh());
+    await act(async () => resolvers[2]!(envelope([{ ...stopped, acp_worker_state: "stopping" }], 4n)));
+    expect(result.current.stoppedById.a).toBeUndefined();
+    act(() => result.current.refresh());
+    await act(async () => resolvers[3]!(envelope([stopped], 5n)));
+    expect(result.current.stoppedById.a).toBe(true);
+    act(() => result.current.refresh());
+    await act(async () => resolvers[4]!(envelope([running], 6n)));
+    act(() => result.current.applySessionMutation({ session: stopped, cursor: cursor(5n) }));
+    expect(result.current.stoppedById.a).toBe(false);
+  });
+
+  it("confirms only the matching Stop attempt whose versioned absent worker row survives admission", async () => {
+    const { result, resolvers, row, envelope } = mountWithReads();
+    const starting = { ...row("a", "Stopped"), acp_worker_state: "resuming" as const };
+    const stopped = { ...row("a", "Stopped"), acp_worker_state: "absent" as const };
+    await act(async () => resolvers[0]!(envelope([starting], 1n)));
+    let first = 0;
+    let second = 0;
+    act(() => {
+      first = result.current.beginStopAttempt("a");
+      second = result.current.beginStopAttempt("a");
+    });
+    act(() => result.current.completeStopAttempt("a", first, { session: stopped, cursor: cursor(2n) }));
+    expect(result.current.stopAttemptsById.a?.confirmed).toBe(false);
+    act(() => result.current.completeStopAttempt("a", second, null));
+    expect(result.current.stopAttemptsById.a?.confirmed).toBe(false);
+    act(() => result.current.completeStopAttempt("a", second, { session: stopped, cursor: cursor(3n) }));
+    expect(result.current.stopAttemptsById.a).toEqual({ id: second, runtimeEpoch: "boot", confirmed: true });
+    expect(result.current.stoppedById.a).toBe(true);
+    act(() => result.current.refresh());
+    await act(async () => resolvers[1]!(envelope([starting], 1n, "new-boot")));
+    expect(result.current.stopAttemptsById.a).toBeUndefined();
+    act(() => result.current.completeStopAttempt("a", second, { session: stopped, cursor: cursor(5n) }));
+    expect(result.current.stoppedById.a).toBeUndefined();
+    expect(result.current.stopAttemptsById.a).toBeUndefined();
+  });
+
+  it("accepts a covering stopped row only for the same lifecycle generation", async () => {
+    const { result, resolvers, row, envelope } = mountWithReads();
+    const starting = { ...row("a", "Stopped"), acp_worker_state: "resuming" as const, lifecycle_generation: 1 };
+    const stopped = { ...row("a", "Stopped"), acp_worker_state: "absent" as const, lifecycle_generation: 2 };
+    await act(async () => resolvers[0]!(envelope([starting], 1n)));
+    let attempt = 0;
+    act(() => {
+      attempt = result.current.beginStopAttempt("a");
+      result.current.refresh();
+    });
+    await act(async () => resolvers[1]!(envelope([stopped], 4n)));
+    act(() => result.current.completeStopAttempt("a", attempt, { session: stopped, cursor: cursor(3n) }));
+    expect(result.current.stopAttemptsById.a?.confirmed).toBe(true);
+    act(() => {
+      attempt = result.current.beginStopAttempt("a");
+      result.current.refresh();
+    });
+    await act(async () => resolvers[2]!(envelope([{ ...stopped, lifecycle_generation: 4 }], 6n)));
+    act(() =>
+      result.current.completeStopAttempt("a", attempt, {
+        session: { ...stopped, lifecycle_generation: 3 },
+        cursor: cursor(5n),
+      }),
+    );
+    expect(result.current.stopAttemptsById.a?.confirmed).toBe(false);
+  });
+
   it("keeps a newer Restore receipt over a late Retry without fencing unrelated rows", async () => {
     const { result, resolvers, row, envelope } = mountWithReads();
     const pending = { ...row("a", "Stopped"), trashed_at: "2026-01-01T00:00:00Z", lifecycle_generation: 2 };

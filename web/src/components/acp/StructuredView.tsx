@@ -9,6 +9,7 @@ import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useWebSettings } from "../../hooks/useWebSettings";
+import type { SessionStopAttempt } from "../../hooks/useSessions";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
 import {
   canDecideRequest,
@@ -125,8 +126,11 @@ interface Props {
   acpAgent: string | null;
   /** `hasStartedBefore(session)`. */
   startedBefore?: boolean;
-  /** A durable Session stop from the list row. */
+  /** Durable Stop from a cursor-fenced server row, not the sidebar's optimistic status. */
   sessionStopped?: boolean;
+  sessionGeneration?: number;
+  sessionRuntimeEpoch?: string | null;
+  sessionStopAttempt?: SessionStopAttempt;
   acpProvider: string | null;
   /** Start this Session, for a queued row's "Start and send". */
   onStartSession?: () => void;
@@ -199,6 +203,10 @@ export function StructuredView(props: Props) {
             <AcpRuntime
               sessionId={sessionId}
               acpWorkerState={acpWorkerState}
+              sessionStopped={props.sessionStopped}
+              sessionGeneration={props.sessionGeneration}
+              sessionRuntimeEpoch={props.sessionRuntimeEpoch}
+              sessionStopAttempt={props.sessionStopAttempt}
               archivedAt={archivedAt}
               snoozedUntil={snoozedUntil}
               queuedCount={queuedCount}
@@ -419,6 +427,7 @@ function AcpChrome({
           state={state}
           acpWorkerState={acpWorkerState}
           sessionStopped={view.sessionStopped}
+          sessionRuntimeEpoch={view.sessionRuntimeEpoch}
           trashedAt={view.trashedAt}
           archivedAt={view.archivedAt}
           snoozedUntil={view.snoozedUntil}

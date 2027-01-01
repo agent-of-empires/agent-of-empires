@@ -98,6 +98,33 @@ async function openSession(...args: HookArgs) {
 
 const posts = (fragment: string) => calls.filter((c) => c.method === "POST" && c.url.includes(fragment));
 
+describe("durable Stop during startup Retry", () => {
+  it("retires the owning session's Retry only after a non-stopped row was seen", () => {
+    const hook = renderHook(
+      ({ stopped }: { stopped: boolean }) => useAcpSession("retry-stop", "running", null, null, undefined, stopped),
+      { wrapper: profileWrapper, initialProps: { stopped: true } },
+    );
+    const firstEpoch = hook.result.current.state.restartEpoch;
+    act(() => hook.result.current.markRestartStarted(firstEpoch, "first failure"));
+    expect(hook.result.current.state.restartInFlight).toBe(true);
+    hook.rerender({ stopped: false });
+    expect(hook.result.current.state.restartInFlight).toBe(true);
+    hook.rerender({ stopped: true });
+    expect(hook.result.current.state.restartInFlight).toBe(false);
+    expect(hook.result.current.state.workerStopped).toBe(true);
+    const nextEpoch = hook.result.current.state.restartEpoch;
+    act(() => hook.result.current.markRestartStarted(nextEpoch, "next failure"));
+    expect(hook.result.current.state.restartInFlight).toBe(true);
+    hook.rerender({ stopped: true });
+    expect(hook.result.current.state.restartInFlight).toBe(true);
+    hook.rerender({ stopped: false });
+    hook.rerender({ stopped: true });
+    expect(hook.result.current.state.restartInFlight).toBe(false);
+    expect(hook.result.current.state.restartEpoch).toBe(nextEpoch + 1);
+    hook.unmount();
+  });
+});
+
 describe("Original decision authority", () => {
   it.each(["approval", "elicitation"] as const)(
     "rechecks %s authority when an edited or held request submits",

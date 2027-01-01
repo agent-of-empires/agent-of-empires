@@ -6,51 +6,67 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { emptyAcpState, type AcpState } from "../../../lib/acpTypes";
+import { useReducer } from "react";
+import { reducer, type Action } from "../../../hooks/acpSession/reducer";
+import { currentControlSnapshot } from "../../../../tests/helpers/acpControlSnapshot";
+import { useRetryStop } from "../../../hooks/acpSession/useRetryStop";
+import { useSessions } from "../../../hooks/useSessions";
+import * as api from "../../../lib/api";
+import type { SessionResponse } from "../../../lib/types";
 
 let sessionState: AcpState | undefined;
+let retryFixture: AcpState | undefined;
+let retryDispatch: ((action: Action) => void) | undefined;
 const sendPrompt = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("../../../hooks/useAcpSession", () => ({
-  useAcpSession: () => ({
-    state: sessionState ?? emptyAcpState(),
-    status: "open",
-    hasEverOpened: true,
-    replayedWhileDown: false,
-    snapshotSeen: true,
-    reconnecting: false,
-    retryCount: 0,
-    maxRetries: 3,
-    manualReconnect: () => {},
-    resolveApproval: async () => {},
-    resolveElicitation: async () => {},
-    sendPrompt,
-    retryRejectedPrompt: async () => {},
-    pendingAttachments: [],
-    setPendingAttachments: () => {},
-    clearSentAttachments: () => {},
-    forceEndTurn: async () => {},
-    cancelSubagent: () => {},
-    lastActivityRef: { current: 0 },
-    dismissError: () => {},
-    dismissSessionNotice: () => {},
-    dismissModeSwitchFailed: () => {},
-    dismissConfigOptionSwitchFailed: () => {},
-    dismissPrimer: () => {},
-    dismissCompactionReminder: () => {},
-    removeQueuedPrompt: () => {},
-    editQueuedPrompt: () => {},
-    clearQueue: () => {},
-    sendQueuedNow: () => {},
-    canSendQueuedNow: false,
-    sendNowInterruptsTurn: false,
-    stopTurn: () => {},
-    setConfigOption: async () => {},
-    canLoadEarlierHistory: false,
-    loadEarlierHistory: () => {},
-    loadingEarlierHistory: false,
-    loadOlder: async () => {},
-    hasMoreOlder: false,
-  }),
+  useAcpSession: (...args: Parameters<typeof import("../../../hooks/useAcpSession").useAcpSession>) => {
+    const [retryState, dispatch] = useReducer(reducer, retryFixture ?? emptyAcpState());
+    const state = retryFixture ? retryState : (sessionState ?? emptyAcpState());
+    retryDispatch = retryFixture ? dispatch : undefined;
+    useRetryStop(args[0], args[5], state, dispatch, args[6], args[7], args[8]);
+    return {
+      state,
+      status: "open",
+      hasEverOpened: true,
+      replayedWhileDown: false,
+      snapshotSeen: true,
+      reconnecting: false,
+      retryCount: 0,
+      maxRetries: 3,
+      manualReconnect: () => {},
+      resolveApproval: async () => {},
+      resolveElicitation: async () => {},
+      sendPrompt,
+      retryRejectedPrompt: async () => {},
+      pendingAttachments: [],
+      setPendingAttachments: () => {},
+      clearSentAttachments: () => {},
+      forceEndTurn: async () => {},
+      cancelSubagent: () => {},
+      lastActivityRef: { current: 0 },
+      dismissError: () => {},
+      dismissSessionNotice: () => {},
+      dismissModeSwitchFailed: () => {},
+      dismissConfigOptionSwitchFailed: () => {},
+      dismissPrimer: () => {},
+      dismissCompactionReminder: () => {},
+      removeQueuedPrompt: () => {},
+      editQueuedPrompt: () => {},
+      clearQueue: () => {},
+      sendQueuedNow: () => {},
+      canSendQueuedNow: false,
+      queueClearState: null,
+      sendNowInterruptsTurn: false,
+      stopTurn: () => {},
+      setConfigOption: async () => {},
+      canLoadEarlierHistory: false,
+      loadEarlierHistory: () => {},
+      loadingEarlierHistory: false,
+      loadOlder: async () => {},
+      hasMoreOlder: false,
+    };
+  },
 }));
 
 import { StructuredView } from "../StructuredView";
@@ -214,4 +230,415 @@ it("prefills the replacement composer after a rate-limit handoff without sending
   );
   expect(switchBodies).toEqual([{ target: "codex", reason: "rate_limited" }]);
   expect(sendPrompt).not.toHaveBeenCalled();
+});
+
+describe("StructuredView Retry recovery", () => {
+  it("keeps the Retry clock and composer until a Stop has a durable server row", async () => {
+    vi.useFakeTimers();
+    const running = { id: "s1", status: "Running", acp_worker_state: "running" } as SessionResponse;
+    const stopped = { ...running, status: "Stopped", acp_worker_state: "absent" } as SessionResponse;
+    let envelope: api.SessionsEnvelope = {
+      sessions: [{ ...stopped, acp_worker_state: "running" }],
+      workspace_ordering: [],
+      cursor: { epoch: "boot", revision: 1n },
+    };
+    const list = vi.spyOn(api, "fetchSessions").mockImplementation(async () => envelope);
+    retryFixture = {
+      ...emptyAcpState(),
+      sessionAssigned: true,
+      nativeSnapshotSeq: 1,
+      promptWakeEligible: true,
+      restartInFlight: true,
+      retriedError: "startup failed",
+    };
+    onTestFinished(() => {
+      cleanup();
+      retryFixture = undefined;
+      list.mockRestore();
+      vi.useRealTimers();
+    });
+    let dashboard!: ReturnType<typeof useSessions>;
+    function Owner() {
+      dashboard = useSessions();
+      const session = dashboard.sessions[0];
+      return session ? (
+        <StructuredView
+          {...baseProps}
+          startedBefore
+          canRestartAgent
+          acpWorkerState={session.acp_worker_state ?? "absent"}
+          sessionStopped={dashboard.stoppedById[session.id]}
+          sessionGeneration={session.lifecycle_generation}
+          sessionRuntimeEpoch={dashboard.runtimeEpoch}
+          sessionStopAttempt={dashboard.stopAttemptsById[session.id]}
+        />
+      ) : null;
+    }
+    const waiting = () => document.getElementById("composer-reason-s1")?.textContent;
+    const elapsed = () => screen.getByTestId("startup-wait-elapsed").textContent;
+    const view = render(<Owner />);
+    await act(async () => {});
+    expect(elapsed()).toBe("0:00");
+    envelope = { ...envelope, sessions: [running], cursor: { epoch: "boot", revision: 2n } };
+    await act(async () => dashboard.refresh());
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+
+    // The local Stop request paints the sidebar immediately. Its pending/refused HTTP response does not end Retry.
+    act(() => dashboard.setSessionStatus("s1", "Stopped"));
+    expect(dashboard.sessions[0]?.status).toBe("Stopped");
+    expect(waiting()).toBe("Sends when claude is ready.");
+    expect(elapsed()).toBe("0:05");
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    act(() => dashboard.setSessionStatus("s1", "Error"));
+    expect(waiting()).toBe("Sends when claude is ready.");
+    expect(elapsed()).toBe("0:07");
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+
+    // A second request succeeds. Only the covering full row (not the optimistic status or an old poll) retires Retry.
+    act(() => dashboard.setSessionStatus("s1", "Stopped"));
+    expect(elapsed()).toBe("0:07");
+    envelope = { ...envelope, sessions: [stopped], cursor: { epoch: "boot", revision: 3n } };
+    await act(async () => dashboard.refresh());
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+    expect(screen.getByText("claude is stopped")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Start" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(waiting()).toBe("claude is stopped: Send starts it, then sends.");
+    view.unmount();
+  });
+
+  it("retires a fast local Stop with no intervening non-Stopped poll, but not a previous attempt", () => {
+    retryFixture = {
+      ...emptyAcpState(),
+      sessionAssigned: true,
+      nativeSnapshotSeq: 1,
+      promptWakeEligible: true,
+      restartInFlight: true,
+      retriedError: "startup failed",
+    };
+    onTestFinished(() => {
+      retryFixture = undefined;
+    });
+    const props = { ...baseProps, startedBefore: true, canRestartAgent: true, sessionRuntimeEpoch: "A" };
+    const previous = { id: 1, runtimeEpoch: "A", confirmed: false };
+    const { rerender } = render(<StructuredView {...props} acpWorkerState="resuming" sessionStopAttempt={previous} />);
+    // The old request was already in flight at Retry start. Even its success cannot retire this Retry.
+    rerender(
+      <StructuredView
+        {...props}
+        acpWorkerState="absent"
+        sessionStopped
+        sessionStopAttempt={{ ...previous, confirmed: true }}
+      />,
+    );
+    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+    // A later click occurred in this Retry. Its versioned confirmation reaches the list before a running poll.
+    const current = { id: 2, runtimeEpoch: "A", confirmed: true };
+    rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped sessionStopAttempt={current} />);
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+    expect(screen.getByText("claude is stopped")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Start" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(document.getElementById("composer-reason-s1")?.textContent).toBe(
+      "claude is stopped: Send starts it, then sends.",
+    );
+  });
+
+  it.each(["cancel-first", "stop-first", "daemon", "attempt", "failure", "retry"] as const)(
+    "matches a cancelled Retry to its local Stop: %s",
+    (order) => {
+      retryFixture = {
+        ...emptyAcpState(),
+        sessionAssigned: true,
+        nativeSnapshotSeq: 1,
+        restartInFlight: true,
+        retriedError: "startup failed",
+      };
+      onTestFinished(() => {
+        retryFixture = undefined;
+      });
+      const props = { ...baseProps, startedBefore: true, canRestartAgent: true, sessionRuntimeEpoch: "A" };
+      const pending = { id: 3, runtimeEpoch: "A", confirmed: false };
+      const { rerender } = render(<StructuredView {...props} acpWorkerState="resuming" sessionStopped={false} />);
+      rerender(
+        <StructuredView {...props} acpWorkerState="resuming" sessionStopped={false} sessionStopAttempt={pending} />,
+      );
+      const refusal: Action = {
+        kind: "restart_failed",
+        epoch: 0,
+        message: "spawn_cancelled: spawn failed: concurrent shutdown",
+        code: "spawn_cancelled",
+      };
+      if (order !== "stop-first") act(() => retryDispatch!(refusal));
+      if (order === "failure") {
+        act(() =>
+          retryDispatch!({
+            kind: "frame",
+            frame: { session_id: "s1", seq: 2, event: { AgentStartupError: { message: "new failure" } } },
+          }),
+        );
+      }
+      if (order === "retry") {
+        act(() => retryDispatch!({ kind: "restart_started", epoch: 1, retriedError: "another start" }));
+      }
+      const runtimeEpoch = order === "daemon" ? "B" : "A";
+      const confirmed = { id: order === "attempt" ? 4 : 3, runtimeEpoch, confirmed: true };
+      rerender(
+        <StructuredView
+          {...props}
+          acpWorkerState="absent"
+          sessionStopped
+          sessionRuntimeEpoch={runtimeEpoch}
+          sessionStopAttempt={confirmed}
+        />,
+      );
+      if (order === "stop-first") act(() => retryDispatch!(refusal));
+      if (order === "stop-first" || order === "cancel-first") {
+        expect(screen.queryByTestId("startup-error-banner")).toBeNull();
+        expect(screen.getByText("claude is stopped")).toBeTruthy();
+        expect((screen.getByRole("button", { name: "Start" }) as HTMLButtonElement).disabled).toBe(false);
+      } else {
+        expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+        if (order !== "retry") expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
+        else {
+          expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+          rerender(
+            <StructuredView
+              {...props}
+              acpWorkerState="resuming"
+              sessionStopped={false}
+              sessionStopAttempt={confirmed}
+            />,
+          );
+          rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped sessionStopAttempt={confirmed} />);
+          expect(screen.getByText("claude is stopped")).toBeTruthy();
+        }
+      }
+    },
+  );
+
+  it.each(["same", "generation", "revision", "attempt", "reset", "reset-replaced", "no-wake"] as const)(
+    "reconciles an early cancellation only with its own settled constructor: %s",
+    (change) => {
+      retryFixture = {
+        ...emptyAcpState(),
+        sessionAssigned: true,
+        nativeSnapshotSeq: 1,
+        promptWakeEligible: true,
+        establishmentRevision: Array<number>(32).fill(1),
+        restartInFlight: true,
+        retriedError: "startup failed",
+      };
+      onTestFinished(() => {
+        retryFixture = undefined;
+      });
+      const props = {
+        ...baseProps,
+        startedBefore: true,
+        canRestartAgent: true,
+        sessionRuntimeEpoch: "A",
+        sessionGeneration: 7,
+      };
+      const pending = { id: 3, runtimeEpoch: "A", confirmed: false };
+      const { rerender } = render(<StructuredView {...props} acpWorkerState="resuming" sessionStopped={false} />);
+      rerender(
+        <StructuredView {...props} acpWorkerState="resuming" sessionStopped={false} sessionStopAttempt={pending} />,
+      );
+      act(() =>
+        retryDispatch!({
+          kind: "restart_failed",
+          epoch: 0,
+          message: "spawn_cancelled: concurrent shutdown",
+          code: "spawn_cancelled",
+        }),
+      );
+      const confirmed = { ...pending, confirmed: true };
+      rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped sessionStopAttempt={confirmed} />);
+      expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+      if (change === "generation" || change === "attempt") {
+        rerender(
+          <StructuredView
+            {...props}
+            acpWorkerState="absent"
+            sessionStopped
+            sessionGeneration={change === "generation" ? 8 : 7}
+            sessionStopAttempt={{ ...confirmed, id: change === "attempt" ? 4 : 3 }}
+          />,
+        );
+      } else if (change === "reset" || change === "reset-replaced") {
+        act(() =>
+          retryDispatch!({
+            kind: "frame",
+            frame: {
+              session_id: props.sessionId,
+              seq: 2,
+              event: { SessionContextReset: { reason: "session/load failed" } },
+            },
+          }),
+        );
+        expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+        if (change === "reset-replaced") {
+          const newer = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: true }, 3);
+          newer.state.establishment_revision = Array<number>(32).fill(2);
+          act(() => retryDispatch!(newer));
+        }
+      } else if (change === "no-wake") {
+        const partial = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: false }, 2);
+        partial.state.establishment_revision = Array<number>(32).fill(1);
+        act(() => retryDispatch!(partial));
+        expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+      } else if (change === "revision") {
+        const replaced = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: true }, 2);
+        replaced.state.establishment_revision = Array<number>(32).fill(2);
+        act(() => retryDispatch!(replaced));
+      }
+      act(() => retryDispatch!({ kind: "native_authority_pending" }));
+      expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+      const settled = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: false }, 4);
+      settled.state.establishment_revision = null;
+      act(() => retryDispatch!(settled));
+      if (change === "same" || change === "reset" || change === "no-wake") {
+        expect(screen.getByText("claude is stopped")).toBeTruthy();
+        expect(screen.queryByTestId("startup-error-banner")).toBeNull();
+      } else {
+        expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+        expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
+      }
+    },
+  );
+
+  it("does not retire a previous daemon's Retry using replacement daemon rows or receipts", () => {
+    retryFixture = {
+      ...emptyAcpState(),
+      sessionAssigned: true,
+      nativeSnapshotSeq: 1,
+      promptWakeEligible: true,
+      restartInFlight: true,
+      retriedError: "startup failed",
+    };
+    onTestFinished(() => {
+      retryFixture = undefined;
+    });
+    const props = { ...baseProps, startedBefore: true, canRestartAgent: true };
+    const { rerender } = render(
+      <StructuredView {...props} acpWorkerState="running" sessionStopped={false} sessionRuntimeEpoch="A" />,
+    );
+    rerender(<StructuredView {...props} acpWorkerState="running" sessionStopped={false} sessionRuntimeEpoch="B" />);
+    rerender(
+      <StructuredView
+        {...props}
+        acpWorkerState="absent"
+        sessionStopped
+        sessionRuntimeEpoch="B"
+        sessionStopAttempt={{ id: 1, runtimeEpoch: "B", confirmed: true }}
+      />,
+    );
+    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+  });
+
+  it.each(["same", "generation", "constructor"])(
+    "restores presentation from a late pending receipt and spends Stop evidence only for %s lifecycle",
+    (change) => {
+      retryFixture = {
+        ...emptyAcpState(),
+        sessionAssigned: true,
+        nativeSnapshotSeq: 1,
+        promptWakeEligible: true,
+        restartInFlight: true,
+        retriedError: "startup failed",
+      };
+      onTestFinished(() => {
+        retryFixture = undefined;
+      });
+      const props = {
+        ...baseProps,
+        startedBefore: true,
+        canRestartAgent: true,
+        sessionRuntimeEpoch: "A",
+        sessionGeneration: 7,
+      };
+      const { rerender } = render(<StructuredView {...props} acpWorkerState="running" sessionStopped={false} />);
+      rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped />);
+      expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+      const snapshot = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: true }, 2);
+      snapshot.state.establishment_revision = Array<number>(32).fill(1);
+      act(() => retryDispatch!(snapshot));
+      expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+      act(() => retryDispatch!({ kind: "restart_failed", epoch: 0, message: "old failure" }));
+      expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+      expect(screen.queryByText("old failure")).toBeNull();
+      expect(document.getElementById("composer-reason-s1")?.textContent).toBe("Sends when claude is ready.");
+
+      if (change === "generation") {
+        rerender(<StructuredView {...props} sessionGeneration={8} acpWorkerState="absent" sessionStopped />);
+      } else if (change === "constructor") {
+        const replacement = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: true }, 3);
+        replacement.state.establishment_revision = Array<number>(32).fill(2);
+        act(() => retryDispatch!(replacement));
+      }
+      // Losing the channel is not a receipt retiring its constructor.
+      act(() => retryDispatch!({ kind: "native_authority_pending" }));
+      expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+      const settled = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: false }, 4);
+      settled.state.establishment_revision = null;
+      act(() => retryDispatch!(settled));
+      if (change === "same") {
+        expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+        expect(screen.getByText("claude is stopped")).toBeTruthy();
+        act(() => retryDispatch!({ kind: "restart_started", epoch: 1, retriedError: "stale ACK" }));
+        expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+      } else {
+        expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+        expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+      }
+    },
+  );
+
+  it("does not hide the Retry clock or show a Stopped card while its current constructor still owns wake", () => {
+    retryFixture = {
+      ...emptyAcpState(),
+      sessionAssigned: true,
+      nativeSnapshotSeq: 1,
+      promptWakeEligible: true,
+      establishmentRevision: Array<number>(32).fill(1),
+      restartInFlight: true,
+      retriedError: "startup failed",
+    };
+    onTestFinished(() => {
+      retryFixture = undefined;
+    });
+    const props = { ...baseProps, startedBefore: true, canRestartAgent: true };
+    const { rerender } = render(<StructuredView {...props} acpWorkerState="running" sessionStopped={false} />);
+    rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped />);
+    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
+    expect(document.getElementById("composer-reason-s1")?.textContent).toBe("Sends when claude is ready.");
+  });
+
+  it("offers Start after a durable Stop during Retry, not the startup composer copy", () => {
+    retryFixture = {
+      ...emptyAcpState(),
+      sessionAssigned: true,
+      nativeSnapshotSeq: 1,
+      promptWakeEligible: true,
+      restartInFlight: true,
+      retriedError: "startup failed",
+    };
+    onTestFinished(() => {
+      retryFixture = undefined;
+    });
+    const props = { ...baseProps, startedBefore: true, canRestartAgent: true };
+    const { rerender } = render(<StructuredView {...props} acpWorkerState="running" sessionStopped />);
+    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+    expect(document.getElementById("composer-reason-s1")?.textContent).toBe("Sends when claude is ready.");
+    rerender(<StructuredView {...props} acpWorkerState="running" sessionStopped={false} />);
+    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+    rerender(<StructuredView {...props} acpWorkerState="absent" sessionStopped />);
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+    expect(screen.getByText("claude is stopped")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Start" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(document.getElementById("composer-reason-s1")?.textContent).toBe(
+      "claude is stopped: Send starts it, then sends.",
+    );
+  });
 });

@@ -29,6 +29,7 @@ import {
 import { ApprovalCard } from "../ApprovalCard";
 import { AskUserQuestionCard } from "../AskUserQuestionCard";
 import { reducer, type Action } from "../../../hooks/acpSession/reducer";
+import { useRetryStop } from "../../../hooks/acpSession/useRetryStop";
 import { useReducer } from "react";
 import { isNewSessionStarting } from "../startupWait";
 
@@ -858,7 +859,15 @@ describe("SessionBanners Retry", () => {
       ),
     );
     let dispatch!: (action: Action) => void;
-    function Owner({ sessionStopped, worker }: { sessionStopped: boolean; worker: "running" | "absent" }) {
+    function Owner({
+      sessionStopped,
+      worker,
+      stop,
+    }: {
+      sessionStopped: boolean;
+      worker: "running" | "absent";
+      stop?: boolean;
+    }) {
       const history = previouslyAssigned
         ? reducer(emptyAcpState(), currentControlSnapshot(emptyAcpState(), { ready: true }, 1))
         : emptyAcpState();
@@ -867,6 +876,14 @@ describe("SessionBanners Retry", () => {
       const [state, send] = useReducer(
         reducer,
         reducer(disconnected, frame(previouslyAssigned ? 2 : 1, { AgentStartupError: { message: FIRST } })),
+      );
+      useRetryStop(
+        "s1",
+        sessionStopped,
+        state,
+        send,
+        "daemon",
+        stop === undefined ? undefined : { id: 1, runtimeEpoch: "daemon", confirmed: stop },
       );
       dispatch = send;
       const connection = {
@@ -895,13 +912,36 @@ describe("SessionBanners Retry", () => {
     }
     const { rerender } = render(<Owner sessionStopped={false} worker="running" />);
     return {
-      poll: (sessionStopped: boolean, worker: "running" | "absent" = sessionStopped ? "absent" : "running") =>
-        rerender(<Owner sessionStopped={sessionStopped} worker={worker} />),
+      poll: (
+        sessionStopped: boolean,
+        worker: "running" | "absent" = sessionStopped ? "absent" : "running",
+        stop?: boolean,
+      ) => rerender(<Owner sessionStopped={sessionStopped} worker={worker} stop={stop} />),
       dispatch: (action: Action) => act(() => dispatch(action)),
       respond: (status: number, body: string) =>
         act(async () => respond({ ok: status < 400, status, text: () => Promise.resolve(body) })),
     };
   }
+
+  it.each([
+    [409, "spawn_cancelled: spawn failed: concurrent shutdown", true],
+    [409, "worker_not_ready: worker missing", false],
+    [500, "spawn_cancelled: unrelated failure", false],
+    [500, JSON.stringify({ error: "spawn_cancelled", message: "other failure" }), false],
+    [409, JSON.stringify({ error: "spawn_cancelled", message: "concurrent shutdown" }), true],
+  ] as const)("only retires the cancelled Retry after its confirmed Stop (%i, %s)", async (status, body, retired) => {
+    const owner = renderFailed(true);
+    owner.poll(false, "absent");
+    fireEvent.click(screen.getByTestId("startup-error-banner-retry"));
+    owner.poll(false, "running", false);
+    await owner.respond(status, body);
+    expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
+    owner.poll(true, "absent", false);
+    expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
+    owner.poll(true, "absent", true);
+    expect(screen.queryByTestId("startup-error-banner") === null).toBe(retired);
+    expect(line()).toBeNull();
+  });
 
   it("keeps a previously assigned Session's Retry clock after force end turn", async () => {
     const owner = renderFailed(true);
@@ -935,10 +975,13 @@ describe("SessionBanners Retry", () => {
       owner.dispatch(frame(5, { AgentStartupError: { message: FIRST } }));
       fireEvent.click(screen.getByTestId("startup-error-banner-retry"));
       await owner.respond(200, "");
+      expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:00");
     } else {
       owner.poll(false);
+      expect(line()).toBeNull();
+      owner.dispatch(currentControlSnapshot(emptyAcpState(), { ready: true }, 6));
+      expect(line()).toBeNull();
     }
-    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:00");
   });
 
   it.each<[string, (owner: ReturnType<typeof renderFailed>) => Promise<void>, string | null]>([

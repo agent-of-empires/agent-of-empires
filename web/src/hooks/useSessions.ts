@@ -60,9 +60,19 @@ export interface SharedRead {
   sort?: SidebarView["sort"];
 }
 
+/** A locally initiated Stop, not itself proof until a current full-row receipt confirms it. */
+export interface SessionStopAttempt {
+  id: number;
+  runtimeEpoch: string | null;
+  confirmed: boolean;
+}
+
 interface SessionState {
   sessions: SessionResponse[];
   observedById: Record<string, RuntimeCursor>;
+  /** Last accepted full server row, separate from optimistic/pushed sidebar status. */
+  stoppedById: Record<string, boolean | undefined>;
+  stopAttemptsById: Record<string, SessionStopAttempt | undefined>;
   epoch: string | null;
 }
 
@@ -105,8 +115,23 @@ function withPushedStatus(row: SessionResponse, observed: RuntimeCursor, held: P
   return held && outranks(held, observed) ? applyHeld(row, held) : row;
 }
 
+/** A newer status-only push may invalidate a list row; wait for its covering read. */
+function stoppedObservation(row: SessionResponse, cursor: RuntimeCursor, held: PushedStatus | undefined) {
+  if (held && outranks(held, cursor)) return undefined;
+  if (row.status !== "Stopped") return false;
+  // Do not retire a Retry while this row still reports a live or stopping worker.
+  return row.acp_worker_state === undefined || row.acp_worker_state === "absent" ? true : undefined;
+}
+
 export function useSessions() {
-  const [state, setState] = useState<SessionState>({ sessions: [], observedById: {}, epoch: null });
+  const [state, setState] = useState<SessionState>({
+    sessions: [],
+    observedById: {},
+    stoppedById: {},
+    stopAttemptsById: {},
+    epoch: null,
+  });
+  const nextStopAttempt = useRef(0);
   const [workspaceOrdering, setWorkspaceOrdering] = useState<string[]>([]);
   const [repositoryOrder, setRepositoryOrder] = useState<string[]>([]);
   const [sidebarView, setSidebarView] = useState<SidebarView>(DEFAULT_SIDEBAR_VIEW);
@@ -292,6 +317,9 @@ export function useSessions() {
           if (seen.epoch !== cursor.epoch || seen.revision <= cursor.revision) absent.delete(id);
         }
         const rowById = new Map(sessions.map((s) => [s.id, s]));
+        const stoppedByIdAtRead = Object.fromEntries(
+          data.sessions.map((row) => [row.id, stoppedObservation(row, cursor, pushed.get(row.id))]),
+        );
         for (const [id, seen] of seenRef.current) if (seen.epoch !== cursor.epoch) seenRef.current.delete(id);
         for (const id of present) noteSeen(id, cursor);
         liveIdsRef.current = present;
@@ -314,13 +342,16 @@ export function useSessions() {
           };
           const previous = new Map(prev.sessions.map((s) => [s.id, s]));
           const observedById: Record<string, RuntimeCursor> = {};
+          const stoppedById: SessionState["stoppedById"] = {};
           const rows = [...rowById.values()].map((row) => {
             const held = previous.get(row.id);
             if (held && newer(row.id)) {
               observedById[row.id] = prev.observedById[row.id]!;
+              stoppedById[row.id] = prev.stoppedById[row.id];
               return held;
             }
             observedById[row.id] = cursor;
+            stoppedById[row.id] = stoppedByIdAtRead[row.id];
             return row;
           });
           const carried = sameEpoch
@@ -331,6 +362,7 @@ export function useSessions() {
           for (const s of carried) {
             const held = prev.observedById[s.id];
             if (held) observedById[s.id] = held;
+            stoppedById[s.id] = prev.stoppedById[s.id];
           }
           const next = [...rows, ...carried].map((row) => {
             const held = previous.get(row.id);
@@ -339,7 +371,16 @@ export function useSessions() {
             return !timed && held && JSON.stringify(held) === JSON.stringify(row) ? held : row;
           });
           const unchanged = next.length === prev.sessions.length && next.every((row, i) => row === prev.sessions[i]);
-          return { sessions: unchanged ? prev.sessions : next, observedById, epoch: cursor.epoch };
+          const stopAttemptsById = sameEpoch
+            ? Object.fromEntries(next.map((row) => [row.id, prev.stopAttemptsById[row.id]]))
+            : {};
+          return {
+            sessions: unchanged ? prev.sessions : next,
+            observedById,
+            stoppedById,
+            stopAttemptsById,
+            epoch: cursor.epoch,
+          };
         });
         const read: SharedRead = { cursor };
         if (pollMayReplace(orderHold.current, cursor)) {
@@ -401,6 +442,7 @@ export function useSessions() {
           const present = new Set(live.map((s) => s.id));
           const previous = new Map(prev.sessions.map((s) => [s.id, s]));
           const observedById = { ...prev.observedById };
+          const stoppedById = { ...prev.stoppedById };
           const dataIds = new Set(data.sessions.map((s) => s.id));
           const newer = (id: string) => {
             const seen = prev.observedById[id];
@@ -413,6 +455,7 @@ export function useSessions() {
             if (newer(s.id)) continue;
             absentRef.current.set(s.id, cursor);
             delete observedById[s.id];
+            delete stoppedById[s.id];
           }
           for (const id of dataIds) {
             const seen = absentRef.current.get(id);
@@ -431,10 +474,11 @@ export function useSessions() {
               const held = previous.get(s.id);
               if (held && seen?.epoch === cursor.epoch && seen.revision >= cursor.revision) return held;
               observedById[s.id] = cursor;
+              stoppedById[s.id] = stoppedObservation(s, cursor, pushed.get(s.id));
               noteSeen(s.id, cursor);
               return withPushedStatus(s, cursor, pushed.get(s.id));
             });
-          return { ...prev, sessions: [...live, ...trashed, ...kept], observedById };
+          return { ...prev, sessions: [...live, ...trashed, ...kept], observedById, stoppedById };
         });
         // The list keeps pushes for rows it does not carry while the trash is wanted; this read now covers them.
         const covered = new Set(data.sessions.map((s) => s.id));
@@ -612,7 +656,12 @@ export function useSessions() {
         if (prev.epoch !== cursor.epoch) return prev;
         const observed = prev.observedById[id];
         if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
-        return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? applyHeld(s, pushed) : s)) };
+        return {
+          ...prev,
+          sessions: prev.sessions.map((s) => (s.id === id ? applyHeld(s, pushed) : s)),
+          // This frame has no worker row. Invalidate the older observation until the list covers it.
+          stoppedById: { ...prev.stoppedById, [id]: undefined },
+        };
       });
     },
     [],
@@ -653,6 +702,8 @@ export function useSessions() {
         ...prev,
         sessions: prev.sessions.map((s) => (s.id === session.id ? mergeSession(session, s) : s)),
         observedById,
+        // A legacy mutation answer has no cursor and cannot attest the lifecycle of the current Worker.
+        stoppedById: { ...prev.stoppedById, [session.id]: undefined },
       };
     });
   }, []);
@@ -671,12 +722,17 @@ export function useSessions() {
         // A mutation response cannot resurrect an id absent from the canonical list.
         if (!prev.sessions.some((s) => s.id === session.id)) return prev;
         return {
+          ...prev,
           sessions: prev.sessions.map((s) =>
             s.id === session.id
               ? withPushedStatus(mergeSession(session, s), cursor, pushedRef.current.get(session.id))
               : s,
           ),
           observedById: { ...prev.observedById, [session.id]: cursor },
+          stoppedById: {
+            ...prev.stoppedById,
+            [session.id]: stoppedObservation(session, cursor, pushedRef.current.get(session.id)),
+          },
           epoch: cursor.epoch,
         };
       });
@@ -684,9 +740,60 @@ export function useSessions() {
     [noteSeen],
   );
 
+  const beginStopAttempt = useCallback((id: string) => {
+    const attempt = ++nextStopAttempt.current;
+    setState((prev) => ({
+      ...prev,
+      stopAttemptsById: {
+        ...prev.stopAttemptsById,
+        [id]: { id: attempt, runtimeEpoch: prev.epoch, confirmed: false },
+      },
+    }));
+    return attempt;
+  }, []);
+
+  const completeStopAttempt = useCallback(
+    (id: string, attempt: number, mutation: SessionMutation | null) => {
+      if (!mutation || mutation.session.id !== id || mutation.cursor.revision === 0n) return;
+      applySessionMutation(mutation);
+      setState((prev) => {
+        const pending = prev.stopAttemptsById[id];
+        const observed = prev.observedById[id];
+        const current = prev.sessions.find((row) => row.id === id);
+        if (
+          pending?.id !== attempt ||
+          pending.runtimeEpoch === null ||
+          pending.runtimeEpoch !== prev.epoch ||
+          mutation.cursor.epoch !== prev.epoch ||
+          observed?.epoch !== prev.epoch ||
+          observed.revision < mutation.cursor.revision ||
+          !current ||
+          // A covering read may have beaten the response. It must still be the same lifecycle generation.
+          (observed.revision > mutation.cursor.revision &&
+            (!Number.isSafeInteger(mutation.session.lifecycle_generation) ||
+              current.lifecycle_generation !== mutation.session.lifecycle_generation ||
+              current.created_at !== mutation.session.created_at ||
+              current.profile !== mutation.session.profile)) ||
+          prev.stoppedById[id] !== true ||
+          stoppedObservation(mutation.session, mutation.cursor, pushedRef.current.get(id)) !== true
+        )
+          return prev;
+        return {
+          ...prev,
+          stopAttemptsById: { ...prev.stopAttemptsById, [id]: { ...pending, confirmed: true } },
+        };
+      });
+    },
+    [applySessionMutation],
+  );
+
   return {
     sessions: state.sessions,
     observedById: state.observedById,
+    stoppedById: state.stoppedById,
+    stopAttemptsById: state.stopAttemptsById,
+    beginStopAttempt,
+    completeStopAttempt,
     runtimeEpoch: state.epoch,
     workspaceOrdering,
     repositoryOrder,

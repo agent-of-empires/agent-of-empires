@@ -594,6 +594,21 @@ const requestCases: RequestCase[] = [
   ],
   ["POST /api/sessions/s1/stop", () => api.stopSession("s1"), { respond: json(session), result: session }],
   [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: runtimeJson(session), result: { session, mutation: { session, cursor } } },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: json(session), result: { session, mutation: null } },
+  ],
+  [
+    "POST /api/sessions/s1/stop",
+    () => api.stopSessionWithReceipt("s1"),
+    { respond: runtimeJson({ id: "another-session" }), result: null },
+  ],
+  [
     "POST /api/sessions/s1/start",
     () => api.startSession("s1"),
     { respond: json(session), result: { ok: true, session } },
