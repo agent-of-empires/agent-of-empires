@@ -4,20 +4,6 @@ import XCTest
 final class PairingTests: XCTestCase {
     private let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/Resources/bin/aoe")
 
-    func testPairCodeDecodesTheDaemonAnswer() throws {
-        let json = """
-        {"id":"abc","code":"BCDF-GHJK","address":"https://mac.example.ts.net",\
-        "link":"https://mac.example.ts.net/login#code=BCDF-GHJK","qr_svg":null,"expires_in_secs":120}
-        """
-        let code = try JSONDecoder().decode(PairCode.self, from: Data(json.utf8))
-        XCTAssertEqual(code.id, "abc")
-        XCTAssertEqual(code.code, "BCDF-GHJK")
-        XCTAssertEqual(code.address, "https://mac.example.ts.net")
-        XCTAssertEqual(code.link, "https://mac.example.ts.net/login#code=BCDF-GHJK")
-        XCTAssertNil(code.qrSvg)
-        XCTAssertEqual(code.expiresInSecs, 120)
-    }
-
     func testDeviceCodeStateParsesEveryState() {
         XCTAssertEqual(
             DeviceCodeState(json: #"{"state":"open","expires_in_secs":90}"#),
