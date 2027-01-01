@@ -1,4 +1,4 @@
-// Session surface switching: the phone header menu on CityHall, and a surfaces read that fails or
+// The phone header menu (CityHall, and Restart), and surface switching: a surfaces read that fails or
 // disagrees with a stale row never falls through to the runtime-conversion dialog.
 
 import type { Page } from "@playwright/test";
@@ -58,6 +58,31 @@ test.describe("CityHall header menu", () => {
     await expect(menu.getByRole("menuitem", { name: "Move to Trash" })).toBeVisible();
     await expect(menu.getByRole("menuitem", { name: /switch to terminal/i })).toHaveCount(0);
     await expect(menu.getByRole("menuitem", { name: /terminal/i })).toHaveCount(0);
+    await expect(menu.getByRole("menuitem", { name: "Restart" })).toHaveCount(0);
+  });
+});
+
+test.describe("phone header menu", () => {
+  test.use(iPhone13);
+
+  test("Restart mid-turn asks first, then restarts the agent", async ({ page }) => {
+    const mock = await mockAcpSession(page, { title: "mid-turn", sessionFields: { status: "Running" } });
+    const restarts: string[] = [];
+    await page.route(`**/api/sessions/${mock.sessionId}/acp/restart`, (r) => {
+      restarts.push(r.request().method());
+      return r.fulfill({ json: {} });
+    });
+    await openStructuredSession(page, mock);
+    await expect(page.getByTestId("session-title-status")).toContainText("Working");
+
+    await page.locator("header").getByRole("button", { name: "More options" }).click();
+    await page.getByRole("menu").getByRole("menuitem", { name: "Restart" }).click();
+
+    const dialog = page.getByTestId("restart-session-dialog");
+    await expect(dialog).toBeVisible();
+    expect(restarts).toEqual([]);
+    await dialog.getByRole("button", { name: "Restart" }).click();
+    await expect.poll(() => restarts).toEqual(["POST"]);
   });
 });
 
