@@ -705,8 +705,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 }
             };
             if let Some(gate) = gate {
-                let _ = gate.prepared.send(());
-                let _ = gate.validate.await;
+                _ = gate.prepared.send(());
+                _ = gate.validate.await;
             }
         }
 
@@ -1572,8 +1572,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         let gate = { OWNED_INSTALL_GATE.lock().unwrap().take() };
         #[cfg(any(test, debug_assertions))]
         if let Some((entered, release)) = gate {
-            let _ = entered.send(client.clone());
-            let _ = release.await;
+            _ = entered.send(client.clone());
+            _ = release.await;
         }
         let finish = super::ConstructionFinish::new(kind, context_reset, mode, false)
             .with_manual_rate_limit_resume(reservation.manual_rate_limit_resume);
@@ -2553,7 +2553,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             // Lease still owns the runner it built, so retire that runner
             // without touching the newer epoch's scope or lifecycle entry.
             super::teardown::retire_registered_clients(&self.lifecycle, lease).await;
-            let _ = super::teardown::tear_down_lease(&*self.process_control, lease, false).await;
+            _ = super::teardown::tear_down_lease(&*self.process_control, lease, false).await;
             return;
         }
         // Scope debt must exist before any cancellable physical teardown.
@@ -2836,8 +2836,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         let gate = { ATTACH_INSTALL_GATE.lock().unwrap().take() };
         #[cfg(any(test, debug_assertions))]
         if let Some((entered, release)) = gate {
-            let _ = entered.send(());
-            let _ = release.await;
+            _ = entered.send(());
+            _ = release.await;
         }
         let mut finish =
             super::ConstructionFinish::new(WorkerKind::Attached, context_reset, None, false);
@@ -3464,7 +3464,7 @@ pub(super) async fn await_resume_to_completion<T>(
         biased;
         result = &mut future => Ok(result),
         _ = cancellation.cancelled() => {
-            let _ = future.await;
+            _ = future.await;
             Err(())
         }
     }
@@ -5372,17 +5372,17 @@ pub(super) mod tests {
         let (completed, completion) = tokio::sync::oneshot::channel();
         *sink.wrap_worker.lock().unwrap() = Some(Box::new(move |publication| {
             super::super::WorkerPublication::new(move || {
-                let _ = entered.send(());
+                _ = entered.send(());
                 released
                     .recv_timeout(Duration::from_secs(5))
                     .expect("installation releases the original SDK item");
                 publication.run();
-                let _ = completed.send(());
+                _ = completed.send(());
             })
         }));
         let (query, querying) = tokio::sync::oneshot::channel();
         *sink.before_orphan_query.lock().unwrap() = Some(Box::new(move || {
-            let _ = query.send(());
+            _ = query.send(());
             release.send(()).expect("the queued SDK item remains owned");
         }));
         let (events, inbound) = mpsc::channel(4);
@@ -5465,7 +5465,9 @@ pub(super) mod tests {
         supervisor.test_remove_worker("queued-original").await;
         supervisor.test_remove_worker("installing-other").await;
         drain.abort();
-        let _ = drain.await;
+        if let Err(error) = drain.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
         drop(events);
         drop(keep_open);
         assert!(
@@ -8950,7 +8952,7 @@ time.sleep(60)
                 let lease = configs[0].launch_lease.as_ref().unwrap();
                 assert_retired_proxy_stops_are_superseded(&sup, lease, [4401]).await;
             }
-            let _ = sup.shutdown(session).await;
+            _ = sup.shutdown(session).await;
             (result, configs, events)
         }
     }
@@ -9221,7 +9223,7 @@ time.sleep(60)
             let result = sup.spawn(request, explicit).await;
             assert_eq!(result.is_ok(), starts, "{result:?}");
             assert_eq!(*launches.lock().unwrap(), expected);
-            let _ = sup.shutdown("s-definition").await;
+            _ = sup.shutdown("s-definition").await;
         }
     }
 
@@ -9301,7 +9303,7 @@ time.sleep(60)
                 4401..4400 + expected.len() as u32,
             )
             .await;
-            let _ = sup.shutdown("s-replaced").await;
+            sup.shutdown("s-replaced").await.unwrap();
         }
     }
 
@@ -9438,7 +9440,7 @@ time.sleep(60)
                 .map(|stored| stored.event.as_ref().clone())
                 .collect();
             assert!(degraded_notices(&events).is_empty());
-            let _ = sup.shutdown("s-setup-change").await;
+            _ = sup.shutdown("s-setup-change").await;
         }
     }
 
@@ -9504,6 +9506,6 @@ time.sleep(60)
             [true],
             "no launch after the setup"
         );
-        let _ = sup.shutdown("s-neutral-setup").await;
+        _ = sup.shutdown("s-neutral-setup").await;
     }
 }

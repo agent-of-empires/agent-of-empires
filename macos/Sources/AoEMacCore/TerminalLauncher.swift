@@ -4,7 +4,9 @@ import Foundation
 /// Opens a command in a Terminal window for steps the app cannot do itself,
 /// such as an agent's own sign-in.
 enum TerminalLauncher {
-    static func run(command: String) {
+    /// Returns nil on success, or a plain message when the temporary script
+    /// cannot be prepared.
+    static func run(command: String) -> String? {
         let script = """
         #!/bin/zsh
         export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -19,8 +21,9 @@ enum TerminalLauncher {
                 ofItemAtPath: url.path
             )
             NSWorkspace.shared.open(url)
+            return nil
         } catch {
-            return
+            return "Could not open Terminal. Run this command yourself: \(command)"
         }
     }
 }

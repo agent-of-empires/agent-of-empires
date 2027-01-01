@@ -182,7 +182,7 @@ async fn test_quit_creation_waits_for_cancellation_admission_before_exit() {
     struct Release(std::path::PathBuf);
     impl Drop for Release {
         fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, "");
+            _ = std::fs::write(&self.0, "");
         }
     }
     let _release_on_failure = Release(release.clone());

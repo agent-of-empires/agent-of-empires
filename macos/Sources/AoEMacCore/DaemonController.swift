@@ -261,23 +261,43 @@ public final class DaemonController: @unchecked Sendable {
     /// Stops the local Daemon. With `expectedPid`, refuses when the running
     /// Daemon is a different process than the one the app started.
     public func stop(expectedPid: Int? = nil) throws {
-        let current = try status()
-        guard current.running else { return }
-        if let expectedPid, current.pid != expectedPid {
-            throw DaemonControllerError.daemonChanged
-        }
-        var arguments = ["serve", "--stop"]
-        if let expectedPid {
-            arguments.append(contentsOf: ["--expected-pid", String(expectedPid)])
-        }
-        let result = try run(arguments, stdin: nil)
-        guard result.exitCode == 0 else {
-            let detail = Self.detail(result)
-            if detail.contains("different Daemon") {
+        try startLock.withLock {
+            let current = try status()
+            guard current.running else { return }
+            if serviceInstalled() {
+                throw DaemonControllerError.stopFailed(
+                    detail: "This Daemon is managed by the aoe login service. Check it with `aoe service status`, or remove it with `aoe service uninstall`."
+                )
+            }
+            if let expectedPid, current.pid != expectedPid {
                 throw DaemonControllerError.daemonChanged
             }
-            throw DaemonControllerError.stopFailed(detail: detail)
+            var arguments = ["serve", "--stop"]
+            if let expectedPid {
+                arguments.append(contentsOf: ["--expected-pid", String(expectedPid)])
+            }
+            let result = try run(arguments, stdin: nil)
+            guard result.exitCode == 0 else {
+                let detail = Self.detail(result)
+                if detail.contains("different Daemon") {
+                    throw DaemonControllerError.daemonChanged
+                }
+                throw DaemonControllerError.stopFailed(detail: detail)
+            }
         }
+    }
+
+    /// Whether a login service owns the Daemon lifecycle for this build. An
+    /// older CLI without `service status` reports no installed service.
+    private func serviceInstalled() -> Bool {
+        guard let result = try? run(["service", "status", "--json"], stdin: nil),
+              let data = result.stdout.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let installed = object["installed"] as? Bool
+        else {
+            return false
+        }
+        return installed
     }
 
     /// Restarts a running Daemon with its recorded launch options, or starts

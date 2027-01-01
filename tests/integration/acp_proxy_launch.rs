@@ -127,8 +127,8 @@ impl Drop for OwnedRunner {
     fn drop(&mut self) {
         if !self.reaped {
             // The unreaped child still reserves the group leader's PID.
-            let _ = killpg(self.pid(), Signal::SIGKILL);
-            let _ = self.child.wait();
+            _ = killpg(self.pid(), Signal::SIGKILL);
+            _ = self.child.wait();
         }
     }
 }
@@ -138,7 +138,7 @@ struct OwnedMember(CapturedProcess);
 impl Drop for OwnedMember {
     fn drop(&mut self) {
         if matches!(self.0.exited(), Ok(false)) {
-            let _ = self.0.signal(libc::SIGKILL);
+            _ = self.0.signal(libc::SIGKILL);
         }
     }
 }

@@ -60,7 +60,8 @@ impl OperationLog {
         match self {
             OperationLog::Inherit => eprintln!("{msg}"),
             OperationLog::File(file) => {
-                let _ = writeln!(&mut &*file, "{msg}");
+                // Losing a progress log does not change the installation result.
+                _ = writeln!(&mut &*file, "{msg}");
             }
         }
     }
@@ -1930,16 +1931,18 @@ fn apply_prepared(
     );
     drop(_grant_lock);
     if let Err(error) = replaced {
-        // Rolled back: the old build and what it published still stand.
-        if cleanup == Cleanup::Persisted {
-            let _ = std::fs::remove_file(cleanup_marker(id)?);
-        }
         // Page files listed while the rejected tree was in place must not outlive it. Without a confirmed
-        // rollback both trees may be on disk, so the registry keeps its view until recovery.
+        // rollback both trees may be on disk, so the registry and cleanup marker stay until recovery.
         if error
             .downcast_ref::<super::execution::RecoveryRequired>()
             .is_none()
         {
+            // The old build and what it published still stand after rollback.
+            if cleanup == Cleanup::Persisted {
+                if let Err(cleanup_error) = finish_suggestions_cleanup(id) {
+                    tracing::warn!(target: "plugin.install", plugin = %id, %cleanup_error, "rollback left suggestions cleanup pending");
+                }
+            }
             // Defaults would turn off other plugins, so an unreadable config keeps the live registry.
             if let Err(config_error) = super::reload_registry_if_config_reads() {
                 tracing::warn!(target: "plugin.install", plugin = %id, "registry kept after the rollback: {config_error:#}");
@@ -3868,10 +3871,11 @@ mod tests {
             UnixStream::connect(std::env::var_os("AOE_STAGING_CRASH_CONTROL").unwrap()).unwrap();
         control.write_all(b"R").unwrap();
         let mut release = [0];
-        let _ = control.read(&mut release);
+        // Either input or EOF releases the fixture if the parent did not crash it.
+        _ = control.read(&mut release).unwrap();
         if let Some(writer) = &mut writer {
-            let _ = writer.kill();
-            let _ = writer.wait();
+            _ = writer.kill();
+            _ = writer.wait().expect("reap test child");
         }
         if let Some(volume) = &mut volume {
             volume.close().unwrap();
@@ -4034,8 +4038,8 @@ mod tests {
                     break status;
                 }
                 if Instant::now() >= deadline {
-                    let _ = foreign.kill();
-                    let _ = foreign.wait();
+                    _ = foreign.kill();
+                    _ = foreign.wait();
                     panic!("foreign PID namespace recovery did not finish");
                 }
                 std::thread::yield_now();
@@ -4296,7 +4300,7 @@ mod tests {
         struct Mounted(PathBuf);
         impl Drop for Mounted {
             fn drop(&mut self) {
-                let _ = std::process::Command::new("umount").arg(&self.0).status();
+                _ = std::process::Command::new("umount").arg(&self.0).status();
             }
         }
 
@@ -4332,7 +4336,7 @@ mod tests {
         fn drop(&mut self) {
             use std::os::unix::fs::PermissionsExt;
             for path in &self.0 {
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+                _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
             }
         }
     }
@@ -6080,7 +6084,7 @@ else:
         struct Cleanup(Option<crate::process::CapturedProcessTree>);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = self.0.take().unwrap().settle(std::time::Duration::ZERO);
+                _ = self.0.take().unwrap().settle(std::time::Duration::ZERO);
             }
         }
         let _cleanup = Cleanup(Some(

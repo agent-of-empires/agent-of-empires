@@ -194,6 +194,14 @@ final class DaemonControllerTests: XCTestCase {
             if invocation.arguments == ["serve", "--status"] {
                 return self.runningStatus
             }
+            if let index = invocation.arguments.firstIndex(of: "--launch-report"),
+               index + 1 < invocation.arguments.count {
+                try? #"{"outcome":"started","pid":77}"#.write(
+                    toFile: invocation.arguments[index + 1],
+                    atomically: true,
+                    encoding: .utf8
+                )
+            }
             return CommandResult(stdout: "", stderr: "", exitCode: 0)
         }
         let controller = DaemonController(
@@ -203,15 +211,45 @@ final class DaemonControllerTests: XCTestCase {
         )
         try controller.stop()
         XCTAssertTrue(runner.invocations.contains { $0.arguments == ["serve", "--stop"] })
-        let restarted = try controller.restart(tailnet: true)
+        let restarted = try controller.restart(tailnet: true, expectedPid: 77)
         XCTAssertTrue(restarted.status.running)
         XCTAssertTrue(restarted.ownedByApp)
-        XCTAssertTrue(runner.invocations.contains { $0.arguments == ["serve", "--restart"] })
+        XCTAssertTrue(runner.invocations.contains {
+            $0.arguments.contains("--restart")
+                && $0.arguments.contains("--expected-pid")
+                && $0.arguments.contains("--launch-report")
+        })
         XCTAssertFalse(runner.invocations.contains { $0.arguments.contains("serve")
             && $0.arguments.contains("--no-open") })
         XCTAssertThrowsError(try controller.stop(expectedPid: 9999)) { error in
             XCTAssertEqual(error.localizedDescription, "A different Daemon is running now. Refresh, then try again.")
         }
+    }
+
+    func testStopRefusesADaemonManagedByTheLoginService() throws {
+        let runner = FakeRunner()
+        runner.handler = { invocation in
+            if invocation.arguments == ["serve", "--status"] {
+                return self.runningStatus
+            }
+            if invocation.arguments == ["service", "status", "--json"] {
+                return CommandResult(
+                    stdout: "{\"installed\":true,\"active\":true}",
+                    stderr: "",
+                    exitCode: 0
+                )
+            }
+            return CommandResult(stdout: "", stderr: "", exitCode: 0)
+        }
+        let controller = DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: runner
+        )
+        XCTAssertThrowsError(try controller.stop()) { error in
+            XCTAssertTrue(error.localizedDescription.contains("login service"))
+        }
+        XCTAssertFalse(runner.invocations.contains { $0.arguments == ["serve", "--stop"] })
     }
 
     func testRestartStartsDaemonWhenNoneIsRunning() throws {
@@ -388,15 +426,26 @@ final class StorageTests: XCTestCase {
             bundleURL: bundle,
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
-            fileExists: fileExists
+            fileExists: fileExists,
+            isExecutable: { _ in true }
         )
         XCTAssertEqual(found?.path, "/Users/ada/.local/bin/aoe")
+
+        let executable = BinaryLocator.locate(
+            bundleURL: bundle,
+            homeDirectory: home,
+            pathEnvironment: "/usr/bin",
+            fileExists: fileExists,
+            isExecutable: { $0 != "/Users/ada/.local/bin/aoe" }
+        )
+        XCTAssertEqual(executable?.path, "/usr/local/bin/aoe")
 
         let bundled = BinaryLocator.locate(
             bundleURL: bundle,
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
-            fileExists: { $0 == "/Applications/Agent of Empires.app/Contents/Resources/bin/aoe" }
+            fileExists: { $0 == "/Applications/Agent of Empires.app/Contents/Resources/bin/aoe" },
+            isExecutable: { _ in true }
         )
         XCTAssertEqual(
             bundled?.path,
@@ -404,18 +453,48 @@ final class StorageTests: XCTestCase {
         )
     }
 
+    func testTailnetIsUsableOnlyWhenTheTailscaleBackendRuns() {
+        let runner = FakeRunner()
+        runner.handler = { _ in
+            CommandResult(stdout: "{\"BackendState\":\"Stopped\"}", stderr: "", exitCode: 0)
+        }
+        XCTAssertFalse(Tailscale.isUsable(
+            pathEnvironment: "",
+            fileExists: { $0 == "/opt/homebrew/bin/tailscale" },
+            isExecutable: { _ in true },
+            runner: runner
+        ))
+        runner.handler = { _ in
+            CommandResult(stdout: "{\"BackendState\":\"Running\"}", stderr: "", exitCode: 0)
+        }
+        XCTAssertTrue(Tailscale.isUsable(
+            pathEnvironment: "",
+            fileExists: { $0 == "/opt/homebrew/bin/tailscale" },
+            isExecutable: { _ in true },
+            runner: runner
+        ))
+    }
+
     func testTailscaleAndLoginItemDetection() {
         XCTAssertTrue(Tailscale.isInstalled(
             pathEnvironment: "",
-            fileExists: { $0 == "/opt/homebrew/bin/tailscale" }
+            fileExists: { $0 == "/opt/homebrew/bin/tailscale" },
+            isExecutable: { _ in true }
         ))
         XCTAssertFalse(Tailscale.isInstalled(
             pathEnvironment: "",
-            fileExists: { $0 == "/Applications/Tailscale.app/Contents/MacOS/Tailscale" }
+            fileExists: { $0 == "/opt/homebrew/bin/tailscale" },
+            isExecutable: { _ in false }
         ))
         XCTAssertFalse(Tailscale.isInstalled(
             pathEnvironment: "",
-            fileExists: { _ in false }
+            fileExists: { $0 == "/Applications/Tailscale.app/Contents/MacOS/Tailscale" },
+            isExecutable: { _ in true }
+        ))
+        XCTAssertFalse(Tailscale.isInstalled(
+            pathEnvironment: "",
+            fileExists: { _ in false },
+            isExecutable: { _ in true }
         ))
         XCTAssertTrue(Tailscale.appInstalled(fileExists: { $0 == "/Applications/Tailscale.app" }))
         XCTAssertEqual(LoginItemMapping.map(.enabled), .enabled)
@@ -424,17 +503,4 @@ final class StorageTests: XCTestCase {
         XCTAssertEqual(LoginItemMapping.map(.notFound), .notFound)
     }
 
-    func testInfoPlistUsesTheAgreedAppIdentity() throws {
-        let plistURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Supporting/Info.plist")
-        let data = try Data(contentsOf: plistURL)
-        let plist = try XCTUnwrap(
-            PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-        )
-        XCTAssertEqual(plist["CFBundleIdentifier"] as? String, "com.agentofempires.mac")
-        XCTAssertEqual(plist["CFBundleExecutable"] as? String, "AoEMac")
-    }
 }

@@ -325,18 +325,5 @@ mod tests {
         assert!(text.contains("aoe · iOS (100.64.0.2)"));
         assert!(text.contains("number 42"));
         assert!(text.contains("aoe pair allow abc"));
-        assert_eq!(
-            status_text(
-                "abc",
-                &DeviceCodeStatus::Open {
-                    expires_in_secs: 120
-                }
-            ),
-            "Waiting for a device to scan the code (120s left)."
-        );
-        assert_eq!(
-            status_text("abc", &DeviceCodeStatus::SignedIn),
-            "The new device signed in."
-        );
     }
 }

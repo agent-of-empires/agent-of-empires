@@ -270,11 +270,10 @@ pub const BIDI_CONTROL_CHARS: &[char] = &[
 ];
 
 pub fn safe_load_label(value: &str) -> String {
-    use std::fmt::Write as _;
     let mut safe = String::with_capacity(value.len());
     for character in value.chars() {
         if character.is_control() {
-            let _ = write!(safe, "{}", character.escape_default());
+            safe.extend(character.escape_default());
         } else {
             safe.push(character);
         }
@@ -1226,8 +1225,8 @@ fn own_tui_file(name: &str) -> Option<std::path::PathBuf> {
 /// TUI event loop.
 pub fn write_tui_heartbeat() {
     if let Some(dir) = tui_dir(TUI_PRESENCE_DIR) {
-        let _ = fs::create_dir_all(&dir);
-        let _ = fs::write(dir.join(std::process::id().to_string()), b"");
+        _ = fs::create_dir_all(&dir);
+        _ = fs::write(dir.join(std::process::id().to_string()), b"");
     }
 }
 
@@ -1236,18 +1235,18 @@ pub fn write_tui_heartbeat() {
 /// cannot permanently silence a phone's notifications.
 pub fn write_tui_activity() {
     if let Some(dir) = tui_dir(TUI_ACTIVITY_DIR) {
-        let _ = fs::create_dir_all(&dir);
-        let _ = fs::write(dir.join(std::process::id().to_string()), b"");
+        _ = fs::create_dir_all(&dir);
+        _ = fs::write(dir.join(std::process::id().to_string()), b"");
     }
 }
 
 /// Remove this process's presence file on TUI exit.
 pub fn clear_tui_heartbeat() {
     if let Some(file) = own_tui_file(TUI_PRESENCE_DIR) {
-        let _ = fs::remove_file(file);
+        _ = fs::remove_file(file);
     }
     if let Some(file) = own_tui_file(TUI_ACTIVITY_DIR) {
-        let _ = fs::remove_file(file);
+        _ = fs::remove_file(file);
     }
 }
 
@@ -1278,7 +1277,7 @@ fn count_fresh_tui_files(dir_name: &str, threshold: Duration) -> usize {
         if fresh {
             live += 1;
         } else {
-            let _ = fs::remove_file(&path);
+            _ = fs::remove_file(&path);
         }
     }
     live
