@@ -351,7 +351,7 @@ async fn group_move_does_not_repeat_a_refusal_or_an_unconfirmed_write() {
                 "epoch-1",
             )
             .await;
-        let _ = done.send(());
+        _ = done.send(());
         tokio::time::timeout(Duration::from_secs(10), server)
             .await
             .expect("fixture finishes the last request")
