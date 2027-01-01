@@ -164,7 +164,11 @@ pub fn uninstall_all_hooks() {
         }
     }
 
-    let Some(base) = dir_guard::uninstall_hook_base() else {
+    remove_hook_status_base(dir_guard::uninstall_hook_base());
+}
+
+fn remove_hook_status_base(base: Option<PathBuf>) {
+    let Some(base) = base else {
         return;
     };
     if base.exists() {
@@ -178,6 +182,46 @@ pub fn uninstall_all_hooks() {
 mod tests {
     use super::*;
     use crate::session::test_support::EnvGuard;
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(hook_base)]
+    fn uninstall_status_cleanup_is_confined_to_the_hook_fixture() {
+        let home = tempfile::tempdir().unwrap();
+        let unrelated = tempfile::tempdir().unwrap();
+        let config = home.path().join("config");
+        let hooks = config
+            .join(crate::session::APP_DIR_NAME_XDG)
+            .join("test-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(hooks.join("status"), "idle").unwrap();
+        let witness = unrelated.path().join("keep");
+        std::fs::write(&witness, "unrelated fixture").unwrap();
+        let _env = EnvGuard::set(&[("HOME", home.path()), ("XDG_CONFIG_HOME", config.as_path())]);
+
+        for (base, expected) in [
+            (unrelated.path(), None),
+            (hooks.as_path(), Some(hooks.as_path())),
+        ] {
+            let _base = test_support::BaseGuard::with_base(base.to_owned());
+            let selected = dir_guard::uninstall_hook_base();
+            // Fail before invoking removal if the resolver ever returns a non-fixture path.
+            assert_eq!(selected.as_deref(), expected);
+            remove_hook_status_base(selected);
+            if expected.is_none() {
+                assert_eq!(
+                    std::fs::read_to_string(hooks.join("status")).unwrap(),
+                    "idle"
+                );
+            } else {
+                assert!(!hooks.exists());
+            }
+            assert_eq!(
+                std::fs::read_to_string(&witness).unwrap(),
+                "unrelated fixture"
+            );
+        }
+    }
 
     #[test]
     #[serial_test::serial(shell_env)]

@@ -1,6 +1,9 @@
 //! Shell commands AoE installs as agent hooks, and recognition of them.
 
+use std::borrow::Cow;
+
 use crate::agents::{HookIdentityField, HookStatus};
+use crate::session::environment::shell_escape_script_word;
 
 use super::{dir_guard, HookInstallTarget};
 
@@ -199,6 +202,17 @@ fn hook_command_with_write(write: &str, base: &str, target: HookInstallTarget) -
             "[ \"$3\" = \"$ME\" ] || exit 0; ",
         ),
         HookInstallTarget::Sandbox => ("", ""),
+    };
+    let base = if !base.is_empty()
+        && base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    {
+        Cow::Borrowed(base)
+    } else {
+        // Quote the assignment value for the inner shell, then escape its quotes
+        // for the outer single-quoted sh -c body.
+        Cow::Owned(shell_escape_script_word(base).replace('\'', "'\\''"))
     };
     format!(
         "sh -c 'unset IFS; set -f; umask 077; \
@@ -536,6 +550,36 @@ mod tests {
             assert!(cmd.contains(&format!("B=/tmp/aoe-hooks-{euid};")), "{cmd}");
             assert!(cmd.contains("ME=$(id -u 2>/dev/null)"), "{cmd}");
         }
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn host_status_command_writes_under_base_with_space() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let base = tmp.path().join("hook status");
+        let _guard = crate::hooks::test_support::BaseGuard::with_base(base.clone());
+        let script = hook_command("running", HookInstallTarget::Host);
+        assert!(is_aoe_hook_command(&script));
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &script])
+            .current_dir(tmp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("AOE_INSTANCE_ID", "instance")
+            .stdin(Stdio::null());
+        let output = crate::process::run_with_timeout_process_group(
+            &mut command,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap()
+        .expect("host status hook timed out");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(base.join("instance/status")).unwrap(),
+            "running"
+        );
     }
 
     #[test]

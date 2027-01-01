@@ -677,32 +677,52 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[test]
-    #[serial(hook_base)]
     fn hook_base_override_treats_empty_as_unset() {
-        use crate::session::test_support::EnvGuard;
+        const EXPECTED_BASE: &str = "AOE_HOOK_BASE_TEST_EXPECTED";
+        const CHECKED: &str = "checked hook base resolution";
+        if let Some(expected) = std::env::var_os(EXPECTED_BASE) {
+            let expected = PathBuf::from(expected);
+            assert_eq!(hook_base_path(), expected);
+            assert_eq!(
+                crate::hooks::status_file::hook_status_dir("instance").unwrap(),
+                expected.join("instance")
+            );
+            eprintln!("{CHECKED}");
+            return;
+        }
 
         let tmp = tempfile::tempdir().unwrap();
         let custom = tmp.path().join("hooks");
         let default = PathBuf::from(format!("/tmp/aoe-hooks-{}", geteuid().as_raw()));
-        for value in [
-            None,
-            Some(std::ffi::OsStr::new("")),
-            Some(custom.as_os_str()),
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::hook_base_override_treats_empty_as_unset");
+        let exe = std::env::current_exe().unwrap();
+        for (value, expected) in [
+            (None, &default),
+            (Some(std::ffi::OsStr::new("")), &default),
+            (Some(custom.as_os_str()), &custom),
         ] {
-            let _env = match value {
-                None => EnvGuard::unset(&["AOE_HOOK_BASE"]),
-                Some(value) => EnvGuard::set(&[("AOE_HOOK_BASE", value)]),
+            let mut command = std::process::Command::new(&exe);
+            command
+                .args(["--exact", &test, "--nocapture", "--test-threads=1"])
+                .current_dir(tmp.path())
+                .env_clear()
+                .env(EXPECTED_BASE, expected)
+                .stdin(std::process::Stdio::null());
+            match value {
+                None => command.env_remove("AOE_HOOK_BASE"),
+                Some(value) => command.env("AOE_HOOK_BASE", value),
             };
-            let expected = if value.is_some_and(|p| !p.is_empty()) {
-                &custom
-            } else {
-                &default
-            };
-            assert_eq!(hook_base_path(), *expected, "value={value:?}");
-            assert_eq!(
-                crate::hooks::status_file::hook_status_dir("instance").unwrap(),
-                expected.join("instance"),
-                "value={value:?}"
+            let output = crate::process::run_with_timeout_process_group(
+                &mut command,
+                std::time::Duration::from_secs(10),
+            )
+            .unwrap()
+            .expect("hook base override child timed out");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stderr).contains(CHECKED),
+                "value={value:?}: {output:?}"
             );
         }
     }

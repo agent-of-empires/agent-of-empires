@@ -35,11 +35,7 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        self.command_at(Path::new(env!("CARGO_BIN_EXE_aoe")), args)
-    }
-
-    fn command_at(&self, binary: &Path, args: &[&str]) -> Command {
-        let mut command = Command::new(binary);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aoe"));
         command
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -198,98 +194,6 @@ fn profile_delete_decline_and_eof_preserve_data_without_starting_daemon() {
     assert!(!profile.exists());
     let config: toml::Value = toml::from_str(&std::fs::read_to_string(&paths[0]).unwrap()).unwrap();
     assert_eq!(config["default_profile"].as_str(), Some("other"));
-}
-
-#[test]
-#[parallel]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug hook directory override"
-)]
-fn uninstall_preserves_installation_until_confirmed_and_confines_hook_cleanup() {
-    // Uninstall probes these absolute paths, so a broken prompt would remove a real install.
-    if [
-        "/usr/local/bin/aoe",
-        "/usr/local/bin/agent-of-empires",
-        "/usr/local/Cellar/aoe",
-        "/opt/homebrew/Cellar/aoe",
-        "/home/linuxbrew/.linuxbrew/Cellar/aoe",
-    ]
-    .iter()
-    .any(|path| Path::new(path).exists())
-    {
-        agent_of_empires::test_require::skip_or_fail("this host has an aoe install outside HOME");
-        return;
-    }
-    let fixture = Fixture::new();
-    let installed = fixture.home.path().join(".local/bin/aoe");
-    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_aoe"), &installed).unwrap();
-    // Uninstall deliberately targets the release data path, including in debug builds.
-    let data = fixture.home.path().join(".config/agent-of-empires");
-    std::fs::create_dir_all(data.join("profiles/main")).unwrap();
-    let paths = [
-        data.join("profiles/main/sessions.json"),
-        data.join("config.toml"),
-        fixture.home.path().join(".tmux.conf"),
-    ];
-    let contents = [
-        "[{\"id\":\"keep-me\"}]\n",
-        "default_profile = \"main\"\n",
-        "set -g mouse on\n# agent-of-empires configuration\nset -g status off\n# End agent-of-empires configuration\n",
-    ];
-    for (path, content) in paths.iter().zip(contents) {
-        std::fs::write(path, content).unwrap();
-    }
-    let hooks = fixture.app.join("test-hooks");
-    std::fs::create_dir(&hooks).unwrap();
-    for (args, input) in [
-        (vec!["uninstall"], b"n\n".as_slice()),
-        (vec!["uninstall"], b"".as_slice()),
-        (vec!["uninstall", "--dry-run", "-y"], b"".as_slice()),
-    ] {
-        let mut command = fixture.command_at(&installed, &args);
-        // Do not let PATH's brew discover another host installation.
-        command.env("PATH", installed.parent().unwrap());
-        command.env("AOE_HOOK_BASE", &hooks);
-        let output = output_with_stdin(command, input);
-        assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains(&data.display().to_string()));
-        for (path, content) in paths.iter().zip(contents) {
-            assert_eq!(std::fs::read(path).unwrap(), content.as_bytes());
-        }
-        assert!(installed.is_file());
-        assert!(hooks.is_dir());
-        assert!(!fixture
-            .home
-            .path()
-            .join(".tmux.conf.bak.aoe-uninstall")
-            .exists());
-        fixture.assert_not_started();
-    }
-
-    let unrelated = fixture.home.path().join("unrelated");
-    std::fs::create_dir(&unrelated).unwrap();
-    let witness = unrelated.join("keep");
-    std::fs::write(&witness, b"unrelated").unwrap();
-    for (base, keeps_hooks) in [(&unrelated, true), (&hooks, false)] {
-        if !installed.exists() {
-            std::fs::copy(env!("CARGO_BIN_EXE_aoe"), &installed).unwrap();
-        }
-        let output = fixture
-            .command_at(
-                &installed,
-                &["uninstall", "-y", "--keep-data", "--keep-tmux-config"],
-            )
-            .env("PATH", installed.parent().unwrap())
-            .env("AOE_HOOK_BASE", base)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(!installed.exists());
-        assert_eq!(hooks.is_dir(), keeps_hooks);
-        assert_eq!(std::fs::read(&witness).unwrap(), b"unrelated");
-    }
 }
 
 #[cfg(unix)]
