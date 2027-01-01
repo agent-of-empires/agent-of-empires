@@ -424,7 +424,8 @@ impl EventStore {
                                   WHERE session_id = ?1 AND discriminant = 'AgentMessageChunk')
                        AND NOT EXISTS (
                            SELECT 1 FROM acp_events
-                           WHERE session_id = ?1 AND discriminant = 'UserPromptSent'
+                           WHERE session_id = ?1
+                             AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
                              AND seq > reply.seq)
                        AND NOT EXISTS (
                            SELECT 1 FROM acp_events
@@ -2495,6 +2496,13 @@ mod tests {
             text: "text".into(),
             message_id: None,
         };
+        let diff_comments = Event::UserDiffCommentsPrompt {
+            intro: String::new(),
+            outro: String::new(),
+            is_multi_repo: false,
+            comments: Vec::new(),
+            assembled_markdown: String::new(),
+        };
         for (seq, (event, latest)) in (1..).zip([
             (user_prompt("p1"), None),
             (reply(Some("m1")), Some("m1")),
@@ -2508,6 +2516,7 @@ mod tests {
             (turn(), Some("m3")),
             (thought, None),
             (reply(Some("m4")), Some("m4")),
+            (diff_comments, None),
             (reply(None), None),
         ]) {
             record_from(&store, "s-1", seq, [event]);
