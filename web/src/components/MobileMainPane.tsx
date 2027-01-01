@@ -18,9 +18,10 @@ import { isPluginPaneId, type PluginPane } from "../lib/pluginPanes";
 import type { RepoBase, RichDiffFile, SessionResponse } from "../lib/types";
 import { structuredCandidates } from "../lib/sessionSurface";
 import type { useDiffComments } from "../hooks/useDiffComments";
+import type { SessionStopAttempt } from "../hooks/useSessions";
 import type { WebSettings } from "../hooks/useWebSettings";
 import type { FileRef } from "../lib/fileRef";
-import type { ServerAbout, SessionMutation } from "../lib/api";
+import type { RuntimeCursor, ServerAbout, SessionMutation } from "../lib/api";
 import type { Surface } from "../lib/sessionSurface";
 import { autoResumeSettingsHref } from "../lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "../lib/agentModelDefault";
@@ -74,6 +75,11 @@ interface Props {
   activeSessionId: string | null;
   missingCreating?: boolean;
   sessions: SessionResponse[];
+  /** Durable Stop observations from useSessions, not the optimistic sidebar status. */
+  stoppedById?: Readonly<Record<string, boolean | undefined>>;
+  observedById?: Readonly<Record<string, RuntimeCursor | undefined>>;
+  runtimeEpoch?: string | null;
+  stopAttemptsById?: Readonly<Record<string, SessionStopAttempt | undefined>>;
   webSettings: Pick<
     WebSettings,
     "persistentTerminals" | "maxPersistentTerminals" | "persistentStructuredViews" | "maxPersistentStructuredViews"
@@ -139,6 +145,10 @@ export function MobileMainPane({
   activeSessionId,
   missingCreating,
   sessions,
+  stoppedById,
+  observedById,
+  runtimeEpoch,
+  stopAttemptsById,
   webSettings,
   selectedFilePath,
   selectedFileExternal,
@@ -223,7 +233,11 @@ export function MobileMainPane({
                   tool={session.tool}
                   acpAgent={session.acp_agent ?? null}
                   startedBefore={hasStartedBefore(session)}
-                  sessionStopped={session.status === "Stopped"}
+                  sessionStopped={stoppedById?.[session.id]}
+                  sessionGeneration={session.lifecycle_generation}
+                  sessionCursor={observedById?.[session.id]}
+                  sessionRuntimeEpoch={runtimeEpoch}
+                  sessionStopAttempt={stopAttemptsById?.[session.id]}
                   acpProvider={session.acp_provider ?? null}
                   agentProfile={session.agent_profile}
                   onStartSession={onStartSession && (() => onStartSession(session.id))}

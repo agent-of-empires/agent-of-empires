@@ -4106,12 +4106,29 @@ export async function restoreSession(id: string): Promise<SessionMutation | null
  *  stops (but does not remove) the Docker container for plain sessions, or
  *  shuts down the worker for structured-view sessions. The session record is
  *  preserved with status `Stopped` and can be resumed later. NOT a delete. */
-export async function stopSession(id: string): Promise<SessionResponse | null> {
+export async function stopSessionWithReceipt(
+  id: string,
+): Promise<{ session: SessionResponse; mutation: SessionMutation | null } | { refused: true } | null> {
   try {
-    return await sessionUpdate(id, "stop", jsonInit("POST"));
+    const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/stop`, jsonInit("POST"));
+    if (!response.ok) {
+      // Only the structured Stop path can use this code as a pre-admission refusal.
+      return response.status === 409 && response.headers.get("AoE-Error-Code") === "lifecycle_locked"
+        ? { refused: true }
+        : null;
+    }
+    const session = (await response.json()) as SessionResponse;
+    if (session?.id !== id) return null;
+    const cursor = runtimeCursor(response);
+    return { session, mutation: cursor && cursor.revision > 0n ? { session, cursor } : null };
   } catch {
     return null;
   }
+}
+
+export async function stopSession(id: string): Promise<SessionResponse | null> {
+  const result = await stopSessionWithReceipt(id);
+  return result && "session" in result ? result.session : null;
 }
 
 /** A 409 code for a start refused because the session is archived or trashed. */

@@ -25,7 +25,8 @@ export function SessionBanners({
   tool,
   state,
   acpWorkerState,
-  sessionStopped = false,
+  sessionStopped,
+  sessionRuntimeEpoch,
   trashedAt,
   archivedAt,
   snoozedUntil,
@@ -53,8 +54,9 @@ export function SessionBanners({
   onRestarted?: (epoch: number, retriedError?: string) => void;
   onRestartFailed?: (epoch: number, message: string, code?: string) => void;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
-  /** The row's durable Stop, rather than an old Worker's restart stop event. */
+  /** A cursor-fenced server row's durable Stop; undefined is not a non-stopped observation. */
   sessionStopped?: boolean;
+  sessionRuntimeEpoch?: string | null;
   trashedAt: string | null;
   archivedAt: string | null;
   snoozedUntil: string | null;
@@ -110,14 +112,22 @@ export function SessionBanners({
   const [episode, setEpisode] = useState<{
     sessionId: string;
     epoch: number;
+    runtimeEpoch?: string | null;
     agent: string | null;
     nonStoppedSeen: boolean;
   } | null>(null);
-  const previous = episode?.sessionId === sessionId && episode.epoch === state.restartEpoch ? episode : null;
+  const previous =
+    episode?.sessionId === sessionId &&
+    episode.epoch === state.restartEpoch &&
+    episode.runtimeEpoch === sessionRuntimeEpoch
+      ? episode
+      : null;
   // A stale Stopped row from before a launch is not a new Stop. Once the list
   // has shown a non-stopped row, a durable Stop ends this episode.
-  const nonStoppedSeen = !!previous?.nonStoppedSeen || !sessionStopped;
-  const durableStopped = sessionStopped && !!previous?.nonStoppedSeen;
+  const nonStoppedSeen = !!previous?.nonStoppedSeen || sessionStopped === false;
+  // Startup Retry retirement is owned by useRetryStop, not this presentation's clock.
+  const durableStopped =
+    sessionStopped === true && !!previous?.nonStoppedSeen && (!state.restartInFlight || state.retriedError === null);
   const ended =
     nativeReady ||
     startupError !== null ||
@@ -149,7 +159,11 @@ export function SessionBanners({
     keepEpisode !== !!previous ||
     (keepEpisode && (clockAgent !== previous?.agent || nonStoppedSeen !== previous?.nonStoppedSeen))
   ) {
-    setEpisode(keepEpisode ? { sessionId, epoch: state.restartEpoch, agent: clockAgent, nonStoppedSeen } : null);
+    setEpisode(
+      keepEpisode
+        ? { sessionId, epoch: state.restartEpoch, runtimeEpoch: sessionRuntimeEpoch, agent: clockAgent, nonStoppedSeen }
+        : null,
+    );
   }
   return (
     <>
