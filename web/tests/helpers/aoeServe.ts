@@ -19,7 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { expect } from "@playwright/test";
 import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
@@ -54,6 +54,8 @@ export interface SpawnOptions {
   tokenGraceSecs?: number;
   /** Install `fakeAcpAgent.mjs` as every agent shim instead of an idle stub. */
   acp?: boolean;
+  /** Opt into core's managed Claude adapter and derived CLI route for native-store handoffs. */
+  acpAdapterMode?: "prebuilt" | "managed-claude";
   /** FAKE_ACP_SCRIPT path, or a script object written into the isolated HOME. */
   fakeAcpScript?: string | object;
   /** Extra env exported in the fake-ACP shim; a function receives the isolated HOME. */
@@ -487,11 +489,12 @@ function writeFakeAcpShim(
   fakeAcpScript: string | undefined,
   fakeAcpDebugLog: string,
   extraEnv: Record<string, string> | undefined,
+  managedClaude: boolean,
 ): void {
   // Shim every command the supervisor can resolve (claude maps to claude-agent-acp), or it finds a
   // real adapter. Env is re-exported because the daemon to runner chain drops some variables.
   const fakeAgentJs = resolve(__dirname, "fakeAcpAgent.mjs");
-  const scriptLines: string[] = [];
+  const scriptLines: string[] = ["unset FAKE_ACP_CLAUDE_STORE"];
   if (fakeAcpScript) {
     scriptLines.push(`export FAKE_ACP_SCRIPT=${JSON.stringify(fakeAcpScript)}`);
   } else {
@@ -509,13 +512,32 @@ function writeFakeAcpShim(
         ? [...scriptLines, "export FAKE_ACP_IMPERSONATE=opencode"]
         : name === "codex-acp" || name === "codex"
           ? [...scriptLines, "export FAKE_ACP_IMPERSONATE=codex"]
-          : scriptLines;
+          : name === "claude" && managedClaude
+            ? [...scriptLines, "export FAKE_ACP_CLAUDE_STORE=1"]
+            : scriptLines;
     // Keep orphaned agents attributable after their tmux pane disappears.
     const path = join(binDir, name);
     const script = `#!/bin/bash\n${perName.join("\n")}\nexec -a ${JSON.stringify(path)} ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeAgentJs)} "$@"\n`;
     writeFileSync(path, script);
     chmodSync(path, 0o755);
   }
+}
+
+/** Mirror adapters.rs's Claude install recipe without downloading or running a real adapter. */
+function installFakeManagedClaudeAdapter(appDir: string): void {
+  const lock = readFileSync(resolve(__dirname, "../../../acp-worker/adapters/claude-agent-acp/package-lock.json"));
+  const digest = createHash("sha256").update(lock).update("omit=optional\0").digest("hex");
+  const versionDir = join(appDir, "acp-worker", "adapter-versions", "claude-agent-acp", digest.slice(0, 16));
+  const binDir = join(versionDir, "node_modules", ".bin");
+  mkdirSync(binDir, { recursive: true });
+  // Require AoE's automatic CLI injection, then use the same fake CLI and store as Terminal view.
+  writeFileSync(
+    join(binDir, "claude-agent-acp"),
+    '#!/bin/bash\n: "${CLAUDE_CODE_EXECUTABLE:?AoE must derive the managed Claude CLI}"\nexec "$CLAUDE_CODE_EXECUTABLE" "$@"\n',
+    { mode: 0o755 },
+  );
+  writeFileSync(join(versionDir, ".aoe-lock-digest"), `${digest}\n`);
+  writeFileSync(join(versionDir, ".aoe-lease"), "");
 }
 
 export async function loginWithPassphrase(
@@ -568,6 +590,7 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
   // Scopes stay off so specs never reach the host's systemd user manager.
   writeFileSync(join(appDir, "config.toml"), `[app_state]\nhas_acknowledged_agent_hooks = true\n\n${SYSTEMD_OFF}`);
   const fakeAcpDebugLog = join(home, "fake-acp.log");
+  const managedClaude = opts.acpAdapterMode === "managed-claude";
   if (opts.acp) {
     let script = opts.fakeAcpScript;
     if (script !== undefined && typeof script !== "string") {
@@ -580,10 +603,12 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
       script,
       fakeAcpDebugLog,
       typeof opts.extraEnv === "function" ? opts.extraEnv(home) : opts.extraEnv,
+      managedClaude,
     );
   } else {
     writeFakeAgentShims(shimBin);
   }
+  if (managedClaude) installFakeManagedClaudeAdapter(appDir);
 
   // Panes run the agent from a login shell, and Debian's /etc/profile resets PATH. Agents without native
   // routing (fake-agent, codex) would then lose shimBin, so restore it from the HOME profiles.
@@ -598,8 +623,8 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
     // read their config and data from. See `isolatedEnv.ts`.
     ...isolateEnv(process.env, { home, xdgConfig: xdg, xdgData, tmp, tmuxTmp }),
     PATH: `${shimBin}:${process.env.PATH ?? ""}`,
-    // aoe runs its pinned adapters only from its own install or this prebuilt dir.
-    AOE_ACP_ADAPTERS_DIR: shimBin,
+    // Most specs use prebuilt shims; native-store handoffs require AoE to derive the CLI itself.
+    ...(managedClaude ? { CLAUDE_CODE_EXECUTABLE: undefined } : { AOE_ACP_ADAPTERS_DIR: shimBin }),
     // Debug-only: a contended runner under coverage can take over 10s to bind its socket.
     AOE_ACP_RUNNER_SOCKET_TIMEOUT_MS: "60000",
     // Teardown revokes the registry lease and waits for this runner-owned watchdog.

@@ -912,6 +912,38 @@ async fn with_managed_configured<F>(
                     actual.default_model_config.entry(id).or_insert(value);
                 }
                 actual.mcp_servers = template.mcp_servers;
+                actual.logged_subagents.extend(template.logged_subagents);
+                if !template.fork_children.is_empty() {
+                    use crate::acp::establishment::EstablishmentTarget;
+                    // Opaque test peers cannot prove source-store provenance. Supply
+                    // only source snapshots, and let the original Fork account for
+                    // them through the actual journal and seal.
+                    let admission = lease.admission().expect("fixture has a durable launch");
+                    let parent = actual
+                        .fork_from
+                        .as_deref()
+                        .expect("fixture has a pending fork");
+                    assert!(admission.establishment.as_ref().is_some_and(|attempt| {
+                        matches!(&attempt.target, EstablishmentTarget::Fork { session_id }
+                            if session_id == parent)
+                    }));
+                    let parent = parent.to_owned();
+                    let id = session_id.0.clone();
+                    let children = template.fork_children;
+                    actual.fork_children = tokio::task::spawn_blocking(move || {
+                        crate::acp::supervisor::record_fork_children(
+                            admission.store.as_ref(),
+                            admission.generation,
+                            &id,
+                            &parent,
+                            &children,
+                        )?;
+                        Ok::<_, anyhow::Error>(children)
+                    })
+                    .await
+                    .expect("persist the fixture roster before issuing the original Fork")
+                    .expect("fixture roster belongs to the exact pending fork");
+                }
                 actual.socket_path =
                     Some(crate::process::worker_registry::socket_path_for(&session_id.0).unwrap());
                 let (command, inspection) = first.runner.unwrap_or_else(|| {
@@ -1154,6 +1186,67 @@ impl ManagedScope {
         self.native_peer_inner(cwd, agent_key, tool, respond, false)
     }
 
+    /// Use the real pinned-resolution path in tests that need positive host
+    /// store evidence. The offline installer only supplies the fixture peer;
+    /// declaration, effective route and receipt remain production-owned.
+    pub(crate) fn native_peer_with_pinned_adapter(
+        &mut self,
+        cwd: PathBuf,
+        agent_key: &str,
+        tool: &str,
+        respond: impl FnMut(&serde_json::Value) -> Option<serde_json::Value> + Send + 'static,
+    ) -> (SpawnConfig, NativePeer) {
+        use crate::acp::{adapters, node as runtime_node};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (mut config, peer) = self.native_peer(cwd, agent_key, tool, respond);
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        config.spec = registry
+            .builtin_row(agent_key)
+            .expect("builtin adapter")
+            .spec
+            .clone();
+        let adapter = config.spec.adapter_ref().expect("pinned builtin adapter");
+        assert!(matches!(adapter, adapters::AdapterRef::Core(_)));
+        let app = crate::session::get_app_dir().expect("isolated fixture application directory");
+        let binary = adapter.binary();
+        let fixture = self.bin.join(binary);
+        let install = self.tempdir();
+        let offline_node = install.path().join("bin/node");
+        std::fs::create_dir_all(offline_node.parent().unwrap()).unwrap();
+        let npm = install.path().join("lib/node_modules/npm/bin/npm-cli.js");
+        std::fs::create_dir_all(npm.parent().unwrap()).unwrap();
+        std::fs::write(&npm, "").unwrap();
+        let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+        std::fs::write(&offline_node, format!(
+            "#!/bin/sh\nset -eu\n[ \"$1\" = {} ] && [ \"$2\" = ci ] || exit 1\nmkdir -p node_modules/.bin\nln -s {} node_modules/.bin/{}\n",
+            quote(&npm), quote(&fixture), binary,
+        )).unwrap();
+        std::fs::set_permissions(&offline_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        adapters::install(
+            &app,
+            &runtime_node::ResolvedNode {
+                path: offline_node,
+                version: runtime_node::PINNED_NODE_VERSION.into(),
+                source: runtime_node::NodeSource::Bundled,
+            },
+            binary,
+            Some(Duration::from_secs(5)),
+        )
+        .expect("install the isolated peer under the bundled adapter version");
+        // Satisfy normal CLI discovery without exporting an operator override.
+        if let Some(cli) = adapter.agent_cli() {
+            let cli = self.bin.join(cli.binary.as_ref());
+            std::fs::write(&cli, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        if std::env::var_os("AOE_ACP_ADAPTERS_DIR").is_some() {
+            self.save_environment(&["AOE_ACP_ADAPTERS_DIR"]);
+            std::env::remove_var("AOE_ACP_ADAPTERS_DIR");
+        }
+        (config, peer)
+    }
+
     pub(crate) fn native_peer_with_stdin_close(
         &mut self,
         cwd: PathBuf,
@@ -1383,13 +1476,15 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             _ => "managed-custom-acp",
         };
         let wrapper = self.bin.join(command);
+        // Start Node in the initial exec so the immutable Native proof cannot
+        // capture a shell incarnation before the bridge becomes ready.
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\nexec {} {} {}\n",
-                quote(shim_node().unwrap()),
-                quote(&script),
-                quote(&socket),
+                "#!{}\nprocess.argv = [process.execPath, {script}, {socket}];\nimport(require('node:url').pathToFileURL({script}).href);\n",
+                shim_node().unwrap().display(),
+                script = serde_json::to_string(&script).unwrap(),
+                socket = serde_json::to_string(&socket).unwrap(),
             ),
         )
         .unwrap();

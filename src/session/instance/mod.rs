@@ -1269,6 +1269,15 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_pending: Option<String>,
 
+    /// AoE session whose subagent children a fork launch copies; read only with `fork_pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_parent_session_id: Option<String>,
+
+    /// The parent's children the pending fork's launch captured. Adopting its runner reuses them,
+    /// and so does a retry over the transcript a sandboxed fork copied with them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_children: Option<Vec<crate::acp::state::SubagentRecord>>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_source_store: Option<PathBuf>,
 

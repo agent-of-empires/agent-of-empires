@@ -2521,6 +2521,7 @@ async fn switch_acp_agent_inner(
         model_config: Default::default(),
         stored_acp_session_id: None,
         fork_from: None,
+        fork_parent_session_id: None,
         seed_history_replay: false,
         prior_conversation: false,
         claude_store_pin: None,
@@ -3285,7 +3286,7 @@ mod tests {
         for retire in [true, false] {
             with_managed(|scope| Box::pin(async move {
                 let mut publications = scope.state.acp_events_tx.subscribe();
-                let session = support::managed_control_session(scope, "late-assignment-stop", "claude", None).await;
+                let session = support::managed_control_session_with_pinned_adapter(scope, "late-assignment-stop").await;
                 let state = session.state.clone();
                 let id = session.id().to_owned();
                 let original = session.client.lease.spawned_runner().unwrap();
@@ -4962,6 +4963,60 @@ mod tests {
                 crate::daemon::AcpWorkerState::Absent
             );
             drop(exclusion);
+        }
+    }
+
+    /// A switched-to agent starts fresh, so nothing of a pending fork survives it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_prepared_agent_switch_drops_the_pending_fork() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let mut inst = crate::session::Instance::new("fork", project.path().to_str().unwrap());
+        inst.runtime = crate::session::View::Structured;
+        inst.source_profile = "default".into();
+        inst.agent_name = Some("claude".into());
+        inst.fork_pending = Some("old-fork".into());
+        inst.fork_parent_session_id = Some("old-parent".into());
+        inst.fork_children = Some(vec![serde_json::from_value(serde_json::json!({
+            "session_id": "old-child", "parent_session_id": "old-fork"
+        }))
+        .unwrap()]);
+        let state =
+            crate::server::test_support::build_native_test_app_state(vec![inst.clone()]).await;
+        let opening = state.clone();
+        let store = Arc::new(
+            tokio::task::spawn_blocking(move || {
+                crate::server::session_store::NativeSessionStore::open(opening, "default", None)
+            })
+            .await
+            .unwrap()
+            .unwrap(),
+        );
+
+        prepare_agent_switch(store, inst, "codex".into(), None)
+            .await
+            .unwrap();
+
+        let row =
+            crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+        let cached = state.instances.read().await[0].clone();
+        let restarted = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        let after_restart = restarted.instances.read().await[0].clone();
+        for row in [&row, &cached, &after_restart] {
+            assert!(row.fork_pending.is_none());
+            assert!(row.fork_parent_session_id.is_none());
+            assert!(row.fork_children.is_none());
+            assert!(row.acp_session_id.is_none(), "no assignment was applied");
+            let attempt = row
+                .acp_establishment
+                .as_ref()
+                .and_then(crate::acp::establishment::AcpEstablishment::attempt)
+                .expect("the destination remains an explicit fresh selection");
+            assert_eq!(
+                attempt.target,
+                crate::acp::establishment::EstablishmentTarget::New
+            );
         }
     }
 

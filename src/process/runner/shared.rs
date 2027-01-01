@@ -4284,6 +4284,144 @@ mod tests {
         );
     }
 
+    // The Daemon may die after sealing the original replay but before saving the row.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn pending_fork_requires_a_seal_covering_its_original_roster() {
+        use super::super::test_support::OwnedNativeFixture;
+        use crate::acp::establishment::{AcpEstablishment, EstablishmentRefusal};
+        use crate::acp::event_sender::{EventMetadata, EventSender, ProjectionState};
+        use crate::acp::event_store::{EventStore, ReplayCommit};
+        use crate::acp::state::{Event, NativeEventOrigin, SubagentRecord};
+        let mut fixture = OwnedNativeFixture::fork_with_terminal_conversation("parent", false);
+        let id = fixture.attempt.session_id.clone();
+        let child: SubagentRecord = serde_json::from_value(serde_json::json!({
+            "session_id": "subagent", "parent_session_id": "parent", "state": "running"
+        }))
+        .unwrap();
+        fixture
+            .storage
+            .update(|rows, _| {
+                let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                row.fork_children = Some(vec![child.clone()]);
+                Ok(())
+            })
+            .unwrap();
+        fixture.begin().await;
+        let request = fixture.read_request().await;
+        assert_eq!(request["method"], "session/fork");
+        fixture
+            .deliver(&serde_json::json!({
+                "jsonrpc": "2.0", "id": request["id"], "result": {"sessionId": "fork"}
+            }))
+            .await;
+        let ControlBody::SessionReady {
+            receipt,
+            delivery,
+            original_delivery,
+            ..
+        } = fixture
+            .wait_for_frame(|frame| matches!(frame, ControlBody::SessionReady { .. }))
+            .await
+        else {
+            unreachable!()
+        };
+        let projection = Arc::new(ProjectionState::new(Some(fixture.attempt.clone())));
+        assert!(projection.receipt(receipt.clone(), original_delivery, delivery));
+        projection.close_wire(receipt.attempt.id, receipt.replay, delivery);
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        let sender = EventSender::tracked(tx, projection, Some(receipt.owner));
+        let mut copied = child.clone();
+        copied.settle_fork_copy("parent", "fork");
+        let event = Event::SubagentUpdated {
+            subagent: copied,
+            at: crate::time::Timestamp::now(),
+        };
+        sender.send(event.clone()).await.unwrap();
+        let completed = sender.close_establishment(None).await.unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let open =
+            || EventStore::open(&db.path().join("events.sqlite"), 100, Arc::default()).unwrap();
+        let before = fixture.storage.load_instances_complete().unwrap().remove(0);
+        assert!(matches!(
+            before.acp_establishment,
+            Some(AcpEstablishment::Pending { .. })
+        ));
+        assert_ne!(before.acp_session_id.as_deref(), Some("fork"));
+        {
+            let _guard = fixture
+                .storage
+                .acquire_instance_lifecycle_lock(&id)
+                .unwrap();
+            let journal = open();
+            let mut metadata = EventMetadata::history();
+            metadata.native_origin =
+                NativeEventOrigin::owned_attempt(&fixture.attempt, Some(receipt.owner));
+            let mut replay = ReplayCommit::new(fixture.attempt.clone(), completed.first);
+            journal.record(&id, 1, &event, &metadata).unwrap();
+            let missing = journal
+                .certified_attach(&before, &fixture.storage, &receipt.owner)
+                .unwrap_err();
+            assert!(missing.is::<EstablishmentRefusal>());
+            // Even a seal over an identical child outside the original replay is insufficient.
+            let mut unrelated = metadata.clone();
+            unrelated.native_origin = None;
+            journal
+                .record_replay(&id, 2, &event, &unrelated, completed.first, &mut replay)
+                .unwrap();
+            journal.seal_establishment(&replay, &completed).unwrap();
+            assert!(journal
+                .certified_attach(&before, &fixture.storage, &receipt.owner)
+                .unwrap_err()
+                .is::<EstablishmentRefusal>());
+            let mut replay = ReplayCommit::new(fixture.attempt.clone(), completed.first);
+            journal
+                .record_replay(&id, 3, &event, &metadata, completed.first, &mut replay)
+                .unwrap();
+            journal.seal_establishment(&replay, &completed).unwrap();
+        }
+        fixture.assert_no_requests_before_fence().await;
+        fixture.kill_native();
+        let _guard = fixture
+            .storage
+            .acquire_instance_lifecycle_lock(&id)
+            .unwrap();
+        let journal = open();
+        assert_eq!(
+            journal
+                .certified_attach(&before, &fixture.storage, &receipt.owner)
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("fork")
+        );
+        let sealed = journal.establishment_seal(&receipt).unwrap();
+        fixture
+            .storage
+            .update(|rows, _| {
+                let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                assert_ne!(row.acp_session_id.as_deref(), Some("fork"));
+                journal.verify_fork_roster(row, &sealed)?;
+                row.commit_acp_establishment(
+                    &fixture.storage,
+                    &receipt,
+                    &sealed,
+                    receipt.attempt.context,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let after = fixture.storage.load_instances_complete().unwrap().remove(0);
+        assert_eq!(after.acp_session_id.as_deref(), Some("fork"));
+        assert_eq!(
+            after.acp_establishment,
+            Some(AcpEstablishment::Applied {
+                attempt_id: receipt.attempt.id
+            })
+        );
+        assert!(after.fork_children.is_none());
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn sealed_fork_keeps_terminal_binding_if_launch_does_not_share_transcripts() {

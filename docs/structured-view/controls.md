@@ -93,7 +93,7 @@ When the Agent reports it isn't signed in, the composer footer shows **Not logge
 
 Workers and transcripts outlive an `aoe serve` restart, a closed laptop, and a reconnect. In-flight turns continue if the next Daemon can reattach. Use `aoe acp stop <session>` for a graceful stop or `aoe acp kill <session>` to stop only the Worker without a grace period. Kill marks the Session Stopped, drops prompts still queued in the Worker, and leaves its sandbox container running. It never falls back to local Workers if the selected Daemon is unreachable.
 
-An Agent that supports session restoration keeps its context across restarts. See [Structured View Internals](../development/internals/structured-view.md#worker-lifecycle).
+An Agent that supports session restoration can keep its context across restarts. For an interrupted fork or an unconfirmed conversation, see [recovery choices in the web dashboard](../structured-view.md#choosing-the-view-per-session).
 
 AoE keeps an idle Worker running if it cannot verify that the selected conversation was saved. This can defer an idle stop, an MCP reload, or a restart for a Worker update. An explicit stop or restart is still your choice.
 

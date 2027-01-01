@@ -57,6 +57,7 @@ fn spawn_config_with_shim_env(shim: PathBuf, env: Vec<(String, String)>) -> Spaw
         require_load: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
+        fork_children: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,

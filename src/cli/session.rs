@@ -2328,6 +2328,7 @@ fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
             ApiErrorCode::RuntimeEpochMismatch => "The Daemon changed before the request; no project was attached",
             ApiErrorCode::SessionNotFound => "The selected session no longer exists",
             ApiErrorCode::ReadOnly => "The Daemon is read-only; no project was attached",
+            ApiErrorCode::SessionChangesUnsaved => "No project was attached because this Session's conversation is not confirmed. Open the Session in the web dashboard, choose Retry if offered or Start fresh, then add the project again.",
             ApiErrorCode::CityhallMode | ApiErrorCode::AccessPolicyDenied => "Daemon policy refused project attachment",
             _ => return unknown_add_project_outcome(id),
         },
@@ -2670,6 +2671,38 @@ mod daemon_route_tests {
     use super::{admit_terminal_attach, pick_trashed, row_from_snapshot};
     use crate::daemon::{SessionResponse, RUNTIME_PROTOCOL_VERSION};
     use axum::{routing::get, Json, Router};
+
+    #[test]
+    fn add_project_distinguishes_unconfirmed_conversation_from_an_ordinary_503() {
+        use crate::daemon::{ApiErrorCode, DaemonClientError};
+        let refused = |code| {
+            super::add_project_error(
+                DaemonClientError::Status {
+                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    code,
+                    body: "private detail".into(),
+                    truncated: false,
+                },
+                "session",
+            )
+            .to_string()
+        };
+        let unsaved = refused(Some(ApiErrorCode::SessionChangesUnsaved));
+        for phrase in [
+            "No project was attached",
+            "web dashboard",
+            "Retry",
+            "Start fresh",
+        ] {
+            assert!(unsaved.contains(phrase), "{unsaved}");
+        }
+        assert!(!unsaved.contains("private detail"));
+        for code in [None, Some(ApiErrorCode::AcpControlStateUnavailable)] {
+            let unknown = refused(code);
+            assert!(unknown.contains("outcome unconfirmed"), "{unknown}");
+            assert!(!unknown.contains("Start fresh"), "{unknown}");
+        }
+    }
 
     #[test]
     fn restore_resolves_only_trashed_rows() {

@@ -51,6 +51,9 @@ pub enum AcpError {
     /// The runner's proxy launch config could not be written; no proxy ran.
     #[error("proxy launch config: {0}")]
     ProxyLaunchConfig(String),
+    /// A host fork's subagents could not be read or saved, so nothing started.
+    #[error("This fork didn't start, because AoE couldn't read or save the source session's subagents. Start it again in a moment. If it happens again, run `aoe logs`.")]
+    ForkChildren,
     /// An fs root no longer opens the directory the sandbox container was created against.
     #[error("fs root {path} is not the directory this session's container was created against; recreate it from the web dashboard (More > Recreate container)")]
     FsRootIdentityMismatch { path: PathBuf },

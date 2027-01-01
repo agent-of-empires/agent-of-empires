@@ -793,6 +793,7 @@ pub(crate) async fn spawn_structured_session(
                 row.agent_model = instance.agent_model.clone();
                 row.acp_effort = instance.acp_effort.clone();
                 row.fork_pending = instance.fork_pending.clone();
+                row.fork_parent_session_id = instance.fork_parent_session_id.clone();
                 if row.resume_intent == instance.resume_intent {
                     row.resume_binding = instance.resume_binding.clone();
                 }
@@ -1069,6 +1070,7 @@ pub(crate) async fn spawn_structured_session(
                     instance.command.clone(),
                     instance.import_pending == Some(true),
                     instance.fork_pending.clone(),
+                    instance.fork_parent_session_id.clone(),
                     instance.workspace_info.clone(),
                 ))
             } else {
@@ -1095,6 +1097,7 @@ pub(crate) async fn spawn_structured_session(
                 command,
                 seed_history_replay,
                 fork_from,
+                fork_parent_session_id,
                 workspace_info,
             )) = acp_spawn_target
             {
@@ -1253,6 +1256,7 @@ pub(crate) async fn spawn_structured_session(
                                     model_config: Default::default(),
                                     stored_acp_session_id,
                                     fork_from,
+                                    fork_parent_session_id,
                                     sandbox_continuation:
                                         crate::acp::supervisor::SandboxContinuation::Persisted,
                                     sandbox_info,

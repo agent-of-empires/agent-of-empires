@@ -438,7 +438,9 @@ mod tests {
     use crate::acp::supervisor::{ChannelSink, Supervisor};
     use crate::acp::Event;
     use crate::server::managed::{with_managed, ManagedScope};
-    use crate::server::test_support::{managed_control_session, ManagedControlSession};
+    use crate::server::test_support::{
+        managed_control_session_with_pinned_adapter, ManagedControlSession,
+    };
     use crate::session::mcp::project_mcp::ProjectMcpServer;
 
     const NATIVE_SID: &str = "acp-s-mcp";
@@ -512,7 +514,7 @@ mod tests {
         let state = scope.state.clone();
         let listener =
             scope.spawn_helper(crate::server::acp_events::acp_event_listener(state.clone()));
-        let mut live = managed_control_session(scope, label, "claude", None).await;
+        let mut live = managed_control_session_with_pinned_adapter(scope, label).await;
         let id = live.id().to_owned();
         let wait_for_status = async |status| {
             tokio::time::timeout(Duration::from_secs(10), async {

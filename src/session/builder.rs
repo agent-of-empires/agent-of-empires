@@ -1193,6 +1193,7 @@ pub fn plan_instance(
             }
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id,
+                parent_session_id,
                 source_store,
             } => {
                 // Structured fork: force the structured view, seed the parent for the ACP
@@ -1200,6 +1201,7 @@ pub fn plan_instance(
                 // connect.
                 instance.runtime = crate::session::View::Structured;
                 instance.fork_pending = Some(parent_acp_session_id);
+                instance.fork_parent_session_id = parent_session_id;
                 instance.fork_source_store = source_store;
                 instance.import_pending = Some(true);
             }
@@ -2928,6 +2930,7 @@ mod tests {
             scratch: false,
             fork_seed: Some(ForkSeed::Structured {
                 parent_acp_session_id: "parent-acp-id".into(),
+                parent_session_id: None,
                 source_store: None,
             }),
             generated_name: false,

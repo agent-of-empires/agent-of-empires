@@ -75,7 +75,12 @@ pub(crate) struct NativeSessionStore {
     status_id: Option<String>,
     launch_identity: Option<(String, String, u64, Option<String>)>,
     local_resume_repair: bool,
+    attachment_guard: bool,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("the Session's conversation is not confirmed")]
+pub(super) struct AttachmentConversationUnconfirmed;
 
 #[derive(Debug, thiserror::Error)]
 #[error("session history advanced before the stop committed")]
@@ -196,6 +201,16 @@ impl NativeSessionStore {
         Ok(store)
     }
 
+    pub(super) fn open_for_project_attachment(
+        state: Arc<AppState>,
+        profile: &str,
+        id: String,
+    ) -> Result<Self> {
+        let mut store = Self::open(state, profile, Some(id))?;
+        store.attachment_guard = true;
+        Ok(store)
+    }
+
     fn check_write_health(&self) -> Result<()> {
         let repair = self.local_resume_repair && !self.storage.has_data_file_aliases();
         ensure_profile_health(&self.state, repair.then(|| self.storage.profile()))
@@ -218,6 +233,7 @@ impl NativeSessionStore {
             status_id,
             launch_identity: None,
             local_resume_repair: false,
+            attachment_guard: false,
         }
     }
 
@@ -374,6 +390,11 @@ impl NativeSessionStore {
         ensure_healthy(&self.state)?;
         let unavailable = |error: anyhow::Error| {
             tracing::warn!(target: "server.session_store", source = self.storage.profile(), target = target.storage.profile(), %error, "profile move unavailable");
+            if profile_vanished(self.storage.profile())
+                || profile_vanished(target.storage.profile())
+            {
+                return error.context(NativeStoreUnavailable);
+            }
             *self.state.canonical_health.blocking_write() = error
                 .downcast_ref::<super::reload::ReloadFailure>()
                 .map(|failure| failure.health.clone())
@@ -779,6 +800,18 @@ impl SessionStore for NativeSessionStore {
         match self.storage.load_complete_with_groups() {
             Ok((rows, _)) => {
                 self.validate_launch_identity(&rows)?;
+                // attach_planned also reads here under the lifecycle lock, before making
+                // either a workspace move or an append to an existing workspace.
+                if self.attachment_guard {
+                    let row = rows
+                        .iter()
+                        .find(|row| self.status_id.as_deref() == Some(row.id.as_str()))
+                        .ok_or(crate::session::SessionGone)?;
+                    anyhow::ensure!(
+                        !row.has_unresolved_acp_establishment(),
+                        AttachmentConversationUnconfirmed
+                    );
+                }
                 Ok(rows)
             }
             Err(error) => {
@@ -1141,6 +1174,12 @@ fn ensure_profile_health(state: &AppState, repair: Option<&str>) -> Result<()> {
     }
 }
 
+/// A profile renamed or deleted since a caller read its name. Opening it is that stale caller's
+/// refusal, not a data failure, so health stays as the rename or delete left it.
+fn profile_vanished(profile: &str) -> bool {
+    crate::session::get_profile_dir_path(profile).is_ok_and(|dir| !dir.exists())
+}
+
 fn mark_profile_failure(
     state: &AppState,
     profile: &str,
@@ -1148,6 +1187,9 @@ fn mark_profile_failure(
     _publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
 ) {
     tracing::warn!(target: "server.session_store", profile, %error, "session store unavailable");
+    if profile_vanished(profile) {
+        return;
+    }
     *state.canonical_health.blocking_write() = crate::daemon::RuntimeHealth::Degraded {
         code: crate::daemon::ReloadFailureCode::ProfileData,
         profiles: vec![profile.to_owned()],
@@ -1206,6 +1248,39 @@ mod tests {
             .unwrap();
             assert_eq!(attempts, if retry { 2 } else { 1 });
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fork_roster_write_keeps_an_unreadable_neighbouring_row() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("fork", "/tmp");
+        row.fork_pending = Some("parent-conversation".into());
+        let (id, generation) = (row.id.clone(), row.lifecycle_generation);
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        tokio::task::spawn_blocking(move || {
+            let store = NativeSessionStore::open(state, "default", None).unwrap();
+            let path = store.storage().sessions_path().to_path_buf();
+            let mut data: Vec<serde_json::Value> =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            data.push(serde_json::json!({"id": 5, "path": 5}));
+            std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+            let before = std::fs::read(&path).unwrap();
+
+            crate::acp::supervisor::record_fork_children(
+                &store,
+                generation,
+                &id,
+                "parent-conversation",
+                &[],
+            )
+            .unwrap_err();
+
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!path.with_file_name("sessions.corrupt.jsonl").exists());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

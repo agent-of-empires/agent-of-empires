@@ -3271,6 +3271,8 @@ impl Instance {
 
         self.acp_session_id = None;
         self.fork_pending = None;
+        self.fork_parent_session_id = None;
+        self.fork_children = None;
         self.import_pending = None;
 
         // A pending Native New does not replace the saved Terminal conversation.
@@ -3648,6 +3650,8 @@ impl Instance {
         let choice = &postimage.choice.choice;
         self.acp_session_id = postimage.choice.acp_session_id.clone();
         self.fork_pending = None;
+        self.fork_parent_session_id = None;
+        self.fork_children = None;
         self.import_pending = None;
         self.set_agent_conversation(
             choice.session_id.clone(),

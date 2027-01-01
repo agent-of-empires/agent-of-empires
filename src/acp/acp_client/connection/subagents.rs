@@ -20,6 +20,7 @@ use crate::acp::acp_client::tool_context::{
 use crate::acp::acp_client::tool_output::preview_args;
 use crate::acp::acp_client::update_events::map_update_to_events;
 use crate::acp::acp_client::watchdog::OFF_PROTOCOL_WORK_GRACE_FLOOR;
+use crate::acp::acp_client::ForkRoster;
 use crate::acp::event_sender::EventSender;
 use crate::acp::state::{
     ConfigOptionCategory, Event, SubagentRecord, SubagentState, ToolCall, ToolOutputBlock,
@@ -360,11 +361,7 @@ impl Shared {
                 let Some(record) = subagents.get_mut(&id) else {
                     continue;
                 };
-                record.cancel_capable = false;
-                if record.state.is_active() {
-                    record.state = SubagentState::Idle;
-                    record.stop_reason = Some("cancelled".into());
-                }
+                record.settle_without_adapter();
                 record.clone()
             };
             let sender = if let Some(proof) = &subagent.provenance {
@@ -383,6 +380,64 @@ impl Shared {
                     at: crate::time::Timestamp::now(),
                 })
                 .await;
+        }
+    }
+
+    /// Publish the roster of a fork resumed under `id` before its children were durable.
+    pub(super) async fn publish_resumed_fork(&self, fork: ForkRoster, id: &str) {
+        let ForkRoster {
+            from,
+            children,
+            logged,
+        } = fork;
+        // A child an earlier attempt stored under its own fork id is still owed to this one.
+        let earlier_attempt = |child: &str, stored_parent: &str| {
+            stored_parent != id
+                && children
+                    .iter()
+                    .any(|c| c.session_id == child && c.parent_session_id == from)
+        };
+        *self
+            .logged_subagents
+            .lock()
+            .expect("logged subagents mutex poisoned") = logged
+            .into_iter()
+            .filter(|(child, stored_parent)| !earlier_attempt(child, stored_parent))
+            .map(|(child, _)| child)
+            .collect();
+        self.publish_fork_children(&from, id, children).await;
+    }
+
+    /// Show a fork the parent's children, idle and once each, after `session/fork` succeeds.
+    /// A child the log already holds is not published again but still joins the roster.
+    pub(super) async fn publish_fork_children(
+        &self,
+        parent_acp: &str,
+        new_id: &str,
+        children: Vec<SubagentRecord>,
+    ) {
+        for mut subagent in children {
+            subagent.settle_fork_copy(parent_acp, new_id);
+            let new = self
+                .logged_subagents
+                .lock()
+                .expect("logged subagents mutex poisoned")
+                .insert(subagent.session_id.clone());
+            {
+                let mut roster = self.subagents.lock().expect("subagents mutex poisoned");
+                if !new {
+                    roster
+                        .entry(subagent.session_id.clone())
+                        .or_insert(subagent);
+                    continue;
+                }
+                roster.insert(subagent.session_id.clone(), subagent.clone());
+            }
+            self.emit(Event::SubagentUpdated {
+                subagent,
+                at: crate::time::Timestamp::now(),
+            })
+            .await;
         }
     }
 
@@ -976,6 +1031,108 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A fork's copied children are published idle, once each; a logged one only joins the roster.
+    #[tokio::test]
+    async fn fork_children_publish_idle_once_and_skip_logged() {
+        let (_ingress, shared, events) = harness();
+        shared
+            .logged_subagents
+            .lock()
+            .unwrap()
+            .insert("logged".into());
+        let child = |id: &str, state| SubagentRecord {
+            session_id: id.into(),
+            parent_session_id: "root".into(),
+            provenance: None,
+            parent_tool_call_id: None,
+            title: None,
+            description: None,
+            state,
+            stop_reason: None,
+            error: None,
+            cancel_capable: true,
+            model: None,
+            background: false,
+            runs: 1,
+        };
+        let children = vec![
+            child("working", SubagentState::Running),
+            child("logged", SubagentState::Idle),
+            child("working", SubagentState::Idle),
+            SubagentRecord {
+                parent_session_id: "working".into(),
+                ..child("unknown", SubagentState::Unknown)
+            },
+        ];
+        shared.publish_fork_children("root", "fork", children).await;
+        let mut roster: Vec<_> = shared.subagents.lock().unwrap().keys().cloned().collect();
+        roster.sort();
+        assert_eq!(roster, ["logged", "unknown", "working"]);
+        let rows: Vec<_> = drain_all(shared, events)
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::SubagentUpdated { subagent, .. } => Some((
+                    subagent.session_id,
+                    subagent.parent_session_id,
+                    subagent.state,
+                    subagent.stop_reason,
+                    subagent.cancel_capable,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "working".into(),
+                    "fork".into(),
+                    SubagentState::Idle,
+                    Some("cancelled".into()),
+                    false
+                ),
+                (
+                    "unknown".into(),
+                    "working".into(),
+                    SubagentState::Idle,
+                    None,
+                    false
+                ),
+            ]
+        );
+    }
+
+    /// A resumed fork replacement republishes a child an earlier attempt stored under
+    /// its old fork id, and skips one already stored under the id it resumes.
+    #[tokio::test]
+    async fn a_resumed_fork_republishes_children_an_earlier_attempt_stored() {
+        let (_ingress, shared, events) = harness();
+        let child = |id: &str| {
+            let json = serde_json::json!({"session_id": id, "parent_session_id": "parent"});
+            serde_json::from_value(json).unwrap()
+        };
+        let logged =
+            [("c1", "s-old"), ("c2", "s-new")].map(|(c, p)| (c.to_string(), p.to_string()));
+        let fork = ForkRoster {
+            from: "parent".into(),
+            children: vec![child("c1"), child("c2")],
+            logged: logged.into(),
+        };
+        shared.publish_resumed_fork(fork, "s-new").await;
+        let published: Vec<_> = drain_all(shared, events)
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::SubagentUpdated { subagent, .. } => {
+                    Some((subagent.session_id, subagent.parent_session_id))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(published, [("c1".to_string(), "s-new".to_string())]);
     }
 
     /// The adapter sends a restored child's old idle state again after the load:

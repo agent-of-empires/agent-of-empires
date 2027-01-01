@@ -9,6 +9,7 @@ use crate::session::attach_project::{
     AttachRollbackIncomplete, AttachRolledBack, ExistingBranch,
 };
 
+use super::session_store::{AttachmentConversationUnconfirmed, NativeSessionStore};
 use super::AppState;
 
 /// What happened to the session's worker after the repo was recorded.
@@ -90,19 +91,12 @@ pub(crate) async fn attach_project(
         }
         row.source_profile.clone()
     };
-    let was_running = matches!(
-        state.acp_supervisor.worker_state(id).await,
-        crate::daemon::AcpWorkerState::Running
-    );
-    if was_running && turn_in_flight(state, id).await? {
-        return Err(AttachError::TurnInFlight);
-    }
     // Plan through the bound native store. Validation happens before stopping
     // workers or touching git; attach_planned repeats it under lifecycle exclusion.
     let plan_id = id.to_owned();
     let repo = repo_path.to_path_buf();
     let (mut instance, plan, restarts, original_identity) =
-        run_blocking(state, &profile, id, move |storage| {
+        run_attachment(state, &profile, id, move |storage| {
             let instance = storage
                 .load()?
                 .into_iter()
@@ -131,13 +125,14 @@ pub(crate) async fn attach_project(
             Ok((instance, plan, restarts, original_identity))
         })
         .await
-        .map_err(|error| {
-            if error.is::<crate::session::SessionGone>() {
-                AttachError::NotFound
-            } else {
-                AttachError::Rejected(error)
-            }
-        })?;
+        .map_err(attachment_admission_error)?;
+    let was_running = matches!(
+        state.acp_supervisor.worker_state(id).await,
+        crate::daemon::AcpWorkerState::Running
+    );
+    if was_running && turn_in_flight(state, id).await? {
+        return Err(AttachError::TurnInFlight);
+    }
     // `sandbox.required` would refuse the restart after the move.
     if restarts {
         crate::session::config::enforce_sandbox(instance.is_sandboxed())
@@ -164,7 +159,7 @@ pub(crate) async fn attach_project(
             }
         })?;
         let refresh_id = id.to_owned();
-        instance = run_blocking(state, &profile, id, move |storage| {
+        instance = run_attachment(state, &profile, id, move |storage| {
             storage
                 .load()?
                 .into_iter()
@@ -172,11 +167,12 @@ pub(crate) async fn attach_project(
                 .ok_or_else(|| crate::session::SessionGone.into())
         })
         .await
-        .map_err(AttachError::Rejected)?;
+        .map_err(attachment_admission_error)?;
     }
     let quiesced = if restarts {
         let mut instance = instance.clone();
-        let quiesced = run_blocking(state, &profile, id, move |storage| {
+        let quiesced = run_attachment(state, &profile, id, move |storage| {
+            storage.load()?;
             if strict && !instance.is_structured() {
                 instance.last_error_check = None;
                 instance.detection = Default::default();
@@ -195,10 +191,10 @@ pub(crate) async fn attach_project(
         })
         .await
         .map_err(|error| {
-            if strict {
+            if strict && !error.is::<AttachmentConversationUnconfirmed>() {
                 unconfirmed(id, &error)
             } else {
-                AttachError::Rejected(error)
+                attachment_admission_error(error)
             }
         })?;
         quiesced.ok_or(AttachError::Refused(
@@ -209,7 +205,7 @@ pub(crate) async fn attach_project(
     };
     let attach_id = id.to_owned();
     let original_path = PathBuf::from(&instance.project_path);
-    let result = run_blocking(state, &profile, id, move |storage| {
+    let result = run_attachment(state, &profile, id, move |storage| {
         if let Some(identity) = original_identity {
             let path = Path::new(&instance.project_path);
             crate::session::attach_project::verify_restore_target(path, path, Some(identity))?;
@@ -226,6 +222,9 @@ pub(crate) async fn attach_project(
     let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => {
+            if error.is::<AttachmentConversationUnconfirmed>() {
+                return Err(attachment_admission_error(error));
+            }
             if error.is::<AttachMetadataUnconfirmed>() {
                 return Err(unconfirmed(id, &error));
             }
@@ -326,6 +325,16 @@ pub(crate) async fn recover_pending_moves(state: &Arc<AppState>) {
     }
 }
 
+fn attachment_admission_error(error: anyhow::Error) -> AttachError {
+    if error.is::<AttachmentConversationUnconfirmed>() {
+        AttachError::Refused(crate::daemon::ApiErrorCode::SessionChangesUnsaved)
+    } else if error.is::<crate::session::SessionGone>() {
+        AttachError::NotFound
+    } else {
+        AttachError::Rejected(error)
+    }
+}
+
 fn unconfirmed(id: &str, error: &anyhow::Error) -> AttachError {
     tracing::warn!(target: "session.attach", session = %id, error = %format_args!("{error:#}"), "attachment outcome unconfirmed");
     AttachError::Unconfirmed
@@ -376,10 +385,31 @@ fn ensure_worktree_unshared(
     }
 }
 
-async fn run_blocking<T, F>(
+async fn run_attachment<T, F>(
     state: &Arc<AppState>,
     profile: &str,
     id: &str,
+    action: F,
+) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&dyn crate::session::SessionStore) -> anyhow::Result<T> + Send + 'static,
+{
+    run_native(
+        state,
+        profile,
+        id,
+        NativeSessionStore::open_for_project_attachment,
+        action,
+    )
+    .await
+}
+
+async fn run_native<T, F>(
+    state: &Arc<AppState>,
+    profile: &str,
+    id: &str,
+    open: fn(Arc<AppState>, &str, String) -> anyhow::Result<NativeSessionStore>,
     action: F,
 ) -> anyhow::Result<T>
 where
@@ -391,8 +421,7 @@ where
     let id = id.to_owned();
     let failure_profile = profile.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let store =
-            super::session_store::NativeSessionStore::open(worker_state, &profile, Some(id))?;
+        let store = open(worker_state, &profile, id)?;
         action(&store)
     })
     .await?;
@@ -407,6 +436,26 @@ where
             .await;
     }
     result
+}
+
+async fn run_blocking<T, F>(
+    state: &Arc<AppState>,
+    profile: &str,
+    id: &str,
+    action: F,
+) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&dyn crate::session::SessionStore) -> anyhow::Result<T> + Send + 'static,
+{
+    run_native(
+        state,
+        profile,
+        id,
+        |state, profile, id| NativeSessionStore::open(state, profile, Some(id)),
+        action,
+    )
+    .await
 }
 
 async fn restore_after_failure(
@@ -457,7 +506,7 @@ async fn spawn_worker(
     id: &str,
     restore: Option<(&std::path::Path, Option<crate::session::DirectoryIdentity>)>,
 ) -> WorkerOutcome {
-    let agent_name;
+    let instance;
     let mut request = {
         let instances = state.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
@@ -472,7 +521,7 @@ async fn spawn_worker(
                 return WorkerOutcome::RestartFailed(format!("{error:#}"));
             }
         }
-        agent_name = inst.agent_name.clone();
+        instance = inst.clone();
         crate::acp::supervisor::SpawnRequest {
             launch_admission: None,
             expected_lifecycle_generation: inst.lifecycle_generation,
@@ -494,6 +543,7 @@ async fn spawn_worker(
             stored_acp_session_id: inst.acp_session_id.clone(),
             // Threaded for the same continuity reason as the stored session id.
             fork_from: inst.fork_pending.clone(),
+            fork_parent_session_id: inst.fork_parent_session_id.clone(),
             sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Persisted,
             sandbox_info: inst.sandbox_info.clone(),
             workspace_info: inst.workspace_info.clone(),
@@ -504,7 +554,8 @@ async fn spawn_worker(
                 &inst.tool,
                 &inst.command,
             ),
-            seed_history_replay: false,
+            // A pending fork or import clears an earlier attempt's partial log, as other launches do.
+            seed_history_replay: inst.import_pending == Some(true),
             prior_conversation: false,
             claude_store_pin: inst.selected_claude_store_pin(),
             proxy: None,
@@ -517,11 +568,26 @@ async fn spawn_worker(
         .acp_supervisor
         .pick_agent_for_tool(
             &request.tool,
-            agent_name.as_deref(),
-            request.source_profile.as_deref().unwrap_or_default(),
+            instance.agent_name.as_deref(),
+            &instance.source_profile,
             &request.config_path,
         )
         .await;
+
+    let store = match NativeSessionStore::open_for_launch(state.clone(), &instance, ()).await {
+        Ok((store, ())) => store,
+        Err(error) => {
+            return WorkerOutcome::RestartFailed(format!("worker respawn failed: {error:#}"));
+        }
+    };
+    request.launch_admission = Some(crate::acp::supervisor::LaunchAdmission {
+        establishment: None,
+        store,
+        generation: instance.lifecycle_generation,
+        // The attachment already holds namespace exclusion. Reacquiring can wait behind a rename.
+        namespace: None,
+        native_scope: None,
+    });
 
     match state
         .acp_supervisor
@@ -733,6 +799,7 @@ mod tests {
             crate::session::Instance::new("attach-4116", barrier.path().to_str().unwrap());
         inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
+        inst.source_profile = "default".into();
         inst.resume_intent = crate::session::ResumeIntent::Use("retained-attach-hook".into());
         let id = inst.id.clone();
         let profile = inst.source_profile.clone();
@@ -770,16 +837,241 @@ mod tests {
         inst.runtime = crate::session::View::Structured;
         support::select_retained_for_test(&mut inst);
         inst.status = crate::session::Status::Idle;
+        inst.source_profile = "default".into();
         let id = inst.id.clone();
         support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
         let (launcher, seen) = support::workspace_capturing_launcher();
         let state = support::build_test_app_state_with_launcher(vec![inst.clone()], launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
 
         spawn_worker(&state, &id, None).await;
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "the worker was launched once");
         support::assert_carries_workspace(seen[0].as_ref(), &inst, "attach_project::spawn_worker");
+    }
+
+    /// A fork's restart refuses an unreadable neighbouring row rather than quarantining it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn worker_restart_keeps_an_unreadable_neighbouring_row() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let mut inst = crate::session::Instance::new("attach-fork", dir.path().to_str().unwrap());
+        inst.runtime = crate::session::View::Structured;
+        inst.status = crate::session::Status::Idle;
+        inst.source_profile = "default".into();
+        inst.fork_pending = Some("parent-conversation".into());
+        inst.fork_parent_session_id = Some("parent-row".into());
+        let id = inst.id.clone();
+        support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
+        let storage = crate::session::Storage::open_unwatched(&inst.source_profile).unwrap();
+        let (launcher, launches) = support::counting_failing_launcher();
+        let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+        let path = storage.sessions_path().to_path_buf();
+        let mut data: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        data.push(serde_json::json!({"id": 5, "path": 5}));
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let outcome = spawn_worker(&state, &id, None).await;
+
+        assert!(matches!(outcome, WorkerOutcome::RestartFailed(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!path.with_file_name("sessions.corrupt.jsonl").exists());
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A fork's worker restart drops the rows an earlier attempt stored, so the parent's
+    /// snapshot replaces that roster whether it is empty or holds other children. A restart
+    /// that cannot drop them does not launch.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn worker_restart_replaces_an_earlier_fork_roster() {
+        use crate::acp::state::Event;
+        let child = |id: &str, parent: &str| Event::SubagentUpdated {
+            subagent: serde_json::from_value(serde_json::json!({
+                "session_id": id, "parent_session_id": parent, "state": "idle"
+            }))
+            .unwrap(),
+            at: crate::time::Timestamp::now(),
+        };
+        for parent_children in [vec![], vec!["c-new"]] {
+            let _app_dir = crate::session::test_support::isolate_app_dir();
+            let dir = tempfile::tempdir().unwrap();
+            let mut inst = crate::session::Instance::new("fork", dir.path().to_str().unwrap());
+            inst.runtime = crate::session::View::Structured;
+            inst.status = crate::session::Status::Idle;
+            inst.source_profile = "default".into();
+            inst.fork_pending = Some("parent-conversation".into());
+            inst.fork_parent_session_id = Some("parent-row".into());
+            inst.import_pending = Some(true);
+            let id = inst.id.clone();
+            let mut parent = crate::session::Instance::new("parent", dir.path().to_str().unwrap());
+            parent.id = "parent-row".into();
+            parent.source_profile = "default".into();
+            let store = dirs::home_dir().unwrap().join(".claude");
+            crate::session::test_support::observe_host_store(
+                &mut parent,
+                "parent-conversation",
+                store,
+            );
+            support::seed_instances_on_disk_for_test("default", vec![inst.clone(), parent.clone()]);
+            let (launcher, seen) = support::capturing_launcher(|config| {
+                let children = config.fork_children.iter().map(|c| c.session_id.clone());
+                (
+                    config.logged_subagents.clone(),
+                    children.collect::<Vec<_>>(),
+                )
+            });
+            let state = support::build_test_app_state_with_launcher(vec![inst, parent], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let store = &state.acp_event_store;
+            let history = crate::acp::event_sender::EventMetadata::history();
+            store
+                .record(&id, 1, &child("c-old", "old-fork"), &history)
+                .unwrap();
+            let assigned = Event::AcpSessionAssigned {
+                acp_session_id: "parent-conversation".into(),
+                connection_ready: false,
+                native_subject: None,
+            };
+            store.record("parent-row", 1, &assigned, &history).unwrap();
+            for (seq, c) in (2..).zip(&parent_children) {
+                let c = child(c, "parent-conversation");
+                store.record("parent-row", seq, &c, &history).unwrap();
+            }
+
+            store.test_set_deletes_failing(true);
+            let refused = spawn_worker(&state, &id, None).await;
+            assert!(
+                matches!(&refused, WorkerOutcome::RestartFailed(m) if m.contains("clear")),
+                "{refused:?}"
+            );
+            assert!(seen.lock().unwrap().is_empty(), "{parent_children:?}");
+            store.test_set_deletes_failing(false);
+
+            let outcome = spawn_worker(&state, &id, None).await;
+
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{parent_children:?}: {outcome:?}");
+            assert!(seen[0].0.is_empty(), "{:?}", seen[0]);
+            assert_eq!(seen[0].1, parent_children);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unconfirmed_conversation_refuses_attachment_before_any_change() {
+        use crate::daemon::{ApiErrorCode, AttachProjectBody, ERROR_CODE_HEADER};
+        use axum::{
+            extract::{Path as SessionPath, State},
+            http::StatusCode,
+            response::IntoResponse,
+            Json,
+        };
+        for append in [false, true] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let (main, _) = crate::git::test_support::init_repo();
+            let (added, repo) = crate::git::test_support::init_repo();
+            let mut row = if append {
+                support::workspace_instance("unconfirmed", main.path())
+            } else {
+                crate::session::Instance::new("unconfirmed", main.path().to_str().unwrap())
+            };
+            row.runtime = crate::session::View::Structured;
+            row.status = crate::session::Status::Idle;
+            support::select_retained_for_test(&mut row);
+            let state = support::build_native_test_app_state(vec![row]).await;
+            let mut row = state.instances.read().await[0].clone();
+            let storage = crate::session::Storage::open_unwatched("default").unwrap();
+            // Commit a newer selection to disk without refreshing the in-memory row.
+            row.arm_acp_establishment(&storage, None).unwrap();
+            let id = row.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![row]);
+            let before = std::fs::read(storage.sessions_path()).unwrap();
+            let refs = repo.references().unwrap().count();
+            let request = || {
+                crate::server::api::attach_session_project(
+                    State(state.clone()),
+                    SessionPath(id.clone()),
+                    None,
+                    Ok(Json(AttachProjectBody {
+                        project: added.path().display().to_string(),
+                        attach_existing_branch: false,
+                        expected_profile: Some("default".into()),
+                    })),
+                )
+            };
+            let refusal = Box::pin(request()).await.into_response();
+            assert_eq!(
+                refusal.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "append={append}"
+            );
+            assert_eq!(
+                refusal.headers()[ERROR_CODE_HEADER],
+                ApiErrorCode::SessionChangesUnsaved.as_str()
+            );
+            let body = axum::body::to_bytes(refusal.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains("No project was attached") && message.contains("Start fresh"));
+            assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+            assert_eq!(repo.references().unwrap().count(), refs);
+
+            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+                code: crate::daemon::ReloadFailureCode::ProfileData,
+                profiles: vec!["default".into()],
+            };
+            let unavailable = Box::pin(request()).await.into_response();
+            assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!unavailable.headers().contains_key(ERROR_CODE_HEADER));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn workspace_append_rechecks_conversation_under_the_lifecycle_lock() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, repo) = crate::git::test_support::init_repo();
+        let mut row = support::workspace_instance("late pending", main.path());
+        row.runtime = crate::session::View::Structured;
+        row.status = crate::session::Status::Idle;
+        row.source_profile = "default".into();
+        support::select_retained_for_test(&mut row);
+        let state = support::build_native_test_app_state(vec![row.clone()]).await;
+        let plan = crate::session::attach_project::plan(
+            &row,
+            "default",
+            added.path(),
+            ExistingBranch::Refuse,
+        )
+        .unwrap();
+        let storage = crate::session::Storage::open_unwatched("default").unwrap();
+        let mut newer = row.clone();
+        newer.arm_acp_establishment(&storage, None).unwrap();
+        support::seed_instances_on_disk_for_test("default", vec![newer]);
+        let before = std::fs::read(storage.sessions_path()).unwrap();
+        let refs = repo.references().unwrap().count();
+        let id = row.id.clone();
+
+        let refusal = run_attachment(&state, "default", &id, move |store| {
+            crate::session::attach_project::attach_planned(store, &row.id, &row, plan, None)
+        })
+        .await
+        .unwrap_err();
+
+        assert!(
+            refusal.is::<AttachmentConversationUnconfirmed>(),
+            "{refusal:#}"
+        );
+        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+        assert_eq!(repo.references().unwrap().count(), refs);
     }
 
     #[tokio::test]
@@ -791,9 +1083,11 @@ mod tests {
             crate::session::Instance::new("attach-switched-agent", dir.path().to_str().unwrap());
         inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
+        inst.source_profile = "default".into();
         inst.tool = "claude".to_string();
         inst.agent_name = Some("codex".to_string());
         inst.acp_session_id = Some("retained-codex".into());
+        support::select_retained_for_test(&mut inst);
         let id = inst.id.clone();
         support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));

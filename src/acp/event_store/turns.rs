@@ -9,8 +9,8 @@ use rusqlite::{params, OptionalExtension};
 use std::sync::Arc;
 
 use super::{
-    decode_logged, logged, query_strings, ControlKnowledge, EventStore, StoredEvent,
-    NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
+    decode_logged, logged, query_strings, try_query_strings, ControlKnowledge, EventStore,
+    StoredEvent, NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
 };
 use crate::acp::approvals::{Approval, Nonce};
 use crate::acp::state::{
@@ -232,15 +232,55 @@ const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
        AND json_extract(e.event_json, '$.SubagentUpdated.subagent.parent_session_id') = ?2
      ORDER BY g.first ASC";
 
+/// The latest snapshot of every subagent of ACP conversation `?2`, by first announcement: its
+/// children, and theirs through the parent each row names. A session's log can hold several
+/// conversations, and a tool change starts one without an event, so position does not tell them
+/// apart. The exception is a clear made while `?2` was current: an adapter that clears on its own
+/// can keep the id, so earlier children are left out. A row without a parent is kept, so that
+/// decoding fails on it.
+const LATEST_SUBAGENTS_SQL: &str = "WITH RECURSIVE logged AS MATERIALIZED (
+       SELECT seq,
+              json_extract(event_json, '$.SubagentUpdated.subagent.session_id') AS child,
+              json_extract(event_json, '$.SubagentUpdated.subagent.parent_session_id') AS parent
+       FROM acp_events
+       WHERE session_id = ?1
+         AND discriminant = 'SubagentUpdated'
+         AND seq > COALESCE((
+             SELECT MAX(c.seq) FROM acp_events c
+             WHERE c.session_id = ?1
+               AND c.discriminant = 'SessionCleared'
+               AND ?2 = (SELECT json_extract(a.event_json, '$.AcpSessionAssigned.acp_session_id')
+                         FROM acp_events a
+                         WHERE a.session_id = ?1
+                           AND a.discriminant = 'AcpSessionAssigned'
+                           AND a.seq < c.seq
+                         ORDER BY a.seq DESC LIMIT 1)), 0)),
+     conversation(id) AS (
+       SELECT ?2
+       UNION
+       SELECT logged.child FROM logged JOIN conversation ON logged.parent = conversation.id),
+     g AS (
+       SELECT MIN(seq) AS first, MAX(seq) AS last
+       FROM logged
+       WHERE parent IS NULL OR parent IN (SELECT id FROM conversation)
+       GROUP BY child)
+     SELECT e.event_json
+     FROM g JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
+     ORDER BY g.first ASC";
+
 /// Every subagent the log holds after the last `AgentSwitched`.
-const LOGGED_SUBAGENT_IDS_SQL: &str = "SELECT DISTINCT
-            json_extract(event_json, '$.SubagentUpdated.subagent.session_id')
+/// SQLite takes the bare parent column from the `MAX(seq)` row.
+const LOGGED_SUBAGENT_PARENTS_SQL: &str = "SELECT
+            json_extract(event_json, '$.SubagentUpdated.subagent.session_id'),
+            json_extract(event_json, '$.SubagentUpdated.subagent.parent_session_id'),
+            MAX(seq)
      FROM acp_events
      WHERE session_id = ?1
        AND discriminant = 'SubagentUpdated'
        AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
                            WHERE session_id = ?1
-                             AND discriminant = 'AgentSwitched'), 0)";
+                             AND discriminant = 'AgentSwitched'), 0)
+     GROUP BY 1";
 
 /// Group child allocations once for all retained workflow parents.
 fn workflow_agents(
@@ -833,16 +873,50 @@ impl EventStore {
             .collect()
     }
 
-    /// Every subagent the log holds, so a `session/load` replay leaves them as logged.
-    pub fn logged_subagent_ids(&self, session_id: &str) -> std::collections::HashSet<String> {
-        query_strings(
+    /// The latest snapshot of each subagent of ACP session `fork_from`, oldest first, for a fork
+    /// of it.
+    pub fn latest_subagents(
+        &self,
+        session_id: &str,
+        fork_from: &str,
+    ) -> rusqlite::Result<Vec<SubagentRecord>> {
+        let rows = try_query_strings(
             &self.conn(),
-            LOGGED_SUBAGENT_IDS_SQL,
-            "logged_subagent_ids",
+            LATEST_SUBAGENTS_SQL,
+            params![session_id, fork_from],
+        )?;
+        // A row that does not decode to its indexed kind fails the read, so a fork never
+        // copies a short roster.
+        let failure = |error: Box<dyn std::error::Error + Send + Sync>| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error)
+        };
+        rows.iter()
+            .map(|json| match serde_json::from_str(json) {
+                Ok(Event::SubagentUpdated { subagent, .. }) => Ok(subagent),
+                Ok(_) => Err(failure("a subagent row holds another event".into())),
+                Err(error) => Err(failure(Box::new(error))),
+            })
+            .collect()
+    }
+
+    /// Every subagent the log holds, with the parent of its latest snapshot, so a
+    /// `session/load` replay leaves them as logged.
+    pub fn logged_subagent_parents(&self, session_id: &str) -> HashMap<String, String> {
+        let what = "logged_subagent_parents";
+        let conn = self.conn();
+        let Some(mut stmt) = logged(
+            conn.prepare_cached(LOGGED_SUBAGENT_PARENTS_SQL),
+            what,
             session_id,
-        )
-        .into_iter()
-        .collect()
+        ) else {
+            return HashMap::new();
+        };
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        });
+        logged(rows, what, session_id)
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
     }
 
     fn has_open_subagent(&self, session_id: &str) -> Result<bool> {
@@ -1861,6 +1935,128 @@ mod tests {
         }
     }
 
+    /// A fork copies the latest snapshot of each child of the forked conversation, oldest first,
+    /// and none of another conversation in the same log.
+    #[test]
+    fn latest_subagents_are_those_of_the_forked_conversation() {
+        let (_tmp, store) = open_store(1000);
+        let assigned = |id: &str| Event::AcpSessionAssigned {
+            acp_session_id: id.into(),
+            connection_ready: false,
+            native_subject: None,
+        };
+        let child = |id: &str, parent: &str| Event::SubagentUpdated {
+            subagent: serde_json::from_value(serde_json::json!({
+                "session_id": id, "parent_session_id": parent, "state": "idle"
+            }))
+            .unwrap(),
+            at: crate::time::Timestamp::now(),
+        };
+        let switched = || Event::AgentSwitched {
+            from: "claude".into(),
+            to: "codex".into(),
+            reason: "user".into(),
+        };
+        let (a, b) = (|| assigned("A"), || assigned("B"));
+        let (a1, b1) = (|| child("a1", "A"), || child("b1", "B"));
+        // (events, the forked conversation, its children)
+        let cases: Vec<(Vec<Event>, &str, &[&str])> = vec![
+            // A tool change assigns B with no reset event.
+            (vec![a(), a1(), b()], "B", &[]),
+            (vec![a(), a1(), b()], "A", &["a1"]),
+            (vec![a(), a1(), b(), b1()], "B", &["b1"]),
+            (vec![a(), a1(), b(), b1(), a()], "A", &["a1"]),
+            (vec![a(), a1(), a(), child("a2", "A")], "A", &["a1", "a2"]),
+            (vec![a(), a1(), child("n", "a1")], "A", &["a1", "n"]),
+            // A fork stores its copied children before its assignment.
+            (vec![a1(), child("n", "a1"), a()], "A", &["a1", "n"]),
+            // A switch is published after its replacement's assignment and early children.
+            (vec![a(), a1(), b(), b1(), switched()], "B", &["b1"]),
+            // An adapter that clears on its own keeps the id.
+            (
+                vec![a(), a1(), Event::SessionCleared, a(), child("a2", "A")],
+                "A",
+                &["a2"],
+            ),
+            (
+                vec![a(), a1(), b(), Event::SessionCleared, a()],
+                "A",
+                &["a1"],
+            ),
+            (
+                vec![child("z", "A"), a1(), child("z", "A")],
+                "A",
+                &["z", "a1"],
+            ),
+        ];
+        for (i, (events, forked, expected)) in cases.into_iter().enumerate() {
+            let id = format!("p-{i}");
+            record_from(&store, &id, 1, events);
+            let found = store.latest_subagents(&id, forked).unwrap();
+            let found: Vec<_> = found.iter().map(|c| c.session_id.as_str()).collect();
+            assert_eq!(found, expected, "case {i}");
+        }
+        let mut renamed = child("a1", "A");
+        if let Event::SubagentUpdated { subagent, .. } = &mut renamed {
+            subagent.title = Some("latest".into());
+        }
+        record_from(&store, "renamed", 1, [a1(), renamed]);
+        let found = store.latest_subagents("renamed", "A").unwrap();
+        assert_eq!(found[0].title.as_deref(), Some("latest"));
+    }
+
+    /// The logged parent is the latest snapshot's, as a later fork attempt stores it.
+    #[test]
+    fn logged_subagent_parents_are_the_latest_snapshots() {
+        let (_tmp, store) = open_store(1000);
+        let child = |id: &str, parent: &str| Event::SubagentUpdated {
+            subagent: serde_json::from_value(serde_json::json!({
+                "session_id": id, "parent_session_id": parent, "state": "idle"
+            }))
+            .unwrap(),
+            at: crate::time::Timestamp::now(),
+        };
+        let rows = [
+            child("a", "fork-1"),
+            child("b", "fork-1"),
+            child("a", "fork-2"),
+        ];
+        record_from(&store, "fork", 1, rows);
+        let parents = store.logged_subagent_parents("fork");
+        assert_eq!(
+            (parents.len(), parents["a"].as_str(), parents["b"].as_str()),
+            (2, "fork-2", "fork-1")
+        );
+    }
+
+    /// A selected row that does not decode to a subagent snapshot fails the read instead of
+    /// shortening it.
+    #[test]
+    fn latest_subagents_report_an_undecodable_row() {
+        let wrong_type = r#"{"SubagentUpdated":{"subagent":{"session_id":"c","parent_session_id":"acp-1","runs":"x"},"at":0}}"#;
+        let other_variant = r#"{"AcpSessionAssigned":{"acp_session_id":"acp-1"}}"#;
+        for json in [wrong_type, other_variant] {
+            let (_tmp, store) = open_store(1000);
+            let assigned = Event::AcpSessionAssigned {
+                acp_session_id: "acp-1".into(),
+                connection_ready: false,
+                native_subject: None,
+            };
+            record_from(&store, "parent", 1, [assigned]);
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO acp_events (session_id, seq, event_json, created_at, discriminant)
+                     VALUES ('parent', 2, ?1, 0, 'SubagentUpdated')",
+                    params![json],
+                )
+                .unwrap();
+            assert!(store.latest_subagents("parent", "acp-1").is_err(), "{json}");
+        }
+    }
+
+    /// Only working children come back, in announcement order, without a
+    /// subagent's own children.
     #[test]
     fn active_subagents_stay_in_announcement_order() {
         use crate::acp::state::SubagentState;

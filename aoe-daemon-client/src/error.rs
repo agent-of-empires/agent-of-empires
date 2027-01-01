@@ -122,6 +122,9 @@ pub enum ApiErrorCode {
     CleanupPlanCapacity,
     RenameNotApplied,
     QueueClearNotSaved,
+    /// The Session's conversation is not confirmed, so no project was attached. Choose Retry if
+    /// offered, or Start fresh, in the web dashboard before adding the project again.
+    SessionChangesUnsaved,
     /// The Client withdrew this queue removal (`POST .../queue/{promptId}/keep`) before it ran.
     QueueRemovalWithdrawn,
     /// The project path is not a directory on the Daemon host.
@@ -354,6 +357,7 @@ impl ApiErrorCode {
             Self::CleanupPlanCapacity => "cleanup_plan_capacity",
             Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
+            Self::SessionChangesUnsaved => "session_changes_unsaved",
             Self::QueueRemovalWithdrawn => "queue_removal_withdrawn",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
@@ -645,7 +649,8 @@ impl ApiErrorCode {
             | Self::MaintenanceUnavailable
             | Self::RenameNotApplied
             | Self::WorkerNotReady
-            | Self::AcpControlStateUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::AcpControlStateUnavailable
+            | Self::SessionChangesUnsaved => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
             ) => StatusCode::SERVICE_UNAVAILABLE,
@@ -735,6 +740,7 @@ impl ApiErrorCode {
             b"cleanup_plan_capacity" => Self::CleanupPlanCapacity,
             b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
+            b"session_changes_unsaved" => Self::SessionChangesUnsaved,
             b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"spawn_cancelled" => Self::SpawnCancelled,
@@ -1384,6 +1390,7 @@ mod tests {
             CleanupPlanCapacity,
             RenameNotApplied,
             QueueClearNotSaved,
+            SessionChangesUnsaved,
             QueueRemovalWithdrawn,
             WorkingDirMissing,
             BranchNotFound,

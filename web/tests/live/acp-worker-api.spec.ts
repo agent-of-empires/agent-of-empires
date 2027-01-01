@@ -48,12 +48,14 @@ test("DELETE /acp refuses terminal view and durably stops a structured worker", 
   const { serve, sessionId } = await startAcpSession(spawnServe, {
     title: "acp-shutdown",
     tool: "claude",
+    acpAdapterMode: "managed-claude",
     seedFn: ({ env }) => {
       env.AOE_LOG_LEVEL = "debug";
     },
   });
   const nativeSessionId = await seedNativeTranscript(serve, sessionId);
-  expect((await postAcp(serve.baseUrl, sessionId, "/disable")).ok).toBeTruthy();
+  const disable = await postAcp(serve.baseUrl, sessionId, "/disable");
+  expect(disable.ok, `POST /acp/disable: ${disable.status} ${await disable.text()}`).toBeTruthy();
   const shutdown = () => fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp`, { method: "DELETE" });
   expect((await shutdown()).status).toBe(409);
   expect(await isStructured(serve.baseUrl, sessionId)).toBeFalsy();

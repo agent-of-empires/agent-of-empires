@@ -14,7 +14,7 @@ pub(super) const LEGACY_AGENT: (&str, &str) = ("claude-code", "claude");
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentSpec {
     pub command: String,
     pub args: Vec<String>,

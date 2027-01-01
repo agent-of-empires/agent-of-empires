@@ -805,21 +805,45 @@ host_only = true
     );
 }
 
-/// Installs the approved plugin `aoe.zeta`, providing ACP agent `zeta` for tool `zeta`, with
-/// `extra` TOML appended to its manifest. Bind an isolated app directory and
-/// `crate::plugin::ReloadRegistryOnDrop` around the caller.
+/// [`install_acp_plugin`] for `zeta`.
 #[cfg(test)]
 pub(crate) fn install_zeta_acp_plugin(extra: &str) {
-    let dir = crate::plugin::plugins_dir().unwrap().join("aoe.zeta");
+    install_acp_plugin("zeta", extra);
+}
+
+/// Record that a worker of `row` ran conversation `sid` from the host store `store`.
+pub fn observe_host_store(row: &mut crate::session::Instance, sid: &str, store: PathBuf) {
+    row.agent_session_binding = Some(crate::session::ConversationBinding {
+        session_id: sid.into(),
+        provenance: crate::session::ConversationProvenance::Observed,
+        transcript_path: None,
+        execution: Some(crate::session::ExecutionBinding {
+            agent: "claude".into(),
+            stores: vec![store],
+            configuration: vec![],
+            cwd: row.project_path.clone().into(),
+            cwd_filesystem: "host".into(),
+            filesystem: "host".into(),
+            exported_default_store: None,
+        }),
+    });
+}
+
+/// Installs the approved plugin `aoe.<tool>`, providing ACP agent `<tool>` for that tool, with
+/// `extra` TOML appended to its manifest; a bundled `tool` is taken over. Bind an isolated app
+/// directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
+pub fn install_acp_plugin(tool: &str, extra: &str) {
+    let id = format!("aoe.{tool}");
+    let dir = crate::plugin::plugins_dir().unwrap().join(&id);
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::write(dir.join("bin/proxy"), "").unwrap();
     install_agent_plugin(
-        "aoe.zeta",
+        &id,
         &format!(
-            "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 37\n\
+            "id = \"{id}\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 37\n\
              capabilities = [\"acp.agent.provide\"]\n\
-             [[agent_integrations]]\ntool = \"zeta\"\n\
-             [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
+             [[agent_integrations]]\ntool = \"{tool}\"\n\
+             [agent_integrations.acp]\nid = \"{tool}\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"neutral_boot\"\n\
              [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
              protocol_version = 2\nprimitive_schema_version = 4\n{extra}"

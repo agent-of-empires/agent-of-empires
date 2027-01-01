@@ -235,6 +235,11 @@ type ResumeDispatchGate = (
 #[cfg(test)]
 static RESUME_DISPATCH_GATE: std::sync::Mutex<Option<ResumeDispatchGate>> =
     std::sync::Mutex::new(None);
+#[cfg(test)]
+tokio::task_local! {
+    static OPEN_TURN_DEFERRED: std::cell::Cell<bool>;
+}
+
 async fn defer_control_refusal(
     state: &Arc<AppState>,
     id: &str,
@@ -983,6 +988,10 @@ pub async fn reconcile_acp_workers(
                 continue;
             }
             None => {
+                #[cfg(test)]
+                {
+                    _ = OPEN_TURN_DEFERRED.try_with(|deferred| deferred.set(true));
+                }
                 if restart_requested.contains(&id) {
                     supervisor.note_explicit_retry(&id);
                 }
@@ -3343,6 +3352,13 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_purge_cancels_a_resume_that_waits_for_its_guards() {
+        for contend in [false, true] {
+            purge_cancels_guarded_resume(contend).await;
+        }
+    }
+
+    async fn purge_cancels_guarded_resume(contend: bool) {
+        use crate::acp::startup_claim::retry_test_gate::RevertGate;
         use crate::daemon::{DeleteSessionBody, PurgeOutcome};
         use crate::server::api::sessions::purge_session_artifacts;
 
@@ -3357,15 +3373,88 @@ mod tests {
             format!("events: {:?}", state.acp_event_store.replay_from(id, 0))
         });
         let _guard = state.instance_lock(id).await.lock_owned().await;
-        let tick = tokio::spawn({
-            let state = Arc::clone(&state);
-            async move { Tick::default().run(&state).await }
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while state.acp_supervisor.worker_state(id).await != AcpWorkerState::Resuming {
-            assert!(Instant::now() < deadline, "the resume was never admitted");
-            tokio::task::yield_now().await;
-        }
+        let (launch_gate, mut admitted) = RevertGate::arm(&format!("{id}#resume-guards"));
+        let mut probe = contend.then(|| RevertGate::arm(&format!("{id}#open turn")));
+        let timeout = Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut tick = Tick::default();
+        let mut first = true;
+        let running_pass = loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the resume was never admitted"
+            );
+            let mut pass = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move {
+                    let deferred = OPEN_TURN_DEFERRED
+                        .scope(std::cell::Cell::new(false), async {
+                            tick.run(&state).await;
+                            OPEN_TURN_DEFERRED.with(std::cell::Cell::get)
+                        })
+                        .await;
+                    (tick, deferred)
+                }
+            });
+            let holder = if let Some((gate, reached)) = probe.take() {
+                tokio::select! {
+                    result = tokio::time::timeout_at(deadline, reached) => result.unwrap().unwrap(),
+                    _ = &mut pass => panic!("the first pass never reached the open-turn probe"),
+                }
+                let (locked, held) = tokio::sync::oneshot::channel();
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let supervisor = Arc::clone(&state.acp_supervisor);
+                let holder = tokio::task::spawn_blocking(move || {
+                    supervisor.test_with_lifecycle_lock(|| {
+                        locked.send(()).unwrap();
+                        _ = released.recv_timeout(timeout);
+                    });
+                });
+                tokio::time::timeout_at(deadline, held)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                gate.release();
+                Some((release, holder))
+            } else {
+                None
+            };
+            let outcome = tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    result = &mut admitted => { result.unwrap(); None }
+                    result = &mut pass => Some(result.unwrap()),
+                }
+            })
+            .await;
+            let forced = holder.is_some();
+            if let Some((release, holder)) = holder {
+                drop(release);
+                holder.await.unwrap();
+            }
+            let Some((finished, deferred)) = outcome.expect("the resume was never admitted") else {
+                assert!(!forced, "the contended open-turn probe should defer");
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the resume was never admitted"
+                );
+                break pass;
+            };
+            // A completed pass alone is not evidence that retrying is safe.
+            assert!(first && deferred, "pass ended without an eligible deferral");
+            assert_eq!(
+                state.acp_supervisor.worker_state(id).await,
+                AcpWorkerState::Absent
+            );
+            assert!(!finished.attempted.contains(id));
+            assert!(!finished.respawn_history.contains_key(id));
+            tick = finished;
+            first = false;
+        };
+        assert_eq!(
+            state.acp_supervisor.worker_state(id).await,
+            AcpWorkerState::Resuming
+        );
+        launch_gate.release();
 
         let body = DeleteSessionBody::default();
         let outcome = purge_session_artifacts(&state, id, row, &body, None, None, None)
@@ -3376,7 +3465,7 @@ mod tests {
             panic!("the purge kept the session");
         };
         assert!(cleanup_errors.is_empty(), "{cleanup_errors:?}");
-        tick.await.unwrap();
+        running_pass.await.unwrap();
     }
 
     /// An unreadable event log neither spawns nor pins the session: it stays
@@ -3821,15 +3910,16 @@ mod tests {
                 let row = state.instances.read().await.iter()
                     .find(|row| row.id == id).unwrap().clone();
                 let task_transcript = if name != "agent" {
-                let binding = live.client.actual().native_store.as_ref()
-                    .filter(|binding| binding.agent == "claude" && binding.filesystem == "host")
-                    .expect("the actual original owns its Claude resource store").clone();
-                let store_root = binding.stores.first().unwrap();
-                let task_transcript = store_root.join("projects")
-                    .join(crate::session::capture::encode_claude_project_path(&row.project_path))
-                    .join(format!("{}.jsonl", live.sid));
-                std::fs::create_dir_all(task_transcript.parent().unwrap()).unwrap();
-                std::fs::write(&task_transcript, "").unwrap();
+                    assert!(live.client.actual().native_store.is_none(),
+                        "opaque task routing must not require native-store proof");
+                    let store_root = crate::process::worker_registry::load(&id).unwrap()
+                        .expect("the actual resource runner is recorded")
+                        .claude_home.expect("the actual runner records its launch-time task route");
+                    let task_transcript = store_root.join("projects")
+                        .join(crate::session::capture::encode_claude_project_path(&row.project_path))
+                        .join(format!("{}.jsonl", live.sid));
+                    std::fs::create_dir_all(task_transcript.parent().unwrap()).unwrap();
+                    std::fs::write(&task_transcript, "").unwrap();
                     Some(task_transcript)
                 } else {
                     None
@@ -3938,10 +4028,11 @@ mod tests {
                     tokio::time::timeout(Duration::from_secs(10), async {
                         loop {
                             let event = live.client.next_event().await.expect("original task observer");
-                            if let Event::BackgroundTaskFinished { task_id, ended_at, .. } = event {
+                            if let Event::BackgroundTaskFinished { task_id, status, ended_at, .. } = event {
                                 if task_id != "task" {
                                     continue;
                                 }
+                                assert_eq!(status, Some(crate::acp::state::BackgroundTaskStatus::Completed));
                                 assert!(ended_at.is_some(), "the original tailer observed completion");
                                 assert!(state.acp_event_store.replay_from(&id, 0).unwrap().iter().any(|stored| {
                                     stored.metadata.resource_ref == Some(allocation)
@@ -3994,11 +4085,9 @@ mod tests {
                 })
                 .unwrap();
                 test_support::refresh_canonical_metadata_for_test(&scope.state).await;
-                let mut original = test_support::managed_control_session(
+                let mut original = test_support::managed_control_session_with_pinned_adapter(
                     scope,
                     "queue-drain-wake",
-                    "claude",
-                    None,
                 )
                 .await;
                 let id = original.id().to_owned();
@@ -4099,7 +4188,7 @@ mod tests {
                 }
                 let expected_sid = sid.clone();
                 let (sent, mut prompts) = tokio::sync::mpsc::unbounded_channel();
-                let (config, native) = scope.native_peer(
+                let (config, native) = scope.native_peer_with_pinned_adapter(
                     std::path::PathBuf::from(&row.project_path),
                     "claude",
                     "claude",

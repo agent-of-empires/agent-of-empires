@@ -252,6 +252,20 @@ pub(crate) fn instance() -> Value {
             "retired_import": true,
         }],
     });
+    let fork_child = json!({
+        "session_id": "child",
+        "parent_session_id": "parent",
+        "parent_tool_call_id": "call",
+        "title": "t",
+        "description": "d",
+        "state": "idle",
+        "stop_reason": "end_turn",
+        "error": "e",
+        "cancel_capable": true,
+        "model": "m",
+        "background": true,
+        "runs": 70_000
+    });
     let rest2 = json!({
         "hidden_at": when,
         "terminal_info": {"created": true},
@@ -284,10 +298,10 @@ pub(crate) fn instance() -> Value {
             "pi_session_path": "/pi",
             "acp_session_id": "acp",
         }},
-        "resume_probe_failed_sid": "sid",
-        "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
     });
     let rest3 = json!({
+        "resume_probe_failed_sid": "sid",
+        "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
         "mcp_links": ["peer"],
         "notify_on_waiting": true,
         "notify_on_idle": true,
@@ -306,6 +320,8 @@ pub(crate) fn instance() -> Value {
         "acp_session_id": "acp",
         "import_pending": true,
         "fork_pending": "parent",
+        "fork_parent_session_id": "parent-row",
+        "fork_children": [fork_child],
         "fork_source_store": "/store",
         "terminal_rebind_pending": true,
         "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},

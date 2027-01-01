@@ -68,6 +68,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 lease: lease.clone(),
                 container: None,
                 pinned: None,
+                adopted_fork: None,
             },
         );
         drop(workers);
@@ -636,6 +637,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 lease: lease.clone(),
                 container,
                 pinned: None,
+                adopted_fork: None,
             },
         );
         lease
@@ -753,6 +755,7 @@ pub fn spawn_request(session_id: &str) -> SpawnRequest {
         model_config: Default::default(),
         stored_acp_session_id: None,
         fork_from: None,
+        fork_parent_session_id: None,
         sandbox_continuation: super::SandboxContinuation::Persisted,
         seed_history_replay: false,
         prior_conversation: false,
@@ -802,6 +805,7 @@ pub fn runner_config(socket_path: PathBuf) -> SpawnConfig {
         require_load: false,
         prior_conversation: false,
         logged_subagents: Default::default(),
+        fork_children: Default::default(),
         artifact_dir: None,
         proxy: None,
         degraded: None,
@@ -1409,6 +1413,7 @@ pub async fn refused_owned_constructor<S: BroadcastSink>(
             None, // Hello is refused before any native establishment/store claim.
             None,
             false,
+            None,
             None,
             None,
         )
@@ -2033,6 +2038,19 @@ mod capture {
             session_id: &str,
         ) -> anyhow::Result<crate::acp::event_store::ControlKnowledge<bool>> {
             self.durable.unsuccessful_main(session_id)
+        }
+        fn latest_subagents(
+            &self,
+            session_id: &str,
+            fork_from: &str,
+        ) -> rusqlite::Result<Vec<crate::acp::state::SubagentRecord>> {
+            self.durable.latest_subagents(session_id, fork_from)
+        }
+        fn logged_subagent_parents(
+            &self,
+            session_id: &str,
+        ) -> std::collections::HashMap<String, String> {
+            self.durable.logged_subagent_parents(session_id)
         }
         fn unresolved_background_task_ids(&self, session_id: &str) -> Vec<String> {
             self.durable.unresolved_background_task_ids(session_id)

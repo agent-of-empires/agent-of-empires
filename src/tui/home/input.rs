@@ -4410,6 +4410,7 @@ impl HomeView {
             };
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id: acp_id,
+                parent_session_id: None,
                 source_store: None,
             }
         } else {

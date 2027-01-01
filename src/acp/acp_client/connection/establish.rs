@@ -37,6 +37,7 @@ use crate::acp::acp_client::handshake::build_initialize_request;
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::rate_limit::clear_captured_rejections;
 use crate::acp::acp_client::session_identity::ordered_native_request;
+use crate::acp::acp_client::ForkRoster;
 
 /// Fully silent grace after reattaching to an in-flight turn.
 const RESUME_IDLE_GRACE_DEFAULT: Duration = Duration::from_secs(30);
@@ -171,7 +172,7 @@ pub(super) async fn establish(
     // A new adapter process may never report, so an earlier process's
     // identity must not carry over. Cleared before `initialize`, so nothing
     // the new process sends can precede it; a reattach keeps its report.
-    if matches!(ctx.mode, ConnectMode::Fresh) {
+    if matches!(ctx.mode, ConnectMode::Fresh { .. }) {
         shared.emit(Event::AuthStatusUpdated { status: None }).await;
     }
     let initialized = async {
@@ -200,7 +201,7 @@ pub(super) async fn establish(
     let init = match initialized {
         Ok(init) => init,
         Err(error) => {
-            if matches!(ctx.mode, ConnectMode::Fresh) {
+            if matches!(ctx.mode, ConnectMode::Fresh { .. }) {
                 shared
                     .event_tx
                     .close_establishment(Some(
@@ -231,7 +232,7 @@ pub(super) async fn establish(
     ) {
         Ok(hello) => hello,
         Err(error) => {
-            if matches!(ctx.mode, ConnectMode::Fresh) {
+            if matches!(ctx.mode, ConnectMode::Fresh { .. }) {
                 shared
                     .event_tx
                     .close_establishment(Some(
@@ -298,7 +299,7 @@ pub(super) async fn establish(
         };
         _ = tx.send(readiness);
     }
-    if matches!(&ctx.mode, ConnectMode::Fresh) {
+    if matches!(&ctx.mode, ConnectMode::Fresh { .. }) {
         let _guard = shared.ingress.fence.write().await;
         let replay = shared.ingress.finish(None)?;
         shared.apply_replay(replay).await;
@@ -326,7 +327,7 @@ pub(super) async fn establish(
             live_recovery,
             ..
         } => (*in_flight_turn && !*unsuccessful_main, *live_recovery),
-        ConnectMode::Fresh => (false, None),
+        ConnectMode::Fresh { .. } => (false, None),
     };
     shared.adopted_turn_active.store(
         adopted_turn && shared.connection_state.loss().is_none(),
@@ -336,11 +337,13 @@ pub(super) async fn establish(
     if adopted_turn {
         shared.start_turn(now_ms()).await;
     }
+    let (mode, fork_children) = ctx.mode.log_summary();
     info!(
         target: "acp.protocol",
         session = %label,
         load_session_capable,
-        mode = ?ctx.mode,
+        mode,
+        fork_children,
         "initialize handshake complete"
     );
 
@@ -366,15 +369,18 @@ pub(super) async fn establish(
         pending_reset: None,
     };
     session.acp_session_id = match ctx.mode {
-        ConnectMode::Resume { acp_session_id, .. } => {
-            session.resume(acp_session_id, live_recovery).await?
-        }
-        ConnectMode::Fresh => {
+        ConnectMode::Resume {
+            acp_session_id,
+            fork,
+            ..
+        } => session.resume(acp_session_id, live_recovery, fork).await?,
+        ConnectMode::Fresh { fork_children } => {
             session
                 .fresh(
                     init.agent_capabilities.session_capabilities.fork.is_some(),
                     load_session_capable,
                     mcp_servers,
+                    fork_children,
                 )
                 .await?
         }
@@ -466,6 +472,7 @@ impl Session {
         &self,
         stored: String,
         resume_by: Option<tokio::time::Instant>,
+        fork: Option<ForkRoster>,
     ) -> Result<SessionId, agent_client_protocol::Error> {
         let control = self.control.as_ref().ok_or_else(|| {
             acp_internal_error("native adoption requires the owned control protocol".into())
@@ -485,6 +492,10 @@ impl Session {
                 ));
             }
         }
+        if let (Ok(id), Some(fork)) = (&result, fork) {
+            // Inside the replay window: a child that cannot be stored rejects the replay.
+            self.shared.publish_resumed_fork(fork, &id.0).await;
+        }
         self.finish_establishment(result, None).await
     }
 
@@ -493,6 +504,7 @@ impl Session {
         fork_capable: bool,
         load_capable: bool,
         mcp_servers: Vec<McpServer>,
+        fork_children: Vec<crate::acp::state::SubagentRecord>,
     ) -> Result<SessionId, agent_client_protocol::Error> {
         use crate::acp::establishment::{EstablishmentBlockReason, EstablishmentTarget};
         let control = self.control.as_ref().ok_or_else(|| {
@@ -614,6 +626,23 @@ impl Session {
                     if let Some(event) = config_options_event(options) {
                         self.shared
                             .emit_with_constructor(event, constructor.clone())
+                            .await;
+                    }
+                    if let EstablishmentTarget::Fork { session_id: parent } = &attempt.target {
+                        // A new fork id: rows an earlier attempt stored name its old id.
+                        {
+                            let mut logged = self
+                                .shared
+                                .logged_subagents
+                                .lock()
+                                .expect("logged subagents mutex poisoned");
+                            for child in &fork_children {
+                                logged.remove(&child.session_id);
+                            }
+                        }
+                        // Before the establishment settles, so inside its replay window.
+                        self.shared
+                            .publish_fork_children(parent, &id.0, fork_children)
                             .await;
                     }
                     Ok(id)

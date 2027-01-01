@@ -1713,6 +1713,11 @@ impl ProjectionState {
             );
             certified_clear_after_seq = seal.as_ref().and_then(|seal| seal.clear_after_seq().ok());
             let resolution = if let (Some(receipt), Some(seal)) = (receipt, seal.as_ref()) {
+                if !already_applied {
+                    sink.establishment_store()
+                        .ok_or(EstablishmentRefusal::Unconfirmed)?
+                        .verify_fork_roster(row, seal)?;
+                }
                 let postimage = row.commit_acp_establishment(
                     store.storage(),
                     receipt,

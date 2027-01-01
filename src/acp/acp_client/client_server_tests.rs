@@ -2140,6 +2140,100 @@ done
         .await;
     }
 
+    /// A fork's copied children are published under the new fork id before its
+    /// session is assigned, even when an earlier attempt stored them, and a refused
+    /// `session/fork` publishes neither.
+    #[tokio::test]
+    async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
+        crate::server::managed::with_managed(|scope| {
+            Box::pin(async move {
+                for (accepted, stored) in [(true, false), (true, true), (false, false)] {
+                    let directory = scope.tempdir();
+                    let (parent_config, _) =
+                        scope.native_peer(directory.path().into(), "claude", "claude", |request| {
+                            let id = request.get("id")?;
+                            let result = match request["method"].as_str().unwrap() {
+                                "initialize" => serde_json::json!({
+                                    "protocolVersion":1,"agentCapabilities":{}
+                                }),
+                                "session/new" => serde_json::json!({"sessionId":"parent"}),
+                                other => panic!("unexpected parent operation: {other}"),
+                            };
+                            Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
+                        });
+                    let original = Box::pin(scope.spawn(parent_config, "fork-roster-parent"))
+                        .await
+                        .unwrap();
+                    original.ready().await;
+                    let (mut config, _) = scope.native_peer(
+                        directory.path().into(),
+                        "claude",
+                        "claude",
+                        move |request| {
+                            let id = request.get("id")?;
+                            let result = match request["method"].as_str().unwrap() {
+                                "initialize" => serde_json::json!({
+                                    "protocolVersion":1,
+                                    "agentCapabilities":{"sessionCapabilities":{"fork":{}}}
+                                }),
+                                "session/fork" if accepted => {
+                                    serde_json::json!({"sessionId":"child"})
+                                }
+                                "session/fork" => {
+                                    return Some(serde_json::json!({
+                                        "jsonrpc":"2.0","id":id,
+                                        "error":{"code":-32603,"message":"refused"}
+                                    }))
+                                }
+                                "session/cancel" => return None,
+                                other => panic!("unexpected child operation: {other}"),
+                            };
+                            Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
+                        },
+                    );
+                    config.fork_children = vec![serde_json::from_value(serde_json::json!({
+                        "session_id":"c1","parent_session_id":"parent","state":"running"
+                    }))
+                    .unwrap()];
+                    if stored {
+                        config.logged_subagents.insert("c1".into());
+                    }
+                    let mut child =
+                        Box::pin(scope.fork_after(original, config, "fork-roster-child")).await;
+                    let mut kinds = Vec::new();
+                    loop {
+                        let event =
+                            tokio::time::timeout(Duration::from_secs(10), child.next_event())
+                                .await
+                                .expect("the fork reaches an outcome")
+                                .expect("publications remain open");
+                        match event {
+                            Event::SubagentUpdated { subagent, .. } => kinds.push(format!(
+                                "child {:?} {}",
+                                subagent.state, subagent.parent_session_id
+                            )),
+                            Event::AcpSessionAssigned { .. } => {
+                                kinds.push("assigned".into());
+                                break;
+                            }
+                            Event::AgentStartupError { .. } | Event::Stopped { .. } => break,
+                            _ => {}
+                        }
+                    }
+                    let expected: &[&str] = if accepted {
+                        &["child Idle child", "assigned"]
+                    } else {
+                        &[]
+                    };
+                    assert_eq!(kinds, expected, "accepted={accepted} stored={stored}");
+                    _ = child.shutdown().await;
+                    scope.finish_conversation_case().await;
+                }
+            })
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn native_fork_certifies_pre_result_user_history_once_without_current_scope() {
         crate::server::managed::with_managed(|scope| {
@@ -3110,6 +3204,95 @@ done
         .await;
     }
 
+    /// A definitive Fork refusal retains the original seed. The explicit retry
+    /// of that same row must issue another Fork, never New or a context reset.
+    #[tokio::test]
+    async fn a_refused_fork_keeps_its_seed_for_the_next_start() {
+        use crate::acp::establishment::{
+            EstablishmentExpected, EstablishmentRecoveryAction, EstablishmentRecoveryRequest,
+        };
+        use axum::{
+            extract::{Path as AxumPath, State},
+            response::IntoResponse,
+            Json,
+        };
+        use serde_json::json;
+
+        crate::server::managed::with_managed(|scope| Box::pin(async move {
+            let directory = scope.tempdir();
+            let (parent_config, _) = scope.native_peer(
+                directory.path().into(), "claude", "claude", |request| {
+                    let id = request.get("id")?;
+                    let result = match request["method"].as_str().unwrap() {
+                        "initialize" => json!({"protocolVersion":1,"agentCapabilities":{}}),
+                        "session/new" => json!({"sessionId":"retry-fork-parent"}),
+                        method => panic!("unexpected parent operation: {method}"),
+                    };
+                    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+                },
+            );
+            let parent = scope.spawn(parent_config, "retry-fork-parent").await.unwrap();
+            let fork_response = |request: &serde_json::Value, refused| {
+                let id = request.get("id")?;
+                let result = match request["method"].as_str().unwrap() {
+                    "initialize" => json!({
+                        "protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"fork":{}}}
+                    }),
+                    "session/fork" => {
+                        assert_eq!(request["params"]["sessionId"], "retry-fork-parent");
+                        if refused {
+                            return Some(json!({"jsonrpc":"2.0","id":id,
+                                "error":{"code":-32603,"message":"fixture refused the fork"}}));
+                        }
+                        json!({"sessionId":"retried-fork-native"})
+                    }
+                    "session/cancel" => return None,
+                    method => panic!("a retry must never open an empty conversation: {method}"),
+                };
+                Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+            };
+            let (first, first_peer) = scope.native_peer(directory.path().into(), "claude", "claude",
+                move |request| fork_response(request, true));
+            let mut child = scope.fork_after(parent, first, "retry-fork-child").await;
+            let failed = events_until(&mut child, |event| matches!(event, Event::AgentStartupError { .. })).await;
+            assert!(!failed.iter().any(|event| matches!(event,
+                Event::SessionContextReset { .. } | Event::AcpSessionAssigned { .. })));
+            let id = child.id.clone();
+            let storage = crate::session::Storage::open_reference("test").unwrap();
+            let row = storage.load_instances_complete().unwrap().into_iter().find(|row| row.id == id).unwrap();
+            assert_eq!(row.fork_pending.as_deref(), Some("retry-fork-parent"));
+            assert_eq!(row.import_pending, Some(true));
+            assert!(row.acp_session_id.is_none());
+            let recovery = EstablishmentRecoveryRequest {
+                revision: EstablishmentExpected::capture(&row, &storage).unwrap().revision().unwrap(),
+                action: EstablishmentRecoveryAction::Same,
+            };
+            let (next, next_peer) = scope.native_peer(directory.path().into(), "claude", "claude",
+                move |request| fork_response(request, false));
+            let observer = scope.bind_external_launch(&id, next);
+            let response = Box::pin(crate::server::api::restart_acp(
+                State(scope.state.clone()), AxumPath(id.clone()),
+                Ok(Json(serde_json::from_value(json!({"recovery": recovery})).unwrap())),
+            )).await.into_response();
+            assert!(response.status().is_success(), "dashboard retry returned {}", response.status());
+            let retried = scope.observe_external_resume(id, observer).await;
+            retried.ready().await;
+            scope.state.acp_supervisor.flush_session_events(&retried.id).await.unwrap();
+            // Retry reseeds the fork journal; its sequence numbers do not order
+            // frames that were buffered from the first attempt.
+            let assigned = scope.state.acp_event_store.replay_from(&retried.id, 0).unwrap();
+            assert!(assigned.iter().any(|entry| matches!(entry.event.as_ref(),
+                Event::AcpSessionAssigned { acp_session_id, connection_ready: true, .. }
+                    if acp_session_id == "retried-fork-native")));
+            assert!(!assigned.iter().any(|entry| matches!(entry.event.as_ref(), Event::SessionContextReset { .. })));
+            for peer in [first_peer, next_peer] {
+                assert_eq!(peer.requests().into_iter().filter(|method| matches!(method.as_str(),
+                    "session/new" | "session/load" | "session/fork")).collect::<Vec<_>>(), ["session/fork"]);
+            }
+            retried.shutdown().await.unwrap();
+        })).await;
+    }
+
     /// Reset must not reattribute pending tools or background work to a new conversation.
     #[tokio::test]
     #[serial_test::serial]
@@ -3124,20 +3307,58 @@ done
             tracking: Some(observe), ..Default::default()
         });
         let agent_key = if kind == "agent" { "gemini" } else { "claude" };
-        let (config, peer) = scope.native_peer(dir.path().into(), agent_key, agent_key, move |request| {
-            let id = request.get("id")?;
-            Some(match request["method"].as_str().unwrap() {
-                "initialize" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}}),
-                "session/new" => {
-                    assert!(!new_seen, "busy reset cannot issue another Native New");
-                    new_seen = true;
-                    serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":native_id}})
-                }
-                "session/prompt" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
-                "session/cancel" => return None,
-                other => panic!("unexpected Native input: {other}"),
-            })
-        });
+        let update_path = dir.path().join("background-update.jsonl");
+        let capture = dir.path().join("captured-requests.jsonl");
+        let (config, peer) = if kind == "task" {
+            // Keep the opaque script launch. It must track its effective Claude
+            // route without receiving permission to bind a native conversation.
+            let script = dir.path().join("opaque-task-agent.sh");
+            std::fs::write(&script, r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$2"
+  id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+  case $line in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"%s"}}}\n' "$id" "$4" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$3"
+      while [ ! -f "$1" ]; do sleep 0.01; done
+      cat "$1" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"#).unwrap();
+            let mut config = reset_fake_spawn_config(&script, dir.path());
+            config.agent_key = "claude".into();
+            config.tool = "claude".into();
+            config.spec.args.extend([
+                update_path.to_string_lossy().into_owned(),
+                capture.to_string_lossy().into_owned(),
+                native_id,
+                crate::acp::agent_compat::CLAUDE_AGENT_ACP_MIN_VERSION.to_string(),
+            ]);
+            let route = dir.path().join("custom-claude");
+            std::fs::create_dir(&route).unwrap();
+            config.host_environment.push(("CLAUDE_CONFIG_DIR".into(), route.display().to_string()));
+            (config, None)
+        } else {
+            let (config, peer) = scope.native_peer(dir.path().into(), agent_key, agent_key, move |request| {
+                let id = request.get("id")?;
+                Some(match request["method"].as_str().unwrap() {
+                    "initialize" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}}),
+                    "session/new" => {
+                        assert!(!new_seen, "busy reset cannot issue another Native New");
+                        new_seen = true;
+                        serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":native_id}})
+                    }
+                    "session/prompt" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                    "session/cancel" => return None,
+                    other => panic!("unexpected Native input: {other}"),
+                })
+            });
+            (config, Some(peer))
+        };
         let mut client = scope.spawn(config, format!("reset-open-{kind}")).await.unwrap();
         client.ready().await;
         let tracking = tokio::time::timeout(Duration::from_secs(10), observed).await
@@ -3145,10 +3366,11 @@ done
         let selected = client.selected_native_session();
         let actual = client.actual();
         let project = if kind == "task" {
-            let store = actual.native_store.as_ref()
-                .filter(|store| store.agent == "claude" && store.filesystem == "host")
-                .and_then(|store| store.stores.first()).expect("the actual Claude Bash namespace");
-            store.join("projects").join(crate::session::capture::encode_claude_project_path(&dir.path().to_string_lossy()))
+            assert!(actual.native_store.is_none(), "the script has no proven native store");
+            let record = crate::process::worker_registry::load_strict(&client.id).unwrap().unwrap();
+            let route = record.claude_home.expect("the runner records its actual task-tail route");
+            assert_eq!(route, dir.path().join("custom-claude"));
+            route.join("projects").join(crate::session::capture::encode_claude_project_path(&dir.path().to_string_lossy()))
         } else {
             dir.path().to_path_buf()
         };
@@ -3186,9 +3408,16 @@ done
             ),
             _ => unreachable!(),
         };
-        peer.send(serde_json::json!({
+        let frame = serde_json::json!({
             "jsonrpc":"2.0","method":"session/update","params":{"sessionId":selected,"update":update}
-        })).await;
+        });
+        if let Some(peer) = &peer {
+            peer.send(frame).await;
+        } else {
+            let prepared = update_path.with_extension("ready");
+            std::fs::write(&prepared, format!("{frame}\n")).unwrap();
+            std::fs::rename(prepared, &update_path).unwrap();
+        }
         events_until(&mut client, is_started).await;
         if kind != "tool" {
             let history = scope.state.acp_event_store.replay_from(&client.id, 0).unwrap();
@@ -3221,7 +3450,11 @@ done
             events.last(),
             Some(Event::PromptRejected { reason, text, .. }) if reason == "agent_busy" && text == "/new"
         ));
-        assert_eq!(peer.requests().iter().filter(|method| method.as_str() == "session/new").count(), 1);
+        if let Some(peer) = peer {
+            assert_eq!(peer.requests().iter().filter(|method| method.as_str() == "session/new").count(), 1);
+        } else {
+            assert_eq!(requests(&capture, "session/new"), 1);
+        }
         client.shutdown().await.expect("shut down the fixture client");
     } })).await;
     }
