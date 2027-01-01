@@ -240,6 +240,24 @@ describe("SessionWizard last-project memory", () => {
       expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "newer"]]);
     });
 
+    it("restores the hold with a plain draft that Terminal view cannot send", async () => {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify([["initialPrompt", "keep me"]]));
+      fetchSettings.mockResolvedValue({ acp: { structured_view: "auto" } });
+      const { getByText } = renderWizard();
+      await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
+      expect(message().value).toBe("keep me");
+      await clickLaunch(getByText);
+      await waitFor(() =>
+        expect(screen.getByTestId("session-wizard").textContent).toContain("First message will not be sent"),
+      );
+      expect(createSession).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Discard message" }));
+      await waitFor(() => expect(screen.queryByLabelText("First message")).toBeNull());
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      expect(createSession.mock.calls[0][0].initial_prompt).toBeUndefined();
+    });
+
     it("a refused launch keeps it", async () => {
       createSession.mockResolvedValue({ ok: false, error: "nope" });
       const { getByText } = renderWizard();

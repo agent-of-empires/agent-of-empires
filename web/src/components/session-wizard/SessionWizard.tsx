@@ -521,7 +521,7 @@ export function SessionWizard({
   // The failure box grows the footer and shrinks the form above it; keep the pull box it blames in view.
   useEffect(() => {
     if (state.failure && failureFields(state.failure).includes("pullLatestImage"))
-      pullLatestRef.current?.scrollIntoView({ block: "nearest" });
+      pullLatestRef.current?.scrollIntoView?.({ block: "nearest" });
   }, [state.failure]);
   const offline = useServerDown();
   const [progress, setProgress] = useState<CreateProgress | null>(restore?.progress ?? null);
@@ -600,9 +600,17 @@ export function SessionWizard({
   const [defaultsFailed, setDefaultsFailed] = useState<string | null>(null);
   // A retry after the first load failed, rerun without resetting the form's edits.
   const [defaultsReload, setDefaultsReload] = useState(0);
-  // A plain First message typed before the settings confirmed the runtime. It stays shown
-  // when the loaded settings pick Terminal, so the user can copy or discard it.
-  const [unconfirmedPromptTyped, setUnconfirmedPromptTyped] = useState(false);
+  // A plain First message typed before the settings confirmed the runtime, or restored
+  // from the draft. It stays shown when Terminal view cannot send it, so the user can
+  // copy or discard it.
+  const [unconfirmedPromptTyped, setUnconfirmedPromptTyped] = useState(() => {
+    if (!plain || showPrompt || nameOnly) return false;
+    const prompt = draft.reduce<string>(
+      (value, [field, next]) => (field === "initialPrompt" ? String(next ?? "") : value),
+      "",
+    );
+    return prompt.trim() !== "";
+  });
   const defaultsReady = defaultsProfile !== null && defaultsProfile === (state.data.profile || servedProfile);
   // Read inside handleChange without a new callback identity.
   const settingsReadNow = useLatestReader(defaultsReady && commandMaps !== EMPTY_COMMAND_MAPS);
@@ -879,15 +887,24 @@ export function SessionWizard({
       editsSincePick.current.add(field);
       editedRef.current.add(field);
       touchedRef.current = true;
-      // A direct Agent or override edit picks the runtime, so its hide of First message is explicit.
-      if (field === "tool" || field === "commandOverride") setUnconfirmedPromptTyped(false);
+      // An Agent or command edit that keeps the same runtime keeps a held First message.
+      if (field === "tool" || field === "commandOverride") {
+        const current = dataRef.current;
+        const next = applyEdits(current, [[field, value]], agents);
+        const runtime = (data: WizardData) =>
+          structuredAvailable(
+            agents.find((a) => a.name === data.tool),
+            data,
+          ) && data.useStructuredView;
+        if (runtime(current) !== runtime(next)) setUnconfirmedPromptTyped(false);
+      }
       if (field === "initialPrompt" && !showPrompt) {
         if (String(value).trim() === "") setUnconfirmedPromptTyped(false);
         else if (!settingsReadNow() && !nameOnly) setUnconfirmedPromptTyped(true);
       }
       dispatch({ type: "SET_FIELD", field, value });
     },
-    [showPrompt, nameOnly, settingsReadNow],
+    [showPrompt, nameOnly, settingsReadNow, agents],
   );
 
   const adoptSavedProject = (profile: string, overrides: ProjectOverrides | null | undefined, path: string) => {

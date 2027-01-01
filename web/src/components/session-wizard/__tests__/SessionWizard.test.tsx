@@ -2600,6 +2600,52 @@ describe("SessionWizard First message", () => {
     expect(payload().initial_prompt).toBeUndefined();
   });
 
+  it("keeps a held First message when the same Agent or a command edit keeps Terminal view", async () => {
+    vi.mocked(fetchSettings)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({ acp: { structured_view: "auto" } } as never);
+    renderWizard();
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry defaults" }));
+    await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
+
+    pickAgent("claude");
+    expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy();
+    expect(field()?.value).toBe("fix the test");
+
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    fireEvent.change(screen.getByLabelText("Command override"), { target: { value: "/usr/bin/claude" } });
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy();
+    expect(field()?.value).toBe("fix the test");
+
+    await launch();
+    await waitFor(() =>
+      expect(screen.getByTestId("session-wizard").textContent).toContain("First message will not be sent"),
+    );
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it("clears a held First message when an Agent edit changes the runtime to Structured view", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("worker", { worker_only: true })]);
+    vi.mocked(fetchSettings)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({ acp: { structured_view: "auto" } } as never);
+    renderWizard();
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry defaults" }));
+    await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
+
+    pickAgent("worker");
+    expect(screen.queryByTestId("wizard-prompt-held")).toBeNull();
+    expect(field()?.value).toBe("fix the test");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ tool: "worker", initial_prompt: "fix the test" });
+  });
+
   it("preserves the displayed runtime for an empty First message when the settings cannot confirm it", async () => {
     const ownPi = agent("own-pi", { kind: "custom", always_yolo: true, acp_always_yolo: false });
     vi.mocked(fetchProfileAgents).mockResolvedValue([ownPi]);
