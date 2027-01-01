@@ -780,7 +780,10 @@ mod tests {
         let now = Instant::now();
         let (codes, new) = started(now);
         codes.claim(&new.code, &PHONE, "phone", ip(), now).unwrap();
-        assert!(matches!(codes.close(&new.id, OWNER, now), CloseOutcome::Closed));
+        assert!(matches!(
+            codes.close(&new.id, OWNER, now),
+            CloseOutcome::Closed
+        ));
         assert!(matches!(
             codes.close(&new.id, OWNER, now),
             CloseOutcome::Missing
