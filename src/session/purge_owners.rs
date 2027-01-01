@@ -520,8 +520,18 @@ fn decode(content: Option<&str>) -> Result<Journal> {
     // Unknown fields include retired ownership evidence. Reject duplicates there too.
     let document = super::serde_helpers::parse_unique(content.as_bytes())
         .context("reading pending purge ownership")?;
-    // Serde also accepts positional structs, which the handoff preflight cannot inspect.
-    anyhow::ensure!(document.is_object(), "Invalid pending purge journal");
+    // Serde accepts positional structs, but handoff preflight follows named fields only.
+    let owners = document["owners"]
+        .as_array()
+        .context("Invalid pending purge journal")?;
+    for owner in owners {
+        anyhow::ensure!(owner.is_object(), "Invalid pending purge owner");
+        let request = &owner["request"];
+        anyhow::ensure!(
+            request.is_null() || request["instance"].is_object(),
+            "Invalid pending purge request"
+        );
+    }
     let mut journal =
         serde_json::from_value::<Journal>(document).context("reading pending purge ownership")?;
     anyhow::ensure!(

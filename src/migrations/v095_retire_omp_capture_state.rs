@@ -539,6 +539,58 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn positional_purge_records_cannot_replay_an_unchecked_handoff() -> Result<()> {
+        use crate::session::purge_owners::{protection, upcast_journal, JournalInput, FILE_NAME};
+        let mut row = Instance::new("handoff", "/tmp/repo");
+        row.terminal_handoff = Some(Box::new(crate::session::test_support::launch_owed_handoff(
+            &row,
+        )));
+        let mut journal: Value = serde_json::from_str(&purge_journal(&row, 3, Value::Null))?;
+        let owner = &mut journal["owners"][0];
+        owner["request"]["instance"]["terminal_handoff"]
+            .as_object_mut()
+            .unwrap()
+            .remove("preserve_native_history");
+        let mut positional_request = owner.clone();
+        positional_request["request"] = json!([
+            row.id,
+            owner["request"]["instance"],
+            false,
+            false,
+            false,
+            false,
+            true,
+            true
+        ]);
+        let positional_owner = json!([
+            owner["token"],
+            row.id,
+            "default",
+            0,
+            owner["protection"],
+            owner["runner"],
+            owner["request"],
+            null
+        ]);
+        for record in [positional_request, positional_owner] {
+            let home = tempfile::tempdir()?;
+            let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+            let path = crate::session::get_app_dir()?.join(FILE_NAME);
+            let bytes = json!({"version": 3, "owners": [record]}).to_string();
+            fs::write(&path, &bytes)?;
+            super::super::set_version(94)?;
+            crate::migrations::run_migrations()?;
+            assert_eq!(super::super::get_current_version(), 95);
+            assert_eq!(fs::read_to_string(path)?, bytes);
+            let store = crate::session::Storage::new_unwatched("default")?;
+            assert!(protection(&store, None).is_err());
+            assert!(upcast_journal(&bytes, JournalInput::CompleteBackup).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn startup_cleans_a_pending_purge_and_keeps_a_damaged_journal() -> Result<()> {
         let row = Instance::new("omp", "/tmp/repo");
         let old = purge_journal(&row, 3, json!({"Omp": metadata()})).into_bytes();
