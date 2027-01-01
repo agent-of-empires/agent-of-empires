@@ -9,7 +9,7 @@ use crate::acp::state::{Event, StartupErrorDetail, UNKNOWN_EFFORT_ID};
 use agent_client_protocol::v1::schema::{
     ForkSessionRequest, ForkSessionResponse, InitializeResponse, LoadSessionRequest,
     LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, SessionConfigId,
-    SessionId,
+    SessionConfigOptionCategory, SessionId,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::Agent;
@@ -519,6 +519,7 @@ impl Session {
         );
         let mut failure = None;
         let mut offered = false;
+        self.shared.keep_notified_options();
         let constructor = self.shared.ingress.constructor_scope();
         let response = match &attempt.target {
             EstablishmentTarget::Fork { .. } if !fork_capable => {
@@ -640,11 +641,13 @@ impl Session {
         let id = self.finish_establishment(result, failure).await?;
         // The updates before the reply, all handled by now, can have the options that it lacks.
         let notified = self.shared.take_notified_options(&id);
-        if let (false, Some(options)) = (offered, notified) {
-            let found = SessionChannels::new(None, Some(&options));
-            self.channels.thought_level_config_option_id = found.thought_level_config_option_id;
-            self.channels.model_option = found.model_option;
-            self.channels.model_config = found.model_config;
+        if let (false, Some(mut options)) = (offered, notified) {
+            // The reply decides about the mode.
+            let mode = Some(SessionConfigOptionCategory::Mode);
+            options.retain(|option| option.category != mode);
+            let modes = self.channels.available_mode_ids.take();
+            self.channels = SessionChannels::new(None, Some(&options));
+            self.channels.available_mode_ids = modes;
             // That update was stored as history only, so a saved pick would still show as current.
             if let Some(event) = config_options_event(Some(options)) {
                 self.emit_current(event).await;

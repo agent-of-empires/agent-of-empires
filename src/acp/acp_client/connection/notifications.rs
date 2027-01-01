@@ -261,7 +261,7 @@ impl Shared {
             agent_turn_text: Default::default(),
             compaction: Default::default(),
             tool_context_cache: Arc::new(std::sync::Mutex::new(ToolCallContextCache::default())),
-            notified_options: std::sync::Mutex::new(Some(HashMap::new())),
+            notified_options: Default::default(),
             tool_presentations: state
                 .tool_presentations
                 .get()
@@ -930,11 +930,13 @@ impl Shared {
         *ended_ms != 0 && now_ms() - ended_ms < LATE_ECHO_GRACE_MS && text.text.trim() == prompt
     }
 
+    /// Keep the options that updates bring, until they are taken.
+    pub(super) fn keep_notified_options(&self) {
+        *self.notified_options.lock().expect("notified options") = Some(HashMap::new());
+    }
+
     /// The options that updates before the session reply had for `id`. No more are kept after this.
-    pub(super) fn take_notified_options(
-        &self,
-        id: &SessionId,
-    ) -> Option<Vec<SessionConfigOption>> {
+    pub(super) fn take_notified_options(&self, id: &SessionId) -> Option<Vec<SessionConfigOption>> {
         let mut notified = self.notified_options.lock().expect("notified options");
         notified.take()?.remove(id)
     }

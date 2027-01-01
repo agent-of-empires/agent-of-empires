@@ -2101,6 +2101,7 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                     let current = |id| fold.config_options.iter().find(|option| option.id == id);
                     assert_eq!(current("effort").unwrap().current_value, "low");
                     assert_eq!(current("model").unwrap().current_value, "old");
+                    assert!(current("mode").is_none());
                     let methods = peer.requests();
                     let sets = methods.iter().filter(|m| m.contains("set_config_option"));
                     assert_eq!(sets.count(), 2);
