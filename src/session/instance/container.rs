@@ -844,13 +844,6 @@ impl Instance {
         if let Some(sandbox) = self.sandbox_info.as_mut() {
             sandbox.image = used_image;
         }
-        // No earlier container is left to mount a trust record this launch cannot clear.
-        container_config::discard_staged_declared_trust(
-            &self.tool,
-            Some(command.as_str()),
-            &profile_config.session,
-            &self.id,
-        );
         let mut config = self.build_container_config(&launch_config)?;
         // The profile `spawn_prepared_launch` gives `scope_prefix_for`, so the
         // container lands in its session's slice.
@@ -872,14 +865,14 @@ impl Instance {
         container.remove_stranded_named_ignore_volumes(&self.id, &stranded);
         container_config::place_shadowed_credential_mountpoints(&config);
         checkpoint()?;
-        container_config::ensure_folder_trust_config_for_active_agent(
-            &self.tool,
-            Some(&command),
+        container_config::prepare_new_container_trust(
+            container_config::ContainerAgentSelection::new(&self.tool, Some(&command)),
             &profile_config.session,
             &self.id,
-            &config.working_dir,
-            self.is_yolo_mode(),
-            None,
+            container_config::SandboxYolo {
+                enabled: self.is_yolo_mode(),
+            },
+            &config,
         )?;
         // Held across create so the inode cannot be freed and reused meanwhile.
         let root_before = Self::open_workspace_root(&config);
