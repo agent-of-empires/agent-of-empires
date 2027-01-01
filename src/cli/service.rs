@@ -320,8 +320,12 @@ fn uninstall_with(
         ResolvedService::Managed(identity) => identity,
     };
 
-    // Keep the file and record until the manager confirms the job is gone,
-    // so a failed removal can be retried.
+    // Only stop the manager job when the recorded definition file still
+    // exists, so we never stop a manual job that merely shares the recorded
+    // name. However, when the file has been externally removed we still
+    // attempt to stop the managed job so uninstall does not leave a
+    // running Daemon. If the job cannot be stopped, retain the record
+    // and report the issue.
     backend.stop_and_disable(&identity.name)?;
     if !matches!(
         classify_unit(backend, &identity.unit_path)?,
@@ -976,13 +980,44 @@ mod tests {
             DaemonStatus::Absent,
         )
         .unwrap();
-        // The default profile is now "work"; the service must still be the
-        // nondefault one installed earlier.
-        let status = status_with(&backend, &paths, "work", "work").unwrap();
+        // Resolving for the recorded profile must find it even though the
+        // default profile changed away from "main". The record is matched by
+        // its own profile selector, never deleted because the default changed.
+        let status = status_with(&backend, &paths, "work", "main").unwrap();
         assert_eq!(status.name, "fake-release-work");
         assert!(status.installed);
         uninstall_with(&backend, &paths, "work", "work", &uninstall_args()).unwrap();
         assert_eq!(backend.stops.borrow().as_slice(), ["fake-release-work"]);
+    }
+
+    #[test]
+    fn mismatched_profile_resolution_returns_none_before_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        // Switch the default to "work". The recorded service is for "main",
+        // so asking for "work" must not fall through to discovery or claim
+        // the "main" service.
+        let status = status_with(&backend, &paths, "work", "work").unwrap();
+        assert!(!status.installed);
+        assert!(backend.stops.borrow().is_empty());
+        // The recorded identity for "main" survives the default change.
+        let main_status = status_with(&backend, &paths, "main", "work").unwrap();
+        assert!(main_status.installed);
+        // Uninstall for "work" must not touch the "main" record or stop it.
+        let removed = uninstall_with(&backend, &paths, "work", "work", &uninstall_args()).unwrap();
+        assert!(!removed);
+        assert!(main_status.installed);
+        assert!(backend.stops.borrow().is_empty());
     }
 
     #[test]

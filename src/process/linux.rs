@@ -77,10 +77,10 @@ pub mod service {
 
     fn program_args(definition: &ServiceDefinition) -> Vec<String> {
         let mut args = vec![definition.binary.display().to_string()];
-        if !definition.runs_as_default {
-            args.push("-p".to_string());
-            args.push(definition.profile.clone());
-        }
+        // Always pass the recorded profile explicitly so a default change
+        // does not retarget the service at next login.
+        args.push("-p".to_string());
+        args.push(definition.profile.clone());
         args.push("serve".to_string());
         args.push("--foreground".to_string());
         args.push("--no-open".to_string());
@@ -218,7 +218,12 @@ pub mod service {
                     &["--user", "show", "--property=LoadState", "--value", name],
                 )?;
                 let absent = state.success && state.stdout.trim() == "not-found";
-                if !absent {
+                // LoadState=not-found alone is not proof the job is inactive: an
+                // active unit whose definition file has been deleted still runs
+                // until the manager forgets it. If the unit is still active, the
+                // removal record must be kept so the caller can retry; otherwise
+                // the file is truly gone and we can proceed.
+                if !absent || self.is_active(name)? {
                     bail!(
                         "systemctl --user disable --now {name} failed: {}",
                         failure_detail(&output)
@@ -234,10 +239,19 @@ pub mod service {
         }
 
         fn is_active(&self, name: &str) -> Result<bool> {
-            Ok(self
+            // Read ActiveState explicitly: is-active --quiet exits non-zero
+            // both for an inactive unit and for a query failure (e.g. the
+            // user bus being unavailable), and the two must not look the same.
+            let output = self
                 .runner
-                .run("systemctl", &["--user", "is-active", "--quiet", name])?
-                .success)
+                .run("systemctl", &["--user", "show", "--property=ActiveState", "--value", name])?;
+            if !output.success {
+                bail!(
+                    "could not query whether {name} is active: {}",
+                    failure_detail(&output)
+                );
+            }
+            Ok(output.stdout.trim() == "active")
         }
     }
 
