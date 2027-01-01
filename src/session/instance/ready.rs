@@ -533,8 +533,10 @@ mod tests {
         assert_eq!(instance.conversation_state(), conversation);
         assert_eq!(instance.lifecycle_generation, generation);
         assert_eq!(
-            crate::process::process_birth_identity(pid).unwrap(),
-            Some(birth)
+            crate::process::process_birth_identity(pid)
+                .unwrap()
+                .as_ref(),
+            Some(&birth)
         );
         std::fs::write(&trigger, b"go").unwrap();
         let session = crate::tmux::Session::from_name(&name);
@@ -560,8 +562,10 @@ mod tests {
         assert_eq!(instance.conversation_state(), conversation);
         assert_eq!(instance.lifecycle_generation, generation);
         assert_eq!(
-            crate::process::process_birth_identity(pid).unwrap(),
-            Some(birth)
+            crate::process::process_birth_identity(pid)
+                .unwrap()
+                .as_ref(),
+            Some(&birth)
         );
     }
 
