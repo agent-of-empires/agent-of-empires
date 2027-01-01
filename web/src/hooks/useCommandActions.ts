@@ -5,6 +5,7 @@ import type { SessionResponse } from "../lib/types";
 import type { Surface } from "../lib/sessionSurface";
 import type { ConversationSearchHit } from "../lib/api";
 import type { CommandAction } from "../components/command-palette/types";
+import { sessionActionEligible } from "../components/sidebar/sessionActionTargets";
 import { useLivePanes } from "../lib/liveControl";
 import { sessionStateText } from "../lib/statusLegend";
 
@@ -57,6 +58,8 @@ interface Args {
   onNewScratch: () => void;
   onSelectSession: (sessionId: string) => void;
   onSessionStateAction: (sessionId: string, action: SessionStateAction) => void;
+  onStartSession?: (sessionId: string) => void;
+  onRestartSession?: (sessionId: string) => void;
   onToggleDiff: () => void;
   onOpenSettings: () => void;
   onOpenHelp: () => void;
@@ -86,6 +89,8 @@ export function useCommandActions({
   onNewScratch,
   onSelectSession,
   onSessionStateAction,
+  onStartSession,
+  onRestartSession,
   onToggleDiff,
   onOpenSettings,
   onOpenHelp,
@@ -202,6 +207,21 @@ export function useCommandActions({
     if (!readOnly && activeSession) {
       const a = activeSession;
       const label = a.title || a.branch || "session";
+      const launches = [
+        { verb: "Start", action: "start", run: onStartSession },
+        { verb: "Restart", action: "restart", run: onRestartSession },
+      ] as const;
+      for (const { verb, action, run } of launches) {
+        if (!run || !sessionActionEligible(action, a)) continue;
+        actions.push({
+          id: `action:${action}-session`,
+          title: `${verb} ${label}`,
+          subtitle: "current session",
+          group: "Actions",
+          keywords: ["restart", "start", "resume", "wake", "agent", label, "session"],
+          perform: () => run(a.id),
+        });
+      }
       const toggles: { verb: string; action: SessionStateAction; keywords: string[] }[] = [
         a.pinned_at != null
           ? { verb: "Unpin", action: "unpin", keywords: ["pin", "favorite", "sidebar"] }
@@ -306,6 +326,8 @@ export function useCommandActions({
     onNewScratch,
     onSelectSession,
     onSessionStateAction,
+    onStartSession,
+    onRestartSession,
     onToggleDiff,
     onOpenSettings,
     onOpenHelp,

@@ -5,6 +5,7 @@ import { effectiveArchivedOf, type RowOptimistic } from "../../lib/sidebarOptimi
 export type SessionAction =
   | "stop"
   | "start"
+  | "restart"
   | "ignore"
   | "hide"
   | "reclaimOwnership"
@@ -48,6 +49,12 @@ export const recreateContainer = (s: SessionResponse): RecreateContainer => ({
   title: s.title,
 });
 
+const isAsleep = (s: SessionResponse) => s.status === "Stopped" || !!s.dormant;
+
+// Archived and trashed sessions must be unarchived or restored before they start or restart (#4116).
+const canLaunch = (s: SessionResponse, archived: boolean) =>
+  !archived && !s.trashed_at && s.status !== "Creating" && s.status !== "Deleting";
+
 const ELIGIBLE: Record<SessionAction, (s: SessionResponse, archived: boolean) => boolean> = {
   stop: (s) => !["Stopped", "Deleting", "Creating"].includes(s.status),
   // Ignore is for a managed row that is not already sunk or deleted; an ignored row keeps the
@@ -57,8 +64,8 @@ const ELIGIBLE: Record<SessionAction, (s: SessionResponse, archived: boolean) =>
   reclaimOwnership: (s) => !s.trashed_at && (s.parent_session_id != null || s.ignored_at != null),
   // Archive and trash outrank Hidden, so their rows unarchive or restore first.
   hide: (s, archived) => !s.trashed_at && !archived,
-  // Archived and trashed sessions must be unarchived or restored before they start (#4116).
-  start: (s, archived) => s.status === "Stopped" && !archived && !s.trashed_at,
+  start: (s, archived) => isAsleep(s) && canLaunch(s, archived),
+  restart: (s, archived) => !isAsleep(s) && canLaunch(s, archived),
   recreateContainer: canRecreateContainer,
   fork: (s) => isStructured(s) && !!s.acp_session_id && !!s.acp_can_fork,
   // A terminal row restarts on the new tool through the Daemon, so it is not offered once sunk (#4033).
@@ -91,6 +98,7 @@ export function resolveActionTargets(sessions: SessionResponse[], optimistic: Ro
   return {
     stop: targets("stop"),
     start: targets("start"),
+    restart: targets("restart"),
     ignore: targets("ignore"),
     hide: targets("hide"),
     reclaimOwnership: targets("reclaimOwnership"),

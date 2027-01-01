@@ -54,6 +54,7 @@ export interface SessionActionHandlers {
   onDelete?: (sessionIds: string[]) => void;
   onStop?: (sessionId: string) => void;
   onStart?: (sessionId: string) => void;
+  onRestart?: (sessionId: string) => void;
   onSwitchView?: (sessionId: string, toStructured: boolean, deviceLocal?: boolean) => void;
   /** Opens the wizard prefilled from this row's project, like the group header's "+". */
   onCreateSession?: (repoPath: string) => void;
@@ -437,6 +438,7 @@ function buildRowActions(
     }),
     stop: afterTarget("stop", (s) => props.onStop?.(s.id)),
     start: afterTarget("start", (s) => props.onStart?.(s.id)),
+    restart: props.onRestart ? afterTarget("restart", (s) => props.onRestart?.(s.id)) : undefined,
     recreateContainer: afterTarget("recreateContainer", setRecreating),
     mcpServers: props.canToggleMcp ? afterTarget("mcpServers", setMcpSession) : undefined,
     pin: () => props.onPinToggle(workspace, !model.effectivePinned),

@@ -22,6 +22,7 @@ import {
   Play,
   Plug,
   Plus,
+  RotateCw,
   ScrollText,
   SquareTerminal,
   Sparkles,
@@ -116,6 +117,7 @@ export interface SingleRowActions {
   openOwnWindow?: (sessionId: string) => void;
   stop: (sessionId: string) => void;
   start: (sessionId: string) => void;
+  restart?: (sessionId: string) => void;
   recreateContainer: (sessionId: string) => void;
   mcpServers?: (sessionId: string) => void;
   notify: (preset: NotifyPreset) => void;
@@ -460,6 +462,7 @@ export function SingleRowMenuItems({
         ],
         [
           item("stop", { label: "Stop", testId: "sidebar-context-menu-stop", glyph: icon(CircleStop) }),
+          item("restart", { label: "Restart", testId: "sidebar-context-menu-restart", glyph: icon(RotateCw) }),
           item("start", { label: "Start", testId: "sidebar-context-menu-start", glyph: icon(Play) }),
           item(
             "switchView",
