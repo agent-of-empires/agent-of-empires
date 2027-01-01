@@ -121,12 +121,12 @@ impl ReadSocket {
     async fn close(&mut self) {
         match self {
             ReadSocket::Web(socket) => {
-                let _ = socket.send(Message::Close(None)).await;
+                _ = socket.send(Message::Close(None)).await;
             }
             #[cfg(test)]
             ReadSocket::Unix(socket) => {
-                let _ = socket.send(tungstenite::Message::Close(None)).await;
-                let _ = socket.close(None).await;
+                _ = socket.send(tungstenite::Message::Close(None)).await;
+                _ = socket.close(None).await;
             }
         }
     }

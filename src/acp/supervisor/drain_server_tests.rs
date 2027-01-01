@@ -550,7 +550,9 @@ async fn native_flock_contention_releases_global_guards_and_rechecks_before_publ
                             && matches!(entry.event.as_ref(), Event::ThinkingStarted)
                     ));
                     drain.abort();
-                    let _ = drain.await;
+                    if let Err(error) = drain.await {
+                        assert!(error.is_cancelled(), "drain task failed: {error}");
+                    }
                     drop(events);
                     supervisor.test_remove_worker(&streaming_id).await;
                     let flushes = supervisor.test_flushes();

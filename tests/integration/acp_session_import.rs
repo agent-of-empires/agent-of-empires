@@ -133,7 +133,7 @@ async fn listed_session_imports_in_its_listed_cwd_and_replays_history() {
                 std::fs::read_to_string(&load_record).unwrap(),
                 format!("native-1 {}\n", project.display())
             );
-            let _ = client.shutdown().await;
+            _ = client.shutdown().await;
         })
     })
     .await;

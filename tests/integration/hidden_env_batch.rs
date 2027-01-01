@@ -14,7 +14,7 @@ impl Drop for Cleanup {
     fn drop(&mut self) {
         let socket = crate::common::tmux_socket();
         for name in &self.0 {
-            let _ = Command::new("tmux")
+            _ = Command::new("tmux")
                 .arg("-S")
                 .arg(&socket)
                 .args(["kill-session", "-t", name])

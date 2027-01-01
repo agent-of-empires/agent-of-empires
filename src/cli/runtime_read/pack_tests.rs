@@ -381,16 +381,21 @@ async fn upgrade_against(response: Vec<u8>) -> Result<(), WsError> {
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.expect("accept");
         let mut head = [0u8; 2048];
-        let _ = stream.read(&mut head).await;
+        let read = stream.read(&mut head).await.expect("read upgrade request");
+        assert_ne!(read, 0, "client disconnected before the upgrade request");
         stream.write_all(&response).await.expect("write response");
         stream.flush().await.ok();
-        let _ = stream.read(&mut head).await;
+        // The client may disconnect as soon as it receives the refusal.
+        _ = stream.read(&mut head).await;
     });
     let request = format!("ws://{address}/api/runtime/read/ws")
         .into_client_request()
         .expect("request builds");
     let outcome = tokio_tungstenite::connect_async(request).await;
     server.abort();
+    if let Err(error) = server.await {
+        assert!(error.is_cancelled(), "{error}");
+    }
     outcome.map(|_| ())
 }
 

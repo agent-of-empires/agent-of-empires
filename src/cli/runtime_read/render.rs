@@ -155,7 +155,7 @@ fn render_list(
             let mut rows = Vec::new();
             for profile in snapshot.profiles.iter().filter(|profile| profile.listed) {
                 if !profile_sessions_healthy(profile) {
-                    let _ = writeln!(
+                    _ = writeln!(
                         stderr,
                         "warning: profile '{}': unavailable for this listing",
                         terminal_text(&profile.name)
@@ -184,7 +184,7 @@ fn render_list(
         let mut total = 0usize;
         for profile in snapshot.profiles.iter().filter(|profile| profile.listed) {
             if !profile_sessions_healthy(profile) {
-                let _ = writeln!(
+                _ = writeln!(
                     stderr,
                     "warning: profile '{}': unavailable for this listing",
                     terminal_text(&profile.name)
@@ -539,7 +539,7 @@ fn render_show(
     };
     if let Some(timestamp) = timestamp {
         let timestamp = wire_instant_at(timestamp)?;
-        let _ = writeln!(
+        _ = writeln!(
             output,
             "  State:   {} ({})",
             session.state.as_str(),
@@ -548,7 +548,7 @@ fn render_show(
     }
     output.push_str(&format!("  Profile: {}\n", terminal_text(profile_name)));
     if let Some(recovery) = &session.recovery {
-        let _ = writeln!(
+        _ = writeln!(
             output,
             "  Diagnostic: {}\n  Observed runtime: {}",
             terminal_text(&recovery.diagnostic),
@@ -560,22 +560,22 @@ fn render_show(
                 Some(crate::session::ErrorBlockingScope::Runtime) => "runtime",
                 None => "unknown",
             };
-            let _ = writeln!(
+            _ = writeln!(
                 output,
                 "  Operation: {:?}\n  Blocking scope: {scope}",
                 evidence.operation
             );
             if let Some(code) = evidence.reported_code {
-                let _ = writeln!(output, "  Reported code: {code}");
+                _ = writeln!(output, "  Reported code: {code}");
             }
         }
         if recovery.work_in_progress {
             output.push_str("  Agent work is ongoing; no concurrent retry is authorized.\n");
         }
         if let Some(uncertainty) = recovery.uncertainty.as_deref() {
-            let _ = writeln!(output, "  Uncertainty: {}", terminal_text(uncertainty));
+            _ = writeln!(output, "  Uncertainty: {}", terminal_text(uncertainty));
         }
-        let _ = writeln!(
+        _ = writeln!(
             output,
             "  Recovery: {}\n  Server-authorized actions:",
             terminal_text(&recovery.guidance)
@@ -591,7 +591,7 @@ fn render_show(
             ("Launch without AoE restore flags", recovery.actions.fresh),
         ] {
             let availability = if allowed { "available" } else { "unavailable" };
-            let _ = writeln!(output, "    {label}: {availability}");
+            _ = writeln!(output, "    {label}: {availability}");
         }
     }
     if let Some(parent_id) = &session.parent_session_id {
@@ -726,7 +726,7 @@ fn render_trash(
                 .as_deref()
                 .expect("validated trashed timestamp"),
         )?;
-        let _ = writeln!(
+        _ = writeln!(
             output,
             "  {}  {}  (trashed {})",
             session.id,

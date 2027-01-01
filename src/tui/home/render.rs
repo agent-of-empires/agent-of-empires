@@ -2114,7 +2114,10 @@ impl HomeView {
     }
 
     /// One list row, with `attention` counted once for the frame.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each row needs its own selection and match state plus the shared frame layout and attention counts."
+    )]
     fn render_list_line(
         &self,
         item: &Item,

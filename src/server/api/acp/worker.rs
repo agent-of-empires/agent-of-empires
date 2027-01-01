@@ -4004,7 +4004,7 @@ mod tests {
                         &retained.tool,
                         move |request| {
                             assert_eq!(request["method"], "initialize");
-                            let _ = seen.take().unwrap().send(());
+                            _ = seen.take().unwrap().send(());
                             (!eof).then(|| json!({"jsonrpc":"2.0","id":request["id"],
                                 "error":{"code":-32603,"message":"fixture refused initialize"}}))
                         },

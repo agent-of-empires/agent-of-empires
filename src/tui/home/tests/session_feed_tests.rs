@@ -2467,7 +2467,7 @@ fn an_uncached_selection_lands_through_render_and_poll() {
         env.view
             .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), None);
         let shown = render_home_to_string(&mut env.view, 120, 40);
-        let _ = render_done.send(());
+        _ = render_done.send(());
         (shown, producer.join().unwrap())
     });
     assert!(
@@ -3003,7 +3003,9 @@ async fn degraded_stream_revokes_grants_and_project_writes_while_owner_http_is_h
     state.shutdown.cancel();
     drop(env);
     server.abort();
-    let _ = server.await;
+    if let Err(error) = server.await {
+        assert!(error.is_cancelled(), "fixture server failed: {error}");
+    }
 }
 
 #[test]

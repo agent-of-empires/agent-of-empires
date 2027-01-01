@@ -275,7 +275,8 @@ mod tests {
             let path = sandbox.join(file);
             std::os::unix::fs::symlink(&host_file, &path).unwrap();
 
-            let _ = install(&path);
+            // The installer may replace the link or reject it; it must not write through it.
+            _ = install(&path);
 
             assert_eq!(
                 std::fs::read_to_string(&host_file).unwrap(),

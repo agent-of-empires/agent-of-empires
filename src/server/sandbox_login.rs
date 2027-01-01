@@ -529,7 +529,7 @@ impl SandboxLoginService {
             origin == LaunchOrigin::Unattended && state.pushed.insert(blocked.credential.clone());
         drop(state);
         if push {
-            let _ = self.notices.send(LoginRequiredNotice {
+            _ = self.notices.send(LoginRequiredNotice {
                 session_id: session_id.to_string(),
                 tool: blocked.tool.clone(),
             });
@@ -872,7 +872,7 @@ mod tests {
                     crate::session::sandbox_login::helper::HelperTimeouts::default(),
                     &|spawn| {
                         let helper = svc.admit(spawn)?;
-                        let _ = registered_tx.send(Arc::clone(&helper));
+                        _ = registered_tx.send(Arc::clone(&helper));
                         Ok(helper)
                     },
                 )
@@ -921,7 +921,7 @@ mod tests {
                     crate::session::sandbox_login::helper::HelperTimeouts::default(),
                     &|spawn| {
                         let helper = svc.admit(spawn)?;
-                        let _ = registered_tx.send(Arc::clone(&helper));
+                        _ = registered_tx.send(Arc::clone(&helper));
                         Ok(helper)
                     },
                 )

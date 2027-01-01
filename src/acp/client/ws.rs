@@ -181,7 +181,7 @@ impl WsHandle {
 
     /// Tell the server when this stream turns from a preview into the open session, or back.
     pub fn set_opened(&self, opened: bool) {
-        let _ = self.opened.send(opened);
+        _ = self.opened.send(opened);
     }
 
     /// Ask the reader task to send a Close frame and finish cleanly.
@@ -272,7 +272,7 @@ where
             match stream.next().await {
                 Some(Ok(Message::Text(text))) => return Ok(text),
                 Some(Ok(Message::Ping(payload))) => {
-                    let _ = stream.send(Message::Pong(payload)).await;
+                    stream.send(Message::Pong(payload)).await?;
                 }
                 Some(Ok(Message::Close(frame))) => {
                     return Err(WsError::UnexpectedClose(frame.map(|f| f.code)))
@@ -399,11 +399,14 @@ async fn reader_loop<S>(
             // Before the shutdown, so an opening right before it still arrives.
             Some(opened) = opened.recv() => {
                 if let Ok(frame) = serde_json::to_string(&PreviewOpened { opened }) {
-                    let _ = stream.send(Message::text(frame)).await;
+                    if let Err(error) = stream.send(Message::text(frame)).await {
+                        _ = tx.send(Err(WsError::from(error))).await;
+                        return;
+                    }
                 }
             }
             _ = shutdown.cancelled() => {
-                let _ = stream
+                _ = stream
                     .send(Message::Close(Some(CloseFrame {
                         code: CloseCode::Normal,
                         reason: "client shutdown".into(),
@@ -427,7 +430,10 @@ async fn reader_loop<S>(
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = stream.send(Message::Pong(payload)).await;
+                        if let Err(error) = stream.send(Message::Pong(payload)).await {
+                            _ = tx.send(Err(WsError::from(error))).await;
+                            return;
+                        }
                     }
                     // The daemon never sends binary; ignore defensively.
                     Some(Ok(
@@ -435,15 +441,15 @@ async fn reader_loop<S>(
                     )) => {}
                     Some(Ok(Message::Close(frame))) => {
                         let code = frame.as_ref().map(|f| f.code);
-                        let _ = tx.send(Err(WsError::UnexpectedClose(code))).await;
+                        _ = tx.send(Err(WsError::UnexpectedClose(code))).await;
                         return;
                     }
                     Some(Err(e)) => {
-                        let _ = tx.send(Err(WsError::from(e))).await;
+                        _ = tx.send(Err(WsError::from(e))).await;
                         return;
                     }
                     None => {
-                        let _ = tx.send(Err(WsError::UnexpectedClose(None))).await;
+                        _ = tx.send(Err(WsError::UnexpectedClose(None))).await;
                         return;
                     }
                 }
@@ -609,8 +615,8 @@ mod tests {
                 );
                 async move {
                     ws.on_upgrade(move |mut socket| async move {
-                        let _ = socket.send(first_frame).await;
-                        let _ = socket.recv().await;
+                        socket.send(first_frame).await.unwrap();
+                        _ = socket.recv().await;
                     })
                 }
             }),

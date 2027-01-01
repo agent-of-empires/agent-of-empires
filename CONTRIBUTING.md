@@ -43,7 +43,9 @@ server, and the optional shared build cache.
 
 - Use a `feature/`, `fix/`, `docs/`, or `refactor/` branch.
 - Follow the coding and testing rules in [AGENTS.md](AGENTS.md).
-- Format with `cargo fmt` and fix `cargo clippy` warnings.
+- Format with `cargo fmt` and run `cargo clippy --workspace`. Handle `#[must_use]`
+  results; use `_ = ...` only for intentional discards. Scope lint exceptions
+  narrowly and explain them with `reason = "..."`.
 - Update the documentation your change makes materially wrong or incomplete in
   the same PR: `docs/`, `CONTEXT.md`, ADRs, and generated references such as
   `docs/cli/reference.md`. Do not add docs for unchanged behavior; correcting

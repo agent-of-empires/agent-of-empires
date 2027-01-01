@@ -172,7 +172,7 @@ async fn wait_for_effect_authority<T>(
                 }
                 #[cfg(any(test, debug_assertions))]
                 if let Some(entered) = state.test_prompt_admission_busy.lock().unwrap().take() {
-                    let _ = entered.send(());
+                    _ = entered.send(());
                 }
                 let until = *deadline.get_or_insert_with(|| {
                     tokio::time::Instant::now() + std::time::Duration::from_secs(3)
@@ -502,31 +502,30 @@ impl Session {
 
         match command_value {
             ClientCmd::ResetSession { respond_to, .. } => {
-                let _ = respond_to.send(ResetSessionOutcome::Failed {
+                _ = respond_to.send(ResetSessionOutcome::Failed {
                     message: "ACP native input is unavailable or a reset is in progress".into(),
                 });
             }
             ClientCmd::CloseSession(respond_to) => {
-                let _ =
-                    respond_to.send(crate::acp::acp_client::close::CloseSessionOutcome::Failed(
-                        "ACP connection unavailable".into(),
-                    ));
+                _ = respond_to.send(crate::acp::acp_client::close::CloseSessionOutcome::Failed(
+                    "ACP connection unavailable".into(),
+                ));
             }
             ClientCmd::DeleteSession { respond_to, .. } => {
-                let _ = respond_to.send(
+                _ = respond_to.send(
                     crate::acp::acp_client::delete::DeleteSessionOutcome::Failed(
                         "ACP connection unavailable".into(),
                     ),
                 );
             }
             ClientCmd::CancelChild { respond_to, .. } => {
-                let _ = respond_to.send(false);
+                _ = respond_to.send(false);
             }
             ClientCmd::Cancel { respond_to, .. } => {
-                let _ = respond_to.send(Err(AcpError::NotRunning));
+                _ = respond_to.send(Err(AcpError::NotRunning));
             }
             ClientCmd::ForceStop { respond_to, .. } => {
-                let _ = respond_to.send(Err(AcpError::NotRunning));
+                _ = respond_to.send(Err(AcpError::NotRunning));
             }
             ClientCmd::Prompt(_)
             | ClientCmd::InitialPromptIntent(_)
@@ -574,7 +573,7 @@ impl Session {
                         text: input.text(),
                         attachments: input.attachments,
                     };
-                    let _ = self
+                    _ = self
                         .shared
                         .event_tx
                         .with_metadata(crate::acp::event_sender::EventMetadata::host(&event))
@@ -790,7 +789,7 @@ impl Session {
                         if let Some(responder) = self.pending_reset.as_mut()
                             .and_then(|pending| pending.respond_to.take())
                         {
-                            let _ = responder.send(ResetSessionOutcome::Unknown {
+                            _ = responder.send(ResetSessionOutcome::Unknown {
                                 message: "agent did not settle session/new before the reset deadline"
                                     .into(),
                             });
@@ -874,21 +873,21 @@ impl Session {
                         } else {
                             false
                         };
-                    let _ = respond_to.send(sent);
+                    _ = respond_to.send(sent);
                 }
                 ClientCmd::Cancel { expect, respond_to } => {
                     if let Err(error) =
                         require_operation(&scope, correlation, self.control.is_some())
                     {
-                        let _ = respond_to.send(Err(control_write_failed(&error)));
+                        _ = respond_to.send(Err(control_write_failed(&error)));
                         continue;
                     }
                     if expect.is_some() && shared.terminal_claim.claimed() {
-                        let _ = respond_to.send(Ok(CancelOutcome::Stale));
+                        _ = respond_to.send(Ok(CancelOutcome::Stale));
                         continue;
                     }
                     if let Some(outcome) = shared.turns.begin_cancel(expect).refusal() {
-                        let _ = respond_to.send(Ok(outcome));
+                        _ = respond_to.send(Ok(outcome));
                         continue;
                     }
                     let claimed = shared.turns.current();
@@ -900,7 +899,7 @@ impl Session {
                             Ok(stop) => stop,
                             Err(error) => {
                                 shared.turns.release_cancel(claimed);
-                                let _ = respond_to.send(Err(control_write_failed(&error)));
+                                _ = respond_to.send(Err(control_write_failed(&error)));
                                 continue;
                             }
                         }
@@ -909,7 +908,7 @@ impl Session {
                     };
                     if let Err(error) = self.send_cancel(scope.clone()).await {
                         shared.turns.release_cancel(claimed);
-                        let _ = respond_to.send(Err(control_write_failed(&error)));
+                        _ = respond_to.send(Err(control_write_failed(&error)));
                         continue;
                     }
                     if adopted {
@@ -940,7 +939,7 @@ impl Session {
                             )
                             .await;
                         }
-                        let _ = respond_to.send(Ok(CancelOutcome::Requested));
+                        _ = respond_to.send(Ok(CancelOutcome::Requested));
                         continue;
                     }
                     if shared.turns.current() == claimed && self.stand_down_idle_completion(&scope)
@@ -962,25 +961,25 @@ impl Session {
                             shared.turns.end(claimed);
                         }
                     }
-                    let _ = respond_to.send(Ok(CancelOutcome::CancelledIdle));
+                    _ = respond_to.send(Ok(CancelOutcome::CancelledIdle));
                 }
                 ClientCmd::ForceStop { expect, respond_to } => {
                     if shared.turns.current() != expect {
-                        let _ = respond_to.send(Err(AcpError::NotRunning));
+                        _ = respond_to.send(Err(AcpError::NotRunning));
                         continue;
                     }
                     if let Err(error) =
                         require_operation(&scope, correlation, self.control.is_some())
                     {
-                        let _ = respond_to.send(Err(control_write_failed(&error)));
+                        _ = respond_to.send(Err(control_write_failed(&error)));
                         continue;
                     }
                     if let Err(error) = self.send_cancel(scope.clone()).await {
-                        let _ = respond_to.send(Err(control_write_failed(&error)));
+                        _ = respond_to.send(Err(control_write_failed(&error)));
                         continue;
                     }
                     self.stand_down_idle_completion(&scope);
-                    let _ = respond_to.send(Ok(ForceStopOutcome::Idle));
+                    _ = respond_to.send(Ok(ForceStopOutcome::Idle));
                 }
                 ClientCmd::SetMode { mode_id, confirmed } => {
                     self.dispatch_mode(mode_id, false, scope, confirmed);
@@ -1040,7 +1039,7 @@ impl Session {
                 }
                 #[cfg(any(test, debug_assertions))]
                 ClientCmd::FlushForTest(done) => {
-                    let _ = done.send(());
+                    _ = done.send(());
                 }
                 ClientCmd::Shutdown => break,
             }
@@ -1258,18 +1257,18 @@ impl Session {
         };
 
         if let Some(message) = refusal {
-            let _ = respond_to.send(ResetSessionOutcome::Failed { message });
+            _ = respond_to.send(ResetSessionOutcome::Failed { message });
             return Ok(());
         }
 
         let Some(control) = self.control.clone() else {
-            let _ = respond_to.send(ResetSessionOutcome::Failed {
+            _ = respond_to.send(ResetSessionOutcome::Failed {
                 message: "native establishment requires correlated authority".into(),
             });
             return Ok(());
         };
         if self.shared.ingress.has_parked() {
-            let _ = respond_to.send(ResetSessionOutcome::Failed {
+            _ = respond_to.send(ResetSessionOutcome::Failed {
                 message: "an approval is waiting for an answer; resolve it before clearing the conversation".into(),
             });
             return Ok(());
@@ -1289,7 +1288,7 @@ impl Session {
                 false,
             )
             .await;
-            let _ = respond_to.send(ResetSessionOutcome::Failed {
+            _ = respond_to.send(ResetSessionOutcome::Failed {
                 message: "a subagent is still running; wait for it to finish before clearing the conversation".into(),
             });
             return Ok(());
@@ -1319,13 +1318,13 @@ impl Session {
                 false,
             )
             .await;
-            let _ = respond_to.send(ResetSessionOutcome::Failed {
+            _ = respond_to.send(ResetSessionOutcome::Failed {
                 message: "agent work is still in flight; wait for it to finish before clearing the conversation".into(),
             });
             return Ok(());
         }
         let Some(correlation) = correlation else {
-            let _ = respond_to.send(ResetSessionOutcome::Failed {
+            _ = respond_to.send(ResetSessionOutcome::Failed {
                 message: "NotIssued: native reset operation correlation is missing".into(),
             });
             return Ok(());
@@ -1340,11 +1339,11 @@ impl Session {
         if let Err(error) = self.connection.spawn(async move {
             let outcome =
                 Self::drive_live_fresh(shared, control, original, request, deadline).await;
-            let _ = result_tx.send(outcome);
+            _ = result_tx.send(outcome);
             Ok(())
         }) {
             warn!(target: "acp.establishment", %error, "could not own live Fresh");
-            let _ = respond_to.send(ResetSessionOutcome::Failed {
+            _ = respond_to.send(ResetSessionOutcome::Failed {
                 message: "native reset could not be admitted".into(),
             });
             return Ok(());
@@ -1379,7 +1378,7 @@ impl Session {
             let result = std::future::Future::poll(write.as_mut(), cx);
             if result.is_pending() {
                 if let Some(entered) = state.test_fresh_write_pending.lock().unwrap().take() {
-                    let _ = entered.send(());
+                    _ = entered.send(());
                 }
             }
             result
@@ -1484,8 +1483,8 @@ impl Session {
         if let Some((entered, release)) =
             before_issue.filter(|_| armed.begun && armed.admitted && armed.confirmed)
         {
-            let _ = entered.send(());
-            let _ = tokio::time::timeout_at(deadline, release).await;
+            _ = entered.send(());
+            _ = tokio::time::timeout_at(deadline, release).await;
         }
 
         let may_issue = armed.begun
@@ -1776,7 +1775,7 @@ impl Session {
                 )
                 .await;
                 if let Some(responder) = pending.respond_to.take() {
-                    let _ = responder.send(ResetSessionOutcome::Failed {
+                    _ = responder.send(ResetSessionOutcome::Failed {
                         message: "agent work is still in flight; wait for it to finish before clearing the conversation"
                             .into(),
                     });
@@ -1991,7 +1990,7 @@ impl Session {
 
         // No permission check or fallible early return can strand this waiter.
         if let Some(responder) = pending.respond_to.take() {
-            let _ = responder.send(outcome);
+            _ = responder.send(outcome);
         }
         Ok(())
     }
@@ -2124,7 +2123,7 @@ impl Session {
                             .unwrap()
                             .take();
                         if let Some((entered, release)) = gate {
-                            let _ = entered.send(());
+                            _ = entered.send(());
                             tokio::select! {
                                 biased;
                                 _ = shared.connection_state.wait_callback_end() => {}
@@ -2192,7 +2191,7 @@ impl Session {
                         }
                     }
 
-                    let _ = sender.send(result);
+                    _ = sender.send(result);
                 },
             )
             .map_err(|error| acp_internal_error(error.to_string()))?;

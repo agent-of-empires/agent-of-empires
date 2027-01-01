@@ -637,7 +637,7 @@ impl LoginHelper {
             let exited = *exit.borrow_and_update();
             let stdout = lock(&self.stdout).text.clone();
             if let Some(url) = (self.login.login_url)(&stdout) {
-                let _ = self.url.set(url);
+                _ = self.url.set(url);
                 return Ok(());
             }
             if let Some(exited) = exited {
@@ -686,7 +686,7 @@ impl LoginHelper {
         let result = self.exchange(code).await;
         // Set under the lock, so a retry that finds the login gone also finds its outcome.
         if !matches!(result, Err(LoginError::Gone)) {
-            let _ = self.outcome.set(result.is_ok());
+            _ = self.outcome.set(result.is_ok());
         }
         result
     }
@@ -735,7 +735,7 @@ impl LoginHelper {
         // Only a credential that differs from this one counts as the new login (`--force`).
         let before = self.read_credential().await.ok().flatten();
         // A write error means the client is already gone; its exit decides below.
-        let _ = async {
+        _ = async {
             stdin.write_all(code.as_bytes()).await?;
             stdin.write_all(b"\n").await?;
             stdin.flush().await
@@ -852,7 +852,7 @@ impl LoginHelper {
     /// Waits for a code exchange in progress, then gives its outcome.
     pub async fn settled_outcome(&self) -> Option<bool> {
         let mut running = self.exchanging.subscribe();
-        let _ = running.wait_for(|running| !*running).await;
+        _ = running.wait_for(|running| !*running).await;
         self.outcome()
     }
 
@@ -878,7 +878,7 @@ impl LoginHelper {
     }
 
     async fn kill_and_cleanup(&self) -> Retired {
-        let _ = self.kill.try_send(());
+        _ = self.kill.try_send(());
         drop(self.stdin.lock().await.take());
         let mut exit = self.exit.clone();
         let waited =
@@ -1004,12 +1004,12 @@ async fn supervise(mut s: Supervised) {
     s.removed.store(removed, Ordering::SeqCst);
     // Released even when the removal failed: the next start sweeps by label.
     drop(s.lock);
-    let _ = s.exit_tx.send(Some(exited));
+    _ = s.exit_tx.send(Some(exited));
 }
 
 async fn kill(child: &mut Child) {
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(KILL_WAIT, child.wait()).await;
+    _ = child.start_kill();
+    _ = tokio::time::timeout(KILL_WAIT, child.wait()).await;
 }
 
 /// Whether the command ran and succeeded within `wait`.
@@ -2143,7 +2143,7 @@ esac
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     interval.tick().await;
                     let mut last = tokio::time::Instant::now();
-                    let _ = ready_tx.send(());
+                    _ = ready_tx.send(());
                     loop {
                         interval.tick().await;
                         let now = tokio::time::Instant::now();

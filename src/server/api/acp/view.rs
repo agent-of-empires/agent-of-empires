@@ -2259,7 +2259,7 @@ fn handoff_registry_deadline() -> tokio::time::Instant {
 async fn wait_handoff_registry(id: &str, deadline: tokio::time::Instant) -> anyhow::Result<()> {
     #[cfg(test)]
     if let Some(entered) = HANDOFF_REGISTRY_WAIT_OBSERVED.lock().unwrap().take() {
-        let _ = entered.send(());
+        _ = entered.send(());
     }
     drop(crate::process::worker_registry::registry_lock_until(id, deadline).await?);
     Ok(())
@@ -5843,7 +5843,7 @@ mod tests {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
         let (tx, mut routed) = tokio::sync::mpsc::unbounded_channel();
         let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, _id| {
-            let _ = tx.send(config.provider_routing);
+            _ = tx.send(config.provider_routing);
             Box::pin(async {
                 Err(crate::acp::acp_client::AcpError::Spawn(
                     "test launcher".into(),
@@ -7398,7 +7398,7 @@ mod tests {
                 "--resume old-id\n".to_owned(),
             ),
         ] {
-            let _ = std::fs::remove_file(&argv);
+            _ = std::fs::remove_file(&argv);
             let response = Box::pin(crate::server::api::restart_session(
                 State(state.clone()),
                 Path(row.id.clone()),
@@ -7877,7 +7877,7 @@ mod tests {
             let (status, json) = response_json(response).await?;
             assert_eq!(status, StatusCode::OK, "{json}");
         }
-        let _ = spawner.await?;
+        _ = spawner.await?;
         tokio::time::timeout(Duration::from_secs(10), state.runtime.work.drain()).await?;
         let stored = crate::session::Storage::open_unwatched("default")?
             .load()?
