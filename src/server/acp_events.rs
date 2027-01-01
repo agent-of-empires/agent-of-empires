@@ -3028,8 +3028,7 @@ async fn revert_retry_starting(
             };
             let Some((seq, true)) = state
                 .acp_supervisor
-                .queue_startup_error_for(id, message, cause, claim)
-                .and_then(|persisted| persisted.wait())
+                .publish_startup_error_for(id, message, cause, claim)
             else {
                 return;
             };
@@ -3090,7 +3089,8 @@ async fn revert_retry_starting(
                         let store = Arc::clone(&state.acp_event_store);
                         let session = id.to_owned();
                         let Ok(Ok(events)) = tokio::task::spawn_blocking(move || {
-                            // Allocation can precede the durable write.
+                            // A notice can be allocated but not yet queued.
+                            supervisor.wait_for_retry_history(&session);
                             supervisor.flush_events();
                             store.replay_through(&session, frontier, latest)
                         })
@@ -5006,6 +5006,30 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
+    async fn resumed_retry_startup_cannot_be_cancelled_by_a_notice() {
+        assert_resumed_retry_startup_publication("notice-accepted").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn resumed_retry_startup_cannot_be_overtaken_by_an_unqueued_notice() {
+        assert_resumed_retry_startup_publication("notice-queue").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn resumed_retry_startup_cannot_be_overtaken_by_a_summary() {
+        assert_resumed_retry_startup_publication("summary-queue").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn resumed_retry_startup_waits_for_a_reserved_notice_before_replay() {
+        assert_resumed_retry_startup_publication("notice-reserved").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
     async fn admitted_retry_startup_follows_a_profile_move_before_receipt() {
         assert_resumed_retry_startup_publication("profile-move").await;
     }
@@ -5045,7 +5069,11 @@ mod tests {
         let mut changes = state.status_tx.subscribe();
         // A previous worker's MCP check can finish after the failure was stored.
         let notice_fence = state.acp_supervisor.notice_fence(&id);
-        let gate_at = if case == "queue" { "queue" } else { "accepted" };
+        let gate_at = if matches!(case, "queue" | "notice-queue" | "summary-queue") {
+            "queue"
+        } else {
+            "accepted"
+        };
         let (gate, entered) = BlockingGate::arm(&format!("{id}#{gate_at}"));
         guard.fail(
             "codex",
@@ -5068,6 +5096,91 @@ mod tests {
             .lifecycle_generation;
 
         match case {
+            "notice-accepted" | "notice-queue" | "summary-queue" | "notice-reserved" => {
+                let seq = state.acp_supervisor.latest_seq(&id);
+                let reserved = case == "notice-reserved";
+                // Hold settlement until the notice has a sequence, but keep
+                // the failure writer paused in the other cases.
+                let mut startup = Some(gate);
+                let rows = if reserved {
+                    let rows = state.instances.write().await;
+                    startup.take().unwrap().release();
+                    tokio::time::timeout(deadline, async {
+                        loop {
+                            let frame = raw.recv().await.expect("broadcast open");
+                            if frame.session_id == id
+                                && matches!(
+                                    frame.event.as_ref(),
+                                    crate::acp::Event::AgentStartupError { .. }
+                                )
+                            {
+                                count_raw += 1;
+                                break;
+                            }
+                        }
+                    })
+                    .await
+                    .expect("startup error is durable");
+                    Some(rows)
+                } else {
+                    None
+                };
+                let point = if reserved { "reserved" } else { "order" };
+                let (notice_gate, parked) = BlockingGate::arm(&format!("{id}#notice_{point}"));
+                let supervisor = Arc::clone(&state.acp_supervisor);
+                let session = id.clone();
+                let summary = case == "summary-queue";
+                let publication = tokio::task::spawn_blocking(move || {
+                    if summary {
+                        supervisor.publish_conversation_summary(&session, "late summary".into(), 0);
+                        return true;
+                    }
+                    supervisor.publish_notice(
+                        &notice_fence,
+                        &session,
+                        "info",
+                        "MCP change pending",
+                        "Background work is still running.",
+                    )
+                });
+                tokio::time::timeout(deadline, parked)
+                    .await
+                    .expect("neutral event reaches the publication boundary")
+                    .expect("publication gate open");
+                if let Some(startup) = startup {
+                    startup.release();
+                } else {
+                    assert_eq!(state.acp_supervisor.latest_seq(&id), seq + 1);
+                    assert!(state
+                        .acp_event_store
+                        .replay_through(&id, seq, seq + 1)
+                        .unwrap()
+                        .is_empty());
+                    let (replay_gate, waiting) = BlockingGate::arm(&format!("{id}#notice_replay"));
+                    drop(rows);
+                    tokio::time::timeout(deadline, waiting)
+                        .await
+                        .expect("settlement encounters the unqueued notice")
+                        .expect("replay gate open");
+                    replay_gate.release();
+                }
+                notice_gate.release();
+                assert!(tokio::time::timeout(deadline, publication)
+                    .await
+                    .expect("publication finishes")
+                    .expect("publication thread"));
+                let later = state
+                    .acp_event_store
+                    .replay_through(&id, seq, seq + 1)
+                    .unwrap();
+                assert_eq!(later.len(), 1);
+                assert_eq!(later[0].seq, seq + 1);
+                assert!(matches!(
+                    (summary, later[0].event.as_ref()),
+                    (true, crate::acp::Event::ConversationSummary { .. })
+                        | (false, crate::acp::Event::SessionNotice { key: None, .. })
+                ));
+            }
             "queue" | "accepted" => {
                 // Same-id Starting replacement, using the canonical
                 // identity invalidator under its required rows lock.
@@ -5204,7 +5317,17 @@ mod tests {
             .unwrap()
             .clone();
         let cache = state.acp_control_cache.start_error(&id);
-        if matches!(case, "same-row" | "summary" | "notice" | "profile-move") {
+        if matches!(
+            case,
+            "same-row"
+                | "summary"
+                | "notice"
+                | "profile-move"
+                | "notice-accepted"
+                | "notice-queue"
+                | "summary-queue"
+                | "notice-reserved"
+        ) {
             if case == "profile-move" {
                 assert_eq!(row.source_profile, "target");
             }

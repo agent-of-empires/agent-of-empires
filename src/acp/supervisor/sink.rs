@@ -42,6 +42,21 @@ pub trait BroadcastSink: Send + Sync + 'static {
         ))
     }
 
+    /// Keep a summary on the history whose producer order it acquired.
+    fn queue_summary_in_life(
+        &self,
+        session_id: &str,
+        counter: Arc<super::SeqCounter>,
+        event: Event,
+    ) -> Persisted {
+        Persisted(Receipt::Ready(counter.allocate_if_live().map(|seq| {
+            (
+                seq,
+                self.publish_persisted(session_id, seq, &AcpEventData::from_host(event)),
+            )
+        })))
+    }
+
     /// Store the prompt and its attachments in the same publication order.
     fn queue_prompt(
         &self,
@@ -370,6 +385,12 @@ struct ClearJournal {
 
 enum Job {
     Publish(Box<Publication>),
+    Summary {
+        session_id: String,
+        counter: Arc<super::SeqCounter>,
+        data: Box<AcpEventData>,
+        done: std::sync::mpsc::SyncSender<Option<(u64, bool)>>,
+    },
     Worker(WorkerPublication),
     Clear(ClearJournal),
     Flush(std::sync::mpsc::SyncSender<()>),
@@ -412,6 +433,7 @@ impl ChannelSink {
                     // The job moves into the guarded call, so keep what names its gap.
                     let publication = match &job {
                         Job::Publish(p) => Some(p.session_id.clone()),
+                        Job::Summary { session_id, .. } => Some(session_id.clone()),
                         _ => None,
                     };
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run(job)))
@@ -718,6 +740,22 @@ impl BroadcastSink for ChannelSink {
         blocking_io(|| wait.recv()).unwrap_or_else(|_| Err(anyhow::anyhow!("event writer stopped")))
     }
 
+    fn queue_summary_in_life(
+        &self,
+        session_id: &str,
+        counter: Arc<super::SeqCounter>,
+        event: Event,
+    ) -> Persisted {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::Summary {
+            session_id: session_id.to_owned(),
+            counter,
+            data: Box::new(AcpEventData::from_host(event)),
+            done,
+        });
+        Persisted(Receipt::Pending(wait))
+    }
+
     fn queue_persisted_in_life(
         &self,
         session_id: &str,
@@ -991,6 +1029,32 @@ impl Persister {
                     outcome
                 });
                 let _ = persisted.send(outcome);
+            }
+            Job::Summary {
+                session_id,
+                counter,
+                data,
+                done,
+            } => {
+                // Allocate in writer order. Release the sequence lock before
+                // fencing the store against an inline purge or journal clear.
+                let outcome = counter.allocate_if_live().and_then(|seq| {
+                    let retired = lock_retired(&self.retired_lives);
+                    if counter.retired.load(std::sync::atomic::Ordering::Acquire)
+                        || retired
+                            .get(&session_id)
+                            .is_some_and(|&last| counter.life <= last)
+                    {
+                        return None;
+                    }
+                    let result = self.publish_tagged(&session_id, seq, &data, None, None, None);
+                    drop(retired);
+                    if result.1 && result.0 < seq {
+                        counter.rollback(seq);
+                    }
+                    Some(result)
+                });
+                let _ = done.send(outcome);
             }
             Job::Worker(publication) => publication.run(),
             Job::Clear(clear) => {

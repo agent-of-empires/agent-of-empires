@@ -6,7 +6,7 @@ use tracing::info;
 use super::drain::PublicationWait;
 use super::sink::{write_ordered_worker, write_worker};
 use super::{
-    publish_next_persisted, with_publication_seq, BroadcastSink, Persisted, PromptDisposition,
+    publish_next_persisted, with_publication_seq, BroadcastSink, PromptDisposition,
     PublishedPrompt, SeqMap, Supervisor, WorkerKind,
 };
 use crate::acp::approvals::ApprovalDecision;
@@ -38,6 +38,22 @@ pub struct UserPrompt<'a> {
 /// The session history a notice belongs to.
 pub struct NoticeFence(std::sync::Arc<super::SeqCounter>);
 
+// A notice or summary must not overtake an allocated Retry failure, or
+// each other, even when the writer queue is full. Only producers take this
+// lock and they release the sequence and owner locks before submission.
+fn neutral_history_order<'a>(
+    counter: &'a super::SeqCounter,
+    _session_id: &str,
+) -> std::sync::MutexGuard<'a, ()> {
+    #[cfg(any(test, debug_assertions))]
+    if super::try_lock_recover(&counter.retry_history).is_none() {
+        crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+            "{_session_id}#notice_order"
+        ));
+    }
+    super::lock_recover(&counter.retry_history)
+}
+
 impl<S: BroadcastSink> Supervisor<S> {
     pub(super) fn publish_next(&self, session_id: &str, event: Event) -> u64 {
         publish_next_persisted(
@@ -52,6 +68,21 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Taken before slow work, so a notice about it is refused once the session is purged.
     pub fn notice_fence(&self, session_id: &str) -> NoticeFence {
         NoticeFence(super::sequence_slot(&self.next_seqs, session_id))
+    }
+
+    /// Wait for a notice whose sequence may be visible before it reaches the
+    /// queue. Call outside the row, sequence and Retry owner locks.
+    pub fn wait_for_retry_history(&self, session_id: &str) {
+        let counter = super::sequence_slot(&self.next_seqs, session_id);
+        super::sink::blocking_io(|| {
+            #[cfg(any(test, debug_assertions))]
+            if super::try_lock_recover(&counter.retry_history).is_none() {
+                crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+                    "{session_id}#notice_replay"
+                ));
+            }
+            drop(super::lock_recover(&counter.retry_history));
+        });
     }
 
     /// False when the notice could not be stored.
@@ -70,21 +101,23 @@ impl<S: BroadcastSink> Supervisor<S> {
             key: None,
         };
         let counter = &fence.0;
-        let persisted = super::sink::blocking_io(|| {
+        super::sink::blocking_io(|| {
+            let _order = neutral_history_order(counter, session_id);
             let mut last = super::lock_recover(&counter.next);
             if counter.retired.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
             }
             let seq = counter.allocate(&mut last);
             drop(last);
-            Some(
-                self.sink
-                    .queue_persisted_in_life(session_id, seq, event, Arc::clone(counter)),
-            )
-        });
-        persisted
-            .and_then(Persisted::wait)
-            .is_some_and(|(_, stored)| stored)
+            #[cfg(any(test, debug_assertions))]
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#notice_reserved"
+            ));
+            self.sink
+                .queue_persisted_in_life(session_id, seq, event, Arc::clone(counter))
+                .wait()
+        })
+        .is_some_and(|(_, stored)| stored)
     }
 
     /// Publish an `AgentStartupError` for a session whose worker never came online.
@@ -351,13 +384,15 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// The claim protects sequence allocation and is rechecked by the writer
     /// after the queue wait. Never hold the owner lock while submitting.
-    pub fn queue_startup_error_for(
+    /// Keep a later notice from superseding this allocation before the
+    /// writer accepts it. Other producers can still invalidate the attempt.
+    pub fn publish_startup_error_for(
         &self,
         session_id: &str,
         message: String,
         cause: Option<StartupCause>,
         claim: crate::acp::startup_claim::StartupErrorClaim,
-    ) -> Option<Persisted> {
+    ) -> Option<(u64, bool)> {
         let event = Event::AgentStartupError {
             message,
             cause,
@@ -376,6 +411,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#counter"
             ));
+            let _order = super::lock_recover(&counter.retry_history);
             let mut last = super::lock_recover(&counter.next);
             if counter.retired.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
@@ -392,10 +428,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#queue"
             ));
-            Some(
-                self.sink
-                    .queue_retry_startup(session_id, seq, event, counter, claim),
-            )
+            self.sink
+                .queue_retry_startup(session_id, seq, event, Arc::clone(&counter), claim)
+                .wait()
         })
     }
 
@@ -625,13 +660,23 @@ impl<S: BroadcastSink> Supervisor<S> {
         text: String,
         summarized_until_seq: u64,
     ) {
-        self.publish_next(
-            session_id,
-            Event::ConversationSummary {
+        let counter = super::sequence_slot(&self.next_seqs, session_id);
+        super::sink::blocking_io(|| {
+            let _order = neutral_history_order(&counter, session_id);
+            #[cfg(any(test, debug_assertions))]
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#summary_before_submit"
+            ));
+            // The producer lock and the writer must refer to the same history.
+            let summary = Event::ConversationSummary {
                 text,
                 summarized_until_seq,
-            },
-        );
+            };
+            let _ = self
+                .sink
+                .queue_summary_in_life(session_id, Arc::clone(&counter), summary)
+                .wait();
+        });
     }
 
     /// `resets_at` is when the resume fired, not necessarily a reset the agent reported.
@@ -1357,6 +1402,37 @@ mod tests {
             "tracking",
             None
         ));
+    }
+
+    #[tokio::test]
+    async fn a_delayed_summary_cannot_enter_a_recreated_history() {
+        use crate::acp::startup_claim::retry_test_gate::BlockingGate;
+        let (sink, store, _events, _database) = channel_sink();
+        let supervisor = Arc::new(Supervisor::new(sink));
+        let id = "summary-history";
+        let (gate, entered) = BlockingGate::arm(&format!("{id}#summary_before_submit"));
+        let publisher = Arc::clone(&supervisor);
+        let pending = tokio::task::spawn_blocking(move || {
+            publisher.publish_conversation_summary(id, "old".into(), 1);
+        });
+        let deadline = std::time::Duration::from_secs(10);
+        tokio::time::timeout(deadline, entered)
+            .await
+            .expect("summary takes the old history lock")
+            .expect("gate open");
+        supervisor.forget_session(id).unwrap();
+        supervisor.hydrate_seqs([(id.to_owned(), 0)]);
+        gate.release();
+        tokio::time::timeout(deadline, pending)
+            .await
+            .expect("old publication finishes")
+            .unwrap();
+        assert_eq!(supervisor.latest_seq(id), 0);
+        assert!(store.replay_from(id, 0).unwrap().is_empty());
+        supervisor.publish_conversation_summary(id, "current".into(), 0);
+        let events = store.replay_from(id, 0).unwrap();
+        assert!(matches!(events.as_slice(), [item] if item.seq == 1
+            && matches!(item.event.as_ref(), Event::ConversationSummary { text, .. } if text == "current")));
     }
 
     #[tokio::test]
