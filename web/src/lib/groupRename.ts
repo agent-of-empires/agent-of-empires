@@ -123,9 +123,19 @@ async function readBack(
   return { moved: moved && !extra, now };
 }
 
-/** The path a profile's write moves the Group to: the parent keeps its stored spelling, as the Daemon tells /team from
- *  team. */
-const written = (r: RenameLeft, from: string, to: string) => `${r.form.slice(0, r.form.length - from.length)}${to}`;
+/** The path a profile's write moves the Group to: the new path under its stored root's leading slashes, as the Daemon
+ *  tells /team from team. */
+const written = (r: RenameLeft, to: string) => `${r.form.trimStart().match(/^\/*/)![0]}${to}`;
+
+/** How `raw` spells the Group `from`: its start, ending at a slash or the end, that the sidebar reads as `from`, such as
+ *  `team ` for `team /x`. The Daemon moves what is stored under it exactly as spelled. */
+function sourceRoot(raw: string, from: string): string | null {
+  for (let i = raw.indexOf("/"); ; i = raw.indexOf("/", i + 1)) {
+    const end = i === -1 ? raw.length : i;
+    if (end > 0 && normalizeGroupPath(raw.slice(0, end)) === from) return raw.slice(0, end);
+    if (i === -1) return null;
+  }
+}
 
 const outcome = (
   refusal: string | null,
@@ -138,15 +148,16 @@ const outcome = (
 /** Each profile's Sessions in the Group `from` or under it, in one listing, or why the Group can't be renamed. */
 function inventory(all: SessionsEnvelope, from: string, to: string): RenameLeft[] | string {
   const ids = new Map<string, Map<string, string>>();
-  // The path each profile stores the Group under: the CLI keeps a leading slash, which the sidebar drops.
+  // The path each profile stores the Group under, as spelled: the CLI keeps a leading slash, and another client may keep
+  // a trailing space, which the sidebar drops.
   const forms = new Map<string, Set<string>>();
   for (const s of all.sessions) {
-    const raw = (s.group_path ?? "").trim();
-    const was = normalizeGroupPath(raw);
-    if (movedPath(was, from, to) === null) continue;
+    const raw = s.group_path ?? "";
+    const root = movedPath(normalizeGroupPath(raw), from, to) === null ? null : sourceRoot(raw, from);
+    if (root === null) continue;
     if (!ids.has(s.profile)) ids.set(s.profile, new Map());
     ids.get(s.profile)!.set(s.id, raw);
-    forms.set(s.profile, (forms.get(s.profile) ?? new Set()).add(`${raw.match(/^\/*/)![0]}${from}`));
+    forms.set(s.profile, (forms.get(s.profile) ?? new Set()).add(root));
   }
   const order = [...ids.keys()].sort();
   if (order.length === 0) return renameRefusal({ ok: false, status: 404, code: null });
@@ -162,10 +173,9 @@ function inventory(all: SessionsEnvelope, from: string, to: string): RenameLeft[
  *  under the old Group, or anything else, which a retry leaves alone. */
 function whereNow(all: SessionsEnvelope, left: RenameLeft, from: string, to: string) {
   const mine = all.sessions.filter((s) => s.profile === left.profile);
-  const at = new Map(mine.map((s) => [s.id, (s.group_path ?? "").trim()]));
+  const at = new Map(mine.map((s) => [s.id, s.group_path ?? ""]));
   const ids = [...left.ids];
-  const moved = ([id, was]: [string, string]) =>
-    normalizeGroupPath(at.get(id)) === movedPath(normalizeGroupPath(was), from, to);
+  const moved = ([id, was]: [string, string]) => at.get(id) === `${written(left, to)}${was.slice(left.form.length)}`;
   if (ids.every(moved)) return "renamed";
   const under = mine.filter((s) => movedPath(normalizeGroupPath(s.group_path), from, to) !== null);
   // The Daemon moves what is stored under the path as spelled, so a respelled Session would be left behind.
@@ -204,7 +214,7 @@ export async function renameGroupInProfiles(
   // The sidebar shows one header for a path in every profile, so a name any profile has is refused, except, on a
   // retry, what this rename wrote: only its own Sessions under the new path, and stored Groups spelled as it wrote them.
   const ours = retry ? [...(confirmed ?? []), ...retry].filter((r) => onlyMoved(all, r, from, to)) : [];
-  const exempt = new Map(ours.map((r) => [r.profile, written(r, from, to)]));
+  const exempt = new Map(ours.map((r) => [r.profile, written(r, to)]));
   const profiles = [...new Set([...all.sessions.map((s) => s.profile), ...stored.keys()])].sort();
   const strays = (profile: string, path: string) =>
     (stored.get(profile) ?? []).some((raw) => {
@@ -259,7 +269,7 @@ export async function renameGroupInProfiles(
       named.push(r);
       continue;
     }
-    const result = await renameGroup(profile, r.form, written(r, from, to), [...r.ids.keys()]);
+    const result = await renameGroup(profile, r.form, written(r, to), [...r.ids.keys()]);
     const rest = writes.slice(i + 1);
     if (!result.ok && result.code === MEMBERSHIP_CHANGED && done.length + changed.length + named.length > 0) {
       changed.push(r);

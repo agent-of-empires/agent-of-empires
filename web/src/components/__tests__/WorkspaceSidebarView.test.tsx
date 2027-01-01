@@ -800,6 +800,20 @@ describe("Rename group", () => {
     expect(renames()).toHaveLength(2);
   });
 
+  it("retries a refused profile from the path its Sessions are stored under, a trailing space included", async () => {
+    partial();
+    renderSidebar([ws("a", { group_path: "web" }), ws("b", { group_path: "web ", profile: "work" })]);
+    await rename("web", "app");
+    expect(notices()).toEqual([expect.stringMatching(/^Renamed web to app in the default profile\./)]);
+    fireEvent.click(screen.getByRole("button", { name: "Retry in the work profile" }));
+    await waitFor(() => expect(notices()).toEqual([]));
+    expect(renames().map((r) => [r.source.profile, r.source.path])).toEqual([
+      ["default", "web"],
+      ["work", "web "],
+      ["work", "web "],
+    ]);
+  });
+
   it("leaves a right-click in the rename field to the browser", () => {
     renderSidebar([ws("a", { group_path: "team" })]);
     const field = openRename("team");
@@ -839,18 +853,33 @@ describe("Rename group", () => {
     expect(renames().map((r) => r.source.profile)).toEqual(["default", "work"]);
   });
 
-  it.each([
-    ["sends the stored path when the Group is stored with a leading slash", ["/web"], ["/web", "/app"], null],
-    ["keeps the stored parent of a nested Group", ["/team/web", "team/x"], ["/team/web", "/team/app"], null],
-    ["refuses a Group stored under two spellings in one profile", ["web", "/web"], null, "stored as both web and /web"],
+  // A path is in the default profile unless it names another.
+  it.each<[string, (string | [string, string])[], string[][], string | null]>([
+    ["sends the stored path when the Group is stored with a leading slash", ["/web"], [["/web", "/app"]], null],
+    ["keeps the stored parent of a nested Group", ["/team/web", "team/x"], [["/team/web", "/team/app"]], null],
+    ["refuses a Group stored under two spellings in one profile", ["web", "/web"], [], "stored as both web and /web"],
+    [
+      "sends each profile the path its Sessions are stored under, a trailing space included",
+      ["web", ["web ", "work"]],
+      [
+        ["web", "app"],
+        ["web ", "app"],
+      ],
+      null,
+    ],
   ])("%s", async (_n, paths, sent, refused) => {
-    renderSidebar(paths.map((group_path, i) => ws(`w${i}`, { group_path })));
+    renderSidebar(
+      paths.map((p, i) => {
+        const [group_path, profile] = typeof p === "string" ? [p] : p;
+        return ws(`w${i}`, profile ? { group_path, profile } : { group_path });
+      }),
+    );
     const field = openRename("web");
     fireEvent.change(field, { target: { value: "app" } });
     fireEvent.keyDown(field, { key: "Enter" });
     if (refused) expect((await screen.findByRole("alert")).textContent).toContain(refused);
     else await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
-    expect(renames().map((r) => [r.source.path, r.target.path])).toEqual(sent ? [sent] : []);
+    expect(renames().map((r) => [r.source.path, r.target.path])).toEqual(sent);
   });
 
   it("moves the folds, keeping the old ones, when the first write can't be confirmed", async () => {
