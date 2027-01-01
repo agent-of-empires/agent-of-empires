@@ -95,6 +95,11 @@ struct ContentView: View {
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
             }
+            if let probeError = model.probeError {
+                Text(probeError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
         }
     }
 

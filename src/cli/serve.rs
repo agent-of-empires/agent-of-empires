@@ -778,6 +778,12 @@ pub async fn lock_for_startup(
         crate::daemon::lifecycle::Transaction::acquire().await?
     };
     let status = tokio::task::spawn_blocking(daemon_status).await?;
+    if args.attach_if_running
+        && !matches!(status, DaemonStatus::Verified(pid) if pid != std::process::id())
+        && crate::cli::service::service_installed()
+    {
+        bail!(SERVICE_OWNS_DAEMON);
+    }
     if let DaemonStatus::Verified(pid) = status {
         if args.attach_if_running && pid != std::process::id() {
             return Ok(None);
@@ -1796,6 +1802,8 @@ fn web_start_guard_skips_core_and_lifecycle_commands() {
 #[error("Local daemon autostart is disabled; start one with `aoe serve --core-only`")]
 pub(crate) struct LocalAutostartDisabled;
 
+const SERVICE_OWNS_DAEMON: &str = "The aoe login service is installed, so aoe did not start a separate Daemon. Its Daemon is not running; check `aoe service status` and `aoe logs`.";
+
 async fn wait_for_service_daemon() -> Result<u32> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -1806,10 +1814,7 @@ async fn wait_for_service_daemon() -> Result<u32> {
             }
             DaemonStatus::Absent => {
                 if tokio::time::Instant::now() >= deadline {
-                    bail!(
-                        "The aoe login service is installed, so aoe did not start a separate Daemon. \
-                         Its Daemon is not running; check `aoe service status` and `aoe logs`."
-                    );
+                    bail!(SERVICE_OWNS_DAEMON);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
@@ -1841,12 +1846,7 @@ pub(crate) async fn ensure_local_daemon(
         DaemonStatus::Unverified => {
             bail!("Cannot verify the existing daemon; refusing local runtime startup")
         }
-        DaemonStatus::Absent if service_installed => {
-            bail!(
-                "The aoe login service is installed but its Daemon stopped before it could \
-                 answer. Check `aoe service status` and `aoe logs`."
-            )
-        }
+        DaemonStatus::Absent if service_installed => bail!(SERVICE_OWNS_DAEMON),
         DaemonStatus::Absent => None,
     };
     let started = if existing.is_none() {

@@ -7,6 +7,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var status: DaemonStatus = .stopped
     @Published private(set) var version: String?
     @Published private(set) var message: String?
+    @Published private(set) var probeError: String?
     @Published private(set) var busy = false
     @Published private(set) var loginItemState: LoginItemState = .notRegistered
     @Published private(set) var binaryPath: String?
@@ -95,9 +96,10 @@ final class AppModel: ObservableObject {
                 case .success(let (status, version)):
                     self.status = status
                     self.version = version
+                    self.probeError = nil
                 case .failure(let error):
                     self.status = .unknown
-                    self.message = error.localizedDescription
+                    self.probeError = error.localizedDescription
                 }
             }
         }

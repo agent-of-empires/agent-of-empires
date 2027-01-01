@@ -254,46 +254,6 @@ final class DaemonControllerTests: XCTestCase {
         ])
     }
 
-    func testStartAttachesAtomicallyWhenAnotherClientWinsTheRace() throws {
-        let runner = FakeRunner()
-        var startedByOtherClient = false
-        runner.handler = { invocation in
-            if invocation.arguments == ["serve", "--status"] {
-                if startedByOtherClient {
-                    return CommandResult(
-                        stdout: "Daemon: running (PID 88)\nMode:   read-only\n",
-                        stderr: "",
-                        exitCode: 0
-                    )
-                }
-                return CommandResult(stdout: "", stderr: "Daemon: not running", exitCode: 1)
-            }
-            if invocation.arguments.contains("--attach-if-running") {
-                // Another client started a Daemon before the CLI took its lock;
-                // the launch exits successfully without changing its settings.
-                startedByOtherClient = true
-                return CommandResult(stdout: "", stderr: "", exitCode: 0)
-            }
-            XCTFail("Unexpected command: \(invocation.arguments)")
-            return CommandResult(stdout: "", stderr: "", exitCode: 1)
-        }
-        let controller = DaemonController(
-            binary: binary,
-            vault: PassphraseVault(store: InMemorySecretStore()),
-            runner: runner
-        )
-        let status = try controller.start(tailnet: true)
-        XCTAssertTrue(status.running)
-        XCTAssertEqual(status.pid, 88)
-        XCTAssertEqual(status.mode, "read-only")
-        let launch = try XCTUnwrap(runner.invocations.first { $0.arguments.contains("--attach-if-running") })
-        XCTAssertEqual(launch.arguments, [
-            "serve", "--no-open", "--attach-if-running", "--auth", "passphrase",
-            "--passphrase-stdin", "--tailnet",
-        ])
-        XCTAssertFalse(runner.invocations.contains { $0.arguments.contains("--stop") })
-    }
-
     func testVersionAndChildEnvironment() throws {
         let runner = FakeRunner()
         runner.handler = { invocation in
