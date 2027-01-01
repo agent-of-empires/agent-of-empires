@@ -184,6 +184,8 @@ pub struct EventStore {
     #[cfg(any(test, debug_assertions))]
     handoffs_fail: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
+    startup_append_fails_once: std::sync::atomic::AtomicBool,
+    #[cfg(any(test, debug_assertions))]
     _temp_directory: Option<tempfile::TempDir>,
 }
 
@@ -574,6 +576,8 @@ impl EventStore {
             #[cfg(any(test, debug_assertions))]
             handoffs_fail: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
+            startup_append_fails_once: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, debug_assertions))]
             _temp_directory: None,
         })
     }
@@ -718,6 +722,12 @@ impl EventStore {
     #[cfg(any(test, debug_assertions))]
     pub fn test_fail_floor_reads(&self) {
         self.floor_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_fail_next_startup_append(&self) {
+        self.startup_append_fails_once
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -890,6 +900,14 @@ impl EventStore {
         event: &Event,
         metadata: &EventMetadata,
     ) -> Result<(RecordDisposition, crate::time::Timestamp)> {
+        #[cfg(any(test, debug_assertions))]
+        if matches!(event, Event::AgentStartupError { .. })
+            && self
+                .startup_append_fails_once
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("injected startup append failure");
+        }
         let json = Self::encode_event(event)
             .with_context(|| format!("serialise event for {session_id}@{seq}"))?;
         self.record_json(

@@ -324,8 +324,8 @@ impl SupervisorError {
         }
     }
 
-    /// The supervisor already owns this outcome: a published startup error, a rate-limit park or
-    /// a cancellation. Callers report any other refusal.
+    /// The supervisor owns startup error publication, rate-limit parking and cancellation.
+    /// Callers must not publish these outcomes, even if the event store rejected an append.
     pub fn is_settled_by_supervisor(&self) -> bool {
         self.is_final_startup_failure()
             || matches!(

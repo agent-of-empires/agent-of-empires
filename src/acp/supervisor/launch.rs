@@ -1163,7 +1163,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 &mut retire_after_report,
             ))
             .await;
-            let mut report = Ok(());
+            let mut report = Ok(false);
             if let (Err(error), Some(reservation)) = (&result, reservation) {
                 // A refused preparation leaves no admission on the lease, only on the request.
                 let admission = lease.admission().or_else(|| req.launch_admission.clone());
@@ -1193,7 +1193,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 {
                     self.reap_failed_launch(&lease).await;
                 }
-                if report.is_ok()
+                if matches!(report, Ok(true))
                     && matches!(error, SupervisorError::Acp(AcpError::RateLimited(_)))
                     && !lease.defers_rate_limit_rejection()
                 {
@@ -1237,6 +1237,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Keep host diagnostics on the admitted row, without conferring native readiness.
+    /// A true receipt means the report is durable; an append failure leaves the launch error intact.
     async fn report_failed_spawn(
         &self,
         lease: &Lease,
@@ -1245,11 +1246,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         scheduled_wake: bool,
         error: &SupervisorError,
         incompatible_command: Option<String>,
-    ) -> Result<(), SupervisorError> {
+    ) -> Result<bool, SupervisorError> {
         let (detail, outcome) = match error {
             SupervisorError::Acp(AcpError::RateLimited(info)) => {
                 if lease.defers_rate_limit_rejection() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 (
                     Some(Event::RateLimit {
@@ -1285,7 +1286,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     },
                 )
             }
-            _ => return Ok(()),
+            _ => return Ok(false),
         };
         let id = lease.session_id();
         let lease = lease.clone();
@@ -1294,48 +1295,68 @@ impl<S: BroadcastSink> Supervisor<S> {
         let next_seqs = Arc::clone(&self.next_seqs);
         let incompatible_binaries = Arc::clone(&self.incompatible_binaries);
         let cancellation = lease.cancellation().clone();
-        let published = with_durable_row(
+        let persisted = with_durable_row(
             admission,
             id.to_owned(),
             DurableRowAdmission::Report(&cancellation),
             move || {
                 let id = lease.session_id();
-                let table = lock_recover(&lifecycle);
-                if !table.construction_is_pending(&lease)
-                    || table.cancel_requested(&lease).is_some()
-                    || lease.cancellation().is_cancelled()
+                let owns_report = |table: &LifecycleTable| {
+                    table.construction_is_pending(&lease)
+                        && table.cancel_requested(&lease).is_none()
+                        && !lease.cancellation().is_cancelled()
+                };
                 {
-                    return Ok(false);
+                    let table = lock_recover(&lifecycle);
+                    if !owns_report(&table) {
+                        return Ok(None);
+                    }
+                    if let Some(command) = incompatible_command {
+                        lock_recover(&incompatible_binaries).insert(id.to_owned(), command);
+                    }
                 }
-                if let Some(command) = incompatible_command {
-                    lock_recover(&incompatible_binaries).insert(id.to_owned(), command);
-                }
-                // Never wait on the writer with the lifecycle table locked.
-                drop(table);
-                for event in detail.into_iter().chain([outcome]) {
-                    let _ = sink
-                        .queue_persisted(
-                            id,
-                            Arc::clone(&next_seqs),
-                            crate::acp::event_sender::AcpEventData::from_host(event),
-                            None,
-                        )
-                        .wait();
-                }
-                Ok(true)
+                let append = |event| {
+                    sink.queue_persisted(
+                        id,
+                        Arc::clone(&next_seqs),
+                        crate::acp::event_sender::AcpEventData::from_host(event),
+                        None,
+                    )
+                    .wait()
+                };
+                let detail_stored =
+                    detail.is_none_or(|event| matches!(append(event), Some((_, true))));
+                let receipt = if matches!(outcome, Event::AgentStartupError { .. }) {
+                    match append(outcome.clone()) {
+                        Some((_, false)) => {
+                            // No receipt could mean the writer stopped after committing. Only
+                            // retry a confirmed failed append, still under the row guard.
+                            if !owns_report(&lock_recover(&lifecycle)) {
+                                return Ok(None);
+                            }
+                            append(outcome)
+                        }
+                        receipt => receipt,
+                    }
+                } else {
+                    append(outcome)
+                };
+                Ok(Some(detail_stored && matches!(receipt, Some((_, true)))))
             },
         )
         .await
-        // A refused row has another owner, so this launch was superseded.
         .unwrap_or_else(|refusal| {
             warn!(target: "acp.supervisor", session = %id, %refusal, %error,
                 "startup failure not reported");
-            false
+            None
         });
-        if !published {
+        let Some(persisted) = persisted else {
             return Err(SupervisorError::spawn_cancelled(id));
+        };
+        if !persisted {
+            warn!(target: "acp.supervisor", session = %id, %error, "startup failure report was not persisted");
         }
-        Ok(())
+        Ok(persisted)
     }
 
     async fn poll_spawn(

@@ -1106,6 +1106,74 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn retry_retries_a_failed_startup_append_without_relaunching() {
+        use crate::acp::state::StartupCause;
+        use crate::server::test_support as support;
+        use crate::session::Status;
+
+        let project = tempfile::tempdir().unwrap();
+        for persistent in [false, true] {
+            let _app_dir = crate::session::test_support::isolate_app_dir();
+            let id = "retry-append-failure";
+            let mut inst = retry_instance(project.path(), id, Status::Stopped);
+            inst.tool = "codex".into();
+            inst.agent_name = Some("codex".into());
+            support::select_retained_for_test(&mut inst);
+            let (launcher, launches) = failing_startup_launcher("codex", true);
+            let state = stored_retry_state(inst, launcher).await;
+            let mut events = state.acp_events_tx.subscribe();
+            if persistent {
+                state
+                    .acp_event_store
+                    .hold_writer()
+                    .execute_batch(
+                        "CREATE TRIGGER reject_startup BEFORE INSERT ON acp_events \
+                     WHEN NEW.discriminant = 'AgentStartupError' \
+                     BEGIN SELECT RAISE(ABORT, 'injected'); END",
+                    )
+                    .unwrap();
+            } else {
+                state.acp_event_store.test_fail_next_startup_append();
+            }
+            let response = Box::pin(spawn_acp(
+                State(state.clone()),
+                Path(id.into()),
+                retry_request(),
+            ))
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("test launcher: agent CLI missing"));
+            support::drain_runtime_work_for_test(&state).await;
+            let failures = startup_failures(&state, id);
+            assert_eq!(failures.len(), usize::from(!persistent), "{failures:?}");
+            if let Some((message, cause)) = failures.first() {
+                assert!(message.ends_with("test launcher: agent CLI missing"));
+                assert_eq!(
+                    *cause,
+                    Some(StartupCause::AgentCliMissing {
+                        agent: "codex".into()
+                    })
+                );
+            }
+            let mut rejected = 0;
+            while let Ok(frame) = events.try_recv() {
+                if matches!(frame.event.as_ref(), crate::acp::Event::SessionNotice { title, .. } if title == "Event storage failed")
+                {
+                    rejected += 1;
+                }
+            }
+            assert_eq!(rejected, if persistent { 2 } else { 1 });
+            assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(state.instances.read().await[0].status, Status::Error);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn retry_renamed_during_starting_persists_one_startup_error() {
         use crate::acp::state::StartupCause;
         use crate::acp::supervisor::{test_support::Gate, Launcher};
