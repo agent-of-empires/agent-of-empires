@@ -4608,15 +4608,21 @@ fn build_rename_test_state(
 #[tokio::test]
 #[serial_test::serial]
 async fn trash_reports_a_hanging_pinned_endpoint_every_time() -> anyhow::Result<()> {
-    use crate::session::test_support::{container_files_runtime, fake_sandbox_pin};
+    use crate::session::test_support::{container_files_runtime, fake_sandbox_pin, EnvGuard};
     let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+    })?;
+    let _engine = EnvGuard::set(&[("DOCKER_HOST", "unix:///fixture-current.sock")])
+        .and_unset(&["DOCKER_CONTEXT"]);
     let root = tempfile::tempdir()?;
-    let (_path, _containers) = container_files_runtime(root.path(), ":");
+    let (_path, containers) = container_files_runtime(root.path(), ":");
     let mut row = Instance::new("hanging", &root.path().to_string_lossy());
+    let pin_id = "a".repeat(64);
     row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
-        "enabled": true, "image": "fixture", "container_name": "c1",
+        "enabled": true, "image": "fixture", "container_name": "c1", "container_id": pin_id,
     }))?);
-    let (pin, _) = fake_sandbox_pin(root.path(), "c1", 0, "");
+    let (pin, calls) = fake_sandbox_pin(root.path(), &pin_id, 0, "");
     let program = pin.runtime.program.clone();
     row.sandbox_pin = Some(pin);
     let id = row.id.clone();
@@ -4654,15 +4660,44 @@ async fn trash_reports_a_hanging_pinned_endpoint_every_time() -> anyhow::Result<
         "{body}"
     );
 
-    // Silent from the start, then silent only once asked to stop.
-    for (attempt, script, stops) in [
-        ("first", "exec sleep 300", false),
+    let ambient = root.path().join("runtime-bin/docker");
+    let normal_ambient = std::fs::read_to_string(&ambient)?;
+    let guest = containers.join(crate::containers::DockerContainer::generate_name(&id));
+    std::fs::write(&guest, "true")?;
+    // Resolving the current route can hang even though its normal Stop works. The normal Stop
+    // takes longer than the saved-side reachability budget and must finish without a shorter grace.
+    let _context = EnvGuard::set(&[("DOCKER_CONTEXT", "fixture-context")]);
+    std::fs::write(
+        &ambient,
+        normal_ambient.replacen(
+            "#!/bin/sh\n",
+            "#!/bin/sh\ncase \"$1\" in\n  context) exec /bin/sleep 300;;\n  stop) [ \"$#\" -eq 2 ] || exit 64; /bin/sleep 6;;\nesac\n",
+            1,
+        ),
+    )?;
+    // First, the route comparison times out. Then the saved engine itself hangs, then answers
+    // only the first probe, and finally allows Stop to finish.
+    for (attempt, script, limit_secs, stops) in [
         (
-            "repeated",
-            "case \"$1\" in stop) exec sleep 300;; esac",
+            "route lookup",
+            "printf '%s\\n' \"$*\" >> runtime-calls; exec /bin/sleep 300",
+            9,
             false,
         ),
-        ("answering", "exit 0", true),
+        ("first probe", "exec /bin/sleep 300", 8, false),
+        (
+            "stop command",
+            "case \"$1\" in stop) exec /bin/sleep 300;; esac",
+            13,
+            false,
+        ),
+        (
+            "wrong absence",
+            "if [ \"$1\" = stop ]; then echo 'Error response from daemon: No such container: another' >&2; exit 1; fi",
+            8,
+            false,
+        ),
+        ("answering", "exit 0", 8, true),
     ] {
         std::fs::write(&program, format!("#!/bin/sh\n{script}\n"))?;
         let asked = std::time::Instant::now();
@@ -4672,7 +4707,27 @@ async fn trash_reports_a_hanging_pinned_endpoint_every_time() -> anyhow::Result<
         };
         let response = trash_session(State(state.clone()), Path(id.clone()), Some(Json(body)));
         let body = start_response_json(response.await.into_response()).await;
-        assert!(asked.elapsed().as_secs() < 13, "{attempt}: {body}");
+        assert!(asked.elapsed().as_secs() < limit_secs, "{attempt}: {body}");
+        if attempt == "route lookup" {
+            assert_eq!(
+                std::fs::read_to_string(&guest)?,
+                "false",
+                "healthy Stop finished"
+            );
+            assert!(
+                !calls.exists(),
+                "do not probe or stop after reachability expires"
+            );
+            // Future retries use a responsive route lookup.
+            std::fs::write(
+                &ambient,
+                normal_ambient.replacen(
+                    "#!/bin/sh\n",
+                    "#!/bin/sh\nif [ \"$1\" = context ]; then echo '{\"Name\":\"default\",\"Endpoints\":{\"docker\":{\"Host\":\"unix:///fixture-current.sock\"}}}'; exit 0; fi\n",
+                    1,
+                ),
+            )?;
+        }
         let relocation = &body["outcome"]["relocation"];
         let reason = relocation["reason"].as_str().unwrap_or_default();
         assert_eq!(
@@ -4681,11 +4736,110 @@ async fn trash_reports_a_hanging_pinned_endpoint_every_time() -> anyhow::Result<
             "{attempt}: {body}"
         );
         // Saved for a client that gave up, and across a Daemon restart.
-        let saved = &storage.load()?[0];
+        let saved = storage
+            .load()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap();
         assert_eq!(saved.sandbox_stop_failed, !stops, "{attempt}");
+        assert_eq!(saved.sandbox_pin.as_ref().unwrap().container_id, pin_id);
         assert_eq!(saved.status == Status::Error, !stops, "{attempt}");
-        let shown = crate::session::projection::SessionProjection::new(saved, "default");
+        let shown = crate::session::projection::SessionProjection::new(&saved, "default");
         assert_eq!(shown.last_error.is_some(), !stops, "{attempt}");
+    }
+    Ok(())
+}
+
+/// The saved cleanup record, rather than a new Stop, owns the sandbox. Report its warning
+/// even when there is no checkout to relocate, including after the Trash reservation is gone.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn trash_repeats_a_retained_cleanup_warning_without_stopping_either_runtime(
+) -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_files_runtime, fake_retryable_docker_pin, fake_sandbox_pin, EnvGuard,
+    };
+    use crate::session::{ContainerRuntimeName, SandboxCleanupRecord};
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|config| {
+        config.sandbox.container_runtime = ContainerRuntimeName::Docker;
+    })?;
+    let _engine = EnvGuard::set(&[("DOCKER_HOST", "unix:///fixture-current.sock")])
+        .and_unset(&["DOCKER_CONTEXT"]);
+    let root = tempfile::tempdir()?;
+    let (_path, containers) = container_files_runtime(root.path(), ":");
+    let docker = root.path().join("saved-docker");
+    let apple = root.path().join("saved-apple");
+    std::fs::create_dir(&docker)?;
+    std::fs::create_dir(&apple)?;
+    let (docker_pin, docker_calls) = fake_retryable_docker_pin(&docker);
+    let (mut apple_pin, apple_calls) = fake_sandbox_pin(&apple, "apple-guest", 0, "");
+    apple_pin.runtime.kind = ContainerRuntimeName::AppleContainer;
+    apple_pin.runtime.endpoint = "local://apple-container".into();
+    let cases = [(docker_pin, docker_calls), (apple_pin, apple_calls)];
+    let mut rows = Vec::new();
+    for (pin, _) in &cases {
+        let mut row = Instance::new("Unconfirmed sandbox cleanup", root.path().to_str().unwrap());
+        row.view = crate::session::View::Structured;
+        row.source_profile = "default".into();
+        row.status = Status::Stopped;
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        std::fs::write(containers.join(&name), "true")?;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": name,
+            "container_id": pin.container_id,
+        }))?);
+        row.sandbox_pin = Some(pin.clone());
+        let mut cleanup = SandboxCleanupRecord::for_stop(&row);
+        if pin.runtime.kind == ContainerRuntimeName::AppleContainer {
+            cleanup.require_manual_recovery();
+        }
+        row.sandbox_cleanup = Some(cleanup);
+        rows.push(row);
+    }
+    let (storage, state) = build_rename_test_state(rows.clone(), rows.clone());
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    for (row, (pin, calls)) in rows.into_iter().zip(cases) {
+        let mut first_attempt = None;
+        for _ in 0..2 {
+            let response = trash_session(
+                State(state.clone()),
+                Path(row.id.clone()),
+                Some(Json(TrashSessionBody {
+                    kill_pane: false,
+                    ..Default::default()
+                })),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = start_response_json(response).await;
+            assert_eq!(
+                body["outcome"]["relocation"]["reason"],
+                crate::session::trash::STOP_FAILED
+            );
+            let saved = storage
+                .load()?
+                .into_iter()
+                .find(|saved| saved.id == row.id)
+                .unwrap();
+            assert!(saved.is_trashed());
+            assert_eq!(saved.status, Status::Stopped);
+            assert_eq!(saved.project_path, row.project_path);
+            assert_eq!(saved.sandbox_pin.as_ref(), Some(&pin));
+            let cleanup = saved.sandbox_cleanup.expect("retained cleanup authority");
+            if let Some(first) = &first_attempt {
+                assert_eq!(&cleanup, first);
+            } else {
+                first_attempt = Some(cleanup);
+            }
+            assert!(!calls.exists(), "must not send a new saved-runtime command");
+            let name = crate::containers::DockerContainer::generate_name(&row.id);
+            assert_eq!(std::fs::read_to_string(containers.join(name))?, "true");
+        }
     }
     Ok(())
 }

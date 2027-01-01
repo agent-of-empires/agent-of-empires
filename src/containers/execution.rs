@@ -1,5 +1,7 @@
 //! Runtime endpoints, inspected mounts, and transport for a checked launch.
 
+use std::time::Instant;
+
 use serde_json::Value;
 
 use super::runtime::RuntimeKind;
@@ -135,21 +137,35 @@ impl crate::session::SandboxPin {
     /// Whether the configured runtime does not reach the pinned container, and the runtime to
     /// reach it with. Each store is asked for once.
     pub fn resolve(&self) -> (bool, RuntimeExecutionSnapshot) {
-        let Some(store) = &self.store else {
-            return (self.runtime.is_elsewhere(), self.runtime.clone());
+        self.resolve_before(None)
+    }
+
+    fn resolve_before(&self, deadline: Option<Instant>) -> (bool, RuntimeExecutionSnapshot) {
+        let configured_runtime = super::get_container_runtime();
+        let ambient = if configured_runtime.kind == self.runtime.runtime().kind {
+            RuntimeExecutionSnapshot::capture_with_before(&configured_runtime, &[], deadline)
+                .ok()
+                .filter(|ambient| ambient.endpoint == self.runtime.endpoint)
+        } else {
+            None
         };
-        let ambient = RuntimeExecutionSnapshot::capture(&super::get_container_runtime())
-            .ok()
-            .filter(|ambient| {
-                ambient.kind == self.runtime.kind && ambient.endpoint == self.runtime.endpoint
-            });
+        let Some(store) = &self.store else {
+            return (
+                self.runtime.is_elsewhere_from(ambient.as_ref(), deadline),
+                self.runtime.clone(),
+            );
+        };
         let same = |key: &&str| {
             ambient
                 .as_ref()
                 .is_some_and(|ambient| self.runtime.value(key) == ambient.value(key))
         };
         let same_store_env = PODMAN_STORE_KEYS.iter().all(same);
-        let configured = ambient.as_ref().and_then(|ambient| ambient.podman_store());
+        let store_at = |runtime: &RuntimeExecutionSnapshot| match deadline {
+            Some(deadline) => runtime.probe_podman_store(deadline).ok(),
+            None => runtime.podman_store(),
+        };
+        let configured = ambient.as_ref().and_then(store_at);
         let elsewhere = ambient.is_none()
             || configured
                 .as_ref()
@@ -159,7 +175,7 @@ impl crate::session::SandboxPin {
         let recorded = if same_store_env && same(&"XDG_RUNTIME_DIR") {
             configured
         } else {
-            self.runtime.podman_store()
+            store_at(&self.runtime)
         };
         let mut runtime = self.runtime.clone();
         // Replay the saved store unless this route positively identified it. An ordinary
@@ -168,6 +184,64 @@ impl crate::session::SandboxPin {
             runtime.global_arguments.extend(store.arguments());
         }
         (elsewhere, runtime)
+    }
+
+    /// Recorded Stop shares one reachability deadline across route resolution and the initial
+    /// probe. Once reached, Stop uses the remaining recorded budget. `None` means the configured
+    /// runtime owns Stop and uses its normal grace and timeout independently.
+    pub(crate) fn stop_elsewhere_before(
+        &self,
+        started: Instant,
+        deadline: Instant,
+    ) -> anyhow::Result<(RuntimeExecutionSnapshot, Option<bool>)> {
+        let reachability = deadline.min(started + RECORDED_PROBE_LIMIT);
+        let (elsewhere, route) = self.resolve_before(Some(reachability));
+        if !elsewhere {
+            return Ok((route, None));
+        }
+        let present = route.runtime().stop_using(
+            &self.container_id,
+            Some(deadline),
+            Some(reachability),
+            |args| route.command(args),
+        )?;
+        Ok((route, Some(present)))
+    }
+
+    /// If this pin has an immutable ID, a name search on the same endpoint is not sufficient
+    /// to forget it: the container may have been renamed outside AoE.
+    pub(crate) fn exact_container_exists_before(
+        &self,
+        route: &RuntimeExecutionSnapshot,
+        deadline: Instant,
+    ) -> super::error::Result<bool> {
+        use super::error::DockerError;
+        use crate::session::ContainerRuntimeName::AppleContainer;
+
+        let id = &self.container_id;
+        if route.kind == AppleContainer || !is_full_container_id(id) {
+            return Ok(false); // The caller still checks the names this legacy slot can use.
+        }
+        let runtime = route.runtime();
+        let output = runtime.base.probe_output_until(
+            route.command(&[]).args(["container", "inspect", id]),
+            deadline.min(Instant::now() + RECORDED_PROBE_LIMIT),
+        )?;
+        if output.status.success() {
+            return Ok(true);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        runtime.base.classify_probe_failure(&stderr)?;
+        if output.status.code().is_some()
+            && output.stdout.iter().all(u8::is_ascii_whitespace)
+            && is_exact_container_absence(route.kind, &stderr, id)
+        {
+            Ok(false)
+        } else {
+            Err(DockerError::InspectFailed(
+                "the recorded sandbox container's absence could not be verified".into(),
+            ))
+        }
     }
 
     pub(crate) fn supports_cleanup_retry(&self) -> bool {
@@ -721,12 +795,16 @@ impl RuntimeExecutionSnapshot {
 
     /// Whether the configured runtime does not reach this endpoint.
     pub fn is_elsewhere(&self) -> bool {
-        let Ok(ambient) = Self::capture(&super::get_container_runtime()) else {
+        let ambient = Self::capture(&super::get_container_runtime()).ok();
+        self.is_elsewhere_from(ambient.as_ref(), None)
+    }
+
+    fn is_elsewhere_from(&self, ambient: Option<&Self>, deadline: Option<Instant>) -> bool {
+        let Some(ambient) = ambient
+            .filter(|ambient| ambient.kind == self.kind && ambient.endpoint == self.endpoint)
+        else {
             return true;
         };
-        if ambient.kind != self.kind || ambient.endpoint != self.endpoint {
-            return true;
-        }
         // `local://podman` names no store: the environment picks it.
         if self.endpoint != "local://podman"
             || PODMAN_STORE_KEYS
@@ -740,10 +818,12 @@ impl RuntimeExecutionSnapshot {
         for key in PODMAN_STORE_KEYS {
             saved.set(key, self.value(key).map(str::to_owned));
         }
-        saved.podman_store().is_none_or(|store| {
-            ambient
-                .podman_store()
-                .is_none_or(|now| now.graph_root != store.graph_root)
+        let store_at = |runtime: &Self| match deadline {
+            Some(deadline) => runtime.probe_podman_store(deadline).ok(),
+            None => runtime.podman_store(),
+        };
+        store_at(&saved).is_none_or(|store| {
+            store_at(ambient).is_none_or(|now| now.graph_root != store.graph_root)
         })
     }
 
@@ -842,18 +922,25 @@ impl RuntimeExecutionSnapshot {
 
     /// Whether this endpoint has a container under any of `name`'s names.
     pub(crate) fn exists_under_any_name(&self, name: &str) -> super::error::Result<bool> {
+        self.exists_under_any_name_before(name, Instant::now() + RECORDED_PROBE_LIMIT)
+    }
+
+    pub(crate) fn exists_under_any_name_before(
+        &self,
+        name: &str,
+        deadline: Instant,
+    ) -> super::error::Result<bool> {
         let mut runtime = self.asking();
-        let deadline = std::time::Instant::now() + RECORDED_PROBE_LIMIT;
-        let exists = || -> super::error::Result<bool> {
+        let deadline = deadline.min(Instant::now() + RECORDED_PROBE_LIMIT);
+        let result = (|| {
+            runtime.base.probe_limit = deadline.saturating_duration_since(Instant::now());
             if runtime.does_container_exist_with_command(name, &mut self.command(&[]))? {
                 return Ok(true);
             }
-            runtime.base.probe_limit =
-                deadline.saturating_duration_since(std::time::Instant::now());
+            runtime.base.probe_limit = deadline.saturating_duration_since(Instant::now());
             Ok(!super::aside::list(&runtime, &mut self.command(&[]), name)?.is_empty())
-        };
-        let mut exists = exists;
-        exists().map_err(|error| self.unreachable(error))
+        })();
+        result.map_err(|error| self.unreachable(error))
     }
 
     pub(crate) fn command(&self, args: &[String]) -> std::process::Command {
@@ -876,7 +963,7 @@ impl RuntimeExecutionSnapshot {
     #[cfg(test)]
     pub(crate) fn stop_container(&self, id: &str) -> anyhow::Result<()> {
         self.runtime()
-            .stop_using(id, None, |args| self.command(args))
+            .stop_using(id, None, None, |args| self.command(args))
             .map(drop)
     }
 
@@ -888,7 +975,7 @@ impl RuntimeExecutionSnapshot {
         deadline: std::time::Instant,
     ) -> anyhow::Result<bool> {
         self.runtime()
-            .stop_using(id, Some(deadline), |args| self.command(args))
+            .stop_using(id, Some(deadline), None, |args| self.command(args))
     }
 
     /// Checks that the recorded container is stopped, and with `release` deletes it: its folder
@@ -999,11 +1086,15 @@ impl RuntimeExecutionSnapshot {
             .does_container_exist_with_command(id, &mut self.command(&[]))?)
     }
 
-    fn probe(&self, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    fn probe(&self, args: &[&str], deadline: Option<Instant>) -> anyhow::Result<Vec<u8>> {
         const PROBE_LIMIT: usize = 2 * 1024 * 1024;
         let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
         let mut command = self.command(&args);
-        let output = self.runtime().base.probe_output(&mut command)?;
+        let runtime = self.runtime();
+        let output = match deadline {
+            Some(deadline) => runtime.base.probe_output_until(&mut command, deadline)?,
+            None => runtime.base.probe_output(&mut command)?,
+        };
         anyhow::ensure!(
             output.status.success(),
             "runtime context probe failed: {}",
@@ -1018,7 +1109,11 @@ impl RuntimeExecutionSnapshot {
     }
 
     fn probe_json(&self, args: &[&str]) -> anyhow::Result<Value> {
-        Ok(serde_json::from_slice(&self.probe(args)?)?)
+        self.probe_json_before(args, None)
+    }
+
+    fn probe_json_before(&self, args: &[&str], deadline: Option<Instant>) -> anyhow::Result<Value> {
+        Ok(serde_json::from_slice(&self.probe(args, deadline)?)?)
     }
 
     fn validate_endpoint(endpoint: &str) -> anyhow::Result<()> {
@@ -1043,6 +1138,14 @@ impl RuntimeExecutionSnapshot {
     pub(crate) fn capture_with(
         runtime: &ContainerRuntime,
         overrides: &[(String, String)],
+    ) -> anyhow::Result<Self> {
+        Self::capture_with_before(runtime, overrides, None)
+    }
+
+    fn capture_with_before(
+        runtime: &ContainerRuntime,
+        overrides: &[(String, String)],
+        deadline: Option<Instant>,
     ) -> anyhow::Result<Self> {
         use crate::session::ContainerRuntimeName as Name;
         let routing = RUNTIME_ROUTING_KEYS
@@ -1091,8 +1194,10 @@ impl RuntimeExecutionSnapshot {
                 {
                     snapshot.endpoint = snapshot.value("DOCKER_HOST").unwrap().to_owned();
                 } else {
-                    let context =
-                        snapshot.probe_json(&["context", "inspect", "--format", "{{json .}}"])?;
+                    let context = snapshot.probe_json_before(
+                        &["context", "inspect", "--format", "{{json .}}"],
+                        deadline,
+                    )?;
                     snapshot.endpoint = context
                         .pointer("/Endpoints/docker/Host")
                         .and_then(Value::as_str)
@@ -1177,7 +1282,10 @@ impl RuntimeExecutionSnapshot {
             }
             Name::Podman => {
                 let remote = snapshot
-                    .probe_json(&["info", "--format", "{{json .Host.ServiceIsRemote}}"])?
+                    .probe_json_before(
+                        &["info", "--format", "{{json .Host.ServiceIsRemote}}"],
+                        deadline,
+                    )?
                     .as_bool()
                     .ok_or_else(|| {
                         anyhow::anyhow!("Podman did not establish transport locality")
@@ -1189,13 +1297,10 @@ impl RuntimeExecutionSnapshot {
                     if let Some(endpoint) = snapshot.value("CONTAINER_HOST") {
                         snapshot.endpoint = endpoint.to_owned();
                     } else {
-                        let connections = snapshot.probe_json(&[
-                            "system",
-                            "connection",
-                            "list",
-                            "--format",
-                            "json",
-                        ])?;
+                        let connections = snapshot.probe_json_before(
+                            &["system", "connection", "list", "--format", "json"],
+                            deadline,
+                        )?;
                         let selected = connections
                             .as_array()
                             .and_then(|connections| {
@@ -1381,7 +1486,8 @@ impl ContainerRuntime {
     fn stop_using(
         &self,
         id: &str,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<Instant>,
+        reachability: Option<Instant>,
         command: impl Fn(&[String]) -> std::process::Command,
     ) -> anyhow::Result<bool> {
         // Absolute, so that preparing a command cannot start it after `deadline`.
@@ -1395,10 +1501,21 @@ impl ContainerRuntime {
                 None if deadline.is_some() => RECORDED_PROBE_LIMIT,
                 _ => timeout,
             };
+            let probe_deadline = until(timeout);
+            let probe_deadline =
+                reachability.map_or(probe_deadline, |limit| probe_deadline.min(limit));
             let output = self
                 .base
-                .probe_output_until(&mut command(args), until(timeout));
-            answered.get_or_insert(output.is_ok());
+                .probe_output_until(&mut command(args), probe_deadline);
+            answered.get_or_insert_with(|| {
+                if reachability.is_none() {
+                    return output.is_ok();
+                }
+                output.as_ref().is_ok_and(|output| {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    !self.base.is_daemon_down(&stderr) && !self.base.is_permission_denied(&stderr)
+                })
+            });
             output.ok()
         });
         anyhow::ensure!(
@@ -1412,8 +1529,25 @@ impl ContainerRuntime {
             .base
             .probe_output_until(&mut command(&args), until(self.base.probe_limit))?;
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let absent = if reachability.is_some() && is_full_container_id(id) {
+            use crate::session::ContainerRuntimeName as Name;
+            let kind = match self.kind {
+                RuntimeKind::Docker => Name::Docker,
+                RuntimeKind::Podman => Name::Podman,
+                RuntimeKind::AppleContainer => Name::AppleContainer,
+            };
+            if kind == Name::AppleContainer {
+                self.base.is_not_found(&stderr)
+            } else {
+                output.status.code().is_some()
+                    && output.stdout.iter().all(u8::is_ascii_whitespace)
+                    && is_exact_container_absence(kind, &stderr, id)
+            }
+        } else {
+            self.base.is_not_found(&stderr)
+        };
         anyhow::ensure!(
-            output.status.success() || self.base.is_not_found(&stderr),
+            output.status.success() || absent,
             "stop failed: {}",
             stderr.trim()
         );
@@ -1452,7 +1586,7 @@ impl ContainerRuntime {
             if !selects(id, label) {
                 return Ok(());
             }
-            self.stop_using(id, Some(deadline), |args| {
+            self.stop_using(id, Some(deadline), None, |args| {
                 let mut command = self.base.command();
                 command.args(args);
                 command

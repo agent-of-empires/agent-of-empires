@@ -938,25 +938,25 @@ pub async fn trash_session(
             row.trash();
             Ok(Ok((row.clone(), retrying)))
         })?;
+        use crate::session::trash::{self, RelocateOutcome};
         let (mut instance, retrying) = match instance {
             Ok(reserved) => reserved,
-            // The first answer may not have reached its client, so ask the container again.
+            // The first answer may not have reached its client. Recheck ordinary Trash Stop,
+            // but only report (never retry) a retained Structured Stop cleanup attempt.
             Err(trashed) => {
-                if trashed.sandbox_cleanup.is_some() {
-                    return Ok((crate::session::trash::RelocateOutcome::Skipped, None));
-                }
-                let stop = crate::session::trash::stop_trashed_sandbox(&trashed);
-                store.update(|rows, _| {
-                    if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
-                        record_trash_stop(row, stop.is_err());
-                    }
-                    Ok(())
-                })?;
-                let outcome = match stop {
-                    Ok(()) => crate::session::trash::RelocateOutcome::Skipped,
-                    Err(reason) => crate::session::trash::RelocateOutcome::Failed { reason },
+                let warning = if trashed.sandbox_cleanup.is_some() {
+                    trash::retained_stop_warning(&trashed)
+                } else {
+                    let warning = trash::stop_trashed_sandbox(&trashed).err();
+                    store.update(|rows, _| {
+                        if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
+                            record_trash_stop(row, warning.is_some());
+                        }
+                        Ok(())
+                    })?;
+                    warning
                 };
-                return Ok((outcome, None));
+                return Ok((add_trash_stop_warning(RelocateOutcome::Skipped, warning), None));
             }
         };
         // Here too, since a later step can fail.
@@ -1004,38 +1004,16 @@ pub async fn trash_session(
         })?;
         instance.source_profile = store.storage().profile().to_owned();
         instance.file_watch = Some(worker_state.file_watch.clone());
-        let outcome = match &stopped {
-            Ok(()) => {
-                let outcome = crate::session::trash::prepare_trashed_worktree(&mut instance);
-                if retrying && !matches!(outcome, crate::session::trash::RelocateOutcome::Relocated { .. }) {
-                    use crate::session::trash::{RelocateOutcome, STOP_FAILED};
-                    match (crate::session::trash::recover_trashed_worktree_move(&mut instance), outcome) {
-                        // The move had landed; the stop warning still has to reach the user.
-                        (Some(RelocateOutcome::Relocated { from, to, .. }), RelocateOutcome::Failed { reason })
-                            if reason == STOP_FAILED =>
-                        {
-                            RelocateOutcome::Relocated { from, to, warning: Some(reason) }
-                        }
-                        (recovered, outcome) => recovered.unwrap_or(outcome),
-                    }
-                } else {
-                    outcome
-                }
-            }
-            Err(reason) => {
-                let recovered = retrying.then(|| crate::session::trash::recover_trashed_worktree_move(&mut instance)).flatten();
-                recovered.unwrap_or_else(|| crate::session::trash::RelocateOutcome::Failed {
-                    reason: reason.clone(),
-                })
-            }
+        let (mut outcome, stop_warning) = match &stopped {
+            Ok(()) => match trash::prepare_trashed_worktree(&mut instance) {
+                Ok(outcome) => (outcome, None),
+                Err(warning) => (RelocateOutcome::Skipped, Some(warning)),
+            },
+            Err(_) => (RelocateOutcome::Skipped, trash::retained_stop_warning(&instance)),
         };
-        // Kept on the row too: the client may have given up on this request.
-        let stop_failed = matches!(
-            &outcome,
-            crate::session::trash::RelocateOutcome::Failed { reason }
-            | crate::session::trash::RelocateOutcome::Relocated { warning: Some(reason), .. }
-                if reason == crate::session::trash::STOP_FAILED
-        );
+        if retrying && !matches!(outcome, RelocateOutcome::Relocated { .. }) {
+            outcome = trash::recover_trashed_worktree_move(&mut instance).unwrap_or(outcome);
+        }
         let terminal = !retrying
             || matches!(outcome, crate::session::trash::RelocateOutcome::Relocated { .. })
             || crate::session::trash::trashed_worktree_location_is_verified(&instance)
@@ -1080,11 +1058,13 @@ pub async fn trash_session(
             if let Err(reason) = &stopped {
                 let row = rows.iter_mut().find(|row| row.id == worker_id)
                     .ok_or(LifecycleTargetError::Missing)?;
-                row.status = Status::Error;
+                if row.sandbox_cleanup.is_none() {
+                    row.status = Status::Error;
+                }
                 row.last_error.set(reason.clone());
-                row.sandbox_stop_failed = false;
             } else if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
-                record_trash_stop(row, stop_failed);
+                // The client may have given up on the request. Keep the warning on disk too.
+                record_trash_stop(row, stop_warning.is_some());
             }
             Ok(())
         });
@@ -1099,7 +1079,13 @@ pub async fn trash_session(
         }
         committed?;
         retirement.generation = None;
-        Ok((outcome, stopped.err()))
+        Ok((
+            add_trash_stop_warning(outcome, stop_warning),
+            stopped.err().map(|reason| match stop_warning {
+                Some(warning) => format!("{reason} {warning}"),
+                None => reason,
+            }),
+        ))
     }).await.map_err(anyhow::Error::from).and_then(|result| result);
     if result.is_ok() {
         tracing::info!(target: "session.trash", session = %id, "session trashed");
@@ -1147,8 +1133,39 @@ pub async fn trash_session(
     .await
 }
 
+fn add_trash_stop_warning(
+    outcome: crate::session::trash::RelocateOutcome,
+    stop_warning: Option<&str>,
+) -> crate::session::trash::RelocateOutcome {
+    use crate::session::trash::RelocateOutcome;
+
+    let Some(stop_warning) = stop_warning else {
+        return outcome;
+    };
+    match outcome {
+        RelocateOutcome::Relocated { from, to, warning } => RelocateOutcome::Relocated {
+            from,
+            to,
+            warning: Some(match warning {
+                Some(warning) => format!("{warning} {stop_warning}"),
+                None => stop_warning.into(),
+            }),
+        },
+        RelocateOutcome::Failed { reason } => RelocateOutcome::Failed {
+            reason: format!("{reason} {stop_warning}"),
+        },
+        RelocateOutcome::KeptForContainer | RelocateOutcome::Skipped => RelocateOutcome::Failed {
+            reason: stop_warning.into(),
+        },
+    }
+}
+
 /// Keeps a failed sandbox stop on the trashed row, and clears it once a stop works.
 fn record_trash_stop(row: &mut Instance, failed: bool) {
+    if row.sandbox_cleanup.is_some() {
+        // Changing the status would revoke the stopped binding that Restore must carry.
+        return;
+    }
     if failed {
         row.status = Status::Error;
     } else if row.sandbox_stop_failed {
@@ -1893,6 +1910,7 @@ struct StructuredStopCommit {
     publication: anyhow::Result<()>,
     worker_fence: Option<ExactWorkerStopFence>,
     worker_only: bool,
+    cancelled_before_guest_creation: bool,
 }
 
 struct ExactWorkerStopFence {
@@ -1998,6 +2016,7 @@ fn commit_structured_user_stop(
         (target, None)
     };
     let mut generation = None;
+    let mut cancelled_before_guest_creation = false;
     let mut mutation = |rows: &mut Vec<Instance>, _: &mut Vec<crate::session::Group>| {
         #[cfg(test)]
         if highest_seq.is_some() {
@@ -2012,6 +2031,8 @@ fn commit_structured_user_stop(
         if exact && matching.next().is_some() {
             return Err(crate::acp::supervisor::SupervisorError::Superseded(id.into()).into());
         }
+        cancelled_before_guest_creation =
+            !exact && row.can_cancel_initial_sandbox_preparation(native.storage());
         generation = Some(reserve_structured_user_stop(row)?);
         if !worker_only
             && row
@@ -2041,6 +2062,7 @@ fn commit_structured_user_stop(
         publication,
         worker_fence,
         worker_only,
+        cancelled_before_guest_creation,
     })
 }
 
@@ -2057,6 +2079,7 @@ async fn finish_structured_user_stop(
         publication,
         worker_fence,
         worker_only,
+        cancelled_before_guest_creation,
     } = committed;
     let deadline = std::time::Duration::from_secs(5);
     let retirement = if worker_only {
@@ -2095,7 +2118,9 @@ async fn finish_structured_user_stop(
                     }) else {
                         return;
                     };
-                    match release_structured_stop(native, id.clone(), generation, worker_only).await {
+                    match release_structured_stop(
+                        native, id.clone(), generation, worker_only, false,
+                    ).await {
                         Ok(sandbox_error) => {
                             clear_structured_stop_revival(&pending, &id, generation).await;
                             if sandbox_error.is_some() {
@@ -2113,7 +2138,14 @@ async fn finish_structured_user_stop(
         publication.map_err(|error| structured_lifecycle_error(state, error))?;
         return Err(api_error(StatusCode::CONFLICT, "teardown_pending", message));
     }
-    let released = release_structured_stop(native, id.to_owned(), generation, worker_only).await;
+    let released = release_structured_stop(
+        native,
+        id.to_owned(),
+        generation,
+        worker_only,
+        cancelled_before_guest_creation,
+    )
+    .await;
     publication.map_err(|error| structured_lifecycle_error(state, error))?;
     let sandbox_error = released.map_err(|error| structured_lifecycle_error(state, error))?;
     clear_structured_stop_revival(state, id, generation).await;
@@ -2128,6 +2160,7 @@ async fn release_structured_stop(
     id: String,
     generation: u64,
     worker_only: bool,
+    cancelled_before_guest_creation: bool,
 ) -> anyhow::Result<Option<crate::daemon::SandboxCleanupStatus>> {
     use crate::session::SessionStore;
     tokio::task::spawn_blocking(move || {
@@ -2136,7 +2169,7 @@ async fn release_structured_stop(
         let mut stopped = None;
         native.settle_lifecycle_row_locked(&id, &lifecycle, |row| {
             if row.lifecycle_reservation_is_owned(LifecycleOperation::Stop, generation) {
-                if !worker_only && row.is_sandboxed() {
+                if !worker_only && row.is_sandboxed() && !cancelled_before_guest_creation {
                     row.sandbox_cleanup = Some(crate::session::SandboxCleanupRecord::for_stop(row));
                 }
                 row.release_lifecycle_reservation_if_owned(LifecycleOperation::Stop, generation);
@@ -7357,6 +7390,262 @@ mod durable_stop_tests {
         assert_eq!(retained.lifecycle_generation, stop.lifecycle_generation);
         assert_eq!(retained.status, Status::Stopped);
         assert!(retained.is_idle_dormant());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn structured_stop_before_first_guest_allows_public_start_but_legacy_debt_blocks() {
+        use crate::server::test_support as support;
+        use crate::session::test_support as session_support;
+        use tokio::io::AsyncReadExt as _;
+        use tower::ServiceExt as _;
+
+        async fn post(
+            app: axum::Router,
+            uri: &str,
+            body: serde_json::Value,
+        ) -> axum::response::Response {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                app.oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("host", "127.0.0.1")
+                        .header("content-type", "application/json")
+                        .extension(axum::extract::ConnectInfo(
+                            crate::server::peer::ConnectionPeer::UnixOwner {
+                                uid: nix::unistd::geteuid().as_raw(),
+                            },
+                        ))
+                        .body(axum::body::Body::from(body.to_string()))
+                        .unwrap(),
+                ),
+            )
+            .await
+            .expect("public lifecycle request timed out")
+            .unwrap()
+        }
+
+        let _home = session_support::isolate_app_dir();
+        let (runtime, _path) = crate::server::acp_sandbox::test_support::construction_runtime();
+        let _context = session_support::EnvGuard::unset(&["DOCKER_CONTEXT"]);
+        let _host = session_support::EnvGuard::set(&[("DOCKER_HOST", "fake://first-guest")]);
+        let _adapter = session_support::stub_claude_adapter_on_agent_path();
+        let project = tempfile::tempdir().unwrap();
+        let gate_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let gate_path = gate_dir.path().join("hook");
+        let gate = tokio::net::UnixListener::bind(&gate_path).unwrap();
+        let python = "import socket, sys; s = socket.socket(socket.AF_UNIX); \
+                      s.settimeout(30); s.connect(sys.argv[1]); s.sendall(b'R'); s.recv(1)";
+        use crate::session::environment::shell_escape;
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+            config.host_hooks.before_start = vec![format!(
+                "python3 -c {} {}",
+                shell_escape(python),
+                shell_escape(&gate_path.to_string_lossy()),
+            )];
+        })
+        .unwrap();
+        crate::session::config::update_app_state(|settings| {
+            settings.has_acknowledged_agent_hooks = true;
+        })
+        .unwrap();
+        let guest = "a".repeat(64);
+        std::fs::write(runtime.path().join("next-id"), &guest).unwrap();
+
+        // The negative control has the same prepublication fields as a fresh launch,
+        // but was loaded from disk with no live proof. Missing pin/ID is not evidence.
+        let mut legacy = Instance::new("legacy creating sandbox", project.path().to_str().unwrap());
+        legacy.source_profile = "default".into();
+        legacy.view = crate::session::View::Structured;
+        legacy.status = Status::Creating;
+        let legacy_name = crate::containers::DockerContainer::generate_name(&legacy.id);
+        legacy.sandbox_info = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true, "image": "alpine:latest", "container_name": legacy_name,
+            }))
+            .unwrap(),
+        );
+        legacy
+            .try_acquire_lifecycle_reservation(
+                LifecycleOperation::Launch,
+                Instance::LIFECYCLE_RESERVATION_TTL,
+                crate::time::Timestamp::now(),
+            )
+            .unwrap();
+        let (launcher, workers) = support::succeeding_launcher_with_senders();
+        let state = support::build_test_app_state_with_launcher(vec![legacy.clone()], launcher);
+        support::seed_native_rows_for_test(&state).await;
+        let app = support::build_router_for_test(state.clone());
+        let mut create = tokio::spawn(post(
+            app.clone(),
+            "/api/sessions",
+            serde_json::json!({
+                "title": "first guest", "profile": "default", "path": project.path(),
+                "tool": "claude", "view": "structured", "sandbox": true, "sandbox_image": "alpine:latest",
+            }),
+        ));
+        let socket = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::select! {
+                result = &mut create => {
+                    let response = result.unwrap();
+                    let status = response.status();
+                    let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+                    panic!("Create exited before the real before_start hook: {status}: {}", String::from_utf8_lossy(&body));
+                }
+                socket = async {
+                    let (mut socket, _) = gate.accept().await.unwrap();
+                    assert_eq!(socket.read_u8().await.unwrap(), b'R');
+                    socket
+                } => socket,
+            }
+        })
+        .await
+        .expect("before_start hook never parked");
+        let load = |id: &str| {
+            support::load_instances_from_disk_for_test("default")
+                .into_iter()
+                .find(|row| row.id == id)
+                .unwrap()
+        };
+        let initial = support::load_instances_from_disk_for_test("default")
+            .into_iter()
+            .find(|row| row.title == "first guest")
+            .unwrap();
+        let id = initial.id.as_str();
+        assert_eq!(initial.status, Status::Creating);
+        assert!(initial.lifecycle_reservation_is_owned(
+            LifecycleOperation::Launch,
+            initial.lifecycle_generation,
+        ));
+        assert!(initial.sandbox_pin.is_none());
+        assert!(initial
+            .sandbox_info
+            .as_ref()
+            .unwrap()
+            .container_id
+            .is_none());
+        let calls = runtime.path().join("calls");
+        let before_stop = std::fs::read_to_string(&calls).unwrap();
+        assert!(before_stop.contains("container inspect"), "{before_stop}");
+        assert!(
+            !before_stop.lines().any(|line| line.starts_with("run ")),
+            "{before_stop}"
+        );
+        let stop = post(
+            app.clone(),
+            &format!("/api/sessions/{id}/stop"),
+            serde_json::json!({}),
+        )
+        .await;
+        let status = stop.status();
+        let error = stop.headers().get(crate::daemon::ERROR_CODE_HEADER);
+        assert!(
+            status.is_success(),
+            "pre-guest Stop returned {status}: {error:?}"
+        );
+        let stopped = load(id);
+        assert_eq!(stopped.status, Status::Stopped);
+        assert!(stopped.is_idle_dormant() && stopped.lifecycle_reservation.is_none());
+        assert!(stopped.sandbox_cleanup.is_none());
+        assert_eq!(
+            stopped.lifecycle_generation,
+            initial.lifecycle_generation + 1
+        );
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), before_stop);
+        let resources = runtime.path().join("resources");
+        assert_eq!(std::fs::read_dir(&resources).unwrap().count(), 0);
+
+        // Close the socket so the original hook can finish, and wait for its launch
+        // to lose the generation before asking Start to build the first guest.
+        drop(socket);
+        assert!(!create.await.unwrap().status().is_success());
+        assert_eq!(load(id).lifecycle_generation, stopped.lifecycle_generation);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), before_stop);
+        crate::session::config::update_config(|config| config.host_hooks.before_start.clear())
+            .unwrap();
+        let start = post(
+            app.clone(),
+            &format!("/api/sessions/{id}/start"),
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(
+            start.status().is_success(),
+            "public Start returned {}",
+            start.status()
+        );
+        let now = Some(std::time::Instant::now());
+        let mut cadence = crate::server::acp_reconciler::ReapCadence {
+            idle: now,
+            rate_limit: now,
+            terminal_repair: now,
+            ..Default::default()
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::server::acp_reconciler::reconcile_acp_workers(
+                &state,
+                &mut Default::default(),
+                &mut cadence,
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+            ),
+        )
+        .await
+        .expect("public Start's reconciliation timed out");
+        let started = load(id);
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(
+            log.lines().filter(|line| line.starts_with("run ")).count(),
+            1,
+            "{log}"
+        );
+        assert_eq!(started.sandbox_pin.unwrap().container_id, guest);
+        assert_eq!(
+            std::fs::read_to_string(resources.join(&guest).join("running")).unwrap(),
+            "true"
+        );
+        assert_eq!(workers.lock().unwrap().len(), 1);
+
+        let old_guest = resources.join("legacy-guest");
+        std::fs::create_dir(&old_guest).unwrap();
+        std::fs::write(old_guest.join("name"), &legacy_name).unwrap();
+        std::fs::write(old_guest.join("running"), "true").unwrap();
+        let stop = post(
+            app.clone(),
+            &format!("/api/sessions/{}/stop", legacy.id),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(stop.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            stop.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "sandbox_cleanup_recovery_required"
+        );
+        let unknown = load(&legacy.id);
+        assert_eq!(unknown.status, Status::Stopped);
+        assert!(unknown.sandbox_cleanup.is_some());
+        let start = post(
+            app,
+            &format!("/api/sessions/{}/start", legacy.id),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(start.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            start.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "sandbox_cleanup_recovery_required"
+        );
+        assert_eq!(
+            std::fs::read_to_string(old_guest.join("running")).unwrap(),
+            "true"
+        );
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), log);
     }
 
     #[cfg(unix)]

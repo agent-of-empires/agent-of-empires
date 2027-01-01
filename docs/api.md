@@ -2088,11 +2088,10 @@ show: it says where the worktree is and, when the terminals could not be stopped
 that the container is still there.
 
 Repeating a completed request for an already-trashed session does not repeat
-terminal teardown or folder relocation. AoE tries again to stop the sandbox
-container: the relocation outcome is `skipped` if the stop succeeds or no
-container is found, and `failed` with a reason if the stop fails. A fresh
-lifecycle reservation returns `409 lifecycle_locked` rather than acknowledging
-an unfinished transition.
+terminal teardown or folder relocation. AoE can recheck the sandbox Stop, but
+retains the warning if it still cannot confirm cleanup, even when there is no
+worktree to move. A fresh lifecycle reservation returns `409 lifecycle_locked`
+rather than acknowledging an unfinished transition.
 Generation preconditions are checked before the already-trashed state.
 Restore and Purge return `409 trash_incomplete` while a Trash outcome remains
 unconfirmed. Retry `POST /api/sessions/{id}/trash`, or use `aoe rm <id>`, before

@@ -473,27 +473,29 @@ fn stop_recorded(pin: Option<&SandboxPin>, find: Option<String>) -> anyhow::Resu
     let Some(pin) = pin.cloned() else {
         return Ok(Ok(false));
     };
-    let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
+    let started = std::time::Instant::now();
+    let deadline = started + RECORDED_STOP_BUDGET;
     let (stopped, stop_result) = std::sync::mpsc::channel();
     let (found, find_result) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let Some(route) = pinned_elsewhere(Some(&pin)) else {
-            let _ = stopped.send(Ok(()));
-            let _ = found.send(Ok(false));
-            return;
+        let (route, present) = match pin.stop_elsewhere_before(started, deadline) {
+            Ok(result) => {
+                let _ = stopped.send(Ok(()));
+                result
+            }
+            Err(error) => {
+                let _ = stopped.send(Err(error));
+                return;
+            }
         };
-        let result = route
-            .runtime
-            .stop_container_elsewhere(&route.container_id, deadline);
-        let was_there = result.as_ref().ok().copied();
-        let _ = stopped.send(result.map(drop));
-        if let Some(was_there) = was_there {
-            let _ = found.send(match find {
-                // A container that stopped is there: asking again could outlast the budget.
-                Some(name) if !was_there => route.runtime.exists_under_any_name(&name),
-                _ => Ok(was_there),
-            });
-        }
+        let _ = found.send(match (present, find) {
+            // A container that stopped is there: asking again could outlast the budget.
+            (Some(true), _) => Ok(true),
+            (Some(false), Some(name)) => route.exists_under_any_name_before(&name, deadline),
+            // The configured Stop handles the ordinary slot, not a possibly renamed ID.
+            (None, Some(_)) => pin.exact_container_exists_before(&route, deadline),
+            _ => Ok(false),
+        });
     });
     let left = || deadline.saturating_duration_since(std::time::Instant::now());
     stop_result

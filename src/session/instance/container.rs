@@ -45,6 +45,37 @@ use crate::session::{SessionStore, Storage};
 const IDENTITY_PUBLISHER_DEPENDENCY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(2);
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct InitialSandboxPreparation {
+    profile_identity: (u64, u64),
+    id: String,
+    generation: u64,
+}
+
+// Creation opts in, but only the constructor can affirm absence. Nothing in this
+// table survives a daemon restart or authorizes a different lifecycle generation.
+static INITIAL_SANDBOX_PREPARATIONS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<InitialSandboxPreparation, bool>>,
+> = std::sync::LazyLock::new(Default::default);
+
+impl InitialSandboxPreparation {
+    fn new(store: &Storage, row: &Instance, generation: u64) -> Option<Self> {
+        Some(Self {
+            profile_identity: store.bound_profile_identity().ok()?,
+            id: row.id.clone(),
+            generation,
+        })
+    }
+}
+
+struct InitialSandboxPreparationGuard(InitialSandboxPreparation);
+
+impl Drop for InitialSandboxPreparationGuard {
+    fn drop(&mut self) {
+        INITIAL_SANDBOX_PREPARATIONS.lock().remove(&self.0);
+    }
+}
+
 /// Whether the image carries what a shell hook publisher runs on. A shell hook is the
 /// `aoe hooks` script, so the image needs `sh` and `jq`.
 fn hook_runtime_available(container: &containers::DockerContainer) -> bool {
@@ -593,6 +624,53 @@ impl Instance {
         })
     }
 
+    /// The daemon calls this only for an initial create with a generated ID and no
+    /// earlier sandbox setup. This scope can never be re-entered by Start or recovery.
+    pub fn with_initial_sandbox_preparation<T>(
+        &mut self,
+        store: &Storage,
+        generation: u64,
+        prepare: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some(key) = InitialSandboxPreparation::new(store, self, generation) else {
+            return prepare(self);
+        };
+        let guard = {
+            use std::collections::hash_map::Entry;
+            let mut active = INITIAL_SANDBOX_PREPARATIONS.lock();
+            match active.entry(key) {
+                Entry::Vacant(slot) => {
+                    let guard = InitialSandboxPreparationGuard(slot.key().clone());
+                    slot.insert(false);
+                    Some(guard)
+                }
+                Entry::Occupied(_) => None,
+            }
+        };
+        let result = prepare(self);
+        drop(guard);
+        result
+    }
+
+    /// Read at the Stop mutation under the same lifecycle flock the initial
+    /// constructor must reacquire before it can create a guest.
+    pub fn can_cancel_initial_sandbox_preparation(&self, store: &Storage) -> bool {
+        self.status == Status::Creating
+            && self.is_structured()
+            && self.lifecycle_reservation_is_owned(
+                LifecycleOperation::Launch,
+                self.lifecycle_generation,
+            )
+            && self.sandbox_pin.is_none()
+            && self.unsaved_container.is_none()
+            && self
+                .sandbox_info
+                .as_ref()
+                .is_some_and(|sandbox| sandbox.enabled && sandbox.container_id.is_none())
+            && InitialSandboxPreparation::new(store, self, self.lifecycle_generation)
+                .is_some_and(|key| INITIAL_SANDBOX_PREPARATIONS.lock().get(&key) == Some(&true))
+    }
+
     /// [`Self::ensure_container_with_hook_in`] for a structured agent's launch, which holds
     /// its own guards and no launch generation. The caller settles a replaced container once
     /// it recorded the new one. A container created for `switch` gets it as its label.
@@ -645,6 +723,20 @@ impl Instance {
             .sandbox_info
             .as_ref()
             .and_then(|sandbox| sandbox.container_id.clone());
+        // Observe before recovering any existing slot, and only for the fresh create
+        // that opted in. A failed runtime probe isn't absence evidence.
+        let initial_preparation = launch_generation
+            .filter(|_| {
+                !launch_config.profile.host_hooks.before_start.is_empty()
+                    && recorded.is_none()
+                    && self.sandbox_pin.is_none()
+                    && self.unsaved_container.is_none()
+            })
+            .and_then(|generation| {
+                InitialSandboxPreparation::new(store.storage(), self, generation)
+            })
+            .filter(|key| INITIAL_SANDBOX_PREPARATIONS.lock().contains_key(key))
+            .filter(|_| matches!(container.exists_under_any_name(), Ok(false)));
         container.recover_aside(recorded.as_deref())?;
         // Nothing runs in the container of a switch that was cut off.
         if (container.has_aside() || self.unsaved_container.is_some())
@@ -987,7 +1079,18 @@ impl Instance {
         // carries the values (leak-safe via the inherit path in run_create).
         // A container being replaced was minted for above.
         if replace.is_none() {
-            self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
+            // Launch owns the lifecycle flock. Only this hook may let Stop in;
+            // restoring the flock revalidates the original Launch reservation.
+            let proof = initial_preparation
+                .filter(|_| matches!(container.exists_under_any_name(), Ok(false)))
+                .and_then(|key| {
+                    *INITIAL_SANDBOX_PREPARATIONS.lock().get_mut(&key)? = true;
+                    Some(InitialSandboxPreparationGuard(key))
+                });
+            let minted = self.ensure_before_start_env(true, &launch_config, &mut scoped_hook);
+            // Withdraw before any guest effect, even when hook restoration fails.
+            drop(proof);
+            minted?;
         }
         // A `before_start` hook may have reloaded the row, which records the
         // requested image again.

@@ -312,6 +312,7 @@ pub(crate) async fn spawn_structured_session(
             requested,
         } = spec;
 
+        let generated_session_id = session_id.is_none();
         // Blank resolves against the profile-merged config in the builder.
         let sandbox_image = sandbox_image.unwrap_or_default();
 
@@ -905,7 +906,24 @@ pub(crate) async fn spawn_structured_session(
         creation_guard.phase(CreationPhase::LaunchHooks);
         // With no on_create, this is where a missing image is pulled, under the create's cancel.
         let cancel = creation_guard.cancellation();
-        let hooks = instance.run_pre_launch_hooks(false, store, Some(&creation_progress), Some(generation), &cancel);
+        let run_hooks = |instance: &mut Instance| {
+            instance.run_pre_launch_hooks(
+                false,
+                store,
+                Some(&creation_progress),
+                Some(generation),
+                &cancel,
+            )
+        };
+        let hooks = if generated_session_id
+            && instance.is_structured()
+            && instance.is_sandboxed()
+            && hook_plan.on_create().is_empty()
+        {
+            instance.with_initial_sandbox_preparation(store.storage(), generation, run_hooks)
+        } else {
+            run_hooks(&mut instance)
+        };
         if let Err(error) = hooks {
             rollback(native, instance, false);
             return Err(crate::server::session_service::CreationCancelled::or_error(&cancel, error));

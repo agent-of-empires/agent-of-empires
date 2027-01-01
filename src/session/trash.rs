@@ -184,7 +184,26 @@ fn is_sandboxed(inst: &Instance) -> bool {
 }
 
 fn has_container(inst: &Instance) -> crate::containers::error::Result<bool> {
-    has_sandbox_container(&inst.id, is_sandboxed(inst), inst.sandbox_pin.as_ref())
+    if has_sandbox_container(&inst.id, is_sandboxed(inst), None)? {
+        return Ok(true);
+    }
+    let Some(pin) = &inst.sandbox_pin else {
+        return Ok(false);
+    };
+    if !is_sandboxed(inst) {
+        // A flag change is not evidence that the container recorded on this row is gone.
+        return Ok(true);
+    }
+    let (elsewhere, route) = pin.resolve();
+    let deadline = std::time::Instant::now() + crate::containers::RECORDED_STOP_BUDGET;
+    if pin.exact_container_exists_before(&route, deadline)? {
+        return Ok(true);
+    }
+    if elsewhere {
+        let name = crate::containers::DockerContainer::generate_name(&inst.id);
+        return route.exists_under_any_name_before(&name, deadline);
+    }
+    Ok(false)
 }
 
 /// What a client shows, whole, for a trashed session whose worktree did not move.
@@ -205,11 +224,19 @@ fn relocate(
     inst: &mut Instance,
     has_container: impl FnOnce(&Instance) -> crate::containers::error::Result<bool>,
 ) -> RelocateOutcome {
-    if !inst.is_trashed() || !is_managed_single_worktree(inst) {
+    if !can_relocate(inst) {
         return RelocateOutcome::Skipped;
     }
-    if inst.pre_trash_project_path.is_some() || inst.sandbox_cleanup.is_some() {
-        return RelocateOutcome::Skipped;
+    relocate_eligible(inst, has_container)
+}
+
+fn can_relocate(inst: &Instance) -> bool {
+    if !inst.is_trashed()
+        || !is_managed_single_worktree(inst)
+        || inst.pre_trash_project_path.is_some()
+        || inst.sandbox_cleanup.is_some()
+    {
+        return false;
     }
     // A default branch's checkout is infrastructure: sibling tooling expects `<project>/main` to
     // stay where it is, so moving it into the holding area breaks that layout even though the move
@@ -221,20 +248,29 @@ fn relocate(
             path = %inst.project_path,
             "leaving a default branch's checkout in place instead of relocating it"
         );
-        return RelocateOutcome::Skipped;
+        return false;
     }
 
-    let current = PathBuf::from(&inst.project_path);
     // Moving the checkout would pull the directory out from under the other session.
-    if crate::session::deletion::paths_in_use_except(&[&inst.id]).covers(&current) {
+    if crate::session::deletion::paths_in_use_except(&[&inst.id])
+        .covers(Path::new(&inst.project_path))
+    {
         tracing::info!(
             target: "session.trash",
             session = %inst.id,
             path = %inst.project_path,
             "leaving a worktree in place that another session uses"
         );
-        return RelocateOutcome::Skipped;
+        return false;
     }
+    true
+}
+
+fn relocate_eligible(
+    inst: &mut Instance,
+    has_container: impl FnOnce(&Instance) -> crate::containers::error::Result<bool>,
+) -> RelocateOutcome {
+    let current = PathBuf::from(&inst.project_path);
     match has_container(inst) {
         Ok(false) => {}
         Ok(true) => return RelocateOutcome::KeptForContainer,
@@ -437,12 +473,21 @@ pub const STOP_FAILED: &str =
     "AoE could not stop the session's sandbox container, so it may still \
                                run. Check its container runtime.";
 
+/// A warning saved by Trash or an unresolved Structured Stop, independent of the checkout.
+pub fn retained_stop_warning(inst: &Instance) -> Option<&'static str> {
+    (inst.sandbox_stop_failed || inst.sandbox_cleanup.is_some()).then_some(STOP_FAILED)
+}
+
 /// Stop, but retain, the sandbox container of a trashed session. `Err` is for the user.
-pub fn stop_trashed_sandbox(inst: &Instance) -> Result<(), String> {
+pub fn stop_trashed_sandbox(inst: &Instance) -> Result<(), &'static str> {
     stop_and_find(inst, false).map(drop)
 }
 
-fn stop_and_find(inst: &Instance, find: bool) -> Result<RecordedFound, String> {
+fn stop_and_find(inst: &Instance, find: bool) -> Result<RecordedFound, &'static str> {
+    // A previous Structured Stop owns the cleanup. Do not retry by name or settle its record.
+    if inst.sandbox_cleanup.is_some() {
+        return Err(STOP_FAILED);
+    }
     crate::session::worktree_edit::stop_sandbox_container_finding(
         &inst.id,
         is_sandboxed(inst),
@@ -452,27 +497,27 @@ fn stop_and_find(inst: &Instance, find: bool) -> Result<RecordedFound, String> {
     .map_err(|error| {
         tracing::warn!(target: "session.trash", session = %inst.id,
             "stopping the sandbox container of a trashed session failed: {error}");
-        STOP_FAILED.to_string()
+        STOP_FAILED
     })
 }
 
-/// Stop the sandbox before moving its managed worktree into the holding area.
+/// Stop the sandbox even if no worktree move is needed. A stop warning is independent of
+/// relocation so it can also be reported after recovering a move that already landed.
 /// Caller holds identity then lifecycle, owns the durable Trash reservation,
-/// and supplies the source profile. Ownership is rechecked after container stop.
-/// Blocking: container stop and git movement must run off the UI/async thread.
-pub fn prepare_trashed_worktree(inst: &mut Instance) -> RelocateOutcome {
-    // An unresolved Structured Stop owns the cleanup. Trash must not guess another route.
-    if inst.sandbox_cleanup.is_some() {
-        return RelocateOutcome::Skipped;
+/// and supplies the source profile. Blocking: do not call on an async or UI thread.
+pub fn prepare_trashed_worktree(inst: &mut Instance) -> Result<RelocateOutcome, &'static str> {
+    let relocate = can_relocate(inst);
+    let recorded = stop_and_find(inst, relocate)?;
+    if !relocate {
+        return Ok(RelocateOutcome::Skipped);
     }
-    // A failed stop ends here: asking a silent endpoint again would outlast the client.
-    match stop_and_find(inst, is_managed_single_worktree(inst)) {
-        // What the recorded endpoint answered during the stop, not a second search.
-        Ok(recorded) => relocate(inst, |inst| {
-            Ok(has_sandbox_container(&inst.id, is_sandboxed(inst), None)? || recorded?)
-        }),
-        Err(reason) => RelocateOutcome::Failed { reason },
-    }
+    // Use what the recorded endpoint answered during Stop, not a second search.
+    Ok(relocate_eligible(inst, |inst| {
+        if !is_sandboxed(inst) {
+            return Ok(inst.sandbox_pin.is_some());
+        }
+        Ok(has_sandbox_container(&inst.id, true, None)? || recorded?)
+    }))
 }
 
 #[cfg(test)]
@@ -1841,11 +1886,7 @@ mod tests {
                 reconcile_trashed_location(&mut inst);
             } else {
                 let outcome = prepare_trashed_worktree(&mut inst);
-                assert_eq!(
-                    matches!(outcome, RelocateOutcome::Failed { .. }),
-                    fails,
-                    "{label}: {outcome:?}"
-                );
+                assert_eq!(outcome.is_err(), fails, "{label}: {outcome:?}");
                 if running.is_some() {
                     let state = std::fs::read_to_string(pinned.join(&name)).unwrap();
                     assert_eq!(state, "false", "{label}: stopped through the pin");
