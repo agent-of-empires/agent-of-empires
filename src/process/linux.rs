@@ -13,8 +13,8 @@ pub mod service {
     use anyhow::{bail, Result};
 
     use super::super::service::{
-        BuildNamespace, CommandOutput, CommandRunner, ServiceBackend, ServiceDefinition,
-        SystemRunner,
+        BuildNamespace, CommandOutput, CommandRunner, LoadFailure, ServiceBackend,
+        ServiceDefinition, SystemRunner,
     };
 
     pub const MANAGED_MARKER: &str = "# aoe-managed-service";
@@ -39,7 +39,7 @@ pub mod service {
             if byte.is_ascii_alphanumeric() || byte == b'_' {
                 out.push(byte as char);
             } else {
-                let _ = write!(out, "\\x{byte:02x}");
+                _ = write!(out, "\\x{byte:02x}");
             }
         }
         out
@@ -94,14 +94,14 @@ pub mod service {
             .collect();
         let mut environment = String::new();
         if let Some(path) = &definition.path_env {
-            let _ = writeln!(
+            _ = writeln!(
                 environment,
                 "Environment=\"PATH={}\"",
                 systemd_escape_value(path)
             );
         }
         if let Some(xdg) = &definition.xdg_config_home {
-            let _ = writeln!(
+            _ = writeln!(
                 environment,
                 "Environment=\"XDG_CONFIG_HOME={}\"",
                 systemd_escape_value(xdg)
@@ -250,18 +250,37 @@ pub mod service {
             Ok(())
         }
 
-        fn load(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
-            self.run_checked(&["--user", "daemon-reload"])?;
-            self.check_job_origin(name, unit_path, adopt)?;
+        fn load(
+            &self,
+            name: &str,
+            unit_path: &Path,
+            adopt: bool,
+        ) -> std::result::Result<(), LoadFailure> {
+            self.run_checked(&["--user", "daemon-reload"])
+                .map_err(LoadFailure::BeforeStart)?;
+            self.check_job_origin(name, unit_path, adopt)
+                .map_err(LoadFailure::BeforeStart)?;
             // Enable by absolute path so the running user manager finds the
             // unit even when the caller's XDG_CONFIG_HOME is not its own.
             let unit = unit_path.display().to_string();
-            self.run_checked(&["--user", "enable", &unit])?;
-            self.run_checked(&["--user", "daemon-reload"])?;
+            self.run_checked(&["--user", "enable", &unit])
+                .map_err(LoadFailure::BeforeStart)?;
+            self.run_checked(&["--user", "daemon-reload"])
+                .map_err(LoadFailure::BeforeStart)?;
             // `restart` also starts an inactive unit, so an applying install
             // replaces any old process without a separate state query.
-            self.run_checked(&["--user", "restart", name])?;
+            self.run_checked(&["--user", "restart", name])
+                .map_err(LoadFailure::StartAttempted)?;
             Ok(())
+        }
+
+        fn has_running_or_pending_job(&self, name: &str) -> Result<bool> {
+            // Only inactive and failed units are confirmed not running or
+            // waiting to start; anything else keeps the record.
+            Ok(!matches!(
+                self.active_state(name)?.as_str(),
+                "inactive" | "failed"
+            ))
         }
 
         fn stop_and_disable(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
