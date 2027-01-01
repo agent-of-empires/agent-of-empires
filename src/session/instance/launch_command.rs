@@ -1353,17 +1353,11 @@ impl Instance {
                 .map(|environment| environment.env)
                 .unwrap_or_default();
         }
-        if omp_capture_plan.is_some() && !self.is_sandboxed() {
-            launch_env.pane.extend(omp_host_routing_environment(
-                &self.resolved_host_environment(),
-            ));
-        }
-        let require_conversation_publication = selects_fresh
-            || (execution
-                .as_ref()
-                .is_some_and(|execution| execution.binding.agent == "opencode")
-                && !fork_mints_child
-                && self.stored_fork_child().is_some());
+        let require_conversation_publication = execution
+            .as_ref()
+            .is_some_and(|execution| execution.binding.agent == "opencode")
+            && !fork_mints_child
+            && self.stored_fork_child().is_some();
         Ok(PreparedLaunch {
             command,
             is_existing,
