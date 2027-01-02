@@ -85,8 +85,8 @@
 @import "tailwindcss";
 
 @custom-variant light-theme (:root[data-theme-appearance="light"] &);
-/* For values that are dark on any background: fixed hues and `brand-300`. A custom theme may declare itself light on a
-   dark background, which `data-dark-ground` marks (lib/theme.ts). `status-*-text` already suits the background. */
+/* For fixed hues, `brand-300` and status text on a tint over the message box, which don't adapt to the background. A
+   custom theme may count as light on a mid-tone or dark one, which `data-dark-ground` marks (lib/theme.ts). */
 @custom-variant light-ground (:root[data-theme-appearance="light"]:not([data-dark-ground]) &);
 
 /* A phone on its side, where the keyboard leaves about 170px. By width, not orientation: on Android the keyboard
