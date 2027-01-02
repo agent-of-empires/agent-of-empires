@@ -762,9 +762,6 @@ impl SizeRotatingWriter {
     }
 
     fn emit_line(&mut self, line: &[u8]) -> std::io::Result<()> {
-        if line.is_empty() && self.held.is_empty() && self.dropped_lines == 0 {
-            return Ok(());
-        }
         let replayed = self.replay_held();
         if matches!(replayed, Ok(Rotation::Settled))
             && (line.is_empty() || matches!(self.append(line)?, Rotation::Settled))
