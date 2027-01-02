@@ -242,6 +242,43 @@ fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
 }
 
 #[test]
+fn api_76_rejects_a_store_assignment_in_the_terminal_command_prefix() {
+    let body = |command: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"{command}\"\n\
+             [agent_integrations.store]\nconfig_dir_env = \"EXAMPLE_HOME\"\n\
+             default_dir = \".example\"\n"
+        )
+    };
+    for command in [
+        "EXAMPLE_HOME=./command-store example",
+        "OTHER_HOME=/ordinary EXAMPLE_HOME= example",
+    ] {
+        let manifest = body(command);
+        assert_eq!(
+            parse(75, &manifest).agent_integrations[0]
+                .command
+                .as_deref(),
+            Some(command)
+        );
+        let errors = invalid(76, &manifest);
+        assert!(
+            errors.iter().any(|error| error.contains(
+                "command must not assign store.config_dir_env (EXAMPLE_HOME) in the Terminal command prefix"
+            )),
+            "{errors:?}"
+        );
+    }
+    let control = "OTHER_HOME=/ordinary example EXAMPLE_HOME=argument";
+    assert_eq!(
+        parse(76, &body(control)).agent_integrations[0]
+            .command
+            .as_deref(),
+        Some(control)
+    );
+}
+
+#[test]
 fn store_transcript_needs_api_75_and_one_shape() {
     let body = |transcript: &str| {
         format!(

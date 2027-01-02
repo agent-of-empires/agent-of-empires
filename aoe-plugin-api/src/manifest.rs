@@ -3719,8 +3719,9 @@ impl PluginManifest {
                 .as_deref()
                 .filter(|command| !command.trim().is_empty())
             {
+                let prefix = crate::agent_integration::launch_prefix(command);
                 check(
-                    crate::agent_integration::launch_prefix(command).is_some(),
+                    prefix.is_some(),
                     format!(
                         "agent_integrations[{i}].command {command:?} must start with literal \
                          NAME=value assignments and a literal executable that does not begin \
@@ -3730,6 +3731,22 @@ impl PluginManifest {
                          supported there (arguments after the executable are free-form)"
                     ),
                 );
+                if let (Some(store), Some((words, assignments))) = (&integration.store, prefix) {
+                    // Host hook approval resolves the Profile, not a Terminal command prefix.
+                    // Earlier APIs keep their original manifest rules.
+                    check(
+                        self.api_version < 76
+                            || !words[..assignments].iter().any(|word| {
+                                word.split_once('=')
+                                    .is_some_and(|(key, _)| key == store.config_dir_env)
+                            }),
+                        format!(
+                            "agent_integrations[{i}].command must not assign store.config_dir_env \
+                             ({}) in the Terminal command prefix; set it in the Profile environment instead",
+                            store.config_dir_env
+                        ),
+                    );
+                }
             }
             check(
                 integration_tools.insert(integration.tool.as_str()),

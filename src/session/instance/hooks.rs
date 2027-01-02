@@ -1733,6 +1733,74 @@ mod tests {
              config_dir_env_var = \"EXAMPLE_HOME\"\n\
              pointer = \"/projects/{path}/trusted\"\nvalue = true\nsandbox = \"always\"\n";
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn first_terminal_launch_uses_the_disclosed_profile_store_for_hooks_and_trust() {
+        use crate::session::test_support::{
+            install_agent_plugin, install_login_shell_path_command,
+        };
+        use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_text, TmuxTestSession};
+
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(&root);
+        let _env = EnvGuard::unset(&["TMUX", "TMUX_PANE", "EXAMPLE_HOME"]);
+        let _bin = install_login_shell_path_command(
+            &root,
+            "example-helper",
+            "#!/bin/sh\nprintf 'opened <%s>\\n' \"$EXAMPLE_HOME\"\n\
+             if [ -s \"$EXAMPLE_HOME/settings.json\" ] && [ -s \"$EXAMPLE_HOME/.example.json\" ]; then\n\
+                 printf '%s\\n' 'store setup visible at launch'\n\
+             fi\nexec /bin/sleep 60\n",
+        );
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let store = root.join("profile-store");
+        install_agent_plugin("acme.older", STORE_AND_TRUST_PLUGIN);
+        crate::session::config::update_config(|config| {
+            config.systemd.enabled = false;
+            config.session.agent_hooks = true;
+            config.session.pre_trust_agent_folders = true;
+            config.environment = vec![format!("EXAMPLE_HOME={}", store.display())];
+        })
+        .unwrap();
+        let mut row = tool_instance("example-helper", project.to_str().unwrap());
+        row.source_profile = "default".into();
+        seed_disk_for_sidecar_test(&row.source_profile, &row);
+        let pane = TmuxTestSession::from_name(row.tmux_session().unwrap().name());
+        let settings_path = store.join("settings.json");
+        let trust_path = store.join(".example.json");
+        row.with_hook_agent(|row, agent| {
+            let agent = agent.unwrap();
+            assert_eq!(agent.name, "example-helper");
+            let disclosed = host_hook_disclosure(&row.tool, agent, &row.launch_config(agent));
+            assert_eq!(disclosed.settings_paths, [settings_path.to_str().unwrap()]);
+            assert_eq!(disclosed.trust_paths, [trust_path.to_str().unwrap()]);
+        });
+        assert!(row.agent_session_binding.is_none() && row.capture_started_at.is_none());
+        acknowledge_hooks();
+        row.start().unwrap();
+        let pane_id = only_pane_id(pane.name());
+        wait_for_pane_text(&pane_id, &format!("opened <{}>", store.display()));
+        wait_for_pane_text(&pane_id, "store setup visible at launch");
+        let hooks = std::fs::read_to_string(settings_path).unwrap();
+        assert!(hooks.contains("Stop") && hooks.contains("aoe-hooks"));
+        let trust: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(trust_path).unwrap()).unwrap();
+        assert_eq!(
+            trust["projects"][project.to_str().unwrap()]["trusted"],
+            true
+        );
+        assert!(!root.join(".example/settings.json").exists());
+        assert!(!root.join(".example.json").exists());
+    }
+
     /// Hooks and trust go where the resumed agent reads them, not where `agent_config_dir`
     /// points now: a conversation keeps its recorded store, and one from before its agent
     /// declared a store resumes without the setting.
