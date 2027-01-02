@@ -151,11 +151,11 @@ async fn run(
     refresh(&mut state).await;
     #[cfg(debug_assertions)]
     crate::tui::app::e2e_render_ack(true)?;
-    let mut pending_frame: Option<(FrameId, usize)> = None;
-    let mut presented_cursor: Option<usize> = None;
+    let mut pending_frame: Option<(FrameId, (usize, Option<String>))> = None;
+    let mut presented_cursor: Option<(usize, Option<String>)> = None;
     record_draw(
         draw(terminal, theme, &state)?,
-        state.cursor,
+        selection(&state),
         &mut pending_frame,
         &mut presented_cursor,
     );
@@ -172,7 +172,7 @@ async fn run(
                 if crate::tui::terminal_output::needs_redraw() {
                     record_draw(
                         draw(terminal, theme, &state)?,
-                        state.cursor,
+                        selection(&state),
                         &mut pending_frame,
                         &mut presented_cursor,
                     );
@@ -188,7 +188,7 @@ async fn run(
             crate::tui::app::e2e_render_ack(false)?;
             record_draw(
                 draw(terminal, theme, &state)?,
-                state.cursor,
+                selection(&state),
                 &mut pending_frame,
                 &mut presented_cursor,
             );
@@ -204,7 +204,7 @@ async fn run(
                 state.status_text = Some("refreshing…".to_string());
                 record_draw(
                     draw(terminal, theme, &state)?,
-                    state.cursor,
+                    selection(&state),
                     &mut pending_frame,
                     &mut presented_cursor,
                 );
@@ -213,7 +213,7 @@ async fn run(
             KeyCode::Char('s') => state.cycle_sort(),
             KeyCode::Down | KeyCode::Char('j') => state.move_cursor(1),
             KeyCode::Up | KeyCode::Char('k') => state.move_cursor(-1),
-            KeyCode::Enter if presented_cursor == Some(state.cursor) => {
+            KeyCode::Enter if presented_cursor.as_ref() == Some(&selection(&state)) => {
                 if let Some(session) = state.sessions.get(state.cursor).cloned() {
                     let endpoint = state.endpoint.clone();
                     super::structured_view::run_for_endpoint(
@@ -227,31 +227,43 @@ async fn run(
                     // Avoid a cursor query that races the live event stream.
                     crate::tui::terminal_output::request_redraw();
                 }
+                pending_frame = None;
+                presented_cursor = None;
             }
             _ => {}
         }
         record_draw(
             draw(terminal, theme, &state)?,
-            state.cursor,
+            selection(&state),
             &mut pending_frame,
             &mut presented_cursor,
         );
     }
 }
 
+fn selection(state: &RemoteHomeState) -> (usize, Option<String>) {
+    (
+        state.cursor,
+        state
+            .sessions
+            .get(state.cursor)
+            .map(|session| session.id.clone()),
+    )
+}
+
 fn record_draw(
     outcome: FrameOutcome,
-    cursor: usize,
-    pending: &mut Option<(FrameId, usize)>,
-    presented: &mut Option<usize>,
+    cursor: (usize, Option<String>),
+    pending: &mut Option<(FrameId, (usize, Option<String>))>,
+    presented: &mut Option<(usize, Option<String>)>,
 ) {
     if let Some(frame) = outcome.captured {
         *pending = Some((frame, cursor));
         *presented = None;
     }
-    if let Some((frame, cursor)) = *pending {
-        if outcome.presented == Some(frame) {
-            *presented = Some(cursor);
+    if let Some((frame, cursor)) = pending.as_ref() {
+        if outcome.presented == Some(*frame) {
+            *presented = Some(cursor.clone());
             *pending = None;
         }
     }

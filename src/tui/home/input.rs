@@ -1334,7 +1334,12 @@ impl HomeView {
     /// True when a drag was in progress, so an `Up(Left)` that wasn't part of one causes
     /// no redraw.
     pub fn handle_drag_end(&mut self) -> bool {
-        if !self.presentation_ready {
+        if !self.presentation_ready
+            && !matches!(
+                self.drag_state,
+                Some(DragKind::ListDivider | DragKind::StackedListDivider)
+            )
+        {
             return false;
         }
         let Some(state) = self.drag_state.take() else {
