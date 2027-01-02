@@ -112,11 +112,16 @@ impl DeviceCodes {
             _ => return,
         };
         // Sent under the lock, see `run`.
-        let _ = self.answers.send(Answer {
-            id: id.to_owned(),
-            allow,
-        });
-        *step = DeviceStep::Answered { allow, device };
+        if self
+            .answers
+            .send(Answer {
+                id: id.to_owned(),
+                allow,
+            })
+            .is_ok()
+        {
+            *step = DeviceStep::Answered { allow, device };
+        }
     }
 }
 
@@ -189,7 +194,8 @@ impl Daemon for LocalDaemon {
     }
 
     async fn close(&self, id: &str) {
-        let _ = self.call(Method::DELETE, &format!("{CODES}/{id}")).await;
+        // The Daemon owns expiry even if this best-effort close never reaches it.
+        _ = self.call(Method::DELETE, &format!("{CODES}/{id}")).await;
     }
 }
 

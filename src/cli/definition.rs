@@ -103,6 +103,9 @@ pub enum Commands {
     Add(Box<AddArgs>),
 
     /// List supported agents and their install status
+    ///
+    /// Answers for the profile that `-p` or `AGENT_OF_EMPIRES_PROFILE` names, and from
+    /// the global config alone without one.
     Agents {
         #[command(subcommand)]
         command: Option<crate::cli::agents::AgentsCommand>,

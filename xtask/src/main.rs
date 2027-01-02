@@ -204,7 +204,8 @@ fn run_dev(args: DevArgs) {
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res {
                 if event.paths.iter().any(|p| is_watch_relevant(p)) {
-                    let _ = watch_tx.send(());
+                    // The watcher callback can race shutdown of its consumer.
+                    _ = watch_tx.send(());
                 }
             }
         })
@@ -243,7 +244,6 @@ fn run_dev(args: DevArgs) {
             if child_exited(child) {
                 if args.watch {
                     eprintln!("[xtask dev] `aoe serve` exited; waiting for a change to rebuild");
-                    let _ = child.wait();
                     serve = None;
                 } else {
                     eprintln!("[xtask dev] `aoe serve` exited; stopping vite");
@@ -334,21 +334,21 @@ fn terminate_group(child: &mut std::process::Child, grace: std::time::Duration) 
     use nix::unistd::Pid;
     use std::time::{Duration, Instant};
     if child_exited(child) {
-        let _ = child.wait();
         return;
     }
     let pid = Pid::from_raw(child.id() as i32);
-    let _ = killpg(pid, Signal::SIGTERM);
+    _ = killpg(pid, Signal::SIGTERM);
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         if child_exited(child) {
-            let _ = child.wait();
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = killpg(pid, Signal::SIGKILL);
-    let _ = child.wait();
+    _ = killpg(pid, Signal::SIGKILL);
+    if let Err(error) = child.wait() {
+        eprintln!("[xtask dev] failed to reap process group {pid}: {error}");
+    }
 }
 
 #[cfg(unix)]

@@ -1248,6 +1248,8 @@ export interface PluginUpdateConsent {
   build_steps: string[];
   /** Container path a sandboxed provider's integration reports are read from. */
   sandbox_report_dir: string;
+  /** Tools whose declared sandbox launches receive the writable report directory. */
+  sandbox_report_tools?: string[];
   runtime_change: string | null;
   trust_downgrade: boolean;
   /** Files the plugin runs that were edited since the last approval; the update discards the edits. */
@@ -1329,6 +1331,8 @@ export interface PluginInstallConsent {
   build_steps: string[];
   /** Container path a sandboxed provider's integration reports are read from. */
   sandbox_report_dir: string;
+  /** Tools whose declared sandbox launches receive the writable report directory. */
+  sandbox_report_tools?: string[];
   fingerprint: string;
 }
 
@@ -3714,6 +3718,18 @@ export async function switchSessionAccount(id: string, tool: string): Promise<{ 
   );
 }
 
+/** Explicit shared recovery. Never replay a prompt or reinterpret the server's selection token. */
+export async function recoverSession(
+  id: string,
+  action: "same" | "fresh",
+  expected: string,
+): Promise<{ ok: boolean; message?: string }> {
+  return okWithMessage(
+    `/api/sessions/${encodeURIComponent(id)}/restart`,
+    jsonInit("POST", { recovery: { action, expected } }),
+  );
+}
+
 /**
  * Edit a managed worktree session's workdir name: move the worktree
  * directory and, optionally, rename its git branch. The session must not be
@@ -4094,12 +4110,29 @@ export async function restoreSession(id: string): Promise<SessionMutation | null
  *  stops (but does not remove) the Docker container for plain sessions, or
  *  shuts down the worker for structured-view sessions. The session record is
  *  preserved with status `Stopped` and can be resumed later. NOT a delete. */
-export async function stopSession(id: string): Promise<SessionResponse | null> {
+export async function stopSessionWithReceipt(
+  id: string,
+): Promise<{ session: SessionResponse; mutation: SessionMutation | null } | { refused: true } | null> {
   try {
-    return await sessionUpdate(id, "stop", jsonInit("POST"));
+    const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/stop`, jsonInit("POST"));
+    if (!response.ok) {
+      // Only the structured Stop path can use this code as a pre-admission refusal.
+      return response.status === 409 && response.headers.get("AoE-Error-Code") === "lifecycle_locked"
+        ? { refused: true }
+        : null;
+    }
+    const session = (await response.json()) as SessionResponse;
+    if (session?.id !== id) return null;
+    const cursor = runtimeCursor(response);
+    return { session, mutation: cursor && cursor.revision > 0n ? { session, cursor } : null };
   } catch {
     return null;
   }
+}
+
+export async function stopSession(id: string): Promise<SessionResponse | null> {
+  const result = await stopSessionWithReceipt(id);
+  return result && "session" in result ? result.session : null;
 }
 
 /** A 409 code for a start refused because the session is archived or trashed. */

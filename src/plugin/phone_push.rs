@@ -150,7 +150,7 @@ impl PhonePushes {
             return false;
         }
         // No receiver means push is off for the whole Daemon.
-        let _ = self.queue.send(push);
+        _ = self.queue.send(push);
         true
     }
 

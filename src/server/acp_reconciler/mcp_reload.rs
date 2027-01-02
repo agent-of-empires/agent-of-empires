@@ -539,7 +539,7 @@ mod tests {
         live.finish_prompt(&request, None).await;
         wait_for_status(Status::Idle).await;
         listener.abort();
-        let _ = listener.await;
+        _ = listener.await;
 
         let lease = &live.client.lease;
         let supervisor = &state.acp_supervisor;

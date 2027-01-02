@@ -1363,6 +1363,10 @@ impl NativeAvailabilityProjection {
     pub fn context(&self) -> Option<NativeEventContext> {
         self.context
     }
+
+    pub fn ready_owner(&self) -> Option<crate::acp::runner_lifecycle::RunnerIdentity> {
+        self.owner.filter(|_| self.ready)
+    }
 }
 
 impl Event {
@@ -1776,6 +1780,19 @@ pub struct AcpState {
     /// The diagnostic message stays in the event/transcript, independently of liveness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_error: Option<crate::session::OperationErrorEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_diagnostic: Option<String>,
+    /// Off the client wire; checkpoints preserve reattachment identity.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub operation_diagnostic_origin: Option<NativeEventOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_diagnostic: Option<String>,
+    #[serde(default)]
+    pub operation_output_uncertain: bool,
+    /// Live server overlay only; cached data never supplies action authority.
+    #[serde(default, skip_serializing)]
+    pub recovery: Option<crate::session::SessionRecovery>,
     /// Missing means no recorded unavailability, not affirmative native-channel health.
     #[serde(default)]
     pub connection_unavailable: Option<AcpConnectionUnavailability>,
@@ -1884,6 +1901,7 @@ struct CheckpointRef<'a> {
     native_control_seq: u64,
     sidebar_observation_origin: Option<NativeEventOrigin>,
     sidebar_observation_seq: u64,
+    operation_diagnostic_origin: Option<NativeEventOrigin>,
     resources: Vec<Option<Arc<crate::acp::establishment::NativeResourceWitness>>>,
     children: Vec<Option<Arc<crate::acp::event_sender::NativeChildProvenance>>>,
     run_owners: Vec<Option<crate::acp::runner_lifecycle::RunnerIdentity>>,
@@ -1899,6 +1917,7 @@ struct Checkpoint {
     native_control_seq: u64,
     sidebar_observation_origin: Option<NativeEventOrigin>,
     sidebar_observation_seq: u64,
+    operation_diagnostic_origin: Option<NativeEventOrigin>,
     resources: Vec<Option<Arc<crate::acp::establishment::NativeResourceWitness>>>,
     children: Vec<Option<Arc<crate::acp::event_sender::NativeChildProvenance>>>,
     run_owners: Vec<Option<crate::acp::runner_lifecycle::RunnerIdentity>>,
@@ -1945,6 +1964,11 @@ impl AcpState {
             integration_lost: _,
             sign_in_required: _,
             operation_error: _,
+            operation_diagnostic: _,
+            operation_diagnostic_origin: _,
+            startup_diagnostic: _,
+            operation_output_uncertain: _,
+            recovery: _,
             config_options: _,
             config_option_switch_failed: _,
             session_notices: _,
@@ -1973,6 +1997,7 @@ impl AcpState {
             native_control_seq: self.native_control_seq,
             sidebar_observation_origin: self.sidebar_observation_origin,
             sidebar_observation_seq: self.sidebar_observation_seq,
+            operation_diagnostic_origin: self.operation_diagnostic_origin,
             resources: self
                 .background_agents
                 .iter()
@@ -1997,6 +2022,7 @@ impl AcpState {
             native_control_seq,
             sidebar_observation_origin,
             sidebar_observation_seq,
+            operation_diagnostic_origin,
             resources,
             children,
             run_owners,
@@ -2012,6 +2038,7 @@ impl AcpState {
         state.native_control_seq = native_control_seq;
         state.sidebar_observation_origin = sidebar_observation_origin;
         state.sidebar_observation_seq = sidebar_observation_seq;
+        state.operation_diagnostic_origin = operation_diagnostic_origin;
         for (agent, witness) in state.background_agents.iter_mut().zip(resources) {
             agent.resource_witness = witness;
         }
@@ -2317,6 +2344,17 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
     },
+    /// An image in an agent message, joining the message like a text chunk.
+    AgentMessageImage {
+        mime_type: String,
+        /// Base64; absent when the image was too large to keep.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
     /// Summarized model thinking. Never fed back as context.
     AgentThoughtChunk {
         text: String,
@@ -2567,6 +2605,7 @@ impl AcpState {
             && self.sidebar_phase == SidebarPhase::Error
             && !self.sign_in_required
             && self.operation_error.is_none()
+            && self.operation_diagnostic.is_none()
             && self.native_availability.is_some_and(|(_, subject)| {
                 Some(subject.context) == projection.context
                     && subject.owner == projection.owner
@@ -2665,7 +2704,7 @@ impl AcpState {
         !self.pending_approvals.is_empty() || !self.pending_elicitations.is_empty()
     }
 
-    fn has_qualified_background_work(&self) -> bool {
+    pub(crate) fn has_qualified_background_work(&self) -> bool {
         self.background_tasks
             .iter()
             .any(|task| task.resource_ref.is_some() && task.status == BackgroundTaskStatus::Running)
@@ -2673,6 +2712,10 @@ impl AcpState {
                 .background_agents
                 .iter()
                 .any(|agent| agent.resource_ref.is_some() && agent.ended_at.is_none())
+            || self
+                .subagents
+                .iter()
+                .any(|child| child.provenance.is_some() && child.state.is_active())
     }
 
     pub fn restore_autonomous(
@@ -2725,6 +2768,14 @@ impl AcpState {
             {
                 self.open_turn();
                 self.native_control_seq = self.native_control_seq.max(seq);
+            }
+            if metadata.output_uncertainty.is_some()
+                && matches!(
+                    event,
+                    Event::PromptRuntimeError { .. } | Event::Stopped { .. }
+                )
+            {
+                self.operation_output_uncertain = true;
             }
             return self.apply_current_event(
                 seq,
@@ -3116,8 +3167,13 @@ impl AcpState {
                     reason: reason.clone(),
                 });
             }
-            Event::PromptRuntimeError { evidence, .. } => {
+            Event::PromptRuntimeError {
+                message, evidence, ..
+            } => {
+                self.operation_diagnostic =
+                    Some(crate::acp::acp_client::public_diagnostic(message));
                 self.operation_error = *evidence;
+                self.operation_diagnostic_origin = origin;
                 self.end_turn("prompt_failed");
             }
             Event::AcpConnectionUnavailable {
@@ -3137,9 +3193,11 @@ impl AcpState {
             }
             Event::AgentStartupError {
                 cause,
+                message,
                 native_subject: Some(subject),
                 ..
             } => {
+                self.startup_diagnostic = Some(crate::acp::acp_client::public_diagnostic(message));
                 match subject.kind {
                     NativeSubjectEvent::ChannelUnavailable(unavailable) => {
                         self.connection_unavailable = Some(unavailable);
@@ -3174,7 +3232,8 @@ impl AcpState {
                 }
                 self.connection_ready = false;
             }
-            Event::AgentStartupError { cause, .. } => {
+            Event::AgentStartupError { message, cause, .. } => {
+                self.startup_diagnostic = Some(crate::acp::acp_client::public_diagnostic(message));
                 self.turn_active = false;
                 self.clear_turn_token();
                 self.cancelling = false;
@@ -3208,6 +3267,15 @@ impl AcpState {
                     self.connection_unavailable = None;
                     self.native_availability = native_subject.map(|subject| (seq, subject));
                     self.startup_error = None;
+                    self.startup_diagnostic = None;
+                    if self
+                        .operation_diagnostic_origin
+                        .zip(origin)
+                        .is_some_and(|(failed, current)| failed != current)
+                    {
+                        // Reopening the same actor does not supersede its failed operation.
+                        self.clear_operation_diagnostic();
+                    }
                     self.integration_lost = None;
                     self.sign_in_required = false;
                     self.rate_limit = None;
@@ -3227,12 +3295,13 @@ impl AcpState {
             Event::SessionContextReset { .. } => {
                 self.clear_automation_display();
                 self.usage = None;
+                self.clear_operation_diagnostic();
             }
             // Clears the conversation; adapter-scoped commands, modes and
             // selectors are never re-announced, so they stay.
             Event::SessionCleared => {
                 self.clear_automation_display();
-                self.operation_error = None;
+                self.clear_operation_diagnostic();
                 self.clear_failed_prompt();
                 self.clear_conversation_display(clear_after_seq);
                 self.pending_approvals = Vec::new();
@@ -3482,7 +3551,7 @@ impl AcpState {
                     worked: false,
                 });
             }
-            Event::AgentMessageChunk { .. } => {
+            Event::AgentMessageChunk { .. } | Event::AgentMessageImage { .. } => {
                 if !self.prompt_failed() {
                     self.sidebar_phase = SidebarPhase::Active;
                 }
@@ -3588,7 +3657,7 @@ impl AcpState {
         self.turn_active = true;
         self.armed_monitor = None;
         self.sidebar_phase = SidebarPhase::Active;
-        self.operation_error = None;
+        self.clear_operation_diagnostic();
         if !steered {
             self.cancelling = false;
         }
@@ -3612,6 +3681,14 @@ impl AcpState {
         };
     }
 
+    fn clear_operation_diagnostic(&mut self) {
+        self.operation_error = None;
+        self.operation_diagnostic = None;
+        self.operation_diagnostic_origin = None;
+        self.operation_output_uncertain = false;
+        self.recovery = None;
+    }
+
     fn clear_failed_prompt(&mut self) {
         self.sidebar_phase = match self.sidebar_phase {
             SidebarPhase::PromptFailed => SidebarPhase::Idle,
@@ -3622,7 +3699,10 @@ impl AcpState {
 
     /// A fresh worker attached: a startup error no longer holds the row.
     fn heal_sidebar_phase(&mut self) {
-        if self.sidebar_phase == SidebarPhase::Error && self.operation_error.is_none() {
+        if self.sidebar_phase == SidebarPhase::Error
+            && self.operation_error.is_none()
+            && self.operation_diagnostic.is_none()
+        {
             self.sidebar_phase = SidebarPhase::Idle;
         }
     }
@@ -3685,7 +3765,7 @@ impl AcpState {
     fn switch_agent(&mut self, from: String, to: String, reason: String) {
         self.clear_conversation_display(None);
         self.rate_limit = None;
-        self.operation_error = None;
+        self.clear_operation_diagnostic();
         self.clear_failed_prompt();
         // The prior agent's advisories say nothing about the new one.
         self.session_notices.clear();
@@ -3784,6 +3864,7 @@ pub fn projects_control_state(event: &Event) -> bool {
     match event {
         Event::AcpConnectionUnavailable { .. } => event.is_channel_loss(),
         Event::AgentMessageChunk { .. }
+        | Event::AgentMessageImage { .. }
         | Event::SessionTitleSuggested { .. }
         | Event::ToolCallContent { .. }
         | Event::ModeSwitchFailed { .. }
@@ -3923,6 +4004,15 @@ pub mod test_support {
         Event::AgentMessageChunk {
             text: text.into(),
             message_id: None,
+        }
+    }
+
+    pub fn image(message_id: Option<&str>) -> Event {
+        Event::AgentMessageImage {
+            mime_type: "image/png".into(),
+            data: Some("aGk=".into()),
+            uri: None,
+            message_id: message_id.map(Into::into),
         }
     }
 
@@ -4549,6 +4639,7 @@ mod tests {
             "native_control_seq",
             "sidebar_observation_seq",
             "sidebar_observation_origin",
+            "operation_diagnostic_origin",
             "birth_fingerprint",
             "worker_generation",
         ] {
@@ -4785,6 +4876,73 @@ mod tests {
                 .unwrap();
             assert_eq!(state.sidebar_status(), Status::Running);
         }
+    }
+
+    #[test]
+    fn checkpoint_preserves_operation_diagnostic_origin_for_reattachment() {
+        let origin = |generation: u64| NativeEventOrigin {
+            context: NativeEventContext([0xa5; 32]),
+            generation,
+            attempt_id: format!("00000000-0000-0000-0000-{generation:012}")
+                .parse()
+                .unwrap(),
+            producer: uuid::Uuid::new_v4(),
+            owner: None,
+        };
+        let failed_origin = origin(1);
+        let mut failed_metadata = current_session_metadata();
+        failed_metadata.scope = crate::acp::event_sender::EventScope::OperationCurrent;
+        failed_metadata.native_origin = Some(failed_origin);
+        failed_metadata.operation = Some(crate::acp::protocol::AcpOperationMetadata {
+            correlation: crate::acp::establishment::NativeOperationCorrelation::new(None),
+            outcome: None,
+        });
+        failed_metadata.output_uncertainty = Some(crate::acp::protocol::AcpPromptWindowId::new());
+        let mut state = AcpState::default();
+        state
+            .apply_scoped_event(1, &prompt("first"), &current_session_metadata())
+            .unwrap();
+        state
+            .apply_scoped_event(2, &Event::ThinkingStarted, &failed_metadata)
+            .unwrap();
+        state
+            .apply_scoped_event(
+                3,
+                &Event::PromptRuntimeError {
+                    message: "request failed".into(),
+                    evidence: None,
+                    native_subject: None,
+                },
+                &failed_metadata,
+            )
+            .unwrap();
+        assert_eq!(state.operation_diagnostic_origin, Some(failed_origin));
+        assert!(state.operation_diagnostic.is_some() && state.operation_output_uncertain);
+
+        let mut restored = AcpState::from_checkpoint(&state.to_checkpoint().unwrap()).unwrap();
+        assert_eq!(restored.operation_diagnostic_origin, Some(failed_origin));
+        assert!(restored.operation_diagnostic.is_some() && restored.operation_output_uncertain);
+
+        let mut same_metadata = current_session_metadata();
+        same_metadata.native_origin = Some(failed_origin);
+        restored
+            .apply_scoped_event(4, &observed_channel_ready("same"), &same_metadata)
+            .unwrap();
+        assert!(restored.operation_diagnostic.is_some());
+
+        let mut replacement_metadata = current_session_metadata();
+        replacement_metadata.native_origin = Some(origin(2));
+        restored
+            .apply_scoped_event(
+                5,
+                &observed_channel_ready("replacement"),
+                &replacement_metadata,
+            )
+            .unwrap();
+        assert!(restored.operation_diagnostic.is_none());
+        assert!(restored.operation_error.is_none());
+        assert!(!restored.operation_output_uncertain);
+        assert_eq!(restored.operation_diagnostic_origin, None);
     }
 
     #[test]
@@ -6418,8 +6576,9 @@ mod tests {
         ];
         let fold = |state: &mut AcpState, events: &[Event], first: u64| {
             for (i, event) in events.iter().enumerate() {
-                let _ =
-                    state.apply_scoped_event(first + i as u64, event, &current_session_metadata());
+                state
+                    .apply_scoped_event(first + i as u64, event, &current_session_metadata())
+                    .unwrap();
             }
         };
         let mut full = fresh_state();

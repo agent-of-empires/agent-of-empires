@@ -158,6 +158,8 @@ pub struct AcpTranscript {
     pub connection_ready: bool,
     pub connection_unavailable: Option<crate::acp::state::AcpConnectionUnavailability>,
     pub prompt_wake_eligible: bool,
+    pub recovery: Option<crate::session::SessionRecovery>,
+    pub recovery_current: bool,
 }
 
 /// A tool card the renderer builds from a server `tool_start` row (plus its
@@ -297,6 +299,8 @@ impl AcpTranscript {
             connection_ready: false,
             connection_unavailable: None,
             prompt_wake_eligible: false,
+            recovery: None,
+            recovery_current: false,
         }
     }
 
@@ -307,6 +311,7 @@ impl AcpTranscript {
         self.connection_ready = false;
         self.connection_unavailable = None;
         self.prompt_wake_eligible = false;
+        self.recovery_current = false;
     }
 
     /// Reconcile a batch of server-folded transcript rows (a WS
@@ -449,7 +454,13 @@ impl AcpTranscript {
     /// `unchanged` names cold fields the server omitted because this
     /// connection already holds them; they arrive as empty defaults, so
     /// adopting them blindly would blank the pickers.
-    pub fn apply_reduced_state(&mut self, seq: u64, state: AcpState, unchanged: &[String]) {
+    pub fn apply_reduced_state(
+        &mut self,
+        seq: u64,
+        state: AcpState,
+        unchanged: &[String],
+        recovery_present: bool,
+    ) {
         if seq < self.last_seq {
             tracing::debug!(
                 target: "acp.tui.reducer",
@@ -468,6 +479,10 @@ impl AcpTranscript {
         self.connection_ready = state.connection_ready && self.connection_unavailable.is_none();
         self.prompt_wake_eligible =
             state.prompt_wake_eligible == Some(true) && self.connection_unavailable.is_none();
+        self.recovery_current = recovery_present;
+        if recovery_present {
+            self.recovery = state.recovery;
+        }
         self.host_prompt_intent = state
             .host_prompt_intent
             .filter(|_| self.connection_unavailable.is_none());
@@ -757,7 +772,7 @@ mod tests {
             resolved: None,
         }];
 
-        t.apply_reduced_state(9, s, &[]);
+        t.apply_reduced_state(9, s, &[], false);
 
         assert_eq!(t.last_seq, 9);
         assert_eq!(t.agent_name.as_deref(), Some("claude"));
@@ -818,7 +833,7 @@ mod tests {
             },
         ]);
         let mut t = AcpTranscript::new("s-1");
-        t.apply_reduced_state(1, open, &[]);
+        t.apply_reduced_state(1, open, &[], true);
         assert_eq!(t.background_task_count, 1);
         assert_eq!(t.lifecycle_runs.len(), 1);
         assert_eq!(
@@ -846,7 +861,7 @@ mod tests {
                 inferred: Some(false),
             },
         ]);
-        t.apply_reduced_state(2, ended, &[]);
+        t.apply_reduced_state(2, ended, &[], true);
         assert_eq!(t.background_task_count, 0);
         assert!(t.lifecycle_runs.is_empty());
         assert!(t.pending_wakeup.is_none() && t.armed_monitor.is_none());
@@ -909,7 +924,7 @@ mod tests {
         let mut t = AcpTranscript::new("s-1");
         let mut with_approval = reduced(&[]);
         with_approval.pending_approvals = vec![approval("n-1")];
-        t.apply_reduced_state(1, with_approval.clone(), &[]);
+        t.apply_reduced_state(1, with_approval.clone(), &[], true);
         assert_eq!(t.pending_approvals.len(), 1);
 
         t.resolve_approval_locally("n-1");
@@ -917,7 +932,7 @@ mod tests {
 
         // An unrelated event still lists the approval: the daemon has not
         // processed the resolve yet.
-        t.apply_reduced_state(2, with_approval, &[]);
+        t.apply_reduced_state(2, with_approval, &[], true);
         assert!(
             t.pending_approvals.is_empty(),
             "a locally-resolved card must not come back"
@@ -925,18 +940,18 @@ mod tests {
 
         // Once the daemon drops it, the local memory of it goes too, so a
         // later approval reusing the nonce is not swallowed.
-        t.apply_reduced_state(3, reduced(&[]), &[]);
+        t.apply_reduced_state(3, reduced(&[]), &[], true);
         assert!(t.pending_approvals.is_empty());
         let mut again = reduced(&[]);
         again.pending_approvals = vec![approval("n-1")];
-        t.apply_reduced_state(4, again, &[]);
+        t.apply_reduced_state(4, again, &[], true);
         assert_eq!(t.pending_approvals.len(), 1, "the filter must not latch");
     }
 
     #[test]
     fn reset_for_resync_accepts_a_snapshot_below_the_old_cursor() {
         let mut t = AcpTranscript::new("s-1");
-        t.apply_reduced_state(20, reduced(&[]), &[]);
+        t.apply_reduced_state(20, reduced(&[]), &[], false);
         t.merge_server_rows(server_rows(&[Event::AgentMessageChunk {
             text: "gone".into(),
             message_id: None,
@@ -945,14 +960,14 @@ mod tests {
         t.reset_for_resync();
         let mut head = reduced(&[]);
         head.turn_active = true;
-        t.apply_reduced_state(8, head, &[]);
+        t.apply_reduced_state(8, head, &[], false);
         assert_eq!(t.last_seq, 8);
         assert!(t.turn_active, "the head-8 snapshot is applied");
         assert!(t.server_rows.is_empty(), "stale rows are dropped");
 
         let mut next = reduced(&[]);
         next.turn_active = false;
-        t.apply_reduced_state(9, next, &[]);
+        t.apply_reduced_state(9, next, &[], false);
         assert_eq!(t.last_seq, 9);
         assert!(!t.turn_active, "the following frame is applied");
     }
@@ -1006,5 +1021,37 @@ mod tests {
         t.apply_transcript_delta(0, TranscriptDelta::Remove(patched.id.clone()));
         assert!(!t.server_rows.iter().any(|r| r.id == patched.id));
         assert_eq!(t.server_rows.len(), 1);
+    }
+
+    #[test]
+    fn recovery_diagnostic_survives_missing_observation_but_not_current_clear() {
+        let mut transcript = AcpTranscript::new("s-1");
+        let mut failed = reduced(&[]);
+        failed.recovery = Some(crate::session::SessionRecovery {
+            reason: crate::session::SessionRecoveryReason::OperationFailed,
+            diagnostic: "Provider rejected the operation.".into(),
+            evidence: None,
+            runtime: crate::session::RuntimeEvidence::AcpTransportReady,
+            work_in_progress: false,
+            uncertainty: None,
+            guidance: "Repair the provider in the existing Agent.".into(),
+            actions: crate::session::RecoveryActions::default(),
+            expected: "selection-a".into(),
+            observe_expected: None,
+        });
+        transcript.apply_reduced_state(4, failed, &[], true);
+        transcript.revoke_native_authority();
+        assert!(transcript.recovery.is_some());
+        assert!(!transcript.recovery_current);
+        transcript.apply_reduced_state(5, reduced(&[]), &[], false);
+        assert!(transcript.recovery.is_some());
+        assert!(!transcript.recovery_current);
+        transcript.apply_reduced_state(3, reduced(&[]), &[], true);
+        assert!(
+            transcript.recovery.is_some(),
+            "older clear cannot supersede the diagnostic"
+        );
+        transcript.apply_reduced_state(6, reduced(&[]), &[], true);
+        assert!(transcript.recovery.is_none());
     }
 }

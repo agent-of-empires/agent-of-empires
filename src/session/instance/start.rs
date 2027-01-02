@@ -1492,11 +1492,13 @@ impl Instance {
             "Failed to set tmux env keys [{}] at finalize_launch: {}", keys.join(", "), e);
         }
         if let Some(previous) = previous_captured {
-            let _ = crate::tmux::env::set_hidden_env(
+            if let Err(error) = crate::tmux::env::set_hidden_env(
                 session_name,
                 crate::tmux::env::AOE_CAPTURED_SESSION_ID_KEY,
                 &previous,
-            );
+            ) {
+                tracing::warn!(target: "session.store", instance = %self.id, %error, "failed to restore the prior captured sid in tmux env");
+            }
         }
 
         if publish_sid && self.agent_session_id.is_none() {
@@ -2576,7 +2578,7 @@ preassign = true
             .unwrap();
         let name = inst.tmux_session().unwrap().name().to_owned();
         let _pane = TmuxTestSession::from_name(&name);
-        let _ = inst.start_with_size_opts(None, true).unwrap();
+        _ = inst.start_with_size_opts(None, true).unwrap();
 
         let dir = base.join(&inst.id);
         for path in ["restart", "start over a dead pane"] {
@@ -2608,7 +2610,7 @@ preassign = true
                     assert!(std::time::Instant::now() < deadline, "pane did not exit");
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                let _ = inst.start_with_size_opts(None, true).unwrap();
+                _ = inst.start_with_size_opts(None, true).unwrap();
             }
 
             assert_ne!(pane_field(&name, "#{pane_pid}"), pid, "{path}");
@@ -3114,7 +3116,9 @@ preassign = true
         after_prepare: impl FnOnce(),
     ) -> [bool; 2] {
         for store in stores {
-            let _ = std::fs::remove_file(store.join("settings.json"));
+            crate::session::test_support::remove_fixture_file_if_present(
+                store.join("settings.json"),
+            );
         }
         let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
         row.reconcile_from_store(&storage).unwrap();
@@ -3138,7 +3142,7 @@ preassign = true
         let name = row.tmux_session().unwrap().name().to_owned();
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
         after_prepare();
-        let _ = row
+        _ = row
             .spawn_prepared_launch(None, &storage, prepared)
             .unwrap_or_else(|failure| panic!("{:#}", failure.error));
         row.commit_lifecycle_launch(&storage, generation, false, None)
@@ -3175,7 +3179,7 @@ preassign = true
         prepared.sandbox_launch = Some(record("launch-2"));
         let name = row.tmux_session().unwrap().name().to_owned();
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
-        let _ = row
+        _ = row
             .spawn_prepared_launch(None, &storage, prepared)
             .unwrap_or_else(|failure| panic!("{:#}", failure.error));
 
@@ -3639,7 +3643,10 @@ preassign = true
         assert!(prepared.fork_mints_child && !prepared.fork_child_capturable);
         inst.apply_prepared_launch_state(&mut prepared, None);
         let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        let _ = inst.persist_session_id_with_storage(&storage, &prepared.expected_conversation);
+        assert_eq!(
+            inst.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
+            SidPersistOutcome::Published
+        );
 
         let disk = storage.load().unwrap().remove(0);
         for state in [inst.conversation_state(), disk.conversation_state()] {

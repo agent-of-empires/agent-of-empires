@@ -62,6 +62,8 @@ pub enum ApiErrorCode {
     LifecycleSuperseded,
     /// A conditional mutation no longer identifies its selected target.
     StaleTarget,
+    /// Recovery admission refused Retry before sending input.
+    RecoveryRetryRefused,
     /// A Group move's Sessions are not the ones the client named, or changed before it committed.
     GroupMembershipChanged,
     /// An exact ACP stop committed but the Worker retirement is not yet proven.
@@ -80,6 +82,10 @@ pub enum ApiErrorCode {
     /// A native client did not name the Daemon's runtime protocol version.
     ProtocolMismatch,
     RuntimeEpochMismatch,
+    /// A stop or superseding launch cancelled a structured worker start.
+    SpawnCancelled,
+    /// Another caller already owns this structured worker restart.
+    RestartInProgress,
     ResumeFailed,
     ResumeTargetRefused,
     ImportRefused,
@@ -151,6 +157,8 @@ pub enum ApiErrorCode {
     RenameBranchNotTied,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
+    /// A declared input-line rule could not read the terminal agent's input box.
+    InputLineUnreadable,
     /// The terminal agent is showing a dialog of its own instead of accepting input.
     AgentBlocked,
     /// Claude Code is asking whether to trust the Session's folder.
@@ -304,6 +312,7 @@ impl ApiErrorCode {
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
             Self::StaleTarget => "stale_target",
+            Self::RecoveryRetryRefused => "recovery_retry_refused",
             Self::GroupMembershipChanged => "group_membership_changed",
             Self::AcpWorkerRetirementPending => "acp_worker_retirement_pending",
             Self::ProfileMismatch => "profile_mismatch",
@@ -318,6 +327,8 @@ impl ApiErrorCode {
             Self::TlsRequired => "tls_required",
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
+            Self::SpawnCancelled => "spawn_cancelled",
+            Self::RestartInProgress => "restart_in_progress",
             Self::ResumeFailed => "resume_failed",
             Self::ResumeTargetRefused => "resume_target_refused",
             Self::ImportRefused => "import_refused",
@@ -373,6 +384,7 @@ impl ApiErrorCode {
             Self::RenameBranchNotManaged => "rename_branch_not_managed",
             Self::RenameBranchNotTied => "rename_branch_not_tied",
             Self::InputLineBusy => "input_line_busy",
+            Self::InputLineUnreadable => "input_line_unreadable",
             Self::AgentBlocked => "agent_blocked",
             Self::AgentFolderNotTrusted => "agent_folder_not_trusted",
             Self::AgentFolderTrustRefused => "agent_folder_trust_refused",
@@ -468,11 +480,14 @@ impl ApiErrorCode {
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
             | Self::StaleTarget
+            | Self::RecoveryRetryRefused
             | Self::GroupMembershipChanged
             | Self::AcpWorkerRetirementPending
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
+            | Self::SpawnCancelled
+            | Self::RestartInProgress
             | Self::ResumeFailed
             | Self::AcpConnectionUnavailable
             | Self::LaunchIndeterminate
@@ -501,6 +516,7 @@ impl ApiErrorCode {
             | Self::RenameBranchShared
             | Self::RenameBranchProtected
             | Self::InputLineBusy
+            | Self::InputLineUnreadable
             | Self::AgentBlocked
             | Self::AgentFolderNotTrusted
             | Self::AgentFolderTrustRefused
@@ -704,6 +720,7 @@ impl ApiErrorCode {
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
             b"stale_target" => Self::StaleTarget,
+            b"recovery_retry_refused" => Self::RecoveryRetryRefused,
             b"group_membership_changed" => Self::GroupMembershipChanged,
             b"acp_worker_retirement_pending" => Self::AcpWorkerRetirementPending,
             b"profile_mismatch" => Self::ProfileMismatch,
@@ -725,6 +742,8 @@ impl ApiErrorCode {
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
             b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
+            b"spawn_cancelled" => Self::SpawnCancelled,
+            b"restart_in_progress" => Self::RestartInProgress,
             b"resume_failed" => Self::ResumeFailed,
             b"resume_target_refused" => Self::ResumeTargetRefused,
             b"import_refused" => Self::ImportRefused,
@@ -773,6 +792,7 @@ impl ApiErrorCode {
             b"rename_branch_not_managed" => Self::RenameBranchNotManaged,
             b"rename_branch_not_tied" => Self::RenameBranchNotTied,
             b"input_line_busy" => Self::InputLineBusy,
+            b"input_line_unreadable" => Self::InputLineUnreadable,
             b"agent_blocked" => Self::AgentBlocked,
             b"agent_folder_not_trusted" => Self::AgentFolderNotTrusted,
             b"agent_folder_trust_refused" => Self::AgentFolderTrustRefused,
@@ -1041,7 +1061,10 @@ impl ManagedResumeCause {
                 "Managed resume refused: wrapper contract missing.\n\
                  Restore truthful session.agent_execution_as and\n\
                  session.agent_config_dir in trusted global/profile config.\n\
-                 Both must match the original agent and store."
+                 Both must match the original agent and store.\n\
+                 Keep the Native conversation ID while repairing this configuration.\n\
+                 Fresh abandons pending AoE input without replay and omits AoE restore flags.\n\
+                 An undeclared wrapper may still restore its own history; Fresh does not promise a new native conversation."
             ),
             Self::UnsupportedManagedArguments(selector) => {
                 Self::unsupported_arguments_message(selector)
@@ -1327,6 +1350,7 @@ mod tests {
             TrashIncomplete,
             LifecycleSuperseded,
             StaleTarget,
+            RecoveryRetryRefused,
             GroupMembershipChanged,
             ProfileMismatch,
             PendingTargetGone,
@@ -1343,6 +1367,8 @@ mod tests {
             TlsRequired,
             ProtocolMismatch,
             RuntimeEpochMismatch,
+            SpawnCancelled,
+            RestartInProgress,
             ResumeFailed,
             ResumeTargetRefused,
             ImportRefused,
@@ -1382,6 +1408,7 @@ mod tests {
             GroupSessionsRequired,
             SessionNotRunning,
             InputLineBusy,
+            InputLineUnreadable,
             AgentBlocked,
             AgentFolderNotTrusted,
             AgentFolderTrustRefused,
