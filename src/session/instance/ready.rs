@@ -253,7 +253,10 @@ impl Instance {
             return Ok(None);
         }
         let session = self.tmux_session()?;
-        Ok(self.screen_idle_state_before(&session, &pane.pane_id, deadline))
+        Ok(Some(
+            self.screen_idle_state_before(&session, &pane.pane_id, deadline)
+                .unwrap_or(super::status_update::ScreenIdleState::Unavailable),
+        ))
     }
 
     fn pane_is_ready_before(
@@ -636,6 +639,11 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        instance.sandbox_idle_required_generation = Some(advanced_generation);
+        let (target, ready) = instance.capture_terminal_start_target().unwrap();
+        assert!(target.is_none());
+        assert!(ready);
+        assert_eq!(instance.sandbox_idle_required_generation, None);
         assert_eq!(
             instance.ensure_pane_ready().unwrap(),
             EnsureReadyOutcome::AlreadyAlive
@@ -656,6 +664,47 @@ mod tests {
                 .as_ref(),
             Some(&birth)
         );
+    }
+
+    #[test]
+    fn pending_sandbox_idle_hold_requires_available_idle_detector() {
+        let mut instance = Instance::new("missing-idle-detector", "/tmp/missing-idle-detector");
+        instance.tool = "missing-idle-detector".into();
+        instance.status = Status::Starting;
+        instance.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "alpine".to_string(),
+            container_name: "missing-idle-detector".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        instance.sandbox_idle_required_generation = Some(1);
+        let pane = crate::tmux::PaneMetadata {
+            server: None,
+            session_id: "$1".into(),
+            pane_id: "%1".into(),
+            session_kind: None,
+            tool_owner: crate::tmux::ToolPaneOwner::Unmarked,
+            pane_dead: false,
+            pane_current_command: Some("agent".into()),
+            pane_start_command_is_protected: false,
+            pane_pid: Some(42),
+            first_window: true,
+            pane_title: None,
+            window_activity: None,
+            window_size: None,
+        };
+        assert_eq!(
+            instance.pane_readiness(&pane, true).unwrap(),
+            PaneReadiness::Unavailable
+        );
+        assert_eq!(instance.sandbox_idle_required_generation, Some(1));
     }
 
     #[test]
