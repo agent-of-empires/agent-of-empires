@@ -10,7 +10,8 @@ import {
   confirmPassphraseElevation,
   type ServeHandle,
 } from "../helpers/liveTest";
-import { loginWithPassphrase } from "../helpers/aoeServe";
+import { loginWithPassphrase, seedSessionViaAoeAdd } from "../helpers/aoeServe";
+import { clickSidebarSession } from "../helpers/sidebar";
 
 // `--auth=passphrase` makes /api/login and /api/login/status exempt, so LoginPage renders (#1230).
 test.describe("passphrase login page", () => {
@@ -135,6 +136,28 @@ test.describe("persisted login sessions", () => {
 });
 
 test.describe("token entry", () => {
+  test("a valid URL token opens a terminal and receives authenticated output", async ({ spawnServe, page }) => {
+    const serve = await spawnServe({
+      authMode: "token",
+      seedFn: seedSessionViaAoeAdd({
+        title: "token-terminal",
+        agentScript:
+          "#!/bin/bash\nprintf 'TOKEN_TERMINAL_READY\\n'\nwhile IFS= read -r line; do printf 'AUTHENTICATED:%s\\n' \"$line\"; done\n",
+      }),
+    });
+    await page.goto(`${serve.baseUrl}/?token=${serve.authToken}`);
+    // Before any route change could drop the query on its own.
+    await expect(page).toHaveURL(`${serve.baseUrl}/`);
+    await clickSidebarSession(page, "token-terminal");
+    const terminal = page.locator("[data-live-terminal]").first();
+    await expect(terminal).toContainText("TOKEN_TERMINAL_READY", { timeout: 30_000 });
+    expect(await page.evaluate(() => localStorage.getItem("aoe_auth_token"))).toBe(serve.authToken);
+    await terminal.click();
+    await page.keyboard.type("url-token");
+    await page.keyboard.press("Enter");
+    await expect(terminal).toContainText("AUTHENTICATED:url-token");
+  });
+
   const BAD_TOKEN = "a".repeat(64);
 
   /** Land on TokenEntryPage via a rejected URL token. */

@@ -1237,23 +1237,22 @@ impl Session {
     ) -> Result<(), agent_client_protocol::Error> {
         let refusal = if tokio::time::Instant::now() >= deadline {
             Some("reset deadline expired before admission".to_owned())
+        } else if let Err(error) = require_operation(&original_scope, correlation, true) {
+            Some(public_error_message(&error))
         } else {
-            match require_operation(&original_scope, correlation, true) {
-                Err(error) => Some(public_error_message(&error)),
-                Ok(()) => match tokio::time::timeout_at(
-                    deadline,
-                    current_effect_wait(
-                        original_scope.as_ref(),
-                        true,
-                        &self.shared.connection_state,
-                        || (),
-                    ),
-                )
-                .await
-                {
-                    Ok(result) => result.err().map(|error| public_error_message(&error)),
-                    Err(_) => Some("reset deadline expired before admission".to_owned()),
-                },
+            match tokio::time::timeout_at(
+                deadline,
+                current_effect_wait(
+                    original_scope.as_ref(),
+                    true,
+                    &self.shared.connection_state,
+                    || (),
+                ),
+            )
+            .await
+            {
+                Ok(result) => result.err().map(|error| public_error_message(&error)),
+                Err(_) => Some("reset deadline expired before admission".to_owned()),
             }
         };
 

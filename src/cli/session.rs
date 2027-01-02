@@ -246,6 +246,13 @@ pub struct RestartArgs {
     /// the Daemon.
     #[arg(long, conflicts_with = "all")]
     pub to_profile: Option<String>,
+    /// Explicitly reassert and restart the same qualified conversation.
+    #[arg(long, conflicts_with_all = ["fresh", "all", "tool", "to_profile"])]
+    pub same: bool,
+
+    /// Explicitly abandon AoE restore intent without replaying prior input.
+    #[arg(long, conflicts_with_all = ["same", "all", "tool", "to_profile"])]
+    pub fresh: bool,
 }
 
 #[derive(Args)]
@@ -1165,6 +1172,16 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
         println!("✓ Restarted session: {}", row.title);
         return Ok(());
     }
+    let recovery = if args.same {
+        Some(crate::session::SessionRecoveryAction::Same)
+    } else if args.fresh {
+        Some(crate::session::SessionRecoveryAction::Fresh)
+    } else {
+        None
+    };
+    if let Some(action) = recovery {
+        return restart_session_recovery(profile, &identifier, action).await;
+    }
     restart_current_session(profile, &identifier).await
 }
 
@@ -1265,6 +1282,42 @@ pub(super) async fn restart_through_daemon(
     .await?;
     daemon.restart_session(&row.id, &body, &info.epoch).await?;
     Ok(row)
+}
+async fn restart_session_recovery(
+    profile: &str,
+    identifier: &str,
+    action: crate::session::SessionRecoveryAction,
+) -> Result<()> {
+    let (client, info, selected) =
+        daemon_row(Some(profile), pick_by_identifier(identifier)).await?;
+    let recovery = selected.recovery.as_ref().context(
+        "Recovery availability is unknown; inspect the session and reconnect to its daemon",
+    )?;
+    let allowed = match action {
+        crate::session::SessionRecoveryAction::Same => recovery.actions.restart_same,
+        crate::session::SessionRecoveryAction::Fresh => recovery.actions.fresh,
+    };
+    anyhow::ensure!(allowed, "{}", super::terminal_text(&recovery.guidance));
+    let body = crate::daemon::RestartSessionBody {
+        recovery: Some(crate::session::SessionRecoveryRequest {
+            action,
+            expected: recovery.expected.clone(),
+        }),
+        ..Default::default()
+    };
+    let receipt = client
+        .restart_session(&selected.id, &body, &info.epoch)
+        .await?;
+    let effect = match action {
+        crate::session::SessionRecoveryAction::Same => "Same-conversation restart",
+        crate::session::SessionRecoveryAction::Fresh => "Launch without AoE restore flags",
+    };
+    println!(
+        "{effect} committed: {} (generation {})",
+        super::terminal_text(&selected.title),
+        receipt.outcome.lifecycle_generation
+    );
+    Ok(())
 }
 
 async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
@@ -2502,6 +2555,54 @@ fn unknown_set_base_outcome(error: anyhow::Error) -> anyhow::Error {
     error.context(
         "Set-base outcome may be unknown; check the session before running the command again",
     )
+}
+
+#[cfg(test)]
+mod recovery_restart_args_tests {
+    use super::SessionCommands;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: SessionCommands,
+    }
+
+    #[test]
+    fn restart_recovery_requires_an_explicit_action() {
+        for (flag, expected) in [
+            (None, (false, false)),
+            (Some("--same"), (true, false)),
+            (Some("--fresh"), (false, true)),
+        ] {
+            let args = ["aoe", "restart", "session"].into_iter().chain(flag);
+            let SessionCommands::Restart(args) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected restart");
+            };
+            assert_eq!((args.same, args.fresh), expected);
+        }
+    }
+
+    #[test]
+    fn conflicting_restart_intents_are_rejected() {
+        for argv in [
+            &["aoe", "restart", "session", "--same", "--fresh"][..],
+            &["aoe", "restart", "--all", "--same"][..],
+            &["aoe", "restart", "--all", "--fresh"][..],
+            &["aoe", "restart", "session", "--same", "--tool", "codex"][..],
+            &[
+                "aoe",
+                "restart",
+                "session",
+                "--fresh",
+                "--to-profile",
+                "other",
+            ][..],
+            &["aoe", "restart", "session", "--all"][..],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+    }
 }
 
 #[cfg(test)]

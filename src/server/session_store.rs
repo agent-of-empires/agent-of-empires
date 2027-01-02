@@ -265,8 +265,12 @@ impl NativeSessionStore {
         &self,
         instance: &Instance,
         observation: crate::session::PaneObservation,
+        physical: Option<&crate::session::LegacyToolObservation>,
     ) -> Result<()> {
-        self.update_runtime_fields(instance, |row| row.agent_pane = observation)
+        self.update_runtime_fields(instance, |row| {
+            row.agent_pane = observation;
+            row.agent_pane_physical = physical.cloned().map(Arc::new);
+        })
     }
 
     pub(crate) fn refresh_pane_observations(&self, instance: &Instance) -> Result<()> {
@@ -407,6 +411,13 @@ impl NativeSessionStore {
                 }
             }
         }
+        // Only a group move preserves the current execution. A replacement
+        // or an account swap must never inherit an earlier launch's receipt.
+        let moved = if profile.merge_complete_post || profile.account_swap {
+            &[][..]
+        } else {
+            changes
+        };
         let rejected = std::cell::Cell::new(false);
         let committed = transition
             .move_instances_with_effect_snapshot(
@@ -429,7 +440,7 @@ impl NativeSessionStore {
         #[cfg(test)]
         before_adoption_for_test();
         self.runtime
-            .block_on(super::reload::adopt_committed_profiles(
+            .block_on(super::reload::adopt_committed_profiles_with_moves(
                 &self.state,
                 [
                     (
@@ -444,6 +455,7 @@ impl NativeSessionStore {
                     ),
                 ],
                 |_| None,
+                moved,
                 &reload,
                 &publication,
             ))
