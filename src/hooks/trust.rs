@@ -42,7 +42,7 @@ pub(crate) fn open_regular_for_write(path: &Path) -> Result<Option<std::fs::File
 /// hardlink to another file) is refused, never replaced or written through.
 ///
 /// The payload is one `write_all` after `set_len(0)`; an interrupted write can leave
-/// empty or partial JSON, which the staged declared-trust reader treats as absent.
+/// empty or partial JSON. The staged declared-trust reader recovers on JSON EOF errors.
 fn write_in_place(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut file = open_regular_for_write(path)?.ok_or_else(|| {
@@ -68,7 +68,21 @@ fn edit_json(
     root_error: &str,
 ) -> Result<bool> {
     with_config_lock_policy(lock_path, "json.lock", policy, || {
-        let mut config = parse(policy.read(path)?)?;
+        let content = if in_place {
+            let (dir, name) = path
+                .parent()
+                .zip(path.file_name())
+                .with_context(|| format!("{} has no parent or file name", path.display()))?;
+            // The no-follow string reader treats invalid UTF-8 as absence,
+            // which would let this edit overwrite the mounted file.
+            crate::session::read_file_no_follow_bytes(dir, Path::new(name))?
+                .map(String::from_utf8)
+                .transpose()
+                .with_context(|| format!("decoding {} as UTF-8", path.display()))?
+        } else {
+            policy.read(path)?
+        };
+        let mut config = parse(content)?;
         let before = config.clone();
         edit(
             config
@@ -328,8 +342,9 @@ pub fn write_declared_trust(
 }
 
 /// [`write_declared_trust`] for the staged sandbox file: never follows a link, and
-/// keeps the file's inode, which a reused container may still mount. Recovers malformed
-/// JSON left by an interrupted in-place write; valid JSON is always merge-edited.
+/// keeps the file's inode, which a reused container may still mount. Recovers empty
+/// or truncated JSON on parser EOF; invalid UTF-8 and other parse errors leave
+/// the file untouched.
 pub fn write_declared_trust_in_place(
     path: &Path,
     trust: &AgentTrustDeclaration,
@@ -364,13 +379,18 @@ fn write_declared_trust_with(
         in_place,
         &policy.lock_path(path)?,
         |content| {
-            if in_place {
-                return Ok(parse_json_or_empty(content, path));
-            }
-            match content {
-                None => Ok(Value::Object(Default::default())),
-                Some(content) => serde_json::from_str(&content)
-                    .with_context(|| format!("{} is not valid JSON", path.display())),
+            let Some(content) = content else {
+                return Ok(Value::Object(Default::default()));
+            };
+            match serde_json::from_str(&content) {
+                // Only recover EOF. Serde_json classifies depth and numeric range
+                // limits as syntax errors, even for well-formed JSON.
+                Err(err) if in_place && err.is_eof() => {
+                    tracing::warn!(target: "hooks.install",
+                        "Recovering incomplete staged trust file {}: {}", path.display(), err);
+                    Ok(Value::Object(Default::default()))
+                }
+                parsed => parsed.with_context(|| format!("parsing JSON in {}", path.display())),
             }
         },
         |root| {
@@ -790,7 +810,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join(".example.json");
-        for content in ["", "  ", "{not json", r#"{"projects":{"/repo":{"trusted":"#] {
+        for content in ["", "  ", "{", r#"{"projects":{"/repo":{"trusted":"#] {
             std::fs::write(&path, content).unwrap();
             let inode = std::fs::metadata(&path).unwrap().ino();
 
@@ -801,6 +821,34 @@ mod tests {
                 serde_json::json!({"projects": {"/repo": {"trusted": true}}})
             );
             assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_write_rejects_invalid_utf8_and_non_eof_parse_errors_without_changing_file() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".example.json");
+        // Well-formed JSON with nesting beyond serde_json's default depth limit.
+        let deep = format!(r#"{{"keep":{}0{}}}"#, "[".repeat(256), "]".repeat(256));
+        for (content, label) in [
+            (deep.as_bytes(), "excess nesting"),
+            (br#"{"keep":1e1000}"#, "number out of range"),
+            (b"{not json", "non-EOF syntax error"),
+            (b"{\"keep\":\"\xff\"}", "invalid UTF-8"),
+            (b"{\"keep\":\"\xc3", "truncated UTF-8"),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            let inode = std::fs::metadata(&path).unwrap().ino();
+
+            assert!(
+                write_declared_trust_in_place(&path, &staged_trust(), "/repo").is_err(),
+                "{label}"
+            );
+
+            assert_eq!(std::fs::read(&path).unwrap(), content, "{label}");
+            assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode, "{label}");
         }
     }
 

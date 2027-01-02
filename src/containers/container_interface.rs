@@ -189,6 +189,7 @@ pub struct RunPolicy {
 #[derive(Default)]
 pub struct ContainerConfig {
     pub working_dir: String,
+    pub(crate) folder_trust: crate::session::config::container_config::FolderTrustPlan,
     pub volumes: Vec<VolumeMount>,
     pub anonymous_volumes: Vec<String>,
     pub named_ignore_volumes: Vec<NamedVolumeMount>,

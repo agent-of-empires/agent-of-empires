@@ -482,12 +482,12 @@ impl Instance {
         container.inspect().context(unchecked)?.context(unchecked)
     }
 
-    fn needs_declared_trust_inspection(
+    fn needs_declared_mount_inspection(
         &self,
         command: &str,
         session_config: &crate::session::config::SessionConfig,
     ) -> Result<bool> {
-        container_config::needs_declared_trust_inspection(
+        container_config::needs_declared_mount_inspection(
             &self.id,
             container_config::ContainerAgentSelection::new(&self.tool, Some(command)),
             session_config,
@@ -727,10 +727,11 @@ impl Instance {
                 ),
             );
             let mounted = self
-                .needs_declared_trust_inspection(&command, &profile_config.session)?
+                .needs_declared_mount_inspection(&command, &profile_config.session)?
                 .then(|| Self::inspect_reused(&container))
                 .transpose()?;
-            let config = self.build_container_config_with(&launch_config, fold, true)?;
+            let config =
+                self.build_container_config_with(&launch_config, fold, Some(mounted.as_ref()))?;
             self.reconcile_container_workdir(&container);
             self.prepare_reused_trust(&command, &profile_config.session, mounted.as_ref())?;
             self.finish_container_reuse(&container, &config)?;
@@ -768,13 +769,13 @@ impl Instance {
                     ),
                 );
                 let mounted = self
-                    .needs_declared_trust_inspection(&command, &profile_config.session)?
+                    .needs_declared_mount_inspection(&command, &profile_config.session)?
                     .then(|| Self::inspect_reused(&container))
                     .transpose()?;
                 let config = self.build_container_config_with(
                     &launch_config,
                     container_config::CredentialFold::Freshest,
-                    true,
+                    Some(mounted.as_ref()),
                 )?;
                 // Built before its agent shared a credential file, so it
                 // mounts only the store, whose copy the come-up no longer
@@ -790,15 +791,7 @@ impl Instance {
                         mounted,
                     )?;
                 }
-                if recreate {
-                    // Validate the replacement before giving up the stopped container.
-                    let replacement = self.build_container_config(&launch_config)?;
-                    if acp_workspace_guard {
-                        self.ensure_config_mounts_project(&replacement)?;
-                    }
-                    checkpoint()?;
-                    container.remove(false)?;
-                } else {
+                if !recreate {
                     if acp_workspace_guard {
                         self.ensure_container_mounts_project(&container)?;
                     }
@@ -828,24 +821,24 @@ impl Instance {
                     cancel,
                 )?;
         checkpoint()?;
-        // The automatic image may have fallen back to its minor tag; record
-        // what the container actually runs.
-        let container = if used_image == image {
-            container
+        // Keep the inspected runtime handle for removal if the image falls back
+        // to its minor tag and creation needs a different handle.
+        let replacement_container = if used_image == image {
+            None
         } else {
             if let Some(sandbox) = self.sandbox_info.as_mut() {
                 sandbox.image = used_image.clone();
             }
-            DockerContainer::new(
+            Some(DockerContainer::new(
                 &self.id,
                 &used_image,
                 global_config.sandbox.container_runtime.into(),
-            )
+            ))
         };
 
         // Mint before building the container config so the docker-run env also
         // carries the values (leak-safe via the inherit path in run_create).
-        // A container just removed for its credential mount was minted above.
+        // The stopped replacement path already minted above.
         if !recreate {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
         }
@@ -872,10 +865,9 @@ impl Instance {
                 .and_then(|sandbox| sandbox.container_workdir.as_deref()),
         );
         checkpoint()?;
-        container.remove_stranded_named_ignore_volumes(&self.id, &stranded);
         container_config::place_shadowed_credential_mountpoints(&config);
         checkpoint()?;
-        container_config::prepare_new_container_trust(
+        let prepared_trust = container_config::prepare_new_container_trust(
             container_config::ContainerAgentSelection::new(&self.tool, Some(&command)),
             &profile_config.session,
             &self.id,
@@ -884,6 +876,16 @@ impl Instance {
             },
             &config,
         )?;
+        // Keep the old trust until this checkpoint passes and any required removal succeeds.
+        checkpoint()?;
+        if recreate {
+            container.remove(false)?;
+        }
+        if let Some(prepared_trust) = prepared_trust {
+            prepared_trust.commit();
+        }
+        let container = replacement_container.unwrap_or(container);
+        container.remove_stranded_named_ignore_volumes(&self.id, &stranded);
         // Held across create so the inode cannot be freed and reused meanwhile.
         let root_before = Self::open_workspace_root(&config);
         config.workspace_root_identity = root_before.as_ref().map(|(_, identity)| *identity);
@@ -1680,7 +1682,7 @@ impl Instance {
         &self,
         config: &crate::session::LaunchConfig,
     ) -> Result<crate::containers::ContainerConfig> {
-        self.build_container_config_with(config, container_config::CredentialFold::Freshest, false)
+        self.build_container_config_with(config, container_config::CredentialFold::Freshest, None)
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -1695,12 +1697,13 @@ impl Instance {
     }
 
     /// [`Self::build_container_config`] with `fold` deciding what the build
-    /// may put in the credential file the agent's sandboxes share.
+    /// may put in the credential file the agent's sandboxes share. `reuse` is
+    /// `Some` for an existing container, even when it did not need inspection.
     fn build_container_config_with(
         &self,
         config: &crate::session::LaunchConfig,
         fold: container_config::CredentialFold,
-        reusing_container: bool,
+        reuse: Option<Option<&containers::InspectedContainer>>,
     ) -> Result<crate::containers::ContainerConfig> {
         self.ensure_container_hook_mount_source();
 
@@ -1726,8 +1729,8 @@ impl Instance {
         container_config::build_container_config(
             &self.project_path,
             sandbox,
-            if reusing_container {
-                agent.for_existing_container()
+            if let Some(mounted) = reuse {
+                agent.for_existing_container(mounted)
             } else {
                 agent
             },
@@ -2179,7 +2182,9 @@ case "$*" in
     'container inspect -f '*) exit 0;;
     'container inspect '*) /bin/cat "$root/inspected";;
     'volume inspect trust-config') /bin/cat "$root/volume";;
+    'image inspect test:latest') exit 0;;
     'start '*) echo 'synthetic start refusal' >&2; exit 1;;
+    'rm '*) echo 'synthetic removal refusal' >&2; exit 1;;
     *) exit 1;;
 esac
 "#
@@ -2194,6 +2199,467 @@ esac
         crate::session::test_support::EnvGuard::set(&[("PATH", path)])
             .and_set("DOCKER_HOST", "unix:///nonexistent-trust-fixture.sock")
             .and_unset(&["DOCKER_CONTEXT"])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn stopped_container_with_only_staged_hooks_is_replaced_for_yolo_trust() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _path = inspected_trust_runtime(home.path());
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let mut inst = declared_mount_instance(project.path());
+        let settings = stage_declared_hook_fixture(&inst);
+        let stale_trust = settings.with_file_name(".example.json");
+        let original = r#"{"user":true}"#;
+        std::fs::write(&stale_trust, original).unwrap();
+        let mounts = staged_hook_mounts(&settings);
+
+        inst.yolo_mode = true;
+        assert_stopped_trust_replacement(home.path(), &mut inst, mounts);
+        assert_eq!(std::fs::read_to_string(stale_trust).unwrap(), original);
+        assert!(!crate::hooks::declared_sandbox_dir(&inst.id)
+            .unwrap()
+            .join("home/.example.json")
+            .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn stopped_replacement_cancellation_restores_declared_trust() {
+        assert_stopped_replacement_restores_declared_trust(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn stopped_replacement_removal_refusal_restores_declared_trust() {
+        assert_stopped_replacement_restores_declared_trust(false);
+    }
+
+    #[cfg(unix)]
+    fn assert_stopped_replacement_restores_declared_trust(cancel_after_prepare: bool) {
+        use std::fs::{self, File};
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _path = inspected_trust_runtime(home.path());
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let mut inst = declared_mount_instance(project.path());
+        let stage = crate::hooks::declared_sandbox_dir(&inst.id).unwrap();
+        let staged_home = stage.join("home");
+        let trust = staged_home.join(".example.json");
+        let sibling = staged_home.join("prior.json");
+        let marker = stage.join("trust-applied.json");
+        let old_trust = br#"{"projects":{"/old":{"trusted":true}}}"#;
+        let old_marker = br#"[".example.json","/projects/{path}/trusted",true,"/old"]"#;
+        let files = [
+            (&trust, old_trust.as_slice()),
+            (&sibling, br#"{"user":true}"#.as_slice()),
+            (&marker, old_marker.as_slice()),
+        ];
+        fs::create_dir_all(&staged_home).unwrap();
+        // Hold the original inodes open so matching numbers prove restoration, not reuse.
+        let old_home = File::open(&staged_home).unwrap();
+        let old_files = files.map(|(path, bytes)| {
+            fs::write(path, bytes).unwrap();
+            File::open(path).unwrap()
+        });
+        // The stopped guest still mounts the old trust file at its former destination.
+        set_declared_fixture_inspection(
+            home.path(),
+            false,
+            serde_json::json!([{
+                "Type": "bind", "Source": trust, "Destination": "/root/.example.json", "RW": true
+            }]),
+        );
+        inst.yolo_mode = true;
+
+        let storage = Storage::new(&inst.effective_profile(), inst.resolve_file_watch()).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let prepared = AtomicBool::new(false);
+        let store = CheckpointStore {
+            storage: &storage,
+            on_check: &|| {
+                if fs::read(&marker).is_ok_and(|bytes| bytes != old_marker.as_slice()) {
+                    assert_ne!(fs::read(&trust).unwrap(), old_trust.as_slice());
+                    prepared.store(true, Ordering::Relaxed);
+                    if cancel_after_prepare {
+                        cancel.cancel();
+                    }
+                }
+            },
+        };
+        let error = inst
+            .ensure_container_with_hook_in(&store, &cancel, None, Instance::mint_before_start_env)
+            .err()
+            .expect("the replacement should not proceed to create");
+        let recorded = fs::read_to_string(home.path().join("calls")).unwrap();
+        assert!(prepared.load(Ordering::Relaxed), "{error:#}\n{recorded}");
+        let changes = declared_fixture_runtime_changes(&recorded);
+        if cancel_after_prepare {
+            assert!(cancel.is_cancelled());
+            assert_eq!(error.to_string(), "sandbox start cancelled");
+            assert!(changes.is_empty(), "{recorded}");
+        } else {
+            assert!(
+                matches!(
+                    error.downcast_ref::<containers::error::DockerError>(),
+                    Some(containers::error::DockerError::RemoveFailed(detail))
+                        if detail == "synthetic removal refusal"
+                ),
+                "{error:#}\n{recorded}"
+            );
+            assert_eq!(changes, ["rm"], "{recorded}");
+        }
+        let identity = |metadata: fs::Metadata| (metadata.dev(), metadata.ino());
+        assert_eq!(
+            identity(fs::metadata(&staged_home).unwrap()),
+            identity(old_home.metadata().unwrap())
+        );
+        assert_eq!(fs::read_dir(&staged_home).unwrap().count(), 2);
+        for ((path, bytes), old_file) in files.into_iter().zip(old_files) {
+            assert_eq!(fs::read(path).unwrap(), bytes, "{}", path.display());
+            assert_eq!(
+                identity(fs::metadata(path).unwrap()),
+                identity(old_file.metadata().unwrap()),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    struct CheckpointStore<'a> {
+        storage: &'a Storage,
+        on_check: &'a (dyn Fn() + Sync),
+    }
+
+    #[cfg(unix)]
+    impl SessionStore for CheckpointStore<'_> {
+        fn storage(&self) -> &Storage {
+            self.storage
+        }
+
+        fn load(&self) -> Result<Vec<Instance>> {
+            self.storage.load()
+        }
+
+        fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+            self.storage.try_load()
+        }
+
+        fn check_available(&self) -> Result<()> {
+            self.storage.check_available()?;
+            (self.on_check)();
+            Ok(())
+        }
+
+        fn configuration(&self, profile: Option<&str>) -> Result<crate::session::config::Config> {
+            self.storage.configuration(profile)
+        }
+
+        fn sandbox_configuration(
+            &self,
+            base: &crate::session::config::SandboxConfig,
+            project: &Path,
+        ) -> Result<Option<crate::session::config::SandboxConfig>> {
+            self.storage.sandbox_configuration(base, project)
+        }
+
+        fn commit(&self, mutation: &mut crate::session::SessionMutation<'_>) -> Result<()> {
+            self.storage.commit(mutation)
+        }
+
+        fn managed_capture_store_is_exclusive(
+            &self,
+            current: &Instance,
+            backend: crate::agents::SessionCaptureBackend,
+            current_store: &Path,
+        ) -> Result<bool> {
+            self.storage
+                .managed_capture_store_is_exclusive(current, backend, current_store)
+        }
+
+        fn commit_sandbox_checkpoint(
+            &self,
+            checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<'_>,
+        ) -> Result<()> {
+            self.storage.commit_sandbox_checkpoint(checkpoint)
+        }
+
+        fn migrate_sandbox_store(
+            &self,
+            id: &str,
+            runtime: &crate::containers::ContainerRuntime,
+        ) -> Result<()> {
+            self.storage.migrate_sandbox_store(id, runtime)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn stopped_container_survives_replacement_trust_preparation_refusal() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _path = inspected_trust_runtime(home.path());
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let mut inst = declared_mount_instance(project.path());
+        let marker = crate::hooks::declared_sandbox_dir(&inst.id)
+            .unwrap()
+            .join("trust-applied.json");
+        std::fs::create_dir_all(&marker).unwrap();
+        // The stopped guest predates the now-applicable YOLO-only trust bind.
+        set_declared_fixture_inspection(home.path(), false, serde_json::json!([]));
+        inst.yolo_mode = true;
+
+        let error = inst
+            .get_container_for_instance()
+            .err()
+            .expect("a directory blocks saving the replacement trust record");
+        let recorded = std::fs::read_to_string(home.path().join("calls")).unwrap();
+        assert!(
+            format!("{error:#}").contains("saving the sandbox folder-trust record"),
+            "{error:#}\n{recorded}"
+        );
+        assert!(
+            declared_fixture_runtime_changes(&recorded).is_empty(),
+            "{recorded}"
+        );
+        assert!(marker.is_dir());
+    }
+
+    #[cfg(unix)]
+    fn declared_mount_instance(project: &Path) -> Instance {
+        crate::session::test_support::install_agent_plugin(
+            "acme.declared-reuse",
+            r#"
+id = "acme.declared-reuse"
+name = "Declared reuse"
+version = "1.0.0"
+api_version = 28
+[[agent_integrations]]
+tool = "example-helper"
+command = "example-helper"
+[agent_integrations.launch.container_env]
+EXAMPLE_CONFIG_DIR = "/opt/example"
+[agent_integrations.hooks]
+settings_rel_path = ".example/settings.json"
+config_dir_env_var = "EXAMPLE_CONFIG_DIR"
+format = "json_settings"
+[[agent_integrations.hooks.events]]
+event = "Stop"
+status = "idle"
+[agent_integrations.trust]
+file = ".example.json"
+location = "config_dir_or_home"
+config_dir_env_var = "EXAMPLE_CONFIG_DIR"
+pointer = "/projects/{path}/trusted"
+value = true
+sandbox = "yolo_only"
+"#,
+        );
+        let mut inst = sandboxed_instance("example-helper");
+        inst.project_path = project.to_str().unwrap().to_owned();
+        inst.source_profile = "declared-reuse".into();
+        save_declared_mount_profile(&inst, false, &[]);
+        crate::session::test_support::admit_sandbox_store(&inst);
+        inst
+    }
+
+    #[cfg(unix)]
+    fn save_declared_mount_profile(inst: &Instance, hooks: bool, extras: &[String]) {
+        let profile = serde_json::from_value(serde_json::json!({
+            "session": {"agent_hooks": hooks},
+            "sandbox": {"extra_volumes": extras}
+        }))
+        .unwrap();
+        crate::session::config::profile_config::save_profile_config(&inst.source_profile, &profile)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn stage_declared_hook_fixture(inst: &Instance) -> std::path::PathBuf {
+        save_declared_mount_profile(inst, true, &[]);
+        let settings = crate::hooks::declared_sandbox_dir(&inst.id)
+            .unwrap()
+            .join("config/settings.json");
+        let plan = inst.build_container_config_for_test().unwrap();
+        assert!(plan.path_is_mounted(&settings, Path::new("/opt/example/settings.json"), true));
+        assert!(std::fs::read_to_string(&settings)
+            .unwrap()
+            .contains("aoe-hooks"));
+        settings
+    }
+
+    #[cfg(unix)]
+    fn staged_hook_mounts(settings: &Path) -> serde_json::Value {
+        serde_json::json!([{
+            "Type": "bind", "Source": settings.parent().unwrap(),
+            "Destination": "/opt/example", "RW": true
+        }])
+    }
+
+    #[cfg(unix)]
+    fn set_declared_fixture_inspection(root: &Path, running: bool, mounts: serde_json::Value) {
+        std::fs::write(root.join("running"), running.to_string()).unwrap();
+        let inspected = serde_json::json!([{
+            "Id": "c1", "State": {"Running": running}, "Mounts": mounts
+        }]);
+        std::fs::write(root.join("inspected"), inspected.to_string()).unwrap();
+        std::fs::write(root.join("calls"), "").unwrap();
+    }
+
+    #[cfg(unix)]
+    fn declared_fixture_runtime_changes(recorded: &str) -> Vec<&str> {
+        recorded
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("container ")
+                    .or_else(|| line.strip_prefix("volume "))
+                    .unwrap_or(line)
+                    .split_whitespace()
+                    .next()
+            })
+            .filter(|verb| {
+                matches!(
+                    *verb,
+                    "create" | "run" | "rm" | "start" | "stop" | "kill" | "rename" | "prune"
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn assert_stopped_trust_replacement(
+        root: &Path,
+        inst: &mut Instance,
+        mounts: serde_json::Value,
+    ) {
+        set_declared_fixture_inspection(root, false, mounts);
+        let error = inst
+            .get_container_for_instance()
+            .err()
+            .expect("the synthetic runtime refuses replacement");
+        let recorded = std::fs::read_to_string(root.join("calls")).unwrap();
+        assert_eq!(
+            declared_fixture_runtime_changes(&recorded),
+            ["rm"],
+            "{error:#}\n{recorded}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn stopped_container_without_trust_is_replaced_for_proposed_explicit_mount() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _path = inspected_trust_runtime(home.path());
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let mut inst = declared_mount_instance(project.path());
+        let explicit = home.path().join("explicit.json");
+        let original = r#"{"user":true}"#;
+        std::fs::write(&explicit, original).unwrap();
+
+        inst.yolo_mode = true;
+        for (extra, source) in [
+            (
+                format!("{}:/opt/example/.example.json:ro", explicit.display()),
+                explicit.clone(),
+            ),
+            (
+                "trust-config:/opt/example:ro".into(),
+                Path::new("trust-config/.example.json").to_path_buf(),
+            ),
+        ] {
+            save_declared_mount_profile(&inst, false, &[extra]);
+            let plan = inst.build_container_config_for_test().unwrap();
+            assert_eq!(
+                plan.host_path_for_container_path(Path::new("/opt/example/.example.json"), false),
+                Some(source)
+            );
+            assert_stopped_trust_replacement(home.path(), &mut inst, serde_json::json!([]));
+            assert_eq!(std::fs::read_to_string(&explicit).unwrap(), original);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn reuse_clears_disabled_hooks_from_the_inspected_stage_not_the_proposed_override() {
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _path = inspected_trust_runtime(home.path());
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let mut inst = declared_mount_instance(project.path());
+        let settings = stage_declared_hook_fixture(&inst);
+        let mut original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        original["user_setting"] = json!(true);
+        let user_hook = json!({"type": "command", "command": "user-hook"});
+        original["hooks"]["Stop"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(user_hook.clone());
+        let mut expected = original.clone();
+        expected["hooks"]["Stop"][0]["hooks"] = json!([user_hook]);
+        let original = serde_json::to_vec(&original).unwrap();
+        let explicit = home.path().join("explicit-config");
+        std::fs::create_dir(&explicit).unwrap();
+        let explicit_settings = explicit.join("settings.json");
+        // If a writer accidentally follows the proposed extra, there are AoE
+        // commands in that directory too, so the byte comparison catches it.
+        std::fs::write(&explicit_settings, &original).unwrap();
+        save_declared_mount_profile(
+            &inst,
+            false,
+            &[format!("{}:/opt/example:ro", explicit.display())],
+        );
+
+        for running in [true, false] {
+            std::fs::write(&settings, &original).unwrap();
+            set_declared_fixture_inspection(home.path(), running, staged_hook_mounts(&settings));
+            let result = inst.get_container_for_instance();
+            let recorded = std::fs::read_to_string(home.path().join("calls")).unwrap();
+            let changes = declared_fixture_runtime_changes(&recorded);
+            if running {
+                result.unwrap_or_else(|error| panic!("{error:#}\n{recorded}"));
+                assert_eq!(
+                    inst.sandbox_info.as_ref().unwrap().container_id.as_deref(),
+                    Some("c1")
+                );
+                assert!(changes.is_empty(), "{recorded}");
+            } else {
+                let error = result.err().expect("the synthetic runtime refuses start");
+                assert!(
+                    matches!(
+                        error.downcast_ref::<containers::error::DockerError>(),
+                        Some(containers::error::DockerError::StartFailed(detail))
+                            if detail == "synthetic start refusal"
+                    ),
+                    "{error:#}\n{recorded}"
+                );
+                assert_eq!(changes, ["start"], "{recorded}");
+            }
+            let retained: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+            assert_eq!(retained, expected, "running: {running}");
+            assert_eq!(std::fs::read(&explicit_settings).unwrap(), original);
+            assert_eq!(std::fs::read_dir(&explicit).unwrap().count(), 1);
+        }
     }
 
     #[cfg(unix)]
@@ -2244,6 +2710,17 @@ esac
                 "Mounts": mounts }]);
             std::fs::write(&inspected, container.to_string()).unwrap();
             std::fs::write(&calls, "").unwrap();
+            if verb == "start" && !uses_explicit {
+                // The refused replacement rolled back its files. Seed the automatic
+                // bind and its record for this independently inspected stopped guest.
+                std::fs::create_dir_all(trust.parent().unwrap()).unwrap();
+                std::fs::write(&trust, "{}").unwrap();
+                std::fs::write(
+                    &marker,
+                    r#"[".example.json","/projects/{path}/trusted",true,"/old"]"#,
+                )
+                .unwrap();
+            }
             if uses_explicit && !stale_is_mounted {
                 // An explicit bind can be selected before any automatic source is staged.
                 crate::session::config::update_config(|c| {
@@ -2283,6 +2760,242 @@ esac
     }
 
     #[cfg(unix)]
+    fn install_claude_trust_fixture(at_home: bool) {
+        let location = if at_home {
+            "location = \"home\""
+        } else {
+            "location = \"config_dir_or_home\"\nconfig_dir_env_var = \"CLAUDE_CONFIG_DIR\""
+        };
+        crate::session::test_support::install_agent_plugin(
+            "aoe.claude",
+            &format!(
+                r#"
+ id = "aoe.claude"
+ name = "Claude"
+ version = "2.0.0"
+ api_version = 59
+ [[agent_integrations]]
+ tool = "claude"
+ command = "claude-next"
+ [agent_integrations.launch.container_env]
+ CLAUDE_CONFIG_DIR = "/root/.claude"
+ [agent_integrations.trust]
+ file = ".claude.json"
+ {location}
+ pointer = "/projects/{{path}}/hasTrustDialogAccepted"
+ value = true
+ sandbox = "yolo_only"
+"#
+            ),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn stopped_container_with_native_claude_config_refuses_overlapping_replacement() {
+        assert_stopped_native_claude_trust_overlap(false, "/root/.claude");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn stopped_container_with_native_claude_home_seed_refuses_overlapping_replacement() {
+        assert_stopped_native_claude_trust_overlap(true, "/root/.claude.json");
+    }
+
+    #[cfg(unix)]
+    fn assert_stopped_native_claude_trust_overlap(at_home: bool, destination: &str) {
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _path = inspected_trust_runtime(home.path());
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        install_claude_trust_fixture(at_home);
+        let mut inst = sandboxed_instance("claude");
+        inst.project_path = project.path().to_str().unwrap().to_owned();
+        inst.source_profile = "native-claude-trust".into();
+        save_declared_mount_profile(&inst, false, &[]);
+        crate::session::test_support::admit_sandbox_store(&inst);
+        let original = inst.build_container_config_for_test().unwrap();
+        let native = original
+            .volumes
+            .iter()
+            .find(|mount| mount.container_path == destination)
+            .expect("the stopped sandbox has AoE's automatic native Claude bind");
+        if at_home {
+            let native_dir = original
+                .host_path_for_container_path(Path::new("/root/.claude"), false)
+                .unwrap();
+            assert_eq!(
+                Path::new(&native.host_path),
+                native_dir.join(".claude.json")
+            );
+            assert!(Path::new(&native.host_path).is_file());
+        }
+        std::fs::write(
+            home.path().join("shared-credentials"),
+            original.shared_credential_label(),
+        )
+        .unwrap();
+        set_declared_fixture_inspection(
+            home.path(),
+            false,
+            json!([{
+                "Type": "bind", "Source": native.host_path, "Destination": native.container_path,
+                "RW": !native.read_only
+            }]),
+        );
+        // The same stopped guest is startable until the trust declaration applies.
+        assert_stopped_claude_start_only(home.path(), &mut inst.clone());
+        std::fs::write(home.path().join("calls"), "").unwrap();
+        inst.yolo_mode = true;
+
+        let error = inst
+            .get_container_for_instance()
+            .err()
+            .expect("replacement must refuse the overlap with the native Claude bind");
+        let recorded = std::fs::read_to_string(home.path().join("calls")).unwrap();
+        assert!(
+            format!("{error:#}").contains("overlaps another sandbox mount"),
+            "{error:#}\n{recorded}"
+        );
+        assert!(
+            recorded
+                .lines()
+                .any(|line| line == "image inspect test:latest"),
+            "{recorded}"
+        );
+        assert!(
+            declared_fixture_runtime_changes(&recorded).is_empty(),
+            "{recorded}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn stopped_container_retains_explicit_claude_home_trust_file() {
+        assert_retained_claude_trust_override(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial]
+    fn stopped_container_retains_explicit_claude_directory_under_search_only_parent() {
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("skipping search-only parent case: root can list the directory");
+            return;
+        }
+        assert_retained_claude_trust_override(false);
+    }
+
+    #[cfg(unix)]
+    fn assert_retained_claude_trust_override(at_home: bool) {
+        use std::os::unix::fs::PermissionsExt;
+
+        use serde_json::json;
+
+        struct RestorePermissions<'a>(&'a Path, std::fs::Permissions);
+        impl Drop for RestorePermissions<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, self.1.clone());
+            }
+        }
+
+        let target = if at_home {
+            "/root/.claude.json"
+        } else {
+            "/root/.claude"
+        };
+        const USER_TRUST: &str = r#"{"user":true}"#;
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _path = inspected_trust_runtime(home.path());
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        install_claude_trust_fixture(at_home);
+        let mut inst = sandboxed_instance("claude");
+        inst.project_path = project.path().to_str().unwrap().to_owned();
+        inst.source_profile = "retained-claude-home-trust".into();
+        // Same basename and private-store suffix as the native seed, but uncertified.
+        let parent = home.path().join("external/sandbox-v2").join(&inst.id);
+        std::fs::create_dir_all(&parent).unwrap();
+        let explicit = parent.join(".claude.json");
+        std::fs::write(&explicit, USER_TRUST).unwrap();
+        let source = if at_home { &explicit } else { &parent };
+        save_declared_mount_profile(&inst, false, &[format!("{}:{target}", source.display())]);
+        crate::session::test_support::admit_sandbox_store(&inst);
+        let original = inst.build_container_config_for_test().unwrap();
+        let mount = original
+            .volumes
+            .iter()
+            .find(|mount| mount.container_path == target)
+            .expect("the old profile planned an exact explicit override");
+        assert_eq!(Path::new(&mount.host_path), source.as_path());
+        std::fs::write(
+            home.path().join("shared-credentials"),
+            original.shared_credential_label(),
+        )
+        .unwrap();
+        set_declared_fixture_inspection(
+            home.path(),
+            false,
+            json!([{
+                "Type": "bind", "Source": mount.host_path, "Destination": target, "RW": true
+            }]),
+        );
+        save_declared_mount_profile(&inst, false, &[]);
+        inst.yolo_mode = true;
+        let error = inst
+            .build_container_config_for_test()
+            .err()
+            .expect("a fresh plan now overlaps a native bind");
+        assert!(format!("{error:#}").contains("overlaps another sandbox mount"));
+
+        let _restore = (!at_home).then(|| {
+            let outer = parent.parent().unwrap();
+            let original = std::fs::metadata(outer).unwrap().permissions();
+            let restore = RestorePermissions(outer, original);
+            std::fs::set_permissions(outer, std::fs::Permissions::from_mode(0o100)).unwrap();
+            assert_eq!(
+                std::fs::read_dir(outer).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(std::fs::read_to_string(&explicit).unwrap(), USER_TRUST);
+            restore
+        });
+        assert_stopped_claude_start_only(home.path(), &mut inst);
+        let stage = crate::hooks::declared_sandbox_dir(&inst.id).unwrap();
+        assert!(!stage.join("home/.claude.json").exists());
+        assert_eq!(std::fs::read_to_string(&explicit).unwrap(), USER_TRUST);
+    }
+
+    #[cfg(unix)]
+    fn assert_stopped_claude_start_only(root: &Path, inst: &mut Instance) {
+        let error = inst
+            .get_container_for_instance()
+            .err()
+            .expect("the synthetic runtime refuses start");
+        let recorded = std::fs::read_to_string(root.join("calls")).unwrap();
+        assert!(
+            matches!(
+                error.downcast_ref::<containers::error::DockerError>(),
+                Some(containers::error::DockerError::StartFailed(detail))
+                    if detail == "synthetic start refusal"
+            ),
+            "{error:#}\n{recorded}"
+        );
+        assert_eq!(
+            declared_fixture_runtime_changes(&recorded),
+            ["start"],
+            "{recorded}"
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial]
     fn retained_claude_trust_mount_allows_reuse_when_a_fresh_plan_overlaps() {
@@ -2294,35 +3007,17 @@ esac
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
         let _path = inspected_trust_runtime(home.path());
         let _reload = crate::plugin::ReloadRegistryOnDrop;
-        crate::session::test_support::install_agent_plugin(
-            "aoe.claude",
-            r#"
- id = "aoe.claude"
- name = "Claude"
- version = "2.0.0"
- api_version = 28
- [[agent_integrations]]
- tool = "claude"
- command = "claude-next"
- [agent_integrations.launch.container_env]
- CLAUDE_CONFIG_DIR = "/root/.claude"
- [agent_integrations.trust]
- file = ".claude.json"
- location = "config_dir_or_home"
- config_dir_env_var = "CLAUDE_CONFIG_DIR"
- pointer = "/projects/{path}/hasTrustDialogAccepted"
- value = true
- sandbox = "always"
-"#,
-        );
-        let explicit = home.path().join("explicit-config");
-        std::fs::create_dir(&explicit).unwrap();
-        let explicit_trust = explicit.join(".claude.json");
-        let trust_bytes = r#"{"user":true}"#;
-        std::fs::write(&explicit_trust, trust_bytes).unwrap();
+        install_claude_trust_fixture(false);
         let mut inst = sandboxed_instance("claude");
         inst.project_path = project.path().to_str().unwrap().to_owned();
         inst.source_profile = "retained-claude-trust".into();
+        inst.yolo_mode = true;
+        // An explicit source can resemble a private store without belonging to one.
+        let explicit = home.path().join("external/sandbox-v2").join(&inst.id);
+        std::fs::create_dir_all(&explicit).unwrap();
+        let explicit_trust = explicit.join(".claude.json");
+        let trust_bytes = r#"{"user":true}"#;
+        std::fs::write(&explicit_trust, trust_bytes).unwrap();
         let profile = serde_json::from_value(json!({
             "sandbox": { "extra_volumes": [format!("{}:/root/.claude:ro", explicit.display())] }
         }))

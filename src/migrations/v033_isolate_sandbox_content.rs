@@ -735,14 +735,23 @@ fn owned_root(app: &Path, instance: &str, path: &Path) -> Result<Option<RootCert
 
 /// Prove ownership of the pinned directory, independently of role readiness.
 pub(crate) fn owns_content_root(app: &Path, instance: &str, root: &AnchoredDir) -> Result<bool> {
+    Ok(verified_content_root(app, instance, root)?.is_some())
+}
+
+/// The recorded roles of the actual directory, after checking its identity.
+pub(crate) fn verified_content_root(
+    app: &Path,
+    instance: &str,
+    root: &AnchoredDir,
+) -> Result<Option<ContentRoot>> {
     let path = canonical_expected_path(root.path())?;
     let Some(certificate) = owned_root(app, instance, &path)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let (device, inode) = root.identity()?;
     #[cfg(target_os = "macos")]
     let device = device as u64;
-    Ok(certificate.identity == Identity { device, inode })
+    Ok((certificate.identity == Identity { device, inode }).then_some(certificate.root))
 }
 
 pub(crate) fn has_pending_content(app: &Path, instance: &str) -> Result<bool> {
