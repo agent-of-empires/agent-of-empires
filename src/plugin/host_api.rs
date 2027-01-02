@@ -1658,6 +1658,11 @@ fn push_response(push: &Value) -> Result<PushResponse, DispatchError> {
                 MAX_PUSH_ACTION_TITLE_CHARS,
             )?,
         };
+        if response.actions.iter().any(|a| a.title == title) {
+            return Err(DispatchError::invalid_params(format!(
+                "push.reply.title {title:?} is used twice"
+            )));
+        }
         let placeholder = match reply.get("placeholder") {
             None | Some(Value::Null) => "Write a reply".to_string(),
             Some(_) => push_label(
@@ -2683,6 +2688,8 @@ pub(crate) mod tests {
             json!({"tag": "t", "actions": [{"action": "a b", "title": "A"}]}),
             json!({"tag": "t", "actions": [{"action": "a", "title": "A"}, {"action": "a", "title": "B"}]}),
             json!({"tag": "t", "actions": [{"action": "a", "title": "A"}, {"action": "b", "title": "A"}]}),
+            json!({"tag": "t", "actions": [{"action": "a", "title": "Reply"}], "reply": {}}),
+            json!({"tag": "t", "actions": [{"action": "a", "title": "Comment"}], "reply": {"title": "Comment"}}),
             json!({"tag": "t", "actions": [{"action": "a", "title": "x".repeat(33)}]}),
             json!({"tag": "t", "reply": "yes"}),
             json!({"tag": "t", "reply": {"title": "x".repeat(33)}}),

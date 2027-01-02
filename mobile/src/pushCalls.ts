@@ -112,7 +112,7 @@ export interface ActionTapped extends Tapped {
 type Ask = (
   url: string,
   init: { method: "POST"; headers: { "Content-Type": string }; body: string },
-) => Promise<{ ok: boolean }>;
+) => Promise<{ ok: boolean; status: number }>;
 
 /** Answers on the server without opening the app. False when refused, so the caller opens the page. */
 export async function resolveAction(
@@ -127,7 +127,8 @@ export async function resolveAction(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    return response.ok;
+    // Only the daemon's 204 means the worker took the answer. A 200 may be a sign-in page.
+    return response.status === 204;
   } catch {
     return false;
   }

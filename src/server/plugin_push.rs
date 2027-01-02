@@ -10,7 +10,7 @@ use tokio::sync::Semaphore;
 use super::push::{
     build_push_url, deliver_while, device_id, live_subscriptions, owner_binding,
     registration_binding, ActionPayload, PushAction, PushState, Subscription,
-    ACTION_TOKEN_TTL_SECS, MAX_ACTION_TOKEN_BYTES,
+    ACTION_TOKEN_TTL_SECS,
 };
 use super::push_send::{build_client, PushPayload, PUSH_TTL_SECS};
 use super::state::WebWatch;
@@ -23,6 +23,10 @@ const IN_USE_WINDOW: Duration = Duration::from_secs(30);
 
 /// Sends at once. Apart from the Sessions' budget, so a busy plugin never holds up their pushes.
 const SEND_CONCURRENCY: usize = 4;
+
+/// Largest serialized payload a Web Push message may carry: the 4096-byte body limit less the
+/// aes128gcm overhead (salt, record size, key, tag and padding).
+const WEB_PUSH_MAX_PAYLOAD_BYTES: usize = 4096 - 103;
 
 /// What a device gets.
 #[derive(Serialize)]
@@ -80,6 +84,15 @@ struct DeclarativeData {
 /// The link with the push's seq, so a second tap loads it again. Mirrors `tapUrl` in `web/public/sw.js`.
 fn tap_url(url: &str, seq: i64) -> String {
     format!("{url}&push={seq}")
+}
+
+/// Largest serialized message this device's transport accepts.
+fn payload_limit(sub: &Subscription) -> usize {
+    if super::push_expo::token(&sub.endpoint).is_some() {
+        super::push_expo::MAX_CONTENT_BYTES
+    } else {
+        WEB_PUSH_MAX_PAYLOAD_BYTES
+    }
 }
 
 /// The push body for one device. Apple opens a plugin link itself; every other case keeps the worker's path.
@@ -209,6 +222,7 @@ async fn messages(
     request: &PhonePush,
     seq: i64,
 ) -> Vec<(Subscription, Message)> {
+    push.note_plugin_prompt(&request.tag, seq).await;
     if request.clear {
         return clear_messages(state, push, request, seq).await;
     }
@@ -293,16 +307,21 @@ async fn notify_messages(
                 session_id: session_id.clone(),
             };
             let toast = request.toast;
-            let actions = signed_actions(state, push, request, &sub);
-            Some((
-                sub,
-                Message {
-                    payload,
-                    seq,
-                    toast,
-                    actions,
-                },
-            ))
+            let mut message = Message {
+                payload,
+                seq,
+                toast,
+                actions: signed_actions(state, push, request, &sub, seq),
+            };
+            // The whole message shares one budget: drop every button rather than lose one or
+            // overflow the transport. The tap link stays.
+            if !message.actions.is_empty()
+                && serde_json::to_vec(&body(&sub, &message))
+                    .is_ok_and(|bytes| bytes.len() > payload_limit(&sub))
+            {
+                message.actions.clear();
+            }
+            Some((sub, message))
         })
         .collect()
 }
@@ -314,6 +333,7 @@ fn signed_actions(
     push: &PushState,
     request: &PhonePush,
     sub: &Subscription,
+    seq: i64,
 ) -> Vec<PushAction> {
     if request.clear
         || (request.actions.is_empty() && request.reply.is_none())
@@ -331,6 +351,7 @@ fn signed_actions(
             plugin: request.plugin_id.clone(),
             tag: request.raw_tag.clone(),
             action: action.to_string(),
+            seq,
             input,
             device: device_id(&sub.endpoint),
             login: sub.login.clone(),
@@ -345,9 +366,6 @@ fn signed_actions(
         let Some(token) = token(&spec.action, false) else {
             return Vec::new();
         };
-        if token.len() > MAX_ACTION_TOKEN_BYTES {
-            return Vec::new();
-        }
         actions.push(PushAction {
             action: spec.action.clone(),
             title: spec.title.clone(),
@@ -358,15 +376,13 @@ fn signed_actions(
     }
     if let Some(reply) = &request.reply {
         if let Some(token) = token("reply", true) {
-            if token.len() <= MAX_ACTION_TOKEN_BYTES {
-                actions.push(PushAction {
-                    action: "reply".to_string(),
-                    title: reply.title.clone(),
-                    token,
-                    input: true,
-                    placeholder: Some(reply.placeholder.clone()),
-                });
-            }
+            actions.push(PushAction {
+                action: "reply".to_string(),
+                title: reply.title.clone(),
+                token,
+                input: true,
+                placeholder: Some(reply.placeholder.clone()),
+            });
         }
     }
     actions
@@ -678,6 +694,60 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn choices_are_dropped_when_the_whole_message_exceeds_its_transport() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_guard, state, push, _) = daemon().await;
+        install(r#"["notifications"]"#);
+        for endpoint in [
+            "https://fcm.googleapis.com/fcm/send/x",
+            "expo:ExponentPushToken[example]",
+        ] {
+            let device = sub(endpoint);
+            push.store.upsert(device.clone()).await.unwrap();
+            let limit = payload_limit(&device);
+            let send = |body: String| {
+                let request = PhonePush {
+                    body,
+                    ..actionable()
+                };
+                let (state, push, endpoint) = (&state, &push, &device);
+                async move {
+                    messages(state, push, &request, 7)
+                        .await
+                        .into_iter()
+                        .find(|(s, _)| s.endpoint == endpoint.endpoint)
+                        .unwrap()
+                        .1
+                }
+            };
+            let small = send("Two checks.".into()).await;
+            assert_eq!(small.actions.len(), 3, "{endpoint}");
+
+            // Find the smallest body that pushes the serialized message over the limit.
+            let mut kept = None;
+            let mut dropped = None;
+            for n in (0..=1500).step_by(20) {
+                let message = send("😀".repeat(n)).await;
+                if message.actions.is_empty() {
+                    dropped = Some((n, message));
+                    break;
+                }
+                kept = Some((n, message));
+            }
+            let (_n, message) = kept.expect("a small message keeps its buttons");
+            let bytes = serde_json::to_vec(&body(&device, &message)).unwrap();
+            assert!(bytes.len() <= limit, "{endpoint}: {}", bytes.len());
+            assert!(bytes.len() + 80 > limit, "{endpoint}: {}", bytes.len());
+            let (_n, message) = dropped.expect("a large message drops its buttons");
+            assert!(message.actions.is_empty(), "{endpoint}");
+            assert!(message.payload.url.contains("link="), "{endpoint}");
+            let bytes = serde_json::to_vec(&body(&device, &message)).unwrap();
+            assert!(bytes.len() <= limit, "{endpoint}: {}", bytes.len());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn what_changes_while_a_send_waits_still_holds_it_back() {
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let (_guard, state, push, _) = daemon().await;
@@ -861,6 +931,7 @@ mod tests {
                     plugin: "acme.desks".into(),
                     tag: "c-1".into(),
                     action: action.action.clone(),
+                    seq: 7,
                     input: i == 2,
                     device: crate::server::push::device_id(&subscription.endpoint),
                     login: None,
