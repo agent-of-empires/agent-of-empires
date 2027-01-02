@@ -7,6 +7,7 @@ use crate::session::{AuxiliaryTarget, PanePresence, Status};
 use crate::tui::home::live_send::LiveSendTarget;
 use crate::tui::home::pane_focus::HeldInput;
 use crate::tui::home::panes::{NativePane, PaneIntent};
+use crate::tui::home::TerminalMode;
 use crate::tui::session_feed::{CapturedRequest, SessionFeedResult, SessionRequest};
 use crossterm::event::{MouseButton, MouseEventKind};
 
@@ -295,6 +296,154 @@ fn a_click_and_an_opening_of_the_same_pane_ask_one_after_the_other() {
         assert!(answer(view, second, Some(2)).is_some(), "{name}");
         view.live_send = Some(live_send_state(&id, "splitter", "aoe_test_focus"));
         assert_eq!(held_text(view), typed, "{name}");
+    }
+}
+
+#[test]
+#[serial]
+fn runtime_confirmation_waits_for_clicked_and_opened_native_panes() {
+    use crate::daemon::SessionMutation;
+    for click in [true, false] {
+        let (mut env, _cache) = running_split(ViewMode::Terminal);
+        let view = &mut env.view;
+        let mut sent = view.session_feed.capture_request_driver_for_test();
+        let id = view.selected_session.clone().unwrap();
+        let other = "unrelated-session";
+        if click {
+            let cell = cell_in(view, true);
+            assert!(press(view, KeyModifiers::NONE, cell));
+            assert!(view.focus_pressed_pane(cell.0, cell.1));
+            assert!(view.hold_key(key(KeyCode::Char('q'))));
+            assert!(view.hold_paste("paste"));
+        } else {
+            view.prepare_live_send_target(&id, LiveSendTarget::Terminal, None)
+                .unwrap();
+        }
+        let preparation = sent().unwrap();
+        assert_eq!(preparation.id, id);
+        assert!(
+            matches!(&preparation.request, SessionRequest::EnsureAuxiliary { only_if_running, .. } if *only_if_running == click)
+        );
+        view.session_feed
+            .submit(other.into(), SessionMutation::Stop)
+            .unwrap();
+        let lost = sent().unwrap();
+        assert_eq!(lost.id, other);
+        drop(lost);
+        // Same order as App: feed, then native continuation, then held input.
+        view.apply_session_feed();
+        assert!(view.confirm_dialog.is_none());
+        assert!(view.take_native_attachment().is_none());
+        assert!(view.pending_native_attachment.is_some());
+        let revision = view.session_feed.next_revision_for_test();
+        let snapshot = daemon_snapshot(view, &id, "Idle");
+        preparation.prepared(
+            crate::daemon::RuntimeCursor {
+                epoch: "test".into(),
+                revision,
+            },
+            terminal_receipt(view, &id, 7),
+        );
+        view.session_feed.publish_for_test(snapshot);
+        view.apply_session_feed();
+        assert!(view.confirm_dialog.is_none());
+        let ready = view
+            .take_native_attachment()
+            .expect("native continuation survives");
+        assert_eq!(ready.id, id);
+        assert!(ready.lease.is_valid());
+        if click {
+            assert!(matches!(
+                ready.intent,
+                PaneIntent::Focus(LiveSendTarget::Terminal)
+            ));
+        } else {
+            assert!(matches!(
+                ready.intent,
+                PaneIntent::LiveSend(LiveSendTarget::Terminal)
+            ));
+        }
+        // Stand in only for App's live worker after the genuine ready receipt.
+        view.live_send = Some(live_send_state(&id, "splitter", "aoe_test_focus"));
+        assert_eq!(held_text(view), if click { "qpaste" } else { "" });
+        view.apply_session_feed();
+        assert_eq!(
+            view.pending_indeterminate_resolution.as_deref(),
+            Some(other)
+        );
+        assert!(!view.session_feed.can_submit(other));
+    }
+}
+
+#[test]
+#[serial]
+fn runtime_confirmation_waits_for_tab_attachment_but_not_background_preview() {
+    use crate::daemon::SessionMutation;
+    for attach in [true, false] {
+        let (mut env, _cache) = running_split(ViewMode::Terminal);
+        let view = &mut env.view;
+        let mut sent = view.session_feed.capture_request_driver_for_test();
+        let id = view.selected_session.clone().unwrap();
+        let other = "unrelated-session";
+        view.session_feed
+            .submit(other.into(), SessionMutation::Stop)
+            .unwrap();
+        let lost = sent().unwrap();
+        assert_eq!(lost.id, other);
+        drop(lost);
+        view.apply_session_feed_before_input();
+        assert!(view.confirm_dialog.is_none());
+        let intent = if attach {
+            assert!(matches!(view.handle_key(key(KeyCode::Tab), None),
+                Some(Action::AttachTerminal(owner, TerminalMode::Host)) if owner == id));
+            PaneIntent::Attach
+        } else {
+            PaneIntent::Preview
+        };
+        // Same native preparation App admits for AttachTerminal.
+        view.prepare_native_attachment(
+            &id,
+            NativePane::Auxiliary(AuxiliaryTarget::Host { index: 0 }),
+            None,
+            intent,
+        )
+        .unwrap();
+        let preparation = sent().unwrap();
+        assert_eq!(preparation.id, id);
+        view.apply_session_feed();
+        if !attach {
+            assert_eq!(
+                view.pending_indeterminate_resolution.as_deref(),
+                Some(other)
+            );
+            continue;
+        }
+        assert!(view.confirm_dialog.is_none());
+        assert!(view.take_native_attachment().is_none());
+        assert!(view.pending_native_attachment.is_some());
+        let revision = view.session_feed.next_revision_for_test();
+        let snapshot = daemon_snapshot(view, &id, "Idle");
+        preparation.prepared(
+            crate::daemon::RuntimeCursor {
+                epoch: "test".into(),
+                revision,
+            },
+            terminal_receipt(view, &id, 7),
+        );
+        view.session_feed.publish_for_test(snapshot);
+        view.apply_session_feed();
+        assert!(view.confirm_dialog.is_none());
+        let ready = view
+            .take_native_attachment()
+            .expect("Tab's ready attachment survives");
+        assert_eq!(ready.id, id);
+        assert!(ready.lease.is_valid());
+        assert!(matches!(ready.intent, PaneIntent::Attach));
+        view.apply_session_feed();
+        assert_eq!(
+            view.pending_indeterminate_resolution.as_deref(),
+            Some(other)
+        );
     }
 }
 

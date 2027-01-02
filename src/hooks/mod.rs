@@ -30,7 +30,9 @@ pub use command::HOOK_STATUS_BASE_IN_CONTAINER;
 pub(crate) use command::{hook_command, hook_command_session_id, status_command_for_event};
 pub(crate) use command::{identity_field_name, identity_publisher_arg};
 pub use config_io::SymlinkPolicy;
-pub(crate) use config_io::{install_in_store, with_config_lock_policy};
+pub(crate) use config_io::{
+    install_in_store, resolved as resolved_config_target, with_config_lock_policy,
+};
 pub use dir_guard::{
     ensure_instance_dir_path, hook_base_path, session_id_leaf, unlink_session_id_via_guard,
     unlink_status_via_guard, write_session_id_via_guard,
@@ -44,6 +46,7 @@ pub use status_file::{
 /// stops in the container (`crate::containers::launch_stop`); a change must keep both.
 pub const SESSION_SOURCE_ENV: &str = "AOE_SESSION_SOURCE";
 pub use hermes::{install_hermes_hooks_with_events, uninstall_hermes_hooks, HERMES_ALLOWLIST_FILE};
+pub(crate) use json_settings::install_json_hooks_existing_parent;
 pub use json_settings::{
     install_cursor_hooks_with_events, install_declared_hooks, install_hooks,
     install_named_group_hooks, uninstall_cursor_hooks, uninstall_hooks,

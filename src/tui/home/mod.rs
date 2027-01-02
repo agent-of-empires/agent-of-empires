@@ -575,6 +575,12 @@ pub struct HomeView {
     pub(in crate::tui) structured_preview:
         Option<crate::tui::structured_view::embedded::EmbeddedView>,
     pub(in crate::tui) structured_preview_pending: bool,
+    /// The selected row whose explicitly requested composer awaits its mount.
+    /// Unlike the background preview flag, it owns input in any display mode.
+    pub(in crate::tui) structured_mount_activate: Option<String>,
+    /// The row whose requested composer awaits buffered input replay.
+    /// During Fresh settlement it can still own the next key without a view.
+    pub(in crate::tui) structured_paste_drain: Option<String>,
     pub(in crate::tui) retained_preview:
         Option<crate::tui::structured_view::embedded::RetainedView>,
     pub(in crate::tui) retained_focus: Option<(String, u64)>,
@@ -621,6 +627,15 @@ pub struct HomeView {
     pending_namespace_intent: Option<NamespaceIntent>,
     namespace_unknown_message: Option<String>,
     runtime_outcome_messages: Vec<String>,
+    // Feed application before input records these without opening an unseen modal.
+    defer_runtime_dialogs: bool,
+    deferred_refusal_dialog: Vec<(String, live_send::LiveSendTarget, String)>,
+    runtime_command_diagnostics: Vec<String>,
+    runtime_command_prompts: Vec<String>,
+    namespace_dialog_pending: bool,
+    retained_reveal_dialog_pending: bool,
+    attach_project_progress: Option<String>,
+    attach_project_failed: bool,
     pub(super) structured_pending_approvals: HashMap<String, Vec<crate::daemon::PendingApproval>>,
     /// Pending approvals for pane runtimes, which answer through the integration
     /// dialog and need its `accepted_decision`/`retry` metadata.
