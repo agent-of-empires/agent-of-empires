@@ -3941,12 +3941,15 @@ deny = [{ kind = "literal", value = "n" }]
         let models = [("example-helper".to_string(), "model x".to_string())]
             .into_iter()
             .collect();
-        let argv = crate::session::smart_rename::OneshotAgent::Declared(agent.clone())
+        let oneshot = crate::session::smart_rename::OneshotAgent::Declared(agent.clone())
             .argv("hello; safe", Some(&models))
             .unwrap();
+        let argv = oneshot.argv;
         assert_eq!(&argv[..2], ["/bin/sh", "-c"]);
+        let words = shell_words::split(&argv[2]).unwrap();
+        assert_eq!(words[oneshot.subcommand], "-p");
         assert_eq!(
-            shell_words::split(&argv[2]).unwrap(),
+            words,
             [
                 "exec",
                 "env",

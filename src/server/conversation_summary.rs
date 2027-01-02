@@ -147,7 +147,8 @@ pub async fn try_conversation_summary(
         crate::session::smart_rename::run_oneshot(
             &session_id,
             &profile,
-            &argv,
+            &argv.argv,
+            Some(argv.subcommand),
             &project_path,
             SUMMARY_TIMEOUT,
         )
