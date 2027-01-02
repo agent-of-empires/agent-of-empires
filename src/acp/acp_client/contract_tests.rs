@@ -201,7 +201,7 @@ impl ContractEnvironment {
                 (client, false)
             }
             initialized = observe_initialize => {
-                let _ = release.send(());
+                _ = release.send(());
                 (launch.await, initialized.is_ok())
             }
         };
