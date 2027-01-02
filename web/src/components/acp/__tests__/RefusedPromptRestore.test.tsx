@@ -16,6 +16,7 @@ import { nativeInputAvailable } from "../../../lib/acpTypes";
 import { getDraft } from "../../../lib/acpDrafts";
 import { AcpRuntime, type AcpContext } from "../AcpRuntime";
 import { Composer } from "../Composer";
+import { composerAcceptingRestore } from "../composerField";
 
 const EDIT = `second${" edited".repeat(100)}`;
 let first: PromiseWithResolvers<Response>;
@@ -97,6 +98,8 @@ it.each([
   await flushAsync();
   lastSocket().message(currentControlSnapshot(current.state, { ready: true }));
   await flushAsync();
+  // The box takes text back only once its stored files have loaded.
+  await waitFor(() => expect(composerAcceptingRestore(id, "second")).toBeDefined());
   act(() => void current.sendPrompt("first"));
   act(() => void current.sendPrompt("second"));
   await waitFor(() => expect(current.state.queuedPrompts).toMatchObject([{ text: "second", pending: true }]));
