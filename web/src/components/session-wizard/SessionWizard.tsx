@@ -90,7 +90,7 @@ import { buildCreateRequest, launchEligible } from "./createRequest";
 import { commandMapsFromSettings, EMPTY_COMMAND_MAPS, type CommandMaps } from "./commandMaps";
 import { profileDefaults, type ProfileDefaults } from "./profileDefaults";
 import { useSandboxImageRowStatus } from "./useSandboxImageRowStatus";
-import { useLatestReader, useLatestRef } from "../../hooks/useLatestRef";
+import { useLatestRef } from "../../hooks/useLatestRef";
 import {
   PULL_GATED_HINT,
   PULL_LATEST_HINT,
@@ -600,20 +600,7 @@ export function SessionWizard({
   const [defaultsFailed, setDefaultsFailed] = useState<string | null>(null);
   // A retry after the first load failed, rerun without resetting the form's edits.
   const [defaultsReload, setDefaultsReload] = useState(0);
-  // A plain First message typed before the settings confirmed the runtime, or restored
-  // from the draft. It stays shown when Terminal view cannot send it, so the user can
-  // copy or discard it.
-  const [unconfirmedPromptTyped, setUnconfirmedPromptTyped] = useState(() => {
-    if (!plain || showPrompt || nameOnly) return false;
-    const prompt = draft.reduce<string>(
-      (value, [field, next]) => (field === "initialPrompt" ? String(next ?? "") : value),
-      "",
-    );
-    return prompt.trim() !== "";
-  });
   const defaultsReady = defaultsProfile !== null && defaultsProfile === (state.data.profile || servedProfile);
-  // Read inside handleChange without a new callback identity.
-  const settingsReadNow = useLatestReader(defaultsReady && commandMaps !== EMPTY_COMMAND_MAPS);
   const defaultsGeneration = useRef(0);
   const overridesFor = useRef<string | null>(null);
   const seedOverrides = (profile: string, overrides: ProjectOverrides | undefined, path?: string) => {
@@ -882,19 +869,12 @@ export function SessionWizard({
     };
   }, [probePath]);
 
-  const handleChange = useCallback(
-    (field: string, value: unknown) => {
-      editsSincePick.current.add(field);
-      editedRef.current.add(field);
-      touchedRef.current = true;
-      if (field === "initialPrompt" && !showPrompt) {
-        if (String(value).trim() === "") setUnconfirmedPromptTyped(false);
-        else if (!settingsReadNow() && !nameOnly) setUnconfirmedPromptTyped(true);
-      }
-      dispatch({ type: "SET_FIELD", field, value });
-    },
-    [showPrompt, nameOnly, settingsReadNow],
-  );
+  const handleChange = useCallback((field: string, value: unknown) => {
+    editsSincePick.current.add(field);
+    editedRef.current.add(field);
+    touchedRef.current = true;
+    dispatch({ type: "SET_FIELD", field, value });
+  }, []);
 
   const adoptSavedProject = (profile: string, overrides: ProjectOverrides | null | undefined, path: string) => {
     const key = normalizeProjectPathKey(path);
@@ -1356,9 +1336,9 @@ export function SessionWizard({
       });
       return;
     }
-    // A First message held from an unconfirmed runtime is not dropped when the settings pick
-    // Terminal: launch waits until the user clears or discards it.
-    if (!showPrompt && !nameOnly && firstTurn && unconfirmedPromptTyped && !(structured && edited.useStructuredView)) {
+    // A plain First message is never dropped: launch waits until the user clears or discards
+    // it when the selected runtime would not send it.
+    if (!showPrompt && !nameOnly && firstTurn && !(structured && edited.useStructuredView)) {
       dispatch({
         type: "SUBMIT_ERROR",
         error:
@@ -1796,10 +1776,9 @@ export function SessionWizard({
     (selectedAgent?.kind === "custom" || !!d.commandOverride);
   const agentCustomized = !!(d.extraArgs || d.commandOverride || d.customInstruction);
   const firstTurnText = d.initialPrompt.trim() !== "" || (d.includeIssueText && !!issueText?.trim());
-  // A First message typed before the settings confirmed the runtime stays shown, editable, when
-  // the loaded settings no longer send it, so the user can copy or discard it before Launch.
-  const heldMessage =
-    unconfirmedPromptTyped && !showPrompt && !nameOnly && firstTurnText && !structuredOn && !viewPending;
+  // A plain First message stays shown, editable, when the selected runtime cannot send it,
+  // so the user can copy or discard it before Launch.
+  const heldMessage = !showPrompt && !nameOnly && firstTurnText && !structuredOn && !viewPending;
   // Held in place, disabled, while the view is pending, so the form doesn't grow when it resolves.
   const messageShown = !nameOnly && (showPrompt || structuredOn || (viewPending && d.useStructuredView) || heldMessage);
   const messageHeld = messageShown && !showPrompt && !structuredOn && !heldMessage;

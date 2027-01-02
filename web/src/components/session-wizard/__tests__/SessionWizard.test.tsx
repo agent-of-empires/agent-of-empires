@@ -2512,15 +2512,6 @@ describe("SessionWizard First message", () => {
   it.each<[string, () => void, boolean, string | undefined]>([
     ["sends nothing when left empty", () => {}, true, undefined],
     ["sends what was typed in Structured view", () => type("fix the test"), true, "fix the test"],
-    [
-      "hides for an agent without Structured view and sends nothing",
-      () => {
-        type("fix the test");
-        pickAgent("aider");
-      },
-      false,
-      undefined,
-    ],
   ])("%s", async (_label, edit, shown, sent) => {
     vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("aider", { acp_capable: false })]);
     renderWizard();
@@ -2532,6 +2523,40 @@ describe("SessionWizard First message", () => {
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(payload().initial_prompt).toBe(sent);
+  });
+
+  it("hides the field for an agent without Structured view", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("aider", { acp_capable: false })]);
+    renderWizard({ path: "/tmp/proj", tool: "aider" });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("aider"));
+    expect(field()).toBeNull();
+  });
+
+  it("holds a First message when a runtime switch to Terminal view makes it unsendable after settings load", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("worker", { worker_only: true }), agent("claude")]);
+    vi.mocked(fetchSettings).mockResolvedValue({ acp: { structured_view: "auto" } } as never);
+    renderWizard({ path: "/tmp/proj", tool: "worker" });
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+
+    pickAgent("claude");
+    await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
+    expect(field()?.value).toBe("fix the test");
+    await launch();
+    await waitFor(() =>
+      expect(screen.getByTestId("session-wizard").textContent).toContain(
+        "Copy it and clear First message to launch without it",
+      ),
+    );
+    expect(createSession).not.toHaveBeenCalled();
+
+    pickAgent("worker");
+    await waitFor(() => expect(screen.queryByTestId("wizard-prompt-held")).toBeNull());
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    fireEvent.change(screen.getByLabelText("Command override"), { target: { value: "/usr/bin/worker" } });
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.getByTestId("wizard-prompt-held")).toBeTruthy());
+    expect(field()?.value).toBe("fix the test");
   });
 
   it("hides in a terminal profile and sends nothing", async () => {
