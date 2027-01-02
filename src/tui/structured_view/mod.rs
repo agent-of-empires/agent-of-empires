@@ -514,13 +514,14 @@ async fn apply_ws_message(
             seq,
             state: reduced,
             unchanged,
+            recovery_present,
         }) => {
             let was_active = state.transcript.turn_active;
             let prior_host_intent = state.transcript.host_prompt_intent;
             let prior_failure = state.transcript.config_option_switch_failed.clone();
             state
                 .transcript
-                .apply_reduced_state(seq, *reduced, &unchanged);
+                .apply_reduced_state(seq, *reduced, &unchanged, recovery_present);
             toast_new_switch_failure(state, toast_deadline, prior_failure);
             state.reconcile_selection();
             state.prune_dismissed_notices();
@@ -3827,6 +3828,7 @@ mod tests {
                 seq,
                 state: Box::new(acp.clone()),
                 unchanged: Vec::new(),
+                recovery_present: false,
             })
         };
         let mut state = test_state();
@@ -4053,6 +4055,7 @@ mod tests {
                 state
             }),
             unchanged: Vec::new(),
+            recovery_present: false,
         })
     }
 

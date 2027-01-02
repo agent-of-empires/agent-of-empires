@@ -2380,6 +2380,20 @@ it("counts a delete without an answer as done while a word the Daemon keeps apar
   expect((await api.deleteSpeechWord("οδος")).ok).toBe(true);
 });
 
+describe("explicit shared recovery", () => {
+  it("uses only the server safe refusal, never raw response bodies", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response("PRIVATE_PROVIDER_BODY", { status: 500 }));
+    expect(await api.recoverSession("original", "same", "opaque")).toEqual({ ok: false, message: undefined });
+    fetchSpy.mockResolvedValueOnce(json({ message: "The recovery selection changed." }, 409));
+    expect(await api.recoverSession("original", "fresh", "opaque")).toEqual({
+      ok: false,
+      message: "The recovery selection changed.",
+    });
+    offline();
+    expect(await api.recoverSession("original", "same", "opaque")).toEqual({ ok: false });
+  });
+});
+
 it("returns the folder an adopted skill was copied from", async () => {
   fetchSpy.mockResolvedValueOnce(json({ ok: true, directory: "review", location: "/read/skills" }));
   expect(await api.adoptSkill("claude-user", "review")).toMatchObject({ location: "/read/skills" });
