@@ -5054,23 +5054,32 @@ function startResult(status: number, text: string): StartResult {
   }
   if (status === 409 && code === "hooks_need_trust") {
     const commands = asPayload(body.commands);
-    const fingerprint = body.review_fingerprint;
-    if (commands && isCreationTrustFingerprint(fingerprint)) {
-      return {
-        kind: code,
-        review: {
-          commands: {
-            ...(isStringList(commands.on_create) ? { on_create: commands.on_create } : {}),
-            ...(isStringList(commands.on_launch) ? { on_launch: commands.on_launch } : {}),
-            ...(isStringList(commands.on_destroy) ? { on_destroy: commands.on_destroy } : {}),
-          },
-          ...(typeof body.needs_mcp_trust === "boolean" ? { needs_mcp_trust: body.needs_mcp_trust } : {}),
-          ...(isStringList(body.mcp_summaries) ? { mcp_summaries: body.mcp_summaries } : {}),
-          review_fingerprint: fingerprint,
-        },
-      };
+    const { review_fingerprint, needs_mcp_trust, mcp_summaries } = body;
+    const { on_create, on_launch, on_destroy } = commands ?? {};
+    if (
+      !commands ||
+      !isCreationTrustFingerprint(review_fingerprint) ||
+      (on_create !== undefined && !isStringList(on_create)) ||
+      (on_launch !== undefined && !isStringList(on_launch)) ||
+      (on_destroy !== undefined && !isStringList(on_destroy)) ||
+      (needs_mcp_trust !== undefined && typeof needs_mcp_trust !== "boolean") ||
+      (mcp_summaries !== undefined && !isStringList(mcp_summaries))
+    ) {
+      return { kind: "error", error: "The server returned an invalid hooks review." };
     }
-    return { kind: "error", error: "The server returned an invalid hooks review." };
+    return {
+      kind: code,
+      review: {
+        commands: {
+          ...(on_create !== undefined ? { on_create } : {}),
+          ...(on_launch !== undefined ? { on_launch } : {}),
+          ...(on_destroy !== undefined ? { on_destroy } : {}),
+        },
+        ...(needs_mcp_trust !== undefined ? { needs_mcp_trust } : {}),
+        ...(mcp_summaries !== undefined ? { mcp_summaries } : {}),
+        review_fingerprint,
+      },
+    };
   }
   if (status === 409 && code === "trust_changed") return { kind: "trust_changed" };
   if (status === 409 && code === "stale_suggestion") return { kind: "stale" };

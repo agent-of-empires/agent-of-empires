@@ -1781,6 +1781,25 @@ describe("createSession", () => {
     });
 
     it.each([
+      { commands: { on_create: ["npm ci"], on_launch: [42] } },
+      { commands: { on_create: null } },
+      { commands: { on_destroy: "cleanup" } },
+      { needs_mcp_trust: "true" },
+      { mcp_summaries: ["docs", null] },
+    ])("refuses a partial approval when the review contains %j", async (malformed) => {
+      reply(409, {
+        error: "hooks_need_trust",
+        commands: { on_create: ["npm ci"] },
+        review_fingerprint: fingerprint,
+        ...malformed,
+      });
+      expect(await api.startSuggestion("acme.sugg", "i1")).toEqual({
+        kind: "error",
+        error: "The server returned an invalid hooks review.",
+      });
+    });
+
+    it.each([
       [
         "409 already_started",
         409,
