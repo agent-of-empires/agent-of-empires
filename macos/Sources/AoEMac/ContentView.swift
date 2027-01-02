@@ -209,6 +209,11 @@ struct ContentView: View {
                         Button("Allow") { model.allowPairing() }
                         Button("Deny") { model.denyPairing() }
                     }
+                    if let notice = model.pairingNotice {
+                        Text(notice)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                     Text("Code: \(code.code)")
                         .font(.caption)
                         .foregroundStyle(.secondary)

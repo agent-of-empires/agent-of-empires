@@ -11,6 +11,12 @@ private final class LockedCounter: @unchecked Sendable {
         value += 1
         return value
     }
+
+    var calls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
 }
 
 private struct LoginItemFailure: LocalizedError {
@@ -110,6 +116,139 @@ final class AppModelTests: XCTestCase {
         }
         model.startPairing()
         await waitUntil { model.pairing == .signedIn }
+    }
+
+    private func pairingController(_ runner: FakeRunner) -> DaemonController {
+        let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/MacOS/aoe")
+        return DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: runner
+        )
+    }
+
+    private static let createdCode = #"{"id":"first","code":"123456","address":"http://127.0.0.1:8080","link":"http://example.test/pair","expires_in_secs":300}"#
+    private static let claimedState = #"{"state":"claimed","number":123456,"user_agent":"iPhone","ip":"192.168.1.9","expires_in_secs":300}"#
+
+    func testTransientStatusFailureKeepsShowingAndRecovers() async {
+        let runner = FakeRunner()
+        let statusCalls = LockedCounter()
+        runner.handler = { invocation in
+            switch invocation.arguments {
+            case ["pair", "create", "--json"]:
+                return CommandResult(stdout: Self.createdCode, stderr: "", exitCode: 0)
+            case ["pair", "status", "first", "--json"]:
+                if statusCalls.next() == 1 {
+                    return CommandResult(stdout: "", stderr: "Daemon unavailable", exitCode: 1)
+                }
+                return CommandResult(stdout: Self.claimedState, stderr: "", exitCode: 0)
+            default:
+                return CommandResult(stdout: "", stderr: "", exitCode: 1)
+            }
+        }
+        let model = AppModel(
+            controller: pairingController(runner),
+            loginItem: FailingLoginItem()
+        )
+        model.startPairing()
+        await waitUntil {
+            if case .showing = model.pairing { return true }
+            return false
+        }
+        await waitUntil { statusCalls.calls >= 1 }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        if case .showing = model.pairing {} else {
+            XCTFail("A single status failure must keep the showing phase")
+        }
+        await waitUntil {
+            if case .claimed = model.pairing { return true }
+            return false
+        }
+    }
+
+    func testFailedAllowOnAClaimedDeviceRestoresTheClaimAndResumesPolling() async {
+        let runner = FakeRunner()
+        let statusCalls = LockedCounter()
+        runner.handler = { invocation in
+            switch invocation.arguments {
+            case ["pair", "create", "--json"]:
+                return CommandResult(stdout: Self.createdCode, stderr: "", exitCode: 0)
+            case ["pair", "allow", "first", "--json"]:
+                return CommandResult(stdout: "", stderr: "Allow timed out", exitCode: 1)
+            case ["pair", "status", "first", "--json"]:
+                switch statusCalls.next() {
+                case 1, 2:
+                    return CommandResult(stdout: Self.claimedState, stderr: "", exitCode: 0)
+                default:
+                    return CommandResult(
+                        stdout: #"{"state":"signed_in"}"#,
+                        stderr: "",
+                        exitCode: 0
+                    )
+                }
+            default:
+                return CommandResult(stdout: "", stderr: "", exitCode: 1)
+            }
+        }
+        let model = AppModel(
+            controller: pairingController(runner),
+            loginItem: FailingLoginItem()
+        )
+        model.startPairing()
+        await waitUntil {
+            if case .claimed = model.pairing { return true }
+            return false
+        }
+        model.allowPairing()
+        await waitUntil { model.pairingNotice != nil }
+        XCTAssertEqual(
+            model.pairing,
+            .claimed(
+                PairCode(
+                    id: "first",
+                    code: "123456",
+                    address: "http://127.0.0.1:8080",
+                    link: "http://example.test/pair",
+                    expiresInSecs: 300
+                ),
+                number: 123456,
+                device: "iPhone",
+                ip: "192.168.1.9"
+            )
+        )
+        await waitUntil { model.pairing == .signedIn }
+    }
+
+    func testPersistentStatusFailuresOfferARecheckThatRestoresTheClaim() async {
+        let runner = FakeRunner()
+        let statusCalls = LockedCounter()
+        runner.handler = { invocation in
+            switch invocation.arguments {
+            case ["pair", "create", "--json"]:
+                return CommandResult(stdout: Self.createdCode, stderr: "", exitCode: 0)
+            case ["pair", "status", "first", "--json"]:
+                if statusCalls.next() <= 3 {
+                    return CommandResult(stdout: "", stderr: "Daemon unavailable", exitCode: 1)
+                }
+                return CommandResult(stdout: Self.claimedState, stderr: "", exitCode: 0)
+            default:
+                return CommandResult(stdout: "", stderr: "", exitCode: 1)
+            }
+        }
+        let model = AppModel(
+            controller: pairingController(runner),
+            loginItem: FailingLoginItem()
+        )
+        model.startPairing()
+        await waitUntil {
+            if case .unavailable = model.pairing { return true }
+            return false
+        }
+        model.recheckPairing()
+        await waitUntil {
+            if case .claimed = model.pairing { return true }
+            return false
+        }
     }
 
     private func waitUntil(_ predicate: @escaping @MainActor () -> Bool) async {
