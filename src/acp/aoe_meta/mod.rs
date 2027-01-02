@@ -59,7 +59,7 @@ pub struct ProxyHello {
     pub plugin_id: String,
     #[schemars(range(min = 2, max = 2))]
     pub protocol_version: u32,
-    #[schemars(range(min = 3, max = 5))]
+    #[schemars(range(min = PRIMITIVE_SCHEMA_MIN_VERSION, max = PRIMITIVE_SCHEMA_VERSION))]
     pub primitive_schema_version: u32,
     /// The primitives the proxy owns for this connection: core skips its own
     /// agent-specific parsing for each. Empty hands every one to core.
@@ -228,7 +228,7 @@ pub enum RunState {
     Ended,
 }
 
-/// How an ended background task finished.
+/// How an ended background task or workflow run finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskOutcome {
@@ -280,6 +280,10 @@ pub struct RunProgress {
 /// A workflow run, with the lease rules of [`BackgroundTask`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("allOf" = [{
+    "if": {"properties": {"state": {"const": "started"}}},
+    "then": {"properties": {"status": {"type": "null"}}}
+}]))]
 pub struct WorkflowRun {
     #[schemars(regex(pattern = r"\S"))]
     pub id: String,
@@ -289,6 +293,9 @@ pub struct WorkflowRun {
     pub ttl_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<RunProgress>,
+    /// How the run finished, on `ended` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TaskOutcome>,
 }
 
 /// A wakeup at an absolute RFC 3339 time.
@@ -481,7 +488,7 @@ pub struct OptionPreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
-    #[schemars(range(min = 3, max = 5))]
+    #[schemars(range(min = PRIMITIVE_SCHEMA_MIN_VERSION, max = PRIMITIVE_SCHEMA_VERSION))]
     pub v: u32,
     #[schemars(length(min = 1))]
     pub key: String,
@@ -539,8 +546,8 @@ pub enum EnvelopeError {
         "{0} {1:?}: started needs a ttl_ms between 1 and {MAX_LEASE_TTL_MS}, ended takes none"
     )]
     BadLifecycleTtl(&'static str, String),
-    #[error("background_task {0:?}: status and exit_code are only allowed on ended")]
-    OutcomeOnStart(String),
+    #[error("{0} {1:?}: an outcome is only allowed on ended")]
+    OutcomeOnStart(&'static str, String),
     #[error("workflow_run.progress.completed exceeds total")]
     BadProgress,
     #[error("wakeup.at {0:?} is not an RFC 3339 time")]
@@ -652,11 +659,27 @@ impl Envelope {
             if task.state == RunState::Started
                 && (task.status.is_some() || task.exit_code.is_some())
             {
-                return Err(EnvelopeError::OutcomeOnStart(task.id.clone()));
+                return Err(EnvelopeError::OutcomeOnStart(
+                    "background_task",
+                    task.id.clone(),
+                ));
             }
         }
         if let Some(run) = &self.workflow_run {
             validate_run("workflow_run", &run.id, run.state, run.ttl_ms)?;
+            if run.status.is_some() {
+                if self.v < 6 {
+                    return Err(EnvelopeError::Malformed(
+                        "workflow_run.status needs v 6".into(),
+                    ));
+                }
+                if run.state == RunState::Started {
+                    return Err(EnvelopeError::OutcomeOnStart(
+                        "workflow_run",
+                        run.id.clone(),
+                    ));
+                }
+            }
             if let Some(RunProgress {
                 completed: Some(completed),
                 total: Some(total),
@@ -793,8 +816,8 @@ pub fn schema_json() -> String {
     out
 }
 
-/// Matches `Envelope::validate`: a v3 `tool_presentation` has no `role` and no limits,
-/// a v3 frame has no `rate_limit` or `turn_error`, and only v5 has `output_redacted`.
+/// Matches `Envelope::validate`: v3 has no presentation role, presentation limits,
+/// `rate_limit` or `turn_error`. v5 adds `output_redacted`; v6 adds `workflow_run.status`.
 fn split_versions(schema: &mut serde_json::Value) {
     let defs = &mut schema["$defs"];
     let mut v3 = defs["ToolPresentation"].clone();
@@ -821,10 +844,20 @@ fn split_versions(schema: &mut serde_json::Value) {
         "tool_presentation": v3, "rate_limit": absent.clone(), "turn_error": absent
     }});
     envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
-    envelope["allOf"] = serde_json::json!([{
-        "if": {"properties": {"v": {"maximum": 4}}},
-        "then": {"properties": {"output_redacted": {"type": "null"}}}
-    }]);
+    envelope["allOf"] = serde_json::json!([
+        {
+            "if": {"properties": {"v": {"maximum": 4}}},
+            "then": {"properties": {
+                "output_redacted": {"type": "null"}
+            }}
+        },
+        {
+            "if": {"properties": {"v": {"maximum": 5}}},
+            "then": {"properties": {
+                "workflow_run": {"properties": {"status": {"type": "null"}}}
+            }}
+        }
+    ]);
 }
 
 #[cfg(test)]
@@ -844,6 +877,11 @@ mod tests {
             (
                 "valid",
                 json!({"aoe": {"proxy": {"plugin_id": "p.claude", "protocol_version": 2, "primitive_schema_version": 4, "handles": []}}}),
+                Ok(Some("p.claude")),
+            ),
+            (
+                "current schema",
+                json!({"aoe": {"proxy": {"plugin_id": "p.claude", "protocol_version": 2, "primitive_schema_version": 6, "handles": ["workflow_run"]}}}),
                 Ok(Some("p.claude")),
             ),
             (
@@ -1015,6 +1053,26 @@ mod tests {
                 Some("ttl_ms"),
             ),
             (
+                "run ended with an outcome",
+                json!({"v": 6, "key": "k", "workflow_run": {"id": "w", "state": "ended", "status": "failed"}}),
+                None,
+            ),
+            (
+                "run outcome on a v5 frame",
+                json!({"v": 5, "key": "k", "workflow_run": {"id": "w", "state": "ended", "status": "failed"}}),
+                Some("needs v 6"),
+            ),
+            (
+                "run outcome on a v4 frame",
+                json!({"v": 4, "key": "k", "workflow_run": {"id": "w", "state": "ended", "status": "failed"}}),
+                Some("needs v 6"),
+            ),
+            (
+                "run outcome on start",
+                json!({"v": 6, "key": "k", "workflow_run": {"id": "w", "state": "started", "ttl_ms": 5, "status": "failed"}}),
+                Some("only allowed on ended"),
+            ),
+            (
                 "wakeup",
                 json!({"v": 4, "key": "k", "wakeup": {"at": "2026-01-01T00:00:00+02:00", "reason": "r"}}),
                 None,
@@ -1120,9 +1178,9 @@ mod tests {
 
     #[test]
     fn published_schema_is_current() {
-        let path = concat!(
+        let path = format!(
+            "{}/../assets/aoe-meta-v{PRIMITIVE_SCHEMA_VERSION}.schema.json",
             env!("CARGO_MANIFEST_DIR"),
-            "/../assets/aoe-meta-v5.schema.json"
         );
         let on_disk = std::fs::read_to_string(path).expect("schema file present");
         assert_eq!(on_disk, schema_json(), "run `cargo xtask gen-meta-schema`");

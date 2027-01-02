@@ -6,6 +6,7 @@ import {
   applyReducedState,
   emptyAcpState,
   isVisiblyBusy,
+  MAX_FINISHED_BACKGROUND_TASKS,
   normaliseTurnState,
   type AcpEvent,
   type AcpState,
@@ -434,8 +435,9 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
     const progress = (run_id: string, completed: number, label = "step"): AcpEvent => ({
       WorkflowRunProgress: { run_id, progress: { label, completed, total: 3 } },
     });
-    const finished = (run_id: string): AcpEvent => ({ WorkflowRunFinished: { run_id } });
+    const finished = (run_id: string): AcpEvent => ({ WorkflowRunFinished: { run_id, status: "failed" } });
     const ids = (s: AcpState) => s.lifecycleRuns.map((r) => r.runId);
+    const openIds = (s: AcpState) => s.lifecycleRuns.filter((r) => !r.finished).map((r) => r.runId);
 
     it("tracks start, progress and finish, and a repeated start keeps the progress", () => {
       let s = fold(emptyAcpState(), started("a"), progress("a", 1), started("a"), started("b"));
@@ -447,9 +449,84 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
       expect(s.lifecycleRuns[0]!.progress?.completed).toBe(2);
       expect(ids(s)).toEqual(["a", "b", "c"]);
 
-      s = fold(s, finished("a"), finished("zzz"));
-      expect(ids(s)).toEqual(["b", "c"]);
+      s = fold(s, finished("a"), finished("zzz"), progress("a", 3));
+      expect(openIds(s)).toEqual(["b", "c"]);
+      expect(s.lifecycleRuns.find((r) => r.runId === "a")).toMatchObject({
+        finished: true,
+        status: "failed",
+        progress: { completed: 2 },
+      });
       expect(isVisiblyBusy(fold(s, finished("b"), finished("c")))).toBe(false);
+
+      // A reused run id replaces its finished row.
+      s = fold(s, started("a"));
+      expect(ids(s)).toEqual(["b", "c", "a"]);
+      expect(openIds(s)).toEqual(["b", "c", "a"]);
+    });
+
+    it("keeps the latest finish after 20 later-started runs, without evicting open runs", () => {
+      let s = fold(emptyAcpState(), started("a"), progress("a", 1), started("open-first"));
+      for (let i = 1; i <= MAX_FINISHED_BACKGROUND_TASKS; i++) {
+        s = fold(s, started(`b${i}`), finished(`b${i}`));
+      }
+      s = fold(s, started("open-second"), finished("a"));
+      expect(s.lifecycleRuns).toHaveLength(MAX_FINISHED_BACKGROUND_TASKS + 2);
+      expect(openIds(s)).toEqual(["open-first", "open-second"]);
+      expect(ids(s)).not.toContain("b1");
+      expect(s.lifecycleRuns[1]!.runId).toBe("b2");
+      expect(s.lifecycleRuns.at(-1)).toMatchObject({
+        runId: "a",
+        finished: true,
+        status: "failed",
+        progress: { label: "step", completed: 1, total: 3 },
+      });
+      const before = s.lifecycleRuns;
+      s = fold(s, finished("unknown"), { WorkflowRunFinished: { run_id: "b2", status: "completed" } });
+      expect(s.lifecycleRuns).toEqual(before);
+    });
+
+    it.each(["failed", "completed", "stopped", "killed", undefined] as const)(
+      "keeps first producer outcome %s after inference, including after a snapshot",
+      (status) => {
+        const end = (inferred: boolean, outcome: BackgroundTaskStatus | undefined): AcpEvent => ({
+          WorkflowRunFinished: { run_id: "a", inferred, status: outcome },
+        });
+        for (const inferred of [true, false]) {
+          const prefix = fold(emptyAcpState(), started("a"), started("b"), end(inferred, "stopped"), started("c"));
+          const snapshot: ReducedState = {
+            ...reduced(false),
+            lifecycle_runs: [
+              { run_id: "b" },
+              { run_id: "a", finished: true, status: "stopped", ...(inferred && { inferred: true }) },
+              { run_id: "c" },
+            ],
+          };
+          const full = fold(prefix, end(false, status));
+          const cold = fold(applyReducedState(emptyAcpState(), snapshot), end(false, status));
+          expect(cold.lifecycleRuns).toEqual(full.lifecycleRuns);
+          expect(ids(full)).toEqual(["b", "a", "c"]);
+          expect(full.lifecycleRuns[1]).toMatchObject({
+            finished: true,
+            status: inferred ? (status ?? null) : "stopped",
+          });
+          expect(full.lifecycleRuns[1]?.inferred).toBeFalsy();
+          expect(fold(full, end(false, "failed"), end(true, "stopped")).lifecycleRuns).toEqual(full.lifecycleRuns);
+        }
+      },
+    );
+
+    it("caps inferred finishes and preserves open runs when A finishes last", () => {
+      const end = (run_id: string): AcpEvent => ({
+        WorkflowRunFinished: { run_id, status: "stopped", inferred: true },
+      });
+      let s = fold(emptyAcpState(), started("a"), started("open-first"));
+      for (let i = 1; i <= MAX_FINISHED_BACKGROUND_TASKS; i++) s = fold(s, started(`b${i}`), end(`b${i}`));
+      s = fold(s, started("open-second"), end("a"));
+      expect(s.lifecycleRuns).toHaveLength(MAX_FINISHED_BACKGROUND_TASKS + 2);
+      expect(openIds(s)).toEqual(["open-first", "open-second"]);
+      expect(ids(s)).not.toContain("b1");
+      expect(s.lifecycleRuns.at(-1)).toMatchObject({ runId: "a", inferred: true });
+      expect(fold(s, finished("a")).lifecycleRuns.at(-1)).toMatchObject({ runId: "a", status: "failed" });
     });
   });
 
