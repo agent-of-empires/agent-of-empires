@@ -1,7 +1,5 @@
 //! Acp: native rendering of structured agent state via ACP.
 
-#![deny(clippy::allow_attributes_without_reason)]
-
 pub mod acp_client;
 pub mod adapter_lock;
 pub mod adapters;
@@ -37,6 +35,7 @@ pub mod operation_effect;
 pub mod option_catalog;
 pub mod permissions;
 pub mod protocol;
+pub mod prune;
 pub mod quickstart;
 pub mod resolved_agent;
 pub mod runner_lifecycle;

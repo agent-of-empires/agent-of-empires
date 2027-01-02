@@ -8,7 +8,7 @@ Settings resolve in layers, each overriding the one before it, field by field:
 
 Unset fields inherit from the layer above. List fields replace rather than extend. Most settings below are also editable from the TUI settings screen (`s`) and, unless noted, from the web dashboard. `[tools.*]` is file-only.
 
-Over the web API, `GET /api/settings` returns the settings as they apply to the profile the server serves (or `?profile=<name>`): the profile's overrides over the global config. `PATCH /api/settings` saves each field to the layer it belongs in, that profile for fields it can override and the global config for the rest, so a save always lands where the read looks. Add `?layer=machine` to either to read or write the global config alone.
+Over the web API, `GET /api/settings` returns the settings as they apply to the profile the server serves (or `?profile=<name>`): the profile's overrides over the global config. `PATCH /api/settings` saves each field to the layer it belongs in, that profile for fields it can override and the global config for the rest, so a save always lands where the read looks. Add `?layer=machine` to either to read or write the global config alone. `GET /api/settings/resolved`, which also says where each value comes from, takes the same two queries and refuses a `?profile=` that does not exist. Profile reads include CityHall's enforced values as a `runtime` source with `policy: "cityhall"`; machine-layer reads show stored configuration without those constraints.
 
 Global-only settings use the global config. On upgrade, values from the default profile move there and copies in other profiles are removed. The profile settings API rejects global-only fields; use `PATCH /api/settings` instead.
 
@@ -49,7 +49,7 @@ Updates use a locked read-modify-write operation, preserving concurrent changes.
 | Variable | Description |
 |----------|-------------|
 | `AGENT_OF_EMPIRES_PROFILE` | Default profile |
-| `AOE_LOG_LEVEL` | File log level for AoE's own targets: `trace`, `debug`, `info`, `warn`, `error`. Dependency crates stay at `warn`. One-shot CLI commands always log to the same file at the configured level once the app directory exists; `[logging].output = "stdout"` applies only to an `aoe serve` that stays in the foreground; see [Running under systemd or launchd](web-dashboard.md#running-under-systemd-or-launchd) |
+| `AOE_LOG_LEVEL` | File log level for AoE's own targets: `trace`, `debug`, `info`, `warn`, `error`. Dependency crates stay at `warn`. One-shot CLI commands always log to the same file at the configured level once the app directory exists, without the lines that only say they started (setting this variable to `debug` or `trace` brings back all but `aoe started`); `[logging].output = "stdout"` applies only to an `aoe serve` that stays in the foreground; see [Running under systemd or launchd](web-dashboard.md#running-under-systemd-or-launchd) |
 | `AGENT_OF_EMPIRES_DEBUG` | Legacy alias for `AOE_LOG_LEVEL=debug` |
 | `AOE_DEFER_SANDBOX_MIGRATION` | Start without moving sandboxed sessions' agent stores; retried later or by `aoe migrate`. See [Per-session agent stores](sandbox.md#per-session-agent-stores) |
 | `AOE_SERVE_PORT` | Port for a newly started `aoe serve` daemon, below `--port` and above `[serve] port`. See [Serve](#serve) |
@@ -584,6 +584,15 @@ suggest_words = true   # suggest a word you fixed in two dictated messages for M
 ```
 
 Only with your own Speech server, see [Dictation](../structured-view/interface.md#dictation). It is the switch **Suggest words I fix twice** under **Settings > Speech**. Global only. The connection to the server is not in this file.
+
+## Voice
+
+```toml
+[voice]
+enabled = false   # turn on realtime voice sessions
+```
+
+Off by default. This is the switch **Enable voice sessions** under **Settings > Voice**. Global only. Voice calls are not available yet. The provider connection and API key are stored in `voice.json` in the app directory, not in this file; the routes are described under [Voice](../api.md#voice).
 
 ## Updates
 

@@ -88,7 +88,7 @@ impl Drop for DrainOnDrop {
         runtime.spawn(async move {
             let _permit = permit;
             let rest = body.into_data_stream().for_each(|_| async {});
-            let _ = tokio::time::timeout(MAX_WAIT, shutdown.run_until_cancelled(rest)).await;
+            _ = tokio::time::timeout(MAX_WAIT, shutdown.run_until_cancelled(rest)).await;
         });
     }
 }

@@ -138,7 +138,7 @@ fn shim_env(
 async fn run(scope: &mut ManagedScope, config: SpawnConfig, label: &str) -> Vec<Event> {
     let mut client = scope.spawn(config, label).await.expect("spawn shim");
     let events = drive_one_turn(&mut client).await;
-    let _ = client.shutdown().await;
+    _ = client.shutdown().await;
     events
 }
 
@@ -349,7 +349,7 @@ async fn reset_reapplies_the_live_model_pick() {
             .expect("actual model switch settles before Fresh revokes its Current scope");
             client.reset_session("/clear").await.unwrap();
             await_config_calls(&record_path, 5).await;
-            let _ = client.shutdown().await;
+            _ = client.shutdown().await;
 
             let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
             let models: Vec<&str> = recorded

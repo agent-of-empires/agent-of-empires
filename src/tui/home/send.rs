@@ -68,15 +68,27 @@ fn deliver_to_live_pane(
         let input = if markers.is_empty() {
             inst.input_line_in(tmux, pane, &crate::tmux::TmuxCommandDeadline::new())
         } else {
-            let capture = tmux.try_capture_pane_in(pane, 0).map_err(failed)?;
+            let capture = tmux.try_capture_pane_in(pane, 0).map_err(|error| {
+                if inst.has_input_line_rule() {
+                    crate::tmux::InputLine::UNREADABLE_MESSAGE.to_string()
+                } else {
+                    failed(error)
+                }
+            })?;
             let screen = crate::tmux::utils::strip_ansi(&capture);
             if TerminalPromptBlocker::declared(&markers, &screen).is_some() {
                 return Err(AGENT_BLOCKED.to_string());
             }
             inst.input_line_of(&capture)
         };
-        if input == crate::tmux::InputLine::Draft {
-            return Err(crate::tmux::InputLine::BUSY_MESSAGE.to_string());
+        match input {
+            crate::tmux::InputLine::Draft => {
+                return Err(crate::tmux::InputLine::BUSY_MESSAGE.to_string())
+            }
+            crate::tmux::InputLine::Unreadable => {
+                return Err(crate::tmux::InputLine::UNREADABLE_MESSAGE.to_string())
+            }
+            _ => {}
         }
     }
     #[cfg(test)]
@@ -90,6 +102,37 @@ fn deliver_to_live_pane(
 }
 
 impl HomeView {
+    pub(in crate::tui) fn keep_operation_retry_draft(
+        &mut self,
+        id: String,
+        text: String,
+        reason: &str,
+    ) {
+        use crate::tui::dialogs::{InfoDialog, ScrollMode};
+
+        self.info_dialog = Some(
+            InfoDialog::sized_to_fit(
+                "Operation Retry Not Sent",
+                &format!(
+                    "{reason}\nWhen Retry is available, reopen it to edit and submit explicitly.\n\nUnsent input (read-only copy):\n\n{text}"
+                ),
+            )
+            .with_scroll_mode(ScrollMode::Top),
+        );
+        self.operation_retry_drafts.insert(id, text);
+    }
+
+    pub(in crate::tui) fn operation_retry_expected(&self, id: &str) -> Option<&str> {
+        if !self.session_feed.current_observation_applied() || !self.session_feed.can_submit(id) {
+            return None;
+        }
+        self.session_feed
+            .applied_session(id)
+            .and_then(|row| row.recovery.as_ref())
+            .filter(|recovery| recovery.actions.retry_operation)
+            .and_then(|recovery| recovery.observe_expected.as_deref())
+    }
+
     pub fn set_instance_status(&mut self, id: &str, status: crate::session::Status) {
         self.mutate_instance(id, |inst| inst.status = status);
     }
@@ -126,10 +169,16 @@ impl HomeView {
         )
     }
 
-    /// The name a reopened send dialog shows: the row's title, or the id once the row is gone.
+    /// The Session title, without exposing an internal id when the row is gone.
     pub(super) fn send_title(&self, session_id: &str) -> String {
         self.get_instance(session_id)
-            .map_or_else(|| session_id.to_owned(), |inst| inst.title.clone())
+            .map(|instance| instance.title.clone())
+            .or_else(|| {
+                self.session_feed
+                    .applied_session(session_id)
+                    .map(|row| row.title.clone())
+            })
+            .unwrap_or_else(|| "the Session".to_owned())
     }
 
     /// Shows why a send was refused before or at delivery, keeping its text for the dialog that
@@ -143,7 +192,43 @@ impl HomeView {
         message: &str,
         refusal: &str,
     ) {
-        if self.info_dialog.is_none() {
+        let refusal = if refusal.trim_end_matches('.') == NATIVE_UNAVAILABLE.trim_end_matches('.') {
+            let destination = if matches!(&target, live_send::LiveSendTarget::Agent) {
+                "agent"
+            } else {
+                "terminal"
+            };
+            format!(
+                "Your message to {title} was not sent: aoe cannot type into the {destination} right now."
+            )
+        } else {
+            refusal.to_owned()
+        };
+        let refusal = refusal.as_str();
+        if self.defer_runtime_dialogs
+            || !self.runtime_dialog_surface_available()
+            || self.runtime_dialog_input_blocked()
+            || !self.deferred_refusal_dialog.is_empty()
+            || self.confirm_dialog.is_some()
+        {
+            // Refusal diagnostics survive even if a later snapshot removes the draft's row.
+            if !self
+                .deferred_refusal_dialog
+                .iter()
+                .any(|(id, queued_target, reason)| {
+                    id == session_id && queued_target == &target && reason == refusal
+                })
+            {
+                self.deferred_refusal_dialog.push((
+                    session_id.to_owned(),
+                    target.clone(),
+                    refusal.to_owned(),
+                ));
+            }
+            if !self.defer_runtime_dialogs {
+                self.promote_deferred_refusal();
+            }
+        } else if self.info_dialog.is_none() {
             self.info_dialog = Some(InfoDialog::sized_to_fit("Send Failed", refusal));
         }
         // The draft keeps the text if this refusal is never dismissed or another replaces it. A
@@ -203,7 +288,7 @@ impl HomeView {
         target: &live_send::LiveSendTarget,
         message: &str,
     ) {
-        let open_for_it = self.pending_send_session.as_deref() == Some(session_id)
+        let open_for_it = matches!(&self.pending_message, Some(MessageIntent::Send(id)) if id == session_id)
             && &self.pending_send_target == target;
         match self.send_message_dialog.as_mut() {
             Some(dialog) if open_for_it && dialog.is_empty() => dialog.handle_paste(message),
@@ -232,7 +317,7 @@ impl HomeView {
         if !text.is_empty() {
             dialog.handle_paste(&text);
         }
-        self.pending_send_session = Some(session_id);
+        self.pending_message = Some(MessageIntent::Send(session_id));
         self.pending_send_target = target;
         self.send_message_dialog = Some(dialog);
     }
@@ -242,6 +327,105 @@ impl HomeView {
     /// dialog opened behind the refusal stays as it is; the refused text is the session's draft.
     pub(super) fn dismiss_info_dialog(&mut self) {
         self.info_dialog = None;
+        self.attach_project_progress = None;
+        self.attach_project_failed = false;
+        if !self.deferred_refusal_dialog.is_empty() {
+            return;
+        }
+        // Do not promote unseen runtime confirmations while dispatching a key:
+        // another key in the same paste-aware burst can arrive before drawing.
+        self.reopen_refused_send();
+    }
+
+    pub(super) fn promote_deferred_refusal(&mut self) -> bool {
+        // A takeover hides Home. Do not install an unseen modal, or cover another
+        // visible modal whose mouse or keyboard handler may own input.
+        if !self.runtime_dialog_surface_available()
+            || self.runtime_dialog_input_blocked()
+            || self.has_non_live_send_overlay()
+        {
+            return false;
+        }
+        if !self.deferred_refusal_dialog.is_empty() {
+            let refusal = std::mem::take(&mut self.deferred_refusal_dialog)
+                .into_iter()
+                .map(|(_, _, reason)| reason)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            self.info_dialog = Some(InfoDialog::sized_to_fit("Send Failed", &refusal));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn refused_send_belongs_to(&self, id: &str) -> bool {
+        self.refused_send
+            .as_ref()
+            .is_some_and(|(owner, ..)| owner == id)
+    }
+
+    /// Keep a refused send as a draft only when its own quarantine was dismissed.
+    /// A different row's resolution cannot consume the reopening record.
+    pub(super) fn cancel_indeterminate_resolution(&mut self, resolving: bool) {
+        let id = self.pending_indeterminate_resolution.take();
+        if resolving
+            && id
+                .as_deref()
+                .is_some_and(|id| self.refused_send_belongs_to(id))
+        {
+            self.keep_refused_send_as_draft();
+        }
+    }
+
+    pub(super) fn keep_refused_send_as_draft(&mut self) {
+        // Explicit Keep Blocked discards only this reopening record, not its
+        // retained draft or any independently queued refusal diagnostic.
+        if let Some((session_id, target, title, _, _)) = self.refused_send.take() {
+            if self.send_drafts.contains_key(&(session_id, target)) {
+                self.flash_status(format!(
+                    "Your message to {title} wasn't sent; it's kept as a draft."
+                ));
+            }
+        }
+    }
+
+    pub(super) fn reopen_refused_send(&mut self) {
+        if self.runtime_dialog_input_blocked()
+            || !self.deferred_refusal_dialog.is_empty()
+            || self.info_dialog.is_some()
+            || self.session_feed.namespace_blocked()
+            || self.namespace_dialog_pending
+            || self.retained_reveal_dialog_pending
+            || !self.runtime_command_prompts.is_empty()
+            || !self.runtime_command_diagnostics.is_empty()
+            || !self.runtime_outcome_messages.is_empty()
+            || !self.prompt_failure_queue.is_empty()
+        {
+            return;
+        }
+        if let Some(dialog) = &self.confirm_dialog {
+            // Namespace and reveal confirmations, like a Session quarantine,
+            // are not a decision to discard this unrelated reopening record.
+            if self.pending_indeterminate_resolution.is_none()
+                && !matches!(
+                    dialog.action(),
+                    "resolve_namespace_indeterminate" | "resume_reveal"
+                )
+            {
+                self.keep_refused_send_as_draft();
+            }
+            return;
+        }
+        if self.refused_send.as_ref().is_some_and(|(id, ..)| {
+            self.pending_indeterminate_queue
+                .iter()
+                .any(|(queued, _)| queued == id)
+        }) {
+            // A failed Unlock still leaves this row quarantined. Preserve the
+            // reopening record until its own successful Unlock or explicit Keep.
+            return;
+        }
         if let Some((session_id, target, title, message, _)) = self.refused_send.take() {
             if self
                 .get_instance(&session_id)
@@ -252,15 +436,26 @@ impl HomeView {
             if self.send_message_dialog.is_some() {
                 // A dialog open for this session already holds the text: the refusal put it into
                 // one open before it, and one opened since is pre-filled from the draft.
-                let for_it = self.pending_send_session.as_deref() == Some(session_id.as_str())
+                let for_it = matches!(&self.pending_message, Some(MessageIntent::Send(id)) if id == &session_id)
                     && self.pending_send_target == target;
                 if !for_it {
                     self.flash_status(format!("Kept your message as a draft for {title}."));
                 }
                 return;
             }
+            // A direct dismissal or Unlock can run after navigation, just as
+            // the draw path can. Don't open another row's composer when its
+            // exact text is already safe. A vanished row may have no draft.
+            if self.selected_session.as_deref() != Some(session_id.as_str())
+                && self.send_drafts.get(&(session_id.clone(), target.clone())) == Some(&message)
+            {
+                self.flash_status(format!(
+                    "Your message to {title} wasn't sent; it's kept as a draft."
+                ));
+                return;
+            }
             let label = live_send::format_target_label(&title, &target);
-            self.pending_send_session = Some(session_id);
+            self.pending_message = Some(MessageIntent::Send(session_id));
             self.pending_send_target = target;
             let mut dialog = crate::tui::dialogs::SendMessageDialog::new(&label);
             dialog.handle_paste(&message);

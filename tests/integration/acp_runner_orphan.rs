@@ -19,7 +19,7 @@ impl Drop for OwnedRunner {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
             // This unreaped Child still reserves the original runner PID.
-            let _ = nix::sys::signal::kill(
+            _ = nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(self.child.id() as i32),
                 nix::sys::signal::Signal::SIGTERM,
             );
@@ -30,13 +30,13 @@ impl Drop for OwnedRunner {
         }
         if let Some(native) = &self.native {
             if !native.exited().unwrap_or(false) {
-                let _ = native.signal(libc::SIGKILL);
+                _ = native.signal(libc::SIGKILL);
             }
         }
         if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
+            _ = self.child.kill();
         }
-        let _ = self.child.wait();
+        _ = self.child.wait();
     }
 }
 
@@ -49,7 +49,7 @@ fn spawn_runner_and_wait_for_record(test_name: &str, session_id: &str) -> (Owned
     row.id = session_id.into();
     row.source_profile = storage.profile().into();
     row.agent_name = Some("codex".into());
-    row.view = View::Structured;
+    row.runtime = View::Structured;
     row.status = Status::Idle;
     row.lifecycle_generation = 5;
     row.resume_intent = ResumeIntent::Use(format!("retained-{session_id}"));

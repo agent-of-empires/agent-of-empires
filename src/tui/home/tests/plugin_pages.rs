@@ -567,6 +567,125 @@ async fn what_was_typed_after_a_click_reaches_only_the_program_that_ran_then() {
     }
 }
 
+#[tokio::test]
+#[serial]
+async fn runtime_confirmation_waits_for_a_clicked_page_and_its_held_input() {
+    use crate::daemon::SessionMutation;
+    use crossterm::event::{MouseButton, MouseEventKind};
+    require_tmux!();
+    for title in ["Desks", "Terminal"] {
+        let pane = running_program();
+        let mut env = env_with_rows();
+        offer_home_terminal(&mut env.view);
+        env.view.show_terminal_row = true;
+        let page = env
+            .view
+            .plugin_ui
+            .snapshot
+            .terminal_pages
+            .iter_mut()
+            .find(|page| page.title == title)
+            .unwrap();
+        page.state = crate::plugin::ui_state::TerminalPageState::Ready;
+        page.tmux_session = Some(pane.name().to_owned());
+        let input_pane =
+            crate::tmux::utils::input_pane(pane.name()).expect("fixture running pane identity");
+        let response = serde_json::json!({
+            "tmux_session": pane.name(), "status": "created",
+            "input_pane": input_pane,
+            "link_refused": false,
+        });
+        let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let open = {
+            let gate = gate.clone();
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let (seen, gate, response) = (seen.clone(), gate.clone(), response.clone());
+                async move {
+                    seen.send(body).unwrap();
+                    gate.notified().await;
+                    axum::Json(response)
+                }
+            })
+        };
+        let router = axum::Router::new()
+            .route("/api/home-terminal", open.clone())
+            .route("/api/plugins/acme.desks/pages/desks/terminal", open);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let owner = env.view.instance_at(0).id.clone();
+        let mut driver = env.view.session_feed.capture_request_driver_for_test();
+        env.view
+            .session_feed
+            .connect_for_test(crate::daemon::DaemonClient::new(&url, None).unwrap());
+        let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &owner, "Idle");
+        env.view.session_feed.publish_for_test(snapshot);
+        env.view.apply_session_feed();
+        env.view.refresh_projection_presentation();
+        select_row(&mut env, title);
+        render_home_to_string(&mut env.view, 120, 40);
+        let view = &mut env.view;
+        assert_eq!(view.plugin_page_at_cursor().unwrap().title, title);
+        let area = view.preview_pane_area;
+        assert!(area.width > 0 && area.height > 0);
+        let (col, row) = (area.x + area.width / 2, area.y + area.height / 2);
+        assert!(
+            view.track_pane_press(
+                MouseEventKind::Down(MouseButton::Left),
+                KeyModifiers::NONE,
+                col,
+                row
+            ),
+            "{title}"
+        );
+        view.session_feed
+            .submit(owner.clone(), SessionMutation::Stop)
+            .unwrap();
+        let lost = driver().unwrap();
+        assert_eq!(lost.id, owner);
+        drop(lost);
+        view.apply_session_feed_before_input();
+        assert!(view.confirm_dialog.is_none());
+        assert!(view.focus_pressed_pane(col, row));
+        assert!(view.hold_key(key(KeyCode::Char('q'))));
+        assert!(view.hold_paste("paste"));
+        let wait = std::time::Duration::from_secs(10);
+        let request = tokio::time::timeout(wait, requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request["only_if_running"], true);
+        view.apply_session_feed();
+        assert!(view.confirm_dialog.is_none());
+        assert!(view.take_plugin_page().is_none());
+        assert!(view.pending_plugin_page.is_some());
+        gate.notify_one();
+        tokio::time::timeout(wait, async {
+            loop {
+                // App promotes feed before taking a ready page receipt.
+                view.apply_session_feed();
+                assert!(view.confirm_dialog.is_none());
+                if view.take_plugin_page().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(view.live_send.is_some());
+        assert_eq!(held_text(view), "qpaste");
+        view.apply_session_feed();
+        assert_eq!(
+            view.pending_indeterminate_resolution.as_deref(),
+            Some(owner.as_str())
+        );
+        assert!(!view.session_feed.can_submit(&owner));
+        server.abort();
+    }
+}
+
 #[test]
 #[serial]
 fn a_pages_takeover_shows_on_its_row_and_its_dead_program_ends_live_mode() {

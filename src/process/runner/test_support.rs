@@ -27,8 +27,8 @@ struct NativeChild(Child);
 
 impl Drop for NativeChild {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        _ = self.0.kill();
+        _ = self.0.wait();
     }
 }
 
@@ -100,7 +100,7 @@ impl OwnedNativeFixture {
         };
         let mut row = Instance::new("owned raw native", project.path().to_str().unwrap());
         row.source_profile = storage.profile().into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Idle;
         row.lifecycle_generation = 5;
         row.agent_name = Some("claude".into());
@@ -341,7 +341,7 @@ impl OwnedNativeFixture {
     }
 
     pub(super) fn kill_native(&mut self) {
-        let _ = self.child.0.kill();
+        self.child.0.kill().expect("kill original native child");
         self.child.0.wait().unwrap();
     }
 }
@@ -352,10 +352,10 @@ impl Drop for OwnedNativeFixture {
             observer.abort();
         }
         // Reap the exact original native child before restoring HOME/removing its profile.
-        let _ = self.child.0.kill();
-        let _ = self.child.0.wait();
+        _ = self.child.0.kill();
+        _ = self.child.0.wait();
         self.shared
             .observe_native_loss(NativeChannelLossCause::StdoutEof);
-        let _ = worker_registry::retire_selected(&self.record);
+        _ = worker_registry::retire_selected(&self.record);
     }
 }

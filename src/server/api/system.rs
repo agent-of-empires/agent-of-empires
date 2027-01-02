@@ -78,7 +78,7 @@ pub struct AgentInfo {
     pub host_only: bool,
     /// The agent always runs in Yolo mode in a terminal session, so the wizard locks the switch on.
     pub always_yolo: bool,
-    /// The same for a structured session, which can run a custom agent's own adapter instead.
+    /// The same for a structured session, judged by the adapter it launches.
     pub acp_always_yolo: bool,
     pub installed: bool,
     pub install_hint: String,
@@ -428,7 +428,12 @@ pub async fn list_agents(
                     binary: a.binary.to_string(),
                     host_only: a.host_only,
                     always_yolo: crate::agents::is_always_yolo(a.name),
-                    acp_always_yolo: crate::agents::is_always_yolo(a.name),
+                    acp_always_yolo: crate::acp::runs_always_yolo(
+                        a.name,
+                        crate::session::View::Structured,
+                        agent_acp_cmd,
+                        agent_detect_as,
+                    ),
                     installed: available.iter().any(|s| s == a.name),
                     install_hint: a.install_hint.to_string(),
                     oneshot_capable: a.oneshot_flag.is_some(),
@@ -567,6 +572,14 @@ pub async fn list_agents(
                 create_environment.as_deref().unwrap_or(&host_environment),
                 &hooks_apply,
             );
+            if let Some(repo) = create_config.as_ref() {
+                agent.acp_always_yolo = crate::acp::runs_always_yolo(
+                    &agent.name,
+                    crate::session::View::Structured,
+                    &repo.session.agent_acp_cmd,
+                    &repo.session.agent_detect_as,
+                );
+            }
         }
         // After the adapter checks, so a held agent stays unready for a structured create too.
         let held =
@@ -933,7 +946,7 @@ pub async fn update_settings(
         // So the list a Client reads next has the marks this setting gives. A tmux that hangs
         // doesn't hold up the answer.
         let look = crate::server::unused::look(&state);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), look).await;
+        _ = tokio::time::timeout(std::time::Duration::from_secs(2), look).await;
     }
     response
 }
@@ -1160,6 +1173,9 @@ async fn save_settings_patch(
                 })
                 .await;
             if let Ok((Ok((config, changed)), _)) = &ran {
+                if !config.voice.enabled {
+                    crate::server::voice::session::VoiceRegistry::instance().end_all();
+                }
                 // No-op and restart-only edits preserve temporary runtime filters.
                 if *changed {
                     if let Ok(app_dir) = crate::session::get_app_dir() {
@@ -1569,18 +1585,46 @@ pub async fn get_settings_schema(
     Json(runtime_schema())
 }
 
-/// `GET /api/settings/resolved` returns every setting's effective value plus
-/// its provenance chain (user value > highest-priority plugin default > schema
-/// default for core; stored value > manifest default for plugin settings). The
-/// dashboard uses it to show where a value comes from. Pure metadata derived
-/// from the same schema the surfaces render, so only normal authentication.
+/// `GET /api/settings/resolved[?profile=&layer=]` returns every setting's effective value plus
+/// its provenance chain (runtime constraint > profile override > user value > schema default for core, plugin
+/// defaults listed but not applied; stored value > manifest default for plugin settings).
+/// The queries pick the layer as they do for [`get_settings`]; a `profile` that doesn't exist
+/// is refused. Pure metadata derived from the same schema the surfaces render, so only normal
+/// authentication.
 pub async fn get_settings_resolved(
-) -> Json<Vec<crate::session::config::settings_schema::ResolvedSetting>> {
-    Json(
-        tokio::task::spawn_blocking(crate::session::config::settings_schema::resolve_all)
-            .await
-            .unwrap_or_default(),
-    )
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<SettingsQuery>,
+) -> axum::response::Response {
+    let _namespace = state.profile_namespace.read().await;
+    let profile = match SettingsLayer::resolve(&query, &state.served_profile()) {
+        Ok(SettingsLayer::Profile(name)) => name,
+        Ok(SettingsLayer::Machine) => String::new(),
+        Err(message) => return bad_request(message),
+    };
+    // The served profile may have no directory yet, so only a named one has to be listed.
+    let named = query.profile.is_some();
+    let result = tokio::task::spawn_blocking(move || {
+        if named {
+            super::mcp::require_listed_profile(&profile)?;
+        }
+        crate::session::config::settings_schema::resolve_all(&profile).map_err(|e| {
+            tracing::error!(target: "http.api.system", error = %e, "Failed to resolve settings");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "load_failed",
+                "Failed to resolve settings",
+            )
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(settings)) => Json(settings).into_response(),
+        Ok(Err(resp)) => resp,
+        Err(e) => {
+            tracing::error!(target: "http.api.system", error = %e, "Resolved settings read panicked");
+            internal_error()
+        }
+    }
 }
 
 /// Body of `PATCH /api/theme`. An omitted field stays unchanged.
@@ -2864,7 +2908,7 @@ fn settings_write_pause(slot: &std::sync::Mutex<Option<ProfileCommitPause>>, pro
         .unwrap()
         .take_if(|pause| pause.profile == profile);
     if let Some(pause) = pause {
-        let _ = pause.entered.send(());
+        _ = pause.entered.send(());
         pause
             .resume
             .recv_timeout(std::time::Duration::from_secs(10))
@@ -3117,7 +3161,7 @@ async fn commit_bound_profile(
                 } else { None }
             };
             if let Some(pause) = pause {
-                let _ = pause.entered.send(());
+                _ = pause.entered.send(());
                 pause.resume.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
             }
         }
@@ -3875,7 +3919,7 @@ mod tests {
         let dir = home.path().to_str().unwrap();
         let mut a = Instance::new("worker", dir);
         a.source_profile = "source".into();
-        a.view = View::Structured;
+        a.runtime = View::Structured;
         a.status = Status::Running;
         let mut b = Instance::new("receiver", dir);
         b.source_profile = "default".into();
@@ -4057,6 +4101,7 @@ mod tests {
                 Ok(Json(crate::server::api::SendMessageRequest {
                     message: "profile B still receives".into(),
                     revive: false,
+                    recovery_expected: None,
                 })),
             ),
         )
@@ -4230,7 +4275,7 @@ mod tests {
         let storage = crate::session::Storage::new_unwatched("source")?;
         let mut row = crate::session::Instance::new("rename producer", "/tmp");
         row.source_profile = "source".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         let id = row.id.clone();
         storage.update(|rows, _| {
             rows.push(row.clone());
@@ -4804,6 +4849,162 @@ mod tests {
             panic!("an unknown profile must not list agents");
         };
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn resolved_settings_follow_the_requested_layer() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        // The test Daemon serves `test`.
+        for (profile, volume) in [("test", 1.5), ("work", 0.25)] {
+            crate::session::create_profile(profile).unwrap();
+            std::fs::write(
+                crate::session::config::profile_config::get_profile_config_path(profile).unwrap(),
+                format!("sound.server_volume = {volume}\n"),
+            )
+            .unwrap();
+        }
+        crate::session::config::update_config(|c| c.sound.server_volume = 0.5).unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for (query, expected) in [
+            ("", Ok((1.5, "profile"))),
+            ("?profile=work", Ok((0.25, "profile"))),
+            ("?layer=machine", Ok((0.5, "user"))),
+            ("?profile=gone", Err(StatusCode::NOT_FOUND)),
+            ("?profile=../work", Err(StatusCode::BAD_REQUEST)),
+            ("?profile=", Err(StatusCode::BAD_REQUEST)),
+            ("?layer=machine&profile=work", Err(StatusCode::BAD_REQUEST)),
+            ("?layer=unknown", Err(StatusCode::BAD_REQUEST)),
+        ] {
+            let uri: axum::http::Uri = format!("/{query}").parse().unwrap();
+            let query = axum::extract::Query::try_from_uri(&uri).unwrap();
+            let resp = get_settings_resolved(State(state.clone()), query).await;
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            let got = (status == StatusCode::OK).then(|| {
+                let all: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+                let one = all.into_iter().find(|s| s["key"] == "sound.server_volume");
+                let one = one.expect("the volume setting");
+                (one["value"].clone(), one["source"]["kind"].clone())
+            });
+            match expected {
+                Ok((value, kind)) => assert_eq!(got, Some((value.into(), kind.into())), "{uri}"),
+                Err(refused) => assert_eq!(status, refused, "{uri}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn resolved_settings_match_cityhall_runtime_but_not_the_machine_layer() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _mode = crate::session::test_support::EnvGuard::set(&[("AOE_CITYHALL_MODE", "1")]);
+        for (profile, enabled, workers) in [("test", false, 9), ("work", true, 50)] {
+            crate::session::create_profile(profile).unwrap();
+            std::fs::write(
+                crate::session::config::profile_config::get_profile_config_path(profile).unwrap(),
+                format!("worktree.enabled = {enabled}\nacp.max_concurrent_workers = {workers}\n"),
+            )
+            .unwrap();
+        }
+        crate::session::config::update_config(|c| {
+            c.worktree.enabled = false;
+            c.acp.max_concurrent_workers = 7;
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for query in ["", "?profile=work", "?layer=machine"] {
+            let uri: axum::http::Uri = format!("/{query}").parse().unwrap();
+            let config = get_settings(
+                State(state.clone()),
+                axum::extract::Query::try_from_uri(&uri).unwrap(),
+            )
+            .await;
+            let config: serde_json::Value =
+                serde_json::from_slice(&to_bytes(config.into_body(), 1 << 20).await.unwrap())
+                    .unwrap();
+            let resp = get_settings_resolved(
+                State(state.clone()),
+                axum::extract::Query::try_from_uri(&uri).unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let all: Vec<serde_json::Value> =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await.unwrap())
+                    .unwrap();
+            let machine = query == "?layer=machine";
+            for (section, field, expected) in [
+                ("worktree", "enabled", serde_json::json!(!machine)),
+                (
+                    "acp",
+                    "max_concurrent_workers",
+                    serde_json::json!(if machine { 7 } else { 50 }),
+                ),
+            ] {
+                let key = format!("{section}.{field}");
+                let setting = all.iter().find(|s| s["key"] == key).unwrap();
+                assert_eq!(setting["value"], expected, "{uri}: {key}");
+                assert_eq!(setting["value"], config[section][field], "{uri}: {key}");
+                assert_eq!(
+                    setting["source"]["kind"] == "runtime",
+                    !machine,
+                    "{uri}: {key}"
+                );
+                if !machine {
+                    assert_eq!(setting["source"]["policy"], "cityhall");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn builtin_agent_reports_acp_always_yolo_from_effective_adapter() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_detect_as
+                .insert("copilot".into(), "pi".into());
+            config
+                .session
+                .agent_detect_as
+                .insert("claude".into(), "pi".into());
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Ok(Json(agents)) = list_agents(State(state.clone()), Default::default()).await else {
+            panic!("list_agents failed");
+        };
+        let copilot = agents.iter().find(|a| a.name == "copilot").unwrap();
+        assert_eq!(
+            (copilot.always_yolo, copilot.acp_always_yolo),
+            (false, true)
+        );
+        let claude = agents.iter().find(|a| a.name == "claude").unwrap();
+        assert_eq!((claude.always_yolo, claude.acp_always_yolo), (false, false));
+
+        // A repository config alias overrides the profile for that project's structured create.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            repo.path().join(".agent-of-empires/config.toml"),
+            "[session.agent_detect_as]\ncopilot = \"claude\"\n",
+        )
+        .unwrap();
+        let query = AgentsQuery {
+            path: Some(repo.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let Ok(Json(repo_agents)) = list_agents(State(state), axum::extract::Query(query)).await
+        else {
+            panic!("list_agents with repo failed");
+        };
+        let copilot_in_repo = repo_agents.iter().find(|a| a.name == "copilot").unwrap();
+        assert_eq!(
+            (copilot_in_repo.always_yolo, copilot_in_repo.acp_always_yolo),
+            (false, false)
+        );
     }
 
     #[tokio::test]

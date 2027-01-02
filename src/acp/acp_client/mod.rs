@@ -55,6 +55,7 @@ pub use commands::{InitialPromptCancellation, PreparedInitialPrompt};
 pub use connection::CANCEL_ESCALATION_GRACE;
 pub use control::ControlLoss;
 pub use delete::DeleteSessionOutcome;
+pub(crate) use errors::public_diagnostic;
 pub use errors::{is_authentication_failure, AcpError, IncompatibleAgentError};
 pub use list::probe_option_catalog;
 pub use list::{list_native_sessions, ListSessionsError};
@@ -140,6 +141,12 @@ impl Drop for ShutdownTask<'_> {
     }
 }
 
+struct SandboxSave {
+    conversation_id: String,
+    activity_seq: u64,
+    used: bool,
+}
+
 pub struct AcpClient {
     pub session_id: AcpSessionId,
     /// Taken by the supervisor's drain task so polling events never holds the
@@ -163,6 +170,7 @@ pub struct AcpClient {
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
+    sandbox_save: Arc<std::sync::Mutex<Option<SandboxSave>>>,
     turns: Arc<TurnTracker>,
     claims: Arc<aoe_ingress::Claims>,
     /// Prompts accepted before the session exists.
@@ -205,6 +213,40 @@ fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::A
     }
 }
 
+/// Receipt times for one quota window, in epoch milliseconds.
+#[derive(Clone, Copy, Default)]
+struct WindowTimes {
+    latest_ms: i64,
+    /// Last report that set or cleared the reset. An undated rejection can inherit it.
+    reset_report_ms: Option<i64>,
+}
+
+impl WindowTimes {
+    fn record(&mut self, received_ms: i64, undated: bool) {
+        self.latest_ms = received_ms;
+        if !undated {
+            self.reset_report_ms = Some(received_ms);
+        }
+    }
+
+    /// A delayed report can only revise a reset inherited by an undated rejection.
+    fn revise_reset(
+        &mut self,
+        kept: &mut Option<i64>,
+        received_ms: i64,
+        rejection: Option<Option<i64>>,
+    ) -> bool {
+        if rejection == Some(None) || self.reset_report_ms.is_some_and(|at| received_ms < at) {
+            return false;
+        }
+        self.reset_report_ms = Some(received_ms);
+        *kept = rejection
+            .flatten()
+            .filter(|&reset| reset > self.latest_ms / 1000);
+        kept.is_some()
+    }
+}
+
 /// Resources and turn ownership survive replacement of the control connection.
 pub struct SessionState {
     /// Roots pinned once per session. `AcpClient::spawn` and `resume` pin them
@@ -216,7 +258,7 @@ pub struct SessionState {
     pub cancel_deadline: Arc<std::sync::Mutex<Option<CancelGrace>>>,
     rate_limit_rejections: Arc<rate_limit::CapturedWindows>,
     unowned_windows: Arc<std::sync::Mutex<HashMap<String, i64>>>,
-    window_set_at: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    window_set_at: Arc<std::sync::Mutex<HashMap<String, WindowTimes>>>,
     claims: Arc<aoe_ingress::Claims>,
     original_quota: Arc<std::sync::Mutex<session_identity::OriginalQuotaCaptures>>,
     publication: Arc<tokio::sync::Mutex<()>>,
@@ -238,7 +280,7 @@ impl SessionState {
     /// An empty table is a record from before headers were pinned; the profile's applies.
     fn pin_presentations(&self, execution: Option<&agent_profiles::Execution>) {
         if let Some(execution) = execution.filter(|e| !e.tool_presentations.is_empty()) {
-            let _ = self
+            _ = self
                 .tool_presentations
                 .set(Arc::new(execution.tool_presentations.clone()));
         }
@@ -362,6 +404,11 @@ impl SessionResources {
     }
 }
 
+/// The next runner launch is treated as sandboxed here and records no store.
+#[cfg(any(test, debug_assertions))]
+pub static TEST_LAUNCH_SANDBOX: std::sync::Mutex<Option<(SessionSandbox, SandboxPathMap)>> =
+    std::sync::Mutex::new(None);
+
 #[cfg(any(test, debug_assertions))]
 pub static OWNED_REGISTRATION_GATE: std::sync::Mutex<
     Option<(
@@ -454,13 +501,13 @@ impl Launch {
         )));
         let connected_runner = runner.as_ref().map(|runner| runner.control.peer_identity());
         let projection = self.projection;
-        let _ = connection_state.projection.set(Arc::clone(&projection));
+        _ = connection_state.projection.set(Arc::clone(&projection));
         let event_tx = EventSender::tracked(event_tx, Arc::clone(&projection), connected_runner);
         #[cfg(any(test, debug_assertions))]
         {
-            let _ = connection_state.test_queue.set(event_tx.downgrade());
+            _ = connection_state.test_queue.set(event_tx.downgrade());
             if let Some(observer) = test_options.queue.take() {
-                let _ = observer.send(event_tx.downgrade());
+                _ = observer.send(event_tx.downgrade());
             }
             *connection_state.test_callback.lock().unwrap() = test_options.callback.take();
             *connection_state.test_reverse_send.lock().unwrap() = test_options.reverse_send.take();
@@ -550,9 +597,9 @@ impl Launch {
                     let ingress =
                         test_ingress.expect("bootstrap fence requires an actual runner connection");
                     let guard = ingress.fence.write().await;
-                    let _ = entered.send(());
+                    _ = entered.send(());
                     tokio::join!(run, async move {
-                        let _ = release.await;
+                        _ = release.await;
                         drop(guard);
                     });
                     return;
@@ -579,6 +626,7 @@ impl Launch {
             _prime_runtime: None,
             control_loss: None,
             reattach: None,
+            sandbox_save: Arc::default(),
             turns: self.state.turns.clone(),
             claims: self.state.claims.clone(),
             pre_assignment,
@@ -823,6 +871,7 @@ impl AcpClient {
             _prime_runtime: None,
             control_loss: None,
             reattach: None,
+            sandbox_save: Arc::default(),
             turns: Arc::default(),
             claims: Arc::default(),
             pre_assignment: Arc::new(PreAssignment::new(true)),
@@ -861,7 +910,7 @@ impl AcpClient {
         let (client, _) = Self::fake_with_consumer(session_id, move |cmd| match cmd {
             ClientCmd::CloseSession(response) => {
                 if let Some(entered) = entered.take() {
-                    let _ = entered.send(response);
+                    _ = entered.send(response);
                 }
             }
             ClientCmd::DeleteSession {
@@ -869,9 +918,9 @@ impl AcpClient {
                 respond_to,
             } => {
                 if let Some(deleted) = deleted.take() {
-                    let _ = deleted.send(acp_session_id);
+                    _ = deleted.send(acp_session_id);
                 }
-                let _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
+                _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
             }
             _ => {}
         });
@@ -988,7 +1037,7 @@ impl AcpClient {
     ) -> (Self, crate::acp::event_sender::EventSender) {
         Self::fake_with_consumer(session_id, |cmd| {
             if let ClientCmd::Cancel { respond_to, .. } = cmd {
-                let _ = respond_to.send(Err(AcpError::NotRunning));
+                _ = respond_to.send(Err(AcpError::NotRunning));
             }
         })
     }
@@ -1004,7 +1053,7 @@ impl AcpClient {
         let (client, event_tx) = Self::fake_with_consumer(session_id, move |cmd| {
             if let ClientCmd::DeleteSession { respond_to, .. } = cmd {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
+                _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
             }
         });
         (client, event_tx, saw_delete)
@@ -1039,17 +1088,17 @@ impl AcpClient {
                 ClientCmd::InitialPromptIntent(_) => "initial_prompt_intent",
                 ClientCmd::CancelInitialPrompt { .. } => "cancel_initial_prompt",
                 ClientCmd::Cancel { respond_to, .. } => {
-                    let _ = respond_to.send(Ok(CancelOutcome::Requested));
+                    _ = respond_to.send(Ok(CancelOutcome::Requested));
                     "cancel"
                 }
                 ClientCmd::CancelChild { .. } => "cancel_child",
                 ClientCmd::ForceStop { respond_to, .. } => {
-                    let _ = respond_to.send(Ok(ForceStopOutcome::Idle));
+                    _ = respond_to.send(Ok(ForceStopOutcome::Idle));
                     "force_stop"
                 }
                 ClientCmd::SetMode { mode_id, confirmed } => {
                     if let Some(confirmed) = confirmed {
-                        let _ = confirmed.send(if mode_id == "refused" {
+                        _ = confirmed.send(if mode_id == "refused" {
                             Err(ModeFailure::Refused("refused".into()))
                         } else {
                             Ok(())
@@ -1061,21 +1110,21 @@ impl AcpClient {
                 ClientCmd::ResumeBackgroundTailing(_) => "resume_background_tailing",
                 ClientCmd::ResumeTaskTailing(_) => "resume_task_tailing",
                 ClientCmd::DeleteSession { respond_to, .. } => {
-                    let _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
+                    _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
                     "delete_session"
                 }
                 ClientCmd::ResetSession { respond_to, .. } => {
-                    let _ = respond_to.send(ResetSessionOutcome::Reset {
+                    _ = respond_to.send(ResetSessionOutcome::Reset {
                         new_acp_session_id: "fresh-id".into(),
                     });
                     "reset_session"
                 }
                 ClientCmd::FlushForTest(done) => {
-                    let _ = done.send(());
+                    _ = done.send(());
                     return;
                 }
                 ClientCmd::CloseSession(respond_to) => {
-                    let _ = respond_to.send(CloseSessionOutcome::Unsupported);
+                    _ = respond_to.send(CloseSessionOutcome::Unsupported);
                     "close_session"
                 }
                 ClientCmd::Shutdown => "shutdown",
@@ -1093,10 +1142,10 @@ impl AcpClient {
     ) -> (Self, EventSender) {
         Self::fake_with_consumer(session_id, move |cmd| match cmd {
             ClientCmd::ResetSession { respond_to, .. } => {
-                let _ = respond_to.send(outcome.clone());
+                _ = respond_to.send(outcome.clone());
             }
             ClientCmd::DeleteSession { respond_to, .. } => {
-                let _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
+                _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
             }
             _ => {}
         })
@@ -1275,11 +1324,16 @@ impl AcpClient {
                 spawn_runner_detached(&config, &socket_path, session_id.0.clone(), runner_sandbox)
                     .await?;
             #[cfg(any(test, debug_assertions))]
+            let (sandbox, native_store) = match TEST_LAUNCH_SANDBOX.lock().unwrap().take() {
+                Some(test_sandbox) => (Some(test_sandbox), None),
+                None => (sandbox, native_store),
+            };
+            #[cfg(any(test, debug_assertions))]
             let gate = { OWNED_REGISTRATION_GATE.lock().unwrap().take() };
             #[cfg(any(test, debug_assertions))]
             if let Some((entered, release)) = gate {
-                let _ = entered.send(runner_identity);
-                let _ = release.await;
+                _ = entered.send(runner_identity);
+                _ = release.await;
             }
             let launch = launch(sandbox, &native_store);
             let reattach = ReattachSpec {
@@ -1327,7 +1381,7 @@ impl AcpClient {
                     }
                 }
                 if let Some(client) = pending.client.as_ref() {
-                    let _ = client.shutdown().await;
+                    _ = client.shutdown().await;
                 }
                 return Err(error);
             }
@@ -1369,7 +1423,7 @@ impl AcpClient {
                 && (client.connection_unavailable().is_none()
                     || client.connection_state.driver_finished())
             {
-                let _ = client.shutdown().await;
+                _ = client.shutdown().await;
                 return Err(error);
             }
         }
@@ -1420,7 +1474,7 @@ impl AcpClient {
         )?;
         if let Err(error) = pending.advance(deadline).await {
             if let Some(client) = pending.client.as_ref() {
-                let _ = client.shutdown().await;
+                _ = client.shutdown().await;
             }
             return Err(error);
         }
@@ -1635,19 +1689,101 @@ impl AcpClient {
             .map_or(true, |pending| !pending.is_empty())
     }
 
-    pub(crate) fn has_native_save_evidence(&self) -> bool {
-        use crate::session::capture::store;
-        let Some(projection) = self.establishment_projection() else {
-            return false;
-        };
-        let Some(receipt) = projection.receipt_snapshot().filter(|receipt| {
+    fn applied_receipt(
+        &self,
+    ) -> Option<Arc<crate::acp::establishment::NativeEstablishmentReceipt>> {
+        let projection = self.establishment_projection()?;
+        projection.receipt_snapshot().filter(|receipt| {
             receipt.owner.birth_fingerprint.is_some()
                 && Some(receipt.owner) == self.connected_runner
                 && projection.applied().is_some_and(|applied| {
                     applied.attempt_id == receipt.attempt.id
                         && applied.choice.acp_session_id.as_deref() == receipt.session_id()
                 })
-        }) else {
+        })
+    }
+
+    /// Host evidence, or the sandbox's answer for this conversation and activity.
+    pub(crate) fn has_idle_save_evidence(&self, activity_seq: u64) -> bool {
+        self.has_native_save_evidence()
+            || self
+                .sandbox_save
+                .lock()
+                .expect("sandbox save lock")
+                .as_ref()
+                .is_some_and(|save| self.sandbox_save_matches(save, activity_seq))
+    }
+
+    /// Starts a stop attempt. A sandbox's answer serves one attempt, because the transcript can
+    /// change before the next.
+    pub(crate) fn begin_idle_stop(&self, activity_seq: u64) -> bool {
+        if self.has_native_save_evidence() {
+            return true;
+        }
+        let mut answer = self.sandbox_save.lock().expect("sandbox save lock");
+        answer
+            .as_mut()
+            .filter(|save| !save.used && self.sandbox_save_matches(save, activity_seq))
+            .map(|save| save.used = true)
+            .is_some()
+    }
+
+    fn sandbox_save_matches(&self, save: &SandboxSave, activity_seq: u64) -> bool {
+        save.activity_seq == activity_seq
+            && self
+                .applied_receipt()
+                .is_some_and(|receipt| receipt.session_id() == Some(&save.conversation_id))
+    }
+
+    /// A running check holds its own handle on the answer.
+    pub fn sandbox_check_running(&self) -> bool {
+        Arc::strong_count(&self.sandbox_save) > 1
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_note_sandbox_save(&self, conversation_id: &str, activity_seq: u64) {
+        *self.sandbox_save.lock().unwrap() = Some(SandboxSave {
+            conversation_id: conversation_id.into(),
+            activity_seq,
+            used: false,
+        });
+    }
+
+    pub(crate) fn check_sandbox_save(&self, activity_seq: u64, reply_id: Option<&str>) {
+        if self.sandbox_check_running() {
+            return;
+        }
+        let Some(reply_id) = reply_id.map(str::to_owned) else {
+            return;
+        };
+        let Some(spec) = self.reattach.as_ref() else {
+            return;
+        };
+        let Some((sandbox, _)) = spec.sandbox.clone() else {
+            return;
+        };
+        let Some(id) = self
+            .applied_receipt()
+            .and_then(|receipt| receipt.session_id().map(str::to_owned))
+        else {
+            return;
+        };
+        let agent_key = spec.agent_key.clone();
+        let saved = Arc::clone(&self.sandbox_save);
+        tokio::task::spawn_blocking(move || {
+            if sandbox.has_saved(&agent_key, &id, &reply_id) {
+                *saved.lock().expect("sandbox save lock") = Some(SandboxSave {
+                    conversation_id: id,
+                    activity_seq,
+                    used: false,
+                });
+            }
+        });
+    }
+
+    pub(crate) fn has_native_save_evidence(&self) -> bool {
+        use crate::session::capture::store;
+        let Some(receipt) = self.applied_receipt() else {
             return false;
         };
         let saved = || -> Option<bool> {
@@ -2436,7 +2572,7 @@ impl AcpClient {
                 }) => Some((decision, option_id)),
                 _ => None,
             };
-            let _ = answer_tx.send(answer);
+            _ = answer_tx.send(answer);
         });
         answer_rx
     }
@@ -2589,7 +2725,7 @@ impl AcpClient {
             .as_ref()
             .and_then(|guard| guard.0.as_ref());
         if native.is_some() {
-            let _ = self.close_session().await;
+            _ = self.close_session().await;
         }
         self.connection_state.mark_stopping();
         self.connection_shutdown.cancel();
@@ -2624,7 +2760,7 @@ impl AcpClient {
             }
         } else {
             if let Some(cmd_tx) = &self.cmd_tx {
-                let _ = tokio::time::timeout(
+                _ = tokio::time::timeout(
                     CONNECTION_SHUTDOWN_GRACE,
                     cmd_tx.send(QueuedClientCmd {
                         command: ClientCmd::Shutdown,

@@ -338,7 +338,7 @@ async fn shim_write_line<T: serde::Serialize + ?Sized>(
 /// Preserve a correlated outcome when its relay marker can no longer arrive.
 fn release_settled(settled: &std::sync::Mutex<Option<LocalOutcome>>) {
     if let Some(settled) = settled.lock().expect("settled mutex poisoned").take() {
-        let _ = settled.tx.send(settled.result);
+        _ = settled.tx.send(settled.result);
     }
 }
 
@@ -366,7 +366,7 @@ fn observe_test_relay<T: serde::Serialize + ?Sized>(
     let observer = state.test_relay_observer.lock().unwrap();
     if let Some(observer) = observer.as_ref() {
         let payload = serde_json::to_value(value).expect("actual relay payload serializes");
-        let _ = observer.send(TestRelayObservation { stage, payload });
+        _ = observer.send(TestRelayObservation { stage, payload });
     }
 }
 
@@ -713,7 +713,7 @@ impl DaemonControlClient {
             })
         {
             let in_flight = self.prompt_in_flight.load(AtomicOrdering::Acquire);
-            let _ = self.loss.set((None, in_flight));
+            _ = self.loss.set((None, in_flight));
         }
     }
 
@@ -763,7 +763,7 @@ impl DaemonControlClient {
                 .unwrap()
                 .as_ref()
             {
-                let _ = observer.send(body);
+                _ = observer.send(body);
             }
         }
         result
@@ -1071,7 +1071,7 @@ impl DaemonControlClient {
                 && marker.correlation == outcome.correlation
         }) {
             let outcome = settled.take().expect("matching original completion");
-            let _ = outcome.tx.send(outcome.result);
+            _ = outcome.tx.send(outcome.result);
         }
     }
 
@@ -1081,7 +1081,7 @@ impl DaemonControlClient {
             if let PromptCompletion::Pending { tx, .. } =
                 std::mem::replace(&mut *completion, PromptCompletion::LocalIdle)
             {
-                let _ = tx.send(ControlPromptResult::NativeLost);
+                _ = tx.send(ControlPromptResult::NativeLost);
             }
         }
     }
@@ -1418,7 +1418,9 @@ pub(super) async fn connect_runner_control(
     )));
     let connection_state = Arc::new(ConnectionState::default());
     #[cfg(any(test, debug_assertions))]
-    let _ = connection_state.test_shim.set(shim_write.clone());
+    {
+        _ = connection_state.test_shim.set(shim_write.clone());
+    }
     let reader_ingress = ingress.clone();
     let reader_connection_state = connection_state.clone();
     let native_cache = Arc::new(AtomicBool::new(false));
@@ -1457,17 +1459,18 @@ pub(super) async fn connect_runner_control(
         prompt_in_flight,
         proxied,
     });
-    let _ = client.connection_state.control.set(Arc::downgrade(&client));
+    _ = client.connection_state.control.set(Arc::downgrade(&client));
     #[cfg(any(test, debug_assertions))]
-    let _ = client
-        .connection_state
-        .test_terminal
-        .set(Arc::clone(&terminal_claim));
-    #[cfg(any(test, debug_assertions))]
-    let _ = client
-        .connection_state
-        .test_in_flight
-        .set(Arc::clone(&client.prompt_in_flight));
+    {
+        _ = client
+            .connection_state
+            .test_terminal
+            .set(Arc::clone(&terminal_claim));
+        _ = client
+            .connection_state
+            .test_in_flight
+            .set(Arc::clone(&client.prompt_in_flight));
+    }
     let reader_control = Arc::downgrade(&client);
     tokio::spawn(async move {
         let record_loss = |io_error| {
@@ -1482,7 +1485,7 @@ pub(super) async fn connect_runner_control(
                 turn_in_flight,
                 "runner closed the control channel"
             );
-            let _ = reader_loss.set((io_error, turn_in_flight));
+            _ = reader_loss.set((io_error, turn_in_flight));
         };
         async {
             let mut native_loss_relayed = false;
@@ -1688,7 +1691,7 @@ pub(super) async fn connect_runner_control(
                             #[cfg(any(test, debug_assertions))]
                             if reader_native_ready.load(AtomicOrdering::Acquire) {
                                 if let Some(observer) = reader_connection_state.test_native_session_seen.lock().unwrap().take() {
-                                    let _ = observer.send(());
+                                    _ = observer.send(());
                                 }
                             }
                         }
@@ -1792,7 +1795,7 @@ pub(super) async fn connect_runner_control(
                         {
                             let gate = reader_connection_state.test_prompt_completed.lock().unwrap().take();
                             if let Some((entered, release)) = gate {
-                                let _ = entered.send(());
+                                _ = entered.send(());
                                 tokio::select! {
                                     biased;
                                     _ = reader_connection_state.wait_callback_end() => return,
@@ -2117,7 +2120,7 @@ pub(super) async fn connect_runner_control(
             }
         }
         let mut shim_write = reader_shim_write.lock().await;
-        let _ = shim_write.shutdown().await;
+        _ = shim_write.shutdown().await;
     });
 
     // Crate output: a line with `method` is a forward request, anything else
@@ -2174,7 +2177,7 @@ pub(super) async fn connect_runner_control(
                 .unwrap()
                 .as_ref()
             {
-                let _ = observer.send(value.clone());
+                _ = observer.send(value.clone());
             }
             let mut forward = None;
             #[cfg(any(test, debug_assertions))]
@@ -2309,7 +2312,7 @@ pub(super) async fn connect_runner_control(
                     .unwrap()
                     .take();
                 if let Some((entered, release)) = gate {
-                    let _ = entered.send(());
+                    _ = entered.send(());
                     tokio::select! {
                         biased;
                         _ = pump_connection_state.wait_callback_end() => return,
@@ -2776,7 +2779,9 @@ mod tests {
             prompt_head: None,
             native_autonomous: None,
         };
-        let _ = control_protocol::write_frame(&mut peer, &hello).await;
+        control_protocol::write_frame(&mut peer, &hello)
+            .await
+            .unwrap();
         peer
     }
 

@@ -702,7 +702,7 @@ fn structured_session(id: &str) -> Instance {
     let mut inst = Instance::new(id, &format!("/tmp/aoe-{id}"));
     inst.id = id.to_string();
     inst.source_profile = "default".into();
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     inst.status = crate::session::Status::Idle;
     inst
 }
@@ -1487,7 +1487,7 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
                 Then::Draft => vec!["send-keys", "-t", &target, "-l", "half typed"],
                 Then::CaptureRespawn => vec!["respawn-pane", "-k", "-t", &target, "exec cat"],
                 Then::Unpin | Then::Capture => {
-                    let _ = mutated.send(true);
+                    _ = mutated.send(true);
                     return;
                 }
             };
@@ -1502,7 +1502,7 @@ async fn an_mcp_send_types_into_the_pane_it_checked() {
             {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            let _ = mutated.send(done && (then != Then::Draft || shows(&target, "❯ half typed")));
+            _ = mutated.send(done && (then != Then::Draft || shows(&target, "❯ half typed")));
         });
 
         let arguments = json!({"session_id": live_id, "message": "typed-by-mcp"});

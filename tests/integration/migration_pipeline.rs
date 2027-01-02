@@ -221,7 +221,7 @@ fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
         2
     );
     assert_eq!(row("work", 0)["sandbox_info"]["enabled"], true);
-    assert_eq!(row("work", 1)["view"], "structured");
+    assert_eq!(row("work", 1)["runtime"], "structured");
 
     // v070 lifts the favorite to a pin because `favorites_first` was on; v066 and
     // v069 drop the retired fields and move `sort_index` into the shared order.

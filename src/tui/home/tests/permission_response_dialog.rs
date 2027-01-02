@@ -193,7 +193,7 @@ fn structured_session_reuses_the_permission_dialog() {
     let mut env = create_test_env_empty();
     let id = add_session_with_tool(&mut env.view, "session-one", "claude");
     env.view
-        .mutate_instance(&id, |inst| inst.view = crate::session::View::Structured);
+        .mutate_instance(&id, |inst| inst.runtime = crate::session::View::Structured);
     let nonce = test_nonce();
     env.view
         .structured_pending_approvals
@@ -219,7 +219,7 @@ fn a_wake_retry_offers_only_the_accepted_choice() {
     let mut env = create_test_env_empty();
     let id = add_session_with_tool(&mut env.view, "session-one", "claude");
     env.view
-        .mutate_instance(&id, |inst| inst.view = crate::session::View::Structured);
+        .mutate_instance(&id, |inst| inst.runtime = crate::session::View::Structured);
     let nonce = test_nonce();
     let mut approval = pending(&nonce);
     approval[0].accepted_decision = Some("Deny".to_string());
@@ -244,7 +244,7 @@ fn choice_list_approval_is_routed_to_the_structured_view() {
     let mut env = create_test_env_empty();
     let id = add_session_with_tool(&mut env.view, "session-one", "claude");
     env.view
-        .mutate_instance(&id, |inst| inst.view = crate::session::View::Structured);
+        .mutate_instance(&id, |inst| inst.runtime = crate::session::View::Structured);
     let nonce = test_nonce();
     env.view
         .structured_pending_approvals
@@ -388,7 +388,7 @@ fn an_archived_session_refusal_for_a_structured_approval_is_shown() {
     let mut env = create_test_env_empty();
     let id = add_session_with_tool(&mut env.view, "session-one", "claude");
     env.view.mutate_instance(&id, |inst| {
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.archived_at = Some(crate::time::Timestamp::now());
     });
     let nonce = test_nonce();

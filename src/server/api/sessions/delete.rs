@@ -44,7 +44,13 @@ pub(crate) async fn purge_session_artifacts(
     Ok(outcome)
 }
 
-#[cfg_attr(test, allow(clippy::too_many_arguments))]
+#[cfg_attr(
+    test,
+    expect(
+        clippy::too_many_arguments,
+        reason = "the test-only observer pauses specific purge checkpoints"
+    )
+)]
 async fn purge_session_artifacts_inner(
     state: &Arc<AppState>,
     id: &str,
@@ -1785,7 +1791,7 @@ mod tests {
         crate::tmux::tool_retirement::initialize(&app_dir)?;
         let project = tempfile::tempdir()?;
         let mut row = Instance::new("purge admission", project.path().to_str().unwrap());
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.source_profile = "default".into();
         let id = row.id.clone();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);

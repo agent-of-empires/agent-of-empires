@@ -135,8 +135,8 @@ where
         };
         let line = visitor.format(event);
         let mut w = lock(&writer);
-        let _ = w.write_all(line.as_bytes());
-        let _ = w.flush();
+        _ = w.write_all(line.as_bytes());
+        _ = w.flush();
     }
 }
 

@@ -3,6 +3,28 @@
 use super::*;
 use crate::session::Status;
 
+struct RuntimeSessionLabel {
+    title: String,
+    qualified: String,
+    use_project: bool,
+    needs_id: bool,
+}
+
+impl RuntimeSessionLabel {
+    fn new(title: &str, path: &str, missing: bool) -> Self {
+        Self {
+            title: title.to_owned(),
+            qualified: if path.is_empty() {
+                title.to_owned()
+            } else {
+                format!("{title} ({path})")
+            },
+            use_project: false,
+            needs_id: missing,
+        }
+    }
+}
+
 impl HomeView {
     /// Local health samples observe every canonical row; daemon recovery owns mutations.
     pub(in crate::tui) fn pollable_instances(&self) -> Vec<Instance> {
@@ -262,6 +284,11 @@ impl HomeView {
             && self.pending_namespace_intent.is_none()
             && self.pending_creation.is_none()
             && self.runtime_outcome_messages.is_empty()
+            && self.runtime_command_diagnostics.is_empty()
+            && self.runtime_command_prompts.is_empty()
+            && !self.namespace_dialog_pending
+            && !self.retained_reveal_dialog_pending
+            && self.deferred_refusal_dialog.is_empty()
             && self
                 .info_dialog
                 .as_ref()
@@ -298,6 +325,7 @@ impl HomeView {
         self.runtime_failure_reason = reason.map(str::to_owned);
         self.sidebar_source = source;
         if source != SidebarSource::Daemon {
+            self.requeue_hidden_runtime_confirmation();
             self.pending_created_attach = None;
             self.drop_native_attachment(send::Dropped::Refused(send::NATIVE_UNAVAILABLE));
             self.teardown_live_send();
@@ -420,7 +448,7 @@ impl HomeView {
                 || instance.group_path != row.group_path
                 || instance.source_profile != row.profile
                 || instance.tool != row.tool
-                || instance.view != row.view
+                || instance.runtime != row.view
                 || instance.base_branch_override != row.base_branch_override
                 || actual_worktree != expected_worktree
         })
@@ -432,9 +460,11 @@ impl HomeView {
         &mut self,
         errors: Vec<crate::tui::session_feed::SessionCommandError>,
     ) -> bool {
-        if errors.is_empty() {
-            return false;
-        }
+        let had_errors = !errors.is_empty();
+        let labels = errors
+            .iter()
+            .any(|error| !error.outcome_unknown)
+            .then(|| self.runtime_session_labels(errors.iter().map(|error| error.id.as_str())));
         for error in &errors {
             if self
                 .start_after_trash
@@ -459,7 +489,34 @@ impl HomeView {
             if error.marks_unread && self.manual_unread_hold.as_deref() == Some(&error.id) {
                 self.manual_unread_hold = None;
             }
+            tracing::warn!(target: "tui.home", session_id = %error.id, operation = error.operation,
+                cause = %error.message, outcome_unknown = error.outcome_unknown, "runtime command failed");
+            if error.operation == "Attach Project"
+                && self.attach_project_progress.as_deref() == Some(&error.id)
+            {
+                self.attach_project_failed = true;
+            }
             if !error.outcome_unknown {
+                let label = &labels.as_ref().expect("known error labels")[&error.id];
+                let title = if label.use_project {
+                    &label.qualified
+                } else {
+                    &label.title
+                };
+                let mut summary = format!("{} did not complete for {title}", error.operation);
+                if let Some(reason) = error.reason.as_deref() {
+                    summary.push_str(": ");
+                    summary.push_str(reason);
+                    if !matches!(reason.chars().last(), Some('.' | '!' | '?')) {
+                        summary.push('.');
+                    }
+                } else {
+                    summary.push_str(". Check the Session before you retry.");
+                }
+                if label.needs_id {
+                    summary.push_str(&format!("\nSession ID: {}", error.id));
+                }
+                self.runtime_command_diagnostics.push(summary);
                 continue;
             }
             let known = self
@@ -472,42 +529,284 @@ impl HomeView {
                     .any(|(id, _)| *id == error.id);
             if !known {
                 self.pending_indeterminate_queue
-                    .push((error.id.clone(), error.message.clone()));
+                    .push((error.id.clone(), error.operation.to_owned()));
+                self.runtime_command_prompts.push(error.id.clone());
             }
         }
 
-        // The full batch, so a diagnostic shown next to the indeterminate
-        // dialog is not the only trace of the other failures in this drain.
-        let diagnostics = errors
-            .iter()
-            .map(|error| format!("{}: {}", error.id, error.message))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        if let Some((id, message)) = self.pending_indeterminate_queue.first().cloned() {
-            self.open_indeterminate_dialog(&id, &message);
-            if errors.len() > 1 {
-                self.info_dialog = Some(crate::tui::dialogs::InfoDialog::sized_to_fit(
-                    "Runtime change",
-                    &diagnostics,
-                ));
-            }
-        } else {
-            self.info_dialog = Some(crate::tui::dialogs::InfoDialog::sized_to_fit(
-                "Runtime change",
-                &diagnostics,
-            ));
-        }
-        true
+        // Quarantines and other bookkeeping are immediate; modal presentation is not.
+        had_errors | (!self.defer_runtime_dialogs && self.promote_runtime_command_dialogs())
     }
 
-    fn open_indeterminate_dialog(&mut self, id: &str, message: &str) {
+    /// The selected row whose composer still owns pending input: either its
+    /// requested mount has not landed or Fresh is holding its replay.
+    /// App's input routing and runtime-dialog promotion use the same lookup.
+    pub(in crate::tui) fn pending_structured_input_owner(&self) -> Option<&str> {
+        let mount = self.structured_mount_activate.as_deref();
+        let fresh = self
+            .structured_paste_drain
+            .as_deref()
+            .filter(|owner| self.fresh_restart_in_flight.contains_key(*owner));
+        if mount.is_none() && fresh.is_none() {
+            return None;
+        }
+        let selected = self.selected_structured_session()?;
+        mount
+            .filter(|owner| *owner == selected.as_str())
+            .or_else(|| fresh.filter(|owner| *owner == selected.as_str()))
+    }
+
+    /// App settles native send preparations after applying the feed. A runtime
+    /// modal must not supersede that continuation, or cover a Structured view
+    /// that owns (or is about to own) the keyboard after a mount lands.
+    pub(super) fn runtime_dialog_input_blocked(&self) -> bool {
+        self.pending_native_attachment
+            .as_ref()
+            .is_some_and(|pending| {
+                matches!(
+                    &pending.intent,
+                    panes::PaneIntent::Send { .. }
+                        | panes::PaneIntent::LiveSend(_)
+                        | panes::PaneIntent::Focus(_)
+                        | panes::PaneIntent::Attach
+                )
+            })
+            || self.pending_plugin_page.is_some()
+            || self.pending_structured_input_owner().is_some()
+            || self
+                .structured_preview
+                .as_ref()
+                .is_some_and(|view| view.is_active())
+    }
+
+    /// Resume a deflected, known refusal only after the draw pass has offered
+    /// every pending prompt. An unrelated resolution must not consume its draft,
+    /// and a refusal that still owns a quarantine must await that row's decision.
+    fn resume_unblocked_refused_send(&mut self) -> bool {
+        if self.has_dialog()
+            || self.runtime_dialog_input_blocked()
+            || self.pending_indeterminate_resolution.is_some()
+            || self.session_feed.namespace_blocked()
+            || self.namespace_dialog_pending
+            || self.retained_reveal_dialog_pending
+            || !self.deferred_refusal_dialog.is_empty()
+            || !self.runtime_command_diagnostics.is_empty()
+            || !self.runtime_command_prompts.is_empty()
+            || !self.runtime_outcome_messages.is_empty()
+            || !self.prompt_failure_queue.is_empty()
+        {
+            return false;
+        }
+        let Some((id, ..)) = self.refused_send.as_ref() else {
+            return false;
+        };
+        if self
+            .pending_indeterminate_queue
+            .iter()
+            .any(|(queued, _)| queued == id)
+        {
+            return false;
+        }
+        self.reopen_refused_send();
+        self.refused_send.is_none()
+    }
+
+    /// Home's confirmation layer is not drawn under these takeover views.
+    pub(super) fn runtime_dialog_surface_available(&self) -> bool {
+        self.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon
+            && self.serve_view.is_none()
+            && self.settings_view.is_none()
+            && self.diff_view.is_none()
+    }
+
+    /// A warning which disappears with Home must be offered visibly again,
+    /// not left as an input target for the first key after reconnect.
+    pub(super) fn requeue_hidden_runtime_confirmation(&mut self) {
+        match self.confirm_dialog.as_ref().map(|dialog| dialog.action()) {
+            Some("resolve_indeterminate") => {
+                self.confirm_dialog = None;
+                if let Some(id) = self.pending_indeterminate_resolution.take() {
+                    if self
+                        .pending_indeterminate_queue
+                        .iter()
+                        .any(|(queued, _)| queued == &id)
+                    {
+                        self.runtime_command_prompts.retain(|queued| queued != &id);
+                        self.runtime_command_prompts.insert(0, id);
+                    }
+                }
+            }
+            Some("resolve_namespace_indeterminate") => {
+                self.confirm_dialog = None;
+                self.namespace_dialog_pending = self.session_feed.namespace_indeterminate();
+            }
+            Some("resume_reveal") => {
+                self.confirm_dialog = None;
+                self.retained_reveal_dialog_pending = self.retained_reveal.is_some();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn promote_runtime_command_dialogs(&mut self) -> bool {
+        if !self.runtime_dialog_surface_available() || self.runtime_dialog_input_blocked() {
+            return false;
+        }
+        let mut changed = false;
+        if std::mem::take(&mut self.attach_project_failed) {
+            self.attach_project_progress = None;
+            if self
+                .info_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.title() == "Attaching Project")
+            {
+                self.info_dialog = None;
+                changed = true;
+            }
+        }
+        changed |= self.promote_deferred_refusal();
+        if !self.deferred_refusal_dialog.is_empty() {
+            return changed;
+        }
+        if let Some(dialog) = &self.info_dialog {
+            if dialog.title() == "Send Failed" && !self.runtime_command_diagnostics.is_empty() {
+                let diagnostics = std::mem::take(&mut self.runtime_command_diagnostics).join("\n");
+                let message = format!(
+                    "{}\n\nAnother runtime change failed:\n{diagnostics}",
+                    dialog.message()
+                );
+                self.info_dialog = Some(
+                    InfoDialog::sized_to_fit("Send Failed", &message)
+                        .with_scroll_mode(crate::tui::dialogs::ScrollMode::Top),
+                );
+                changed = true;
+            }
+            // Never replace a refusal, or open a confirmation under another overlay.
+            return changed;
+        }
+        if self.has_non_live_send_overlay() {
+            return changed;
+        }
+        let diagnostics = std::mem::take(&mut self.runtime_command_diagnostics);
+        if !diagnostics.is_empty() {
+            self.info_dialog = Some(InfoDialog::sized_to_fit(
+                "Runtime change",
+                &diagnostics.join("\n"),
+            ));
+            return true;
+        }
+        if std::mem::take(&mut self.namespace_dialog_pending)
+            && self.session_feed.namespace_indeterminate()
+        {
+            self.open_namespace_indeterminate_dialog();
+            return true;
+        }
+        while !self.runtime_command_prompts.is_empty() {
+            let id = self.runtime_command_prompts.remove(0);
+            if let Some((id, operation)) = self
+                .pending_indeterminate_queue
+                .iter()
+                .find(|(queued, _)| *queued == id)
+                .cloned()
+            {
+                self.open_indeterminate_dialog(&id, &operation);
+                return true;
+            }
+        }
+        if self.retained_reveal_dialog_pending {
+            self.offer_retained_reveal();
+            changed |= self.confirm_dialog.is_some();
+        }
+        changed
+    }
+
+    /// One index for all canonical, locally displayed and queued/error rows.
+    /// Counts include healthy siblings, not just commands which failed.
+    fn runtime_session_labels<'a>(
+        &'a self,
+        extra: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, RuntimeSessionLabel> {
+        let mut labels = HashMap::new();
+        if let Some(snapshot) = self.session_feed.applied_snapshot() {
+            labels.extend(snapshot.contents.sessions.iter().map(|row| {
+                (
+                    row.id.clone(),
+                    RuntimeSessionLabel::new(&row.title, &row.project_path, false),
+                )
+            }));
+        }
+        labels.extend(self.instances().map(|row| {
+            (
+                row.id.clone(),
+                RuntimeSessionLabel::new(&row.title, &row.project_path, false),
+            )
+        }));
+        for id in self
+            .pending_indeterminate_queue
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .chain(extra)
+        {
+            labels
+                .entry(id.to_owned())
+                .or_insert_with(|| RuntimeSessionLabel::new("the Session", "", true));
+        }
+        let mut titles = HashMap::new();
+        let mut qualified = HashMap::new();
+        for label in labels.values() {
+            *titles.entry(label.title.clone()).or_insert(0usize) += 1;
+            *qualified.entry(label.qualified.clone()).or_insert(0usize) += 1;
+        }
+        for label in labels.values_mut() {
+            label.use_project = titles[&label.title] > 1;
+            label.needs_id |= qualified[&label.qualified] > 1;
+        }
+        labels
+    }
+
+    /// Identify ambiguous or missing rows in a separate detail, not the
+    /// human-readable main sentence. Count each canonical/queued identity once.
+    pub(super) fn runtime_quarantine_labels(&self, id: &str) -> (String, Vec<String>, String) {
+        let labels = self.runtime_session_labels([id]);
+        let mut details = Vec::new();
+        if labels[id].needs_id {
+            details.push(format!("Target Session ID: {id}"));
+        }
+        let others = self
+            .pending_indeterminate_queue
+            .iter()
+            .filter(|(queued, _)| queued != id)
+            .enumerate()
+            .map(|(index, (queued, _))| {
+                let label = &labels[queued];
+                if label.needs_id {
+                    details.push(format!("Other blocked Session {} ID: {queued}", index + 1));
+                }
+                label.qualified.clone()
+            })
+            .collect();
+        let details = if details.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{}", details.join("\n"))
+        };
+        (labels[id].qualified.clone(), others, details)
+    }
+
+    fn open_indeterminate_dialog(&mut self, id: &str, operation: &str) {
+        self.runtime_command_prompts.retain(|queued| queued != id);
         self.pending_indeterminate_resolution = Some(id.to_string());
+        let (title, others, details) = self.runtime_quarantine_labels(id);
+        let other_sessions = if others.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nOther blocked Sessions: {}.", others.join(", "))
+        };
         self.confirm_dialog = Some(
             ConfirmDialog::new(
                 "Resolve Unknown Outcome",
                 &format!(
-                    "The previous runtime change for '{id}' has an unknown outcome: {message}\n\nVerify the current canonical state, then unlock this row for a new action. Resolution submits no mutation. To reopen after Keep Blocked, use Ctrl+K: Resolve unknown runtime change."
+                    "The previous change to {title} has an unknown outcome: {operation}.{other_sessions}{details}\n\nVerify the current canonical state, then unlock this row for a new action. Resolution submits no mutation. To reopen after Keep Blocked, use Ctrl+K: Resolve unknown runtime change."
                 ),
                 "resolve_indeterminate",
             )
@@ -661,7 +960,7 @@ impl HomeView {
             instance.tool.clone_from(&row.tool);
             instance.command.clone_from(&row.command);
             instance.extra_args.clone_from(&row.extra_args);
-            instance.view = row.view;
+            instance.runtime = row.view;
             instance
                 .base_branch_override
                 .clone_from(&row.base_branch_override);
@@ -882,6 +1181,7 @@ impl HomeView {
         use crate::tui::session_feed::{SessionFeedResult, SidebarSource};
         use std::sync::mpsc::TryRecvError;
 
+        self.defer_runtime_dialogs = !promote_dialogs;
         let pending_before =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
         let mut snapshot_applied = false;
@@ -1040,8 +1340,16 @@ impl HomeView {
                 self.clear_unread_on_view(&id);
             }
         }
+        // Apply bookkeeping even while a native send or Structured input owns
+        // the next action. Present queued outcomes only after that owner settles.
+        let promote_dialogs = promote_dialogs
+            && self.runtime_dialog_surface_available()
+            && !self.runtime_dialog_input_blocked();
         let outcomes_changed = self.apply_runtime_outcomes(promote_dialogs)
             | (promote_dialogs && self.promote_prompt_failure());
+        let outcomes_changed =
+            outcomes_changed | (promote_dialogs && self.resume_unblocked_refused_send());
+        self.defer_runtime_dialogs = false;
         let pending_after =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
         updated
@@ -1385,7 +1693,9 @@ impl HomeView {
                         .info_dialog
                         .as_ref()
                         .is_some_and(|dialog| dialog.title() == "Attaching Project")
+                        && self.attach_project_progress.as_deref() == Some(&id)
                     {
+                        self.attach_project_progress = None;
                         self.info_dialog = None;
                     }
                     let attached = receipt.outcome.attached;
@@ -1432,11 +1742,13 @@ impl HomeView {
             let intent = self.pending_namespace_intent.take();
             match result {
                 Err(
-                    CommandFailure::Rejected(message) | CommandFailure::CreateHookFailed(message),
+                    CommandFailure::Rejected(message)
+                    | CommandFailure::RejectedWithReason(message)
+                    | CommandFailure::CreateHookFailed(message),
                 ) => {
                     if matches!(&intent, Some(NamespaceIntent::Reveal { .. })) {
                         self.retained_reveal = intent;
-                        self.offer_retained_reveal();
+                        self.retained_reveal_dialog_pending = true;
                     }
                     self.record_runtime_message(format!("Namespace change rejected: {message}"))
                 }
@@ -1446,7 +1758,7 @@ impl HomeView {
                     }
                     self.pending_created_attach = None;
                     self.namespace_unknown_message = Some(message);
-                    self.open_namespace_indeterminate_dialog();
+                    self.namespace_dialog_pending = true;
                 }
                 Ok(receipt) => match receipt.outcome {
                     NamespaceOutcome::Committed => match intent {
@@ -1510,7 +1822,8 @@ impl HomeView {
                         }
                         ReorderOutcome::AtEdge => {}
                         ReorderOutcome::Stale => {
-                            let _ = self.refresh_after_stale_move();
+                            // Refresh is local and reports the stale move itself.
+                            _ = self.refresh_after_stale_move();
                         }
                     },
                     NamespaceOutcome::ArchivedUnused(outcome) => self.unused_archived(outcome),
@@ -1521,7 +1834,11 @@ impl HomeView {
             self.flash_status(purge_flash_text(&purge_notes));
             changed = true;
         }
+        if promote_dialogs {
+            changed |= self.promote_runtime_command_dialogs();
+        }
         if promote_dialogs
+            && !self.runtime_dialog_input_blocked()
             && !self.has_non_live_send_overlay()
             && !self.runtime_outcome_messages.is_empty()
         {
@@ -1536,6 +1853,7 @@ impl HomeView {
     }
 
     pub(super) fn open_namespace_indeterminate_dialog(&mut self) {
+        self.namespace_dialog_pending = false;
         if !self.session_feed.namespace_indeterminate() {
             return;
         }
@@ -1546,16 +1864,20 @@ impl HomeView {
         self.confirm_dialog = Some(ConfirmDialog::new("Resolve Unknown Namespace Outcome", &format!("{message}\n\nReview the current canonical sessions, groups and profiles. Resolving acknowledges uncertainty; it does not retry the operation. Keep Blocked leaves the namespace quarantined. Reopen with Ctrl+K: Resolve unknown runtime change."), "resolve_namespace_indeterminate").buttons("Acknowledge", "Keep Blocked"));
     }
 
-    /// Open the oldest unresolved outcome without replaying its mutation.
-    pub(super) fn promote_next_indeterminate(&mut self) {
+    /// Ask the draw pass to offer an unresolved outcome. The palette's Enter
+    /// can be followed by another key in the same paste-aware burst; opening
+    /// an unseen Unlock confirmation here would let that key submit it.
+    pub(super) fn queue_next_indeterminate(&mut self) {
         if self.session_feed.namespace_indeterminate() {
-            self.open_namespace_indeterminate_dialog();
+            self.namespace_dialog_pending = true;
             return;
         }
-        let Some((id, message)) = self.pending_indeterminate_queue.first().cloned() else {
+        let Some((id, _)) = self.pending_indeterminate_queue.first() else {
             return;
         };
-        self.open_indeterminate_dialog(&id, &message);
+        let id = id.clone();
+        self.runtime_command_prompts.retain(|queued| queued != &id);
+        self.runtime_command_prompts.insert(0, id);
     }
 }
 

@@ -243,6 +243,29 @@ describe("McpServers add / edit / delete", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
+  it("adds an http server with its URL and header values", async () => {
+    fetchMcpServers.mockResolvedValue(response());
+    createMcpServer.mockResolvedValue({ ok: true, status: 201 });
+    render(<McpServers />);
+    fireEvent.click(await screen.findByText("Add server"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "docs" } });
+    fireEvent.change(within(dialog).getByLabelText("Transport"), { target: { value: "http" } });
+    fireEvent.change(within(dialog).getByLabelText("URL"), { target: { value: "https://docs.example/mcp" } });
+    fireEvent.click(within(dialog).getByText("Add header"));
+    fireEvent.change(within(dialog).getByLabelText("header name 1"), { target: { value: "Authorization" } });
+    fireEvent.change(within(dialog).getByLabelText("header value 1"), { target: { value: "Bearer token" } });
+    fireEvent.click(within(dialog).getByText("Save"));
+    await waitFor(() =>
+      expect(createMcpServer).toHaveBeenCalledWith("docs", {
+        transport: "http",
+        url: "https://docs.example/mcp",
+        headers: [{ name: "Authorization", value: "Bearer token" }],
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
   it("an untouched stored secret is sent without a value; a typed one replaces it; a removed one is omitted", async () => {
     const twoSecrets = { ...OWNED, envNames: ["KEEP", "SWAP", "DROP"] };
     fetchMcpServers.mockResolvedValue(response({ effective: [twoSecrets] }));

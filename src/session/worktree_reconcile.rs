@@ -344,7 +344,7 @@ mod tests {
         git.create_worktree("feature", &original, true, None)?;
 
         let mut row = Instance::new("worktree", original.to_str().unwrap());
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.acp_session_id = Some("retained".into());
         row.worktree_info = Some(WorktreeInfo {
             branch: "feature".into(),

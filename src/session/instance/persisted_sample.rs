@@ -94,6 +94,7 @@ pub(crate) fn instance() -> Value {
         },
         "terminal": state,
         "outcome": "continue",
+        "preserve_native_history": false,
         "launch_required": true,
         "launch_started": true,
         "launch": {
@@ -295,7 +296,7 @@ pub(crate) fn instance() -> Value {
         "idempotency_key": "key",
         "base_branch_override": "dev",
         "diff_base_generation": 5_000_000_000_u64,
-        "view": "structured",
+        "runtime": "structured",
         "agent_name": "claude",
         "agent_model": "opus",
         "agent_provider": "anthropic",

@@ -78,7 +78,7 @@ pub(super) fn repair_structured_rows_from_live_workers(
         if !registry_can_restore(inst, acp_session_id) {
             continue;
         }
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         if inst.agent_name.is_none() && !record.agent_key.is_empty() {
             inst.agent_name = Some(record.agent_key.clone());
         }
@@ -136,7 +136,7 @@ pub(super) async fn persist_structured_row_repairs(
                         registry_can_restore(inst, &repair.acp_session_id),
                         "structured repair target changed"
                     );
-                    inst.view = crate::session::View::Structured;
+                    inst.runtime = crate::session::View::Structured;
                     if inst.agent_name.is_none() {
                         inst.agent_name = repair.agent_name;
                     }
@@ -232,7 +232,7 @@ mod tests {
             live_structured_worker_records(),
         );
         assert!(refused.is_empty());
-        assert_eq!(pinned.view, crate::session::View::Terminal);
+        assert_eq!(pinned.runtime, crate::session::View::Terminal);
         assert_eq!(pinned.acp_session_id, None);
 
         let live_records = live_structured_worker_records();
@@ -241,18 +241,18 @@ mod tests {
         assert_eq!(repairs.len(), 2);
         assert_eq!(repairs[0].session_id, "repair-live");
         assert_eq!(repairs[0].acp_session_id, "acp-session-1");
-        assert_eq!(rows[0].view, crate::session::View::Structured);
+        assert_eq!(rows[0].runtime, crate::session::View::Structured);
         assert_eq!(rows[0].agent_name.as_deref(), Some("codex"));
         assert_eq!(rows[0].agent_model.as_deref(), Some("gpt-5"));
         assert_eq!(rows[0].acp_session_id.as_deref(), Some("acp-session-1"));
         assert_eq!(rows[0].acp_load_session_capable, None);
-        assert_eq!(rows[1].view, crate::session::View::Structured);
+        assert_eq!(rows[1].runtime, crate::session::View::Structured);
         assert_eq!(rows[1].agent_name.as_deref(), Some("custom-agent"));
         assert_eq!(rows[1].agent_model.as_deref(), Some("custom-model"));
         assert_eq!(rows[1].acp_session_id.as_deref(), Some("acp-session-2"));
-        assert_eq!(rows[2].view, crate::session::View::Terminal);
+        assert_eq!(rows[2].runtime, crate::session::View::Terminal);
         assert_eq!(rows[2].acp_session_id, None);
-        assert_eq!(rows[3].view, crate::session::View::Terminal);
+        assert_eq!(rows[3].runtime, crate::session::View::Terminal);
         assert_eq!(rows[3].acp_session_id, None);
     }
 }

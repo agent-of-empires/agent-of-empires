@@ -94,8 +94,7 @@ impl RunnerCapture {
                 Self::CancelledBeforeBirth { .. } => {}
                 Self::Unresolved { .. } => unreachable!(),
             }
-            let record = load(session_id)
-                .map_err(|error| anyhow::anyhow!("worker registry is unreadable: {error:#}"))?;
+            let record = load(session_id).context("worker registry is unreadable")?;
             let peer_pid = peer_pid(session_id).map_err(|error| {
                 anyhow::anyhow!("runner socket identity is unreadable: {error:#}")
             })?;
@@ -1671,7 +1670,7 @@ mod tests {
         std::fs::write(checkout.join("sentinel"), b"retained")?;
         let mut row = Instance::new("original", checkout.to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = Some(Vec::new());
         store.update(|rows, _| {
             rows.push(row.clone());
@@ -1781,7 +1780,7 @@ mod tests {
         let store = Storage::new_unwatched("default")?;
         let mut row = Instance::new("legacy", home.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = Some(Vec::new());
         let owner = PurgeOwner::record(&store, &row, PurgeCapture::new(&row)?)?;
         let token = owner.token().to_owned();

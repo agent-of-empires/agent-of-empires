@@ -126,7 +126,7 @@ mod tests {
         let config = config(true, true, &["claude-1", "claude"]);
         let mut row = Instance::new("pinned", "/tmp");
         row.tool = "claude-1".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         assert!(is_pool_managed(&config, &row));
         let kept: [fn(&mut Instance); 4] = [
             |row| row.account_pinned = true,

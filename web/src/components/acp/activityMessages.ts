@@ -16,6 +16,8 @@ import { type AgentProfile, DEFAULT_AGENT_PROFILE } from "../../lib/agentProfile
 export const SUBAGENT_TASK_NAME = "_aoe_subagent_task";
 /** Synthetic part for a folded run of tool calls. */
 export const TOOL_GROUP_NAME = "_aoe_tool_group";
+/** Data part for the images in an agent message. */
+export const MESSAGE_MEDIA_NAME = "aoe-media";
 /** Synthetic part for a folded run of todo snapshots. */
 export const TODO_GROUP_NAME = "_aoe_todo_group";
 
@@ -299,6 +301,8 @@ class AssistantRows {
         );
       } else if (row.kind === "thinking") {
         builder.appendReasoning(row.text, row.messageStart);
+      } else if (row.kind === "message" && row.output) {
+        builder.appendMedia(row.output);
       } else {
         builder.appendText(row.text, row.messageStart);
       }
@@ -323,6 +327,8 @@ type ToolResult = {
 type DraftPart =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
+  // assistant-ui's own image part refuses http uris and has no placeholder.
+  | { type: `data-${typeof MESSAGE_MEDIA_NAME}`; data: ToolOutputBlock[] }
   | {
       type: "tool-call";
       toolCallId: string;
@@ -355,6 +361,11 @@ class AssistantBuilder {
     const last = this.parts[this.parts.length - 1];
     if (last && last.type === "text") last.text += this.paragraphBreak ? `\n\n${text}` : text;
     else this.parts.push({ type: "text", text });
+    this.paragraphBreak = false;
+  }
+
+  appendMedia(blocks: ToolOutputBlock[]) {
+    this.parts.push({ type: `data-${MESSAGE_MEDIA_NAME}`, data: blocks });
     this.paragraphBreak = false;
   }
 

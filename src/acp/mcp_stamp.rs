@@ -286,7 +286,7 @@ pub(crate) fn test_reload(
     let storage = crate::session::Storage::new_unwatched("default").unwrap();
     let mut row = crate::session::Instance::new("stamp", "/tmp");
     row.id = id.to_owned();
-    row.view = crate::session::View::Structured;
+    row.runtime = crate::session::View::Structured;
     row.status = crate::session::Status::Starting;
     row.acp_session_id = Some("native".into());
     let applied = AuthorityKey {

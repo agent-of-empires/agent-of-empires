@@ -537,7 +537,7 @@ pub async fn restart_acp(
     match work
         .run(
             "server.acp.restart",
-            Box::pin(restart_acp_inner(state, id, req)),
+            Box::pin(restart_acp_inner(state, id, req, None)),
         )
         .await
     {
@@ -579,6 +579,62 @@ pub(in crate::server::api) fn restart_supervisor_error_response(
     }
 }
 
+/// The public restart route shares this worker admission, not another HTTP handler.
+pub(crate) async fn restart_session_recovery(
+    state: Arc<AppState>,
+    id: String,
+    recovery: crate::session::SessionRecoveryRequest,
+) -> Response {
+    let request = SpawnAcpRequest {
+        agent: None,
+        model: None,
+        recovery: None,
+        additional_dirs: Vec::new(),
+        provider_env: Vec::new(),
+    };
+    let work = state.runtime.work.clone();
+    let request_state = state.clone();
+    let request_id = id.clone();
+    // Keep the restart state machine out of by-value moves through the work registry and task spawn.
+    let response = match work
+        .run(
+            "server.session.recovery",
+            Box::pin(restart_acp_inner(
+                request_state,
+                request_id,
+                request,
+                Some(recovery),
+            )),
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    if !response.status().is_success() {
+        return response;
+    }
+    let row = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id)
+        .cloned();
+    let Some(row) = row else {
+        return session_not_found();
+    };
+    crate::server::runtime::session_mutation_response(
+        &state,
+        &id,
+        Some(crate::daemon::RestartOutcome {
+            lifecycle_generation: row.lifecycle_generation,
+            profile: row.source_profile,
+            target: None,
+        }),
+    )
+    .await
+}
 pub(in crate::server::api) fn restart_purge_conflict() -> Response {
     (
         StatusCode::CONFLICT,
@@ -605,7 +661,12 @@ impl Drop for AbandonCarried {
     }
 }
 
-async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpRequest) -> Response {
+async fn restart_acp_inner(
+    state: Arc<AppState>,
+    id: String,
+    req: SpawnAcpRequest,
+    session_recovery: Option<crate::session::SessionRecoveryRequest>,
+) -> Response {
     let restart = match state
         .acp_supervisor
         .try_begin_restart_with_reason(&id)
@@ -622,6 +683,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         Err(crate::acp::supervisor::RestartClaimConflict::Restart) => {
             return (
                 StatusCode::CONFLICT,
+                crate::daemon::ApiErrorCode::RestartInProgress.header(),
                 "restart_in_progress: a restart is already in progress for this session",
             )
                 .into_response();
@@ -680,7 +742,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     {
         return response;
     }
-    if req.recovery.is_none() {
+    if req.recovery.is_none() && session_recovery.is_none() {
         use crate::acp::establishment::EstablishmentRefusal;
 
         if stored.created_at != preflight_instance.created_at
@@ -736,12 +798,28 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     {
         return refused;
     }
-    let stop_request = state
-        .acp_supervisor
-        .begin_restart_stop_request(&id, &restart)
-        .await;
-    let was_resuming = stop_request.cancelled_launch()
+    let stop_request = if session_recovery.is_none() {
+        Some(
+            state
+                .acp_supervisor
+                .begin_restart_stop_request(&id, &restart)
+                .await,
+        )
+    } else {
+        // Shared recovery must admit its selection before cancelling or retiring anything.
+        None
+    };
+    let was_resuming = stop_request
+        .as_ref()
+        .is_some_and(|stop| stop.cancelled_launch())
         || state.acp_supervisor.worker_state(&id).await == crate::daemon::AcpWorkerState::Resuming;
+    if was_resuming && session_recovery.is_some() {
+        return super::super::api_error(
+            StatusCode::CONFLICT,
+            "recovery_unavailable",
+            "Native establishment is still in progress; observe its original requests",
+        );
+    }
     let mut establishment = None;
     // A running worker must finish its current submission before restart
     // tears it down. Hold only this barrier here; the full launch exclusion
@@ -766,8 +844,11 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             &preflight_instance,
             &restart,
             checked_recovery.take(),
-            Some(stop_request.terminal()),
-            stop_request.cancelled_producer(),
+            None,
+            stop_request.as_ref().map(|stop| stop.terminal()),
+            stop_request
+                .as_ref()
+                .and_then(|stop| stop.cancelled_producer()),
         )
         .await
         {
@@ -833,6 +914,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             &instance,
             &restart,
             checked_recovery.take(),
+            session_recovery.clone(),
             None,
             None,
         )
@@ -1432,6 +1514,7 @@ async fn retire_restart_worker(
     expected: &crate::session::Instance,
     restart: &crate::acp::supervisor::RestartRequestGuard,
     mut recovery: Option<crate::acp::establishment::EstablishmentRecovery>,
+    session_recovery: Option<crate::session::SessionRecoveryRequest>,
     resuming_terminal: Option<crate::acp::runner_lifecycle::StopTerminal>,
     cancelled_producer: Option<uuid::Uuid>,
 ) -> Result<Arc<crate::acp::establishment::EstablishmentAttempt>, Response> {
@@ -1444,21 +1527,57 @@ async fn retire_restart_worker(
             &SupervisorError::SpawnCancelled(expected.id.clone()),
         ));
     }
+    let folded = if session_recovery.is_some() {
+        let folded = state
+            .session_service
+            .fold_control_history(&expected.id)
+            .await
+            .map_err(|error| restart_retirement_error("recovery observation failed", &error))?;
+        let original = state
+            .acp_control_cache
+            .try_original_decisions(&expected.id, folded.last_seq)
+            .await
+            .map_err(|error| {
+                restart_retirement_error("recovery decision observation failed", &error)
+            })?;
+        if !original.nonces.is_empty() {
+            return Err(restart_retirement_error(
+                "recovery refused while a decision is pending",
+                &crate::acp::establishment::EstablishmentRefusal::Unconfirmed.into(),
+            ));
+        }
+        Some(folded)
+    } else {
+        None
+    };
+    let current = if session_recovery.is_some() {
+        state
+            .acp_supervisor
+            .current_native_availability(&expected.id)
+            .await
+    } else {
+        None
+    };
+    let fresh = session_recovery
+        .as_ref()
+        .is_some_and(|request| request.action == crate::session::SessionRecoveryAction::Fresh);
     let owner = state.clone();
     let id = expected.id.clone();
-    let preserve_legacy_quota = recovery.as_ref().is_none_or(|recovery| {
-        recovery.action == crate::acp::establishment::EstablishmentRecoveryAction::Same
-    }) && matches!(
-        crate::server::acp_reconciler::query_flushed(
-            &state.acp_supervisor,
-            &state.acp_event_store,
-            &id,
-            "legacy quota before restart retirement",
-            |store, id| store.rate_limit_park(id),
-        )
-        .await,
-        Some(Ok(Known(Some(park)))) if park.legacy_unqualified
-    );
+    let preserve_legacy_quota = !fresh
+        && recovery.as_ref().is_none_or(|recovery| {
+            recovery.action == crate::acp::establishment::EstablishmentRecoveryAction::Same
+        })
+        && matches!(
+            crate::server::acp_reconciler::query_flushed(
+                &state.acp_supervisor,
+                &state.acp_event_store,
+                &id,
+                "legacy quota before restart retirement",
+                |store, id| store.rate_limit_park(id),
+            )
+            .await,
+            Some(Ok(Known(Some(park)))) if park.legacy_unqualified
+        );
     if preserve_legacy_quota && expected.acp_session_id.is_none() {
         return Err(supervisor_error_response(
             "resume legacy quota park",
@@ -1545,6 +1664,70 @@ async fn retire_restart_worker(
             }
             postimage
         };
+        let recovery = if let Some(request) = &session_recovery {
+            use crate::acp::establishment::{
+                EstablishmentExpected, EstablishmentRecovery, EstablishmentRecoveryAction,
+                EstablishmentRefusal,
+            };
+            anyhow::ensure!(
+                request.expected
+                    == crate::session::projection::recovery_selection(&row, native.storage())?,
+                EstablishmentRefusal::Superseded
+            );
+            let context = crate::acp::state::NativeEventContext::capture(&row, native.storage())?;
+            let mut current = current;
+            let current_valid = if let Some(current) = current.as_mut() {
+                let selected = current
+                    .scope
+                    .choice
+                    .as_ref()
+                    .is_some_and(|choice| choice.matches(&row));
+                current.scope.context == context
+                    && current.refresh(&row.id, selected).unwrap_or(false)
+                    && current.qualify_owner(&row.id).unwrap_or(false)
+            } else {
+                false
+            };
+            anyhow::ensure!(folded.is_some(), EstablishmentRefusal::Unconfirmed);
+            let folded = owner.acp_control_cache.get_or_hydrate(&row.id, || {
+                // A previous observation cannot attest current activity after eviction.
+                Err(EstablishmentRefusal::Unconfirmed.into())
+            })?;
+            let historical = folded.native_availability;
+            let historical_current = historical
+                .is_some_and(|(_, subject)| subject.unavailability_still_applies(&row.id));
+            let availability = crate::acp::state::NativeAvailabilityProjection::resolve(
+                historical,
+                Some(context),
+                current.as_ref().filter(|_| current_valid),
+                historical_current,
+                crate::process::worker_registry::control_admission(&row.id).err(),
+            );
+            let projected = crate::session::projection::current_recovery(
+                &row,
+                native.storage(),
+                Some(&folded),
+                availability,
+                true,
+            )?
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+            let (admitted, action) = match request.action {
+                crate::session::SessionRecoveryAction::Same => (
+                    projected.actions.restart_same,
+                    EstablishmentRecoveryAction::Same,
+                ),
+                crate::session::SessionRecoveryAction::Fresh => {
+                    (projected.actions.fresh, EstablishmentRecoveryAction::Fresh)
+                }
+            };
+            anyhow::ensure!(admitted, EstablishmentRefusal::Unconfirmed);
+            Some(EstablishmentRecovery {
+                expected: EstablishmentExpected::capture(&row, native.storage())?,
+                action,
+            })
+        } else {
+            recovery
+        };
         let target = owner.acp_supervisor.capture_retirement(&row.id)?;
         if let Some(lease) = &target.lease {
             if let Some(scope) = lease
@@ -1570,11 +1753,14 @@ async fn retire_restart_worker(
             native.storage(),
         )?;
         // Refuse before arming a new selection or retiring a worker not already cancelled.
+        let mut retired_input = Vec::new();
         let attempt = match crate::session::config::enforce_sandbox(row.is_sandboxed()) {
             Ok(()) => {
                 let mut attempt = None;
                 let store: &dyn crate::session::SessionStore = &native;
-                store.update(|rows, _| {
+                // Arming the selection changes metadata, not lifecycle status. Replaying
+                // the stored Idle here would drop a still-owned Starting before takeover.
+                store.commit_metadata(&mut |rows, _| {
                     let row = rows
                         .iter_mut()
                         .find(|row| row.id == prepare_id)
@@ -1583,10 +1769,23 @@ async fn retire_restart_worker(
                         checked.matches(row, storage)?,
                         crate::session::LifecycleReservationError::Superseded
                     );
+                    if let Some(request) = &session_recovery {
+                        anyhow::ensure!(
+                            request.expected
+                                == crate::session::projection::recovery_selection(row, storage)?,
+                            crate::acp::establishment::EstablishmentRefusal::Superseded
+                        );
+                    }
                     attempt = Some(match (&recovery, row.prepared_acp_retry()) {
                         (None, Some(prepared)) => prepared.clone(),
                         _ => row.arm_acp_establishment(native.storage(), recovery.as_ref())?,
                     });
+                    if fresh {
+                        // Fresh is explicit abandonment, after selection and original retirement custody admission.
+                        // Never carry a blocked or possibly accepted AoE input into the replacement.
+                        row.pending_initial_turn = None;
+                        retired_input = std::mem::take(&mut row.queued_prompts);
+                    }
                     Ok(())
                 })?;
                 let attempt = attempt.ok_or_else(|| {
@@ -1604,6 +1803,11 @@ async fn retire_restart_worker(
             Err(error) if cancelled_producer.is_some() => Err(error),
             Err(error) => return Err(error),
         };
+        for prompt in retired_input {
+            owner
+                .acp_event_store
+                .delete_pending_attachments_for_ref(&prepare_id, &prompt.id);
+        }
         binding.promote(&row, native.storage())?;
         owner
             .acp_supervisor
@@ -1624,7 +1828,15 @@ async fn retire_restart_worker(
             None => (Vec::new(), false),
         };
         let handoff = !carried.is_empty() && !assigned;
-        restart.carried().extend(carried);
+        if fresh {
+            let abandoned = crate::acp::acp_client::CarriedPrompts::default();
+            abandoned.extend(carried);
+            state
+                .acp_supervisor
+                .abandon_carried_prompts(&id, &abandoned);
+        } else {
+            restart.carried().extend(carried);
+        }
         if handoff {
             crate::acp::runner_lifecycle::StopTerminal::Handoff
         } else {
@@ -3039,7 +3251,7 @@ mod tests {
             let mut row = Instance::new(id, project.path().to_str().unwrap());
             row.id = id.into();
             row.source_profile = "default".into();
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.status = Status::Running;
             row
         };
@@ -3112,7 +3324,7 @@ mod tests {
         let mut row = Instance::new("replaced worker", "/");
         row.source_profile = "default".into();
         row.status = Status::Running;
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         let state = durable_stop_state(row.clone()).await;
         let _old_runner = live_stop_runner(&row).await;
         let original = worker_registry::load_strict(&row.id).unwrap().unwrap();
@@ -3193,7 +3405,7 @@ mod tests {
             let project = tempfile::tempdir().unwrap();
             let mut row = Instance::new("durable DELETE", project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.status = status;
             row.resume_intent = crate::session::ResumeIntent::Use("retained-durable-stop".into());
             let state = durable_stop_state(row.clone()).await;
@@ -3388,7 +3600,7 @@ mod tests {
             let project = tempfile::tempdir().unwrap();
             let mut row = Instance::new("prebirth DELETE", project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.status = Status::Running;
             row.resume_intent = crate::session::ResumeIntent::Use("retained-prebirth-stop".into());
             let old_generation = row
@@ -3538,7 +3750,7 @@ mod tests {
                 // This is an ordinary retained Applied restart, not a Fresh or
                 // unresolved-attempt recovery request.
                 if let Err(response) =
-                    retire_restart_worker(&state, &row, &restart, None, None, None).await
+                    retire_restart_worker(&state, &row, &restart, None, None, None, None).await
                 {
                     let status = response.status();
                     let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
@@ -3574,7 +3786,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("stop then resume", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.resume_intent = crate::session::ResumeIntent::Use("retained-explicit-resume".into());
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
@@ -3701,7 +3913,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("newer stop", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Running;
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
@@ -3795,7 +4007,7 @@ mod tests {
                         &retained.tool,
                         move |request| {
                             assert_eq!(request["method"], "initialize");
-                            let _ = seen.take().unwrap().send(());
+                            _ = seen.take().unwrap().send(());
                             (!eof).then(|| json!({"jsonrpc":"2.0","id":request["id"],
                                 "error":{"code":-32603,"message":"fixture refused initialize"}}))
                         },
@@ -3896,7 +4108,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("stopped at capacity", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.tool = "claude".into();
         row.agent_name = Some("claude".into());
         row.acp_session_id = Some("retained-native-conversation".into());
@@ -4065,7 +4277,7 @@ mod tests {
         assert_eq!(retained.status, Status::Running);
         assert_eq!(retained.lifecycle_generation, row.lifecycle_generation);
         assert!(!retained.is_idle_dormant());
-        state.instances.write().await[0].view = crate::session::View::Structured;
+        state.instances.write().await[0].runtime = crate::session::View::Structured;
         let reservation = state
             .acp_supervisor
             .reserve_spawn(
@@ -4118,7 +4330,7 @@ mod tests {
             let project = tempfile::tempdir().unwrap();
             let mut row = Instance::new(case, project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.status = Status::Stopped;
             row.tool = "claude".into();
             row.agent_name = Some("claude".into());
@@ -4257,7 +4469,7 @@ mod tests {
         let mut row =
             crate::session::Instance::new("restart during purge", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut row);
         row.agent_name = Some("claude".into());
         let id = row.id.clone();
@@ -4335,7 +4547,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("restart claim", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.agent_name = Some("claude".into());
         row.agent_provider = Some("anthropic".into());
         let id = row.id.clone();
@@ -4407,7 +4619,7 @@ mod tests {
 
         let _home = crate::session::test_support::isolate_app_dir();
         let mut instance = crate::session::Instance::new("restart", "/tmp/aoe-restart-api");
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.source_profile = "default".into();
         instance.resume_intent =
             crate::session::ResumeIntent::Use("retained-restart-cancel".into());
@@ -4550,6 +4762,7 @@ mod tests {
         .await
         .into_response();
         assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+        assert_eq!(duplicate.headers()["AoE-Error-Code"], "restart_in_progress");
         let body = axum::body::to_bytes(duplicate.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -4568,6 +4781,10 @@ mod tests {
             .expect("replacement launch observes shutdown")
             .expect("restart handler panicked");
         assert_eq!(restart_response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            restart_response.headers()["AoE-Error-Code"],
+            "spawn_cancelled"
+        );
         let body = axum::body::to_bytes(restart_response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -4584,7 +4801,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut instance =
             crate::session::Instance::new("unhealthy-stop", "/tmp/aoe-unhealthy-stop");
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.source_profile = "default".into();
         let id = instance.id.clone();
         crate::server::test_support::seed_instances_on_disk_for_test(
@@ -4627,7 +4844,7 @@ mod tests {
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let mut instance = crate::session::Instance::new(id, "/tmp/aoe-invalid-restart-agent");
-            instance.view = crate::session::View::Structured;
+            instance.runtime = crate::session::View::Structured;
             instance.agent_name = Some("claude".into());
             instance.source_profile = "default".into();
             let id = instance.id.clone();
@@ -4691,7 +4908,7 @@ mod tests {
     async fn restart_keeps_the_worker_when_sandbox_required_turns_on_while_it_waits() {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut instance = crate::session::Instance::new("restart-required", "/tmp/aoe-required");
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.agent_name = Some("claude".into());
         instance.source_profile = "default".into();
         crate::server::test_support::select_retained_for_test(&mut instance);
@@ -4884,7 +5101,7 @@ mod tests {
             let mut source =
                 crate::session::Instance::new("backend-source", project.path().to_str().unwrap());
             source.source_profile = "default".into();
-            source.view = crate::session::View::Structured;
+            source.runtime = crate::session::View::Structured;
             source.agent_name = Some("claude".into());
             source.acp_session_id = Some("selected-original".into());
             source.acp_effort = Some("high".into());
@@ -4968,7 +5185,7 @@ mod tests {
         for (requested, expected) in [(Some("gpt-5.6-sol"), Some("gpt-5.6-sol")), (None, None)] {
             let _tmp = isolate_app_dir();
             let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-switch-model");
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.source_profile = profile.into();
             inst.agent_name = Some("claude".to_string());
             inst.agent_model = Some("claude-fable-5-1".to_string());
@@ -5210,7 +5427,7 @@ mod tests {
             let _tmp = isolate_app_dir();
             let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-switch-provider");
             inst.source_profile = profile.into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.agent_name = Some("claude".to_string());
             inst.agent_model = Some("claude-fable-5-1".to_string());
             inst.acp_effort = Some("high".to_string());
@@ -5258,7 +5475,7 @@ mod tests {
 
         let mut row = crate::session::Instance::new(title, "/tmp/aoe-provider-recovery");
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.agent_name = Some("claude".into());
         row.agent_provider = Some("bedrock".into());
         row.agent_model = Some("claude-fable-5-1".into());
@@ -5633,7 +5850,7 @@ mod tests {
             let _tmp = crate::session::test_support::isolate_app_dir();
             let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-switch-provider-gate");
             inst.source_profile = profile.into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.agent_name = Some("claude".to_string());
             inst.agent_model = Some("claude-fable-5-1".to_string());
             support::select_retained_for_test(&mut inst);
@@ -5706,7 +5923,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".credentials.json"), "{}").unwrap();
         let mut inst = crate::session::Instance::new("login gate", "/tmp/aoe-login-gate-acp");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut inst);
         inst.agent_name = Some("claude".to_string());
         inst.sandbox_info = Some(crate::session::SandboxInfo {
@@ -5818,7 +6035,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".credentials.json"), "{}").unwrap();
         let mut inst = crate::session::Instance::new("login gate key", "/tmp/aoe-login-gate-key");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut inst);
         inst.agent_name = Some("claude".to_string());
         inst.sandbox_info = Some(crate::session::SandboxInfo {
@@ -5958,7 +6175,7 @@ mod tests {
             let mut inst =
                 crate::session::Instance::new("login gate agent", "/tmp/aoe-login-gate-agent");
             inst.tool = "claude".to_string();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             crate::server::test_support::select_retained_for_test(&mut inst);
             inst.agent_name = Some(stored.to_string());
             inst.sandbox_info = Some(crate::session::SandboxInfo {
@@ -6062,7 +6279,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let mut inst = crate::session::Instance::new("hook switch", project.to_str().unwrap());
         inst.tool = "claude".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut inst);
         inst.agent_name = Some("claude".to_string());
         inst.acp_load_session_capable = Some(true);
@@ -6279,7 +6496,7 @@ mod tests {
         for case in cases {
             let _home = crate::session::test_support::isolate_app_dir();
             let mut instance = crate::session::Instance::new("carry", "/tmp/aoe-restart-carry");
-            instance.view = crate::session::View::Structured;
+            instance.runtime = crate::session::View::Structured;
             instance.agent_name = Some("claude".into());
             instance.source_profile = "default".into();
             crate::server::test_support::seed_applied_acp_selection_for_test(&mut instance);

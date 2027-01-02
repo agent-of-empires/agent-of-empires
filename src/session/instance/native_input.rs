@@ -38,6 +38,7 @@ struct NativeInputWitness {
 enum NativeFenceUse {
     Input,
     Observation,
+    PaneObservation,
     OriginalHistory,
 }
 
@@ -165,6 +166,13 @@ impl NativeInputFence {
         self.lock_scoped_project(NativeFenceUse::Observation, |_| true, project, nonblocking)
     }
 
+    pub fn lock_pane_observation_project<T>(
+        &self,
+        project: impl FnOnce(&Instance, &Storage) -> Result<T>,
+    ) -> Result<Option<(StorageFlock, T)>> {
+        self.lock_scoped_project(NativeFenceUse::PaneObservation, |_| true, project, true)
+    }
+
     fn lock_scoped(&self, purpose: NativeFenceUse) -> Result<StorageFlock> {
         self.lock_scoped_matching(purpose, |_| true, false)?
             .context(NativeInputError::Ownership)
@@ -266,6 +274,12 @@ impl NativeInputFence {
             anyhow::ensure!(matches(row), LifecycleReservationError::Superseded);
             if purpose == NativeFenceUse::Observation {
                 anyhow::ensure!(row.is_structured(), LifecycleReservationError::Superseded);
+            } else if purpose == NativeFenceUse::PaneObservation {
+                anyhow::ensure!(
+                    !row.is_structured()
+                        && !matches!(row.status, Status::Creating | Status::Deleting),
+                    LifecycleReservationError::Superseded
+                );
             } else if input {
                 anyhow::ensure!(
                     !row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()),
@@ -403,6 +417,62 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn pane_observation_reads_error_without_input_and_revokes_changed_incarnation() -> Result<()> {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let (storage, row) = input_fixture("pane-observation")?;
+        storage.update(|rows, _| {
+            rows[0].status = Status::Error;
+            rows[0].archived_at = Some(crate::time::Timestamp::now());
+            Ok(())
+        })?;
+        let fence = NativeInputFence::capture_route(
+            &row.source_profile,
+            &row.id,
+            row.created_at,
+            row.lifecycle_generation,
+            true,
+            None,
+        )?;
+        assert!(fence.lock().is_err(), "observation does not grant input");
+        let observer = NativeInputFence::capture_route(
+            &row.source_profile,
+            &row.id,
+            row.created_at,
+            row.lifecycle_generation,
+            true,
+            None,
+        )?;
+        assert!(
+            observer.lock_observation().is_err(),
+            "ACP observation stays structured-only"
+        );
+        let exclusion = observer.store.acquire_lifecycle_lock()?;
+        assert!(
+            observer
+                .lock_pane_observation_project::<()>(|_, _| {
+                    anyhow::bail!("contended observation must not sample the pane")
+                })?
+                .is_none(),
+            "passive observation must not wait for lifecycle exclusion"
+        );
+        drop(exclusion);
+        drop(
+            observer
+                .lock_pane_observation_project(|row, _| Ok(row.status))?
+                .expect("terminal Error remains readable"),
+        );
+        storage.update(|rows, _| {
+            rows[0].lifecycle_generation += 1;
+            Ok(())
+        })?;
+        assert!(observer
+            .lock_pane_observation_project(|_, _| Ok(()))
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn native_input_generation_change_rejects_stale_scope_but_allows_fresh_capture() -> Result<()> {
         let root = tempfile::tempdir()?;
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
@@ -453,7 +523,7 @@ mod tests {
     fn native_input_same_generation_rename_and_peer_write_allow_raw_inactive_agent() -> Result<()> {
         let _app = crate::session::test_support::isolate_app_dir();
         let (storage, mut row) = input_fixture("input-display-refresh")?;
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Stopped;
         row.archived_at = Some(crate::time::Timestamp::now());
         row.terminal_info = Some(TerminalInfo { created: true });

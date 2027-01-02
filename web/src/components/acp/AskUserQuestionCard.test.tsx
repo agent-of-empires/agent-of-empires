@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 
 import type { FormElicitation, ElicitationQuestion, ElicitationResolution } from "../../lib/acpTypes";
 import { setServerDown } from "../../lib/connectionState";
@@ -69,6 +69,28 @@ it("revokes an edited form before submit and keeps the answer for a later valid 
   expect(onResolve).toHaveBeenCalledWith({ action: "accept", answers: { answer: "retained answer" } });
 });
 describe("AskUserQuestionCard submission", () => {
+  it("drops the error in every card for the request when an answer changes, and still validates the next submit", () => {
+    const questions = [
+      q({ field_key: "name", title: "Name", required: true }),
+      q({ field_key: "tags", title: "Tags", required: true, kind: "multi_select", options: TAGS }),
+    ];
+    const onResolve = renderCard(questions);
+    renderCard(questions);
+    const [transcript, sheet] = screen.getAllByRole("alertdialog").map((card) => within(card));
+    const submitTranscript = () => fireEvent.click(transcript!.getByRole("button", { name: "Submit" }));
+
+    submitTranscript();
+    expect(transcript!.getByText("Please answer: Name")).toBeTruthy();
+    fireEvent.change(sheet!.getByPlaceholderText("Type your answer"), { target: { value: "Ada" } });
+    expect(screen.queryByText(/^Please answer:/)).toBeNull();
+
+    submitTranscript();
+    expect(transcript!.getByText("Please answer: Tags")).toBeTruthy();
+    expect(onResolve).not.toHaveBeenCalled();
+    fireEvent.click(sheet!.getByRole("checkbox", { name: "a" }));
+    expect(screen.queryByText(/^Please answer:/)).toBeNull();
+  });
+
   it.each<[string, ElicitationQuestion[], Step[]]>([
     ["free text", [q({ field_key: "name" })], [[() => type("Ada"), { name: "Ada" }]]],
     [

@@ -1,13 +1,14 @@
 //! Canonical session projection, including terminal and structured rows.
 use super::*;
 use crate::session::Status;
+use crate::tui::home::PendingStructuredInput;
 use crate::tui::session_feed::{SessionFeed, SessionFeedResult};
 
 fn structured_row(env: &mut TestEnv, status: Status) -> String {
     let mut inst = Instance::new("acp-session", "/tmp/repo");
     inst.source_profile = "test".to_string();
     inst.tool = "claude".into();
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     inst.status = status;
     let id = inst.id.clone();
     env.view.add_instance(inst);
@@ -59,13 +60,152 @@ fn daemon_row(instance: &Instance, status: &str) -> crate::daemon::SessionRespon
     row
 }
 
+#[test]
+#[serial]
+fn fresh_recovery_preserves_new_input_and_restores_old_input_only_on_rejection() {
+    use crate::daemon::{MutationReceipt, RestartOutcome};
+    use crate::session::{
+        RecoveryActions, RuntimeEvidence, SessionRecovery, SessionRecoveryAction,
+        SessionRecoveryReason, SessionRecoveryRequest,
+    };
+
+    for (accepted, coded, lost) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let mut env = create_test_env_empty();
+        let id = structured_row(&mut env, Status::Error);
+        env.view.select_session_by_id(&id);
+        let mut row = daemon_row(env.view.get_instance(&id).unwrap(), "Error");
+        row.recovery = Some(SessionRecovery {
+            reason: SessionRecoveryReason::OperationFailed,
+            diagnostic: "failed".into(),
+            evidence: None,
+            runtime: RuntimeEvidence::AcpTransportReady,
+            work_in_progress: false,
+            uncertainty: None,
+            guidance: "Start fresh".into(),
+            actions: RecoveryActions {
+                fresh: true,
+                ..Default::default()
+            },
+            expected: "observed-selection".into(),
+            observe_expected: None,
+        });
+        let SessionFeedResult::Snapshot(mut snapshot) = snapshot_of(vec![row]) else {
+            unreachable!();
+        };
+        env.view
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
+        env.view.apply_session_feed();
+        env.view.pending_paste_for_structured_view.insert(
+            id.clone(),
+            PendingStructuredInput::from_parts(
+                vec!["previous submission".into()],
+                "previous draft".into(),
+            ),
+        );
+
+        env.view
+            .operation_retry_drafts
+            .insert(id.clone(), "old Retry draft".into());
+        let mut respond =
+            (!coded && !lost).then(|| env.view.session_feed.restart_driver_for_test());
+        let mut capture =
+            (coded || lost).then(|| env.view.session_feed.capture_request_driver_for_test());
+        env.view
+            .restart_selected_recovery(SessionRecoveryRequest {
+                action: SessionRecoveryAction::Fresh,
+                expected: "observed-selection".into(),
+            })
+            .unwrap();
+        env.view.apply_restart_results();
+        assert!(!env.view.pending_paste_for_structured_view.contains_key(&id));
+        env.view.pending_paste_for_structured_view.insert(
+            id.clone(),
+            PendingStructuredInput::from_parts(vec!["new submission".into()], "new draft".into()),
+        );
+
+        let committed = std::sync::Arc::make_mut(&mut snapshot);
+        committed.cursor.revision += 1;
+        let row = &mut committed.contents.sessions[0];
+        let response = if accepted {
+            row.lifecycle_generation += 1;
+            row.recovery = None;
+            Ok(MutationReceipt {
+                cursor: committed.cursor.clone(),
+                outcome: RestartOutcome {
+                    lifecycle_generation: row.lifecycle_generation,
+                    profile: row.profile.clone(),
+                    target: None,
+                },
+            })
+        } else {
+            Err("definitively refused".into())
+        };
+        if let Some(respond) = respond.as_mut() {
+            assert!(respond(response).is_some());
+        } else {
+            let request = capture.as_mut().unwrap()().unwrap();
+            assert_eq!(request.id, id);
+            assert!(matches!(
+                &request.request,
+                crate::tui::session_feed::SessionRequest::Mutation(
+                    crate::daemon::SessionMutation::Restart(_)
+                )
+            ));
+            if coded {
+                request.fail_client(crate::daemon::DaemonClientError::Status {
+                    status: reqwest::StatusCode::CONFLICT,
+                    code: Some(crate::daemon::ApiErrorCode::LifecycleLocked),
+                    body: "restart refused".into(),
+                    truncated: false,
+                });
+            } else {
+                drop(request);
+            }
+        }
+        env.view
+            .session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+        env.view.apply_session_feed();
+        env.view.apply_restart_results();
+        let (completed, draft) = env
+            .view
+            .pending_paste_for_structured_view
+            .remove(&id)
+            .expect("post-Fresh input survives")
+            .into_parts();
+        let completed: Vec<_> = completed
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect();
+        if accepted || lost {
+            assert!(!env.view.operation_retry_drafts.contains_key(&id));
+            assert_eq!(completed, ["new submission"]);
+            assert_eq!(draft.text, "new draft");
+        } else {
+            assert_eq!(
+                env.view.operation_retry_drafts.get(&id).map(String::as_str),
+                Some("old Retry draft"),
+                "definite refusal (coded={coded}) must preserve the previous Retry draft"
+            );
+            assert_eq!(completed, ["previous submission", "new submission"]);
+            assert_eq!(draft.text, "previous draft\nnew draft");
+        }
+    }
+}
+
 /// A `default`-profile row held by the view, returned whole so a test can also
 /// persist it: the view's own model is loaded from storage.
 fn local_row(env: &mut TestEnv, title: &str, path: &str) -> Instance {
     let mut inst = Instance::new(title, path);
     inst.source_profile = "test".to_string();
     inst.tool = "claude".into();
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     inst.status = Status::Idle;
     env.view.add_instance(inst.clone());
     inst
@@ -117,7 +257,7 @@ fn session_dialogs_follow_their_original_identity_across_snapshots() {
             let mut env = create_test_env_with_sessions(2);
             for instance in env.view.cloned_instances() {
                 env.view.mutate_instance(&instance.id, |row| {
-                    row.view = crate::session::View::Terminal;
+                    row.runtime = crate::session::View::Terminal;
                     row.tool = "claude".into();
                     row.worktree_info = Some(crate::session::WorktreeInfo {
                         branch: "fixture".into(),
@@ -771,7 +911,7 @@ fn canonical_status_changes_never_persist_from_the_tui() {
     ] {
         let mut env = create_test_env_empty();
         let id = structured_row(&mut env, Status::Idle);
-        env.view.mutate_instance(&id, |row| row.view = view);
+        env.view.mutate_instance(&id, |row| row.runtime = view);
         seed_profile("test", &env.view.cloned_instances());
         let mut observed = update(&env.view, &id, Status::Running);
         observed.view = view;
@@ -841,7 +981,7 @@ fn terminal_status_converges_in_one_feed_apply_without_a_local_probe() {
     // Seed the row stale the way a live Running terminal looks before the
     // daemon reports the stop.
     env.view.mutate_instance(&id, |instance| {
-        instance.view = crate::session::View::Terminal;
+        instance.runtime = crate::session::View::Terminal;
         instance.status = Status::Running;
         instance.last_error.set("stale local probe error");
         instance.pane_dead_observed = false;
@@ -1137,8 +1277,6 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
                 revision: 3
             },
             outcome: RestartOutcome {
-                prior_session_id: None,
-                resume_command: None,
                 lifecycle_generation: 5,
                 profile: receipt_profile.into(),
                 target: Some(TerminalTarget {
@@ -1427,7 +1565,7 @@ fn canonical_revision_reloads_renames_moves_and_view_changes() {
     renamed.title = "renamed".into();
     renamed.group_path = "moved/group".into();
     renamed.tool = "codex".into();
-    renamed.view = crate::session::View::Terminal;
+    renamed.runtime = crate::session::View::Terminal;
     renamed.base_branch_override = Some("upstream/main".into());
     renamed.worktree_info = Some(crate::session::WorktreeInfo {
         branch: "feature".into(),
@@ -1451,7 +1589,7 @@ fn canonical_revision_reloads_renames_moves_and_view_changes() {
     assert_eq!(applied.title, "renamed");
     assert_eq!(applied.group_path, "moved/group");
     assert_eq!(applied.tool, "codex");
-    assert!(applied.view.is_terminal(), "view change is absorbed");
+    assert!(applied.runtime.is_terminal(), "view change is absorbed");
     assert_eq!(
         applied.base_branch_override.as_deref(),
         Some("upstream/main")
@@ -1559,7 +1697,7 @@ fn failed_snapshot_reload_retries_without_publication() {
         if change == "add" {
             let mut peer = Instance::new("peer", "/tmp/peer");
             peer.source_profile = "test".into();
-            peer.view = crate::session::View::Structured;
+            peer.runtime = crate::session::View::Structured;
             durable_rows.push(peer);
         }
         if change == "remove" {
@@ -2048,6 +2186,127 @@ fn disk_ahead_reload_keeps_complete_model_and_newer_frame_applies_without_waitin
 
 #[test]
 #[serial]
+fn recovery_retry_is_blank_and_cannot_retarget_or_fall_back_to_ordinary_actions() {
+    use crate::tui::{app::Action, dialogs::ContextMenuAction};
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    env.view.select_session_by_id(&id);
+    let _driver = env.view.session_feed.request_driver_for_test();
+    let mut row = daemon_row(env.view.get_instance(&id).unwrap(), "Error");
+    row.recovery = Some(crate::session::SessionRecovery {
+        reason: crate::session::SessionRecoveryReason::OperationFailed,
+        diagnostic: "Provider rejected the operation.".into(),
+        evidence: None,
+        runtime: crate::session::RuntimeEvidence::AcpTransportReady,
+        work_in_progress: false,
+        uncertainty: None,
+        guidance: "Compose explicit new input in the existing Agent.".into(),
+        actions: crate::session::RecoveryActions {
+            attach: true,
+            retry_operation: true,
+            restart_same: true,
+            stop: true,
+            fresh: true,
+        },
+        expected: "selection-a".into(),
+        observe_expected: Some("observation-a".into()),
+    });
+    publish_canonical_snapshot(&mut env, vec![row.clone()], vec![], 1);
+    env.view.pending_paste = Some("DO_NOT_REPLAY_OLD_INPUT".into());
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::RetryOperation);
+    assert!(env.view.send_message_dialog.is_some());
+    assert!(env.view.handle_key(key(KeyCode::Enter), None).is_none());
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::RetryOperation);
+    for character in "explicit new input".chars() {
+        env.view.handle_key(key(KeyCode::Char(character)), None);
+    }
+    let recovery = row.recovery.as_mut().unwrap();
+    recovery.expected = "selection-b".into();
+    recovery.observe_expected = Some("observation-b".into());
+    publish_canonical_snapshot(&mut env, vec![row.clone()], vec![], 2);
+    assert!(env.view.handle_key(key(KeyCode::Enter), None).is_none());
+    assert!(
+        env.view.send_message_dialog.is_none(),
+        "stale selection closes the old Retry dialog"
+    );
+    env.view.handle_key(key(KeyCode::Esc), None);
+    assert_eq!(
+        env.view.pending_paste.as_deref(),
+        Some("DO_NOT_REPLAY_OLD_INPUT")
+    );
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::RetryOperation);
+    assert!(matches!(
+        env.view.handle_key(key(KeyCode::Enter), None),
+        Some(Action::RetryOperation(intent))
+            if intent.session_id == id
+                && intent.text == "explicit new input"
+                && intent.expected == "observation-b"
+    ));
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::StopExisting);
+    assert!(env.view.confirm_dialog.is_some());
+    row.recovery.as_mut().unwrap().actions.stop = false;
+    publish_canonical_snapshot(&mut env, vec![row.clone()], vec![], 3);
+    assert!(env.view.handle_key(key(KeyCode::Char('y')), None).is_none());
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(
+        env.view.info_dialog.is_some(),
+        "withdrawn Stop is refused after explicit confirmation"
+    );
+    env.view.handle_key(key(KeyCode::Esc), None);
+    row.recovery = None;
+    row.status = "Running".into();
+    publish_canonical_snapshot(&mut env, vec![row], vec![], 4);
+    assert_eq!(env.view.get_instance(&id).unwrap().status, Status::Running);
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::Recovery);
+    assert!(env.view.restart_dialog.is_none() && env.view.no_agents_dialog.is_none());
+    env.view
+        .dispatch_context_menu_action(ContextMenuAction::StopExisting);
+    assert!(
+        env.view.confirm_dialog.is_none(),
+        "missing recovery is not ordinary Stop"
+    );
+}
+
+#[test]
+#[serial]
+fn stopped_recovery_keeps_confirmed_exit_diagnostic_visible() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instance_at(0).id.clone();
+    env.view.select_session_by_id(&id);
+    let _driver = env.view.session_feed.request_driver_for_test();
+    let mut row = daemon_row(env.view.get_instance(&id).unwrap(), "Stopped");
+    row.view = crate::session::View::Terminal;
+    row.recovery = Some(crate::session::SessionRecovery {
+        reason: crate::session::SessionRecoveryReason::RuntimeExited,
+        diagnostic: "CONFIRMED_NATIVE_EXIT".into(),
+        evidence: None,
+        runtime: crate::session::RuntimeEvidence::PaneExited {
+            exit_code: Some(17),
+        },
+        work_in_progress: false,
+        uncertainty: None,
+        guidance: "REVIEW_EXPLICIT_RECOVERY_CHOICES".into(),
+        actions: crate::session::RecoveryActions::default(),
+        expected: "exit-selection".into(),
+        observe_expected: None,
+    });
+    publish_canonical_snapshot(&mut env, vec![row], vec![], 1);
+    let screen = render_home_to_string(&mut env.view, 120, 40);
+    assert_eq!(env.view.get_instance(&id).unwrap().status, Status::Stopped);
+    assert!(screen.contains("CONFIRMED_NATIVE_EXIT"), "{screen}");
+    assert!(
+        screen.contains("REVIEW_EXPLICIT_RECOVERY_CHOICES"),
+        "{screen}"
+    );
+}
+
+#[test]
+#[serial]
 fn rejected_native_preparation_refuses_attachment_without_resubmitting() {
     use crate::tui::home::panes::{NativePane, PaneIntent};
     let mut env = create_test_env_with_sessions(1);
@@ -2169,17 +2428,104 @@ fn diff_admission_fixture() -> (TestEnv, String, tempfile::TempDir) {
         None,
     );
     diff.land_scan(std::time::Duration::from_secs(10));
-    assert!(env
-        .view
-        .diff_view
-        .insert(diff)
-        .get_current_diff()
-        .unwrap()
+    diff.load_selected();
+    diff.land_file(std::time::Duration::from_secs(10));
+    assert!(
+        env.view.diff_view.insert(diff).diff_cache[std::path::Path::new("draft.txt")]
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.old_line_num.is_some() && line.content.trim() == "changed")
+    );
+    (env, id, temporary)
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn an_uncached_selection_lands_through_render_and_poll() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let timeout = Duration::from_secs(10);
+    let retry = Duration::from_millis(1);
+    let markdown = "# Landed heading\n";
+    let (mut env, _id, repo) = diff_admission_fixture();
+    let notes = repo.path().join("notes.md");
+    std::fs::write(&notes, "# Title\n").unwrap();
+    let diff = env.view.diff_view.as_mut().unwrap();
+    diff.refresh_files();
+    diff.land_scan(timeout);
+    std::fs::remove_file(&notes).unwrap();
+    nix::unistd::mkfifo(&notes, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let plain = repo.path().join("plain");
+    std::fs::write(&plain, markdown).unwrap();
+
+    let (shown, render_returned) = thread::scope(|scope| {
+        let (render_done, wait_for_render) = mpsc::channel();
+        let render_deadline = Instant::now() + timeout;
+        let producer = scope.spawn(move || {
+            // Release even if a synchronous read prevents render from returning.
+            let render_returned = wait_for_render
+                .recv_timeout(render_deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+            let deadline = Instant::now() + timeout;
+            let writer = loop {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(nix::libc::O_NONBLOCK)
+                    .open(&notes)
+                {
+                    Err(err)
+                        if err.raw_os_error() == Some(nix::libc::ENXIO)
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(retry);
+                    }
+                    result => break result,
+                }
+            };
+            // Replace the path before the FIFO reader can start its second (Markdown) read.
+            std::fs::rename(&plain, &notes).unwrap();
+            writer
+                .expect("could not open FIFO writer")
+                .write_all(markdown.as_bytes())
+                .unwrap();
+            render_returned
+        });
+
+        env.view
+            .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), None);
+        let shown = render_home_to_string(&mut env.view, 120, 40);
+        _ = render_done.send(());
+        (shown, producer.join().unwrap())
+    });
+    assert!(
+        render_returned,
+        "render blocked until FIFO release:\n{shown}"
+    );
+    assert!(shown.contains("Loading diff..."), "{shown}");
+    assert!(env.view.diff_view.as_ref().unwrap().loading.is_some());
+
+    let deadline = Instant::now() + timeout;
+    while !env.view.poll_diff() {
+        assert!(Instant::now() < deadline, "the read never landed");
+        thread::sleep(retry);
+    }
+    let diff = env.view.diff_view.as_ref().unwrap();
+    let path = std::path::Path::new("notes.md");
+    assert!(diff.diff_cache[path]
         .hunks
         .iter()
         .flat_map(|hunk| &hunk.lines)
-        .any(|line| line.old_line_num.is_some() && line.content.trim() == "changed"));
-    (env, id, temporary)
+        .any(|line| line.new_line_num.is_some() && line.content == markdown));
+    assert_eq!(diff.file_contents_cache[path].new_content, markdown);
+    let shown = render_home_to_string(&mut env.view, 120, 40);
+    assert!(shown.contains("Landed heading"), "{shown}");
+    assert!(!shown.contains("# Landed heading"), "{shown}");
 }
 
 #[test]
@@ -2690,7 +3036,9 @@ async fn degraded_stream_revokes_grants_and_project_writes_while_owner_http_is_h
     state.shutdown.cancel();
     drop(env);
     server.abort();
-    let _ = server.await;
+    if let Err(error) = server.await {
+        assert!(error.is_cancelled(), "fixture server failed: {error}");
+    }
 }
 
 #[test]

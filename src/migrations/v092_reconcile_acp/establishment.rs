@@ -159,7 +159,7 @@ mod tests {
         )?;
 
         let mut row = crate::session::Instance::new("pending", "/tmp");
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.acp_session_id = Some("migration-native".into());
         row.arm_acp_establishment(&storage, None)?;
         let mut row = serde_json::to_value(row)?;
@@ -194,7 +194,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let storage = crate::session::Storage::new_unwatched("default")?;
         let mut row = crate::session::Instance::new("pending", "/tmp");
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.acp_session_id = Some("migration-native".into());
         row.arm_acp_establishment(&storage, None)?;
         let valid = serde_json::to_value(&row)?;

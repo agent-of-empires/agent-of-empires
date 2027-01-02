@@ -693,7 +693,7 @@ mod tests {
         ] {
             let mut row = Instance::new("structured recovery", project.path().to_str().unwrap());
             row.source_profile = "test".into();
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.status = status;
             row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
             row.acp_session_id = Some("retained-startup-recovery".into());
@@ -1028,8 +1028,8 @@ mod tests {
         let picked = daemon_startup_recovery_mark(state, &std::collections::HashSet::new()).await;
         let candidates = picked.map(|(_lock, c)| c).unwrap_or_default();
 
-        let _ = decoy.kill();
-        let _ = decoy.wait();
+        _ = decoy.kill();
+        _ = decoy.wait();
 
         assert!(
             !candidates.iter().any(|c| c.id == id_b),

@@ -265,8 +265,12 @@ impl NativeSessionStore {
         &self,
         instance: &Instance,
         observation: crate::session::PaneObservation,
+        physical: Option<&crate::session::LegacyToolObservation>,
     ) -> Result<()> {
-        self.update_runtime_fields(instance, |row| row.agent_pane = observation)
+        self.update_runtime_fields(instance, |row| {
+            row.agent_pane = observation;
+            row.agent_pane_physical = physical.cloned().map(Arc::new);
+        })
     }
 
     pub(crate) fn refresh_pane_observations(&self, instance: &Instance) -> Result<()> {
@@ -407,6 +411,13 @@ impl NativeSessionStore {
                 }
             }
         }
+        // Only a group move preserves the current execution. A replacement
+        // or an account swap must never inherit an earlier launch's receipt.
+        let moved = if profile.merge_complete_post || profile.account_swap {
+            &[][..]
+        } else {
+            changes
+        };
         let rejected = std::cell::Cell::new(false);
         let committed = transition
             .move_instances_with_effect_snapshot(
@@ -429,7 +440,7 @@ impl NativeSessionStore {
         #[cfg(test)]
         before_adoption_for_test();
         self.runtime
-            .block_on(super::reload::adopt_committed_profiles(
+            .block_on(super::reload::adopt_committed_profiles_with_moves(
                 &self.state,
                 [
                     (
@@ -444,6 +455,7 @@ impl NativeSessionStore {
                     ),
                 ],
                 |_| None,
+                moved,
                 &reload,
                 &publication,
             ))
@@ -773,6 +785,22 @@ impl SessionStore for NativeSessionStore {
                 self.validate_launch_identity(&rows)?;
                 Ok(rows)
             }
+            Err(error) => {
+                let publication = self.state.publication.blocking_write();
+                mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
+                Err(error.context(NativeStoreUnavailable))
+            }
+        }
+    }
+
+    fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+        self.check_source()?;
+        match self.storage.try_load_complete_with_groups() {
+            Ok(Some((rows, _))) => {
+                self.validate_launch_identity(&rows)?;
+                Ok(Some(rows))
+            }
+            Ok(None) => Ok(None),
             Err(error) => {
                 let publication = self.state.publication.blocking_write();
                 mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
@@ -1339,7 +1367,7 @@ mod tests {
                     assert_eq!(committed.acp_load_session_capable, None);
                     assert_eq!(state.instances.read().await.iter().find(|row| row.id == id).unwrap().acp_load_session_capable, Some(capable));
                     listener.abort();
-                    let _ = listener.await;
+                    _ = listener.await;
                     managed.stop_and_forget().await;
                 }
             })
@@ -1422,7 +1450,7 @@ mod tests {
                     assert_eq!(stopped.status, Status::Stopped);
                     let stopped_generation = stopped.lifecycle_generation;
                     listener.abort();
-                    let _ = listener.await;
+                    _ = listener.await;
                     let error = tokio::task::spawn_blocking(move || {
                         let native = NativeSessionStore::open(state, "test", Some(id)).unwrap();
                         row.commit_created_launch(&native, generation, Status::Idle)
@@ -1443,7 +1471,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut original = Instance::new("original title", "/tmp");
         original.source_profile = "default".into();
-        original.view = crate::session::View::Structured;
+        original.runtime = crate::session::View::Structured;
         original.fork_pending = Some("original-parent".into());
         original.import_pending = Some(true);
         let id = original.id.clone();
@@ -1523,7 +1551,7 @@ mod tests {
                 for moving in [false, true] {
                     let mut row = Instance::new("queue race", "/tmp");
                     row.source_profile = "default".into();
-                    row.view = crate::session::View::Structured;
+                    row.runtime = crate::session::View::Structured;
                     let id = row.id.clone();
                     let storage = Storage::new_unwatched("default").unwrap();
                     storage
@@ -1802,7 +1830,7 @@ mod tests {
                     rows.iter_mut()
                         .find(|row| row.id == moving.id)
                         .unwrap()
-                        .view = crate::session::View::Structured;
+                        .runtime = crate::session::View::Structured;
                 }
                 if mixed {
                     let mut hidden = Instance::new("hidden terminal", "/tmp/hidden-terminal");
@@ -1879,7 +1907,7 @@ mod tests {
                     rows.iter_mut()
                         .find(|row| row.id == moving.id)
                         .unwrap()
-                        .view = crate::session::View::Structured;
+                        .runtime = crate::session::View::Structured;
                     Ok(())
                 })?;
             }
@@ -2115,7 +2143,7 @@ mod tests {
             source.update(|rows, _| {
                 for row in rows.iter_mut() {
                     if structured && row.id == moving.id {
-                        row.view = crate::session::View::Structured;
+                        row.runtime = crate::session::View::Structured;
                     }
                     if trashed && row.id == peer {
                         row.trashed_at = Some(crate::time::Timestamp::now());
@@ -2223,7 +2251,7 @@ mod tests {
                 base_branch: None,
             });
             if policy == "cityhall_structured" {
-                moving.view = crate::session::View::Structured;
+                moving.runtime = crate::session::View::Structured;
             }
             {
                 let mut rows = state.instances.write().await;
@@ -2231,14 +2259,14 @@ mod tests {
                 *cached = moving.clone();
                 cached.status = crate::session::Status::Running;
                 if policy == "cityhall_terminal" {
-                    cached.view = crate::session::View::Structured;
+                    cached.runtime = crate::session::View::Structured;
                 }
             }
             source.update(|rows, groups| {
                 *rows.iter_mut().find(|row| row.id == moving.id).unwrap() = moving.clone();
                 let peer = rows.iter_mut().find(|row| row.id != moving.id).unwrap();
                 peer.title = "external peer title".into();
-                peer.view = crate::session::View::Structured;
+                peer.runtime = crate::session::View::Structured;
                 groups.push(crate::session::Group::new(
                     "external empty",
                     "external empty",
@@ -2804,7 +2832,7 @@ mod tests {
                 row.source_profile = profile.to_owned();
                 row.tool = "gemini".to_owned();
                 row.status = crate::session::Status::Stopped;
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 row.sandbox_store_generation = 0;
                 row.sandbox_info = Some(crate::session::SandboxInfo {
                     provider: None,

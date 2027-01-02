@@ -3242,7 +3242,7 @@ mod tests {
             instance.source_profile = profile.into();
             instance.scratch = true;
             if structured {
-                instance.view = crate::session::View::Structured;
+                instance.runtime = crate::session::View::Structured;
             }
             let old = crate::session::scratch::provision_scratch_dir(&instance.id).unwrap();
             let moved = old.with_file_name(format!("{}-moved", instance.id));
@@ -3377,8 +3377,8 @@ mod tests {
         struct ChildGuard(std::process::Child);
         impl Drop for ChildGuard {
             fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                _ = self.0.kill();
+                _ = self.0.wait();
             }
         }
         for irreversible in [true, false] {
@@ -3390,7 +3390,7 @@ mod tests {
             let storage = Storage::new_unwatched("purge-runner").unwrap();
             let mut instance = create_test_instance();
             instance.source_profile = "purge-runner".into();
-            instance.view = crate::session::View::Structured;
+            instance.runtime = crate::session::View::Structured;
             instance.scratch = true;
             let scratch = crate::session::scratch::provision_scratch_dir(&instance.id).unwrap();
             instance.project_path = scratch.to_string_lossy().into_owned();
@@ -3771,6 +3771,10 @@ mod tests {
 
         fn load(&self) -> Result<Vec<Instance>> {
             self.storage.load()
+        }
+
+        fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+            self.storage.try_load()
         }
 
         fn check_available(&self) -> Result<()> {
@@ -4675,7 +4679,7 @@ mod tests {
                                         Ok(())
                                     })
                                     .unwrap();
-                                let _ = event_tx.send(PathBuf::new());
+                                _ = event_tx.send(PathBuf::new());
                                 present
                             }))
                             .unwrap();
@@ -6345,7 +6349,7 @@ mod tests {
                 let result = perform_deletion(&request);
 
                 let survived = dir.join("file.txt").exists();
-                let _ = fs::remove_dir_all(&dir);
+                _ = fs::remove_dir_all(&dir);
                 assert!(survived, "scratch={scratch}: {dir:?} must survive");
                 assert_eq!(
                     result.errors.iter().any(|e| e.contains("scratch guard")),
