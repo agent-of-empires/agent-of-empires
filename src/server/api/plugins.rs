@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -256,9 +256,10 @@ fn declares_browser_open(manifest: &aoe_plugin_api::PluginManifest) -> bool {
 }
 
 const BRIDGE_SCRIPT_PATH: &str = "/plugin-page-bridge.js";
+static BRIDGE_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| include_str!("plugin_page_bridge.js").replace("</", "<\\/"));
 
-/// Chrome blocks an opaque frame from fetching the dashboard host, so a page that
-/// names the bridge script receives the script body instead of that tag.
+/// Inline the bridge so the opaque frame needs no request to the dashboard host.
 fn inline_page_bridge(html: &mut Vec<u8>) {
     let Ok(text) = std::str::from_utf8(html) else {
         return;
@@ -266,21 +267,7 @@ fn inline_page_bridge(html: &mut Vec<u8>) {
     if !text.contains(BRIDGE_SCRIPT_PATH) {
         return;
     }
-    let Some(source) = bridge_script_source() else {
-        return;
-    };
-    *html = replace_bridge_script_tags(text, BRIDGE_SCRIPT_PATH, &source).into_bytes();
-}
-
-fn bridge_script_source() -> Option<String> {
-    #[cfg(feature = "web")]
-    {
-        crate::server::assets::plugin_page_bridge_source()
-    }
-    #[cfg(not(feature = "web"))]
-    {
-        None
-    }
+    *html = replace_bridge_script_tags(text, BRIDGE_SCRIPT_PATH, &BRIDGE_SCRIPT).into_bytes();
 }
 
 /// Replaces each bridge script element, matching only a real `src` attribute of a real tag.
@@ -3584,7 +3571,6 @@ mod tests {
         assert_eq!(header("cache-control"), "private, no-store");
     }
 
-    #[cfg(feature = "web")]
     #[test]
     fn page_bridge_script_tag_is_inlined_and_other_srcs_stay() {
         let cases = [
@@ -4964,8 +4950,6 @@ id = "voice"
         }
     }
 
-    /// The relative tag is inlined on the real route. The opaque document never fetches it.
-    #[cfg(feature = "web")]
     #[tokio::test]
     #[serial_test::serial]
     async fn a_served_plugin_page_inlines_its_bridge_script_tag() {
