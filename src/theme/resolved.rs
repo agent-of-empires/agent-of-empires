@@ -320,7 +320,7 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     let backdrops = group_header_backdrops(deeper, elevated_2);
     let [row_wait_hover, row_open] = session_row_surfaces(waiting, deeper, theme.border);
     for (role, hue, row_fills, count_tint) in [
-        ("error", theme.error, &[][..], Some(10)),
+        ("error", theme.error, &[row_open][..], Some(10)),
         ("warning", theme.waiting, &[][..], None),
         ("unread", theme.unread, &[row_wait_hover][..], Some(10)),
         (
@@ -561,7 +561,7 @@ fn top_bar_surfaces(bg: Color, deeper: Color, border: Color, elevated_2: Color) 
 
 /// The fills under a sidebar row's text (`web/src/lib/sessionRowChrome.ts`): the hovered waiting tint, under an
 /// unread or waiting title while any Session in its workspace waits, and the open row's fill, under a waiting title
-/// and under the Running, Starting and Stopped words the open row shows on a phone.
+/// and under the status words the open row shows on a phone.
 fn session_row_surfaces(waiting: Color, deeper: Color, border: Color) -> [Color; 2] {
     [
         composite(waiting, deeper, 0.2),
@@ -880,7 +880,8 @@ mod tests {
             );
             // Status text on the page, cards and sidebar, and on its own hue's /10 and /15 tints over the page
             // and the sidebar (notices and other tinted labels); unread and waiting titles also on a row's
-            // hovered waiting tint, and waiting titles on the open row's fill. Group header counts have their own pair.
+            // hovered waiting tint, and error and waiting titles plus the phone status words on the open row's
+            // fill. Group header counts have their own pair.
             let (page, sidebar) = (var("--color-surface-900"), var("--color-surface-950"));
             for role in [
                 "error", "warning", "unread", "waiting", "running", "starting", "stopped",
@@ -917,7 +918,11 @@ mod tests {
                     }),
                 )
                 .chain(
-                    (matches!(role, "waiting" | "running" | "starting" | "stopped")).then(|| {
+                    (matches!(
+                        role,
+                        "error" | "waiting" | "running" | "starting" | "stopped"
+                    ))
+                    .then(|| {
                         (
                             composite(var("--color-surface-700"), sidebar, 0.7),
                             "surface-700/70 over surface-950",
