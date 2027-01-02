@@ -51,7 +51,7 @@ export default defineConfig({
     {
       name: "mocked",
       testDir: "./tests",
-      testIgnore: ["**/live/**", "**/capture/**"],
+      testIgnore: ["**/live/**", "**/capture/**", "**/platform/**"],
       testMatch: "**/*.spec.ts",
       use: {
         ...sharedUse,

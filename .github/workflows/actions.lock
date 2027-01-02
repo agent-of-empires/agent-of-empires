@@ -83,7 +83,6 @@ workflows:
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
-        - 'actions/setup-node@v7.2.0'
         - 'dtolnay/rust-toolchain@master'
         - 'softprops/action-gh-release@v3.0.6'
         - 'taiki-e/install-action@v2.91.1'
@@ -94,6 +93,13 @@ workflows:
     '.github/workflows/nix-npm-hash.yml':
         - 'actions/checkout@v7.0.1'
         - 'nixbuild/nix-quick-install-action@v35'
+    '.github/workflows/platform-tests.yml':
+        - 'actions/cache@v6.1.0'
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-node@v7.2.0'
+        - 'actions/upload-artifact@v7.0.2'
+        - 'dtolnay/rust-toolchain@master'
+        - 'taiki-e/install-action@v2.91.1'
     '.github/workflows/pr-template-check.yml':
         - 'actions/github-script@v9.0.0'
     '.github/workflows/pr-title-check.yml':
