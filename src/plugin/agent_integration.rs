@@ -192,6 +192,9 @@ fn matches_bundled_store(entry: &AgentIntegrationContribution) -> bool {
 
 /// The first API whose hosts apply a store on a plugin's own tool.
 const OWN_STORE_API: u32 = 76;
+const STORE_REFUSAL: &str = "a store needs api_version 76 and a variable no built-in agent uses on a plugin's own tool, and on a bundled tool a reserved-namespace takeover that equals the fallback's";
+const BUNDLED_REFUSAL: &str =
+    "only plugin ids in the reserved aoe.* or agent-of-empires.* namespace can replace a bundled fallback";
 
 /// The variables core routes a native agent's store or hooks by. Another tool sharing one would
 /// keep its conversations and hooks in that agent's directory.
@@ -231,13 +234,22 @@ pub(crate) fn store_allowed(
     manifest: &aoe_plugin_api::PluginManifest,
     entry: &AgentIntegrationContribution,
 ) -> bool {
+    store_allowed_for(&manifest.id, manifest.api_version, entry)
+}
+
+fn store_allowed_for(
+    id: &aoe_plugin_api::PluginId,
+    api_version: u32,
+    entry: &AgentIntegrationContribution,
+) -> bool {
+    let Some(store) = &entry.store else {
+        return true;
+    };
     if super::bundled_agents::contains(&entry.tool) {
-        manifest.id.is_reserved_namespace() && matches_bundled_store(entry)
+        id.is_reserved_namespace() && matches_bundled_store(entry)
     } else {
-        manifest.api_version >= OWN_STORE_API
-            && entry.store.as_ref().is_none_or(|store| {
-                !NATIVE_STORE_VARIABLES.contains(&store.config_dir_env.as_str())
-            })
+        api_version >= OWN_STORE_API
+            && !NATIVE_STORE_VARIABLES.contains(&store.config_dir_env.as_str())
     }
 }
 
@@ -261,19 +273,33 @@ pub(crate) fn applies_store(
 }
 
 fn store_refused(plugin: &super::LoadedPlugin, entry: &AgentIntegrationContribution) -> bool {
-    if entry.store.is_none() {
-        return false;
-    }
     let allowed = store_allowed(&plugin.manifest, entry);
     if !allowed {
-        warn_reserved(
-            plugin.id(),
-            &entry.tool,
-            &entry.tool,
-            "a store needs api_version 76 and a variable no built-in agent uses on a plugin's own tool, and on a bundled tool a reserved-namespace takeover that equals the fallback's",
-        );
+        warn_reserved(plugin.id(), &entry.tool, &entry.tool, STORE_REFUSAL);
     }
     !allowed
+}
+
+/// Pure manifest-level launch admission. Keep warnings in the runtime caller,
+/// not in a consent preview of an as-yet unapproved plugin.
+fn launch_declaration_admission(
+    id: &aoe_plugin_api::PluginId,
+    api_version: u32,
+    entry: &AgentIntegrationContribution,
+) -> Result<bool, &'static str> {
+    if !store_allowed_for(id, api_version, entry) {
+        return Err(STORE_REFUSAL);
+    }
+    if !super::bundled_agents::contains(&entry.tool) {
+        return Ok(true);
+    }
+    if api_version < 21 || !claims_bundled(entry) {
+        return Ok(false);
+    }
+    if !id.is_reserved_namespace() {
+        return Err(BUNDLED_REFUSAL);
+    }
+    Ok(true)
 }
 
 /// Whether `entry` of an active `plugin` is a usable launch declaration. A
@@ -283,25 +309,13 @@ fn launch_declaration_applies(
     plugin: &super::LoadedPlugin,
     entry: &AgentIntegrationContribution,
 ) -> bool {
-    if store_refused(plugin, entry) {
-        return false;
+    match launch_declaration_admission(&plugin.manifest.id, plugin.manifest.api_version, entry) {
+        Ok(applies) => applies,
+        Err(reason) => {
+            warn_reserved(plugin.id(), &entry.tool, &entry.tool, reason);
+            false
+        }
     }
-    if !super::bundled_agents::contains(&entry.tool) {
-        return true;
-    }
-    if plugin.manifest.api_version < 21 || !claims_bundled(entry) {
-        return false;
-    }
-    if !plugin.manifest.id.is_reserved_namespace() {
-        warn_reserved(
-            plugin.id(),
-            &entry.tool,
-            &entry.tool,
-            "only plugin ids in the reserved aoe.* or agent-of-empires.* namespace can replace a bundled fallback",
-        );
-        return false;
-    }
-    true
 }
 
 /// Whether `entry`'s `acp` part of an active `plugin` may provide its tool's ACP agent.
@@ -317,7 +331,7 @@ pub(crate) fn acp_declaration_applies(
     let (reserved, reason) = if super::bundled_agents::contains(&entry.tool) {
         (
             (!plugin.manifest.id.is_reserved_namespace()).then_some(entry.tool.as_str()),
-            "only plugin ids in the reserved aoe.* or agent-of-empires.* namespace can replace a bundled fallback",
+            BUNDLED_REFUSAL,
         )
     } else {
         (reserved_builtin(&entry.tool), NAME_COLLISION)
@@ -680,8 +694,7 @@ impl DeclaredAgent {
         let data = super::agent_definition::DefinitionData::new(entry);
         let status = self.reports_status();
         let mut definition = data.definition(entry, status)?;
-        definition.mounts_hook_dir =
-            status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
+        definition.mounts_hook_dir = mounts_session_hook_dir(status, entry, &definition);
         // A takeover that declares no fork keeps the fallback's whole fork. The argv
         // grammar and the store, which every route reads by native identity and stored
         // conversations resume on, always stay the fallback's.
@@ -1616,8 +1629,69 @@ pub fn host_terminal_consent_line(
     })
 }
 
-/// Display every declaration without interpreting its contents as terminal control sequences.
+fn mounts_session_hook_dir(
+    reports_status: bool,
+    entry: &AgentIntegrationContribution,
+    definition: &crate::agents::AgentDef,
+) -> bool {
+    reports_status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar()
+}
+
+/// Use the same mount decision as a declared agent launch, before display escaping.
+pub(crate) fn sandbox_report_tools(
+    plugin_id: &str,
+    api_version: u32,
+    integrations: &[AgentIntegrationContribution],
+    capabilities: &[String],
+) -> Vec<String> {
+    let Ok(id) = aoe_plugin_api::PluginId::new(plugin_id) else {
+        return Vec::new();
+    };
+    let reports_status = capabilities.iter().any(|cap| cap == "session.integration");
+    integrations
+        .iter()
+        .filter(|entry| {
+            if claims_host_terminal(plugin_id, entry)
+                || reserved_builtin(&entry.tool).is_some()
+                || launch_declaration_admission(&id, api_version, entry) != Ok(true)
+            {
+                return false;
+            }
+            let data = super::agent_definition::DefinitionData::new(entry);
+            data.definition(entry, reports_status)
+                .is_some_and(|definition| {
+                    !definition.host_only
+                        && mounts_session_hook_dir(reports_status, entry, &definition)
+                })
+        })
+        .map(|entry| entry.tool.clone())
+        .collect()
+}
+
+#[cfg(test)]
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
+    let reports = sandbox_report_tools(
+        plugin_id,
+        aoe_plugin_api::API_VERSION,
+        std::slice::from_ref(integration),
+        &[],
+    );
+    consent_lines_with_report_eligibility(
+        plugin_id,
+        integration,
+        Some(!reports.is_empty()),
+        crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
+    )
+}
+
+/// Display every declaration without interpreting its contents as terminal control sequences.
+/// Eligibility comes from the unescaped manifest and requested capabilities.
+pub fn consent_lines_with_report_eligibility(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+    report_eligibility: Option<bool>,
+    report_dir: &str,
+) -> Vec<String> {
     let mut lines = vec![format!(
         "{}: {}",
         display_command(&integration.tool),
@@ -1812,16 +1886,18 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ));
         }
     }
-    // A host-only declaration has no sandbox to report from.
-    if !integration
-        .launch
-        .as_ref()
-        .is_some_and(|launch| launch.host_only)
-    {
+    if report_eligibility == Some(true) {
         lines.push(format!(
             "  sandbox reports: {}/<session id>",
-            crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER
+            display_command(report_dir)
         ));
+    } else if report_eligibility.is_none()
+        && !integration
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.host_only)
+    {
+        lines.push("  sandbox report mount eligibility unavailable".into());
     }
     if !integration.provider_versions.is_empty() {
         lines.push(format!(
@@ -3917,6 +3993,91 @@ provider_versions = [">=1.0.0"]
                  so it has no reason to mount"
             );
         }
+    }
+
+    #[test]
+    fn consent_matches_sandbox_capture_report_mount() {
+        for sandbox in ["pane_scoped", "unsupported"] {
+            let agent = declared_extension_sidecar("pane_scoped", sandbox);
+            let reports = consent_lines(agent.plugin_id(), agent.contribution())
+                .iter()
+                .any(|line| line.starts_with("  sandbox reports:"));
+            assert_eq!(reports, agent.writes_session_hook_dir(), "{sandbox}");
+        }
+    }
+
+    #[test]
+    fn sandbox_report_disclosure_accounts_for_other_mount_reasons() {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.report"
+name = "Report"
+version = "1.0.0"
+api_version = 74
+[[agent_integrations]]
+tool = "launch-only"
+command = "launch-only"
+[[agent_integrations]]
+tool = "with-hooks"
+command = "with-hooks"
+[agent_integrations.hooks]
+settings_rel_path = ".with-hooks/settings.json"
+format = "json_settings"
+[[agent_integrations.hooks.events]]
+event = "Stop"
+status = "idle"
+[[agent_integrations]]
+tool = "host-only"
+command = "host-only"
+[agent_integrations.launch]
+host_only = true
+[[agent_integrations]]
+tool = "no-launch"
+"#,
+        )
+        .unwrap();
+        let tools = |capabilities: &[String]| {
+            sandbox_report_tools(
+                "acme.report",
+                manifest.api_version,
+                &manifest.agent_integrations,
+                capabilities,
+            )
+        };
+        assert_eq!(tools(&[]), ["with-hooks"]);
+        assert_eq!(
+            tools(&["session.integration".into()]),
+            ["launch-only", "with-hooks"]
+        );
+        let host_terminal = AgentIntegrationContribution {
+            tool: "prime-agent".into(),
+            command: Some("prime-agent".into()),
+            launch: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(claims_host_terminal(
+            "agent-of-empires.prime-agent",
+            &host_terminal
+        ));
+        assert!(sandbox_report_tools(
+            "agent-of-empires.prime-agent",
+            aoe_plugin_api::API_VERSION,
+            &[host_terminal],
+            &["session.integration".into()]
+        )
+        .is_empty());
+        let legacy = consent_lines_with_report_eligibility(
+            "acme.report",
+            &manifest.agent_integrations[0],
+            None,
+            crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
+        );
+        assert!(legacy
+            .iter()
+            .any(|line| line.contains("eligibility unavailable")));
+        assert!(!legacy
+            .iter()
+            .any(|line| line.starts_with("  sandbox reports:")));
     }
 
     #[test]
@@ -7253,6 +7414,35 @@ switches = ["--verbose", "--session"]
     }
 
     #[test]
+    fn report_consent_matches_launch_admission() {
+        for (id, api, tool, shape) in [
+            ("aoe.x", 28, "claude", "launch command status"),
+            ("acme.x", 28, "claude", "launch command status"),
+            ("aoe.x", 20, "claude", "launch command status"),
+            ("aoe.x", 28, "claude", "command status"),
+            ("aoe.x", 28, "claude", "launch status"),
+            ("acme.x", 28, "claude-code", "launch command status"),
+            ("acme.x", 28, "example-helper", "launch command status"),
+        ] {
+            let registry = test_registry(&[(bundled_manifest(id, api, tool, shape), true)]);
+            let entry = &registry.all()[0].manifest.agent_integrations[0];
+            let mounts = declared_agent(registry.clone(), tool, std::iter::empty())
+                .is_some_and(|agent| agent.writes_session_hook_dir());
+            assert_eq!(
+                sandbox_report_tools(
+                    id,
+                    api,
+                    std::slice::from_ref(entry),
+                    &["session.integration".into()]
+                )
+                .contains(&tool.to_string()),
+                mounts,
+                "{id} {api} {tool} {shape}"
+            );
+        }
+    }
+
+    #[test]
     fn a_store_applies_on_an_own_tool_or_when_it_equals_the_bundled_fallback() {
         const CLAUDE: &str = "CLAUDE_CONFIG_DIR";
         let bundled = Some("projects/{cwd}/{id}.jsonl");
@@ -7314,7 +7504,7 @@ switches = ["--verbose", "--session"]
             let files = files.map_or(String::new(), |files| format!("transcript = \"{files}\"\n"));
             let manifest = format!(
                 "{}[agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\npin_per_conversation = true\n{files}",
-                bundled_manifest(id, api, tool, "launch command")
+                bundled_manifest(id, api, tool, "launch command status")
             );
             let registry = test_registry(&[(manifest, true)]);
             let plugin = &registry.all()[0];
@@ -7331,6 +7521,25 @@ switches = ["--verbose", "--session"]
             );
             let agent = declared_agent(registry.clone(), tool, std::iter::empty());
             assert_eq!(agent.is_some(), applies, "{id} {var} {files}");
+            let mounts = agent.is_some_and(|agent| agent.writes_session_hook_dir());
+            assert_eq!(mounts, applies, "{id} {var} {files}");
+            let capabilities: Vec<_> = plugin
+                .manifest
+                .capabilities
+                .iter()
+                .map(|cap| cap.as_str().to_owned())
+                .collect();
+            assert_eq!(
+                sandbox_report_tools(
+                    plugin.id(),
+                    plugin.manifest.api_version,
+                    std::slice::from_ref(entry),
+                    &capabilities,
+                )
+                .contains(&entry.tool),
+                mounts,
+                "{id} {var} {files}"
+            );
         }
     }
 }

@@ -307,19 +307,22 @@ fn read_yes(input: &mut impl io::BufRead) -> io::Result<bool> {
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
-/// The rows every other prompt shows for an agent declaration, under the CLI's own heading.
+/// The shared disclosure rows for an agent declaration, under the CLI's own heading.
 fn agent_lines(
     id: &str,
-    integrations: &[aoe_plugin_api::agent_integration::AgentIntegrationContribution],
+    integration: &aoe_plugin_api::agent_integration::AgentIntegrationContribution,
+    sandbox_report_tools: Option<&[String]>,
+    sandbox_report_dir: &str,
 ) -> Vec<String> {
-    integrations
-        .iter()
-        .flat_map(|integration| {
-            let mut lines = crate::plugin::agent_integration::consent_lines(id, integration);
-            lines[0].insert_str(0, "  agent command (runs as your user, unsandboxed): ");
-            lines
-        })
-        .collect()
+    let eligibility = sandbox_report_tools.map(|tools| tools.contains(&integration.tool));
+    let mut lines = crate::plugin::agent_integration::consent_lines_with_report_eligibility(
+        id,
+        integration,
+        eligibility,
+        sandbox_report_dir,
+    );
+    lines[0].insert_str(0, "  agent command (runs as your user, unsandboxed): ");
+    lines
 }
 
 fn disclose(
@@ -328,6 +331,8 @@ fn disclose(
     ui: &[UiView],
     build_steps: &[String],
     integrations: &[aoe_plugin_api::agent_integration::AgentIntegrationContribution],
+    sandbox_report_tools: Option<&[String]>,
+    sandbox_report_dir: &str,
 ) {
     println!("Plugin {id}:");
     for capability in capabilities {
@@ -345,8 +350,10 @@ fn disclose(
     for command in build_steps {
         println!("  build (runs now as your user, unsandboxed): {command}");
     }
-    for line in agent_lines(id, integrations) {
-        println!("{line}");
+    for integration in integrations {
+        for line in agent_lines(id, integration, sandbox_report_tools, sandbox_report_dir) {
+            println!("{line}");
+        }
     }
     println!("Only install plugins you trust. Workers and build steps are not contained by capability checks or OS sandboxing.");
 }
@@ -387,6 +394,8 @@ async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
         &consent.ui,
         &consent.build_steps,
         &consent.agent_integrations,
+        consent.sandbox_report_tools.as_deref(),
+        &consent.sandbox_report_dir,
     );
     let needs_consent = !consent.capabilities.is_empty()
         || !consent.ui.is_empty()
@@ -458,6 +467,8 @@ async fn run_update(id: &str, yes: bool) -> Result<()> {
                 &consent.ui,
                 &consent.build_steps,
                 &consent.agent_integrations,
+                consent.sandbox_report_tools.as_deref(),
+                &consent.sandbox_report_dir,
             );
             if !yes && !confirm("Approve this update?", PLUGIN_NO_TERMINAL)? {
                 bail!("update cancelled; the installed version is unchanged");
@@ -609,7 +620,7 @@ mod tests {
              config_dir_env = \"EXAMPLE_HOME\"\ndefault_dir = \".example\"\n",
         )
         .unwrap();
-        let lines = agent_lines("acme.x", &[integration]);
+        let lines = agent_lines("acme.x", &integration, Some(&[]), "/daemon/report-mount");
         assert_eq!(
             lines[0],
             "  agent command (runs as your user, unsandboxed): example: example"
@@ -620,6 +631,39 @@ mod tests {
                 .any(|line| line.contains("conversation store: ~/.example or $EXAMPLE_HOME")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn sandbox_report_consent_uses_daemon_eligibility() {
+        let eligible = ["reporting-agent".to_owned(), "other-agent".to_owned()];
+        for (tool, host_only, tools, expected) in [
+            (
+                "reporting-agent",
+                false,
+                Some(eligible.as_slice()),
+                Some("  sandbox reports: /daemon/report-mount/<session id>"),
+            ),
+            ("reporting", false, Some(eligible.as_slice()), None),
+            ("reporting-agent", false, Some(&[]), None),
+            (
+                "reporting-agent",
+                false,
+                None,
+                Some("  sandbox report mount eligibility unavailable"),
+            ),
+            ("host-agent", true, None, None),
+        ] {
+            let integration = toml::from_str(&format!(
+                "tool = {tool:?}\ncommand = {tool:?}\n[launch]\nhost_only = {host_only}\n"
+            ))
+            .unwrap();
+            let lines = agent_lines("acme.x", &integration, tools, "/daemon/report-mount");
+            let report_lines = lines.iter().map(String::as_str).filter(|line| {
+                line.starts_with("  sandbox reports:")
+                    || line.starts_with("  sandbox report mount eligibility")
+            });
+            assert!(report_lines.eq(expected), "{tool}: {lines:?}");
+        }
     }
 
     #[test]

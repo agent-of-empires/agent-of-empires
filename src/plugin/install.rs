@@ -905,6 +905,9 @@ pub struct UpdateConsent {
     pub ui: Vec<UiView>,
     pub build_steps: Vec<String>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Tools whose declared sandbox launches receive the writable report directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_report_tools: Option<Vec<String>>,
     /// Where a sandboxed provider's reports are read, as the container sees it.
     pub sandbox_report_dir: String,
     pub runtime_change: Option<String>,
@@ -1007,6 +1010,9 @@ pub struct InstallConsent {
     pub ui: Vec<UiView>,
     pub build_steps: Vec<String>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Tools whose declared sandbox launches receive the writable report directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_report_tools: Option<Vec<String>>,
     /// Where a sandboxed provider's reports are read, as the container sees it.
     pub sandbox_report_dir: String,
     pub fingerprint: String,
@@ -1376,13 +1382,7 @@ pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<Install
             ) {
             true
         } else {
-            confirm_capabilities(
-                &prepared.id,
-                &prepared.capabilities,
-                &prepared.fetched.manifest.ui,
-                build,
-                &applied_integrations(&prepared.fetched.manifest),
-            )?
+            confirm_capabilities(&prepared.fetched.manifest, &prepared.capabilities, build)?
         };
         if !granted {
             bail!("install cancelled; no capabilities were granted");
@@ -1415,6 +1415,12 @@ pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<Install
 pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
     let operation = begin_operation()?;
     let p = prepare_install(input, dev, Some(operation)).await?;
+    let sandbox_report_tools = super::agent_integration::sandbox_report_tools(
+        &p.id,
+        p.fetched.manifest.api_version,
+        &p.fetched.manifest.agent_integrations,
+        &p.capabilities,
+    );
     let consent = InstallConsent {
         id: p.id.clone(),
         version: p.fetched.manifest.version.clone(),
@@ -1429,6 +1435,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
             .map(|s| s.command.join(" "))
             .collect(),
         agent_integrations: disclosure_integrations(&p.fetched.manifest),
+        sandbox_report_tools: Some(sandbox_report_tools),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         fingerprint: p.fingerprint,
     };
@@ -1534,13 +1541,6 @@ fn applied_integration(
         out.sandbox_mounts.clear();
     }
     out
-}
-
-fn applied_integrations(manifest: &PluginManifest) -> Vec<AgentIntegrationContribution> {
-    let entries = manifest.agent_integrations.iter();
-    entries
-        .map(|entry| applied_integration(manifest, entry))
-        .collect()
 }
 
 /// The consent structures serialize to the CLI/TUI/web disclosures, so their
@@ -2023,11 +2023,9 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
         Ok(if prepared.needs_consent {
             if mode == ConsentMode::AssumeYes
                 || confirm_capabilities(
-                    id,
+                    &prepared.fetched.manifest,
                     &prepared.capabilities,
-                    &prepared.fetched.manifest.ui,
                     build_steps(&prepared.fetched.manifest),
-                    &applied_integrations(&prepared.fetched.manifest),
                 )?
             {
                 Some(CapabilityGrant {
@@ -2133,6 +2131,12 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
             .map(|s| s.command.join(" "))
             .collect(),
         agent_integrations: disclosure_integrations(&p.fetched.manifest),
+        sandbox_report_tools: Some(super::agent_integration::sandbox_report_tools(
+            &p.id,
+            p.fetched.manifest.api_version,
+            &p.fetched.manifest.agent_integrations,
+            &p.capabilities,
+        )),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
@@ -2250,6 +2254,9 @@ pub struct ReapproveConsent {
     pub capabilities: Vec<String>,
     pub ui: Vec<UiView>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
+    /// Tools whose declared sandbox launches receive the writable report directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_report_tools: Option<Vec<String>>,
     pub fingerprint: String,
     /// The adapter input digests this approval grants.
     pub adapter_digests: BTreeMap<String, String>,
@@ -2315,6 +2322,12 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         capabilities: grant.capabilities.clone(),
         ui: ui_views(&plugin.manifest.ui),
         agent_integrations: disclosure_integrations(&plugin.manifest),
+        sandbox_report_tools: Some(super::agent_integration::sandbox_report_tools(
+            id,
+            plugin.manifest.api_version,
+            &plugin.manifest.agent_integrations,
+            &grant.capabilities,
+        )),
         fingerprint: format!("{policy}|{files}"),
         adapter_digests: grant.adapter_digests.clone(),
         changed_files,
@@ -2989,12 +3002,11 @@ fn install_needs_consent(
 }
 
 fn confirm_capabilities(
-    id: &str,
+    manifest: &PluginManifest,
     capabilities: &[String],
-    ui: &[UiContribution],
     build: &[BuildStep],
-    integrations: &[AgentIntegrationContribution],
 ) -> Result<bool> {
+    let id = manifest.id.as_str();
     if !io::stdin().is_terminal() {
         bail!(
             "{id} declares plugin access or executable commands but stdin is not a terminal; re-run with --yes to approve them",
@@ -3006,9 +3018,9 @@ fn confirm_capabilities(
             println!("  - {capability}");
         }
     }
-    if !ui.is_empty() {
+    if !manifest.ui.is_empty() {
         println!("Plugin {id} will add UI elements to these dashboard slots:");
-        for u in ui {
+        for u in &manifest.ui {
             println!("  - {} ({})", u.slot.as_str(), u.id);
             if let Some(command) = terminal_command(u) {
                 println!("    opening it in the terminal runs, as you and unsandboxed: {command}");
@@ -3024,10 +3036,21 @@ fn confirm_capabilities(
             println!("  $ {}", step.command.join(" "));
         }
     }
-    if !integrations.is_empty() {
+    if !manifest.agent_integrations.is_empty() {
         println!("Plugin {id} declares these agent behaviors (commands run as you, unsandboxed):");
-        for integration in integrations {
-            for line in super::agent_integration::consent_lines(id, integration) {
+        let report_tools = super::agent_integration::sandbox_report_tools(
+            id,
+            manifest.api_version,
+            &manifest.agent_integrations,
+            capabilities,
+        );
+        for integration in &manifest.agent_integrations {
+            for line in super::agent_integration::consent_lines_with_report_eligibility(
+                id,
+                &applied_integration(manifest, integration),
+                Some(report_tools.contains(&integration.tool)),
+                crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
+            ) {
                 println!("  {line}");
             }
         }
@@ -5308,6 +5331,77 @@ mod tests {
         assert!(err.contains("plugin requires aoe"), "{err}");
 
         assert!(reject_incompatible_host(&manifest_with_aoe_version(None)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn consent_previews_report_the_writable_sandbox_tools() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = tempfile::tempdir().unwrap();
+        let input = source.path().to_str().unwrap();
+        let id = "acme.report-preview";
+        let write_manifest = |version: &str, host_capture: &str, sandbox_capture: &str| {
+            let integration = |tool: &str, capture: &str| {
+                format!(
+                    r#"
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "{capture}"
+"#
+                )
+            };
+            let manifest = format!(
+                r#"id = "{id}"
+name = "Report Preview"
+version = "{version}"
+api_version = 34
+{}{}{}"#,
+                integration("helper-host", host_capture),
+                integration("helper-sandbox", sandbox_capture),
+                integration("claude", "pane_scoped"),
+            );
+            std::fs::write(source.path().join("aoe-plugin.toml"), manifest).unwrap();
+        };
+        write_manifest("1.0.0", "unsupported", "pane_scoped");
+        let install = preview_install(input, false).await.unwrap();
+        assert_eq!(
+            install.sandbox_report_tools,
+            Some(vec!["helper-sandbox".into()])
+        );
+        apply_install(input, &install.fingerprint, false, OperationLog::Inherit)
+            .await
+            .unwrap();
+        assert_eq!(
+            reapprove_consent(id).unwrap().sandbox_report_tools,
+            Some(vec!["helper-sandbox".into()])
+        );
+
+        // Changing the declared capture contexts reverses which writable mount
+        // the next approval would grant.
+        write_manifest("2.0.0", "pane_scoped", "unsupported");
+        let UpdatePreview::ConsentRequired { consent, .. } =
+            preview_update(id, true).await.unwrap()
+        else {
+            panic!("changed capture declaration must require approval");
+        };
+        assert_eq!(
+            consent.sandbox_report_tools,
+            Some(vec!["helper-host".into()])
+        );
+        // Previewing the update must not change the installed declaration.
+        assert_eq!(
+            reapprove_consent(id).unwrap().sandbox_report_tools,
+            Some(vec!["helper-sandbox".into()])
+        );
     }
 
     #[test]
