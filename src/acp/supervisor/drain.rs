@@ -4480,6 +4480,7 @@ mod tests {
                 tool_call_id: None,
                 description: None,
                 workflow: None,
+                label: None,
                 started_at: Some(crate::time::Timestamp::now()),
             },
         ] {

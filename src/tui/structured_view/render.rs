@@ -1988,31 +1988,84 @@ pub(super) fn wrap_line_into(mut line: Line<'static>, width: u16, out: &mut Vec<
     emit(&row, out);
 }
 
-/// One-line, clipped text for a status badge.
-fn badge_text(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.char_indices().nth(24) {
-        Some((end, _)) => format!("{}...", &flat[..end]),
-        None => flat,
-    }
+fn badge_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Badges for open background tasks, workflow runs, a pending wakeup and an
-/// armed monitor.
+/// Keep the lifecycle badge's 24-character budget without cutting a grapheme.
+fn lifecycle_label(text: &str) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let mut flat = badge_line(text);
+    if let Some((limit, _)) = flat.char_indices().nth(24) {
+        let end = flat
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .take_while(|&i| i <= limit)
+            .last()
+            .unwrap_or(0);
+        flat.truncate(end);
+        flat.push_str("...");
+    }
+    flat
+}
+
+fn task_label(text: &str, max_cells: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let mut flat = badge_line(text);
+    let short = flat
+        .grapheme_indices(true)
+        .nth(24)
+        .filter(|(end, _)| painted_cells(&flat[..*end]) + 3 <= max_cells);
+    if let Some((end, _)) = short {
+        flat.truncate(end);
+        flat.push_str("...");
+    } else if painted_cells(&flat) > max_cells {
+        return truncate_to_width(&flat, max_cells);
+    }
+    flat
+}
+
+fn task_badge(
+    tasks: &[crate::acp::state::BackgroundTaskRecord],
+    cells: usize,
+    plugin_cells: usize,
+) -> Option<String> {
+    let count = match tasks {
+        [] => return None,
+        [task] => {
+            const PREFIX: &str = "1 task: ";
+            // The description may grow only into cells unused by plugin indicators.
+            let label_cells = cells.saturating_sub(plugin_cells);
+            if label_cells > PREFIX.len() {
+                let label = task
+                    .label
+                    .as_deref()
+                    .filter(|label| !label.trim().is_empty())
+                    .unwrap_or(&task.task_id);
+                let text = task_label(label, label_cells - PREFIX.len());
+                if !text.is_empty() && text != "…" {
+                    return Some(format!("{PREFIX}{text}"));
+                }
+            }
+            "1 task".to_string()
+        }
+        tasks => format!("{} tasks", tasks.len()),
+    };
+    (count.len() <= cells).then_some(count)
+}
+
+/// Badges for workflow runs, a pending wakeup and an armed monitor.
 fn lifecycle_badges(t: &super::reducer::AcpTranscript, now: crate::time::Timestamp) -> Vec<String> {
     let mut badges = Vec::new();
-    match t.background_task_count {
-        0 => {}
-        1 => badges.push("1 task".to_string()),
-        n => badges.push(format!("{n} tasks")),
-    }
     match t.lifecycle_runs.as_slice() {
         [] => {}
         [run] => {
             let mut badge = "workflow".to_string();
             if let Some(p) = &run.progress {
                 if let Some(label) = p.label.as_deref().filter(|l| !l.is_empty()) {
-                    badge = format!("{badge} {}", badge_text(label));
+                    badge = format!("{badge} {}", lifecycle_label(label));
                 }
                 if let (Some(done), Some(total)) = (p.completed, p.total) {
                     badge = format!("{badge} {done}/{total}");
@@ -2026,13 +2079,13 @@ fn lifecycle_badges(t: &super::reducer::AcpTranscript, now: crate::time::Timesta
         let mins = ((w.at - now).whole_seconds() + 59) / 60;
         let mut badge = format!("wakeup in {mins}m");
         if let Some(reason) = w.reason.as_deref().filter(|r| !r.is_empty()) {
-            badge = format!("{badge}: {}", badge_text(reason));
+            badge = format!("{badge}: {}", lifecycle_label(reason));
         }
         badges.push(badge);
     }
     if let Some(m) = &t.armed_monitor {
         badges.push(match m.description.as_deref().filter(|d| !d.is_empty()) {
-            Some(d) => format!("monitor: {}", badge_text(d)),
+            Some(d) => format!("monitor: {}", lifecycle_label(d)),
             None => "monitor".to_string(),
         });
     }
@@ -2163,12 +2216,14 @@ fn render_status(
             Style::default().fg(theme.hint),
         ));
     }
-    for badge in lifecycle_badges(&state.transcript, crate::time::Timestamp::now()) {
-        spans.push(Span::styled(
-            format!("· {badge} "),
-            Style::default().fg(theme.hint),
-        ));
-    }
+    let badge_span = |badge| Span::styled(format!("· {badge} "), Style::default().fg(theme.hint));
+    let task_slot = spans.len();
+    spans.extend(
+        lifecycle_badges(&state.transcript, crate::time::Timestamp::now())
+            .into_iter()
+            .map(badge_span),
+    );
+    let lifecycle_end = spans.len();
     // Plugin status-bar segments and this session's badges; icons, tooltips,
     // and links have no terminal surface.
     let chips = |slot| plugin_ui::by_order(plugin_ui::global_entries(&state.plugin_ui, slot));
@@ -2258,6 +2313,30 @@ fn render_status(
             ))),
             hint_area,
         );
+    }
+    if !state.transcript.background_tasks.is_empty() {
+        // Drop the final badge's renderer-added space, not inter-badge spacing.
+        if let Some(last) = spans[task_slot..].last_mut() {
+            let text = last.content.to_mut();
+            text.truncate(text.len() - 1);
+        }
+        let width_of = |slice: &[Span]| -> usize {
+            slice.iter().map(|span| painted_cells(&span.content)).sum()
+        };
+        let occupied = width_of(&spans[..lifecycle_end]);
+        let spacer = if task_slot < spans.len() { " " } else { "" };
+        let cells = usize::from(left_area.width)
+            .saturating_sub(occupied + painted_cells("· ") + spacer.len());
+        let plugin_cells = width_of(&spans[lifecycle_end..]);
+        if let Some(badge) = task_badge(&state.transcript.background_tasks, cells, plugin_cells) {
+            spans.insert(
+                task_slot,
+                Span::styled(
+                    format!("· {badge}{spacer}"),
+                    Style::default().fg(theme.hint),
+                ),
+            );
+        }
     }
     let para = Paragraph::new(Line::from(spans));
     frame.render_widget(para, left_area);
@@ -3574,6 +3653,216 @@ mod tests {
 
     fn render_dump(state: &StructuredViewState, w: u16, h: u16) -> String {
         render_rows(state, w, h, true).concat()
+    }
+
+    #[test]
+    fn background_task_badges_show_short_labels_or_ids() {
+        let mut state = test_state();
+        for (label, expected) in [
+            (Some("check\n  build"), "check build"),
+            (None, "task-1"),
+            (Some(" \t\n"), "task-1"),
+            (
+                Some("abcdefghijklmnopqrstuvwxyz"),
+                "abcdefghijklmnopqrstuvwx...",
+            ),
+        ] {
+            state.transcript.background_tasks = vec![serde_json::from_value(serde_json::json!({
+                "task_id": "task-1",
+                "command": "native command must not appear",
+                "label": label,
+                "status": "running"
+            }))
+            .unwrap()];
+            let out = render_dump(&state, 120, 20);
+            assert!(out.contains(&format!("1 task: {expected}")), "{out}");
+            assert!(!out.contains("native command"), "{out}");
+            if let Some(label) = label.filter(|label| label.len() > 24) {
+                assert!(!out.contains(label), "{out}");
+            }
+        }
+        state
+            .transcript
+            .background_tasks
+            .push(state.transcript.background_tasks[0].clone());
+        let out = render_dump(&state, 120, 20);
+        assert!(out.contains("2 tasks"), "{out}");
+        assert!(!out.contains("1 task:"), "{out}");
+        state.transcript.background_tasks.clear();
+        let out = render_dump(&state, 120, 20);
+        assert!(!out.contains("tasks") && !out.contains("1 task:"), "{out}");
+    }
+
+    #[test]
+    fn compact_task_badge_fits_at_the_end_of_the_status_row() {
+        let mut state = test_state();
+        state.transcript.background_tasks = vec![serde_json::from_value(serde_json::json!({
+            "task_id": "task-1",
+            "command": "",
+            "label": "check build",
+            "status": "running"
+        }))
+        .unwrap()];
+
+        for (columns, expected) in [(29, ""), (30, "· 1 task"), (31, "· 1 task")] {
+            let rows = render_rows(&state, columns, 20, true);
+            let row = rows
+                .iter()
+                .find(|row| row.contains("Disconnected"))
+                .unwrap();
+            assert_eq!(
+                row.trim_end(),
+                format!(" s-1 · ○ Disconnected {expected}").trim_end(),
+                "{columns} columns"
+            );
+        }
+
+        state.plugin_ui = serde_json::from_value(serde_json::json!({"entries": [
+            {"plugin_id": "p", "slot": "status-bar", "id": "status", "payload": {"text": "P"}}
+        ], "notifications": []}))
+        .unwrap();
+        for (columns, expected) in [
+            (30, " P"),
+            (34, "· 1 task  P"),
+            (46, "· 1 task: check build  P"),
+        ] {
+            let rows = render_rows(&state, columns, 20, true);
+            let row = rows
+                .iter()
+                .find(|row| row.contains("Disconnected"))
+                .unwrap();
+            assert_eq!(row.trim_end(), format!(" s-1 · ○ Disconnected {expected}"));
+        }
+    }
+
+    #[test]
+    fn compact_task_and_monitor_fit_without_final_padding() {
+        let mut state = test_state();
+        state.transcript.armed_monitor =
+            Some(serde_json::from_value(serde_json::json!({})).unwrap());
+        state.transcript.background_tasks = vec![serde_json::from_value(serde_json::json!({
+            "task_id": "task-1", "command": "", "label": "check build", "status": "running"
+        }))
+        .unwrap()];
+
+        let mixed = " s-1 · ○ Disconnected · 1 task · monitor";
+        let monitor_only = " s-1 · ○ Disconnected · monitor";
+        for (columns, expected) in [(39, monitor_only), (40, mixed), (41, mixed)] {
+            let rows = render_rows(&state, columns, 20, true);
+            let row = rows.iter().find(|row| row.contains("· monitor")).unwrap();
+            assert_eq!(row.trim_end(), expected, "{columns} columns");
+            if columns == 40 {
+                assert!(row.ends_with('r'));
+            }
+        }
+
+        state.transcript.usage = Some(SessionUsage {
+            used: 12,
+            size: 100,
+            cost: None,
+        });
+        let right = " Enter view · wheel history  12/100 (12%) ";
+        let columns = 40 + right.chars().count() as u16;
+        let rows = render_rows(&state, columns, 20, false);
+        let row = rows.iter().find(|row| row.contains("· monitor")).unwrap();
+        assert_eq!(row, &format!("{mixed}{right}"));
+    }
+
+    #[test]
+    fn narrow_task_badges_preserve_wakeup_and_monitor() {
+        let mut state = test_state();
+        state.transcript.pending_wakeup = Some(crate::acp::state::PendingWakeup {
+            at: crate::time::Timestamp::now() + crate::time::Duration::minutes(10),
+            reason: None,
+        });
+        state.transcript.armed_monitor =
+            Some(serde_json::from_value(serde_json::json!({})).unwrap());
+        state.transcript.background_tasks = vec![serde_json::from_value(serde_json::json!({
+            "task_id": "task-1",
+            "command": "",
+            "label": "界面界面界面界面界面界面界面界面",
+            "status": "running"
+        }))
+        .unwrap()];
+
+        for (width, task) in [(64, "1 task: 界 面 …"), (57, "1 task ·"), (54, "")] {
+            let rows = render_rows(&state, width, 20, true);
+            let row = rows.iter().find(|row| row.contains("wakeup in"));
+            let row = row.unwrap_or_else(|| panic!("missing wakeup at {width}: {rows:?}"));
+            assert!(row.contains("wakeup in 10m · monitor"), "{width}: {row}");
+            assert!(row.contains(task), "{width}: {row}");
+            if task.is_empty() {
+                assert!(!row.contains("1 task"), "{width}: {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn passive_lifecycle_badges_keep_monitor_after_a_decomposed_wakeup_label() {
+        let mut state = test_state();
+        let accent = "e\u{301}";
+        let reason = accent.repeat(24);
+        state.transcript.armed_monitor =
+            Some(serde_json::from_value(serde_json::json!({})).unwrap());
+        for (prefix, clusters) in [("", 12), ("x", 11)] {
+            state.transcript.pending_wakeup = Some(crate::acp::state::PendingWakeup {
+                at: crate::time::Timestamp::now() + crate::time::Duration::minutes(10),
+                reason: Some(format!("{prefix}{reason}")),
+            });
+            let expected = format!(
+                "wakeup in 10m: {prefix}{}... · monitor",
+                accent.repeat(clusters)
+            );
+            let rows = render_rows(&state, 93, 20, false);
+            let row = rows.iter().find(|row| row.contains("wakeup in")).unwrap();
+            assert!(row.contains(&expected), "{row}");
+            assert!(row.contains("Enter view · wheel history"), "{row}");
+            assert!(!row.contains("1 task"), "{row}");
+        }
+    }
+
+    #[test]
+    fn narrow_task_badges_preserve_visible_plugin_indicators() {
+        use serde_json::json;
+
+        let mut state = test_state();
+        state.transcript.pending_wakeup = Some(crate::acp::state::PendingWakeup {
+            at: crate::time::Timestamp::now() + crate::time::Duration::minutes(10),
+            reason: None,
+        });
+        state.transcript.armed_monitor = Some(serde_json::from_value(json!({})).unwrap());
+        state.transcript.background_tasks = vec![serde_json::from_value(json!({
+            "task_id": "task-1", "command": "", "status": "running",
+            "label": "界面界面界面界面界面界面界面界面"
+        }))
+        .unwrap()];
+        state.plugin_ui = serde_json::from_value(json!({"entries": [
+            {"plugin_id": "p", "slot": "header-start", "id": "head", "payload": {"text": "頭"}},
+            {"plugin_id": "p", "slot": "status-bar", "id": "status", "payload": {"text": "状"}},
+            {"plugin_id": "p", "slot": "detail-badge", "id": "detail", "session_id": "s-1", "payload": {"text": "詳"}},
+            {"plugin_id": "p", "slot": "detail-badge", "id": "other", "session_id": "s-2", "payload": {"text": "hidden"}}
+        ], "notifications": []}))
+        .unwrap();
+
+        // Three padded two-cell badges and the passive view's right-hand hint.
+        let offset = 12 + " Enter view · wheel history ".chars().count() as u16;
+        for (columns, task, detail_visible) in [
+            (64, "1 task: 界 面 …", true),
+            (57, "1 task ·", true),
+            (53, "1 task ·", false),
+        ] {
+            let rows = render_rows(&state, columns + offset, 20, false);
+            let row = rows
+                .iter()
+                .find(|row| row.contains("wakeup in 10m · monitor"))
+                .unwrap_or_else(|| panic!("missing lifecycle badges: {rows:?}"));
+            assert!(
+                row.contains(task) && row.contains('頭') && row.contains('状'),
+                "{row}"
+            );
+            assert_eq!(row.contains('詳'), detail_visible, "{row}");
+            assert!(!row.contains("hidden"), "{row}");
+        }
     }
 
     /// Render once and report where the transcript landed, so a test can check

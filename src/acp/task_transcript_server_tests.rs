@@ -391,6 +391,7 @@ async fn a_single_task_launch_survives_registry_contention() {
                 tool_call_id: Some("toolu_1".into()),
                 description: None,
                 workflow: None,
+                label: None,
                 started_at: None,
             };
             let mut launch = std::pin::pin!(f

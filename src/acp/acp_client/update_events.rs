@@ -48,6 +48,7 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
                 tool_call_id: None,
                 description: None,
                 workflow: None,
+                label: task.description.clone().filter(|d| !d.trim().is_empty()),
                 started_at: None,
             }),
             RunState::Ended => events.push(Event::BackgroundTaskFinished {
@@ -2384,6 +2385,31 @@ mod tests {
                 if description.as_deref() == Some("ci")
         ));
         assert_eq!(events.len(), 5);
+
+        for (sent, kept) in [("Run the tests", Some("Run the tests")), (" ", None)] {
+            let started = lifecycle_events(&envelope(json!({
+                "v": 6, "key": "k",
+                "background_task": {"id": "b", "state": "started", "ttl_ms": 5, "description": sent},
+            })));
+            assert!(matches!(
+                &started[0],
+                Event::BackgroundTaskStarted { description: None, label, .. } if label.as_deref() == kept
+            ));
+            use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+            let mut state = AcpState::new(AcpSessionId("s".into()), AgentName("a".into()), None);
+            state
+                .apply_scoped_event(
+                    1,
+                    &started[0],
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
+            let record = &state.background_tasks[0];
+            assert_eq!(
+                (record.command.as_str(), record.label.as_deref()),
+                ("", kept)
+            );
+        }
 
         let ended = lifecycle_events(&envelope(json!({
             "v": 4, "key": "k",

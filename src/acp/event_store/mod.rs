@@ -2019,6 +2019,7 @@ mod tests {
                 tool_call_id: None,
                 description: Some("tracked work".into()),
                 workflow: None,
+                label: None,
                 started_at: None,
             };
             let end = Event::BackgroundTaskFinished {
@@ -2049,6 +2050,7 @@ mod tests {
                             tool_call_id: None,
                             description: Some("newer completed work".into()),
                             workflow: None,
+                            label: None,
                             started_at: None,
                         },
                     ),
@@ -2334,6 +2336,7 @@ mod tests {
                 tool_call_id: None,
                 description: None,
                 workflow: None,
+                label: None,
                 started_at: None,
             },
             "BackgroundTaskFinished" => Event::BackgroundTaskFinished {

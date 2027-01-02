@@ -246,6 +246,7 @@ impl BackgroundResourceCue<'_> {
             task_id,
             tool_call_id,
             description,
+            label: None,
             workflow,
             started_at: Some(crate::time::Timestamp::now()),
         })

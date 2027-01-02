@@ -37,6 +37,7 @@ pub const PROXY_PROTOCOL_VERSION: u32 =
 /// Longest lease a single frame may grant.
 pub const MAX_LEASE_TTL_MS: u64 = 60 * 60 * 1000;
 const MAX_RATE_LIMIT_WINDOW_CHARS: usize = 64;
+const MAX_TASK_DESCRIPTION_CHARS: usize = 256;
 
 type Meta = serde_json::Map<String, serde_json::Value>;
 
@@ -59,7 +60,7 @@ pub struct ProxyHello {
     pub plugin_id: String,
     #[schemars(range(min = 2, max = 2))]
     pub protocol_version: u32,
-    #[schemars(range(min = 3, max = 5))]
+    #[schemars(range(min = PRIMITIVE_SCHEMA_MIN_VERSION, max = PRIMITIVE_SCHEMA_VERSION))]
     pub primitive_schema_version: u32,
     /// The primitives the proxy owns for this connection: core skips its own
     /// agent-specific parsing for each. Empty hands every one to core.
@@ -264,6 +265,24 @@ pub struct BackgroundTask {
     pub status: Option<TaskOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// What the task is, for people. Read on the `started` that opens it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = MAX_TASK_DESCRIPTION_CHARS))]
+    pub description: Option<String>,
+}
+
+impl BackgroundTask {
+    fn validate_description_presence(&self, version: u32) -> Result<(), EnvelopeError> {
+        if version < 6 {
+            return Err(EnvelopeError::Malformed(
+                "background_task.description needs v 6".into(),
+            ));
+        }
+        if self.state == RunState::Ended {
+            return Err(EnvelopeError::DescriptionOnEnd(self.id.clone()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -481,7 +500,7 @@ pub struct OptionPreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
-    #[schemars(range(min = 3, max = 5))]
+    #[schemars(range(min = PRIMITIVE_SCHEMA_MIN_VERSION, max = PRIMITIVE_SCHEMA_VERSION))]
     pub v: u32,
     #[schemars(length(min = 1))]
     pub key: String,
@@ -541,6 +560,12 @@ pub enum EnvelopeError {
     BadLifecycleTtl(&'static str, String),
     #[error("background_task {0:?}: status and exit_code are only allowed on ended")]
     OutcomeOnStart(String),
+    #[error("background_task {0:?}: description is only allowed on started")]
+    DescriptionOnEnd(String),
+    #[error(
+        "background_task {0:?}: description must be at most {MAX_TASK_DESCRIPTION_CHARS} characters"
+    )]
+    TaskDescriptionTooLong(String),
     #[error("workflow_run.progress.completed exceeds total")]
     BadProgress,
     #[error("wakeup.at {0:?} is not an RFC 3339 time")]
@@ -570,6 +595,13 @@ impl Envelope {
         let env: Self = serde_json::from_value(raw.clone())
             .map_err(|e| EnvelopeError::Malformed(e.to_string()))?;
         env.validate()?;
+        if let Some(task) = env
+            .background_task
+            .as_ref()
+            .filter(|_| raw["background_task"].get("description").is_some())
+        {
+            task.validate_description_presence(env.v)?;
+        }
         Ok(Some(env))
     }
 
@@ -653,6 +685,12 @@ impl Envelope {
                 && (task.status.is_some() || task.exit_code.is_some())
             {
                 return Err(EnvelopeError::OutcomeOnStart(task.id.clone()));
+            }
+            if let Some(description) = &task.description {
+                task.validate_description_presence(self.v)?;
+                if description.chars().count() > MAX_TASK_DESCRIPTION_CHARS {
+                    return Err(EnvelopeError::TaskDescriptionTooLong(task.id.clone()));
+                }
             }
         }
         if let Some(run) = &self.workflow_run {
@@ -788,13 +826,17 @@ pub fn schema_json() -> String {
     let mut schema =
         serde_json::to_value(schemars::schema_for!(Contract)).expect("schema serializes");
     split_versions(&mut schema);
+    let task = &mut schema["$defs"]["BackgroundTask"];
+    task["if"] = serde_json::json!({"properties": {"state": {"const": "ended"}}});
+    task["then"] = serde_json::json!({"properties": {"description": false}});
     let mut out = serde_json::to_string_pretty(&schema).expect("schema serializes");
     out.push('\n');
     out
 }
 
 /// Matches `Envelope::validate`: a v3 `tool_presentation` has no `role` and no limits,
-/// a v3 frame has no `rate_limit` or `turn_error`, and only v5 has `output_redacted`.
+/// a v3 frame has no `rate_limit` or `turn_error`. v5 adds `output_redacted`; v6 adds
+/// `background_task.description`.
 fn split_versions(schema: &mut serde_json::Value) {
     let defs = &mut schema["$defs"];
     let mut v3 = defs["ToolPresentation"].clone();
@@ -821,10 +863,20 @@ fn split_versions(schema: &mut serde_json::Value) {
         "tool_presentation": v3, "rate_limit": absent.clone(), "turn_error": absent
     }});
     envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
-    envelope["allOf"] = serde_json::json!([{
-        "if": {"properties": {"v": {"maximum": 4}}},
-        "then": {"properties": {"output_redacted": {"type": "null"}}}
-    }]);
+    envelope["allOf"] = serde_json::json!([
+        {
+            "if": {"properties": {"v": {"maximum": 4}}},
+            "then": {"properties": {
+                "output_redacted": {"type": "null"}
+            }}
+        },
+        {
+            "if": {"properties": {"v": {"maximum": 5}}},
+            "then": {"properties": {
+                "background_task": {"properties": {"description": false}}
+            }}
+        }
+    ]);
 }
 
 #[cfg(test)]
@@ -968,6 +1020,11 @@ mod tests {
                 "task started with an exit code",
                 json!({"v": 4, "key": "k", "background_task": {"id": "t", "state": "started", "ttl_ms": 5, "exit_code": 0}}),
                 Some("only allowed on ended"),
+            ),
+            (
+                "task ended with a description",
+                json!({"v": 6, "key": "k", "background_task": {"id": "t", "state": "ended", "description": "d"}}),
+                Some("only allowed on started"),
             ),
             (
                 "unknown task status",
@@ -1122,7 +1179,7 @@ mod tests {
     fn published_schema_is_current() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../assets/aoe-meta-v5.schema.json"
+            "/../assets/aoe-meta-v6.schema.json"
         );
         let on_disk = std::fs::read_to_string(path).expect("schema file present");
         assert_eq!(on_disk, schema_json(), "run `cargo xtask gen-meta-schema`");

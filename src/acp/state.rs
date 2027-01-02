@@ -1545,6 +1545,9 @@ pub struct BackgroundTaskRecord {
     pub task_id: String,
     /// The Bash command, or the workflow's name.
     pub command: String,
+    /// A `_meta.aoe` task's description, shown in place of a command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub status: BackgroundTaskStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
@@ -1877,7 +1880,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 9;
+pub const FOLD_VERSION: u32 = 11;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -2282,10 +2285,13 @@ pub enum Event {
         task_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
-        /// The Bash command, or the workflow's name. A `_meta.aoe` task has
-        /// none and is listed as a commandless shell row labelled with its id.
+        /// The Bash command, or the workflow's name. A `_meta.aoe` task has none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
+        /// What a `_meta.aoe` task was described as. Not a command; without
+        /// either, the task is labelled with its id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflow: Option<WorkflowLaunch>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3376,6 +3382,7 @@ impl AcpState {
                 task_id,
                 tool_call_id,
                 description,
+                label,
                 workflow,
                 started_at,
             } => {
@@ -3390,6 +3397,7 @@ impl AcpState {
                         .map_or(description.clone().unwrap_or_default(), |workflow| {
                             workflow.name.clone()
                         }),
+                    label: label.clone(),
                     status: BackgroundTaskStatus::Running,
                     exit_code: None,
                     started_at: *started_at,
@@ -4207,6 +4215,7 @@ mod tests {
                         tool_call_id: Some("background-tool".into()),
                         description: Some("background activity remains observed".into()),
                         workflow: None,
+                        label: None,
                         started_at: None,
                     },
                     &crate::acp::event_sender::EventMetadata::history(),
@@ -5088,6 +5097,7 @@ mod tests {
                         tool_call_id: None,
                         description: Some("sleep".into()),
                         workflow: None,
+                        label: None,
                         started_at: None,
                     },
                     stopped("end_turn"),
@@ -5749,6 +5759,7 @@ mod tests {
             tool_call_id: workflow.as_ref().map(|_| format!("call-{id}")),
             description: Some(format!("cmd {id}")),
             workflow,
+            label: None,
             started_at: None,
         };
         let finished = |id: &str, status, exit_code| Event::BackgroundTaskFinished {
@@ -5893,6 +5904,7 @@ mod tests {
                 summary: None,
                 transcript_dir: "/home/u/.claude/wf".into(),
             }),
+            label: None,
             started_at: None,
         };
         let runs = |s: &AcpState| {
@@ -5922,6 +5934,7 @@ mod tests {
                 tool_call_id: Some("toolu_bash".into()),
                 description: Some("sleep".into()),
                 workflow: None,
+                label: None,
                 started_at: None,
             },
             Event::BackgroundTaskFinished {

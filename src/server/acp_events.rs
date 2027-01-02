@@ -3986,6 +3986,7 @@ mod tests {
                 tool_call_id: None,
                 description: Some("retained task".into()),
                 workflow: None,
+                label: None,
                 started_at: None,
             },
         ]

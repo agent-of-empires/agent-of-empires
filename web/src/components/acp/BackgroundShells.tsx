@@ -29,7 +29,7 @@ export function ShellRow({ shell, onOpen }: { shell: BackgroundTask; onOpen: (ta
       />
       <Terminal className="h-3.5 w-3.5 shrink-0 text-text-dim" />
       <span className="min-w-0 flex-1 truncate font-mono text-xs md:text-meta text-text-secondary">
-        {shell.command || shell.taskId}
+        {shell.command || shell.label || shell.taskId}
       </span>
       <span className="shrink-0 text-[11px] md:text-meta text-text-dim">{finished ? "done" : "running"}</span>
       <Maximize2 className="h-3.5 w-3.5 shrink-0 text-text-dim" />
@@ -116,11 +116,11 @@ export function ShellDetailModal({
         <div className="flex min-h-0 flex-col gap-3 overflow-y-auto px-4 py-3 text-[12px] md:text-meta">
           <div className="flex flex-col gap-0.5">
             <div className="flex items-center justify-between">
-              <span className={CAPTION_INLINE}>command</span>
+              <span className={CAPTION_INLINE}>{shell.label ? "description" : "command"}</span>
               {shell.command && <CopyMarkdownButton compact source={shell.command} label="Copy command" />}
             </div>
             <pre className="whitespace-pre-wrap break-words font-mono text-text-secondary">
-              {shell.command || "(command unavailable)"}
+              {shell.command || shell.label || "(command unavailable)"}
             </pre>
           </div>
           {shell.startedAt && (
