@@ -60,6 +60,90 @@ fn read_daemon_launch(h: &TuiTestHarness) -> serde_json::Value {
 
 #[test]
 #[parallel]
+fn serve_attach_if_running_keeps_the_running_daemon_and_its_settings() {
+    let mut h = TuiTestHarness::new_in_tmp("serve_attach_settings");
+    h.stop_daemon_on_drop();
+    h.start_daemon_with(&[
+        "--no-auth",
+        "--behind-proxy",
+        "--allowed-host",
+        "127.0.0.1",
+        "--read-only",
+    ]);
+    let pid = daemon_pid(&h).expect("serve.pid missing");
+    let before = read_daemon_launch(&h);
+    let other_port = pick_free_port().to_string();
+    let output = h.run_cli_with_stdin(
+        &[
+            "serve",
+            "--no-open",
+            "--attach-if-running",
+            "--auth",
+            "passphrase",
+            "--passphrase-stdin",
+            "--port",
+            &other_port,
+        ],
+        "different-passphrase\n",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(daemon_pid(&h), Some(pid));
+    assert_eq!(read_daemon_launch(&h), before);
+}
+
+#[test]
+#[parallel]
+fn serve_attach_if_running_does_not_start_over_an_installed_service() {
+    let mut h = TuiTestHarness::new_in_tmp("serve_attach_service");
+    h.stop_daemon_on_drop();
+    let app = app_dir_in(h.home_path());
+    std::fs::create_dir_all(&app).unwrap();
+    let platform = if cfg!(target_os = "macos") {
+        "launchd"
+    } else {
+        "systemd"
+    };
+    let namespace = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    std::fs::write(
+        app.join("service.json"),
+        serde_json::json!({
+            "schema": 1,
+            "platform": platform,
+            "namespace": namespace,
+            "profile": "main",
+            "is_default_profile": true,
+            "name": "aoe.service",
+            "unit_path": "/tmp/aoe.service",
+            "binary": "/tmp/aoe",
+            "supervised": true,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = h.run_cli_with_stdin(
+        &[
+            "serve",
+            "--no-open",
+            "--attach-if-running",
+            "--auth",
+            "passphrase",
+            "--passphrase-stdin",
+        ],
+        "passphrase\n",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("login service is installed"), "{stderr}");
+    assert_eq!(daemon_pid(&h), None);
+}
+
+#[test]
+#[parallel]
 fn serve_settings_survive_autostart() {
     let mut h = tunnel_settings_harness("serve_settings");
     let port = pick_free_port().to_string();
@@ -4604,14 +4688,21 @@ fn daemon_start_recovers_from_stale_self_pid_across_handoff_and_v044_recovery() 
 
 #[test]
 #[parallel]
-fn malformed_service_record_keeps_attach_working_and_refuses_a_new_daemon() {
+fn malformed_service_record_keeps_attach_working_and_refuses_stop() {
     let mut h = TuiTestHarness::new_in_tmp("malformed_service_record");
     h.stop_daemon_on_drop();
     h.start_daemon();
     let app = app_dir_in(h.home_path());
     std::fs::write(app.join("service.json"), "{not json").unwrap();
     h.run_cli_ok(&["--no-autostart", "profile", "list"]);
+    let error = h.run_cli_err(&["serve", "--stop"]);
+    assert!(
+        error.contains("Could not check whether a login service manages the Daemon"),
+        "{error}"
+    );
+    let status = h.run_cli_ok(&["serve", "--status"]);
+    assert!(status.contains("running"), "{status}");
+    h.run_cli_ok(&["--no-autostart", "profile", "list"]);
+    std::fs::remove_file(app.join("service.json")).unwrap();
     h.run_cli_ok(&["serve", "--stop"]);
-    let error = h.run_cli_exit(2, &["--no-autostart", "profile", "list"]);
-    assert!(error.contains("unreadable or malformed"), "{error}");
 }

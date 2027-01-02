@@ -782,6 +782,12 @@ pub async fn lock_for_startup(
         crate::daemon::lifecycle::Transaction::acquire().await?
     };
     let status = tokio::task::spawn_blocking(daemon_status).await?;
+    if args.attach_if_running
+        && !matches!(status, DaemonStatus::Verified(pid) if pid != std::process::id())
+        && crate::cli::service::service_installed()?
+    {
+        bail!(SERVICE_OWNS_DAEMON);
+    }
     if let DaemonStatus::Verified(pid) = status {
         if args.attach_if_running && pid != std::process::id() {
             return Ok(None);
@@ -1813,6 +1819,8 @@ fn web_start_guard_skips_core_and_lifecycle_commands() {
 #[error("Local daemon autostart is disabled; start one with `aoe serve --core-only`")]
 pub(crate) struct LocalAutostartDisabled;
 
+const SERVICE_OWNS_DAEMON: &str = "The aoe login service is installed, so aoe did not start a separate Daemon. Its Daemon is not running; check `aoe service status` and `aoe logs`.";
+
 async fn wait_for_service_daemon() -> Result<u32> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -1823,10 +1831,7 @@ async fn wait_for_service_daemon() -> Result<u32> {
             }
             DaemonStatus::Absent => {
                 if tokio::time::Instant::now() >= deadline {
-                    bail!(
-                        "The aoe login service is installed, so aoe did not start a separate Daemon. \
-                         Its Daemon is not running; check `aoe service status` and `aoe logs`."
-                    );
+                    bail!(SERVICE_OWNS_DAEMON);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
@@ -3544,6 +3549,18 @@ fn bail_foreign_pid(pid: i32) -> Result<()> {
 #[tracing::instrument(target = "serve.shutdown", skip_all)]
 pub(crate) async fn stop_daemon() -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+    match crate::cli::service::service_installed() {
+        Ok(true) => bail!(
+            "This Daemon is managed by the aoe login service. Stop it with `aoe service uninstall` or your service manager."
+        ),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(target: "serve.shutdown", %error, "could not read the service record");
+            bail!(
+                "Could not check whether a login service manages the Daemon. The Daemon was left running. Check `aoe service status`, then try again."
+            );
+        }
+    }
     stop_daemon_locked(&transaction, AfterStop::Nothing, true).await
 }
 
