@@ -8,7 +8,8 @@ public enum BinaryLocator {
         homeDirectory: URL,
         pathEnvironment: String?,
         fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:),
-        isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:)
+        isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:),
+        isRegularFile: (String) -> Bool = defaultIsRegularFile
     ) -> URL? {
         var candidates: [String] = []
         if let bundleURL {
@@ -31,7 +32,8 @@ public enum BinaryLocator {
                 URL(fileURLWithPath: entry).appendingPathComponent("aoe").path
             )
         }
-        for candidate in candidates where fileExists(candidate) && isExecutable(candidate) {
+        for candidate in candidates where fileExists(candidate)
+            && isExecutable(candidate) && isRegularFile(candidate) {
             return URL(fileURLWithPath: candidate)
         }
         return nil
@@ -44,7 +46,8 @@ public enum BinaryLocator {
         extraDirectories: [String],
         pathEnvironment: String?,
         fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:),
-        isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:)
+        isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:),
+        isRegularFile: (String) -> Bool = defaultIsRegularFile
     ) -> URL? {
         if name.contains("/") {
             return fileExists(name) ? URL(fileURLWithPath: name) : nil
@@ -56,11 +59,17 @@ public enum BinaryLocator {
             .filter { !$0.isEmpty })
         for directory in directories {
             let candidate = URL(fileURLWithPath: directory).appendingPathComponent(name).path
-            if fileExists(candidate), isExecutable(candidate) {
+            if fileExists(candidate), isExecutable(candidate), isRegularFile(candidate) {
                 return URL(fileURLWithPath: candidate)
             }
         }
         return nil
+    }
+
+    private static func defaultIsRegularFile(_ path: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+            && !isDirectory.boolValue
     }
 }
 

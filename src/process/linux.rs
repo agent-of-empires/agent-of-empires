@@ -275,12 +275,52 @@ pub mod service {
         }
 
         fn has_running_or_pending_job(&self, name: &str) -> Result<bool> {
-            // Only inactive and failed units are confirmed not running or
-            // waiting to start; anything else keeps the record.
-            Ok(!matches!(
-                self.active_state(name)?.as_str(),
-                "inactive" | "failed"
-            ))
+            // Read both properties in one manager snapshot so an inactive unit
+            // with a queued job cannot slip past between two queries.
+            let output = self.runner.run(
+                "systemctl",
+                &[
+                    "--user",
+                    "show",
+                    "--property=ActiveState",
+                    "--property=Job",
+                    name,
+                ],
+            )?;
+            if !output.success {
+                bail!(
+                    "could not query ActiveState and Job for {name}: {}",
+                    failure_detail(&output)
+                );
+            }
+            let mut active = None;
+            let mut job = None;
+            for line in output.stdout.lines() {
+                if let Some(value) = line.strip_prefix("ActiveState=") {
+                    active = Some(value.trim());
+                } else if let Some(value) = line.strip_prefix("Job=") {
+                    job = Some(value.trim());
+                }
+            }
+            let active = active
+                .ok_or_else(|| anyhow::anyhow!("systemd did not report ActiveState for {name}"))?;
+            let job = job.ok_or_else(|| anyhow::anyhow!("systemd did not report Job for {name}"))?;
+            if !matches!(active, "inactive" | "failed") {
+                return Ok(true);
+            }
+            // systemd reports no job as "/" (or an empty value on older
+            // releases). Any other path must name a concrete job id.
+            if job.is_empty() || job == "/" {
+                return Ok(false);
+            }
+            let id = job.rsplit('/').next().unwrap_or_default();
+            match id.parse::<u64>() {
+                Ok(0) => Ok(false),
+                Ok(_) => Ok(true),
+                Err(_) => bail!(
+                    "could not determine whether {name} has a pending job: unexpected Job {job:?}"
+                ),
+            }
         }
 
         fn stop_and_disable(&self, name: &str, unit_path: &Path, adopt: bool) -> Result<()> {
@@ -559,6 +599,32 @@ pub mod service {
                 .borrow()
                 .iter()
                 .all(|call| !call.contains("enable") && !call.contains("restart")));
+        }
+
+        #[test]
+        fn inactive_unit_with_a_pending_job_is_still_running_or_pending() {
+            let backend_for = |job: &'static str| {
+                let runner = TestRunner {
+                    calls: RefCell::new(Vec::new()),
+                    script: Box::new(move |_, _| {
+                        Ok(output(
+                            true,
+                            &format!("ActiveState=inactive\nJob={job}\n"),
+                            "",
+                        ))
+                    }),
+                };
+                LinuxBackend::with_runner(runner)
+            };
+            assert!(backend_for("/org/freedesktop/systemd1/job/42")
+                .has_running_or_pending_job("aoe.service")
+                .unwrap());
+            assert!(!backend_for("/org/freedesktop/systemd1/job/0")
+                .has_running_or_pending_job("aoe.service")
+                .unwrap());
+            assert!(!backend_for("/")
+                .has_running_or_pending_job("aoe.service")
+                .unwrap());
         }
 
         #[test]
