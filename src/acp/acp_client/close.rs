@@ -31,7 +31,7 @@ pub(super) fn dispatch_close(
     context: Option<NativeRequestContext>,
 ) {
     if !capable {
-        let _ = respond_to.send(CloseSessionOutcome::Unsupported);
+        _ = respond_to.send(CloseSessionOutcome::Unsupported);
         return;
     }
     if state.control.get().is_some()
@@ -41,7 +41,7 @@ pub(super) fn dispatch_close(
             .and_then(|receipt| receipt.session_id())
             != Some(session_id.0.as_ref())
     {
-        let _ = respond_to.send(CloseSessionOutcome::Failed(
+        _ = respond_to.send(CloseSessionOutcome::Failed(
             "NotIssued: close target differs from frozen native scope".into(),
         ));
         return;
@@ -54,7 +54,7 @@ pub(super) fn dispatch_close(
     ) {
         Ok(request) => request,
         Err(error) => {
-            let _ = respond_to.send(CloseSessionOutcome::Failed(format!("NotIssued: {error}")));
+            _ = respond_to.send(CloseSessionOutcome::Failed(format!("NotIssued: {error}")));
             return;
         }
     };
@@ -80,6 +80,6 @@ pub(super) fn dispatch_close(
             }
             Err(_) => CloseSessionOutcome::TimedOut,
         };
-        let _ = respond_to.send(outcome);
+        _ = respond_to.send(outcome);
     });
 }

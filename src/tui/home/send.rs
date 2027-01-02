@@ -68,15 +68,27 @@ fn deliver_to_live_pane(
         let input = if markers.is_empty() {
             inst.input_line_in(tmux, pane, &crate::tmux::TmuxCommandDeadline::new())
         } else {
-            let capture = tmux.try_capture_pane_in(pane, 0).map_err(failed)?;
+            let capture = tmux.try_capture_pane_in(pane, 0).map_err(|error| {
+                if inst.has_input_line_rule() {
+                    crate::tmux::InputLine::UNREADABLE_MESSAGE.to_string()
+                } else {
+                    failed(error)
+                }
+            })?;
             let screen = crate::tmux::utils::strip_ansi(&capture);
             if TerminalPromptBlocker::declared(&markers, &screen).is_some() {
                 return Err(AGENT_BLOCKED.to_string());
             }
             inst.input_line_of(&capture)
         };
-        if input == crate::tmux::InputLine::Draft {
-            return Err(crate::tmux::InputLine::BUSY_MESSAGE.to_string());
+        match input {
+            crate::tmux::InputLine::Draft => {
+                return Err(crate::tmux::InputLine::BUSY_MESSAGE.to_string())
+            }
+            crate::tmux::InputLine::Unreadable => {
+                return Err(crate::tmux::InputLine::UNREADABLE_MESSAGE.to_string())
+            }
+            _ => {}
         }
     }
     #[cfg(test)]
@@ -90,6 +102,37 @@ fn deliver_to_live_pane(
 }
 
 impl HomeView {
+    pub(in crate::tui) fn keep_operation_retry_draft(
+        &mut self,
+        id: String,
+        text: String,
+        reason: &str,
+    ) {
+        use crate::tui::dialogs::{InfoDialog, ScrollMode};
+
+        self.info_dialog = Some(
+            InfoDialog::sized_to_fit(
+                "Operation Retry Not Sent",
+                &format!(
+                    "{reason}\nWhen Retry is available, reopen it to edit and submit explicitly.\n\nUnsent input (read-only copy):\n\n{text}"
+                ),
+            )
+            .with_scroll_mode(ScrollMode::Top),
+        );
+        self.operation_retry_drafts.insert(id, text);
+    }
+
+    pub(in crate::tui) fn operation_retry_expected(&self, id: &str) -> Option<&str> {
+        if !self.session_feed.current_observation_applied() || !self.session_feed.can_submit(id) {
+            return None;
+        }
+        self.session_feed
+            .applied_session(id)
+            .and_then(|row| row.recovery.as_ref())
+            .filter(|recovery| recovery.actions.retry_operation)
+            .and_then(|recovery| recovery.observe_expected.as_deref())
+    }
+
     pub fn set_instance_status(&mut self, id: &str, status: crate::session::Status) {
         self.mutate_instance(id, |inst| inst.status = status);
     }
@@ -203,7 +246,7 @@ impl HomeView {
         target: &live_send::LiveSendTarget,
         message: &str,
     ) {
-        let open_for_it = self.pending_send_session.as_deref() == Some(session_id)
+        let open_for_it = matches!(&self.pending_message, Some(MessageIntent::Send(id)) if id == session_id)
             && &self.pending_send_target == target;
         match self.send_message_dialog.as_mut() {
             Some(dialog) if open_for_it && dialog.is_empty() => dialog.handle_paste(message),
@@ -232,7 +275,7 @@ impl HomeView {
         if !text.is_empty() {
             dialog.handle_paste(&text);
         }
-        self.pending_send_session = Some(session_id);
+        self.pending_message = Some(MessageIntent::Send(session_id));
         self.pending_send_target = target;
         self.send_message_dialog = Some(dialog);
     }
@@ -252,7 +295,7 @@ impl HomeView {
             if self.send_message_dialog.is_some() {
                 // A dialog open for this session already holds the text: the refusal put it into
                 // one open before it, and one opened since is pre-filled from the draft.
-                let for_it = self.pending_send_session.as_deref() == Some(session_id.as_str())
+                let for_it = matches!(&self.pending_message, Some(MessageIntent::Send(id)) if id == &session_id)
                     && self.pending_send_target == target;
                 if !for_it {
                     self.flash_status(format!("Kept your message as a draft for {title}."));
@@ -260,7 +303,7 @@ impl HomeView {
                 return;
             }
             let label = live_send::format_target_label(&title, &target);
-            self.pending_send_session = Some(session_id);
+            self.pending_message = Some(MessageIntent::Send(session_id));
             self.pending_send_target = target;
             let mut dialog = crate::tui::dialogs::SendMessageDialog::new(&label);
             dialog.handle_paste(&message);

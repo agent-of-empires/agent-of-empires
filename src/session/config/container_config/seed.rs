@@ -1084,7 +1084,7 @@ fn seed_directory(
         });
     if !matches!(result, Ok(true)) {
         stage.remove_contents()?;
-        let _ = fs::remove_dir(stage.path());
+        _ = fs::remove_dir(stage.path());
     }
     result.map(|_| ())
 }
@@ -1379,7 +1379,7 @@ pub(super) fn seed_credential_pairs(
         })();
         if !matches!(result, Ok(true)) {
             stage.remove_contents()?;
-            let _ = fs::remove_dir(stage.path());
+            _ = fs::remove_dir(stage.path());
         }
         result?;
     }

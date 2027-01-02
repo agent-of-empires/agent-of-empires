@@ -62,7 +62,11 @@ fn test_cli_add_sandbox_on_create_hooks_run_in_container() {
     // container's ephemeral /tmp and is invisible on the host.
     let marker = format!("/tmp/aoe-sandbox-hook-{}", std::process::id());
     // Guard against a stale marker from a prior crashed run.
-    let _ = std::fs::remove_file(&marker);
+    match std::fs::remove_file(&marker) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("remove stale sandbox hook marker: {error}"),
+    }
 
     let aoe_config_dir = project.join(".agent-of-empires");
     std::fs::create_dir_all(&aoe_config_dir).expect("create config dir");
@@ -238,11 +242,11 @@ impl SandboxCleanup {
 impl Drop for SandboxCleanup {
     fn drop(&mut self) {
         for id in &self.ids {
-            let _ = Command::new("docker")
+            _ = Command::new("docker")
                 .args(["rm", "-f", &format!("aoe-sandbox-{}", &id[..8])])
                 .output();
         }
-        let _ = Command::new("docker")
+        _ = Command::new("docker")
             .args(["rmi", "-f", &self.image])
             .output();
     }
@@ -464,7 +468,7 @@ async fn native_purge_never_starts_the_managed_container() {
                     .any(|mount| mount["Source"].as_str() == path.to_str())
             }) {
                 if let Some(id) = value["Id"].as_str() {
-                    let _ = docker(&["rm", "-fv", id]);
+                    _ = docker(&["rm", "-fv", id]);
                 }
             }
         }

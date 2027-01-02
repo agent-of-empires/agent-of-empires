@@ -349,6 +349,8 @@ pub struct PromptRequest {
     /// re-attributed to the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_expected: Option<String>,
 }
 
 /// `POST /api/sessions/{id}/acp/prompt/diff-comments` body.
@@ -556,6 +558,9 @@ pub struct TerminalSwitchRequest {
     /// Refuse with `plan_changed` unless a new switch would do exactly this.
     #[serde(default)]
     pub expected: Option<TerminalExpected>,
+    /// With `fresh`, keep native history even if the failed-resume marker has changed.
+    #[serde(default)]
+    pub preserve_native_history: bool,
 }
 
 /// `POST /api/sessions/{id}/acp/switch-agent` body.

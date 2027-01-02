@@ -246,6 +246,13 @@ pub struct RestartArgs {
     /// the Daemon.
     #[arg(long, conflicts_with = "all")]
     pub to_profile: Option<String>,
+    /// Explicitly reassert and restart the same qualified conversation.
+    #[arg(long, conflicts_with_all = ["fresh", "all", "tool", "to_profile"])]
+    pub same: bool,
+
+    /// Explicitly abandon AoE restore intent without replaying prior input.
+    #[arg(long, conflicts_with_all = ["same", "all", "tool", "to_profile"])]
+    pub fresh: bool,
 }
 
 #[derive(Args)]
@@ -795,17 +802,11 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     println!("✓ Started session: {title}");
     if let TerminalStartOutcome::AssociationReplaced {
         prior_session_id,
-        after_failed_resume,
         resume_command,
     } = receipt.outcome
     {
-        let reason = if after_failed_resume {
-            " after a failed resume"
-        } else {
-            ""
-        };
         println!(
-            "AoE replaced its association with conversation {}{reason}. The original transcript was not deleted.",
+            "AoE replaced its association with conversation {}. The original transcript was not deleted.",
             super::terminal_text(&prior_session_id),
         );
         if let Some(command) = resume_command {
@@ -1171,6 +1172,16 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
         println!("✓ Restarted session: {}", row.title);
         return Ok(());
     }
+    let recovery = if args.same {
+        Some(crate::session::SessionRecoveryAction::Same)
+    } else if args.fresh {
+        Some(crate::session::SessionRecoveryAction::Fresh)
+    } else {
+        None
+    };
+    if let Some(action) = recovery {
+        return restart_session_recovery(profile, &identifier, action).await;
+    }
     restart_current_session(profile, &identifier).await
 }
 
@@ -1272,10 +1283,48 @@ pub(super) async fn restart_through_daemon(
     daemon.restart_session(&row.id, &body, &info.epoch).await?;
     Ok(row)
 }
+async fn restart_session_recovery(
+    profile: &str,
+    identifier: &str,
+    action: crate::session::SessionRecoveryAction,
+) -> Result<()> {
+    let (client, info, selected) =
+        daemon_row(Some(profile), pick_by_identifier(identifier)).await?;
+    let recovery = selected.recovery.as_ref().context(
+        "Recovery availability is unknown; inspect the session and reconnect to its daemon",
+    )?;
+    let allowed = match action {
+        crate::session::SessionRecoveryAction::Same => recovery.actions.restart_same,
+        crate::session::SessionRecoveryAction::Fresh => recovery.actions.fresh,
+    };
+    anyhow::ensure!(allowed, "{}", super::terminal_text(&recovery.guidance));
+    let body = crate::daemon::RestartSessionBody {
+        recovery: Some(crate::session::SessionRecoveryRequest {
+            action,
+            expected: recovery.expected.clone(),
+        }),
+        ..Default::default()
+    };
+    let receipt = client
+        .restart_session(&selected.id, &body, &info.epoch)
+        .await?;
+    let effect = match action {
+        crate::session::SessionRecoveryAction::Same => "Same-conversation restart",
+        crate::session::SessionRecoveryAction::Fresh => "Launch without AoE restore flags",
+    };
+    println!(
+        "{effect} committed: {} (generation {})",
+        super::terminal_text(&selected.title),
+        receipt.outcome.lifecycle_generation
+    );
+    Ok(())
+}
 
 async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     use crate::acp::client::HttpClient;
-    use crate::daemon::{RestartAllBody, RestartAllCaller, RestartAllTargetOutcome};
+    use crate::daemon::{
+        ManagedResumeCause, RestartAllBody, RestartAllCaller, RestartAllTargetOutcome,
+    };
 
     let invalid_caller = || {
         anyhow::anyhow!(
@@ -1382,24 +1431,7 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     for target in outcome.targets {
         let title = super::terminal_text(&target.title);
         match target.outcome {
-            Restarted {
-                prior_session_id,
-                resume_command,
-                ..
-            } => {
-                println!("  · {title}");
-                if let Some(sid) = prior_session_id {
-                    let sid = super::terminal_text(&sid);
-                    let history = match resume_command {
-                        Some(command) => format!(
-                            "reopen the old conversation in the agent with `{}`",
-                            super::terminal_text(&command)
-                        ),
-                        None => "the old conversation remains in the agent's history".to_owned(),
-                    };
-                    println!("  · {title}: started fresh after a prior resume failed for sid {sid}; {history}");
-                }
-            }
+            Restarted { .. } => println!("  · {title}"),
             Skipped => println!("⏭ {title}: skipped; session changed before restart"),
             Failed {
                 code,
@@ -1413,6 +1445,18 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
                     println!("✗ {title}: resume failed{session}; preserved for explicit retry");
                 } else if code == "lifecycle_locked" {
                     println!("✗ {title}: session lifecycle is busy; nothing was restarted");
+                } else if let Some(cause) = [
+                    ManagedResumeCause::PreviousProbeFailed,
+                    ManagedResumeCause::PreviousProbeFailedInSandboxTranscript,
+                    ManagedResumeCause::AutomaticResumeDisabled,
+                ]
+                .into_iter()
+                .find(|cause| cause.as_str() == code)
+                {
+                    println!("✗ {title}:");
+                    for line in cause.message().lines() {
+                        println!("  {line}");
+                    }
                 } else {
                     println!(
                         "✗ {title}: restart failed ({}); check the Daemon logs",
@@ -1463,7 +1507,7 @@ async fn restart_current_session(profile: &str, identifier: &str) -> Result<()> 
         })
     });
     let terminal = row.view == crate::daemon::View::Terminal;
-    let receipt = daemon
+    daemon
         .restart_session(
             &row.id,
             &RestartSessionBody {
@@ -1482,21 +1526,7 @@ async fn restart_current_session(profile: &str, identifier: &str) -> Result<()> 
             }
         })?;
     let title = super::terminal_text(&row.title);
-    if let Some(sid) = receipt.outcome.prior_session_id {
-        let sid = super::terminal_text(&sid);
-        let history = match receipt.outcome.resume_command {
-            Some(command) => format!(
-                "reopen the old conversation in the agent with `{}`",
-                super::terminal_text(&command)
-            ),
-            None => "the old conversation remains in the agent's history".to_owned(),
-        };
-        println!(
-            "Restarted session: {title} (started fresh after a prior resume failed for sid {sid}; {history})"
-        );
-    } else {
-        println!("✓ Restarted session: {title}");
-    }
+    println!("✓ Restarted session: {title}");
     Ok(())
 }
 
@@ -2525,6 +2555,54 @@ fn unknown_set_base_outcome(error: anyhow::Error) -> anyhow::Error {
     error.context(
         "Set-base outcome may be unknown; check the session before running the command again",
     )
+}
+
+#[cfg(test)]
+mod recovery_restart_args_tests {
+    use super::SessionCommands;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: SessionCommands,
+    }
+
+    #[test]
+    fn restart_recovery_requires_an_explicit_action() {
+        for (flag, expected) in [
+            (None, (false, false)),
+            (Some("--same"), (true, false)),
+            (Some("--fresh"), (false, true)),
+        ] {
+            let args = ["aoe", "restart", "session"].into_iter().chain(flag);
+            let SessionCommands::Restart(args) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected restart");
+            };
+            assert_eq!((args.same, args.fresh), expected);
+        }
+    }
+
+    #[test]
+    fn conflicting_restart_intents_are_rejected() {
+        for argv in [
+            &["aoe", "restart", "session", "--same", "--fresh"][..],
+            &["aoe", "restart", "--all", "--same"][..],
+            &["aoe", "restart", "--all", "--fresh"][..],
+            &["aoe", "restart", "session", "--same", "--tool", "codex"][..],
+            &[
+                "aoe",
+                "restart",
+                "session",
+                "--fresh",
+                "--to-profile",
+                "other",
+            ][..],
+            &["aoe", "restart", "session", "--all"][..],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+    }
 }
 
 #[cfg(test)]

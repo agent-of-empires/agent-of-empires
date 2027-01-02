@@ -39,7 +39,9 @@ pub fn acquire_env_lock(contended: impl FnOnce()) -> Option<MutexGuard<'static, 
             #[cfg(test)]
             LOCK_WAITING.with_borrow_mut(|waiting| {
                 if let Some(waiting) = waiting.take() {
-                    let _ = waiting.send(());
+                    waiting
+                        .send(())
+                        .expect("notify the test that the environment lock is contended");
                 }
             });
             contended();

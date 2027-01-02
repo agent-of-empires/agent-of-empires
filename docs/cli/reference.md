@@ -243,7 +243,7 @@ Add a new session
 * `-c`, `--cmd <COMMAND>` — Command to run (e.g., 'claude' or any other supported agent)
 * `--tool <TOOL>` — Named built-in or configured custom agent to run
 * `-P`, `--parent <PARENT>` — Parent session (creates sub-session, inherits group, not worktree or path). Without `--worktree` or `--scratch`, opens at `<path>` (default: current directory) on its checked-out branch. `--scratch` uses a fresh directory
-* `--fork-from <FORK_FROM>` — Fork an existing session: resume its conversation context in a new, independent session that then diverges. Give the source session's id or title. Terminal fork; available for agents that support forking (claude, codex, opencode, pi, prime-agent, omp)
+* `--fork-from <FORK_FROM>` — Fork an existing session: resume its conversation context in a new, independent session that then diverges. Give the source session's id or title. Terminal fork; available for agents that support forking (claude, codex, opencode, pi, prime-agent, omp, and plugin agents that support it)
 * `-l`, `--launch` — Launch the session immediately after creating
 * `-w`, `--worktree <WORKTREE_BRANCH>` — Create session in a git worktree for the specified branch
 * `-b`, `--new-branch` — Create a new branch (use with --worktree)
@@ -278,6 +278,8 @@ Add a new session
 ## `aoe agents`
 
 List supported agents and their install status
+
+Answers for the profile that `-p` or `AGENT_OF_EMPIRES_PROFILE` names, and from the global config alone without one.
 
 **Usage:** `aoe agents`
 
@@ -566,6 +568,8 @@ Restart session (or all sessions with `--all`)
   Default value: `3`
 * `--tool <TOOL>` — Restart as this tool, through the Daemon. Swapping between tools that run the same agent under different `[session.agent_config_dir]` accounts keeps the conversation (Claude). Any other swap starts a fresh conversation. Use `aoe acp switch-account` to refuse instead
 * `--to-profile <TO_PROFILE>` — Move the session to this existing profile while restarting, through the Daemon
+* `--same` — Explicitly reassert and restart the same qualified conversation
+* `--fresh` — Explicitly abandon AoE restore intent without replaying prior input
 
 
 

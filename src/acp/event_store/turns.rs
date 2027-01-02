@@ -411,6 +411,40 @@ impl EventStore {
         }
     }
 
+    /// ACP message id of the latest turn's reply. A turn the agent started without thinking,
+    /// using a tool or replying, such as an automatic compaction, doesn't count.
+    pub fn latest_reply_id(&self, session_id: &str) -> Option<String> {
+        logged(
+            self.conn()
+                .query_row(
+                    "SELECT json_extract(event_json, '$.AgentMessageChunk.message_id')
+                     FROM acp_events reply
+                     WHERE session_id = ?1
+                       AND seq = (SELECT MAX(seq) FROM acp_events
+                                  WHERE session_id = ?1 AND discriminant = 'AgentMessageChunk')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM acp_events
+                           WHERE session_id = ?1
+                             AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
+                             AND seq > reply.seq)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM acp_events
+                           WHERE session_id = ?1
+                             AND discriminant IN ('AgentThoughtChunk', 'ToolCallStarted')
+                             AND seq > (SELECT MIN(seq) FROM acp_events
+                                        WHERE session_id = ?1 AND discriminant = 'TurnStarted'
+                                          AND seq > reply.seq))",
+                    params![session_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional(),
+            "latest_reply_id",
+            session_id,
+        )
+        .flatten()
+        .flatten()
+    }
+
     /// Latest `created_at` (ms) of a substantive event per session; lifecycle
     /// metadata does not reset the idle clock.
     pub fn last_event_at_for_sessions(&self, session_ids: &[String]) -> HashMap<String, i64> {
@@ -1307,9 +1341,11 @@ impl EventStore {
                 next += 1;
                 let kind = row.get_ref(1)?.as_str()?;
                 match kind {
-                    "Stopped" | "UserPromptSent" | "UserDiffCommentsPrompt" | "ToolCallStarted" => {
-                        return Ok(None);
-                    }
+                    "Stopped"
+                    | "UserPromptSent"
+                    | "UserDiffCommentsPrompt"
+                    | "ToolCallStarted"
+                    | "AgentMessageImage" => return Ok(None),
                     "AgentMessageChunk" | "UsageUpdated" => {}
                     _ => continue,
                 }
@@ -2448,6 +2484,49 @@ mod tests {
             store.replay_from("s-1", 0).unwrap().len() < 1200,
             "the prune must delete rows"
         );
+    }
+
+    #[test]
+    fn latest_reply_id_ignores_replies_of_earlier_turns() {
+        let (_tmp, store) = open_store(1000);
+        let reply = |id: Option<&str>| Event::AgentMessageChunk {
+            text: "text".into(),
+            message_id: id.map(Into::into),
+        };
+        let turn = || Event::TurnStarted {
+            generation: 1,
+            ordinal: 1,
+        };
+        let thought = Event::AgentThoughtChunk {
+            text: "text".into(),
+            message_id: None,
+        };
+        let diff_comments = Event::UserDiffCommentsPrompt {
+            intro: String::new(),
+            outro: String::new(),
+            is_multi_repo: false,
+            comments: Vec::new(),
+            assembled_markdown: String::new(),
+        };
+        for (seq, (event, latest)) in (1..).zip([
+            (user_prompt("p1"), None),
+            (reply(Some("m1")), Some("m1")),
+            (reply(Some("m2")), Some("m2")),
+            (stopped("prompt_complete"), Some("m2")),
+            (user_prompt("p2"), None),
+            (reply(Some("m3")), Some("m3")),
+            (turn(), Some("m3")),
+            (Event::ConversationCompactionStarted, Some("m3")),
+            (Event::ConversationCompacted, Some("m3")),
+            (turn(), Some("m3")),
+            (thought, None),
+            (reply(Some("m4")), Some("m4")),
+            (diff_comments, None),
+            (reply(None), None),
+        ]) {
+            record_from(&store, "s-1", seq, [event]);
+            assert_eq!(store.latest_reply_id("s-1").as_deref(), latest, "{seq}");
+        }
     }
 
     #[test]

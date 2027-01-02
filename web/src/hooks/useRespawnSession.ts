@@ -18,7 +18,10 @@ function failureDetail(body: string): { message: string; code?: string } {
 
 const unconfirmedRestart = "Could not confirm the agent restarted. Check the session before trying again.";
 
-function recoveryFailure(message: string, code?: string): string {
+function recoveryFailure(message: string, code?: string, conflictCode?: string): string {
+  // Header codes also work when the Daemon's human-readable detail changes.
+  if (conflictCode === "spawn_cancelled") return "A stop request cancelled the agent restart.";
+  if (conflictCode === "restart_in_progress") return "An agent restart is already in progress. Wait for it to finish.";
   switch (code) {
     case "restart_recovery_refused":
     case "sandbox_required":
@@ -65,7 +68,7 @@ export function useRespawnSession(
   }: {
     /** Restart the worker. Recovery requires its own success and displays plain-language failures. */
     restart?: boolean | "recovery";
-    /** Called with the failure's HTTP status, or null when the request never got one, and its full detail. */
+    /** Called with the status and full detail. The cancellation code is reserved for a typed conflict; other body codes remain display data. */
     onFailed?: (status: number | null, error: string, detail: string, code?: string) => void;
   } = {},
 ) {
@@ -105,18 +108,25 @@ export function useRespawnSession(
         settle("ok", null);
         return true;
       }
+      const headerCode = res.headers?.get("AoE-Error-Code") ?? undefined;
       const { message: body, code } = failureDetail(await res.text().catch(() => ""));
-      // Ordinary restarts may join another device's restart; recovery cannot confirm its choice that way.
-      if (!recovery && restart === true && res.status === 409 && body.startsWith("restart_in_progress")) {
+      // Only a typed conflict can join another device's restart; recovery cannot confirm its choice that way.
+      if (!recovery && restart === true && res.status === 409 && headerCode === "restart_in_progress") {
         settle("ok", null);
         return true;
       }
       const error =
         restart === "recovery"
-          ? recoveryFailure(body, code)
+          ? recoveryFailure(body, code, res.status === 409 ? headerCode : undefined)
           : `Server returned ${res.status}. ${body.slice(0, 200)}`.trim();
       settle("failed", error, body);
-      onFailed?.(res.status, error, body || error, code);
+      const refusal =
+        res.status === 409 && headerCode === "spawn_cancelled"
+          ? "spawn_cancelled"
+          : code === "spawn_cancelled"
+            ? undefined
+            : code;
+      onFailed?.(res.status, error, body || error, refusal);
       return false;
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e);

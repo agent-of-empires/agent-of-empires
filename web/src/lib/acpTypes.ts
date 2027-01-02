@@ -370,7 +370,7 @@ export type IntegrationLostReason =
 export interface OperationErrorEvidence {
   source: "terminal_text" | "tmux_observation" | "local_prompt_result" | "runner_completion" | "transcript_recovery";
   operation: "prompt" | "context_reset" | "terminal_observation";
-  runtime: "unknown" | "pane_alive" | { pane_exited: { exit_code: number | null } } | "acp_transport_closed";
+  runtime: RuntimeEvidence;
   origin?: "tmux_observation" | "acp_transport" | null;
   blocking_scope?: "operation" | "runtime" | null;
   retryable?: boolean | null;
@@ -379,6 +379,42 @@ export interface OperationErrorEvidence {
   generation?: { terminal_lifecycle: number } | { acp_worker: number } | null;
 }
 
+export type RuntimeEvidence =
+  | "unknown"
+  | "pane_alive"
+  | { pane_exited: { exit_code: number | null } }
+  | "acp_transport_closed"
+  | "acp_transport_ready";
+
+/** Ephemeral server projection. `expected` is opaque selection, not native authority. */
+export interface SessionRecovery {
+  reason:
+    | "operation_failed"
+    | "channel_unavailable"
+    | "probe_failed"
+    | "identity_unattested"
+    | "runtime_exited"
+    | "observation_unknown";
+  diagnostic: string;
+  evidence: OperationErrorEvidence | null;
+  runtime: RuntimeEvidence;
+  work_in_progress: boolean;
+  uncertainty: string | null;
+  guidance: string;
+  actions: RecoveryActions;
+  expected: string;
+  observe_expected: string | null;
+}
+
+export interface RecoveryActions {
+  attach: boolean;
+  retry_operation: boolean;
+  restart_same: boolean;
+  stop: boolean;
+  fresh: boolean;
+}
+
+// One variant per Event::* in src/acp/state.rs, externally tagged.
 export interface AcpConnectionUnavailability {
   source: "sdk" | "control" | "native" | "runner_record";
   cause:
@@ -525,6 +561,7 @@ export type AcpEvent =
     }
   | { SubagentUpdated: { subagent: SubagentRecord; at: string } }
   | { AgentMessageChunk: { text: string; message_id?: string } }
+  | { AgentMessageImage: { mime_type: string; data?: string; uri?: string; message_id?: string } }
   | { AgentThoughtChunk: { text: string; message_id?: string } }
   | { CancelRequested: { escalates_at: string } }
   | { Stopped: { reason: string } }
@@ -705,6 +742,7 @@ export interface ReducedState {
   compacting: boolean;
   /** Absent on a daemon that predates session notices. */
   session_notices?: SessionNotice[];
+  recovery?: SessionRecovery | null;
   /** Current daemons send null to clear; absence belongs to an older wire. */
   integration_lost?: IntegrationLostReason | null;
   connection_unavailable?: AcpConnectionUnavailability | null;
@@ -856,6 +894,10 @@ export interface AcpState {
   incompatibleAgent: IncompatibleAgentDetail | null;
   lastError: string | null;
   lastErrorEvidence: OperationErrorEvidence | null;
+  recovery: SessionRecovery | null;
+  /** Retained diagnostic only. Cache and disconnect never retain action authority. */
+  recoveryNotice: SessionRecovery | null;
+  recoverySnapshotSeq: number | null;
   connectionUnavailable: AcpConnectionUnavailability | null;
   /** Historical diagnostic, never permission to control a native runtime. */
   connectionUnavailableNotice: AcpConnectionUnavailability | null;
@@ -1541,7 +1583,6 @@ export function emptyAcpState(): AcpState {
     backgroundAgents: [],
     backgroundTasks: [],
     workflowRuns: {},
-    workflowSnapshotKeys: [],
     lifecycleRuns: [],
     modeSwitchFailed: null,
     lastAgentSwitch: null,
@@ -1554,8 +1595,12 @@ export function emptyAcpState(): AcpState {
     failedHandoffs: [],
     connectionUnavailableNotice: null,
     replayTurnActive: false,
+    workflowSnapshotKeys: [],
     rateLimitRetriesExhausted: null,
     rateLimitParked: null,
+    recovery: null,
+    recoveryNotice: null,
+    recoverySnapshotSeq: null,
     connectionUnavailable: null,
     connectionReady: false,
     nativeSnapshotSeq: null,
@@ -1610,6 +1655,8 @@ export function canSubmitPromptIntent(
 /** A cache or a new socket dial is historical data, not a current native receipt. */
 export function revokeNativeAuthority(state: AcpState): AcpState {
   if (
+    state.recovery === null &&
+    state.recoverySnapshotSeq === null &&
     !state.connectionReady &&
     !state.promptWakeEligible &&
     state.nativeSnapshotSeq == null &&
@@ -1625,6 +1672,9 @@ export function revokeNativeAuthority(state: AcpState): AcpState {
     return state;
   return {
     ...state,
+    recoveryNotice: state.recovery ?? state.recoveryNotice,
+    recovery: null,
+    recoverySnapshotSeq: null,
     connectionReady: false,
     nativeSnapshotSeq: null,
     originalDecisionNonces: [],
@@ -1655,6 +1705,8 @@ function applyNewTurnResets(next: AcpState): void {
   if (!next.restartInFlight) next.retriedError = null;
   next.lastError = null;
   next.lastErrorEvidence = null;
+  next.recovery = null;
+  next.recoveryNotice = null;
   next.interactionError = null;
   // The cancel phase is server-owned; only the escalation deadline is ours.
   next.cancelEscalatesAt = null;
@@ -1747,6 +1799,10 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   next.currentModeId = state.currentModeId;
   next.authStatus = state.authStatus;
   next.lastErrorEvidence = state.lastErrorEvidence;
+  next.recovery = state.recovery;
+  next.recoveryNotice = state.recoveryNotice;
+  next.recoverySnapshotSeq = state.recoverySnapshotSeq;
+  if (state.recoverySnapshotSeq !== null) next.lastError = state.lastError;
   next.connectionReady = state.connectionReady;
   next.connectionUnavailable = state.connectionUnavailable;
   next.connectionUnavailableNotice = state.connectionUnavailable ?? next.connectionUnavailableNotice;
@@ -1797,6 +1853,9 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
   const next = {
     ...state,
     lastSeq: frame.seq,
+    recovery: covered ? state.recovery : null,
+    recoveryNotice: state.recovery ?? state.recoveryNotice,
+    recoverySnapshotSeq: covered ? state.recoverySnapshotSeq : null,
     serverTurnActive: rawTurnActive,
     // A current loss cannot change whether an older raw prompt began a turn.
     connectionUnavailable: covered ? null : state.connectionUnavailable,
@@ -2516,6 +2575,14 @@ export function applyReducedState(
     rateLimitParked: authoritative && reduced.rate_limit_park != null ? reduced.rate_limit_park !== "none" : null,
     rateLimitRetriesExhausted:
       authoritative && reduced.rate_limit_park != null ? reduced.rate_limit_park === "exhausted" : null,
+    lastError:
+      authoritative && reduced.recovery !== undefined ? (reduced.recovery?.diagnostic ?? null) : state.lastError,
+    recoverySnapshotSeq: authoritative && reduced.recovery !== undefined ? snapshotSeq : null,
+    recovery: authoritative ? (reduced.recovery ?? null) : null,
+    recoveryNotice:
+      authoritative && reduced.recovery !== undefined
+        ? reduced.recovery
+        : (reduced.recovery ?? state.recovery ?? state.recoveryNotice),
     connectionUnavailable,
     connectionUnavailableNotice: connectionUnavailable ?? state.connectionUnavailableNotice,
     connectionReady,
@@ -2872,6 +2939,9 @@ export function normaliseTurnState(
     ...state,
     // Pages read after a reload have these failures.
     failedHandoffs: [],
+    recovery: null,
+    recoveryNotice: state.recovery ?? state.recoveryNotice ?? null,
+    recoverySnapshotSeq: null,
     connectionUnavailable: state.connectionUnavailable ?? null,
     connectionUnavailableNotice: state.connectionUnavailableNotice ?? state.connectionUnavailable ?? null,
     connectionReady: state.connectionReady === true,

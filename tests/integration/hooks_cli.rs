@@ -15,7 +15,7 @@ struct TmuxCleanup(PathBuf);
 
 impl Drop for TmuxCleanup {
     fn drop(&mut self) {
-        let _ = Command::new("tmux")
+        _ = Command::new("tmux")
             .arg("-S")
             .arg(&self.0)
             .arg("kill-server")

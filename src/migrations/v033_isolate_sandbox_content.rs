@@ -568,7 +568,7 @@ fn receipt_key(value: &impl Serialize) -> Result<String> {
     let digest = Sha256::digest(serde_json::to_vec(value)?);
     let mut key = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        let _ = write!(key, "{byte:02x}");
+        _ = write!(key, "{byte:02x}");
     }
     Ok(key)
 }

@@ -319,7 +319,8 @@ fn emit_read_outcome(outcome: cli::runtime_read::ReadOutcome) -> i32 {
         }
     }
     if let Some(stderr) = outcome.stderr {
-        let _ = std::io::stderr().lock().write_all(stderr.as_bytes());
+        // Diagnostics are best-effort: a closed stderr cannot report its own failure.
+        _ = std::io::stderr().lock().write_all(stderr.as_bytes());
     }
     outcome.exit
 }
@@ -372,7 +373,7 @@ async fn run(
         }
         Some(Commands::Agents { command }) => {
             return exit_zero(match command {
-                None => cli::agents::run(),
+                None => cli::agents::run(cli.profile.as_deref().unwrap_or_default()),
                 Some(cli::agents::AgentsCommand::Detect(args)) => cli::agents::run_detect(args),
             })
         }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SessionResponse } from "../lib/types";
 import {
   fetchSessions,
@@ -60,10 +60,120 @@ export interface SharedRead {
   sort?: SidebarView["sort"];
 }
 
+interface StopReceipt {
+  cursor: RuntimeCursor;
+  generation: number;
+  createdAt: string;
+  profile: string;
+}
+
+// Retry can still be waiting for this exact request after the dashboard starts a later one.
+// Only the request and its observers own this signal; there is no per-session attempt history.
+type StopReply = { kind: "refused" } | { kind: "received"; receipt: StopReceipt | undefined };
+
+function stopRequest(sessionId: string, id: number) {
+  let reply: StopReply | undefined;
+  const subscribers = new Set<() => void>();
+  return {
+    sessionId,
+    id,
+    getReply: () => reply,
+    subscribe(notify: () => void) {
+      subscribers.add(notify);
+      return () => {
+        subscribers.delete(notify);
+      };
+    },
+    finish(result: StopReply) {
+      if (reply !== undefined) return;
+      reply = result;
+      for (const notify of subscribers) notify();
+    },
+  };
+}
+
+export type StopRequest = ReturnType<typeof stopRequest>;
+
+/** A locally initiated Stop, not itself proof until a current full-row receipt confirms it. */
+export interface SessionStopAttempt {
+  id: number;
+  request?: Pick<StopRequest, "getReply" | "subscribe">;
+  runtimeEpoch: string | null;
+  confirmed: boolean;
+  /** A successful Stop awaiting a covering full row. */
+  receipt?: StopReceipt;
+  /** Metadata changed while this Stop was outstanding. Only a full read can establish order. */
+  awaitingRead?: boolean;
+  /** A settled attempt cannot confirm a Stop of the current lifecycle. Keep its exact identity. */
+  settled?: { kind: "refused" } | { kind: "superseded"; receipt: StopReceipt };
+}
+
+function confirmedStop(attempt: SessionStopAttempt): SessionStopAttempt {
+  return { id: attempt.id, runtimeEpoch: attempt.runtimeEpoch, confirmed: true };
+}
+
+function supersededStop(attempt: SessionStopAttempt, receipt: StopReceipt): SessionStopAttempt {
+  return {
+    id: attempt.id,
+    runtimeEpoch: attempt.runtimeEpoch,
+    confirmed: false,
+    settled: { kind: "superseded", receipt },
+  };
+}
+
+function coverStopReceipt(
+  pending: SessionStopAttempt | undefined,
+  row: SessionResponse,
+  cursor: RuntimeCursor,
+  stopped: boolean | undefined,
+  held: PushedStatus | undefined,
+): SessionStopAttempt | undefined {
+  const receipt = pending?.receipt;
+  if (
+    !pending ||
+    pending.confirmed ||
+    pending.settled ||
+    !receipt ||
+    pending.runtimeEpoch !== cursor.epoch ||
+    receipt.cursor.epoch !== cursor.epoch ||
+    cursor.revision < receipt.cursor.revision ||
+    (held && outranks(held, cursor))
+  )
+    return pending;
+  if (stopped === false) return supersededStop(pending, receipt);
+  // An incomplete observation cannot establish a lifecycle change or confirm this receipt.
+  if (
+    !Number.isSafeInteger(row.lifecycle_generation) ||
+    typeof row.created_at !== "string" ||
+    row.created_at.length === 0 ||
+    typeof row.profile !== "string" ||
+    row.profile.length === 0
+  )
+    return pending;
+  if (
+    row.lifecycle_generation !== receipt.generation ||
+    row.created_at !== receipt.createdAt ||
+    row.profile !== receipt.profile
+  ) {
+    // This successful attempt is settled, not pending, and cannot confirm the replacement.
+    return supersededStop(pending, receipt);
+  }
+  return stopped === true && row.acp_worker_state === "absent" ? confirmedStop(pending) : pending;
+}
+
+// A metadata-only response can invalidate the row without lowering its ordering floor.
+// A floor by itself is not evidence that a session action has reached the displayed row.
+type RowCursor = RuntimeCursor & { floorOnly?: true };
+
 interface SessionState {
   sessions: SessionResponse[];
-  observedById: Record<string, RuntimeCursor>;
+  observedById: Record<string, RowCursor>;
+  /** Last accepted full server row, separate from optimistic/pushed sidebar status. */
+  stoppedById: Record<string, boolean | undefined>;
+  stopAttemptsById: Record<string, SessionStopAttempt | undefined>;
   epoch: string | null;
+  pushed: ReadonlyMap<string, PushedStatus>;
+  observationCurrent: boolean;
 }
 
 function mergeSession(session: SessionResponse, previous: SessionResponse): SessionResponse {
@@ -105,8 +215,25 @@ function withPushedStatus(row: SessionResponse, observed: RuntimeCursor, held: P
   return held && outranks(held, observed) ? applyHeld(row, held) : row;
 }
 
+/** A newer status-only push may invalidate a list row; wait for its covering read. */
+function stoppedObservation(row: SessionResponse, cursor: RuntimeCursor, held: PushedStatus | undefined) {
+  if (held && outranks(held, cursor)) return undefined;
+  if (row.status !== "Stopped") return false;
+  // Do not retire a Retry while this row still reports a live or stopping worker.
+  return row.acp_worker_state === undefined || row.acp_worker_state === "absent" ? true : undefined;
+}
+
 export function useSessions() {
-  const [state, setState] = useState<SessionState>({ sessions: [], observedById: {}, epoch: null });
+  const [state, setState] = useState<SessionState>(() => ({
+    sessions: [],
+    observedById: {},
+    stoppedById: {},
+    stopAttemptsById: {},
+    epoch: null,
+    pushed: new Map(),
+    observationCurrent: false,
+  }));
+  const nextStopAttempt = useRef(0);
   const [workspaceOrdering, setWorkspaceOrdering] = useState<string[]>([]);
   const [repositoryOrder, setRepositoryOrder] = useState<string[]>([]);
   const [sidebarView, setSidebarView] = useState<SidebarView>(DEFAULT_SIDEBAR_VIEW);
@@ -153,9 +280,6 @@ export function useSessions() {
   const abandonedEpochs = useRef(new Set<string>());
   // A read this Client gave up for a newer one, or one refused for sign-in, is not a failure.
   const readFailed = useRef(false);
-  // Newest pushed status per row. A push is a partial observation: it is compared with each row's own observation,
-  // never with the global floor, and one from an epoch not yet installed waits for a read of that epoch.
-  const pushedRef = useRef(new Map<string, PushedStatus>());
 
   // A receipt from a restarted Daemon abandons the installed epoch, so a read of it still in flight cannot
   // replace what this Client just wrote.
@@ -278,49 +402,58 @@ export function useSessions() {
         if (floor && newEpoch) abandonedEpochs.current.add(floor.epoch);
         floorGet.current = cursor;
         if (newEpoch) noteDaemonChanged();
-        const pushed = pushedRef.current;
         const present = new Set(data.sessions.map((s) => s.id));
         const absent = absentRef.current;
         const gone = (id: string) => {
           const seen = absent.get(id);
           return seen?.epoch === cursor.epoch && seen.revision > cursor.revision;
         };
-        const sessions = data.sessions
-          .filter((s) => !gone(s.id))
-          .map((s) => withPushedStatus(s, cursor, pushed.get(s.id)));
         for (const [id, seen] of absent) {
           if (seen.epoch !== cursor.epoch || seen.revision <= cursor.revision) absent.delete(id);
         }
-        const rowById = new Map(sessions.map((s) => [s.id, s]));
         for (const [id, seen] of seenRef.current) if (seen.epoch !== cursor.epoch) seenRef.current.delete(id);
         for (const id of present) noteSeen(id, cursor);
         liveIdsRef.current = present;
-        for (const [id, held] of pushed) {
-          // With the trash wanted, an absent row may be a trashed one, which only a trash read can observe.
-          if (trashWantedRef.current && !present.has(id)) continue;
-          const waiting = held.cursor.epoch !== cursor.epoch && !abandonedEpochs.current.has(held.cursor.epoch);
-          if (!present.has(id) || !(outranks(held, cursor) || waiting)) pushed.delete(id);
-        }
         setTrashedCount(data.trashed_count ?? 0);
         setIncomplete(data.incomplete ?? false);
         setState((prev) => {
-          // A row last observed at a newer revision of this epoch than this read (a trash read, for one) is not rolled
-          // back, whether this read carries it or omits it. Rows of another epoch are not kept: the next read of this
-          // epoch brings them back.
+          const sessions = data.sessions
+            .filter((s) => !gone(s.id))
+            .map((s) => withPushedStatus(s, cursor, prev.pushed.get(s.id)));
+          const rowById = new Map(sessions.map((s) => [s.id, s]));
+          const stoppedByIdAtRead = Object.fromEntries(
+            data.sessions.map((row) => [row.id, stoppedObservation(row, cursor, prev.pushed.get(row.id))]),
+          );
+          let pushed: Map<string, PushedStatus> | undefined;
+          let awaitingEpoch = false;
+          for (const [id, held] of prev.pushed) {
+            const waiting = held.cursor.epoch !== cursor.epoch && !abandonedEpochs.current.has(held.cursor.epoch);
+            awaitingEpoch ||= waiting;
+            // A trash read must observe rows omitted by the live list.
+            if (trashWantedRef.current && !present.has(id)) continue;
+            if (!present.has(id) || !(outranks(held, cursor) || waiting)) {
+              pushed ??= new Map(prev.pushed);
+              pushed.delete(id);
+            }
+          }
+          // Keep a newer row observation in this epoch; a list omission is not a deletion.
           const sameEpoch = prev.epoch === cursor.epoch;
           const newer = (id: string) => {
             const seen = prev.observedById[id];
             return sameEpoch && seen?.epoch === cursor.epoch && seen.revision > cursor.revision;
           };
           const previous = new Map(prev.sessions.map((s) => [s.id, s]));
-          const observedById: Record<string, RuntimeCursor> = {};
+          const observedById: Record<string, RowCursor> = {};
+          const stoppedById: SessionState["stoppedById"] = {};
           const rows = [...rowById.values()].map((row) => {
             const held = previous.get(row.id);
             if (held && newer(row.id)) {
               observedById[row.id] = prev.observedById[row.id]!;
+              stoppedById[row.id] = prev.stoppedById[row.id];
               return held;
             }
             observedById[row.id] = cursor;
+            stoppedById[row.id] = stoppedByIdAtRead[row.id];
             return row;
           });
           const carried = sameEpoch
@@ -331,6 +464,7 @@ export function useSessions() {
           for (const s of carried) {
             const held = prev.observedById[s.id];
             if (held) observedById[s.id] = held;
+            stoppedById[s.id] = prev.stoppedById[s.id];
           }
           const next = [...rows, ...carried].map((row) => {
             const held = previous.get(row.id);
@@ -339,7 +473,32 @@ export function useSessions() {
             return !timed && held && JSON.stringify(held) === JSON.stringify(row) ? held : row;
           });
           const unchanged = next.length === prev.sessions.length && next.every((row, i) => row === prev.sessions[i]);
-          return { sessions: unchanged ? prev.sessions : next, observedById, epoch: cursor.epoch };
+          const currentPushed = pushed ?? prev.pushed;
+          const stopAttemptsById = sameEpoch
+            ? Object.fromEntries(
+                next.map((row) => [
+                  row.id,
+                  rowById.has(row.id) && !newer(row.id)
+                    ? coverStopReceipt(
+                        prev.stopAttemptsById[row.id],
+                        row,
+                        cursor,
+                        stoppedById[row.id],
+                        currentPushed.get(row.id),
+                      )
+                    : prev.stopAttemptsById[row.id],
+                ]),
+              )
+            : {};
+          return {
+            sessions: unchanged ? prev.sessions : next,
+            observedById,
+            stoppedById,
+            stopAttemptsById,
+            epoch: cursor.epoch,
+            pushed: currentPushed,
+            observationCurrent: !awaitingEpoch,
+          };
         });
         const read: SharedRead = { cursor };
         if (pollMayReplace(orderHold.current, cursor)) {
@@ -373,6 +532,7 @@ export function useSessions() {
             reportError("server down", { level: "info", target: "sessions.lifecycle" });
           }
         }
+        setState((previous) => (previous.observationCurrent ? { ...previous, observationCurrent: false } : previous));
       }
     },
     [noteSeen],
@@ -395,12 +555,12 @@ export function useSessions() {
         // again. It is not held to the newest list revision: live revisions keep advancing, and a slow read would
         // never land. Its rows are fenced one by one below instead.
         if (!floor || floor.epoch !== cursor.epoch || abandonedEpochs.current.has(cursor.epoch)) return;
-        const pushed = pushedRef.current;
         setState((prev) => {
           const live = prev.sessions.filter((s) => s.trashed_at == null);
           const present = new Set(live.map((s) => s.id));
           const previous = new Map(prev.sessions.map((s) => [s.id, s]));
           const observedById = { ...prev.observedById };
+          const stoppedById = { ...prev.stoppedById };
           const dataIds = new Set(data.sessions.map((s) => s.id));
           const newer = (id: string) => {
             const seen = prev.observedById[id];
@@ -413,6 +573,7 @@ export function useSessions() {
             if (newer(s.id)) continue;
             absentRef.current.set(s.id, cursor);
             delete observedById[s.id];
+            delete stoppedById[s.id];
           }
           for (const id of dataIds) {
             const seen = absentRef.current.get(id);
@@ -429,20 +590,35 @@ export function useSessions() {
               // A receipt or read of this row that is no older than the trash read stays.
               const seen = prev.observedById[s.id];
               const held = previous.get(s.id);
-              if (held && seen?.epoch === cursor.epoch && seen.revision >= cursor.revision) return held;
+              if (
+                held &&
+                seen?.epoch === cursor.epoch &&
+                (seen.revision > cursor.revision || (seen.revision === cursor.revision && !seen.floorOnly))
+              )
+                return held;
               observedById[s.id] = cursor;
+              stoppedById[s.id] = stoppedObservation(s, cursor, prev.pushed.get(s.id));
               noteSeen(s.id, cursor);
-              return withPushedStatus(s, cursor, pushed.get(s.id));
+              return withPushedStatus(s, cursor, prev.pushed.get(s.id));
             });
-          return { ...prev, sessions: [...live, ...trashed, ...kept], observedById };
+          // Retire covered pushes in the same state update that installs their rows.
+          let pushed: Map<string, PushedStatus> | undefined;
+          for (const [id, held] of prev.pushed) {
+            const waiting = held.cursor.epoch !== cursor.epoch && !abandonedEpochs.current.has(held.cursor.epoch);
+            if (liveIdsRef.current.has(id)) continue;
+            if (!dataIds.has(id) || !(outranks(held, cursor) || waiting)) {
+              pushed ??= new Map(prev.pushed);
+              pushed.delete(id);
+            }
+          }
+          return {
+            ...prev,
+            sessions: [...live, ...trashed, ...kept],
+            observedById,
+            pushed: pushed ?? prev.pushed,
+            stoppedById,
+          };
         });
-        // The list keeps pushes for rows it does not carry while the trash is wanted; this read now covers them.
-        const covered = new Set(data.sessions.map((s) => s.id));
-        for (const [id, held] of pushed) {
-          const waiting = held.cursor.epoch !== cursor.epoch && !abandonedEpochs.current.has(held.cursor.epoch);
-          if (liveIdsRef.current.has(id)) continue;
-          if (!covered.has(id) || !(outranks(held, cursor) || waiting)) pushed.delete(id);
-        }
         setTrashEpoch(cursor.epoch);
         setTrashError(false);
       } catch {
@@ -604,15 +780,25 @@ export function useSessions() {
   const applyPushedStatus = useCallback(
     (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
       if (abandonedEpochs.current.has(cursor.epoch)) return;
-      const held = pushedRef.current.get(id);
-      if (held && held.cursor.epoch === cursor.epoch && held.cursor.revision >= cursor.revision) return;
-      const pushed: PushedStatus = { status, cursor, lastIdleAt };
-      pushedRef.current.set(id, pushed);
       setState((prev) => {
-        if (prev.epoch !== cursor.epoch) return prev;
+        const held = prev.pushed.get(id);
+        if (held && held.cursor.epoch === cursor.epoch && held.cursor.revision >= cursor.revision) return prev;
         const observed = prev.observedById[id];
         if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
-        return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? applyHeld(s, pushed) : s)) };
+        const pushed = new Map(prev.pushed);
+        const update = { status, cursor, lastIdleAt };
+        pushed.set(id, update);
+        return {
+          ...prev,
+          pushed,
+          observationCurrent: prev.observationCurrent && prev.epoch === cursor.epoch,
+          sessions:
+            prev.epoch === cursor.epoch
+              ? prev.sessions.map((s) => (s.id === id ? applyHeld(s, update) : s))
+              : prev.sessions,
+          // This frame has no worker row. Invalidate the older observation until the list covers it.
+          stoppedById: prev.epoch === cursor.epoch ? { ...prev.stoppedById, [id]: undefined } : prev.stoppedById,
+        };
       });
     },
     [],
@@ -647,18 +833,25 @@ export function useSessions() {
 
   const applySession = useCallback((session: SessionResponse) => {
     setState((prev) => {
-      const observedById = { ...prev.observedById };
-      delete observedById[session.id];
+      const pending = prev.stopAttemptsById[session.id];
+      const cursor = prev.observedById[session.id];
       return {
         ...prev,
+        stopAttemptsById:
+          pending && !pending.confirmed && !pending.settled
+            ? { ...prev.stopAttemptsById, [session.id]: { ...pending, awaitingRead: true } }
+            : prev.stopAttemptsById,
         sessions: prev.sessions.map((s) => (s.id === session.id ? mergeSession(session, s) : s)),
-        observedById,
+        observedById: cursor
+          ? { ...prev.observedById, [session.id]: { ...cursor, floorOnly: true as const } }
+          : prev.observedById,
+        stoppedById: { ...prev.stoppedById, [session.id]: undefined },
       };
     });
   }, []);
 
   const applySessionMutation = useCallback(
-    ({ session, cursor }: SessionMutation) => {
+    ({ session, cursor }: SessionMutation, stopId?: number) => {
       const floor = floorGet.current;
       if (abandonedEpochs.current.has(cursor.epoch) || (floor && floor.epoch !== cursor.epoch)) return;
       if (!floor || cursor.revision > floor.revision) floorGet.current = cursor;
@@ -670,13 +863,31 @@ export function useSessions() {
         if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
         // A mutation response cannot resurrect an id absent from the canonical list.
         if (!prev.sessions.some((s) => s.id === session.id)) return prev;
+        const pending = prev.stopAttemptsById[session.id];
+        if (
+          stopId !== undefined &&
+          (pending?.id !== stopId ||
+            pending.settled ||
+            (pending.awaitingRead && prev.stoppedById[session.id] === undefined))
+        ) {
+          // A replaced Stop cannot install a row. Its receipt may also predate an unversioned Pin.
+          // Keep the cursor floor, but wait for a full read before attesting the worker again.
+          return {
+            ...prev,
+            observedById: { ...prev.observedById, [session.id]: { ...cursor, floorOnly: true as const } },
+            stoppedById: { ...prev.stoppedById, [session.id]: undefined },
+          };
+        }
         return {
+          ...prev,
           sessions: prev.sessions.map((s) =>
-            s.id === session.id
-              ? withPushedStatus(mergeSession(session, s), cursor, pushedRef.current.get(session.id))
-              : s,
+            s.id === session.id ? withPushedStatus(mergeSession(session, s), cursor, prev.pushed.get(session.id)) : s,
           ),
           observedById: { ...prev.observedById, [session.id]: cursor },
+          stoppedById: {
+            ...prev.stoppedById,
+            [session.id]: stoppedObservation(session, cursor, prev.pushed.get(session.id)),
+          },
           epoch: cursor.epoch,
         };
       });
@@ -684,9 +895,157 @@ export function useSessions() {
     [noteSeen],
   );
 
+  // Partial status pushes do not refresh recovery admission. Wait for a full canonical row.
+  const recoveryCurrentIds = !state.observationCurrent
+    ? []
+    : state.sessions
+        .filter((session) => {
+          const observed = state.observedById[session.id];
+          const held = state.pushed.get(session.id);
+          return (
+            !!observed &&
+            !observed.floorOnly &&
+            observed.epoch === state.epoch &&
+            (!held || (held.cursor.epoch === observed.epoch && !outranks(held, observed)))
+          );
+        })
+        .map((session) => session.id);
+
+  const beginStopAttempt = useCallback((id: string) => {
+    const request = stopRequest(id, ++nextStopAttempt.current);
+    setState((prev) => ({
+      ...prev,
+      stopAttemptsById: {
+        ...prev.stopAttemptsById,
+        [id]: { id: request.id, request, runtimeEpoch: prev.epoch, confirmed: false },
+      },
+    }));
+    return request;
+  }, []);
+
+  // A definite refusal settles this attempt without proving a Stop. A lost response cannot.
+  const refuseStopAttempt = useCallback((id: string, request: StopRequest) => {
+    if (request.sessionId !== id) return;
+    request.finish({ kind: "refused" });
+    // A provisional receipt fenced by a push can still be refused in the current slot.
+    // The signal never retroactively changes a received reply in another episode.
+    setState((prev) => {
+      const pending = prev.stopAttemptsById[id];
+      if (pending?.request !== request || pending.confirmed || pending.settled) return prev;
+      return {
+        ...prev,
+        stopAttemptsById: {
+          ...prev.stopAttemptsById,
+          [id]: { id: pending.id, runtimeEpoch: pending.runtimeEpoch, confirmed: false, settled: { kind: "refused" } },
+        },
+      };
+    });
+  }, []);
+
+  const completeStopAttempt = useCallback(
+    (id: string, request: StopRequest, mutation: SessionMutation | null) => {
+      if (request.sessionId !== id || !mutation || mutation.session.id !== id || mutation.cursor.revision === 0n)
+        return;
+      const identifiedReceipt =
+        stoppedObservation(mutation.session, mutation.cursor, undefined) === true &&
+        mutation.session.acp_worker_state === "absent" &&
+        Number.isSafeInteger(mutation.session.lifecycle_generation) &&
+        typeof mutation.session.created_at === "string" &&
+        mutation.session.created_at.length > 0 &&
+        typeof mutation.session.profile === "string" &&
+        mutation.session.profile.length > 0
+          ? {
+              cursor: mutation.cursor,
+              generation: mutation.session.lifecycle_generation,
+              createdAt: mutation.session.created_at,
+              profile: mutation.session.profile,
+            }
+          : undefined;
+      request.finish({ kind: "received", receipt: identifiedReceipt });
+      if (request.getReply()?.kind === "refused") return;
+      const attempt = request.id;
+      applySessionMutation(mutation, attempt);
+      setState((prev) => {
+        const pending = prev.stopAttemptsById[id];
+        const observed = prev.observedById[id];
+        const current = prev.sessions.find((row) => row.id === id);
+        if (
+          pending?.id !== attempt ||
+          pending.confirmed ||
+          pending.settled ||
+          pending.runtimeEpoch === null ||
+          pending.runtimeEpoch !== prev.epoch ||
+          mutation.cursor.epoch !== prev.epoch ||
+          observed?.epoch !== prev.epoch ||
+          observed.revision < mutation.cursor.revision ||
+          !current ||
+          stoppedObservation(mutation.session, mutation.cursor, undefined) !== true
+        )
+          return prev;
+        const held = prev.pushed.get(id);
+        // A covering read may beat the Stop response. Settle the successful receipt against
+        // that row now, using precisely the same fence as a later covering poll.
+        if (observed.revision > mutation.cursor.revision) {
+          const receipt = pending.receipt ?? identifiedReceipt;
+          if (receipt) {
+            const candidate = { ...pending, receipt };
+            // A metadata answer or pushed status may make the current row incomplete even though
+            // its cursor floor is known. Wait for a covering full row instead of comparing it.
+            const covered =
+              prev.stoppedById[id] === undefined
+                ? candidate
+                : coverStopReceipt(candidate, current, observed, prev.stoppedById[id], held);
+            return { ...prev, stopAttemptsById: { ...prev.stopAttemptsById, [id]: covered } };
+          }
+          // Preserve the existing conservative fallback for a legacy/incomplete response.
+          if (
+            !Number.isSafeInteger(mutation.session.lifecycle_generation) ||
+            current.lifecycle_generation !== mutation.session.lifecycle_generation ||
+            current.created_at !== mutation.session.created_at ||
+            current.profile !== mutation.session.profile
+          )
+            return prev;
+        }
+        if (prev.stoppedById[id] === true && stoppedObservation(mutation.session, mutation.cursor, held) === true)
+          return {
+            ...prev,
+            stopAttemptsById: { ...prev.stopAttemptsById, [id]: confirmedStop(pending) },
+          };
+        // A status-only push or a legacy metadata answer may fence the successful receipt.
+        // Keep only a fully identified candidate, never confirm it from an unknown observation.
+        if (
+          !pending.receipt &&
+          identifiedReceipt &&
+          (prev.stoppedById[id] === undefined || (held && outranks(held, mutation.cursor)))
+        ) {
+          return {
+            ...prev,
+            stopAttemptsById: { ...prev.stopAttemptsById, [id]: { ...pending, receipt: identifiedReceipt } },
+          };
+        }
+        return prev;
+      });
+    },
+    [applySessionMutation],
+  );
+
+  const observedById = useMemo(() => {
+    const rows = { ...state.observedById };
+    for (const id of Object.keys(rows)) {
+      if (rows[id]?.floorOnly) delete rows[id];
+    }
+    return rows;
+  }, [state.observedById]);
+
   return {
     sessions: state.sessions,
-    observedById: state.observedById,
+    recoveryCurrentIds,
+    observedById,
+    stoppedById: state.stoppedById,
+    stopAttemptsById: state.stopAttemptsById,
+    beginStopAttempt,
+    completeStopAttempt,
+    refuseStopAttempt,
     runtimeEpoch: state.epoch,
     workspaceOrdering,
     repositoryOrder,

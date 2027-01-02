@@ -756,7 +756,7 @@ fn tui_send_refuses_a_shelved_live_pane() {
                     dialog.message()
                 );
             }
-            let _ = crate::tmux::tmux_command()
+            _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &pane])
                 .output();
             crate::tmux::test_helpers::settle_server();

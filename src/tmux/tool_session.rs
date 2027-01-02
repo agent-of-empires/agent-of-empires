@@ -361,10 +361,11 @@ impl ToolSession {
         Ok(Some(pane_pid))
     }
 
-    pub(crate) fn server_identity() -> Result<crate::session::TmuxServerIdentity> {
-        let (socket, pid) =
-            super::configured_tmux_server_identity(&super::TmuxCommandDeadline::new())?
-                .ok_or(LegacyToolUnavailable("original tmux server is absent"))?;
+    pub(crate) fn server_identity_before(
+        deadline: &super::TmuxCommandDeadline,
+    ) -> Result<crate::session::TmuxServerIdentity> {
+        let (socket, pid) = super::configured_tmux_server_identity(deadline)?
+            .ok_or(LegacyToolUnavailable("original tmux server is absent"))?;
         let birth = crate::process::process_birth_identity(pid)?.ok_or(LegacyToolUnavailable(
             "original tmux server birth is unavailable",
         ))?;
@@ -1185,7 +1186,10 @@ mod tests {
         let mut stale = crate::session::LegacyToolAdoption {
             tmux_session: tool.name.clone(),
             identity: identity.clone(),
-            server: std::sync::Arc::new(ToolSession::server_identity().unwrap()),
+            server: std::sync::Arc::new(
+                ToolSession::server_identity_before(&crate::tmux::TmuxCommandDeadline::new())
+                    .unwrap(),
+            ),
             profile: "default".into(),
             lifecycle_generation: 0,
         };
@@ -1544,7 +1548,7 @@ mod tests {
                     .success(),
                 "agent survives {race}"
             );
-            let _ = crate::tmux::tmux_command()
+            _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &name])
                 .output();
         }

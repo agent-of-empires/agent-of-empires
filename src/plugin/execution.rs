@@ -283,7 +283,7 @@ mod tests {
         struct Cleanup(crate::process::CapturedProcessTree);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = self.0.settle(Duration::ZERO);
+                _ = self.0.settle(Duration::ZERO);
             }
         }
         let _cleanup = Cleanup(crate::process::CapturedProcessTree::capture(pid).unwrap());
