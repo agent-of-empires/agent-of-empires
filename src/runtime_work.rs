@@ -65,7 +65,7 @@ impl RuntimeWork {
             let (sender, receiver) = oneshot::channel();
             Self::enqueue_work(&mut work, name, async move {
                 let result = future.await;
-                let _ = sender.send(result);
+                _ = sender.send(result);
             });
             receiver
         };

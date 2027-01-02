@@ -2689,9 +2689,9 @@ fn retire_legacy(source: &Path) -> Result<bool> {
         return Ok(false);
     }
     if parent.file_name().is_some_and(|name| name == "sandbox") {
-        let _ = fs::remove_dir(parent);
+        _ = fs::remove_dir(parent);
         if let Some(grandparent) = parent.parent() {
-            let _ = fs::File::open(grandparent).and_then(|dir| dir.sync_all());
+            _ = fs::File::open(grandparent).and_then(|dir| dir.sync_all());
         }
     }
     Ok(true)
@@ -3284,7 +3284,7 @@ mod tests {
             ("nothing pending", vec![current.clone()], None),
         ];
         for (name, rows, expected) in cases {
-            let _ = fs::remove_file(app.join(JOURNAL));
+            crate::session::test_support::remove_fixture_file_if_present(app.join(JOURNAL));
             fs::write(
                 app.join("sessions.json"),
                 serde_json::to_vec(&rows).unwrap(),
@@ -4684,7 +4684,7 @@ gemini = "{}"
         fn drop(&mut self) {
             drop(self.release.take());
             if let Some(pass) = self.pass.take() {
-                let _ = pass.join();
+                _ = pass.join();
             }
         }
     }
@@ -4716,7 +4716,7 @@ gemini = "{}"
             COPY_GATE.with(|gate| {
                 *gate.borrow_mut() = Some(Box::new(move |_: &Path| {
                     paused_tx.send(()).unwrap();
-                    let _ = release_rx.recv();
+                    _ = release_rx.recv();
                     gate_live.set(live_after_gate);
                 }));
             });

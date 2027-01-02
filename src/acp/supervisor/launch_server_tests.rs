@@ -124,7 +124,10 @@ async fn deferred_installation_reuses_the_exact_running_original_after_its_deadl
                 }).await.expect("actual deadline failure retains its original installation");
                 assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
                 assert_eq!(crate::process::process_birth_fingerprint(&crate::process::process_birth_identity(owner.pid).unwrap().unwrap()), crate::process::process_birth_fingerprint(&birth));
-                let record = worker_registry::load_strict(&id).unwrap().unwrap();
+                let record = worker_registry::registry_lock_until(
+                    &id, tokio::time::Instant::now() + Duration::from_secs(10),
+                ).await.expect("inspect the exact retained registration after any in-flight update")
+                    .record().unwrap().unwrap();
                 assert!(owner.owns_record(&record));
                 if mode != "resume" {
                     scope.stop_observed_original(&lease).await;
@@ -185,8 +188,18 @@ async fn deferred_installation_reuses_the_exact_running_original_after_its_deadl
                     eprintln!("deferred installation {mode} assertions completed before cleanup: {id}");
                     return;
                 }
-                let resumed = tokio::time::timeout(Duration::from_secs(10), supervisor.resume_deferred(&id))
-                    .await.expect("bounded retry of retained installation");
+                let resumed = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        match supervisor.resume_deferred(&id).await {
+                            Err(error) if error.is_registry_busy() => {
+                                assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
+                                assert!(lease.retirement().has_deferred());
+                                tokio::task::yield_now().await;
+                            }
+                            result => break result,
+                        }
+                    }
+                }).await.expect("bounded retry of retained installation");
                 assert!(matches!(resumed, Ok(true)), "the exact Running original must resume, not retire: {resumed:?}");
                 let managed = scope.observe_external_resume(id.clone(), frames.resubscribe()).await;
                 supervisor.test_assert_installed_client(&id, &original).await;
@@ -194,7 +207,11 @@ async fn deferred_installation_reuses_the_exact_running_original_after_its_deadl
                 assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
                 assert_eq!(original.connected_runner(), Some(owner));
                 assert_eq!(crate::process::process_birth_fingerprint(&crate::process::process_birth_identity(owner.pid).unwrap().unwrap()), crate::process::process_birth_fingerprint(&birth));
-                assert!(owner.owns_record(&worker_registry::load_strict(&id).unwrap().unwrap()));
+                let record = worker_registry::registry_lock_until(
+                    &id, tokio::time::Instant::now() + Duration::from_secs(10),
+                ).await.expect("inspect the resumed original registration")
+                    .record().unwrap().unwrap();
+                assert!(owner.owns_record(&record));
                 let flush = supervisor.clone();
                 tokio::task::spawn_blocking(move || flush.flush_events()).await.unwrap();
                 let rows = store.replay_from(&id, 0).unwrap();

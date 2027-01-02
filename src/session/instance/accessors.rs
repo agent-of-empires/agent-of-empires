@@ -194,6 +194,7 @@ impl Instance {
             retroactive_capture_excludes: HashSet::new(),
             pane_dead_observed: false,
             agent_pane: PaneObservation::default(),
+            agent_pane_physical: None,
             auxiliary: Vec::new(),
             file_watch: None,
         }
@@ -1319,8 +1320,10 @@ impl Instance {
                 }))
     }
 
-    /// True when this session renders in the structured (ACP) view. Rows
-    /// damaged by pre-fix writers are healed on reload by the server's
+    /// True when this Session's runtime is the worker (the structured view's ACP
+    /// runner). This is a runtime fact for the Daemon; a Client reads the surface
+    /// document (`GET /api/sessions/{id}/surfaces`) for what the Session can show.
+    /// Rows damaged by pre-fix writers are healed on reload by the server's
     /// structured row repair path.
     pub fn is_structured(&self) -> bool {
         self.runtime == View::Structured

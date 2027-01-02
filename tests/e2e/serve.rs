@@ -363,8 +363,8 @@ fn serve_settings_refuse_pre_transport_daemon_without_disk_fallback() {
     struct ChildGuard(std::process::Child);
     impl Drop for ChildGuard {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            _ = self.0.kill();
+            _ = self.0.wait();
         }
     }
 
@@ -601,7 +601,14 @@ fn last_local_writers_refuse_an_unreachable_daemon() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let _ = child.stdin.take().unwrap().write_all(b"yes\n");
+        // Refusal can close stdin before the confirmation reaches the child.
+        if let Err(error) = child.stdin.take().unwrap().write_all(b"yes\n") {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "{command:?}: write confirmation: {error}"
+            );
+        }
         let output = child.wait_with_output().unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{command:?}");
@@ -2613,7 +2620,7 @@ fn daemon_stop_reports_docker_failure_without_blocking_publication() {
     struct ReleaseOnDrop(PathBuf);
     impl Drop for ReleaseOnDrop {
         fn drop(&mut self) {
-            let _ = std::fs::write(&self.0, b"");
+            _ = std::fs::write(&self.0, b"");
         }
     }
     let _release = ReleaseOnDrop(release.clone());
@@ -3179,12 +3186,13 @@ fn serve_one_bundle() -> (String, std::sync::mpsc::Receiver<String>) {
             head.push(byte[0]);
         }
         let body = "schema_version = 1\n";
-        let _ = write!(
+        write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
-        );
-        let _ = sent.send(String::from_utf8_lossy(&head).into_owned());
+        )
+        .expect("write fixture bundle response");
+        _ = sent.send(String::from_utf8_lossy(&head).into_owned());
     });
     (url, received)
 }
@@ -3392,7 +3400,7 @@ fn cli_serve_passphrase_keeps_unix_owner_access_without_tcp_bypass() {
         Ok(())
     });
 
-    let _ = h.run_cli(&["serve", "--stop"]);
+    _ = h.run_cli(&["serve", "--stop"]);
 
     if let Err(e) = result {
         panic!("{e}");
@@ -3452,7 +3460,8 @@ async fn cli_serve_host_bearer_authenticates_without_publishing_the_credential()
     let mut ws = format!("ws://127.0.0.1:{port}/api/runtime/ws")
         .into_client_request()
         .unwrap();
-    ws.headers_mut()
+    _ = ws
+        .headers_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
     let (ws, _) =
         tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::connect_async(ws))
@@ -3635,7 +3644,7 @@ fn cli_serve_auth_passphrase_behind_proxy_gates_unforwarded_requests() {
         Ok(())
     });
 
-    let _ = h.run_cli(&["serve", "--stop"]);
+    _ = h.run_cli(&["serve", "--stop"]);
 
     if let Err(e) = result {
         panic!("{e}");
@@ -3844,7 +3853,7 @@ fn cli_acp_tail_connects_to_behind_proxy_passphrase_daemon() {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         use std::io::BufRead;
-        let _ = tx.send(std::io::BufReader::new(stdout).lines().next());
+        _ = tx.send(std::io::BufReader::new(stdout).lines().next());
     });
     match rx.recv_timeout(Duration::from_secs(10)) {
         Ok(Some(Ok(line))) => {
@@ -3852,16 +3861,16 @@ fn cli_acp_tail_connects_to_behind_proxy_passphrase_daemon() {
                 !line.trim().is_empty(),
                 "`aoe acp tail` printed an empty line instead of a frame"
             );
-            let _ = child.kill();
-            let _ = child.wait();
+            _ = child.kill();
+            _ = child.wait();
         }
         other => {
             use std::io::Read;
-            let _ = child.kill();
+            _ = child.kill();
             let status = child.wait().expect("wait for tail process");
             let mut stderr = String::new();
             if let Some(mut s) = child.stderr.take() {
-                let _ = s.read_to_string(&mut stderr);
+                _ = s.read_to_string(&mut stderr);
             }
             panic!(
                 "`aoe acp tail` never streamed a frame ({other:?}); exited {status}; stderr:\n{stderr}"
@@ -3989,7 +3998,7 @@ fn cli_serve_daemon_profile_reaches_the_served_layer() {
         Ok(())
     });
 
-    let _ = h.run_cli(&["serve", "--stop"]);
+    _ = h.run_cli(&["serve", "--stop"]);
 
     if let Err(e) = result {
         panic!("{e}");
@@ -4002,7 +4011,7 @@ fn cli_serve_daemon_profile_reaches_the_served_layer() {
 fn block_workers_dir(workers: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let _ = std::fs::remove_dir_all(workers);
+        _ = std::fs::remove_dir_all(workers);
         if std::fs::write(workers, "not a directory").is_ok() && workers.is_file() {
             return;
         }

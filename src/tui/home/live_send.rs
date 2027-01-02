@@ -948,14 +948,14 @@ impl LiveSendWorker {
     /// thread, so the UI never blocks on tmux latency.
     pub(super) fn send(&self, key: TmuxKey) {
         // Do not queue keys for a successor after the worker exits.
-        let _ = self.tx.send(WorkerMsg::Send(key));
+        _ = self.tx.send(WorkerMsg::Send(key));
     }
 
     /// Enqueue a tmux pane resize, serialized with surrounding keystrokes so keys typed
     /// before it arrive in the old size and keys after in the new one, which matters when
     /// an agent uses cursor-position escapes.
     pub(super) fn resize(&self, cols: u16, rows: u16) {
-        let _ = self.tx.send(WorkerMsg::Resize { cols, rows });
+        _ = self.tx.send(WorkerMsg::Resize { cols, rows });
     }
 }
 
@@ -2235,7 +2235,8 @@ impl LiveCaptureWorker {
                 if let Some(done) = &cycle_done {
                     if !name.is_empty() && Arc::ptr_eq(&lock_capture_target(&target_cell), &target)
                     {
-                        let _ = done.send((generation_now, lines));
+                        // The test can stop observing before the worker stops.
+                        _ = done.send((generation_now, lines));
                     }
                 }
                 // Interruptible wait: `set_live` / `set_target` notify the condvar so a

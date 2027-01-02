@@ -159,7 +159,7 @@ fn signal_process_group(child: &Child, signal: nix::sys::signal::Signal) {
     let Ok(pid) = i32::try_from(child.id()) else {
         return;
     };
-    let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), signal);
+    _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), signal);
 }
 
 pub(crate) fn detach_daemon_stdin() -> std::io::Result<()> {

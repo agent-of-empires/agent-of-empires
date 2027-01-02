@@ -436,6 +436,8 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
         await recovery.getByRole("button", { name: "Start fresh" }).click();
         await expect(page.getByRole("dialog")).toContainText("Your saved messages stay visible");
         await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).click();
+        expect(await api.queue()).toEqual(remaining);
+        expect(agentPrompts(serve)).toEqual(["start"]);
         await expect(page.getByText("held before reset", { exact: true })).toBeVisible();
         await expect(page.getByTestId("user-message-send-failure")).toHaveText(
           "The agent may have started a new conversation. Your saved messages are still available.",
@@ -452,7 +454,7 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
         const response = await restarted;
         expect(response.status(), await response.text()).toBe(200);
         await expect.poll(() => agentPrompts(serve)).toEqual(["start", "after the reset"]);
-      } else if (fault === "conflicting" && stillBlocked.headers.get("content-type")?.includes("application/json")) {
+      } else if (stillBlocked.headers.get("content-type")?.includes("application/json")) {
         // The restarted Daemon checks retained runner authority before durable conversation selection.
         expect(await stillBlocked.json()).toEqual({
           error: "acp_connection_unavailable",

@@ -27,7 +27,7 @@ impl HomeView {
         skip_on_create: bool,
     ) {
         // The form shows its own refusal; only the recovery dialog keeps the request.
-        let _ = self.submit_creation(CreationRequest {
+        _ = self.submit_creation(CreationRequest {
             data,
             trust_hooks,
             trust_review,
@@ -421,7 +421,9 @@ impl HomeView {
                     }
                     return None;
                 }
-                Err(CommandFailure::Rejected(message)) => {
+                Err(
+                    CommandFailure::Rejected(message) | CommandFailure::RejectedWithReason(message),
+                ) => {
                     if self.settle_refused_creation(&stub_id).is_some() {
                         self.info_dialog =
                             Some(InfoDialog::sized_to_fit("Creation Failed", &message));
@@ -628,6 +630,7 @@ impl HomeView {
             Ok(_) => {}
             Err(
                 crate::tui::session_feed::CommandFailure::Rejected(error)
+                | crate::tui::session_feed::CommandFailure::RejectedWithReason(error)
                 | crate::tui::session_feed::CommandFailure::CreateHookFailed(error),
             ) => {
                 tracing::warn!(target: "tui.home", %error, "creation cancellation at quit was refused");

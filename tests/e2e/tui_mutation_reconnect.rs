@@ -130,7 +130,7 @@ impl FixtureSockets {
 impl Drop for FixtureSockets {
     fn drop(&mut self) {
         // Put the Daemon's socket back for harness teardown, including on panic.
-        let _ = fs::rename(&self.daemon, &self.tui);
+        _ = fs::rename(&self.daemon, &self.tui);
     }
 }
 

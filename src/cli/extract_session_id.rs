@@ -665,7 +665,8 @@ mod tests {
         std::fs::set_permissions(base.join(inst), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(&decoy, base.join(inst).join("session_id")).unwrap();
         let payload = format!(r#"{{"session_id":"{UUID}"}}"#);
-        let _ = extract(&payload, inst);
+        extract(&payload, inst).expect("replace the decoy symlink with the session ID");
+        assert_eq!(read_sidecar(&base, inst).as_deref(), Some(UUID));
         assert_eq!(
             std::fs::read_to_string(&decoy).unwrap(),
             "do not overwrite",

@@ -90,6 +90,16 @@ describe("ProjectFormModal", () => {
     expect(screen.queryByText("Closed")).toBeNull();
   });
 
+  it("shows why an add was refused and does not report it saved", async () => {
+    vi.mocked(createProject).mockResolvedValue({ ok: false, error: "Not a git repository" });
+    const onSaved = vi.fn();
+    render(<ProjectFormModal profile="served" onClose={() => {}} onSaved={onSaved} />);
+    fireEvent.change(screen.getByPlaceholderText("/path/to/repo"), { target: { value: "/repo/extra" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await screen.findByText("Not a git repository");
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["inherit", undefined],
     ["on", true],
