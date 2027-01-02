@@ -19,6 +19,7 @@ mod handshake;
 pub mod lifecycle;
 mod list;
 mod opencode;
+pub(crate) mod packaged;
 pub mod pending;
 mod permission_handlers;
 mod plan;
@@ -75,8 +76,8 @@ pub use runner::TestRunner;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
 pub(crate) use spawn::{
-    allowlisted_env_pairs_for, host_environment_denyreason, prepend_path_dirs,
-    provider_env_denyreason,
+    allowlisted_env_pairs_for, host_environment_denyreason, launch_store, prepend_path_dirs,
+    provider_env_denyreason, store_agent,
 };
 pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
 pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};
@@ -1200,6 +1201,7 @@ impl AcpClient {
             return Err(AcpError::ProjectPathMissing { path: path.clone() });
         }
         check_admitted_plugin_adapter(&mut config)?;
+        let prebuilt_adapter = config.uses_prebuilt_adapter();
         inject_agent_cli_env(&mut config)?;
         let establishment = config
             .launch_lease
@@ -1354,7 +1356,9 @@ impl AcpClient {
                 socket_path,
                 launch,
                 runner_identity,
-                native_store,
+                native_store.filter(|binding| {
+                    !prebuilt_adapter || packaged::launcher_configuration(binding).is_some()
+                }),
                 Some(runner_exit),
             )?;
             pending.reattach = Some(Box::new(reattach));
@@ -1427,7 +1431,7 @@ impl AcpClient {
                 return Err(error);
             }
         }
-        client.native_store = native_store;
+        client.native_store = native_store.filter(|_| !prebuilt_adapter);
         Ok(client)
     }
 
@@ -1689,6 +1693,12 @@ impl AcpClient {
             .map_or(true, |pending| !pending.is_empty())
     }
 
+    pub(crate) fn needs_packaged_save_reply(&self) -> bool {
+        self.native_store
+            .as_ref()
+            .is_some_and(|store| packaged::launcher_configuration(store).is_some())
+    }
+
     fn applied_receipt(
         &self,
     ) -> Option<Arc<crate::acp::establishment::NativeEstablishmentReceipt>> {
@@ -1782,6 +1792,10 @@ impl AcpClient {
     }
 
     pub(crate) fn has_native_save_evidence(&self) -> bool {
+        self.has_host_save_evidence(None)
+    }
+
+    pub(crate) fn has_host_save_evidence(&self, reply_id: Option<&str>) -> bool {
         use crate::session::capture::store;
         let Some(receipt) = self.applied_receipt() else {
             return false;
@@ -1801,6 +1815,9 @@ impl AcpClient {
                 .join(store::encode_claude_project_path(execution.cwd.to_str()?))
                 .join(leaf);
             let dir = crate::session::AnchoredDir::open_reference(root).ok()?;
+            if packaged::launcher_configuration(execution).is_some() {
+                return Some(packaged::transcript_saved(&dir, &relative, sid, reply_id?));
+            }
             let nonempty = |path: &std::path::Path| {
                 dir.open_file(path, false)
                     .and_then(|file| file.metadata().map_err(Into::into))

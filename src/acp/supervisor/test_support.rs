@@ -624,10 +624,13 @@ impl<S: BroadcastSink> Supervisor<S> {
                 .expect("test fixture installs its own lease");
             lease
         };
+        let client = Arc::new(client);
+        // As every install path does.
+        lease.retirement().record_client(&client, false);
         workers.insert(
             session_id.to_string(),
             WorkerHandle {
-                client: Arc::new(client),
+                client,
                 native_session_id: None,
                 drain_task: tokio::spawn(async {}),
                 restart_history: vec![],

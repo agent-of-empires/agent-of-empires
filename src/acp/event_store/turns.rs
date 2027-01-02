@@ -411,6 +411,42 @@ impl EventStore {
         }
     }
 
+    /// Reply of the latest completed turn at the observed journal head. Missing
+    /// turns, unreadable history and later input cannot attest a packaged save.
+    pub(crate) fn latest_packaged_reply_id(&self, session_id: &str, head: u64) -> Option<String> {
+        let head = i64::try_from(head).ok()?;
+        logged(
+            self.reader()
+                .query_row(
+                    "SELECT json_extract(reply.event_json, '$.AgentMessageChunk.message_id')
+                     FROM acp_events reply
+                     WHERE reply.session_id = ?1
+                       AND reply.seq = (SELECT MAX(seq) FROM acp_events
+                                        WHERE session_id = ?1 AND discriminant = 'AgentMessageChunk')
+                       AND ?2 = (SELECT MAX(seq) FROM acp_events WHERE session_id = ?1)
+                       AND reply.seq > (SELECT MAX(seq) FROM acp_events
+                                        WHERE session_id = ?1 AND discriminant = 'TurnStarted')
+                       AND reply.seq > (SELECT MAX(seq) FROM acp_events
+                                        WHERE session_id = ?1 AND discriminant = 'AcpSessionAssigned')
+                       AND NOT EXISTS (SELECT 1 FROM acp_events WHERE session_id = ?1
+                                       AND seq > reply.seq AND discriminant IN
+                                           ('UserPromptSent', 'UserDiffCommentsPrompt'))
+                       AND (SELECT json_extract(event_json, '$.Stopped.reason')
+                            FROM acp_events WHERE session_id = ?1 AND seq > reply.seq
+                              AND discriminant = 'Stopped' ORDER BY seq DESC LIMIT 1)
+                           = 'prompt_complete'",
+                    params![session_id, head],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional(),
+            "latest_packaged_reply_id",
+            session_id,
+        )
+        .flatten()
+        .flatten()
+        .filter(|id| !id.is_empty())
+    }
+
     /// ACP message id of the latest turn's reply. A turn the agent started without thinking,
     /// using a tool or replying, such as an automatic compaction, doesn't count.
     pub fn latest_reply_id(&self, session_id: &str) -> Option<String> {

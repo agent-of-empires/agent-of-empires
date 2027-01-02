@@ -853,7 +853,7 @@ mod tests {
         let silent = serde_json::json!({"config_dir_env": "X_HOME", "default_dir": ".x"});
         let silent: AgentStoreDeclaration = serde_json::from_value(silent).unwrap();
         let claude = crate::session::capture::store::declared_store("claude");
-        for (store, refused) in [(claude, false), (Some(&silent), true)] {
+        for (store, refused) in [(claude.as_ref(), false), (Some(&silent), true)] {
             let reason = sandbox_fork_refusal(store);
             assert_eq!(reason.is_some(), refused, "{store:?}: {reason:?}");
             assert!(reason.is_none_or(|reason| reason.contains("conversation")));

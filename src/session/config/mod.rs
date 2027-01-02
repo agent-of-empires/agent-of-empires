@@ -1644,13 +1644,13 @@ pub struct SessionConfig {
     /// default. Host sessions use the directory directly. Sandboxed sessions
     /// use a per-session `sandbox-v2/<instance id>` child of it, which AoE
     /// mounts at the resolved built-in config path and uses for hooks,
-    /// credentials, and native-session capture. Every agent but Claude
-    /// re-reads this entry on the next launch, so a repointed entry moves the
-    /// session, except where an OMP profile or dotenv pins its own directory,
-    /// which refuses the launch instead. A Claude conversation keeps the store
-    /// its own binding recorded and resumes there, in the host and structured
-    /// views alike; this entry still owns that conversation's folder-trust
-    /// records.
+    /// credentials, and native-session capture. Claude, and a plugin agent
+    /// that declares a store, keep the store a conversation's binding recorded
+    /// and resume there, in the host and structured views alike; its
+    /// folder-trust records follow where the store variable moves the trust
+    /// file. Any other agent re-reads this entry on the next launch, so a
+    /// repointed entry moves the session, except where an OMP profile or dotenv
+    /// pins its own directory, which refuses the launch instead.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[setting(
         label = "Settings folder",

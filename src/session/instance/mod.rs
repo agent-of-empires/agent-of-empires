@@ -1249,6 +1249,12 @@ pub struct Instance {
     /// Native ACP identity selected only by a correlated establishment commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
+    /// The store a plugin agent's worker opened for the ACP conversation it names, apart from
+    /// `agent_session_binding` because that one can hold a terminal conversation. It counts only
+    /// while `acp_session_id` matches. Additive: absent in older rows, no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Boxed: an inline binding grows every future holding an `Instance` past the 2 MiB stack.
+    pub acp_store_binding: Option<Box<ConversationBinding>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_establishment: Option<crate::acp::establishment::AcpEstablishment>,
 

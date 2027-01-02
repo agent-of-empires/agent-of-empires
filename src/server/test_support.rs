@@ -1045,7 +1045,7 @@ pub(crate) async fn managed_control_session_without_autonomous(
         "claude",
         None,
         (false, false),
-        None,
+        (None, None),
     )
     .await
 }
@@ -1067,7 +1067,26 @@ pub(crate) async fn managed_control_session_as(
         tool,
         options,
         (steering, true),
-        native_store,
+        (native_store, None),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn managed_packaged_claude_session(
+    scope: &mut crate::server::managed::ManagedScope,
+    label: &str,
+    store: std::path::PathBuf,
+    trusted: bool,
+) -> ManagedControlSession {
+    managed_control_session_with_features(
+        scope,
+        label,
+        "claude",
+        "claude",
+        None,
+        (false, true),
+        (Some(store), Some(trusted)),
     )
     .await
 }
@@ -1080,7 +1099,7 @@ async fn managed_control_session_with_features(
     tool: &str,
     options: Option<serde_json::Value>,
     (steering, autonomous): (bool, bool),
-    native_store: Option<std::path::PathBuf>,
+    (native_store, packaged): (Option<std::path::PathBuf>, Option<bool>),
 ) -> ManagedControlSession {
     let project = scope.tempdir();
     let native_store = native_store.unwrap_or_else(|| {
@@ -1111,7 +1130,7 @@ async fn managed_control_session_with_features(
             {"id": "plan", "name": "Plan"}
         ]
     });
-    let (config, native) = scope.native_peer(
+    let (mut config, native) = scope.native_peer(
         project.path().into(),
         agent_key,
         tool,
@@ -1165,6 +1184,9 @@ async fn managed_control_session_with_features(
             other => panic!("unexpected Native method: {other}"),
         },
     );
+    if let Some(trusted) = packaged {
+        scope.use_packaged_claude(&mut config, trusted, None);
+    }
     let mut client = scope.spawn(config, label).await.unwrap();
     client.ready().await;
     tokio::time::timeout(Duration::from_secs(10), async {

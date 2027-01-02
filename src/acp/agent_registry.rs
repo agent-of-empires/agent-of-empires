@@ -371,6 +371,13 @@ impl AgentRegistry {
             }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
+            let mut entries = plugin.manifest.agent_integrations.iter();
+            agent.declared_store = entries
+                .find(|entry| entry.tool == *tool)
+                .filter(|entry| {
+                    crate::plugin::agent_integration::applies_store(&plugin.manifest, entry)
+                })
+                .and_then(|entry| entry.store.clone());
             // A takeover that says nothing keeps the bundled agent's answer.
             agent.structured_fork = acp.structured_fork.unwrap_or_else(|| {
                 replaced
@@ -1046,10 +1053,10 @@ mod tests {
                 "{plugin} {declared:?}"
             );
         }
-        // The worker records no store under an alias, so there is nothing to resume from.
+        // The worker records an alias's store under its tool, so the alias resumes too.
         let entry = acp_plugin("aoe.claude", "claude", "claude", &["claude-next"], &dir);
         let registry = registry_of(vec![entry]);
-        assert!(!crate::agents::acp_transcript_cli_resumable(
+        assert!(crate::agents::acp_transcript_cli_resumable(
             &registry,
             "claude",
             "claude-next"

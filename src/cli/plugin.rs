@@ -307,19 +307,22 @@ fn read_yes(input: &mut impl io::BufRead) -> io::Result<bool> {
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
-fn sandbox_report_consent_line(
-    tool: &str,
-    host_only: bool,
-    report_tools: Option<&[String]>,
-    report_dir: &str,
-) -> Option<String> {
-    match report_tools {
-        Some(tools) if tools.iter().any(|entry| entry == tool) => {
-            Some(format!("  sandbox reports: {report_dir}/<session id>"))
-        }
-        None if !host_only => Some("  sandbox report mount eligibility unavailable".into()),
-        _ => None,
-    }
+/// The shared disclosure rows for an agent declaration, under the CLI's own heading.
+fn agent_lines(
+    id: &str,
+    integration: &aoe_plugin_api::agent_integration::AgentIntegrationContribution,
+    sandbox_report_tools: Option<&[String]>,
+    sandbox_report_dir: &str,
+) -> Vec<String> {
+    let eligibility = sandbox_report_tools.map(|tools| tools.contains(&integration.tool));
+    let mut lines = crate::plugin::agent_integration::consent_lines_with_report_eligibility(
+        id,
+        integration,
+        eligibility,
+        sandbox_report_dir,
+    );
+    lines[0].insert_str(0, "  agent command (runs as your user, unsandboxed): ");
+    lines
 }
 
 fn disclose(
@@ -348,35 +351,7 @@ fn disclose(
         println!("  build (runs now as your user, unsandboxed): {command}");
     }
     for integration in integrations {
-        println!(
-            "  agent command (runs as your user, unsandboxed): {}: {}",
-            integration.tool,
-            integration
-                .command
-                .as_deref()
-                .unwrap_or("No launch command declared"),
-        );
-        if let Some(line) =
-            crate::plugin::agent_integration::host_terminal_consent_line(id, integration)
-        {
-            println!("{line}");
-        }
-        if let Some(line) = integration
-            .launch
-            .as_ref()
-            .and_then(crate::plugin::agent_integration::launch_env_line)
-        {
-            println!("{line}");
-        }
-        if let Some(line) = sandbox_report_consent_line(
-            &integration.tool,
-            integration
-                .launch
-                .as_ref()
-                .is_some_and(|launch| launch.host_only),
-            sandbox_report_tools,
-            sandbox_report_dir,
-        ) {
+        for line in agent_lines(id, integration, sandbox_report_tools, sandbox_report_dir) {
             println!("{line}");
         }
     }
@@ -639,30 +614,56 @@ mod tests {
     };
 
     #[test]
+    fn the_prompt_shows_an_agents_conversation_store() {
+        let integration = toml::from_str(
+            "tool = \"example\"\ncommand = \"example\"\n[store]\n\
+             config_dir_env = \"EXAMPLE_HOME\"\ndefault_dir = \".example\"\n",
+        )
+        .unwrap();
+        let lines = agent_lines("acme.x", &integration, Some(&[]), "/daemon/report-mount");
+        assert_eq!(
+            lines[0],
+            "  agent command (runs as your user, unsandboxed): example: example"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("conversation store: ~/.example or $EXAMPLE_HOME")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn sandbox_report_consent_uses_daemon_eligibility() {
-        let eligible = vec!["reporting-agent".to_owned(), "other-agent".to_owned()];
-        let directory = "/daemon/report-mount";
-        assert_eq!(
-            sandbox_report_consent_line("reporting-agent", false, Some(&eligible), directory)
-                .as_deref(),
-            Some("  sandbox reports: /daemon/report-mount/<session id>")
-        );
-        assert_eq!(
-            sandbox_report_consent_line("reporting", false, Some(&eligible), directory),
-            None
-        );
-        assert_eq!(
-            sandbox_report_consent_line("reporting-agent", false, Some(&[]), directory),
-            None
-        );
-        assert_eq!(
-            sandbox_report_consent_line("reporting-agent", false, None, directory).as_deref(),
-            Some("  sandbox report mount eligibility unavailable")
-        );
-        assert_eq!(
-            sandbox_report_consent_line("host-agent", true, None, directory),
-            None
-        );
+        let eligible = ["reporting-agent".to_owned(), "other-agent".to_owned()];
+        for (tool, host_only, tools, expected) in [
+            (
+                "reporting-agent",
+                false,
+                Some(eligible.as_slice()),
+                Some("  sandbox reports: /daemon/report-mount/<session id>"),
+            ),
+            ("reporting", false, Some(eligible.as_slice()), None),
+            ("reporting-agent", false, Some(&[]), None),
+            (
+                "reporting-agent",
+                false,
+                None,
+                Some("  sandbox report mount eligibility unavailable"),
+            ),
+            ("host-agent", true, None, None),
+        ] {
+            let integration = toml::from_str(&format!(
+                "tool = {tool:?}\ncommand = {tool:?}\n[launch]\nhost_only = {host_only}\n"
+            ))
+            .unwrap();
+            let lines = agent_lines("acme.x", &integration, tools, "/daemon/report-mount");
+            let report_lines = lines.iter().map(String::as_str).filter(|line| {
+                line.starts_with("  sandbox reports:")
+                    || line.starts_with("  sandbox report mount eligibility")
+            });
+            assert!(report_lines.eq(expected), "{tool}: {lines:?}");
+        }
     }
 
     #[test]

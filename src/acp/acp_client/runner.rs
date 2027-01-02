@@ -496,9 +496,6 @@ async fn poll_runner_spawn(
         cmd.arg("--stored-acp-session-id").arg(stored);
     }
     cmd.arg("--generation").arg(config.generation.to_string());
-    if let Some(agent) = config.transcript_cli_agent.as_deref() {
-        cmd.arg("--transcript-cli-agent").arg(agent);
-    }
     if let Some(admission) = config
         .launch_lease
         .as_ref()
@@ -558,15 +555,6 @@ async fn poll_runner_spawn(
     {
         cmd.arg("--adapter-version-dir").arg(dir);
     }
-    cmd.arg("--");
-    let (command, args) = match &sandbox_argv {
-        Some(s) => (s.docker_binary.as_str(), s.docker_args.as_slice()),
-        // The resolved absolute path (or the bare command) bypasses any PATH
-        // lookup inside the runner.
-        None => (spawn_command.as_str(), config.spec.args.as_slice()),
-    };
-    cmd.args(agent_argv(config.proxy.as_ref(), command, args));
-
     // The runner inherits this env when it spawns the agent, so one filter
     // pass covers both. AOE_TOKEN is stripped here and reaches neither.
     cmd.env_clear();
@@ -598,6 +586,31 @@ async fn poll_runner_spawn(
         // fixed container mount in build_sandbox_docker_argv (#2587).
         cmd.env(crate::session::artifacts::ARTIFACT_DIR_ENV, dir);
     }
+    let packaged = resolved
+        .as_ref()
+        .filter(|_| config.uses_prebuilt_adapter())
+        .and_then(|_| {
+            super::packaged::launcher(
+                config,
+                std::path::Path::new(&spawn_command),
+                cmd.as_std(),
+                &host_environment,
+            )
+        });
+    if let Some(agent) = config
+        .transcript_cli_agent
+        .as_deref()
+        .filter(|_| packaged.is_none())
+    {
+        cmd.arg("--transcript-cli-agent").arg(agent);
+    }
+    cmd.arg("--");
+    let (program, args) = match &sandbox_argv {
+        Some(s) => (s.docker_binary.as_str(), s.docker_args.as_slice()),
+        None => (spawn_command.as_str(), config.spec.args.as_slice()),
+    };
+    cmd.args(agent_argv(config.proxy.as_ref(), program, args));
+
     if !config.uses_native_prime() {
         if let Some(lease) = &config.launch_lease {
             lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
@@ -657,7 +670,14 @@ async fn poll_runner_spawn(
     }
 
     // Reads the runner env, so it runs before the scope wrapper adds its own.
-    let native_store = super::spawn::native_store_snapshot(config, cmd.as_std(), &host_environment);
+    let mut native_store =
+        super::spawn::native_store_snapshot(config, cmd.as_std(), &host_environment);
+    if let Some((store, launcher)) = native_store.as_mut().zip(packaged) {
+        store.configuration.push(crate::session::ExecutionLocation {
+            filesystem: "host".into(),
+            path: launcher,
+        });
+    }
     // Darwin audit tokens identify an execution, not an exec-stable birth.
     // Start the real libtest runner directly so the lease cannot attest a
     // shell trampoline instead of the executable that registers the worker.
@@ -725,55 +745,72 @@ async fn poll_runner_spawn(
 
     let lease = config.launch_lease.clone();
     let admission = lease.as_ref().and_then(|lease| lease.admission());
+    let sid = admission
+        .as_ref()
+        .and_then(|admission| admission.establishment.as_ref())
+        .and_then(|attempt| match &attempt.target {
+            crate::acp::establishment::EstablishmentTarget::Load {
+                session_id,
+                import: false,
+            } => Some(session_id.clone()),
+            _ => None,
+        });
     let generation = config.generation;
-    let identity = crate::acp::supervisor::with_durable_launch(admission, session_id, move || {
-        let mut birth = lease.as_ref().map(|lease| lease.lock_birth());
-        if lease
-            .as_ref()
-            .is_some_and(|lease| lease.cancellation().is_cancelled())
-        {
-            return Err(AcpError::Spawn(
-                "launch cancelled before physical spawn".into(),
-            ));
-        }
-        if let Some(scopes) = birth.as_mut() {
-            if !scopes.contains(&scope) {
-                scopes.push(scope);
+    let launch_store = sid
+        .as_ref()
+        .and(native_store.as_ref())
+        .filter(|store| super::packaged::launcher_configuration(store).is_some())
+        .cloned();
+    let identity =
+        crate::acp::supervisor::with_durable_launch_row(admission, session_id, move |row| {
+            super::packaged::verify_load(row, sid.as_deref(), launch_store.as_ref())?;
+            let mut birth = lease.as_ref().map(|lease| lease.lock_birth());
+            if lease
+                .as_ref()
+                .is_some_and(|lease| lease.cancellation().is_cancelled())
+            {
+                return Err(AcpError::Spawn(
+                    "launch cancelled before physical spawn".into(),
+                ));
             }
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|error| match ensure_runner_exe(&current_exe) {
-                Err(missing) if error.kind() == std::io::ErrorKind::NotFound => missing,
-                _ => AcpError::Spawn(format!("spawn runner: {error}")),
+            if let Some(scopes) = birth.as_mut() {
+                if !scopes.contains(&scope) {
+                    scopes.push(scope);
+                }
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|error| match ensure_runner_exe(&current_exe) {
+                    Err(missing) if error.kind() == std::io::ErrorKind::NotFound => missing,
+                    _ => AcpError::Spawn(format!("spawn runner: {error}")),
+                })?;
+            let pid = child.id().ok_or_else(|| {
+                AcpError::Spawn("runner exited before it could be identified".into())
             })?;
-        let pid = child
-            .id()
-            .ok_or_else(|| AcpError::Spawn("runner exited before it could be identified".into()))?;
-        let identity = crate::acp::runner_lifecycle::RunnerIdentity {
-            pid,
-            generation,
-            birth_fingerprint: crate::process::process_birth_identity(pid)
-                .ok()
-                .flatten()
-                .map(|identity| crate::process::process_birth_fingerprint(&identity)),
-        };
-        // Transfer reaping before the blocking result can be dropped.
-        if let Some(lease) = &lease {
-            lease.record_spawned_child(child, identity, exited_tx);
-        } else {
-            tokio::spawn(async move {
-                let status = child.wait().await.map_or_else(
-                    |error| format!("wait failed: {error}"),
-                    |status| status.to_string(),
-                );
-                _ = exited_tx.send(Some(status));
-            });
-        }
-        Ok(identity)
-    })
-    .await
-    .map_err(|error| AcpError::Spawn(error.to_string()))?;
+            let identity = crate::acp::runner_lifecycle::RunnerIdentity {
+                pid,
+                generation,
+                birth_fingerprint: crate::process::process_birth_identity(pid)
+                    .ok()
+                    .flatten()
+                    .map(|identity| crate::process::process_birth_fingerprint(&identity)),
+            };
+            // Transfer reaping before the blocking result can be dropped.
+            if let Some(lease) = &lease {
+                lease.record_spawned_child(child, identity, exited_tx);
+            } else {
+                tokio::spawn(async move {
+                    let status = child.wait().await.map_or_else(
+                        |error| format!("wait failed: {error}"),
+                        |status| status.to_string(),
+                    );
+                    _ = exited_tx.send(Some(status));
+                });
+            }
+            Ok(identity)
+        })
+        .await
+        .map_err(|error| AcpError::Spawn(error.to_string()))?;
     Ok((identity, native_store, exited_rx))
 }
 

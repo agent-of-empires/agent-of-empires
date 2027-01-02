@@ -1427,6 +1427,94 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         config
     }
 
+    #[cfg(test)]
+    pub(crate) fn use_packaged_claude(
+        &mut self,
+        config: &mut SpawnConfig,
+        trusted: bool,
+        package_dir: Option<&Path>,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let package = package_dir
+            .map(Path::to_owned)
+            .unwrap_or_else(|| self.tempdir().path().into());
+        let root = if trusted {
+            package.clone()
+        } else {
+            self.tempdir().path().into()
+        };
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let spec = &registry.builtin_row("claude").unwrap().spec;
+        let [bridge, socket] = config.spec.args.as_slice() else {
+            panic!("expected the actual managed Native bridge");
+        };
+        let launcher = root.join(&spec.command);
+        let cli = root.join("claude-cli-fixture.mjs");
+        if !launcher.exists() {
+            std::fs::write(&cli, r#"import fs from 'node:fs';
+import path from 'node:path';
+const [, , method, sid, prompt] = process.argv;
+const root = process.env.CLAUDE_CONFIG_DIR;
+const cwd = process.cwd().replace(/[^a-zA-Z0-9-]/g, '-');
+const dir = path.join(root, 'projects', cwd);
+const transcript = path.join(dir, sid + '.jsonl');
+if (method === 'session/load') {
+    const records = fs.readFileSync(transcript, 'utf8').trimEnd().split('\n').map(l => JSON.parse(l));
+    const reply = records.findLast(r => r.type === 'assistant' && r.sessionId === sid);
+    fs.writeFileSync(path.join(root, 'fixture-loaded-reply.json'), JSON.stringify(reply.message));
+} else if (prompt === 'save this exact conversation') {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(transcript, JSON.stringify({
+        sessionId: sid, type: 'assistant', message: {
+            id: 'msg_packaged_1', role: 'assistant',
+            content: [{type: 'text', text: 'first packaged reply'}]
+        }
+    }) + '\n');
+}
+"#).unwrap();
+            std::fs::write(
+                &launcher,
+                format!(
+                    r#"#!{}
+const {{ execFileSync }} = require('node:child_process');
+const {{ pathToFileURL }} = require('node:url');
+process.argv[2] = process.env.AOE_TEST_PACKAGED_SOCKET;
+import(pathToFileURL(process.env.AOE_TEST_PACKAGED_BRIDGE).href).then(() => {{
+    let buffered = '';
+    process.stdin.on('data', chunk => {{
+        buffered += chunk;
+        for (let i; (i = buffered.indexOf('\n')) !== -1;) {{
+            const request = JSON.parse(buffered.slice(0, i));
+            buffered = buffered.slice(i + 1);
+            if (request.method === 'session/prompt' || request.method === 'session/load') {{
+                execFileSync(process.execPath, [{}, request.method, request.params.sessionId,
+                    request.params.prompt?.[0]?.text ?? '']);
+            }}
+        }}
+    }});
+}}).catch(error => {{ console.error(error); process.exit(1); }});
+"#,
+                    shim_node().unwrap().display(),
+                    serde_json::to_string(cli.to_str().unwrap()).unwrap()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        config.host_environment.extend([
+            ("AOE_TEST_PACKAGED_BRIDGE".into(), bridge.clone()),
+            ("AOE_TEST_PACKAGED_SOCKET".into(), socket.clone()),
+        ]);
+        self.save_environment(&["AOE_ACP_ADAPTERS_DIR"]);
+        std::env::set_var("AOE_ACP_ADAPTERS_DIR", root);
+        config.spec = spec.clone();
+        self.configure_sdk(SdkTestOptions {
+            packaged_adapter_dir: Some(package),
+            ..Default::default()
+        });
+    }
+
     pub fn tempdir(&mut self) -> Arc<tempfile::TempDir> {
         // Match the factory's canonical cwd on macOS without using the longer TMPDIR.
         static ROOT: std::sync::LazyLock<PathBuf> =

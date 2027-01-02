@@ -1627,6 +1627,7 @@ impl PluginManagerDialog {
                         .sandbox_report_tools
                         .as_ref()
                         .map(|tools| tools.contains(&agent.tool)),
+                    &consent.sandbox_report_dir,
                 ) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
@@ -1722,6 +1723,7 @@ impl PluginManagerDialog {
                         .sandbox_report_tools
                         .as_ref()
                         .map(|tools| tools.contains(&agent.tool)),
+                    &consent.sandbox_report_dir,
                 ) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
@@ -1807,6 +1809,7 @@ impl PluginManagerDialog {
                         .sandbox_report_tools
                         .as_ref()
                         .map(|tools| tools.contains(&agent.tool)),
+                    crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
                 ) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),

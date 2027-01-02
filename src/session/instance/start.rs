@@ -1650,7 +1650,7 @@ fn attested_default_store(
         ));
     Some(
         routed.is_some_and(|(routed, store)| routed == store)
-            && crate::session::capture::store::is_default(declared, store, home),
+            && crate::session::capture::store::is_default(&declared, store, home),
     )
 }
 
@@ -3516,20 +3516,25 @@ preassign = true
         let Some(_tmux) = hook_launch_env(directory.path()) else {
             return;
         };
-        let old = directory.path().join("recorded");
+        // The implicit default keeps the trust file outside the recorded transcript root.
+        let _store = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let home = directory.path().canonicalize().unwrap();
+        let old = home.join(".claude");
         std::fs::create_dir(&old).unwrap();
-        let old = old.canonicalize().unwrap();
-        launch_in(&mut row, Some(&old));
+        launch_in(&mut row, None);
         let sid = row.agent_session_id.clone().unwrap();
+        let execution = row
+            .agent_session_binding
+            .as_ref()
+            .unwrap()
+            .execution
+            .as_ref()
+            .unwrap();
+        assert_eq!(execution.stores.as_slice(), [old.as_path()]);
+        assert_eq!(execution.exported_default_store, Some(false));
         super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
-        let configured = directory.path().join("configured");
-        std::fs::create_dir(&configured).unwrap();
-        let trust = configured.join(".claude.json");
+        let trust = home.join(".claude.json");
         std::os::unix::fs::symlink(old.join("trust.json"), &trust).unwrap();
-        let _store = crate::session::test_support::EnvGuard::set(&[(
-            "CLAUDE_CONFIG_DIR",
-            configured.clone(),
-        )]);
         crate::session::config::update_config(|config| {
             config.session.pre_trust_agent_folders = true
         })

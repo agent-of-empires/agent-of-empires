@@ -227,6 +227,14 @@ export function agentIntegrationDetails(
         .join(", ")}]${always}`,
     );
   }
+  if (agent.store) {
+    const variable = `$${agent.store.config_dir_env}`;
+    details.push(
+      `conversation store: ~/${agent.store.default_dir} or ${variable}; a launch sets ${variable} ${
+        agent.store.export_default ? "to the store it uses" : "unless it uses the default directory"
+      }`,
+    );
+  }
   for (const mount of agent.sandbox_mounts ?? []) {
     const lists: [string, string[] | undefined][] = [
       ["refreshed each launch", mount.copy_files?.filter((name) => !mount.preserve_files?.includes(name))],

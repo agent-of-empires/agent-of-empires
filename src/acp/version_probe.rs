@@ -59,7 +59,7 @@ pub struct PathLaunch {
     /// because it then depends on the session's folder.
     pub search_path: Option<String>,
     /// The session gets a variable the version probe doesn't: a plugin's default, or an
-    /// exported one on the allowlist.
+    /// exported one on the allowlist or naming its plugin's store.
     pub env_beyond_probe: bool,
     /// The variables that say where a wrapper may find its copy.
     pub locations: BTreeMap<String, String>,
@@ -95,8 +95,9 @@ pub fn core_pins() -> CorePins {
 
 impl PathLaunch {
     /// `None` for an adapter aoe installs, which never runs from `PATH`.
-    pub fn of(spec: &super::AgentSpec) -> Option<Self> {
+    pub fn of(row: &super::resolved_agent::ResolvedAcpAgent) -> Option<Self> {
         use super::acp_client::{allowlisted_env_pairs_for, find_agent_binary};
+        let spec = &row.spec;
         if spec.adapter_ref().is_some() {
             return None;
         }
@@ -105,6 +106,19 @@ impl PathLaunch {
             .as_ref()
             .is_some_and(|env| !env.defaults.is_empty());
         let path = find_agent_binary(&spec.command);
+        // A session forwards a plugin agent's own store variable, allowlisted or not.
+        let store_exported = row
+            .paired_tool
+            .as_deref()
+            .filter(|tool| {
+                let native = crate::session::capture::store::native_name(tool);
+                crate::agents::native_definition(native).is_none()
+            })
+            .and(row.declared_store.as_ref())
+            .is_some_and(|store| {
+                std::env::var_os(&store.config_dir_env).is_some_and(|value| !value.is_empty())
+                    && !forwards_env_key(store.config_dir_env.as_ref())
+            });
         Some(Self {
             search_path: path
                 .as_deref()
@@ -113,6 +127,7 @@ impl PathLaunch {
                 .and_then(|value| value.into_string().ok()),
             path: path.and_then(|path| path.into_os_string().into_string().ok()),
             env_beyond_probe: plugin_defaults
+                || store_exported
                 || allowlisted_env_pairs_for(spec.env_allowlist.as_deref())
                     .iter()
                     .any(|(key, _)| !forwards_env_key(key.as_ref())),

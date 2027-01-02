@@ -6,15 +6,19 @@ use anyhow::Result;
 
 /// [`super::store::host_store`] for Claude.
 pub fn claude_home_for_host_environment(
+    project_path: &str,
     declared: Option<&Path>,
     host_env: &[String],
 ) -> Result<PathBuf> {
-    super::store::host_store("claude", declared, host_env)
+    super::store::host_store("claude", project_path, declared, host_env)
 }
 
-/// The store and export provenance pinned by a conversation binding.
+/// The store and export provenance pinned by a conversation binding of any agent that
+/// declares a store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeStorePin {
+    /// The agent the binding names, whose declaration says which variable routes the store.
+    pub agent: String,
     pub store: PathBuf,
     pub exported_default_store: Option<bool>,
 }
@@ -39,6 +43,7 @@ impl ClaudeStorePin {
 
     pub fn of(execution: &crate::session::ExecutionBinding) -> Option<Self> {
         Some(Self {
+            agent: execution.agent.clone(),
             store: execution.stores.first()?.clone(),
             exported_default_store: execution.exported_default_store,
         })

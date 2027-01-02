@@ -3681,6 +3681,27 @@ impl Instance {
         );
         self.resume_binding = choice.resume_binding.clone();
         self.resume_intent = choice.intent.clone();
+        if let Some(sid) = &postimage.choice.acp_session_id {
+            let packaged = receipt.store.as_ref().filter(|store| {
+                receipt.transcript_shared_with_cli == Some(false)
+                    && crate::acp::acp_client::packaged::launcher_configuration(store).is_some()
+            });
+            if let Some(store) = packaged {
+                use crate::session::{ConversationBinding, ConversationProvenance};
+                self.acp_store_binding = Some(Box::new(ConversationBinding {
+                    session_id: sid.clone(),
+                    execution: Some(store.clone()),
+                    provenance: ConversationProvenance::Observed,
+                    transcript_path: None,
+                }));
+            } else {
+                self.record_acp_store(
+                    sid,
+                    receipt.store.as_ref(),
+                    matches!(&expected.target, EstablishmentTarget::Load { .. }),
+                );
+            }
+        }
         self.acp_establishment = Some(AcpEstablishment::Applied {
             attempt_id: expected.id,
         });

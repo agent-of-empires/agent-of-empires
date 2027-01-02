@@ -35,6 +35,7 @@ use super::state::AcpSessionId;
 use crate::daemon::{AcpWorkerStart, AcpWorkerStartKind, AcpWorkerState};
 use crate::session::SandboxInfo;
 pub use launch::probe_mcp;
+pub(crate) use launch::with_durable_launch_row;
 use teardown::OrphanStops;
 pub use teardown::{NativeBindingCheckpoint, Observed, RetirementResources, RetirementTarget};
 

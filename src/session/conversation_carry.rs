@@ -1933,6 +1933,7 @@ fn config_root(
     }
     host_store(
         agent.name,
+        &instance.project_path,
         declared.as_deref(),
         &instance.resolved_host_environment(),
     )
