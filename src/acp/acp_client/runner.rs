@@ -121,19 +121,17 @@ fn append_to_log(path: &std::path::Path) -> std::process::Stdio {
     }
 }
 
-/// What the runner hands the adapter as `ACP_AGENT_ENV`. The minted MCP credentials ride
-/// it last; a sandbox forwards them through `docker exec -e` instead, so the carrier never
-/// holds them there.
+/// Host adapter overrides, with minted MCP credentials last. Sandboxed adapters
+/// use their separate target channels, never this host carrier.
 fn carrier_environment(config: &SpawnConfig, sandboxed: bool) -> Vec<(String, String)> {
-    let credentials = (!sandboxed)
-        .then_some(&config.mcp_credentials)
-        .into_iter()
-        .flatten();
+    if sandboxed {
+        return Vec::new();
+    }
     config
         .host_environment
         .iter()
         .chain(&config.provider_routing)
-        .chain(credentials)
+        .chain(&config.mcp_credentials)
         .filter(|(key, _)| match host_environment_denyreason(key) {
             Some(reason) => {
                 warn!(
@@ -148,6 +146,29 @@ fn carrier_environment(config: &SpawnConfig, sandboxed: bool) -> Vec<(String, St
         })
         .cloned()
         .collect()
+}
+
+/// Runtime transport always comes from the Daemon. Only the name-only `-e` fallback for
+/// target values the env-file cannot hold supplements the sandbox client's environment.
+fn prepare_runner_env(
+    cmd: &mut std::process::Command,
+    config: &SpawnConfig,
+    sandbox: Option<&[(String, String)]>,
+    inherited: Vec<(String, String)>,
+) {
+    cmd.env_clear();
+    if let Some(client_env) = sandbox {
+        for &key in crate::session::environment::HOST_BASE_ENV_KEYS {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.envs(crate::containers::ambient_runtime_client_env());
+        cmd.envs(client_env.iter().map(|(key, value)| (key, value)));
+    } else {
+        apply_env_filter(cmd, config, &[], inherited);
+        apply_claude_store_route(cmd, config);
+    }
 }
 
 /// A Worker started for a bare adapter name that resolved nowhere can only exit
@@ -525,6 +546,9 @@ async fn poll_runner_spawn(
             .map_err(|e| AcpError::Spawn(format!("encode proxy spec: {e}")))?;
         cmd.arg("--proxy").arg(encoded);
     }
+    if sandbox_argv.is_some() {
+        cmd.arg("--sandboxed");
+    }
     if let Some(name) = &config.degraded {
         cmd.arg("--degraded").arg(name);
     }
@@ -567,11 +591,12 @@ async fn poll_runner_spawn(
     };
     cmd.args(agent_argv(config.proxy.as_ref(), command, args));
 
-    // The runner inherits this env when it spawns the agent, so one filter
-    // pass covers both. AOE_TOKEN is stripped here and reaches neither.
-    cmd.env_clear();
-    apply_env_filter(cmd.as_std_mut(), config, &[], inherited);
-    apply_claude_store_route(cmd.as_std_mut(), config);
+    prepare_runner_env(
+        cmd.as_std_mut(),
+        config,
+        sandbox_argv.as_ref().map(|s| s.client_env.as_slice()),
+        inherited,
+    );
     #[cfg(debug_assertions)]
     if let Ok(interval) = std::env::var("AOE_ACP_WATCHDOG_POLL_MS") {
         cmd.env("AOE_ACP_WATCHDOG_POLL_MS", interval);
@@ -587,16 +612,11 @@ async fn poll_runner_spawn(
             path,
         );
     }
-    if let Some(s) = &sandbox_argv {
-        // docker reads each `-e KEY` value from its own process env, so set
-        // them on the runner, which is docker's parent.
-        for (key, value) in &s.inherit_env {
-            cmd.env(key, value);
+    if sandbox_argv.is_none() {
+        if let Some(dir) = &config.artifact_dir {
+            // The sandbox path exports its fixed container mount in the env-file.
+            cmd.env(crate::session::artifacts::ARTIFACT_DIR_ENV, dir);
         }
-    } else if let Some(dir) = &config.artifact_dir {
-        // On the host, so point at the host dir; the sandbox path exports the
-        // fixed container mount in build_sandbox_docker_argv (#2587).
-        cmd.env(crate::session::artifacts::ARTIFACT_DIR_ENV, dir);
     }
     if !config.uses_native_prime() {
         if let Some(lease) = &config.launch_lease {
@@ -790,6 +810,7 @@ mod tests {
         let mut config =
             super::super::test_helpers::env_test_spawn_config(cwd.path().to_path_buf());
         config.host_environment = vec![("HOOK_VALUE".into(), "kept".into())];
+        config.provider_routing = vec![("HOOK_VALUE".into(), "FAKE_PROVIDER_SELECTION".into())];
         config.mcp_credentials = vec![(
             "AOE_PLUGIN_MCP_CRED_01".to_string(),
             "fake-credential".to_string(),
@@ -800,19 +821,55 @@ mod tests {
             [
                 ("HOOK_VALUE".to_string(), "kept".to_string()),
                 (
+                    "HOOK_VALUE".to_string(),
+                    "FAKE_PROVIDER_SELECTION".to_string()
+                ),
+                (
                     "AOE_PLUGIN_MCP_CRED_01".to_string(),
                     "fake-credential".to_string()
                 ),
             ]
         );
-        assert_eq!(
-            carrier_environment(&config, true),
-            [("HOOK_VALUE".to_string(), "kept".to_string())]
-        );
+        assert!(carrier_environment(&config, true).is_empty());
     }
 
     use crate::session::test_support::EnvGuard;
     use std::ffi::OsString;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_sandboxed_runner_keeps_daemon_transport_separate_from_agent_environment() {
+        let _env = EnvGuard::unset(&["DOCKER_CONTEXT"])
+            .and_set("DOCKER_HOST", "FAKE_DAEMON_ENGINE")
+            .and_set("DOCKER_CUSTOM_HEADERS", "FAKE_DAEMON_HEADER");
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut config =
+            super::super::test_helpers::env_test_spawn_config(home.path().to_path_buf());
+        // Keys the Daemon has set, one it has not, and the runner's carrier.
+        config.provider_env = [
+            "DOCKER_HOST",
+            "DOCKER_CUSTOM_HEADERS",
+            "DOCKER_CONTEXT",
+            crate::process::runner::ACP_AGENT_ENV,
+        ]
+        .map(|key| (key.to_string(), "FAKE_REQUEST".to_string()))
+        .into();
+        config.host_environment = config.provider_env.clone();
+        let mut runtime = std::process::Command::new("FAKE_RUNTIME_NOT_EXECUTED");
+        let forwarded = [("FAKE_KEY".to_string(), "a\nb".to_string())];
+        prepare_runner_env(&mut runtime, &config, Some(&forwarded), Vec::new());
+        let value = |key: &str| {
+            runtime
+                .get_envs()
+                .find_map(|(name, value)| (name == key).then_some(value?.to_str()?))
+        };
+        assert_eq!(value("DOCKER_HOST"), Some("FAKE_DAEMON_ENGINE"));
+        assert_eq!(value("DOCKER_CUSTOM_HEADERS"), Some("FAKE_DAEMON_HEADER"));
+        assert_eq!(value("DOCKER_CONTEXT"), None);
+        assert_eq!(value(crate::process::runner::ACP_AGENT_ENV), None);
+        assert_eq!(value("FAKE_KEY"), Some("a\nb"));
+        assert!(carrier_environment(&config, true).is_empty());
+    }
 
     const XDG: &str = "XDG_RUNTIME_DIR";
     const BUS: &str = "DBUS_SESSION_BUS_ADDRESS";

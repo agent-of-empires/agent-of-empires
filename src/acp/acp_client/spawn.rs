@@ -491,8 +491,9 @@ pub(super) fn prime_runtime_for_spawn(
             AcpError::Spawn("Prime requires a pinned sandbox container ID".into())
         })?;
         let script = format!(
-            r#"printf '%s\n' "${{PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}}"; command -v {}"#,
-            crate::session::environment::shell_escape(&config.spec.command)
+            r#"printf '%s\n' "${{{agent_dir}:-$HOME/.prime/agent}}"; command -v {}"#,
+            crate::session::environment::shell_escape(&config.spec.command),
+            agent_dir = crate::process::prime::AGENT_DIR_ENV,
         );
         let transport = crate::containers::RuntimeExecutionSnapshot::capture(
             &crate::containers::get_container_runtime(),
@@ -502,7 +503,7 @@ pub(super) fn prime_runtime_for_spawn(
         probe
             .args(&argv.docker_args[..argv.exec_prefix_len])
             .args(["sh", "-c", &script])
-            .envs(argv.inherit_env.iter().map(|(key, value)| (key, value)));
+            .envs(argv.client_env.iter().map(|(key, value)| (key, value)));
         if let Some(file) = &argv.target_env {
             file.attach(&mut probe)
                 .map_err(|e| AcpError::Spawn(e.to_string()))?;
@@ -549,7 +550,7 @@ pub(super) fn prime_runtime_for_spawn(
             .map(|(_, value)| value.clone())
             .or_else(|| effective_env_value(command, key))
     };
-    let root = env("PRIME_AGENT_CODING_AGENT_DIR")
+    let root = env(crate::process::prime::AGENT_DIR_ENV)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
