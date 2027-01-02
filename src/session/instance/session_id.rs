@@ -1009,7 +1009,7 @@ impl Instance {
                 append_resume_flags(
                     Some(agent),
                     self.agent_session_id.as_deref(),
-                    false,
+                    true,
                     cmd,
                     parsed_command.executable_end,
                     "host fork",
@@ -1506,6 +1506,57 @@ mod tests {
             .to_string();
         assert!(error.contains("no usable resume option"), "{error}");
         assert_eq!(cmd, "opencode", "a refused fork must not alter the launch");
+    }
+
+    /// A store fork already minted the child in the store, so a takeover with
+    /// a `flag_pair` resume strategy must open that child with `existing`, not
+    /// `new_session`.
+    #[test]
+    #[serial_test::serial]
+    fn store_fork_opens_child_with_existing_flag_for_flag_pair_resume() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::plugin::install_test_registry(Vec::new());
+        let mut takeover = crate::agents::get_agent("opencode").unwrap().clone();
+        let mut support = takeover.session_support.unwrap();
+        support.resume = crate::agents::ResumeStrategy::FlagPair {
+            existing: "--resume",
+            new_session: "--session-id",
+        };
+        takeover.session_support = Some(support);
+
+        let parent = "ses_parent00000000000000000000000";
+        let child = "ses_child000000000000000000000000";
+        let mut inst = tool_instance("opencode", "/tmp/test");
+        inst.resume_intent = ResumeIntent::Fork {
+            from: parent.to_string(),
+        };
+        inst.resume_binding = Some(crate::session::ConversationBinding {
+            session_id: parent.to_string(),
+            execution: None,
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        inst.agent_session_id = Some(child.to_string());
+        inst.agent_session_binding = Some(crate::session::ConversationBinding {
+            session_id: child.to_string(),
+            execution: None,
+            provenance: crate::session::ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+
+        let mut cmd = "opencode".to_string();
+        let context = super::super::execution::AgentLaunchContext::resolved(
+            crate::agents::AgentGeneration::Current,
+        );
+        inst.apply_session_flags(
+            &mut cmd,
+            Some(&takeover),
+            None,
+            &context,
+            &mut inst.conversation_state(),
+        )
+        .unwrap();
+        assert_eq!(cmd, format!("opencode --resume {child}"));
     }
 
     /// Prime mints the child id, so the fork carries only the parent, and only a

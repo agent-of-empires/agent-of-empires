@@ -189,12 +189,20 @@ pub enum OneshotAgent {
     Declared(crate::plugin::agent_integration::DeclaredAgent),
 }
 
+/// A one-shot's argv and the index of the subcommand it generated (`oneshot_flag`). For a
+/// declared takeover the index counts the words of the `/bin/sh -c` script, so a fixed option
+/// whose value equals the subcommand is never taken for it.
+pub struct OneshotArgv {
+    pub argv: Vec<String>,
+    pub subcommand: usize,
+}
+
 impl OneshotAgent {
     pub fn argv(
         &self,
         prompt: &str,
         models: Option<&HashMap<String, String>>,
-    ) -> Option<Vec<String>> {
+    ) -> Option<OneshotArgv> {
         let build = |agent: &agents::AgentDef<'_>| {
             let model = models.map_or(OneshotModel::CliDefault, |models| {
                 OneshotModel::Title(resolve_title_model_args(agent, models))
@@ -202,7 +210,10 @@ impl OneshotAgent {
             build_oneshot_argv(agent, prompt, model)
         };
         match self {
-            Self::Builtin(agent) => build(agent),
+            Self::Builtin(agent) => Some(OneshotArgv {
+                argv: build(agent)?,
+                subcommand: 1,
+            }),
             Self::Declared(declared) => {
                 let argv = declared.with_definition(build)??;
                 let command = declared.contribution().command.as_deref()?;
@@ -212,7 +223,11 @@ impl OneshotAgent {
                     words.join(" "),
                     shell_words::join(argv.into_iter().skip(1))
                 );
-                Some(vec!["/bin/sh".into(), "-c".into(), script])
+                Some(OneshotArgv {
+                    argv: vec!["/bin/sh".into(), "-c".into(), script],
+                    // After `exec env` and the declared words.
+                    subcommand: 2 + words.len(),
+                })
             }
         }
     }
@@ -567,6 +582,7 @@ pub async fn run_oneshot(
     session_id: &str,
     profile: &str,
     argv: &[String],
+    subcommand: Option<usize>,
     cwd: &str,
     timeout: std::time::Duration,
 ) -> Result<String, String> {
@@ -586,7 +602,7 @@ pub async fn run_oneshot(
         let program = host
             .then(|| resolve_host_program(&argv[0], ambient_path.clone(), &launch_cwd))
             .flatten();
-        let mut argv = with_standalone(argv, |program, env| {
+        let mut argv = with_standalone(argv, subcommand, |program, env| {
             host && oneshot_standalone_supported(program, env, ambient_path.as_deref(), &launch_cwd)
         });
         let scope = scope_if_startable(scope_id, program.as_deref(), |id| {
@@ -751,23 +767,34 @@ async fn exec_oneshot(
 }
 
 /// opencode 2.x `run` starts the shared background service unless it runs `--standalone`; that
-/// service would outlive the one-shot. `supported` receives the executable the one-shot actually
-/// runs (the inner OpenCode inside a declared takeover's shell wrapper) and the wrapper's
-/// environment assignments.
+/// service would outlive the one-shot. `subcommand` is where `OneshotArgv` put the one-shot's
+/// subcommand, `None` when the argv was rewrapped (a container `exec`). `supported` receives the
+/// executable the one-shot actually runs (the inner OpenCode inside a declared takeover's shell
+/// wrapper) and the wrapper's environment assignments.
 fn with_standalone(
     mut argv: Vec<String>,
+    subcommand: Option<usize>,
     supported: impl FnOnce(&str, &[(String, String)]) -> bool,
 ) -> Vec<String> {
-    let Some(opencode) = agents::native_definition("opencode") else {
+    let (Some(opencode), Some(subcommand)) = (agents::native_definition("opencode"), subcommand)
+    else {
         return argv;
     };
-    let is_direct_run = argv
-        .first()
-        .is_some_and(|program| program == opencode.binary)
-        && argv.get(1).map(String::as_str) == opencode.oneshot_flag;
-    if is_direct_run {
+    let is_run = |words: &[String], program: usize| {
+        let is_opencode = Path::new(&words[program])
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            == Some(opencode.binary);
+        is_opencode
+            && program < subcommand
+            && words.get(subcommand).map(String::as_str) == opencode.oneshot_flag
+            && !words[program + 1..subcommand]
+                .iter()
+                .any(|word| word == "--" || word == "--standalone")
+    };
+    if !argv.is_empty() && is_run(&argv, 0) {
         if supported(&argv[0], &[]) {
-            argv.insert(2, "--standalone".to_string());
+            argv.insert(subcommand + 1, "--standalone".to_string());
         }
         return argv;
     }
@@ -794,10 +821,8 @@ fn with_standalone(
         }
         program += 1;
     }
-    let is_wrapped_run = words.get(program).map(String::as_str) == Some(opencode.binary)
-        && words.get(program + 1).map(String::as_str) == opencode.oneshot_flag;
-    if is_wrapped_run && supported(&words[program], &env) {
-        words.insert(program + 2, "--standalone".to_string());
+    if program < words.len() && is_run(words, program) && supported(&words[program], &env) {
+        words.insert(subcommand + 1, "--standalone".to_string());
         argv[2] = shell_words::join(words.iter());
     }
     argv
@@ -831,6 +856,8 @@ fn last_error_line(bytes: &[u8]) -> Option<String> {
 /// from the `exec` itself).
 pub struct OneshotTarget {
     pub argv: Vec<String>,
+    /// `OneshotArgv::subcommand` while `argv` is unchanged, `None` once wrapped.
+    pub subcommand: Option<usize>,
     pub cwd: String,
 }
 
@@ -849,11 +876,13 @@ pub async fn resolve_oneshot_target(
     sandboxed: bool,
     container_workdir: &str,
     project_path: &str,
-    argv: Vec<String>,
+    oneshot: OneshotArgv,
 ) -> Option<OneshotTarget> {
+    let OneshotArgv { argv, subcommand } = oneshot;
     if !sandboxed {
         return Some(OneshotTarget {
             argv,
+            subcommand: Some(subcommand),
             cwd: project_path.to_string(),
         });
     }
@@ -875,6 +904,7 @@ pub async fn resolve_oneshot_target(
     match probe {
         crate::containers::Probe::Running => Some(OneshotTarget {
             argv: container.build_exec_argv(container_workdir, &argv),
+            subcommand: None,
             cwd: String::new(),
         }),
         crate::containers::Probe::NotRunning => {
@@ -1066,7 +1096,7 @@ struct TerminalRenameReservation {
 struct TerminalRenameWork {
     reservation: TerminalRenameReservation,
     baseline: String,
-    argv: Vec<String>,
+    argv: OneshotArgv,
     sandboxed: bool,
     container_workdir: String,
     project_path: String,
@@ -1207,6 +1237,7 @@ pub async fn compute_terminal_rename(
         session_id,
         profile,
         &target.argv,
+        target.subcommand,
         &target.cwd,
         ONESHOT_TIMEOUT,
     )
@@ -1343,7 +1374,11 @@ mod tests {
     #[tokio::test]
     async fn host_session_spawns_the_agent_binary_in_the_project_dir() {
         let argv = vec!["claude".to_string(), "-p".to_string(), "hi".to_string()];
-        let target = resolve_oneshot_target("abc123", false, "/workspace", "/repo", argv.clone())
+        let oneshot = OneshotArgv {
+            argv: argv.clone(),
+            subcommand: 1,
+        };
+        let target = resolve_oneshot_target("abc123", false, "/workspace", "/repo", oneshot)
             .await
             .expect("host target");
         assert_eq!(target.argv, argv, "a host one-shot must not be wrapped");
@@ -1362,7 +1397,10 @@ mod tests {
                 true,
                 "/workspace",
                 "/repo",
-                vec!["claude".to_string()],
+                OneshotArgv {
+                    argv: vec!["claude".to_string()],
+                    subcommand: 1,
+                },
             )
             .await
             .is_none(),
@@ -1510,7 +1548,7 @@ mod tests {
         let vibe = OneshotAgent::Builtin(agents::get_agent("vibe").unwrap());
         let pinned = HashMap::from([("vibe".to_string(), "mistral-medium-3.5".to_string())]);
         for models in [None, Some(&HashMap::new()), Some(&pinned)] {
-            let argv = vibe.argv("name this", models).expect("one-shot");
+            let argv = vibe.argv("name this", models).expect("one-shot").argv;
             assert_eq!(
                 &argv[argv.len() - 2..],
                 ["--disabled-tools", "*"],
@@ -2222,7 +2260,7 @@ claude = "repo-wrapper"
             ),
         ];
         for (argv, want) in cases {
-            let err = run_oneshot("test-session", "", &argv, "", Duration::from_secs(60))
+            let err = run_oneshot("test-session", "", &argv, None, "", Duration::from_secs(60))
                 .await
                 .unwrap_err();
             assert!(err.starts_with(want), "{err:?} should start with {want:?}");
@@ -2237,56 +2275,95 @@ claude = "repo-wrapper"
     fn standalone_probes_the_program_the_one_shot_runs() {
         let opencode = strings(&["opencode", "run", "-m", "x", "prompt"]);
         let with = strings(&["opencode", "run", "--standalone", "-m", "x", "prompt"]);
-        let wrapped = strings(&["/bin/sh", "-c", "exec env opencode run -m x prompt"]);
-        let wrapped_with = strings(&[
-            "/bin/sh",
-            "-c",
-            "exec env opencode run --standalone -m x prompt",
-        ]);
-        let wrapped_path = strings(&[
-            "/bin/sh",
-            "-c",
-            "exec env PATH=bin opencode run -m x prompt",
-        ]);
-        let wrapped_path_with = strings(&[
-            "/bin/sh",
-            "-c",
-            "exec env 'PATH=bin' opencode run --standalone -m x prompt",
-        ]);
+        let sh = |script: &str| strings(&["/bin/sh", "-c", script]);
         type Case<'a> = (
             Vec<String>,
+            Option<usize>,
             Option<(&'a str, &'a [(&'a str, &'a str)])>,
             bool,
             Vec<String>,
         );
-        let cases: [Case; 7] = [
-            (opencode.clone(), Some(("opencode", &[])), true, with),
-            (opencode.clone(), Some(("opencode", &[])), false, opencode),
+        let cases: [Case; 13] = [
+            (opencode.clone(), Some(1), Some(("opencode", &[])), true, with),
+            (opencode.clone(), Some(1), Some(("opencode", &[])), false, opencode.clone()),
+            // A rewrapped argv carries no subcommand position.
+            (opencode.clone(), None, None, true, opencode),
+            (
+                strings(&["/opt/bin/opencode", "run", "-m", "x", "prompt"]),
+                Some(1),
+                Some(("/opt/bin/opencode", &[])),
+                true,
+                strings(&["/opt/bin/opencode", "run", "--standalone", "-m", "x", "prompt"]),
+            ),
             (
                 strings(&["claude", "-p", "x"]),
+                Some(1),
                 None,
                 true,
                 strings(&["claude", "-p", "x"]),
             ),
             (
-                strings(&["docker", "exec", "c", "opencode", "run", "x"]),
-                None,
+                sh("exec env opencode run -m x prompt"),
+                Some(3),
+                Some(("opencode", &[])),
                 true,
-                strings(&["docker", "exec", "c", "opencode", "run", "x"]),
+                sh("exec env opencode run --standalone -m x prompt"),
             ),
-            (wrapped.clone(), Some(("opencode", &[])), true, wrapped_with),
-            (wrapped.clone(), Some(("opencode", &[])), false, wrapped),
             (
-                wrapped_path.clone(),
+                sh("exec env opencode run -m x prompt"),
+                Some(3),
+                Some(("opencode", &[])),
+                false,
+                sh("exec env opencode run -m x prompt"),
+            ),
+            (
+                sh("exec env PATH=bin opencode run -m x prompt"),
+                Some(4),
                 Some(("opencode", &[("PATH", "bin")])),
                 true,
-                wrapped_path_with,
+                sh("exec env 'PATH=bin' opencode run --standalone -m x prompt"),
+            ),
+            (
+                sh("exec env PATH=bin /opt/bin/opencode --verbose --config /etc/oc.json run -m x prompt"),
+                Some(7),
+                Some(("/opt/bin/opencode", &[("PATH", "bin")])),
+                true,
+                sh("exec env 'PATH=bin' /opt/bin/opencode --verbose --config /etc/oc.json run --standalone -m x prompt"),
+            ),
+            // A fixed option whose value is `run` is not the generated subcommand.
+            (
+                sh("exec env /opt/bin/opencode --config run run -m x prompt"),
+                Some(5),
+                Some(("/opt/bin/opencode", &[])),
+                true,
+                sh("exec env /opt/bin/opencode --config run run --standalone -m x prompt"),
+            ),
+            (
+                sh("exec env opencode --standalone run -m x prompt"),
+                Some(4),
+                None,
+                true,
+                sh("exec env opencode --standalone run -m x prompt"),
+            ),
+            (
+                sh("exec env opencode -- run prompt"),
+                Some(4),
+                None,
+                true,
+                sh("exec env opencode -- run prompt"),
+            ),
+            (
+                sh("exec env /opt/bin/other run prompt"),
+                Some(3),
+                None,
+                true,
+                sh("exec env /opt/bin/other run prompt"),
             ),
         ];
-        for (argv, expected_probe, supported, want) in cases {
+        for (argv, subcommand, expected_probe, supported, want) in cases {
             let probed: std::cell::RefCell<Option<(String, Vec<(String, String)>)>> =
                 std::cell::RefCell::new(None);
-            let got = with_standalone(argv.clone(), |program, env| {
+            let got = with_standalone(argv.clone(), subcommand, |program, env| {
                 *probed.borrow_mut() = Some((program.to_string(), env.to_vec()));
                 supported
             });
@@ -2324,7 +2401,7 @@ claude = "repo-wrapper"
             "exec env PATH=bin opencode run -m x prompt",
         ]);
         let probe = |argv| {
-            with_standalone(argv, |program, env| {
+            with_standalone(argv, Some(4), |program, env| {
                 oneshot_standalone_supported(program, env, None, &cwd)
             })
         };
@@ -2365,7 +2442,7 @@ claude = "repo-wrapper"
             "-c",
             "exec env PATH=bin opencode run -m x prompt",
         ]);
-        let got = with_standalone(wrapped, |program, env| {
+        let got = with_standalone(wrapped, Some(4), |program, env| {
             oneshot_standalone_supported(program, env, None, &cwd)
         });
         assert_eq!(

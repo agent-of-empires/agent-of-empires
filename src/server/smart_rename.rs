@@ -237,6 +237,7 @@ pub async fn try_smart_rename(
             &session_id,
             &profile,
             &target.argv,
+            target.subcommand,
             &target.cwd,
             ONESHOT_TIMEOUT,
         )
