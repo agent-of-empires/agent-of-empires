@@ -45,7 +45,11 @@ async function seedNativeTranscript(serve: ServeHandle, sessionId: string) {
 }
 
 test("view switch round-trips between tmux and structured view", async ({ spawnServe }) => {
-  const { serve, sessionId } = await startAcpSession(spawnServe, { title: "acp-view", tool: "claude" });
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "acp-view",
+    tool: "claude",
+    managedClaude: true,
+  });
   const nativeSessionId = await seedNativeTranscript(serve, sessionId);
   const disable = await postAcp(serve.baseUrl, sessionId, "/disable");
   expect(disable.ok, await disable.text()).toBeTruthy();
