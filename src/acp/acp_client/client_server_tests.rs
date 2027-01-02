@@ -1613,7 +1613,6 @@ done
 }
 mod reset {
     use crate::acp::acp_client::session_identity::RequestPolicy;
-    use crate::server::managed::with_managed;
     use agent_client_protocol::v1::schema::SessionId;
     use std::sync::Arc;
 
